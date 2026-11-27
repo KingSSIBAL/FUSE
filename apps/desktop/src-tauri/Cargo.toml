@@ -39,7 +39,7 @@ wait-timeout = "0.2"
 ureq = { version = "3", default-features = false, features = ["json"] }
 tracing-appender = "0.2"
 specta = { version = "=2.0.0-rc.26", features = ["derive", "function"] }
-specta-typescript = "0.0.13"
+specta-typescript = "0.0.15"
 tauri-specta = { version = "=2.0.0-rc.26", features = ["derive", "typescript"] }
 
 [target.'cfg(windows)'.dependencies]
