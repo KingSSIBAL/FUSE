@@ -15,7 +15,7 @@ dependencies = [
     "uvicorn>=0.30.0",
     "pydantic>=2.8.0",
     "sqlalchemy>=2.0.30",
-    "duckdb==1.5.6",
+    "duckdb==2.0.1",
     "pyarrow>=17.0.0",
     "sqlglot>=25.0.0",
     "pyyaml>=6.0",
