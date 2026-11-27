@@ -40,7 +40,7 @@ ureq = { version = "3", default-features = false, features = ["json"] }
 tracing-appender = "0.2"
 specta = { version = "=2.0.0-rc.26", features = ["derive", "function"] }
 specta-typescript = "0.0.13"
-tauri-specta = { version = "=2.0.0-rc.26", features = ["derive", "typescript"] }
+tauri-specta = { version = "=2.0.0-rc.29", features = ["derive", "typescript"] }
 
 [target.'cfg(windows)'.dependencies]
 win32job = "2"
