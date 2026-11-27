@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FUSE: An Offline Desktop Workbench for Probabilistic Entity Resolution — Paper &amp; Architecture</title>
+  <meta name="description" content="Research companion for FUSE v0.1.0: offline probabilistic record linkage, out-of-core DuckDB and Splink 5 execution, active-learning clerical review, and air-gapped security architecture.">
+  <meta name="author" content="Reijel C. Agub">
+  <link rel="preload" href="assets/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="assets/styles.css">
+  <script type="module" src="assets/site.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="site-brand" href="index.html">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+          <path d="M12 4.2A7.8 7.8 0 0 1 19.13 15.17" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+          <path d="M12 19.8A7.8 7.8 0 0 1 4.87 8.83" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+          <circle cx="12" cy="12" r="3.4" fill="currentColor"/>
+        </svg>
+        <span>FUSE</span>
+        <span class="version-pill">v0.1.0</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Research portal navigation">
+        <a href="index.html" aria-current="page">Paper &amp; Architecture</a>
+        <a href="methodology.html">Statistical Methodology</a>
+        <a href="systems.html">Out-of-Core Systems &amp; B³</a>
+        <a href="benchmarks.html">Benchmark Suite</a>
+        <a href="cite.html">Cite &amp; Supply Chain</a>
+      </nav>
+
+      <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Toggle color theme">Theme</button>
+      <a class="repo-link" href="https://github.com/KingSSIBAL/FUSE">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/>
+          <path d="M9 18c-4.51 2-5-2-7-2"/>
+        </svg>
+        <span>GitHub</span>
+      </a>
+    </div>
+  </header>
+
+  <main id="main-content" class="paper-shell">
+    <aside class="toc-rail" aria-label="On this page">
+      <h2>On this page</h2>
+      <ul>
+        <li><a href="#abstract">Abstract</a></li>
+        <li><a href="#motivation">Motivation &amp; problem gap</a></li>
+        <li><a href="#architecture">Dual-database architecture</a></li>
+        <li><a href="#cold-start">Cold-start &amp; cursor isolation</a></li>
+        <li><a href="#threat-model">Air-gapped threat model</a></li>
+        <li><a href="#contributions">Contributions &amp; chapter index</a></li>
+        <li><a href="#quick-cite">Reference BibTeX</a></li>
+      </ul>
+      <div class="toc-meta">
+        <div><strong>Artifact:</strong> FUSE v0.1.0</div>
+        <div><strong>License:</strong> GPL-3.0-or-later</div>
+        <div><strong>Target:</strong> Windows 10/11 x64</div>
+      </div>
+    </aside>
+
+    <article class="paper-article">
+      <header class="paper-header">
+        <h1 class="paper-title">FUSE: An Offline Desktop Workbench for Probabilistic Entity Resolution, Out-of-Core Graph Clustering, and Active-Learning Clerical Review</h1>
+        <p class="paper-subtitle">Unifying Fellegi-Sunter expectation-maximisation, spillable columnar execution, and Bayesian human-in-the-loop calibration inside an air-gapped Windows x64 workbench.</p>
+
+        <div class="author-byline">
+          <strong>Reijel C. Agub</strong>
+          <span class="badge-outline"><code>@KingSSIBAL</code></span>
+          <span>Creator &amp; Independent Researcher</span>
+          <span>Published 2026-11-27</span>
+        </div>
+
+        <div class="meta-strip" aria-label="Software metadata">
+          <span class="meta-pill">Version <code>0.1.0</code></span>
+          <span class="meta-pill">License <code>GPL-3.0-or-later</code></span>
+          <span class="meta-pill">Windows x64 Portable</span>
+          <span class="meta-pill"><code>Tauri 2 · FastAPI · Splink 5.0.0 · DuckDB 1.5.6</code></span>
+          <span class="badge-teal">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <span>Zero runtime network calls</span>
+          </span>
+        </div>
+      </header>
+
+      <section id="abstract" class="abstract-box" aria-labelledby="abstract-heading">
+        <h2 id="abstract-heading">Abstract</h2>
+        <p>Entity resolution across administrative registries, clinical cohorts, historical censuses, and financial ledgers routinely involves legally protected personally identifiable information (PII) that cannot be uploaded to cloud linkage services. Existing open-source probabilistic engines such as <code>Splink 5</code> and <code>DuckDB</code> achieve warehouse-scale throughput in code-first environments, yet deploying them safely on air-gapped commodity devices (<code>8 GB</code>–<code>16 GB</code> RAM) exposes sharp operational gaps: out-of-memory failures from unconstrained pairwise blocking, write-ahead log (WAL) contention between bulk analytical scans and interactive clerical edits, small-sample parameter collapse during early active-learning rounds, and quadratic evaluation bias when giant connected components form.</p>
+
+        <div class="abstract-grid">
+          <div class="abstract-item">
+            <strong>Problem &amp; operational gap</strong>
+            <p>Sensitive record-linkage workflows require strict local isolation, bounded memory execution, blind clerical review auditing, and deterministic lineage without requiring data custodians to maintain Python or Spark infrastructure.</p>
+          </div>
+          <div class="abstract-item">
+            <strong>Systems architecture</strong>
+            <p>FUSE pairs a <code>#![forbid(unsafe_code)]</code> Tauri 2 Rust supervisor (Win32 Job Object <code>KILL_ON_JOB_CLOSE</code>) with an embedded Python 3.12 FastAPI sidecar and a dual-database split separating zero-WAL <code>:memory:</code> DuckDB analytics over <code>ZSTD</code> Parquet from 6-pragma WAL <code>project.sqlite</code> clerical state.</p>
+          </div>
+          <div class="abstract-item">
+            <strong>Statistical &amp; algorithmic approach</strong>
+            <p>Unsupervised fast EM parameters are refined via stratified <code>70% / 20% / 10%</code> active-learning batches regularized by Dirichlet-Multinomial shrinkage (<code>α₀ = 20.0</code>), monitored on a <code>200,000</code>-pair reservoir pool via 64-bit <code>pair_id</code> flip joins in <code>&lt; 10 ms</code>.</p>
+          </div>
+          <div class="abstract-item">
+            <strong>Key empirical capabilities</strong>
+            <p>Cold boot completes in <code>&lt; 1.8 s</code>; 1D coarse blocking and <code>2M</code>-pair skinny Parquet chunks process <code>10M</code>-row deduplication workloads on commodity hardware while evaluating cluster quality via spillable <code>O(N)</code> Extended B-Cubed (<code>B³</code>) SQL.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="motivation" class="section-block">
+        <h2>Motivation and problem gap in sensitive entity resolution</h2>
+        <p>Probabilistic record linkage—formalized by Newcombe (1959) and Fellegi and Sunter (1969)—remains the statistical foundation for joining noisy databases that lack a shared, error-free cryptographic identifier. In public-sector statistics, epidemiological surveillance, sanctions screening, and investigative journalism, the attributes that carry the highest discriminating power (names, dates of birth, residential addresses, tax identifiers) are also the attributes governed by strict data-sovereignty and air-gap mandates.</p>
+        <p>Practitioners working under these constraints typically confront an unsatisfactory trade-off between three classes of tooling:</p>
+        <ul>
+          <li><strong>Managed cloud entity-resolution SaaS:</strong> Provides polished review queues and lineage dashboards, but mandates transmitting cleartext or quasi-identifying PII across organizational boundaries, violating institutional review board (IRB) and statutory air-gap controls.</li>
+          <li><strong>Ad-hoc local notebooks (Python / R / SQL):</strong> Libraries such as <code>Splink 5.0.0</code> over <code>DuckDB 1.5.6</code> deliver exceptional vectorized speed, but leave memory governance, resumable chunk checkpointing, blind clerical UI state, crash-safe label persistence, and audit-ready export sanitization entirely to custom glue scripts.</li>
+          <li><strong>Legacy desktop GUI linkers:</strong> Early Java and .NET desktop tools keep data local, yet rely on in-memory object graphs or single-threaded nested-loop comparators that exhaust <code>8 GB</code> devices well below <code>10⁶</code> records and rarely expose transparent Bayes-factor waterfalls or topology-aware evaluation metrics.</li>
+        </ul>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <caption>Table 1. Architectural comparison of entity-resolution execution environments for sensitive PII workloads.</caption>
+            <thead>
+              <tr>
+                <th scope="col">Capability dimension</th>
+                <th scope="col">Cloud ER SaaS</th>
+                <th scope="col">Ad-hoc Jupyter / SQL</th>
+                <th scope="col">Legacy desktop GUIs</th>
+                <th scope="col">FUSE (<code>v0.1.0</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Runtime network isolation</strong></td>
+                <td>External API egress required</td>
+                <td>Depends on user environment</td>
+                <td>Local process; unverified extensions</td>
+                <td>Enforced W3C CSP L3 + disabled WebView2 &amp; DuckDB networking</td>
+              </tr>
+              <tr>
+                <td><strong>Out-of-core scaling (<code>8–16 GB</code> RAM)</strong></td>
+                <td>Elastic remote cluster</td>
+                <td>Manual chunking; OOM-prone</td>
+                <td>In-memory heap ceiling (<code>&lt; 500k</code> rows)</td>
+                <td><code>MemoryGovernor</code> + 1D slices + <code>2M</code>-pair skinny Parquet spill</td>
+              </tr>
+              <tr>
+                <td><strong>Clerical review &amp; blind hygiene</strong></td>
+                <td>Managed web UI</td>
+                <td>Stateless widget exports</td>
+                <td>Basic side-by-side forms</td>
+                <td>Sandboxed <code>slt.js</code> bridge, <code>scores_visible</code> audit, <code>&lt; 2 ms</code> navigation</td>
+              </tr>
+              <tr>
+                <td><strong>Small-sample active learning</strong></td>
+                <td>Opaque proprietary heuristics</td>
+                <td>Raw MLE (prone to zero-count collapse)</td>
+                <td>Manual weight editing</td>
+                <td>Stratified <code>70/20/10</code> CTE + Dirichlet shrinkage (<code>α₀ = 20.0</code>)</td>
+              </tr>
+              <tr>
+                <td><strong>Transactional state vs. bulk scan</strong></td>
+                <td>Remote OLTP + warehouse</td>
+                <td>Single persistent <code>.duckdb</code> WAL contention</td>
+                <td>Flat project files</td>
+                <td>Zero-WAL <code>:memory:</code> DuckDB + 6-pragma WAL <code>project.sqlite</code></td>
+              </tr>
+              <tr>
+                <td><strong>Cluster topology evaluation</strong></td>
+                <td>Pairwise precision / recall</td>
+                <td>Pairwise truth tables</td>
+                <td>Threshold counts only</td>
+                <td>Pairwise <code>F₁/MCC/PR-AUC</code> + spillable <code>O(N)</code> Extended <code>B³</code> + 500-node hairball gate</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="architecture" class="section-block">
+        <h2>System architecture and dual-database storage split</h2>
+        <p>FUSE is engineered as a self-contained portable Windows x64 workbench comprising three strictly bounded execution domains: (1) a native Rust desktop supervisor (<code>FUSE.exe</code>), (2) a sandboxed WebView2 presentation shell hosting a lazy-split React 18 / Mantine v7 interface and isolated <code>slt.js</code> clerical iframe, and (3) a PSF-signed embeddable Python 3.12 analytical sidecar (<code>python.exe -m fused_engine</code>).</p>
+
+        <figure class="diagram-frame">
+          <svg viewBox="0 0 860 440" role="img" aria-labelledby="arch-diagram-title arch-diagram-desc">
+            <title id="arch-diagram-title">FUSE v0.1.0 Multi-Process and Dual-Database System Architecture</title>
+            <desc id="arch-diagram-desc">Block diagram showing Tauri 2 Rust Supervisor with Win32 Job Object spawning the FastAPI Python 3.12 Sidecar and communicating with the WebView2 UI and sandboxed slt.js iframe, backed by Zero-WAL in-memory DuckDB over ZSTD Parquet views and transactional WAL SQLite.</desc>
+
+            <defs>
+              <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--primary)"/>
+              </marker>
+              <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--chart-ref)"/>
+              </marker>
+            </defs>
+
+            <!-- Left Column: Tauri Rust Supervisor + WebView2 Presentation -->
+            <rect x="16" y="16" width="372" height="176" rx="8" fill="var(--paper)" stroke="var(--border-strong)" stroke-width="1.4"/>
+            <text x="32" y="42" fill="var(--fg)" font-family="var(--font-sans)" font-size="13" font-weight="700">Tauri 2 Rust Supervisor (FUSE.exe)</text>
+            <text x="32" y="60" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="10.5">#![forbid(unsafe_code)] · Single-Instance Lock</text>
+
+            <rect x="32" y="74" width="340" height="46" rx="6" fill="var(--accent-tint)" stroke="var(--primary-border)" stroke-width="1"/>
+            <text x="44" y="93" fill="var(--primary)" font-family="var(--font-mono)" font-size="11" font-weight="600">win32job RAII Handle (KILL_ON_JOB_CLOSE)</text>
+            <text x="44" y="110" fill="var(--fg-muted)" font-family="var(--font-sans)" font-size="11">Zero orphan python.exe · 5 s /health watchdog + auto-restart</text>
+
+            <rect x="32" y="130" width="340" height="46" rx="6" fill="var(--muted)" stroke="var(--border-strong)" stroke-width="1"/>
+            <text x="44" y="149" fill="var(--fg)" font-family="var(--font-mono)" font-size="11" font-weight="600">Ephemeral 256-bit FUSED_TOKEN + IPC Bridge</text>
+            <text x="44" y="166" fill="var(--fg-muted)" font-family="var(--font-sans)" font-size="11">Env-injected secret · CREATE_NO_WINDOW · 127.0.0.1:0</text>
+
+            <!-- WebView2 Box -->
+            <rect x="16" y="216" width="372" height="208" rx="8" fill="var(--paper)" stroke="var(--border-strong)" stroke-width="1.4"/>
+            <text x="32" y="242" fill="var(--fg)" font-family="var(--font-sans)" font-size="13" font-weight="700">Air-Gapped WebView2 Shell (W3C CSP Level 3)</text>
+            <text x="32" y="260" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="10.5">--disable-background-networking · &lt; 300 KB entry bundle</text>
+
+            <rect x="32" y="274" width="340" height="60" rx="6" fill="var(--muted)" stroke="var(--border-strong)" stroke-width="1"/>
+            <text x="44" y="294" fill="var(--fg)" font-family="var(--font-sans)" font-size="11.5" font-weight="600">React 18 + Mantine v7 + Orval Typed Client</text>
+            <text x="44" y="311" fill="var(--fg-muted)" font-family="var(--font-sans)" font-size="10.8">4 Hz (250 ms) SSE Zustand progress · TanStack Virtual Grid</text>
+            <text x="44" y="326" fill="var(--fg-muted)" font-family="var(--font-sans)" font-size="10.8">Lazy Vega-Lite (.chart_dict) with fuseVegaTheme teardown</text>
+
+            <rect x="32" y="346" width="340" height="62" rx="6" fill="var(--match-tint)" stroke="var(--match-border)" stroke-width="1"/>
+            <text x="44" y="366" fill="var(--match)" font-family="var(--font-mono)" font-size="11" font-weight="600">Sandboxed slt.js Iframe (sandbox="allow-scripts")</text>
+            <text x="44" y="383" fill="var(--fg)" font-family="var(--font-sans)" font-size="10.8">Verifies event.source + 128-bit ticket nonce + Zod schema</text>
+            <text x="44" y="398" fill="var(--fg-muted)" font-family="var(--font-sans)" font-size="10.8">Audits scores_visible blind-review toggle &amp; M / N / U keys</text>
+
+            <!-- Right Column: FastAPI Sidecar + Dual-Database Split -->
+            <rect x="448" y="16" width="396" height="196" rx="8" fill="var(--paper)" stroke="var(--border-strong)" stroke-width="1.4"/>
+            <text x="464" y="42" fill="var(--fg)" font-family="var(--font-sans)" font-size="13" font-weight="700">Embeddable Python 3.12 Sidecar (fused_engine)</text>
+            <text x="464" y="60" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="10.5">Pre-compiled .pyc · FUSED_READY &lt; 1.8 s · warmup_complete</text>
+
+            <rect x="464" y="74" width="364" height="54" rx="6" fill="var(--muted)" stroke="var(--border-strong)" stroke-width="1"/>
+            <text x="476" y="93" fill="var(--fg)" font-family="var(--font-sans)" font-size="11.5" font-weight="600">14-Router FastAPI + RFC 9457 ProblemDetails</text>
+            <text x="476" y="110" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="10.5">FuseBaseModel (extra="forbid") · Zero-copy Arrow (&lt; 1.5 ms)</text>
+            <text x="476" y="123" fill="var(--fg-muted)" font-family="var(--font-sans)" font-size="10.5">256-event Last-Event-ID SSE ring buffer</text>
+
+            <rect x="464" y="138" width="176" height="60" rx="6" fill="var(--accent-tint)" stroke="var(--primary-border)" stroke-width="1"/>
+            <text x="475" y="157" fill="var(--primary)" font-family="var(--font-mono)" font-size="10.8" font-weight="600">JobManager (Serial)</text>
+            <text x="475" y="173" fill="var(--fg)" font-family="var(--font-sans)" font-size="10.5">Dedicated worker_cursor</text>
+            <text x="475" y="188" fill="var(--fg-muted)" font-family="var(--font-sans)" font-size="10.2">interrupt() + 2-step resume</text>
+
+            <rect x="652" y="138" width="176" height="60" rx="6" fill="var(--muted)" stroke="var(--border-strong)" stroke-width="1"/>
+            <text x="663" y="157" fill="var(--fg)" font-family="var(--font-mono)" font-size="10.8" font-weight="600">MemoryGovernor</text>
+            <text x="663" y="173" fill="var(--fg)" font-family="var(--font-sans)" font-size="10.5">psutil 0.45 × avail_RAM</text>
+            <text x="663" y="188" fill="var(--fg-muted)" font-family="var(--font-sans)" font-size="10.2">Ephemeral read_cursor UI</text>
+
+            <!-- Dual-Database Split Container -->
+            <rect x="448" y="236" width="396" height="188" rx="8" fill="var(--paper)" stroke="var(--border-strong)" stroke-width="1.4"/>
+            <text x="464" y="262" fill="var(--fg)" font-family="var(--font-sans)" font-size="13" font-weight="700">Dual-Database Workspace Split (.fuse.lock)</text>
+            <text x="464" y="279" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="10.5">Win32 LockFileEx · Defender-retried atomic os.replace()</text>
+
+            <!-- Analytical Plane -->
+            <rect x="464" y="292" width="178" height="118" rx="6" fill="var(--accent-tint)" stroke="var(--primary-border)" stroke-width="1"/>
+            <text x="475" y="311" fill="var(--primary)" font-family="var(--font-mono)" font-size="10.8" font-weight="700">:memory: DuckDB 1.5.6</text>
+            <text x="475" y="328" fill="var(--fg)" font-family="var(--font-sans)" font-size="10.5">Zero persistent DB WAL</text>
+            <text x="475" y="344" fill="var(--fg-muted)" font-family="var(--font-sans)" font-size="10.2">Splink 5.0.0 + splink_udfs</text>
+            <text x="475" y="360" fill="var(--fg-muted)" font-family="var(--font-sans)" font-size="10.2">ZSTD Parquet (122,880 RG)</text>
+            <text x="475" y="376" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="9.8">sources/ · cache/ · pairs/</text>
+            <text x="475" y="394" fill="var(--fg-subtle)" font-family="var(--font-sans)" font-size="10">Spills to &lt;project&gt;/temp/</text>
+
+            <!-- Transactional Plane -->
+            <rect x="650" y="292" width="178" height="118" rx="6" fill="var(--nonmatch-tint)" stroke="var(--nonmatch-border)" stroke-width="1"/>
+            <text x="661" y="311" fill="var(--nonmatch)" font-family="var(--font-mono)" font-size="10.8" font-weight="700">project.sqlite (WAL)</text>
+            <text x="661" y="328" fill="var(--fg)" font-family="var(--font-sans)" font-size="10.5">6-pragma durability suite</text>
+            <text x="661" y="344" fill="var(--fg-muted)" font-family="var(--font-sans)" font-size="10.2">SQLAlchemy 2.0 @retriable</text>
+            <text x="661" y="360" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="9.8">labels_current · models</text>
+            <text x="661" y="376" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="9.8">jobs · checkpoints ·yaml</text>
+            <text x="661" y="394" fill="var(--fg-subtle)" font-family="var(--font-sans)" font-size="10">VACUUM INTO .sqlite.bak</text>
+
+            <!-- Inter-domain Connectors -->
+            <line x1="388" y1="98" x2="444" y2="98" stroke="var(--primary)" stroke-width="1.6" marker-end="url(#arrow-teal)"/>
+            <text x="416" y="90" text-anchor="middle" fill="var(--primary)" font-family="var(--font-mono)" font-size="9.5">spawn</text>
+
+            <line x1="448" y1="152" x2="392" y2="152" stroke="var(--chart-ref)" stroke-width="1.4" marker-end="url(#arrow-muted)"/>
+            <text x="418" y="145" text-anchor="middle" fill="var(--fg-subtle)" font-family="var(--font-mono)" font-size="9.5">READY</text>
+
+            <line x1="202" y1="192" x2="202" y2="212" stroke="var(--chart-ref)" stroke-width="1.4" marker-end="url(#arrow-muted)"/>
+
+            <path d="M 388 298 L 418 298 L 418 118 L 444 118" fill="none" stroke="var(--primary)" stroke-width="1.6" marker-end="url(#arrow-teal)" marker-start="url(#arrow-teal)"/>
+            <text x="418" y="214" text-anchor="middle" fill="var(--primary)" font-family="var(--font-mono)" font-size="9.5">Bearer + SSE</text>
+
+            <line x1="553" y1="212" x2="553" y2="288" stroke="var(--primary)" stroke-width="1.5" marker-end="url(#arrow-teal)"/>
+            <line x1="739" y1="212" x2="739" y2="288" stroke="var(--chart-ref)" stroke-width="1.5" marker-end="url(#arrow-muted)"/>
+          </svg>
+          <figcaption><strong>Figure 1.</strong> Multi-process supervision and dual-database storage split in FUSE <code>v0.1.0</code>. Analytical scans and Splink pipelines execute inside a zero-WAL <code>:memory:</code> DuckDB instance backed by immutable <code>ZSTD</code> Parquet snapshots, while irreplaceable human labels, model lineage, and resumable job checkpoints persist inside a 6-pragma WAL <code>project.sqlite</code> database.</figcaption>
+        </figure>
+
+        <h3>Why splitting storage by data value eliminates WAL stalls</h3>
+        <p>A subtle failure mode in single-engine desktop data tools occurs when a persistent on-disk analytical database file simultaneously serves multi-gigabyte intermediate table materialisations and sub-millisecond interactive UI transactions. Persistent columnar database files write large write-ahead logs during bulk scoring and checkpoint passes; if the process is interrupted mid-flush or competes with concurrent read cursors on Windows NTFS, checkpoint locks stall interactive responsiveness and risk corrupting the single workspace file.</p>
+        <p>FUSE resolves this tension structurally by partitioning workspace state according to <em>recomputability versus human cost</em>:</p>
+        <ul>
+          <li><strong>Rebuildable analytical artifacts (Zero-WAL <code>:memory:</code> DuckDB + Parquet views):</strong> The primary DuckDB connection opens strictly as <code>duckdb.connect(":memory:")</code> with disk spill directed to <code>&lt;project&gt;/temp</code> (wiped cleanly on every project open). Normalized tables (<code>norm_&lt;source&gt;</code>), ISO 8000-8 data profiles (<code>profile_&lt;source&gt;</code>), term-frequency lookups (<code>tf_&lt;col&gt;</code>), blocked slices, scored pair partitions (<code>pairs/&lt;hash16&gt;/scored/v&lt;N&gt;/*.parquet</code>), and cluster assignments (<code>clusters_v&lt;N&gt;.parquet</code>) are written atomically as <code>ZSTD</code> (level 3) Parquet files with <code>ROW_GROUP_SIZE 122880</code> and mounted as zero-copy SQL views in under <code>20 ms</code> upon reopen.</li>
+          <li><strong>Irreplaceable human &amp; lineage state (<code>project.sqlite</code> 6-pragma WAL):</strong> Clerical pair labels, review rounds, model version manifests, resumable chunk checkpoints, and draft pipeline configurations live in SQLite managed via SQLAlchemy 2.0 <code>Mapped[T]</code> units of work wrapped in <code>@tenacity.retry</code> backoff. Every connection checkout enforces a six-pragma durability and anti-tamper suite: <code>journal_mode = WAL</code>, <code>synchronous = FULL</code>, <code>foreign_keys = ON</code>, <code>busy_timeout = 15000</code>, <code>trusted_schema = OFF</code>, and <code>cell_size_check = ON</code>. At the completion of every clerical review round, FUSE executes an online <code>VACUUM INTO 'project.sqlite.bak'</code> snapshot and maintains write-through parity with human-readable <code>project.yaml</code>.</li>
+        </ul>
+
+        <div class="callout-box">
+          <div class="callout-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+            <span>Windows NTFS &amp; Defender atomic replacement resilience</span>
+          </div>
+          <p>Real-time antivirus scanners on Windows workstations frequently hold transient opportunistic locks on newly closed files, causing bare <code>os.replace()</code> calls to raise <code>WinError 5</code> (Access Denied) or <code>WinError 32</code> (Sharing Violation). Every Parquet and JSON artifact write in FUSE streams first to a sibling <code>.tmp</code> file, verifies Parquet footer metadata, and commits via a bounded exponential-backoff retry wrapper, while snapshot paths use 16-character SHA-256 hex prefixes alongside <code>&lt;longPathAware&gt;true&lt;/longPathAware&gt;</code> in the executable manifest.</p>
+        </div>
+      </section>
+
+      <section id="cold-start" class="section-block">
+        <h2>Sub-1.8-second cold boot, memory governance, and cursor isolation</h2>
+        <p>Importing a full scientific Python stack (<code>duckdb</code>, <code>pyarrow</code>, <code>sqlglot</code>, <code>splink</code>, <code>igraph</code>, and 14 FastAPI routers) synchronously on cold start typically incurs <code>3.5 s</code>–<code>6.0 s</code> of module-import latency on device SSDs—causing desktop windows to appear frozen at launch. FUSE achieves a verified <code>&lt; 1.8 s</code> cold-start handshake through three coordinated mechanisms:</p>
+        <ol>
+          <li><strong>Pre-compiled unchecked-hash bytecode:</strong> During portable packaging (<code>tools/build_portable.ps1</code>), all locked wheels are compiled ahead of time via <code>python -m compileall --invalidation-mode unchecked-hash</code> inside the official python.org Windows x64 embeddable runtime, eliminating per-file stat/compile overhead.</li>
+          <li><strong>Deferred background warmup gate (<code>warmup_complete</code>):</strong> <code>__main__.py</code> mounts only <code>/health</code> and lightweight shell metadata immediately, binds an ephemeral loopback port (<code>127.0.0.1:0</code>), and emits <code>FUSED_READY</code> to the Rust supervisor so the UI shell paints immediately. Concurrently, FastAPI's <code>lifespan</code> spawns a background thread to import heavy analytical libraries and register the remaining routers, while <code>warmup_gate_middleware</code> transparently parks any early analytical request on <code>await app.state.warmup_complete.wait()</code>.</li>
+          <li><strong>Lazy frontend chunking (<code>&lt; 300 KB</code> budget):</strong> Stage views, <code>VegaChart</code>, and SQL CodeMirror editors load via <code>React.lazy()</code> boundaries enforced on every commit by <code>tools/check_drift.py</code>.</li>
+        </ol>
+
+        <h3>Adaptive MemoryGovernor and non-blocking job cancellation</h3>
+        <p>Before launching any heavy pipeline job, <code>MemoryGovernor</code> inspects host virtual memory via <code>psutil</code> and configures DuckDB's buffer manager dynamically:</p>
+
+        <div class="math-block">
+          <div class="math-row">
+            <math display="block">
+              <mrow>
+                <msub><mi>M</mi><mtext>DuckDB</mtext></msub>
+                <mo>=</mo>
+                <mo>clamp</mo>
+                <mspace width="-0.15em"/>
+                <mrow>
+                  <mo>(</mo>
+                  <mrow>
+                    <mn>0.45</mn>
+                    <mo>&#x22C5;</mo>
+                    <msub><mi>M</mi><mtext>avail</mtext></msub>
+                    <mo>,</mo>
+                    <mspace width="0.4em"/>
+                    <mn>256</mn><mtext>&#xA0;MB</mtext>
+                    <mo>,</mo>
+                    <mspace width="0.4em"/>
+                    <msub><mi>M</mi><mtext>total</mtext></msub>
+                    <mo>&#x2212;</mo>
+                    <mn>1.5</mn><mtext>&#xA0;GB</mtext>
+                  </mrow>
+                  <mo>)</mo>
+                </mrow>
+              </mrow>
+            </math>
+            <span class="math-tag">(1)</span>
+          </div>
+          <p class="math-caption">Where <math><msub><mi>M</mi><mtext>avail</mtext></msub></math> and <math><msub><mi>M</mi><mtext>total</mtext></msub></math> denote live host physical RAM. When <math><msub><mi>M</mi><mtext>avail</mtext></msub><mo>&lt;</mo><mn>1.0</mn><mtext>&#xA0;GB</mtext></math>, execution threads throttle automatically to <code>1</code>; when <math><msub><mi>M</mi><mtext>avail</mtext></msub><mo>&lt;</mo><mn>600</mn><mtext>&#xA0;MB</mtext></math>, the sidecar broadcasts <code>governor.low_memory</code> over SSE to pause background chart rendering and CSS transitions.</p>
+        </div>
+
+        <p>To prevent analytical jobs from starving UI queries or corrupting session state upon cancellation, <code>JobManager</code> executes serial pipeline tasks on a dedicated <code>worker_cursor = con.cursor()</code> while holding Win32 <code>SetThreadExecutionState(0x80000001)</code> to prevent Windows idle sleep. Interactive table browsing (`POST /api/v1/grid/query`, serialized via zero-copy PyArrow in <code>&lt; 1.5 ms</code> per 1,000-row page) runs on ephemeral per-request <code>read_cursor</code> instances. Calling cancel invokes <code>worker_cursor.interrupt()</code>—aborting only the in-flight analytical query while leaving UI cursors untouched and preserving completed <code>block_slice</code> and <code>score_chunk</code> checkpoints for deterministic resume.</p>
+      </section>
+
+      <section id="threat-model" class="section-block">
+        <h2>Air-gapped security and desktop threat model</h2>
+        <p>FUSE treats the local workstation as a high-sensitivity data enclave where untrusted input datasets (potentially containing adversarial SQL strings, malformed encodings, or spreadsheet macro payloads), local unprivileged background processes, and accidental telemetry leaks are all in-scope threats.</p>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <caption>Table 2. Threat surfaces and defense-in-depth mitigations across the FUSE v0.1.0 stack.</caption>
+            <thead>
+              <tr>
+                <th scope="col">Threat vector</th>
+                <th scope="col">Attack / failure mechanism</th>
+                <th scope="col">Enforced mitigation in FUSE</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Covert network egress &amp; CDN fetches</strong></td>
+                <td>Browser smart-screen probes, remote font/JS fetches, or DuckDB auto-downloading unsigned extensions</td>
+                <td>WebView2 launched with <code>--disable-background-networking --disable-sync</code>; self-hosted variable WOFF2 fonts; DuckDB <code>autoinstall_known_extensions=false</code> &amp; <code>autoload_known_extensions=false</code>; SHA-256 verification in <code>tools/pins.toml</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Localhost cross-origin SSRF</strong></td>
+                <td>Malicious browser tab or local process probing loopback ports to read PII tables or trigger exports</td>
+                <td>Sidecar binds strictly to <code>127.0.0.1:0</code> and requires a <code>256-bit</code> per-session Bearer secret (<code>FUSED_TOKEN</code>) passed via process environment variable (invisible to CLI Task Manager inspection).</td>
+              </tr>
+              <tr>
+                <td><strong>Sandboxed <code>slt.js</code> iframe spoofing</strong></td>
+                <td>Forged <code>window.postMessage</code> payloads injecting synthetic clerical labels when sandboxed origin serializes as <code>"null"</code></td>
+                <td><code>&lt;iframe sandbox="allow-scripts"&gt;</code> embeds a per-ticket <code>128-bit</code> cryptographic <code>nonce</code>; parent frame verifies <code>event.source === iframe.contentWindow</code>, matches <code>nonce</code>, attaches <code>scores_visible</code>, and validates via strict Zod &amp; Pydantic schemas.</td>
+              </tr>
+              <tr>
+                <td><strong>Orphaned sidecar &amp; workspace races</strong></td>
+                <td>Crash of UI shell leaving background <code>python.exe</code> holding decrypted PII in RAM, or dual instances corrupting Parquet caches</td>
+                <td>Safe Rust <code>#![forbid(unsafe_code)]</code> RAII <code>win32job</code> handle with <code>KILL_ON_JOB_CLOSE</code>; <code>tauri-plugin-single-instance</code>; exclusive Win32 <code>LockFileEx</code> on <code>&lt;project&gt;/.fuse.lock</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>SQL injection &amp; Cartesian DoS</strong></td>
+                <td>Crafted column headers or custom blocking predicates causing SQL injection or <math><mi>O</mi><mo>(</mo><msup><mi>N</mi><mn>2</mn></msup><mo>)</mo></math> cross-joins</td>
+                <td><code>sqlglot</code> AST parsing quotes all dynamic identifiers (<code>identify=True</code>), enforces at least one equi-join anchor (<code>l.&lt;expr&gt; = r.&lt;expr&gt;</code>), and blocks truth-cluster explosions exceeding <math><mn>50</mn><mo>&#xD7;</mo><msup><mn>10</mn><mn>6</mn></msup></math> pairs.</td>
+              </tr>
+              <tr>
+                <td><strong>Spreadsheet formula injection</strong></td>
+                <td>Source records starting with <code>=</code>, <code>+</code>, <code>-</code>, <code>@</code>, <code>\t</code>, or <code>\r</code> executing DDE/macros when analysts open exported CSV/XLSX files in Excel</td>
+                <td>OWASP formula-injection sanitization guard enabled on streaming DuckDB CSV/<code>.xlsx</code> exports and clipboard copy; PII-redacted diagnostic support bundles.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="code-panel">
+          <div class="code-panel-header">
+            <span>Production W3C Content Security Policy Level 3 (<code>src-tauri/tauri.conf.json</code>)</span>
+            <div class="code-panel-actions">
+              <button type="button" class="copy-btn" data-copy-target="#csp-policy-code">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                <span>Copy CSP</span>
+              </button>
+            </div>
+          </div>
+          <pre id="csp-policy-code">default-src 'self';
+connect-src 'self' data: blob: ipc: http://ipc.localhost http://127.0.0.1:*;
+frame-src http://127.0.0.1:*;
+img-src 'self' data: blob:;
+style-src 'self' 'unsafe-inline';
+font-src 'self' data:;
+script-src 'self';
+object-src 'none';
+base-uri 'self';
+frame-ancestors 'none';</pre>
+        </div>
+      </section>
+
+      <section id="contributions" class="section-block">
+        <h2>Summary of technical contributions and portal structure</h2>
+        <p>This research portal documents the mathematical foundations, out-of-core algorithms, empirical benchmarks, and cryptographic provenance of FUSE <code>v0.1.0</code> across four companion chapters:</p>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <caption>Table 3. Companion chapters and interactive computational sandboxes in this research portal.</caption>
+            <thead>
+              <tr>
+                <th scope="col">Chapter</th>
+                <th scope="col">Core technical scope</th>
+                <th scope="col">Interactive lab / verification artifact</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><a href="methodology.html"><strong>Statistical Methodology</strong></a></td>
+                <td>Fellegi-Sunter log-odds model, two-stage fast EM + post-hoc TF adjustments, sentinel-hoisted <code>-100</code> null levels, stratified <code>70/20/10</code> active learning, Dirichlet shrinkage (<code>α₀ = 20.0</code>), and <code>200k</code>-pair reservoir flip-rate stopping.</td>
+                <td><strong>Live Fellegi-Sunter &amp; Dirichlet Lab:</strong> Real-time slider sandbox comparing shrunk <math><mover><mi>m</mi><mo>^</mo></mover></math> vs. raw MLE with an interactive diverging waterfall chart.</td>
+              </tr>
+              <tr>
+                <td><a href="systems.html"><strong>Out-of-Core Systems &amp; B³</strong></a></td>
+                <td>1D coarse blocking slices, <code>2M</code>-pair skinny Parquet scoring (<code>&gt; 75%</code> I/O reduction), <code>@distinct_values</code> dictionary normalization, active-node clustering, 500-node <code>igraph</code> hairball gate, and spillable <code>O(N)</code> Extended B-Cubed SQL.</td>
+                <td><strong>Cluster Topology &amp; B³ vs. Pairwise Lab:</strong> Interactive node-link topology comparator exposing quadratic pairwise <math><msub><mi>F</mi><mn>1</mn></msub></math> distortion on over-merged hairballs.</td>
+              </tr>
+              <tr>
+                <td><a href="benchmarks.html"><strong>Benchmark Suite</strong></a></td>
+                <td>Six offline SHA-256-pinned Splink 5 benchmark presets (<code>fake_1000</code>, <code>febrl3</code>, <code>febrl3_link_and_dedupe</code>, <code>febrl4</code>, <code>historical_50k</code>, <code>transactions_origin_destination</code>), round-level oracle simulation, and <code>0.8 s</code> hardware calibration.</td>
+                <td><strong>Benchmark Dataset Explorer:</strong> Filterable catalog with schema inspection, corruption profiles, and ground-truth cardinality guards.</td>
+              </tr>
+              <tr>
+                <td><a href="cite.html"><strong>Cite &amp; Supply Chain</strong></a></td>
+                <td>Scholarly attribution (BibTeX, APA 7th, IEEE, ACM, MLA, <code>CITATION.cff</code>), GitHub OIDC SLSA build provenance verification, CycloneDX v1.6 SBOMs, and third-party license inventory.</td>
+                <td><strong>Multi-Format Citation Studio:</strong> One-click formatted citation switcher, <code>.bib</code> / <code>.cff</code> downloads, and CLI verification recipes.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="quick-cite" class="section-block">
+        <h2>Reference citation</h2>
+        <p>If you use FUSE, its active-learning shrinkage formulation, or its out-of-core Extended B-Cubed implementation in academic or public-sector research, please cite the software artifact below (additional citation styles and SLSA verification instructions are available in <a href="cite.html">Cite &amp; Supply Chain</a>):</p>
+
+        <div class="code-panel">
+          <div class="code-panel-header">
+            <span>BibTeX (<code>agub2026fuse</code>)</span>
+            <div class="code-panel-actions">
+              <button type="button" class="copy-btn btn-primary" data-copy-target="#index-bibtex">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                <span>Copy BibTeX</span>
+              </button>
+              <button type="button" class="download-btn" data-download-target="#index-bibtex" data-download-name="fuse-2026.bib">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+                <span>Download .bib</span>
+              </button>
+            </div>
+          </div>
+          <pre id="index-bibtex">@software{agub2026fuse,
+  author  = {Agub, Reijel C.},
+  title   = {FUSE: Offline Desktop Entity-Resolution Workbench},
+  version = {0.1.0},
+  year    = {2026},
+  license = {GPL-3.0-or-later},
+  url     = {https://github.com/KingSSIBAL/FUSE}
+}</pre>
+        </div>
+      </section>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <p><strong>FUSE Academic Research Portal</strong> · Version <code>0.1.0</code> · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
+      <div class="site-footer-links">
+        <a href="methodology.html">Next: Statistical Methodology</a>
+        <a href="cite.html">Cite FUSE</a>
+        <a href="https://github.com/KingSSIBAL/FUSE">GitHub Repository</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

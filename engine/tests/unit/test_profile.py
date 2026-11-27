@@ -1,0 +1,254 @@
+"""Unit tests for P-08/A-09 fast column profiling, REPEATABLE(seed) sampling, junk detection, and profile cache."""
+
+from __future__ import annotations
+
+import math
+import threading
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+
+import duckdb
+import pytest
+from sqlalchemy import select
+
+from fused_engine.jobs.context import JobContext
+from fused_engine.normalize import MacroCompiler
+from fused_engine.profile import (
+    COMPILED_PATTERNS,
+    ColumnProfile,
+    _try_rows,
+    compute_histogram_buckets,
+    compute_top_frequencies,
+    ensure_profile_table,
+    get_column_profile_cache,
+    get_profile_cache,
+    invalidate_profile_cache,
+    is_float_type,
+    is_numeric_type,
+    is_temporal_type,
+    profile_column_metrics_and_junk,
+    run_profile_job,
+    save_column_profile,
+    suggest_semantic_type,
+)
+from fused_engine.schemas import JunkStats, MacroDefinition, MacroStep
+from fused_engine.storage.models import Job, JobCheckpoint
+from fused_engine.storage.store import ProjectStore
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+    from pathlib import Path
+
+
+@pytest.fixture
+def mem_db() -> Generator[duckdb.DuckDBPyConnection, None, None]:
+    con = duckdb.connect(":memory:")
+    try:
+        yield con
+    finally:
+        con.close()
+
+
+def test_fast_profiling_repeatable_sampling_junk_and_semantic_suggestions(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Verify P-08/A-09 fast profiling, REPEATABLE(seed) sampling determinism, junk detection, and semantic suggestions."""
+    assert is_numeric_type("BIGINT")
+    assert is_float_type("DOUBLE")
+    assert is_temporal_type("TIMESTAMP")
+    assert not is_numeric_type("VARCHAR")
+
+    mem_db.execute(
+        "CREATE TABLE td (c VARCHAR); INSERT INTO td VALUES ('London'),('London'),('London'),('Paris'),('Paris'),('Tokyo'); "
+        "CREATE TABLE tnum (v DOUBLE); INSERT INTO tnum SELECT (i % 50)::DOUBLE FROM range(1000) t(i); "
+        "CREATE TABLE tcomb (name VARCHAR); INSERT INTO tcomb VALUES (' Alice '),('Bob'),('n/a'),(chr(1)||'C'),(NULL);"
+    )
+    fr = compute_top_frequencies(mem_db, "td", "c", limit=2, total_rows=6, seed=42)
+    assert [(f.value, f.count) for f in fr] == [("London", 3), ("Paris", 2)]
+
+    b_s1 = compute_histogram_buckets(mem_db, "tnum", "v", dtype="DOUBLE", num_bins=5, total_rows=200_000, seed=123)
+    b_s2 = compute_histogram_buckets(mem_db, "tnum", "v", dtype="DOUBLE", num_bins=5, total_rows=200_000, seed=123)
+    assert [(b.bucket_index, b.count) for b in b_s1] == [(b.bucket_index, b.count) for b in b_s2]
+
+    metrics, junk = profile_column_metrics_and_junk(mem_db, "tcomb", "name", dtype="VARCHAR", total_rows=5)
+    assert (metrics.total_count, metrics.null_count, metrics.distinct_count) == (5, 1, 4)
+    assert junk.total_junk_count >= 3
+    assert junk.control_char_count >= 1
+
+    u7 = "018f3a3e-48a1-7b00-84cf-61ad359b38a0"
+    assert COMPILED_PATTERNS["uuid"].match(u7)
+    sug = suggest_semantic_type("record_uuid", "VARCHAR", sample_values=[u7])
+    assert sug.suggested_type == "uuid"
+    assert sug.recommended_normalizations == ["trim", "lower"]
+    hi_junk = JunkStats(total_junk_count=80, junk_percentage=80.0)
+    assert suggest_semantic_type("email", "VARCHAR", sample_values=["a@b.com"], junk_stats=hi_junk).confidence < suggest_semantic_type("email", "VARCHAR", sample_values=["a@b.com"]).confidence
+
+
+def test_profile_cache_date_iso_distinct_and_repeatable_job(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Verify profile cache schema resilience, date_iso @distinct_values NULL preservation, and repeatable sample_size profile job."""
+    ensure_profile_table(mem_db, "ts")
+    cp = ColumnProfile("a", "VARCHAR", 10, 0, 0.0, 5, "a", "z", 2.0, [], [], JunkStats(), None, None, datetime.now(UTC))
+    save_column_profile(mem_db, "ts", cp)
+    mem_db.execute('ALTER TABLE "profile_ts" ADD COLUMN extra_col VARCHAR')
+    assert get_column_profile_cache(mem_db, "ts", "a") is not None
+    assert invalidate_profile_cache(mem_db, "ts")
+    assert get_profile_cache(mem_db, "ts") is None
+
+    assert mem_db.execute(f"SELECT {MacroCompiler._compile_step('date_iso', repr('03/15/2024'))[0]}").fetchone() == ("2024-03-15",)
+    mem_db.execute("CREATE TABLE src_dv AS SELECT 1 AS __row, '03/15/2024' AS dt UNION ALL SELECT 2, NULL")
+    m_dv = MacroDefinition(id="mdv", name="D", input_column="dt", output_column="dt_iso", steps=[MacroStep(type="date_iso")])
+    sql_dv = MacroCompiler.compile_table_materialization_sql("dv", [m_dv], ["__row", "dt"], distinct_ratios={"dt": 0.1})
+    assert "__dict_" in sql_dv
+    mem_db.execute(sql_dv)
+    assert mem_db.execute("SELECT dt_iso FROM norm_dv ORDER BY __row").fetchall() == [("2024-03-15",), (None,)]
+
+    with ProjectStore(":memory:", in_memory=True) as pst:
+        pst.initialize_layout("ProfSample")
+        pcon = pst.get_duckdb_connection()
+        pcon.execute("CREATE VIEW src_big AS SELECT i AS id, 'v_' || (i % 17) AS val FROM range(250) t(i)")
+        with pst.get_sqlite_session() as s:
+            s.add_all([Job(id="jp1", kind="profile", status="running"), Job(id="jp2", kind="profile", status="running")])
+            s.commit()
+        run_profile_job(JobContext("jp1", "profile", {"source_name": "big", "sample_size": 100}, pst, threading.Event()))
+        p1 = get_column_profile_cache(pcon, "big", "val")
+        invalidate_profile_cache(pcon, "big")
+        run_profile_job(JobContext("jp2", "profile", {"source_name": "big", "sample_size": 100}, pst, threading.Event()))
+        p2 = get_column_profile_cache(pcon, "big", "val")
+        assert p1 is not None
+        assert p2 is not None
+        assert p1.total_count == 100
+        assert [(f.value, f.count) for f in p1.top_frequencies] == [(f.value, f.count) for f in p2.top_frequencies]
+
+
+def test_profile_persist_error_propagates_and_extreme_double_histogram(tmp_path: Path) -> None:
+    """Verify run_profile_job propagates cache Parquet write errors and extreme DOUBLE histograms avoid overflow."""
+    con_hist = duckdb.connect(":memory:")
+    try:
+        con_hist.execute("CREATE TABLE textreme (v DOUBLE); INSERT INTO textreme VALUES (-1e308), (-5e307), (0.0), (5e307), (1e308);")
+        buckets = compute_histogram_buckets(con_hist, "textreme", "v", dtype="DOUBLE", num_bins=10, total_rows=5)
+        assert len(buckets) == 10
+        assert sum(b.count for b in buckets) == 5
+        assert all(isinstance(b.bucket_min, float) and math.isfinite(b.bucket_min) and isinstance(b.bucket_max, float) and math.isfinite(b.bucket_max) for b in buckets)
+    finally:
+        con_hist.close()
+
+    with ProjectStore(tmp_path / "p_prof_err") as st:
+        st.initialize_layout("Prof Persist Err")
+        pcon = st.get_duckdb_connection()
+        pcon.execute("CREATE VIEW src_err AS SELECT 1 AS id, 'Alice' AS name")
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_perr", kind="profile", status="running"))
+            s.commit()
+        with patch.object(st, "write_parquet_atomic", side_effect=OSError("disk full")), pytest.raises(OSError, match="disk full"):
+            run_profile_job(JobContext("j_perr", "profile", {"source_name": "err"}, st, threading.Event()))
+        with st.get_sqlite_session() as s:
+            cache_cps = s.scalars(select(JobCheckpoint).where(JobCheckpoint.job_id == "j_perr", JobCheckpoint.step == "cache")).all()
+            assert cache_cps == []
+
+
+def test_ensure_profile_table_healthy_and_stale_view_reprofiling(mem_db: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify ensure_profile_table migrates healthy hydrated VIEWs preserving rows and drops missing/corrupt/old-schema VIEWs cleanly."""
+    ensure_profile_table(mem_db, "seed")
+    cp_a = ColumnProfile("a", "VARCHAR", 5, 0, 0.0, 3, "a", "z", 1.5, [], [], JunkStats(), "categorical", 0.75, datetime.now(UTC))
+    cp_b = ColumnProfile("b", "BIGINT", 5, 1, 20.0, 4, "1", "9", None, [], [], JunkStats(), "numeric", 0.85, datetime.now(UTC))
+    save_column_profile(mem_db, "seed", cp_a)
+    good_pq = tmp_path / "good_prof.parquet"
+    old_pq = tmp_path / "old_prof.parquet"
+    corrupt_pq = tmp_path / "corrupt_prof.parquet"
+    missing_pq = tmp_path / "missing_prof.parquet"
+    mem_db.execute(f"COPY profile_seed TO '{good_pq.as_posix()}' (FORMAT PARQUET)")
+    mem_db.execute(f"COPY (SELECT 'a' AS column_name) TO '{old_pq.as_posix()}' (FORMAT PARQUET)")
+    corrupt_pq.write_bytes(good_pq.read_bytes())
+    missing_pq.write_bytes(good_pq.read_bytes())
+
+    mem_db.execute(f"CREATE VIEW profile_healthy AS SELECT * FROM read_parquet('{good_pq.as_posix()}')")
+    mem_db.execute(f"CREATE VIEW profile_missing AS SELECT * FROM read_parquet('{missing_pq.as_posix()}')")
+    mem_db.execute(f"CREATE VIEW profile_corrupt AS SELECT * FROM read_parquet('{corrupt_pq.as_posix()}')")
+    mem_db.execute(f"CREATE VIEW profile_old AS SELECT * FROM read_parquet('{old_pq.as_posix()}')")
+    corrupt_pq.write_bytes(b"not-a-parquet-file")
+    missing_pq.unlink()
+
+    save_column_profile(mem_db, "healthy", cp_b)
+    for broken in ("missing", "corrupt", "old"):
+        save_column_profile(mem_db, broken, cp_b)
+
+    assert get_column_profile_cache(mem_db, "healthy", "a") is not None
+    assert get_column_profile_cache(mem_db, "healthy", "b") is not None
+    for src in ("healthy", "missing", "corrupt", "old"):
+        t_row = mem_db.execute("SELECT table_type FROM information_schema.tables WHERE table_name = ?", [f"profile_{src}"]).fetchone()
+        assert t_row == ("BASE TABLE",)
+        assert get_column_profile_cache(mem_db, src, "b") is not None
+
+
+def test_run_profile_job_shared_100k_sample_and_all_null_no_rescan() -> None:
+    """Verify run_profile_job shares one 100k temp sample across freq/hist on >100k rows and passes cur=None on 100%-NULL columns."""
+    with ProjectStore(":memory:", in_memory=True) as pst:
+        pst.initialize_layout("Prof120k")
+        pcon = pst.get_duckdb_connection()
+        pcon.execute("CREATE VIEW src_huge AS SELECT i AS id, 'cat_a' AS cat, NULL::VARCHAR AS empty_col FROM range(120000) t(i)")
+        with pst.get_sqlite_session() as s:
+            s.add(Job(id="jp_huge", kind="profile", status="running"))
+            s.commit()
+
+        with (
+            patch("fused_engine.profile.compute_top_frequencies", wraps=compute_top_frequencies) as spy_freq,
+            patch("fused_engine.profile.compute_histogram_buckets", wraps=compute_histogram_buckets) as spy_hist,
+            patch("fused_engine.profile.suggest_semantic_type", wraps=suggest_semantic_type) as spy_sug,
+        ):
+            run_profile_job(JobContext("jp_huge", "profile", {"source_name": "huge"}, pst, threading.Event()))
+
+        assert all(c.args[1] == "_fuse_prof_smp_huge" and c.kwargs.get("sample_rows") == 100_000 for c in spy_freq.call_args_list)
+        assert all(c.args[1] == "_fuse_prof_smp_huge" and c.kwargs.get("sample_rows") == 100_000 for c in spy_hist.call_args_list)
+        sug_by_col = {c.args[0]: c.kwargs.get("cur") for c in spy_sug.call_args_list}
+        assert sug_by_col["empty_col"] is None
+        assert sug_by_col["cat"] is not None
+        assert pcon.execute("SELECT 1 FROM information_schema.tables WHERE table_name = '_fuse_prof_smp_huge'").fetchone() is None
+        cp_cat = get_column_profile_cache(pcon, "huge", "cat")
+        cp_id = get_column_profile_cache(pcon, "huge", "id")
+        assert cp_cat is not None
+        assert cp_cat.total_count == 120_000
+        assert cp_cat.top_frequencies[0].count == 120_000
+        assert cp_id is not None
+        assert sum(b.count for b in cp_id.histogram_buckets) == 120_000
+
+
+def test_run_profile_job_batches_metrics_and_samples_placeholder_breakdown() -> None:
+    """Verify run_profile_job batches metrics/junk into one scan over prof_tbl and falls back per-column on batch expression failure."""
+    with ProjectStore(":memory:", in_memory=True) as pst:
+        pst.initialize_layout("ProfBatch")
+        pcon = pst.get_duckdb_connection()
+        pcon.execute("CREATE VIEW src_batch AS SELECT i AS id, CASE WHEN i % 2 = 0 THEN 'n/a' WHEN i % 5 = 0 THEN 'null' ELSE 'active' END AS status, CASE WHEN i % 3 = 0 THEN 'na' ELSE 'ok' END AS note FROM range(120000) t(i)")
+        with pst.get_sqlite_session() as s:
+            s.add_all([Job(id="jb1", kind="profile", status="running"), Job(id="jb2", kind="profile", status="running")])
+            s.commit()
+
+        with patch("fused_engine.profile._try_rows", wraps=_try_rows) as spy_rows, patch("fused_engine.profile.profile_column_metrics_and_junk", wraps=profile_column_metrics_and_junk) as spy_single:
+            run_profile_job(JobContext("jb1", "profile", {"source_name": "batch"}, pst, threading.Event()))
+
+        full_scans = [c.args[1] for c in spy_rows.call_args_list if '"src_batch"' in c.args[1]]
+        bd_queries = [c.args[1] for c in spy_rows.call_args_list if "GROUP BY 1 ORDER BY c DESC LIMIT 10" in c.args[1]]
+        assert len(full_scans) == 1
+        assert spy_single.call_count == 0
+        assert len(bd_queries) == 2
+        assert all('"_fuse_prof_smp_batch"' in q for q in bd_queries)
+        cp_status = get_column_profile_cache(pcon, "batch", "status")
+        assert cp_status is not None
+        assert cp_status.junk_stats is not None
+        assert cp_status.junk_stats.placeholder_count == 72_000
+        assert set(cp_status.junk_stats.placeholder_breakdown) == {"n/a", "null"}
+
+        invalidate_profile_cache(pcon, "batch")
+
+        def _fail_batch_once(cur: duckdb.DuckDBPyConnection, sql: str) -> list[object]:
+            if '"src_batch"' in sql and sql.count("count(DISTINCT ") > 1:
+                return []
+            return _try_rows(cur, sql)
+
+        with patch("fused_engine.profile._try_rows", side_effect=_fail_batch_once), patch("fused_engine.profile.profile_column_metrics_and_junk", wraps=profile_column_metrics_and_junk) as spy_fallback:
+            run_profile_job(JobContext("jb2", "profile", {"source_name": "batch"}, pst, threading.Event()))
+
+        assert spy_fallback.call_count == 3
+        assert all(c.kwargs.get("breakdown_table") == "_fuse_prof_smp_batch" and c.kwargs.get("breakdown_sample_rows") == 100_000 for c in spy_fallback.call_args_list)
+        cp_fb = get_column_profile_cache(pcon, "batch", "status")
+        assert cp_fb is not None
+        assert cp_fb.junk_stats is not None
+        assert cp_fb.junk_stats.placeholder_count == 72_000

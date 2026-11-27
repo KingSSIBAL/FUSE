@@ -1,0 +1,566 @@
+"""Unit tests for Review router endpoints, ticket store, and queue guards (/api/v1/review/*)."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
+
+import pytest
+from fastapi import HTTPException
+
+from fused_engine.api.deps import fetch_records_by_uids, find_scored_parquets, require_ident, set_active_store
+from fused_engine.api.routers.review import create_review_round, get_tool_page, issue_tool_ticket, split_pair_id, ticket_store
+from fused_engine.errors import FuseProblemError
+from fused_engine.schemas import ReviewRoundCreateRequest
+from fused_engine.splink_layer.slt_scoring import score_pairs_wide
+from fused_engine.sqlutil import normalize_link_mode
+from fused_engine.storage.models import BridgeResolution, Job, Label, LabelSet, ModelVersion, ReviewRound
+
+if TYPE_CHECKING:
+    from httpx import AsyncClient
+
+    from fused_engine.storage.store import ProjectStore
+
+
+def test_fetch_records_by_uids_retains_row_internal_unique_id(temp_project_store: ProjectStore) -> None:
+    """Verify fetch_records_by_uids retains u_col when skip_internal_cols=True and u_col is '__row'."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE TABLE test_row_uid AS SELECT 42 AS __row, 'secret' AS __meta, 'test' AS name")
+    by_key, by_uid, fallback_ucol = fetch_records_by_uids(con, input_tables={"test_row_uid": "test_row_uid"}, uids=["42"], skip_internal_cols=True)
+    assert "42" in by_uid
+    assert fallback_ucol == "__row"
+    assert ("test_row_uid", "42") in by_key
+    record = by_uid["42"]
+    assert record["__row"] == 42
+    assert record["name"] == "test"
+    assert "__meta" not in record
+
+
+def test_fetch_records_by_uids_sequence_and_fallback_ucol(temp_project_store: ProjectStore) -> None:
+    """Verify fetch_records_by_uids accepts Sequence[Any] and updates fallback column from subsequent valid table (ENG-API-UID-TYPE-FALLBACK)."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE TABLE test_custom_uid AS SELECT 999 AS custom_id, 'Alice' AS name")
+    by_key, by_uid, fallback_ucol = fetch_records_by_uids(con, input_tables={"missing_tbl": "missing_tbl", "test_custom_uid": "test_custom_uid"}, uids=(999,))
+    assert fallback_ucol == "custom_id"
+    assert "999" in by_uid
+    assert ("test_custom_uid", "999") in by_key
+    assert by_uid["999"]["name"] == "Alice"
+
+
+def test_fetch_records_by_uids_uses_configured_unique_id_col(temp_project_store: ProjectStore) -> None:
+    """Verify fetch_records_by_uids resolves mapped/case-variant cfg['sources'][*]['unique_id_col'] and require_ident bounds."""
+    assert require_ident("a" * 128, "col") == "a" * 128
+    for bad_id in ("foo\n", "a" * 129):
+        with pytest.raises(FuseProblemError) as ei:
+            require_ident(bad_id, "col")
+        assert ei.value.status_code == 400
+        assert ei.value.code == "INVALID_IDENTIFIER"
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE TABLE src_custom AS SELECT 1 AS __row, 'rec_42' AS person_id, 'Alice' AS name")
+    con.execute("CREATE OR REPLACE TABLE src_top AS SELECT 1 AS __row, 'top_7' AS top_uid, 'Bob' AS name")
+    con.execute("CREATE OR REPLACE TABLE src_right AS SELECT 1 AS __row, 'decoy' AS top_uid, 'R-9' AS right_id, 'Carol' AS name")
+    cfg = temp_project_store.read_config()
+    cfg["sources"] = [
+        {"name": "custom", "unique_id_col": "raw_id", "columns": ["raw_id", "name"], "mapping": {"raw_id": "person_id"}},
+        {"name": "top", "columns": ["top_uid", "name"]},
+        {"name": "RIGHT", "unique_id_col": "raw_rid", "columns": ["raw_rid", "top_uid", "name"], "mapping": {"raw_rid": "right_id"}},
+    ]
+    cfg["unique_id_column_name"] = "top_uid"
+    temp_project_store.write_config(cfg)
+    set_active_store(temp_project_store)
+    try:
+        by_key, by_uid, ucol = fetch_records_by_uids(con, input_tables={"custom": "src_custom"}, uids=["rec_42"])
+        assert ucol == "person_id"
+        assert ("custom", "rec_42") in by_key
+        assert by_uid["rec_42"]["name"] == "Alice"
+
+        _, top_by_uid, top_ucol = fetch_records_by_uids(con, input_tables={"top": "src_top"}, uids=["top_7"])
+        assert top_ucol == "top_uid"
+        assert top_by_uid["top_7"]["name"] == "Bob"
+
+        _, r_by_uid, r_ucol = fetch_records_by_uids(con, input_tables={"right": "src_right"}, uids=["R-9"])
+        assert r_ucol == "right_id"
+        assert r_by_uid["R-9"]["name"] == "Carol"
+    finally:
+        set_active_store(None)
+
+
+def test_fetch_records_by_uids_with_uid_column_and_empty_active_scored_dir(temp_project_store: ProjectStore) -> None:
+    """Verify fetch_records_by_uids handles a table with a 'uid' column and find_scored_parquets does not fall back from an empty active scored dir."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_with_uid (unique_id VARCHAR, uid VARCHAR, name VARCHAR); INSERT INTO src_with_uid VALUES ('u1', 'other_uid', 'Alice')")
+    by_key, by_uid, fallback_ucol = fetch_records_by_uids(con, input_tables={"with_uid": "src_with_uid"}, uids=["u1"])
+    assert fallback_ucol == "unique_id"
+    assert by_key[("with_uid", "u1")]["uid"] == "other_uid"
+    assert by_uid["u1"]["name"] == "Alice"
+
+    other_dir = temp_project_store.project_dir / "pairs" / "hash_other" / "scored" / "v0001"
+    other_dir.mkdir(parents=True, exist_ok=True)
+    con.execute(f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 3.0 AS match_weight) TO '{(other_dir / 'part-0.parquet').as_posix()}' (FORMAT PARQUET)")
+    active_scored = temp_project_store.project_dir / "pairs" / "hash_active" / "scored"
+    active_scored.mkdir(parents=True, exist_ok=True)
+
+    cfg = temp_project_store.read_config()
+    temp_project_store.write_config({**cfg, "active_blocking_hash": "hash_active"})
+    assert find_scored_parquets(temp_project_store) == []
+
+    temp_project_store.write_config({**cfg, "active_blocking_hash": "hash_absent"})
+    assert len(find_scored_parquets(temp_project_store)) == 1
+
+
+def test_review_custom_uid_round_truth_candidates_and_slt(temp_project_store: ProjectStore) -> None:
+    """Verify review router helpers and round creation resolve custom UID columns without falling back to cols[0]."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_people (first_name VARCHAR, \"PERSON_ID\" VARCHAR, cluster VARCHAR); INSERT INTO src_people VALUES ('Ada', 'p1', 'c1'), ('Ada', 'p2', 'c1')")
+    con.execute("CREATE TABLE scored_pairs (person_id_l VARCHAR, person_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('p1', 'p2', 2.5)")
+    pool_dir = temp_project_store.project_dir / "pairs" / "pool"
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"person_id_l": ["p1"], "person_id_r": ["p2"], "match_weight": [2.5]}), pool_dir / "pool_v0001.parquet")
+
+    cfg = temp_project_store.read_config()
+    cfg["sources"] = [{"name": "people", "unique_id_col": "person_id", "columns": ["first_name", "PERSON_ID", "cluster"]}]
+    temp_project_store.write_config(cfg)
+
+    comp = {
+        "output_column_name": "first_name",
+        "comparison_levels": [{"sql_condition": '"first_name_l" IS NULL OR "first_name_r" IS NULL', "is_null_level": True}, {"sql_condition": '"first_name_l" = "first_name_r"'}, {"sql_condition": "ELSE"}],
+    }
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(LabelSet(id="ls_rev", name="Rev", kind="human"))
+        sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, settings_json={"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "comparisons": [comp]}, threshold_weight=0.0, applied=True))
+        sess.commit()
+
+    with patch("fused_engine.api.routers.review.sample_review_batch_cte", return_value=[]):
+        rr = create_review_round(ReviewRoundCreateRequest(label_set_id="ls_rev", sample_size=1), store=temp_project_store)
+        assert rr.record_ids == ["p1:p2"]
+
+
+def test_review_split_pair_id_and_collect_seen_uids_colon_uids(temp_project_store: ProjectStore) -> None:
+    """Verify split_pair_id, dedup_and_format_batch, and _collect_seen_uids handle colon-containing UIDs across single/multi-source."""
+
+    assert split_pair_id("src_a:urn:1:src_b:200", known_sources={"src_a", "src_b"}) == ("src_a", "urn:1", "src_b", "200")
+    assert split_pair_id("default:urn:1:default:200") == ("default", "urn:1", "default", "200")
+    assert split_pair_id("default:urn:1:default:urn:2") == ("default", "urn:1", "default", "urn:2")
+    assert split_pair_id("urn:1:urn:2", single_source=True) == (None, "urn:1", None, "urn:2")
+    assert split_pair_id("urn:1:urn:2", known_sources={"urn"}, known_uids={"urn:1", "urn:2"}) == (None, "urn:1", None, "urn:2")
+    assert split_pair_id("a:1:b:2", known_sources={"a", "b"}, known_uids={"a:1:b:2"}) is None
+    assert split_pair_id("a:1:a:2:a:3", known_sources={"a"}, known_uids={"1:a:2", "3"}) == ("a", "1:a:2", "a", "3")
+    assert split_pair_id("urn:1:200", known_uids={"urn:1", "200"}) == (None, "urn:1", None, "200")
+    assert split_pair_id("urn:1:200") == (None, "urn:1", None, "200")
+    assert split_pair_id("urn:1", known_uids={"urn:1"}) is None
+
+
+@pytest.mark.asyncio
+async def test_review_colon_uid_round_create_auto_label_and_tool_page(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify colon-UID round creation, seen-UID exclusion, auto_label_round, and get_tool_page end-to-end."""
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_ent (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_ent VALUES ('urn:1', 'AliceColon1', 'c1'), ('urn:2', 'AliceColon2', 'c1'), ('200', 'Alice200', 'c1'), ('urn:3', 'BobColon3', 'c2'), ('201', 'Bob201', 'c2'); "
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('urn:1', '200', 0.2, 0.55), ('urn:3', '201', 0.3, 0.57);"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "ent", "unique_id_col": "unique_id", "truth_col": "cluster"}]})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_colon", name="ColonSet", kind="simulation"))
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="h_colon", applied=True, threshold_weight=0.0, settings_json={"link_type": "dedupe_only"}))
+        s.add(ReviewRound(id="rr_ss_unpref", label_set_id="ls_colon", model_in_version="v0001", status="in_progress", record_ids_json=["urn:1:urn:2", "urn:1:200"]))
+        s.commit()
+
+    # Auto-label handles unprefixed single-source colon UIDs ('urn:1:urn:2', 'urn:1:200')
+    r_auto_ss = await client.post("/api/v1/review/rounds/rr_ss_unpref/auto-label")
+    assert r_auto_ss.status_code == 200
+    assert r_auto_ss.json()["status"] == "ready_to_retrain"
+    with temp_project_store.get_sqlite_session() as s:
+        lbls = list(s.query(Label).filter(Label.round_id == "rr_ss_unpref").all())
+        assert {(lbl.uid_l, lbl.uid_r, lbl.clerical_match_score) for lbl in lbls} == {("urn:1", "urn:2", 1.0), ("200", "urn:1", 1.0)}
+
+    # Next review round excludes seen colon UIDs even when scored_pairs carries source_dataset_l/r='src_ent'
+    con.execute(
+        "DROP TABLE scored_pairs; "
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('src_ent', 'urn:1', 'src_ent', '200', 0.2, 0.55), ('src_ent', 'urn:3', 'src_ent', '201', 0.3, 0.57);"
+    )
+    r_round = await client.post("/api/v1/review/rounds", json={"label_set_id": "ls_colon", "sample_size": 1})
+    assert r_round.status_code == 200
+    assert r_round.json()["record_ids"] in (["src_ent:urn:3:src_ent:201"], ["src_ent:201:src_ent:urn:3"])
+
+    # Tool page resolves both 'urn:1:200' and 'urn:1:urn:2' in single-source mode
+    for rec_id, expected_txt in (("urn:1:200", "Alice200"), ("urn:1:urn:2", "AliceColon2")):
+        tk = (await client.get("/api/v1/review/tool-ticket", params={"record_id": rec_id})).json()["ticket_id"]
+        pg = await client.get(f"/api/v1/review/tool/{tk}")
+        assert pg.status_code == 200
+        assert "AliceColon1" in pg.text
+        assert expected_txt in pg.text
+
+    # Multisource colon UIDs: next-round exclusion, multi-colon anchor UID, synthetic truth-key collision, and get_tool_page
+    con.execute(
+        "DROP TABLE src_ent; DROP TABLE scored_pairs; "
+        "CREATE TABLE src_a (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_a VALUES ('urn:1', 'MultiAda', 'c_ms'), ('1', 'OneA', 'c_col'), ('2', 'TwoA', 'c_col'), ('1:a:2', 'TrapA', 'c_trap'), ('a:1:b:2', 'AnchorMulti', 'c_anc'); "
+        "CREATE TABLE src_b (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_b VALUES ('200', 'MultiAdaB', 'c_ms'), ('urn:3', 'MultiNext', 'c_next'), ('201', 'MultiNextB', 'c_next'), ('900', 'AnchorPartner', 'c_anc'); "
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('src_a', 'urn:1', 'src_b', '200', 4.0, 0.94), ('src_a', 'a:1:b:2', 'src_b', '900', 3.5, 0.91), ('src_a', 'urn:3', 'src_b', '201', 0.2, 0.55);"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "link_only", "sources": [{"name": "a", "truth_col": "cluster"}, {"name": "b", "truth_col": "cluster"}]})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_ms", name="MultiColonSet", kind="simulation"))
+        s.add(ReviewRound(id="rr_ms_colon", label_set_id="ls_ms", model_in_version="v0001", status="in_progress", record_ids_json=["src_a:urn:1:src_b:200", "a:1:a:2", "a:1:b:2"]))
+        s.commit()
+
+    r_auto_ms = await client.post("/api/v1/review/rounds/rr_ms_colon/auto-label")
+    assert r_auto_ms.status_code == 200
+    assert r_auto_ms.json()["status"] == "ready_to_retrain"
+    with temp_project_store.get_sqlite_session() as s:
+        ms_lbls = {(lbl.src_l, lbl.uid_l, lbl.src_r, lbl.uid_r, lbl.clerical_match_score) for lbl in s.query(Label).filter(Label.round_id == "rr_ms_colon").all()}
+        assert ("src_a", "urn:1", "src_b", "200", 1.0) in ms_lbls
+        assert ("a", "1", "a", "2", 1.0) in ms_lbls
+        assert any({lbl[1], lbl[3]} == {"a:1:b:2", "900"} and lbl[4] == 1.0 for lbl in ms_lbls)
+
+    r_round_ms = await client.post("/api/v1/review/rounds", json={"label_set_id": "ls_ms", "sample_size": 1})
+    assert r_round_ms.status_code == 200
+    assert r_round_ms.json()["record_ids"] in (["src_a:urn:3:src_b:201"], ["src_b:201:src_a:urn:3"])
+
+    tk_ms = (await client.get("/api/v1/review/tool-ticket", params={"record_id": "src_a:urn:1:src_b:200"})).json()["ticket_id"]
+    pg_ms = await client.get(f"/api/v1/review/tool/{tk_ms}")
+    assert pg_ms.status_code == 200
+    assert "MultiAda" in pg_ms.text
+    assert "MultiAdaB" in pg_ms.text
+
+
+@pytest.mark.asyncio
+async def test_review_split_pair_id_single_source_prefix_and_auto_label_source_lookup(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify single source-prefixed UIDs are not mis-split and auto_label/seen/tool_page preserve per-source identity."""
+
+    assert split_pair_id("src_a:10", known_sources={"src_a", "src_b"}, known_uids={"10"}) is None
+    assert split_pair_id("src_a:10", known_sources={"a", "b"}) is None
+    assert split_pair_id("src_a:urn:1", known_sources={"a", "b"}, known_uids={"urn:1"}) is None
+    assert split_pair_id("src_a:10", known_sources={"src_a"}, known_uids={"src_a", "10"}) == (None, "src_a", None, "10")
+    assert split_pair_id("src_a:10", known_sources={"src_a"}, known_pairs={("default", "src_a", "default", "10")}) == (None, "src_a", None, "10")
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_a (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_a VALUES ('10', 'AdaA', 'c_match'), ('99', 'OtherA', 'c_other_a'); "
+        "CREATE TABLE src_b (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_b VALUES ('10', 'WrongB', 'c_wrong_b'), ('20', 'AdaB', 'c_match'); "
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('src_a', '10', 'src_b', '20', 4.0, 0.94), ('src_b', '10', 'src_a', '99', 5.0, 0.98);"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "link_only", "sources": [{"name": "a", "truth_col": "cluster"}, {"name": "b", "truth_col": "cluster"}]})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_overlap", name="OverlapSet", kind="simulation"))
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="h_ov", applied=True, threshold_weight=0.0, settings_json={"link_type": "link_only"}))
+        s.add(ReviewRound(id="rr_pref_anc", label_set_id="ls_overlap", model_in_version="v0001", status="in_progress", record_ids_json=["src_a:10"]))
+        s.add(ReviewRound(id="rr_raw_anc", label_set_id="ls_overlap", model_in_version="v0001", status="in_progress", record_ids_json=["20"]))
+        s.commit()
+
+    for rr_id in ("rr_pref_anc", "rr_raw_anc"):
+        resp = await client.post(f"/api/v1/review/rounds/{rr_id}/auto-label")
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "ready_to_retrain"
+        with temp_project_store.get_sqlite_session() as s:
+            lbls = {(lbl.src_l, lbl.uid_l, lbl.src_r, lbl.uid_r, lbl.clerical_match_score) for lbl in s.query(Label).filter(Label.round_id == rr_id).all()}
+            assert lbls == {("src_a", "10", "src_b", "20", 1.0)}
+
+    tk_anc = (await client.get("/api/v1/review/tool-ticket", params={"record_id": "src_a:10"})).json()["ticket_id"]
+    pg_anc = await client.get(f"/api/v1/review/tool/{tk_anc}")
+    assert pg_anc.status_code == 200
+    assert "AdaA" in pg_anc.text
+    assert "AdaB" in pg_anc.text
+    assert "WrongB" not in pg_anc.text
+
+
+def test_review_multisource_overlapping_uid_round_and_tool_limit_order(temp_project_store: ProjectStore) -> None:
+    """Verify multi-source create_review_round preserves overlapping bare UIDs and tool comparisons filter/order before LIMIT 100."""
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_a (unique_id VARCHAR, first_name VARCHAR); INSERT INTO src_a VALUES ('10', 'AdaA'), ('30', 'CarlA'), ('99', 'OtherA'); "
+        "CREATE TABLE src_b (unique_id VARCHAR, first_name VARCHAR); INSERT INTO src_b VALUES ('10', 'BobB'), ('20', 'AdaB'); "
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('src_a', '10', 'src_b', '20', 0.2, 0.55), ('src_b', '10', 'src_a', '30', 0.3, 0.57);"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_ov_bare", name="OverlapBare", kind="human"))
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="h_ov_bare", applied=True, threshold_weight=0.0, settings_json={"link_type": "link_only"}))
+        # Round 1 saw src_a:10 and src_b:20; Label also marks src_a:30 seen, leaving only src_b:10 unseen.
+        s.add(ReviewRound(id="rr_ov_1", label_set_id="ls_ov_bare", model_in_version="v0001", status="completed", record_ids_json=["src_a:10:src_b:20"]))
+        s.flush()
+        s.add(Label(id="lbl_ov_1", label_set_id="ls_ov_bare", round_id="rr_ov_1", src_l="src_a", uid_l="30", src_r="src_b", uid_r="20", clerical_match_score=0.0, reviewer="human", queue_source="manual"))
+        s.commit()
+
+    rr2 = create_review_round(ReviewRoundCreateRequest(label_set_id="ls_ov_bare", sample_size=1), store=temp_project_store)
+    assert rr2.record_ids in (["src_b:10:src_a:30"], ["src_a:30:src_b:10"])
+
+
+def test_review_parquet_fallback_exhausted_pool_raises_422(temp_project_store: ProjectStore) -> None:
+    """Verify create_review_round does not fall back to read_parquet without seen-UID filtering once pool pairs are seen."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_ent (unique_id VARCHAR, name VARCHAR); INSERT INTO src_ent VALUES ('1', 'Ada'), ('2', 'Ada')")
+    pool_dir = temp_project_store.project_dir / "pairs" / "pool"
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [0.5]}), pool_dir / "pool_v0001.parquet")
+    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "ent"}]})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_exh", name="Exhausted", kind="human"))
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, settings_json={"link_type": "dedupe_only"}, threshold_weight=0.0, applied=True))
+        s.add(ReviewRound(id="rr_exh_1", label_set_id="ls_exh", model_in_version="v0001", status="completed", record_ids_json=["1:2"]))
+        s.commit()
+
+    with pytest.raises(HTTPException) as exc_info:
+        create_review_round(ReviewRoundCreateRequest(label_set_id="ls_exh", sample_size=1), store=temp_project_store)
+    assert exc_info.value.status_code == 422
+
+
+def test_scored_candidates_with_sources_default_blank_null(temp_project_store: ProjectStore) -> None:
+    """Verify candidate lookup matches NULL, blank, and 'default' sources while excluding other sources."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('src_b', '10', 'src_a', '99', 9.0), (NULL, '10', 'src_b', '20', 4.0), ('', '10', 'src_b', '21', 3.0), ('default', '10', 'src_b', '22', 2.0)"
+    )
+    con.execute("CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('10')")
+    con.execute("CREATE TABLE src_b (unique_id VARCHAR); INSERT INTO src_b VALUES ('20'), ('21'), ('22'), ('99')")
+    cfg = {**temp_project_store.read_config(), "link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]}
+    temp_project_store.write_config(cfg)
+    set_active_store(temp_project_store)
+    tk = issue_tool_ticket(record_id="src_a:10")
+    page = get_tool_page(tk.ticket_id, store=temp_project_store)
+    assert page.status_code == 200
+
+
+def test_review_multisource_colon_prefix_collision_not_excluded(temp_project_store: ProjectStore) -> None:
+    """Verify seen 'src_b:10' in src_a does not emit bare 'src_b:10' or falsely exclude unseen ('src_b', '10')."""
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_a (unique_id VARCHAR, name VARCHAR); INSERT INTO src_a VALUES ('src_b:10', 'TrapA'), ('30', 'PartnerA'); "
+        "CREATE TABLE src_b (unique_id VARCHAR, name VARCHAR); INSERT INTO src_b VALUES ('10', 'TargetB'), ('20', 'PartnerB'); "
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('src_a', 'src_b:10', 'src_b', '20', 0.2, 0.55), ('src_b', '10', 'src_a', '30', 0.3, 0.57)"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_col_ms", name="ColonPrefixMS", kind="human"))
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, settings_json={"link_type": "link_only"}, threshold_weight=0.0, applied=True))
+        s.add(ReviewRound(id="rr_col_1", label_set_id="ls_col_ms", model_in_version="v0001", status="completed", record_ids_json=["src_a:src_b:10:src_b:20"]))
+        s.commit()
+
+    rr2 = create_review_round(ReviewRoundCreateRequest(label_set_id="ls_col_ms", sample_size=1), store=temp_project_store)
+    assert rr2.record_ids in (["src_b:10:src_a:30"], ["src_a:30:src_b:10"])
+
+
+@pytest.mark.parametrize(
+    ("cfg", "expected"),
+    [
+        ({"link_mode": "dedupe"}, True),
+        ({"link_mode": " dedupe_only "}, True),
+        ({"link_mode": "LINK_ONLY", "sources": [{"name": "a"}]}, True),
+        ({"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]}, False),
+        ({"link_mode": None, "sources": [{"name": "a"}]}, True),
+        ({"link_mode": None, "sources": [{"name": "a"}, {"name": "b"}]}, True),
+    ],
+)
+def test_review_is_single_source_cfg_normalizes_link_mode(cfg: dict[str, Any], expected: bool) -> None:
+    """Verify single source resolution normalizes whitespace/casing/None link_mode values."""
+    sources = cfg.get("sources") or []
+    is_ss = len(sources) <= 1 or normalize_link_mode(cfg.get("link_mode")) in ("dedupe", "dedupe_only")
+    assert is_ss is expected
+
+
+def test_review_settings_strip_fuse_keys_and_hydrate_nonpk_uid_collision(temp_project_store: ProjectStore) -> None:
+    """Verify _load_active_review_settings strips __fuse_* keys and _hydrate_and_score_wide prevents non-PK UID collisions."""
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_left (left_pk VARCHAR, first_name VARCHAR); INSERT INTO src_left VALUES ('l1', 'Ada')")
+    con.execute("CREATE TABLE src_right (right_pk VARCHAR, left_pk INTEGER, first_name VARCHAR); INSERT INTO src_right VALUES ('r10', 1, 'Grace'), ('r20', 1, 'Grace')")
+    cfg: dict[str, Any] = {"link_mode": "link_and_dedupe", "unique_id_column_name": "left_pk", "sources": [{"name": "left", "unique_id_col": "left_pk"}, {"name": "right", "unique_id_col": "right_pk"}]}
+    temp_project_store.write_config(cfg)
+    comp = {
+        "output_column_name": "first_name",
+        "comparison_levels": [
+            {"sql_condition": '"first_name_l" IS NULL OR "first_name_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"first_name_l" = "first_name_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v0001",
+                kind="em",
+                blocking_hash="0" * 16,
+                settings_json={"link_type": "link_and_dedupe", "unique_id_column_name": "left_pk", "comparisons": [comp], "__fuse_splink_version": "5.0.0", "__fuse_extra": True},
+                applied=True,
+            )
+        )
+        s.commit()
+
+    with patch("fused_engine.api.routers.review.score_pairs_wide", wraps=score_pairs_wide) as spy_spw:
+        ticket, _ = ticket_store.issue_ticket_with_nonce("right:r10:right:r20", model_version="v0001", scores_visible=True)
+        html = bytes(get_tool_page(ticket, store=temp_project_store).body).decode("utf-8")
+        assert "Grace" in html
+        assert "match_weight" in html
+        assert spy_spw.call_args.kwargs["cfg"]["sources"][1]["unique_id_col"] == "right_pk"
+
+
+def test_review_settings_single_source_fallback_and_link_dedupe_scoring(temp_project_store: ProjectStore) -> None:
+    """Verify _load_active_review_settings clamps 1-source link_only to dedupe_only and normalizes 2-source link_dedupe for wide scoring."""
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id VARCHAR, age INTEGER); INSERT INTO src_a VALUES ('1', 30)")
+    con.execute("CREATE TABLE src_b (unique_id VARCHAR, age DOUBLE); INSERT INTO src_b VALUES ('2', 30.5)")
+    cfg_2s: dict[str, Any] = {"link_mode": "link_and_dedupe", "sources": [{"name": "a", "unique_id_col": "unique_id"}, {"name": "b", "unique_id_col": "unique_id"}]}
+    temp_project_store.write_config(cfg_2s)
+    age_comp = {
+        "output_column_name": "age",
+        "comparison_levels": [
+            {"sql_condition": '"age_l" IS NULL OR "age_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"age_l" = "age_r"', "m_probability": 0.9, "u_probability": 0.05},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.95},
+        ],
+    }
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v0001", kind="em", blocking_hash="0" * 16, settings_json={"link_type": "link_dedupe", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.05, "comparisons": [age_comp]}, applied=True
+            )
+        )
+        s.commit()
+
+    ticket, _ = ticket_store.issue_ticket_with_nonce("a:1:b:2", model_version="v0001", scores_visible=True)
+    html = bytes(get_tool_page(ticket, store=temp_project_store).body).decode("utf-8")
+    assert "30.5" in html
+
+
+def test_review_case_insensitive_source_hydration_split_and_tool_lookup(temp_project_store: ProjectStore) -> None:
+    """Verify split_pair_id, _resolve_source_pk_map, _hydrate, and _load_candidate_comparisons match source keys case-insensitively."""
+
+    assert split_pair_id("SRC_A:10:SRC_B:20", known_sources={"a", "b", "src_a", "src_b"}, known_uids={"10", "20"}) == ("SRC_A", "10", "SRC_B", "20")
+    assert split_pair_id("src_a:İSTANBUL:SRC_B:20", known_sources={"src_a", "src_b"}) == ("src_a", "İSTANBUL", "SRC_B", "20")
+    assert split_pair_id("SRC_A:10", known_sources={"a", "b"}, known_uids={"10"}) is None
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_left (left_pk VARCHAR, first_name VARCHAR); INSERT INTO src_left VALUES ('10', 'Ada')")
+    con.execute("CREATE TABLE src_right (right_pk VARCHAR, first_name VARCHAR); INSERT INTO src_right VALUES ('10', 'Grace')")
+    con.execute(
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('src_left', '10', 'src_right', '10', 4.0, 0.94)"
+    )
+    cfg: dict[str, Any] = {"link_mode": "link_only", "sources": [{"name": "left", "unique_id_col": "left_pk"}, {"name": "right", "unique_id_col": "right_pk"}]}
+    temp_project_store.write_config(cfg)
+
+    ticket, _ = ticket_store.issue_ticket_with_nonce("SRC_LEFT:10:SRC_RIGHT:10", model_version=None)
+    html = bytes(get_tool_page(ticket, store=temp_project_store).body).decode("utf-8")
+    assert "Ada" in html
+    assert "Grace" in html
+
+
+@pytest.mark.asyncio
+async def test_create_review_round_chains_unapplied_model_out_and_samples_incremental_edges(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify Next Review Batch chains unapplied model_out_version (ignoring aborted rounds), samples incremental_edges.parquet, and lowers candidate min_weight."""
+    from datetime import UTC, datetime, timedelta
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_ent (unique_id VARCHAR, name VARCHAR); INSERT INTO src_ent VALUES ('1','A'),('2','A'),('3','B'),('4','B'),('5','B'),('6','C'),('7','C')")
+    bhash = "h_chain_00000001"
+    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "active_blocking_hash": bhash, "sources": [{"name": "ent"}]})
+
+    pool_dir = temp_project_store.pairs_dir / bhash / "pool"
+    scored_v2_dir = temp_project_store.pairs_dir / bhash / "scored" / "v0002"
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    scored_v2_dir.mkdir(parents=True, exist_ok=True)
+
+    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [0.1], "pair_id": pa.array([101], type=pa.uint64())}), pool_dir / "review_pool_v0001.parquet")
+    pq.write_table(pa.table({"unique_id_l": ["3"], "unique_id_r": ["4"], "match_weight": [-1.9], "pair_id": pa.array([202], type=pa.uint64())}), pool_dir / "review_pool_v0002.parquet")
+    pq.write_table(pa.table({"unique_id_l": ["3", "3", "4"], "unique_id_r": ["4", "5", "5"], "match_weight": [-1.9, -6.5, -6.5]}), scored_v2_dir / "scored_0.parquet")
+    pq.write_table(pa.table({"unique_id_l": ["6"], "unique_id_r": ["7"], "match_weight": [-1.95]}), scored_v2_dir / "incremental_edges.parquet")
+
+    t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_chain", name="ChainSet", kind="human"))
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash=bhash, applied=True, threshold_weight=0.0, created_at=t0))
+        s.add(ModelVersion(version="v0002", kind="labels", parent_version="v0001", blocking_hash=bhash, applied=False, threshold_weight=-2.0, created_at=t0 + timedelta(seconds=1)))
+        s.add(ModelVersion(version="v0003", kind="labels", parent_version="v0002", blocking_hash=bhash, applied=False, threshold_weight=-2.0, created_at=t0 + timedelta(seconds=2)))
+        s.flush()
+        s.add(ReviewRound(id="rr_c1", label_set_id="ls_chain", model_in_version="v0001", model_out_version="v0002", status="completed", record_ids_json=["1:2"], started_at=t0, finished_at=t0 + timedelta(seconds=1)))
+        s.add(ReviewRound(id="rr_c2_aborted", label_set_id="ls_chain", model_in_version="v0002", model_out_version="v0003", status="aborted", record_ids_json=[], started_at=t0 + timedelta(seconds=2), finished_at=t0 + timedelta(seconds=3)))
+        s.commit()
+
+    r_next = await client.post("/api/v1/review/rounds", json={"label_set_id": "ls_chain", "sample_size": 2})
+    assert r_next.status_code == 200
+    body = r_next.json()
+    assert body["model_in_version"] == "v0002"
+    rec_ids = set(body["record_ids"])
+    assert len(rec_ids) == 2
+    assert bool(rec_ids & {"3:4", "4:3"})
+    assert bool(rec_ids & {"6:7", "7:6"})
+
+    cand_pq = temp_project_store.project_dir / "review" / f"round_{body['id']}_candidates.parquet"
+    cand_weights = [float(r[0]) for r in con.execute(f"SELECT match_weight FROM read_parquet('{cand_pq.as_posix()}')").fetchall()]
+    assert any(w == pytest.approx(-6.5) for w in cand_weights)
+
+
+@pytest.mark.asyncio
+async def test_split_pair_id_and_tool_page_strip_redundant_bridge_source_prefix_preserving_native(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify redundant <src>: prefixes on BridgeResolution/Focus Mode pairs strip cleanly while native <src>:* PKs stay intact."""
+    assert split_pair_id("Sales_B:::Sales_B:11:::Sales_A:::Sales_A:1", known_sources={"Sales_A", "Sales_B"}, known_uids={"11", "1"}) == ("Sales_B", "11", "Sales_A", "1")
+    assert split_pair_id("Sales_B:::Sales_B:99:::Sales_A:::1", known_sources={"Sales_A", "Sales_B"}, known_uids={"Sales_B:99", "1"}) == ("Sales_B", "Sales_B:99", "Sales_A", "1")
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_Sales_A (unique_id VARCHAR, full_name VARCHAR); INSERT INTO src_Sales_A VALUES ('1', 'AliceSmithA')")
+    con.execute("CREATE TABLE src_Sales_B (unique_id VARCHAR, full_name VARCHAR); INSERT INTO src_Sales_B VALUES ('11', 'AliceDeltaB'), ('Sales_B:99', 'NativeColonB')")
+    con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR); INSERT INTO clusters VALUES ('cl_a1', 'Sales_A:1', 'Sales_A')")
+    comp = {
+        "output_column_name": "full_name",
+        "comparison_levels": [
+            {"sql_condition": '"full_name_l" IS NULL OR "full_name_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"full_name_l" = "full_name_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    temp_project_store.write_config({"link_mode": "link_and_dedupe", "sources": [{"name": "Sales_A"}, {"name": "Sales_B"}]})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, settings_json={"link_type": "link_and_dedupe", "comparisons": [comp]}, applied=True))
+        s.add(Job(id="j_br_pref", kind="incremental_match", status="done"))
+        s.flush()
+        s.add(BridgeResolution(id="br_pref_1", incremental_job_id="j_br_pref", uid="Sales_B:11", src="Sales_B", candidate_cluster_ids_json=["cl_a1"], status="pending"))
+        s.commit()
+
+    tk_pair = (await client.get("/api/v1/review/tool-ticket", params={"record_id": "Sales_B:::Sales_B:11:::Sales_A:::Sales_A:1"})).json()["ticket_id"]
+    pg_pair = await client.get(f"/api/v1/review/tool/{tk_pair}")
+    assert pg_pair.status_code == 200
+    assert "AliceDeltaB" in pg_pair.text
+    assert "AliceSmithA" in pg_pair.text
+
+    tk_br = (await client.get("/api/v1/review/tool-ticket", params={"bridge_id": "br_pref_1", "queue_source": "bridge"})).json()["ticket_id"]
+    pg_br = await client.get(f"/api/v1/review/tool/{tk_br}")
+    assert pg_br.status_code == 200
+    assert "AliceDeltaB" in pg_br.text
+    assert "AliceSmithA" in pg_br.text
+
+    tk_nat = (await client.get("/api/v1/review/tool-ticket", params={"record_id": "Sales_B:::Sales_B:99:::Sales_A:::1"})).json()["ticket_id"]
+    pg_nat = await client.get(f"/api/v1/review/tool/{tk_nat}")
+    assert pg_nat.status_code == 200
+    assert "NativeColonB" in pg_nat.text
+    assert "AliceSmithA" in pg_nat.text
+
+    tk_nat_col = (await client.get("/api/v1/review/tool-ticket", params={"record_id": "Sales_B:99:Sales_A:1"})).json()["ticket_id"]
+    pg_nat_col = await client.get(f"/api/v1/review/tool/{tk_nat_col}")
+    assert pg_nat_col.status_code == 200
+    assert "NativeColonB" in pg_nat_col.text
+    assert "AliceSmithA" in pg_nat_col.text

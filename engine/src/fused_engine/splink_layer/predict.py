@@ -1,0 +1,254 @@
+"""Splink Layer Linker Factory, Prediction & Pool Scoring Adapters (V4, P-03, P-04, P-16, A-07)."""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import uuid
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, cast
+
+import duckdb
+import pyarrow.parquet as pq
+from splink import DuckDBAPI, SettingsCreator
+from splink import Linker as Linker
+
+from fused_engine.sqlutil import copy_parquet_atomic, escape_identifier, project_select_sql, sql_str
+
+from . import _compat as _c
+from .settings import compile_settings
+
+type _Con = duckdb.DuckDBPyConnection
+type _P = Path | str
+type _Chk = tuple[int, int] | None
+
+
+def create_splink_linker(con: _Con, input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str, settings: SettingsCreator | dict[str, Any], temp_dir: _P | None = None, **kw: Any) -> Linker:  # noqa: C901  # ponytail: split when next touched
+    if temp_dir is not None:
+        Path(temp_dir).resolve().mkdir(parents=True, exist_ok=True)
+    db_api = DuckDBAPI(connection=getattr(con, "_raw", con))
+    if isinstance(input_tables, str):
+        tmap: dict[str, Any] = {input_tables: input_tables}
+    elif isinstance(input_tables, Mapping):
+        tmap = dict(input_tables)
+    elif isinstance(input_tables, Sequence):
+        seq: Sequence[Any] = input_tables
+        tmap = {str(t if isinstance(t, str) else getattr(t, "alias", f"__input_{i}")): t for i, t in enumerate(seq)}
+    else:
+        raise TypeError(f"Unsupported input_tables type: {type(input_tables)}")
+    if not tmap:
+        raise ValueError("input_tables must not be empty")
+    tok = uuid.uuid4().hex[:8]
+    sdfs: list[_c.SplinkDataFrame] = []
+    for i, (alias, ref) in enumerate(tmap.items()):
+        tn = f"__splink__input_table_{i}_{tok}"
+        if isinstance(ref, str):
+            rel = None
+            for cand in (ref, f"src_{ref[5:]}") if ref.startswith("norm_") else (ref,):
+                with contextlib.suppress(Exception):
+                    rel = con.table(cand)
+                    break
+            if rel is None:
+                raise ValueError(f"Input table '{ref}' (alias '{alias}') missing")
+            sdf = db_api.register(rel, table_name=tn)
+        elif isinstance(ref, duckdb.DuckDBPyRelation):
+            sdf = db_api.register(ref, table_name=tn)
+        else:
+            raise TypeError(f"Unsupported table reference type for alias '{alias}': {type(ref)}")
+        sdf.templated_name = sdf.dataset_display_name = alias
+        sdfs.append(sdf)
+    cfg: SettingsCreator | dict[str, Any] = settings
+    if isinstance(settings, dict):
+        clean_settings = {k: v for k, v in settings.items() if not str(k).startswith("__fuse_")}
+        cfg = clean_settings
+        with contextlib.suppress(Exception):
+            cfg = compile_settings(clean_settings)
+    ll, vs = kw.get("log_level", logging.WARNING), bool(kw.get("validate_settings", True))
+    lnk = Linker(sdfs[0] if len(sdfs) == 1 else sdfs, settings=cfg, log_level=ll, validate_settings=vs)
+    if not isinstance(getattr(lnk, "_tf_tables_dict", None), dict):
+        cast("Any", lnk)._tf_tables_dict = {}
+    return lnk
+
+
+def _check_pq_path(output_path: _P) -> Path:
+    if not str(output_path).endswith(".parquet"):
+        raise ValueError(f"output_path must end with '.parquet', got '{output_path}'")
+    return Path(output_path).resolve()
+
+
+def compute_blocked_pairs_for_chunk(linker: Linker, left_chunk: _Chk, right_chunk: _Chk, output_path: _P, **kw: Any) -> Path:
+    del kw
+    tgt = _check_pq_path(output_path)
+    for nm, chk in (("left_chunk", left_chunk), ("right_chunk", right_chunk)):
+        if chk is not None and (chk[1] < 1 or chk[0] < 1 or chk[0] > chk[1]):
+            raise ValueError(f"Invalid {nm} bounds: {chk}")
+    if (con := _c.get_linker_duckdb_con(linker)) is None:
+        raise ValueError("Linker db_api does not have an active DuckDB connection")
+    bdf: _c.SplinkDataFrame | None = None
+    try:
+        bdf = linker.inference.compute_blocked_pairs_for_predict_chunk(left_chunk=left_chunk, right_chunk=right_chunk)
+        copy_parquet_atomic(con, project_select_sql(con, bdf.physical_name), tgt)
+    finally:
+        _c.drop_sdfs(bdf)
+    return tgt
+
+
+def score_blocked_pairs_chunk(linker: Linker, blocked_pairs_path: _P, output_path: _P, **kw: Any) -> Path:
+    tgt = _check_pq_path(output_path)
+    if not (inp := Path(blocked_pairs_path).resolve()).is_file():
+        raise FileNotFoundError(f"Blocked pairs file does not exist: '{inp}'")
+    if (con := _c.get_linker_duckdb_con(linker)) is None:
+        raise ValueError("Linker db_api does not have an active DuckDB connection")
+    rm = bool(kw.get("retain_matching_columns", False))
+    ri = bool(kw.get("retain_intermediate_calculation_columns", False))
+    raw_tmw = kw.get("threshold_match_weight", -8.0)
+    tmw = None if raw_tmw is None else float(raw_tmw)
+    sdf: _c.SplinkDataFrame | None = None
+    scored: _c.SplinkDataFrame | None = None
+    try:
+        g1 = _c.override_retain_columns(linker, retain_matching=rm, retain_intermediate=ri)
+        with g1, _c.prior_only_prediction_guard(linker):
+            api = cast("Any", linker)._db_api
+            sdf = cast("_c.SplinkDataFrame", api.register(con.read_parquet(str(inp)), table_name=f"__splink__in_{uuid.uuid4().hex[:8]}"))
+            linker.table_management.register_blocked_pairs_for_predict(sdf)
+            scored = linker.inference.predict(threshold_match_weight=tmw, warning_mode="never")
+        copy_parquet_atomic(con, project_select_sql(con, scored.physical_name), tgt)
+    finally:
+        _c.drop_sdfs(scored)
+        _c.drop_sdfs(sdf, force=True, evict_linker=linker)
+    return tgt
+
+
+def _pool_rel(con: _Con, src: Any) -> duckdb.DuckDBPyRelation:
+    if isinstance(src, _c.SplinkDataFrame):
+        return src.as_duckdbpyrelation()
+    if isinstance(src, duckdb.DuckDBPyRelation):
+        return src
+    is_pq = isinstance(src, Path) or (isinstance(src, str) and (src.endswith(".parquet") or Path(src).is_file()))
+    if is_pq:
+        if not (p := Path(src)).is_file():
+            raise FileNotFoundError(f"Pool pairs file does not exist: '{p}'")
+        return con.read_parquet(str(p.resolve()))
+    if isinstance(src, str):
+        try:
+            return con.table(src)
+        except Exception as exc:
+            raise ValueError(f"Table '{src}' not found in DuckDB catalog: {exc}") from exc
+    raise TypeError(f"Unsupported pool_pairs_table type: {type(src)}")
+
+
+def _pool_settings_cols(linker: Linker) -> tuple[str, str]:
+    so = getattr(linker, "_settings_obj", None)
+    cis = getattr(so, "column_info_settings", None)
+    uc = str(getattr(cis, "unique_id_column_name", None) or getattr(so, "unique_id_column_name", None) or "unique_id")
+    sc = str(getattr(cis, "source_dataset_column_name", None) or getattr(cis, "_source_dataset_column_name", None) or getattr(so, "source_dataset_column_name", None) or "source_dataset")
+    return uc, sc
+
+
+def _jk_expr(cols: Sequence[str], side: str, multi: bool, uc: str = "unique_id", sc: str = "source_dataset") -> str:
+    cset = set(cols)
+    sd = next((c for c in (f"{sc}_{side}", f"source_dataset_{side}") if c in cset), None)
+    uid = next((c for c in (f"{uc}_{side}", f"unique_id_{side}") if c in cset), None)
+    jk = f"join_key_{side}"
+    if multi and sd is not None and uid is not None:
+        return f"concat(CAST({escape_identifier(sd)} AS VARCHAR), '-__-', CAST({escape_identifier(uid)} AS VARCHAR)) AS {jk}"
+    if jk in cset:
+        return escape_identifier(jk)
+    if uid is not None:
+        return f"{escape_identifier(uid)} AS {jk}"
+    raise ValueError(f"pool_pairs_table schema must contain '{jk}' or '{uc}_{side}' column")
+
+
+def score_pool_pairs(linker: Linker, pool_pairs_table: Any, output_path: _P, **kw: Any) -> Path:
+    tgt = _check_pq_path(output_path)
+    if (con := _c.get_linker_duckdb_con(linker)) is None:
+        raise ValueError("Linker db_api does not have an active DuckDB connection")
+    uc, sc_cfg = _pool_settings_cols(linker)
+    rel = _pool_rel(con, pool_pairs_table)
+    cols, multi = rel.columns, len(getattr(linker, "_input_tables_dict", None) or {}) > 1
+    mk = "COALESCE(CAST(match_key AS VARCHAR), '0')" if "match_key" in cols else "'0'"
+    proj = f"{mk} AS match_key, {_jk_expr(cols, 'l', multi, uc, sc_cfg)}, {_jk_expr(cols, 'r', multi, uc, sc_cfg)}"
+    adapted = rel.project(proj)
+    sdf: _c.SplinkDataFrame | None = None
+    scored: _c.SplinkDataFrame | None = None
+    try:
+        g1 = _c.override_retain_columns(linker, retain_matching=False, retain_intermediate=False)
+        with g1, _c.prior_only_prediction_guard(linker):
+            sdf = cast("_c.SplinkDataFrame", cast("Any", linker)._db_api.register(adapted, table_name=f"__splink__in_{uuid.uuid4().hex[:8]}"))
+            linker.table_management.register_blocked_pairs_for_predict(sdf)
+            tmw = kw.get("threshold_match_weight")
+            scored = linker.inference.predict(threshold_match_weight=tmw, warning_mode="never")
+        sc = list(con.table(scored.physical_name).columns)
+        ul = escape_identifier(next((c for c in (f"{uc}_l", "unique_id_l", "join_key_l") if c in sc), "join_key_l"))
+        ur = escape_identifier(next((c for c in (f"{uc}_r", "unique_id_r", "join_key_r") if c in sc), "join_key_r"))
+        sl_col = next((c for c in (f"{sc_cfg}_l", "source_dataset_l") if c in sc), None)
+        sr_col = next((c for c in (f"{sc_cfg}_r", "source_dataset_r") if c in sc), None)
+        sl_e = f"COALESCE(CAST({escape_identifier(sl_col)} AS VARCHAR), 'default')" if sl_col else "'default'"
+        sr_e = f"COALESCE(CAST({escape_identifier(sr_col)} AS VARCHAR), 'default')" if sr_col else "'default'"
+        items = [escape_identifier(c) for c in sc if c != "pair_id"]
+        for u_name, u_expr in (("unique_id_l", ul), ("unique_id_r", ur)):
+            if u_name not in sc:
+                items.append(f"{u_expr} AS {escape_identifier(u_name)}")
+        for s, src_c in (("source_dataset_l", sl_col), ("source_dataset_r", sr_col)):
+            if s not in sc:
+                val_e = f"COALESCE(CAST({escape_identifier(src_c)} AS VARCHAR), 'default')" if src_c else "'default'"
+                items.append(f"{val_e} AS {escape_identifier(s)}")
+        pid = f"hash({sl_e}, CAST({ul} AS VARCHAR), {sr_e}, CAST({ur} AS VARCHAR))::UBIGINT AS pair_id"
+        sel, pt = ", ".join([*items, pid]), escape_identifier(scored.physical_name)
+        copy_parquet_atomic(con, f"SELECT {sel} FROM {pt} ORDER BY {ul}, {ur}", tgt)
+    finally:
+        _c.drop_sdfs(scored)
+        _c.drop_sdfs(sdf, force=True, evict_linker=linker)
+    return tgt
+
+
+def _resolve_flip_id_col(cols: Sequence[str], side: str) -> str:
+    cset, other = set(cols), ("r" if side == "l" else "l")
+    for cand in (f"unique_id_{side}", f"join_key_{side}", f"id_{side}", f"uid_{side}"):
+        if cand in cset:
+            return cand
+    sfx = f"_{side}"
+    for c in cols:
+        if c.endswith(sfx) and (base := c[:-2]) != "source_dataset" and f"{base}_{other}" in cset and base.lower().endswith(("_id", "id")):
+            return c
+    for c in cols:
+        if c.endswith(sfx) and (base := c[:-2]) != "source_dataset" and f"{base}_{other}" in cset and not c.startswith(("tf_", "gamma_", "bf_", "mw_")):
+            return c
+    return f"join_key_{side}"
+
+
+def compute_pool_flip_rate(con: _Con, pool_prev_path: _P, pool_curr_path: _P, threshold_weight: float = 0.0, prev_threshold_weight: float | None = None) -> tuple[int, float]:
+    pp = Path(pool_prev_path).resolve()
+    cp = Path(pool_curr_path).resolve()
+    if not pp.is_file() or not cp.is_file():
+        return 0, 0.0
+    pc_list = list(pq.read_schema(pp).names)
+    cc_list = list(pq.read_schema(cp).names)
+    pc = set(pc_list)
+    cc = set(cc_list)
+    if "pair_id" in pc and "pair_id" in cc:
+        jc = 'p."pair_id" = c."pair_id"'
+    else:
+        ulp = escape_identifier(_resolve_flip_id_col(pc_list, "l"))
+        urp = escape_identifier(_resolve_flip_id_col(pc_list, "r"))
+        ulc = escape_identifier(_resolve_flip_id_col(cc_list, "l"))
+        urc = escape_identifier(_resolve_flip_id_col(cc_list, "r"))
+        jc = f"CAST(p.{ulp} AS VARCHAR) = CAST(c.{ulc} AS VARCHAR) AND CAST(p.{urp} AS VARCHAR) = CAST(c.{urc} AS VARCHAR)"
+        for s in ("source_dataset_l", "source_dataset_r"):
+            if s in pc and s in cc:
+                se = escape_identifier(s)
+                jc += f" AND p.{se} = c.{se}"
+    ctw = float(threshold_weight)
+    ptw = ctw if prev_threshold_weight is None else float(prev_threshold_weight)
+    ps = sql_str(pp.as_posix())
+    cs = sql_str(cp.as_posix())
+    q = (
+        'SELECT COUNT(*), COALESCE(SUM(CASE WHEN (p."match_weight" >= '
+        f'{ptw} AND c."match_weight" < {ctw}) OR (p."match_weight" < {ptw} AND c."match_weight" >= {ctw}) '
+        f"THEN 1 ELSE 0 END), 0) FROM read_parquet({ps}) p JOIN read_parquet({cs}) c ON {jc}"
+    )
+    if not (row := con.execute(q).fetchone()) or not row[0]:
+        return 0, 0.0
+    flips = int(row[1] or 0)
+    return flips, float(flips) / float(int(row[0]))

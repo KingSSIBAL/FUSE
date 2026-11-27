@@ -1,0 +1,57 @@
+[package]
+name = "fuse-desktop"
+version = "0.1.0"
+description = "FUSE Desktop Shell: Tauri 2 Process Lifecycle & Windows Job Object Supervisor"
+authors = ["Reijel C. Agub"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/KingSSIBAL/FUSE"
+edition = "2021"
+publish = false
+
+[lib]
+name = "fuse_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+# Win32 ComCtl32 v6 manifest (resource.lib) is linked via rustc-link-arg-bins and rustc-link-arg-tests.
+test = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+# Enable custom-protocol by default so `cargo build --release` always embeds `../dist` instead of pointing to `devUrl` (http://localhost:5173)
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+dirs = "7"
+time = { version = "0.3", default-features = false, features = [] }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-window-state = "2"
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rand = "0.8"
+hex = "0.4"
+thiserror = "2"
+wait-timeout = "0.2"
+ureq = { version = "3", default-features = false, features = ["json"] }
+tracing-appender = "0.2"
+specta = { version = "=2.0.0-rc.26", features = ["derive", "function"] }
+specta-typescript = "0.0.13"
+tauri-specta = { version = "=2.0.0-rc.26", features = ["derive", "typescript"] }
+
+[target.'cfg(windows)'.dependencies]
+win32job = "2"
+
+[dev-dependencies]
+proptest = "1.6"
+tauri = { version = "2", features = ["test"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"

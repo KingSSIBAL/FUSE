@@ -1,0 +1,28 @@
+{
+  "name": "fused-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "FUSE: Local-first record linkage and entity resolution desktop engine",
+  "author": "Reijel C. Agub",
+  "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KingSSIBAL/FUSE.git"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @fused/desktop dev",
+    "build": "pnpm --filter @fused/desktop build",
+    "lint": "pnpm --filter @fused/desktop lint",
+    "typecheck": "pnpm --filter @fused/desktop typecheck",
+    "test": "pnpm --filter @fused/desktop test",
+    "generate-client": "powershell -ExecutionPolicy Bypass -File ./scripts/generate_client.ps1",
+    "ci": "uv run --directory engine just --justfile ../Justfile check",
+    "ci:fast": "uv run --directory engine just --justfile ../Justfile fast",
+    "install-hooks": "powershell -ExecutionPolicy Bypass -File ./scripts/install_hooks.ps1"
+  },
+  "packageManager": "pnpm@12.4.1",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
+  }
+}

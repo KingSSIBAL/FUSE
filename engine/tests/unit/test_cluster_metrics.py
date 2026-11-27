@@ -1,0 +1,542 @@
+"""Unit tests for cluster metrics: P-12 50M truth cap, P-06/A-06 Hairball Gate, S-02 Extended B-Cubed, and graph metrics."""
+
+from __future__ import annotations
+
+import contextlib
+import threading
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
+
+import duckdb
+import pytest
+
+from fused_engine import sqlutil
+from fused_engine.api.routers import dashboard
+from fused_engine.cluster import runner
+from fused_engine.jobs.context import JobContext
+from fused_engine.splink_layer import _compat as _c
+from fused_engine.splink_layer import cluster as splink_cluster
+from fused_engine.splink_layer.training import compute_splink_pairwise_truth_space
+from fused_engine.storage.models import Job, ModelVersion
+from fused_engine.storage.store import ProjectStore
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def test_p12_50m_truth_explosion_guard_and_null_truth_regressions() -> None:
+    """Verify P-12 50M-pair truth placeholder explosion guard and NULL/placeholder truth exclusion in benchmark errors."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            'CREATE TABLE "gt" (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); '
+            "INSERT INTO \"gt\" VALUES ('a','1','c1'),('b','1','c2'),('a','2','c1'),('b','2','c2'),('a','3','UNKNOWN'),('b','4',NULL); "
+            "CREATE TABLE big_gt AS SELECT 'a' AS source_dataset, i::VARCHAR AS unique_id, 'same_cluster' AS cluster FROM range(100) t(i); "
+            "CREATE TABLE src_rec (id VARCHAR, truth VARCHAR); "
+            "INSERT INTO src_rec VALUES ('1','c1'),('2','c1'),('3',NULL),('4','c2'); "
+            "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, source_dataset_l VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO scored_pairs VALUES ('1','3','default','default',5.0),('1','4','default','default',5.0),('1','2','default','default',-2.0);"
+        )
+        assert runner.verify_truth_cluster_cardinality(con, '"gt"', truth_col="__fuse_truth_cluster") == 2
+        with pytest.raises(ValueError, match="not found"):
+            runner.verify_truth_cluster_cardinality(con, '"gt"', truth_col="missing_col")
+        with pytest.raises(ValueError, match="TRUTH_CLUSTER_EXPLOSION"):
+            runner.verify_truth_cluster_cardinality(con, "big_gt", truth_col="cluster", max_pairs=1000)
+
+        errs, total = dashboard.query_benchmark_errors(con, [("src_rec", "id", "truth")], threshold_w=0.0)
+        assert total == 2
+        assert all("3" not in (e.left_id, e.right_id) for e in errs)
+    finally:
+        con.close()
+
+
+def test_p06_a06_hairball_gate_and_graph_metrics() -> None:
+    """Verify P-06/A-06 >500-node igraph Hairball Gate (is_oversized_hairball=True), bridge detection, and density."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE hb_cl AS SELECT 'c_hb' AS cluster_id, i::BIGINT AS unique_id FROM range(1,505) t(i); "
+            "CREATE TABLE hb_sc AS SELECT i::BIGINT AS unique_id_l, (i+1)::BIGINT AS unique_id_r, 5.0 AS match_weight FROM range(1,504) t(i); "
+            "CREATE TABLE bb (cluster_id VARCHAR, unique_id BIGINT); INSERT INTO bb VALUES ('cb',1),('cb',2),('cb',3),('cb',4),('cb',5),('cb',6); "
+            "CREATE TABLE bb_s (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE); INSERT INTO bb_s VALUES (1,2,5),(2,3,5),(3,1,5),(3,4,5),(4,5,5),(5,6,5),(6,4,5);"
+        )
+        cs, _es, hbd, drp = splink_cluster._filter_hairball_subtables(con, "hb_cl", "hb_sc")
+        assert "c_hb" in hbd
+        assert con.execute(f"SELECT COUNT(*) FROM \"{cs}\" WHERE cluster_id='c_hb'").fetchone() == (0,)
+        for tbl in drp:
+            con.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+
+        m_hb = runner.compute_cluster_graph_metrics(con, "hb_cl", "hb_sc", threshold_match_weight=0.0)
+        assert m_hb.total_clusters == 1
+        assert m_hb.max_cluster_size == 504
+        assert m_hb.bridge_edges == []
+        assert any(c.get("is_oversized_hairball") is True for c in m_hb.suspicious_clusters)
+
+        m_bb = runner.compute_cluster_graph_metrics(con, "bb", "bb_s", threshold_match_weight=0.0)
+        assert (3, 4) in m_bb.bridge_edges
+        assert any("Critical bridge edge detected" in c["reason"] for c in m_bb.suspicious_clusters)
+    finally:
+        con.close()
+
+
+def test_hairball_edge_limit_flags_dense_cluster() -> None:
+    """Verify hairball edge limit (>5000 edges) triggers is_oversized_hairball even when nodes <= 500."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE dense_cl AS SELECT 'c_dense' AS cluster_id, i::BIGINT AS unique_id FROM range(1, 106) t(i); "
+            "CREATE TABLE dense_sc AS SELECT a.i::BIGINT AS unique_id_l, b.i::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight "
+            "FROM range(1, 106) a(i) JOIN range(1, 106) b(i) ON a.i < b.i;"
+        )
+        metrics = runner.compute_cluster_graph_metrics(con, "dense_cl", "dense_sc", threshold_match_weight=0.0)
+        assert metrics.total_clusters == 1
+        assert any(c.get("is_oversized_hairball") is True for c in metrics.suspicious_clusters)
+    finally:
+        con.close()
+
+
+def test_splink_leak_graph_metrics_and_sdfs_cleanup() -> None:
+    """Verify SPLINK-LEAK-GRAPH-METRICS: compute_splink_graph_metrics drops dp, dc, and splink temp tables in finally."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl (cluster_id VARCHAR, unique_id BIGINT); "
+            "INSERT INTO cl VALUES ('c1', 1), ('c1', 2), ('c2', 3), ('c2', 4); "
+            "CREATE TABLE ed (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO ed VALUES (1, 2, 5.0, 0.99), (3, 4, 5.0, 0.99);"
+        )
+        drop_calls: list[Any] = []
+        orig_drop = _c.drop_sdfs
+
+        def tracking_drop(*sdfs: Any, **kw: Any) -> None:
+            drop_calls.append(sdfs)
+            orig_drop(*sdfs, **kw)
+
+        with patch.object(_c, "drop_sdfs", side_effect=tracking_drop):
+            _cent, _bridges, _dens = splink_cluster.compute_splink_graph_metrics(con, "cl", "ed")
+        assert len(drop_calls) >= 2
+        tbls = [r[0] for r in con.execute("SHOW TABLES").fetchall()]
+        assert not any(t.startswith(("__splink__", "_fused_gm_")) for t in tbls)
+    finally:
+        con.close()
+
+
+def test_hairball_silent_suppress_logs_warning(caplog: pytest.LogCaptureFixture) -> None:
+    """Verify HAIRBALL-SILENT-SUPPRESS: _filter_hairball_subtables logs warning on exception."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE bad_cl (invalid_col VARCHAR); CREATE TABLE bad_ed (unique_id_l INT, unique_id_r INT);")
+        with caplog.at_level("WARNING", logger="fused_engine.splink_layer.cluster"):
+            cs, es, _dens, _drops = splink_cluster._filter_hairball_subtables(con, "bad_cl", "bad_ed")
+        assert cs == "bad_cl"
+        assert es == "bad_ed"
+        assert any("Failed filtering hairball subtables" in rec.message for rec in caplog.records)
+    finally:
+        con.close()
+
+
+def test_runner_root_truth_col_and_metrics_forwarding(tmp_path: Path) -> None:
+    """Verify RUNNER-ROOT-TRUTH-COL-IGNORED: custom root truth_column is resolved and forwarded into graph metrics summary."""
+    with ProjectStore(tmp_path / "truth_col_proj") as st:
+        st.initialize_layout("TruthColProj")
+        con = st.get_duckdb_cursor()
+        con.execute("CREATE TABLE norm_entities (unique_id VARCHAR, my_ground_truth VARCHAR, cluster VARCHAR); INSERT INTO norm_entities VALUES ('1', 'gt_A', 'c1'), ('2', 'gt_A', 'c2');")
+        st.write_config({**st.read_config(), "sources": [{"name": "entities"}], "truth_column": "my_ground_truth"})
+
+        truth_res = runner.resolve_truth_table_and_col(con, st)
+        assert truth_res is not None
+        _tbl, _uid, t_col = truth_res
+        assert t_col == "my_ground_truth"
+
+        con.execute("CREATE TABLE clusters (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO clusters VALUES ('1', 'c1'), ('2', 'c1');")
+        gm = runner.compute_cluster_graph_metrics(con, "clusters", truth_col="my_ground_truth")
+        assert gm.truth_col == "my_ground_truth"
+        assert gm.to_dict()["truth_col"] == "my_ground_truth"
+        con.close()
+
+
+def test_bcubed_null_truth_and_summary_contracts() -> None:
+    """Verify B-Cubed NULL-truth source qualification and ClusterSummary/GraphMetricsSummary contracts."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_null (source_dataset VARCHAR, unique_id BIGINT, cluster_id VARCHAR); "
+            "INSERT INTO cl_null VALUES ('src_a', 1, 'c1'), ('src_b', 1, 'c2'); "
+            "CREATE TABLE tr_null (source_dataset VARCHAR, unique_id BIGINT, cluster VARCHAR); "
+            "INSERT INTO tr_null VALUES ('src_a', 1, NULL), ('src_b', 1, NULL);"
+        )
+        bm = runner.compute_bcubed_metrics(con, "cl_null", "tr_null", "cluster")
+        assert (bm["b3_precision"], bm["b3_recall"], bm["b3_f1"]) == (1.0, 1.0, 1.0)
+    finally:
+        con.close()
+
+    assert not hasattr(runner.ClusterSummary, "to_dict")
+    assert not hasattr(runner.ClusterSummary, "__getitem__")
+    assert not hasattr(runner.GraphMetricsSummary, "__getitem__")
+
+
+def test_filter_hairball_subtables_with_node_id_column() -> None:
+    """Verify GRAPH-METRICS-HAIRBALL-NODE-ID-COLUMN: _filter_hairball_subtables supports node_id column in clusters table."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE clusters_node (node_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO clusters_node SELECT 'n_' || i::VARCHAR AS node_id, 'hb_cluster' AS cluster_id FROM range(501) t(i); "
+            "CREATE TABLE edges_node (unique_id_l VARCHAR, unique_id_r VARCHAR); "
+            "INSERT INTO edges_node VALUES ('n_0', 'n_1'), ('n_1', 'n_2');"
+        )
+        cs, _es, hb_dens, drop_tbls = splink_cluster._filter_hairball_subtables(con, "clusters_node", "edges_node")
+        assert "hb_cluster" in hb_dens
+        assert len(drop_tbls) == 3
+        assert con.execute(f'SELECT COUNT(*) FROM "{cs}"').fetchone() == (0,)
+        splink_cluster._drop_tbls(con, *drop_tbls)
+    finally:
+        con.close()
+
+
+def test_bcubed_colon_uids_multisource_and_single_source() -> None:
+    """Verify compute_bcubed_metrics prefixes colon UIDs in multisource truth/uid_expr while keeping unprefixed single-source colon UIDs joinable."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_ms (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_ms VALUES ('a:ns:1','p1'),('a:ns:2','p1'),('b:ns:1','p2'),('b:ns:2','p3'); "
+            "CREATE TABLE tr_ms (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO tr_ms VALUES ('src_a','ns:1','e1'),('src_a','ns:2','e1'),('src_b','ns:1',NULL),('src_b','ns:2',NULL); "
+            "CREATE TABLE cl_ms_src (source_dataset VARCHAR, unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_ms_src VALUES ('src_a','ns:1','p1'),('src_b','ns:1','p2'); "
+            "CREATE TABLE tr_ms_src (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO tr_ms_src VALUES ('src_a','ns:1',NULL),('src_b','ns:1',NULL); "
+            "CREATE TABLE cl_ss (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_ss VALUES ('urn:1','c1'),('urn:2','c1'),('urn:3','c2'); "
+            "CREATE TABLE tr_ss (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO tr_ss VALUES ('people','urn:1','t1'),('people','urn:2','t1'),('people','urn:3','t2');"
+        )
+        bm_ms = runner.compute_bcubed_metrics(con, "cl_ms", "tr_ms", "cluster")
+        assert (bm_ms["b3_precision"], bm_ms["b3_recall"], bm_ms["b3_f1"]) == (1.0, 1.0, 1.0)
+        bm_src = runner.compute_bcubed_metrics(con, "cl_ms_src", "tr_ms_src", "cluster")
+        assert (bm_src["b3_precision"], bm_src["b3_recall"], bm_src["b3_f1"]) == (1.0, 1.0, 1.0)
+        bm_ss = runner.compute_bcubed_metrics(con, "cl_ss", "tr_ss", "cluster")
+        assert (bm_ss["b3_precision"], bm_ss["b3_recall"], bm_ss["b3_f1"]) == (1.0, 1.0, 1.0)
+
+        con.execute(
+            "CREATE TABLE cl_both_pfx (source_dataset VARCHAR, unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_both_pfx VALUES ('a','a:ns:1','p1'),('src_a','src_a:ns:2','p1'); "
+            "CREATE TABLE tr_both_pfx (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO tr_both_pfx VALUES ('src_a','ns:1','e1'),('src_a','ns:2','e1');"
+        )
+        bm_both = runner.compute_bcubed_metrics(con, "cl_both_pfx", "tr_both_pfx", "cluster")
+        assert (bm_both["b3_precision"], bm_both["b3_recall"], bm_both["b3_f1"]) == (1.0, 1.0, 1.0)
+
+        con.execute(
+            "CREATE TABLE cl_unpfx_ms (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_unpfx_ms VALUES ('1','p1'),('2','p2'); "
+            "CREATE TABLE tr_unpfx_ms (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO tr_unpfx_ms VALUES ('src_a','1','e1'),('src_b','2','e2');"
+        )
+        bm_unpfx = runner.compute_bcubed_metrics(con, "cl_unpfx_ms", "tr_unpfx_ms", "cluster")
+        assert (bm_unpfx["b3_precision"], bm_unpfx["b3_recall"], bm_unpfx["b3_f1"]) == (1.0, 1.0, 1.0)
+    finally:
+        con.close()
+
+
+def test_graph_metrics_unprefixed_clusters_and_source_dataset_clusters_colon_uids() -> None:
+    """Verify compute_cluster_graph_metrics joins unprefixed single-source clusters and source_dataset-bearing clusters against source_dataset_l/r edges."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_unpfx (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_unpfx VALUES ('c1', 'urn:1'), ('c1', 'urn:2'), ('c1', 'urn:3'); "
+            "CREATE TABLE ed_ms (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO ed_ms VALUES ('src_a', 'urn:1', 'src_a', 'urn:2', 6.0), ('src_a', 'urn:2', 'src_a', 'urn:3', 6.0);"
+        )
+        gm_unpfx = runner.compute_cluster_graph_metrics(con, "cl_unpfx", scored_table="ed_ms", threshold_match_weight=0.0)
+        assert gm_unpfx.total_clusters == 1
+        assert gm_unpfx.multi_record_clusters == 1
+        assert gm_unpfx.density_summary["min_density"] == pytest.approx(round(2.0 * 2.0 / (3.0 * 2.0), 4))
+        assert set(gm_unpfx.bridge_edges) == {("urn:1", "urn:2"), ("urn:2", "urn:3")}
+
+        con.execute(
+            "CREATE TABLE cl_sd (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR); "
+            "INSERT INTO cl_sd VALUES ('c1', 'ns:1', 'src_a'), ('c1', 'a:ns:1', 'a'), ('c1', 'src_a:ns:2', 'src_a'), ('c1', 'norm_b:urn:3', 'norm_b'), ('c2', 'solo_null', NULL); "
+            "CREATE TABLE ed_sd (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO ed_sd VALUES ('a', 'ns:1', 'src_a', 'src_a:ns:2', 6.0), ('src_a', 'ns:2', 'norm_b', 'norm_b:urn:3', 6.0);"
+        )
+        gm_sd = runner.compute_cluster_graph_metrics(con, "cl_sd", scored_table="ed_sd", threshold_match_weight=0.0)
+        assert gm_sd.total_clusters == 2
+        assert gm_sd.multi_record_clusters == 1
+        assert gm_sd.max_cluster_size == 3
+        assert gm_sd.density_summary["min_density"] == pytest.approx(round(2.0 * 2.0 / (3.0 * 2.0), 4))
+        assert set(gm_sd.bridge_edges) == {("a:ns:1", "a:ns:2"), ("a:ns:2", "b:urn:3")}
+
+        gm_no_edge = runner.compute_cluster_graph_metrics(con, "cl_sd", scored_table="missing_edges_tbl", threshold_match_weight=0.0)
+        assert gm_no_edge.node_centrality == {"a:ns:1": 1.0, "a:ns:2": 1.0, "b:urn:3": 1.0, "solo_null": 1.0}
+
+        con.execute(
+            "CREATE TABLE cl_nosd_pfx (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_nosd_pfx VALUES ('c1', 'src_a:ns:1'), ('c1', 'norm_b:urn:2'); "
+            "CREATE TABLE ed_nosd_pfx (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO ed_nosd_pfx VALUES ('src_a', 'src_a:ns:1', 'norm_b', 'urn:2', 6.0);"
+        )
+        gm_nosd = runner.compute_cluster_graph_metrics(con, "cl_nosd_pfx", scored_table="ed_nosd_pfx", threshold_match_weight=0.0)
+        assert gm_nosd.total_clusters == 1
+        assert gm_nosd.multi_record_clusters == 1
+        assert gm_nosd.density_summary["min_density"] == 1.0
+    finally:
+        con.close()
+
+
+def test_partial_prefix_guard_in_bcubed_and_graph_metrics() -> None:
+    """Verify partial source-prefix guard in B-Cubed and graph metrics across single-source and multi-source configs."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_mix (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_mix VALUES ('1', 'c1'), ('a:2', 'c1'), ('3', 'c2'); "
+            "CREATE TABLE tr_mix (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO tr_mix VALUES ('src_a', '1', 't1'), ('src_a', 'a:2', 't1'), ('src_a', '3', 't2'); "
+            "CREATE TABLE ed_mix (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO ed_mix VALUES ('src_a', '1', 'src_a', 'a:2', 5.0);"
+        )
+        bm_mix = runner.compute_bcubed_metrics(con, "cl_mix", "tr_mix", "cluster")
+        assert (bm_mix["b3_precision"], bm_mix["b3_recall"], bm_mix["b3_f1"]) == (1.0, 1.0, 1.0)
+        gm_mix = runner.compute_cluster_graph_metrics(con, "cl_mix", scored_table="ed_mix", threshold_match_weight=0.0)
+        assert gm_mix.total_clusters == 2
+        assert gm_mix.multi_record_clusters == 1
+        assert gm_mix.density_summary["min_density"] == 1.0
+
+        con.execute(
+            "CREATE TABLE cl_ss_a (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_ss_a VALUES ('a:1', 'c1'), ('a:2', 'c1'); "
+            "CREATE TABLE tr_ss_a (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO tr_ss_a VALUES ('src_a', 'a:1', 't1'), ('src_a', 'a:2', 't1'); "
+            "CREATE TABLE ed_ss_a (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO ed_ss_a VALUES ('src_a', 'a:1', 'src_a', 'a:2', 5.0);"
+        )
+        ss_cfg = {"link_mode": "dedupe_only", "sources": [{"name": "a"}]}
+        bm_ss_a = runner.compute_bcubed_metrics(con, "cl_ss_a", "tr_ss_a", "cluster", cfg=ss_cfg)
+        assert (bm_ss_a["b3_precision"], bm_ss_a["b3_recall"], bm_ss_a["b3_f1"]) == (1.0, 1.0, 1.0)
+        gm_ss_a = runner.compute_cluster_graph_metrics(con, "cl_ss_a", scored_table="ed_ss_a", threshold_match_weight=0.0, cfg=ss_cfg)
+        assert gm_ss_a.total_clusters == 1
+        assert gm_ss_a.density_summary["min_density"] == 1.0
+
+        con.execute(
+            "CREATE TABLE cl_null_mix (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_null_mix VALUES ('1', 'c1'), ('a:1', 'c2'); "
+            "CREATE TABLE tr_null_mix (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO tr_null_mix VALUES ('src_a', '1', NULL), ('src_a', 'a:1', NULL);"
+        )
+        bm_null_mix = runner.compute_bcubed_metrics(con, "cl_null_mix", "tr_null_mix", "cluster")
+        assert (bm_null_mix["b3_precision"], bm_null_mix["b3_recall"], bm_null_mix["b3_f1"]) == (1.0, 1.0, 1.0)
+
+        con.execute(
+            "CREATE TABLE cl_ms_delta (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_ms_delta VALUES ('a:1', 'c1'), ('a:2', 'c1'), ('b:99', 'b:99'), ('delta:10', 'delta:10'); "
+            "CREATE TABLE tr_only_a (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO tr_only_a VALUES ('src_a', '1', 't1'), ('src_a', '2', 't1'); "
+            "CREATE TABLE ed_only_a (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO ed_only_a VALUES ('src_a', '1', 'src_a', '2', 6.0);"
+        )
+        ms_cfg = {"link_mode": "link_and_dedupe", "sources": [{"name": "a"}, {"name": "b"}]}
+        bm_ms_delta = runner.compute_bcubed_metrics(con, "cl_ms_delta", "tr_only_a", "cluster", cfg=ms_cfg)
+        assert (bm_ms_delta["b3_precision"], bm_ms_delta["b3_recall"], bm_ms_delta["b3_f1"]) == (1.0, 1.0, 1.0)
+        gm_ms_delta = runner.compute_cluster_graph_metrics(con, "cl_ms_delta", scored_table="ed_only_a", threshold_match_weight=0.0, cfg=ms_cfg)
+        assert gm_ms_delta.total_clusters == 3
+        assert gm_ms_delta.multi_record_clusters == 1
+        assert gm_ms_delta.density_summary["min_density"] == 1.0
+    finally:
+        con.close()
+
+
+def test_custom_incremental_source_prefix_and_empty_sources_cfg() -> None:
+    """Verify custom incremental <source_name>:<uid> (e.g. batch_2:99), non-empty cfg with sources=[], and colon UID guards."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_inc (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_inc VALUES ('a:1', 'c1'), ('a:2', 'c1'), ('b:3', 'c2'), ('batch_2:99', 'c1'); "
+            "CREATE TABLE tr_a (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO tr_a VALUES ('src_a', '1', 't1'), ('src_a', '2', 't1'); "
+            "CREATE TABLE ed_a (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO ed_a VALUES ('src_a', '1', 'src_a', '2', 6.0); "
+            "CREATE TABLE tr_ab (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO tr_ab VALUES ('src_a', '1', 't1'), ('src_a', '2', 't1'), ('src_b', '3', 't2'); "
+            "CREATE TABLE ed_ab (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO ed_ab VALUES ('src_a', '1', 'src_a', '2', 6.0), ('src_a', '2', 'src_b', '3', -1.0);"
+        )
+        ms_cfg = {"link_mode": "link_and_dedupe", "sources": [{"name": "a"}, {"name": "b"}]}
+        bm_inc = runner.compute_bcubed_metrics(con, "cl_inc", "tr_a", "cluster", cfg=ms_cfg)
+        assert (bm_inc["b3_precision"], bm_inc["b3_recall"], bm_inc["b3_f1"]) == (1.0, 1.0, 1.0)
+        gm_inc = runner.compute_cluster_graph_metrics(con, "cl_inc", scored_table="ed_a", threshold_match_weight=0.0, cfg=ms_cfg)
+        assert gm_inc.total_clusters == 2
+        assert gm_inc.multi_record_clusters == 1
+        assert gm_inc.density_summary["min_density"] == pytest.approx(round(2.0 / 6.0, 4))
+
+        empty_srcs_cfg: dict[str, Any] = {"truth_column": "cluster", "sources": []}
+        assert runner._is_explicit_single_dedupe(empty_srcs_cfg) is False
+        bm_emp = runner.compute_bcubed_metrics(con, "cl_inc", "tr_ab", "cluster", cfg=empty_srcs_cfg)
+        assert (bm_emp["b3_precision"], bm_emp["b3_recall"], bm_emp["b3_f1"]) == (1.0, 1.0, 1.0)
+        gm_emp = runner.compute_cluster_graph_metrics(con, "cl_inc", scored_table="ed_ab", threshold_match_weight=0.0, cfg=empty_srcs_cfg)
+        assert gm_emp.total_clusters == 2
+        assert gm_emp.multi_record_clusters == 1
+
+        con.execute(
+            "CREATE TABLE cl_mixed_colon (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_mixed_colon VALUES ('a:1', 'c1'), ('urn:2', 'c1'); "
+            "CREATE TABLE tr_mixed_colon (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO tr_mixed_colon VALUES ('src_a', 'a:1', 't1'), ('src_a', 'urn:2', 't2'); "
+            "CREATE TABLE ed_mixed_colon (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO ed_mixed_colon VALUES ('src_a', 'a:1', 'src_a', 'urn:2', 6.0); "
+            "CREATE TABLE cl_empty_pfx (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_empty_pfx VALUES ('a:1', 'c1'), (':99', 'c2');"
+        )
+        t_a_srcs = "SELECT DISTINCT regexp_replace(CAST(source_dataset AS VARCHAR), '^(norm_|src_)', '') AS s FROM tr_a"
+        assert runner._clusters_fully_source_prefixed(con, "cl_mixed_colon", "unique_id", t_a_srcs, cfg=empty_srcs_cfg) is False
+        assert runner._clusters_fully_source_prefixed(con, "cl_empty_pfx", "unique_id", t_a_srcs, cfg=ms_cfg) is False
+
+        for ss_case_cfg in (None, {"link_mode": "link_and_dedupe", "sources": [{"name": "a", "alias": "a_alias"}]}, {"link_mode": "dedupe", "sources": [{"name": "a"}, {"name": "b"}]}):
+            bm_mc = runner.compute_bcubed_metrics(con, "cl_mixed_colon", "tr_mixed_colon", "cluster", cfg=ss_case_cfg)
+            assert (bm_mc["b3_precision"], bm_mc["b3_recall"]) == (0.5, 1.0)
+            gm_mc = runner.compute_cluster_graph_metrics(con, "cl_mixed_colon", scored_table="ed_mixed_colon", threshold_match_weight=0.0, cfg=ss_case_cfg)
+            assert gm_mc.total_clusters == 1
+            assert gm_mc.density_summary["min_density"] == 1.0
+    finally:
+        con.close()
+
+
+def test_compute_cluster_graph_metrics_sql_density_and_suspicious_cap() -> None:
+    """Verify compute_cluster_graph_metrics aggregates density_summary and caps suspicious_clusters at 100 in DuckDB SQL."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_scale AS "
+            "SELECT 'sng_1' AS cluster_id, 0::BIGINT AS unique_id "
+            "UNION ALL SELECT 'zero_ed', 1 UNION ALL SELECT 'zero_ed', 2 "
+            "UNION ALL SELECT 'pair_ok', 3 UNION ALL SELECT 'pair_ok', 4 "
+            "UNION ALL SELECT 'hb_top', 10000 + i FROM range(1, 27) t(i) "
+            "UNION ALL SELECT 'lg_' || g::VARCHAR, g * 100 + k FROM range(1, 106) g(g), range(1, 22) k(k); "
+            "CREATE TABLE ed_scale AS "
+            "SELECT 3::BIGINT AS unique_id_l, 4::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight "
+            "UNION ALL SELECT 10000 + i, 10001 + i, 5.0 FROM range(1, 26) t(i) "
+            "UNION ALL SELECT g * 100 + k, g * 100 + k + 1, 5.0 FROM range(1, 106) g(g), range(1, 21) k(k);"
+        )
+        gm = runner.compute_cluster_graph_metrics(con, "cl_scale", scored_table="ed_scale", threshold_match_weight=0.0, hairball_node_cutoff=25)
+        assert gm.total_clusters == 109
+        assert gm.singletons == 1
+        assert gm.multi_record_clusters == 108
+        assert len(gm.suspicious_clusters) == 100
+        assert gm.suspicious_clusters[0]["cluster_id"] == "hb_top"
+        assert gm.suspicious_clusters[0]["is_oversized_hairball"] is True
+        assert gm.density_summary["min_density"] == 0.0
+        assert gm.density_summary["max_density"] == 1.0
+        assert not sqlutil.table_exists(con, "_fused_multi_stats")
+
+        gm_no_edges = runner.compute_cluster_graph_metrics(con, "cl_scale", scored_table="missing_ed", threshold_match_weight=0.0, hairball_node_cutoff=25)
+        assert len(gm_no_edges.suspicious_clusters) == 100
+        assert gm_no_edges.suspicious_clusters[0]["cluster_id"] == "hb_top"
+    finally:
+        con.close()
+
+
+def test_hairball_node_cutoff_threading_and_metrics_json_persistence(tmp_path: Path) -> None:
+    """Verify custom hairball_node_cutoff threads through splink_layer/runner, scales edge cap, and persists in ModelVersion.metrics_json."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE hb4_cl AS SELECT 'c4' AS cluster_id, i::BIGINT AS unique_id FROM range(1, 5) t(i); "
+            "CREATE TABLE hb4_ed AS SELECT i::BIGINT AS unique_id_l, (i + 1)::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(1, 4) t(i);"
+        )
+        cs3, _es3, hbd3, drp3 = splink_cluster._filter_hairball_subtables(con, "hb4_cl", "hb4_ed", hairball_node_cutoff=3)
+        assert "c4" in hbd3
+        assert con.execute(f'SELECT COUNT(*) FROM "{cs3}"').fetchone() == (0,)
+        for tbl in drp3:
+            con.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+
+        cs5, _es5, hbd5, drp5 = splink_cluster._filter_hairball_subtables(con, "hb4_cl", "hb4_ed", hairball_node_cutoff=5)
+        assert cs5 == "hb4_cl"
+        assert hbd5 == {}
+        assert drp5 == []
+
+        _cent, _br, dens3 = splink_cluster.compute_splink_graph_metrics(con, "hb4_cl", "hb4_ed", hairball_node_cutoff=3)
+        assert "c4" in dens3
+
+        con.execute(
+            "CREATE TABLE hb_edge_cl AS SELECT 'ce' AS cluster_id, i::BIGINT AS unique_id FROM range(1, 111) t(i); "
+            "CREATE TABLE hb_edge_ed AS SELECT a.i::BIGINT AS unique_id_l, b.i::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight "
+            "FROM range(1, 111) a(i) JOIN range(1, 111) b(i) ON a.i < b.i;"
+        )
+        _, _, hbd_def, drp_def = splink_cluster._filter_hairball_subtables(con, "hb_edge_cl", "hb_edge_ed", hairball_node_cutoff=500)
+        for tbl in drp_def:
+            con.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+        _, _, hbd_600, drp_600 = splink_cluster._filter_hairball_subtables(con, "hb_edge_cl", "hb_edge_ed", hairball_node_cutoff=600)
+        for tbl in drp_600:
+            con.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+        assert "ce" in hbd_def
+        assert hbd_600 == {}
+    finally:
+        con.close()
+
+    with ProjectStore(tmp_path / "hb_persist") as st:
+        st.initialize_layout("HbPersist")
+        with st.uow() as s:
+            s.add(Job(id="j_hb_p", kind="cluster", status="running"))
+            s.add(ModelVersion(version="v1", kind="em", blocking_hash="bh", settings_json={"link_type": "dedupe_only", "comparisons": []}, applied=True))
+        with contextlib.closing(st.get_duckdb_cursor()) as cur:
+            cur.execute("CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('1'),('2'),('3'),('4');")
+            spq = (st.project_dir / "sc.parquet").as_posix()
+            cur.execute(f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 5.0::DOUBLE AS match_weight UNION ALL SELECT '2','3',5.0 UNION ALL SELECT '3','4',5.0) TO '{spq}'")
+        st.write_config({**st.read_config(), "sources": [{"name": "a"}]})
+        runner.run_cluster_job(JobContext("j_hb_p", "cluster", {"scored_dir": str(st.project_dir / "sc.parquet"), "threshold_match_weight": 0.0, "hairball_node_cutoff": 3, "model_version": "v1"}, st, threading.Event()))
+        with st.get_sqlite_session() as s:
+            mv = s.get(ModelVersion, "v1")
+            assert mv is not None
+            assert (mv.metrics_json or {}).get("hairball_node_cutoff") == 3
+
+
+def test_truth_space_single_dedupe_delta_union_and_shared_multisource_truth_col(tmp_path: Path) -> None:
+    """Verify single_dedupe forwarding, dedupe_only incremental_delta union in truth KPIs, and shared custom truth_col on _fuse_multi_truth."""
+    with ProjectStore(tmp_path / "ded_delta_truth") as st:
+        st.initialize_layout("DedDeltaTruth")
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE norm_main (unique_id VARCHAR, cluster VARCHAR); INSERT INTO norm_main VALUES ('m1', 'ent1'); "
+                "CREATE TABLE src_incoming_delta (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_incoming_delta VALUES ('d1', 'ent1'); "
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'm1'), ('c1', 'd1'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('m1', 'd1', 6.0);"
+            )
+            ded_cfg = {"link_mode": "dedupe_only", "sources": [{"name": "main", "truth_col": "cluster"}, {"name": "incoming_delta", "incremental_delta": True}]}
+            st.write_config({**st.read_config(), **ded_cfg})
+            resolved = runner.resolve_truth_table_and_col(con, st, cfg=ded_cfg)
+            assert resolved == ("_fuse_dedupe_all", "unique_id", "cluster")
+            assert con.execute("SELECT COUNT(*) FROM _fuse_dedupe_all").fetchone() == (2,)
+            assert runner.compute_bcubed_metrics(con, "clusters", "_fuse_dedupe_all", "cluster", cfg=ded_cfg)["b3_f1"] == 1.0
+            with patch("fused_engine.cluster.runner.compute_splink_pairwise_truth_space", wraps=compute_splink_pairwise_truth_space) as spy_ts:
+                pw = runner.compute_pairwise_truth_metrics(con, "scored_pairs", "_fuse_dedupe_all", "cluster", threshold_weight=0.0, cfg=ded_cfg)
+            assert spy_ts.call_args.kwargs.get("single_dedupe") is True
+            assert pw["f1"] == 1.0
+        finally:
+            con.close()
+
+    with ProjectStore(tmp_path / "ms_shared_tc") as st_ms:
+        st_ms.initialize_layout("MsSharedTc")
+        con_ms = st_ms.get_duckdb_cursor()
+        try:
+            con_ms.execute(
+                "CREATE TABLE src_a (rec_pk VARCHAR, entity_gid VARCHAR); INSERT INTO src_a VALUES ('1', 'g1'), ('2', 'g2'); "
+                "CREATE TABLE src_b (rec_pk VARCHAR, entity_gid VARCHAR); INSERT INTO src_b VALUES ('10', 'g1'), ('20', 'g3'); "
+                "CREATE TABLE cl_ms (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_ms VALUES ('c1', 'a:1'), ('c1', 'b:10'), ('c2', 'a:2'), ('c3', 'b:20'); "
+                "CREATE TABLE sc_ms (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO sc_ms VALUES ('a', '1', 'b', '10', 6.0);"
+            )
+            ms_cfg = {"link_mode": "link_and_dedupe", "truth_col": "entity_gid", "sources": [{"name": "a", "unique_id_col": "rec_pk"}, {"name": "b", "unique_id_col": "rec_pk"}]}
+            st_ms.write_config({**st_ms.read_config(), **ms_cfg})
+            ms_res = runner.resolve_truth_table_and_col(con_ms, st_ms, cfg=ms_cfg)
+            assert ms_res == ("_fuse_multi_truth", "unique_id", "entity_gid")
+            assert runner.compute_bcubed_metrics(con_ms, "cl_ms", "_fuse_multi_truth", "entity_gid", cfg=ms_cfg)["b3_f1"] == 1.0
+            with patch("fused_engine.cluster.runner.compute_splink_pairwise_truth_space", wraps=compute_splink_pairwise_truth_space) as spy_ms_ts:
+                pw_ms = runner.compute_pairwise_truth_metrics(con_ms, "sc_ms", "_fuse_multi_truth", "entity_gid", threshold_weight=0.0, cfg=ms_cfg)
+            assert spy_ms_ts.call_args.kwargs.get("single_dedupe") is False
+            assert pw_ms["f1"] == 1.0
+        finally:
+            con_ms.close()

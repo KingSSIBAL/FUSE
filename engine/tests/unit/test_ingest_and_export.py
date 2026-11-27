@@ -1,0 +1,593 @@
+"""Unit tests for CSV/XLSX/Parquet ingest & export, BOM/charset/OLE2 guards, OWASP sanitization, G-15 row cap, and presets."""
+
+from __future__ import annotations
+
+import json
+import threading
+import zipfile
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock, patch
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from fused_engine import sqlutil as su
+from fused_engine.export import EXCEL_MAX_DATA_ROWS, export_to_csv, export_to_excel, export_to_parquet, resolve_export_destination, sanitize_sheet_name, write_guild_lineage_json
+from fused_engine.ingest import (
+    OLE2_MAGIC,
+    CorruptedFileError,
+    EmptyFileError,
+    IngestPipeline,
+    LegacyExcelFormatError,
+    _resolve_preview_ref,
+    _snapshot_existing_parquet,
+    _transcode_utf16be_to_utf8,
+    detect_file_format,
+    ensure_excel_extension,
+    get_source_preview,
+    inspect_source,
+    register_source_view,
+    run_ingest_job,
+    sanitize_column_names,
+    sniff_csv_charset,
+)
+from fused_engine.jobs.context import JobCancelledException, JobContext
+from fused_engine.presets import _BUNDLED_DATASETS, _PRESET_CONFIGS
+from fused_engine.profile import ColumnProfile, ensure_profile_table, get_column_profile_cache, save_column_profile
+from fused_engine.schemas import JunkStats
+from fused_engine.storage.models import Job
+from fused_engine.storage.store import ProjectStore
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+
+def test_bom_stripping_charset_sniffing_ole2_rejection_and_presets(tmp_path: Path) -> None:
+    """Verify UTF-8 BOM stripping, 64 KB UTF-8/UTF-16/cp1252 sniffing, legacy .xls OLE2 rejection, and 5 presets."""
+    required_presets = {"fake_1000", "febrl3", "febrl4", "historical_50k", "transactions_origin_destination"}
+    assert required_presets <= {d.name for d in _BUNDLED_DATASETS}
+    assert all(d.has_ground_truth and _PRESET_CONFIGS[d.name]["truth_col"] == "cluster" for d in _BUNDLED_DATASETS)
+    assert sanitize_column_names(["id", "id", "ID", '"\ufefffirst name"', ""]) == ["id", "id_2", "ID_3", "first name", "column_4"]
+
+    charset_cases: list[tuple[str, bytes, tuple[str, ...]]] = [
+        ("u8.csv", "id,name\n1,Hélène\n".encode(), ("utf-8",)),
+        ("bnd.csv", b"a" * 65535 + "é\n".encode(), ("utf-8",)),
+        ("bom.csv", b"\xef\xbb\xbfid,name\n1,Alice\n", ("utf-8-sig",)),
+        ("u16l.csv", b"\xff\xfe" + "id,name\n1,Alice\n".encode("utf-16-le"), ("utf-16le",)),
+        ("u16b.csv", ("id,name\n1,Alice\n2,Bob\n" * 4).encode("utf-16-be"), ("utf-16be",)),
+        ("cp.csv", "id,name,amt\n1,José François,“€100”\n".encode("cp1252"), ("cp1252",)),
+    ]
+    for fname, payload, allowed in charset_cases:
+        fpath = tmp_path / fname
+        fpath.write_bytes(payload)
+        assert sniff_csv_charset(fpath) in allowed
+
+    for bad_name in ("legacy.xls", "disguised.xlsx"):
+        ole2 = tmp_path / bad_name
+        ole2.write_bytes(OLE2_MAGIC + b"\x00" * 64)
+        with pytest.raises(LegacyExcelFormatError):
+            detect_file_format(ole2)
+
+
+def test_ingest_preview_cp1252_and_atomic_snapshot_rollback(tmp_path: Path) -> None:
+    """Verify BOM preview truncation, cp1252/ISO-8859-1 ingest, and atomic backup rollback on failure."""
+    cp_csv = tmp_path / "cp.csv"
+    cp_csv.write_bytes("id,name,amt\n1,José François,“€100”\n".encode("cp1252"))
+    lat_csv = tmp_path / "lat.csv"
+    lat_csv.write_bytes("id,name\n1,café\n".encode("latin-1"))
+
+    with ProjectStore(tmp_path / "p_ing") as st:
+        st.initialize_layout("Ingest Test")
+        pq.write_table(pa.table({"\ufeffuser_id": [1, 2], "name": ["\ufeffAlice", "Bob"], "bio": ["x" * 2500, "ok"]}), str(st.sources_dir / "users.parquet"))
+        pv = get_source_preview(st, "users", limit=10, offset=0)
+        assert "user_id" in pv.columns
+        assert "\ufeffuser_id" not in pv.columns
+        assert pv.rows[0]["name"] == "Alice"
+        bio = pv.rows[0]["bio"]
+        assert isinstance(bio, str)
+        assert len(bio) == 1000
+
+        pipe = IngestPipeline(st)
+        c1 = tmp_path / "v1.csv"
+        c2 = tmp_path / "v2.csv"
+        c1.write_bytes(b"\xef\xbb\xbfid,val\n1,a\n2,b\n")
+        c2.write_text("id,val\n10,x\n20,y\n30,z\n", encoding="utf-8")
+        assert pipe.ingest_source("data", c1, unique_id_col="id").row_count == 2
+        orig_bytes = (st.sources_dir / "data.parquet").read_bytes()
+
+        with patch("fused_engine.ingest.register_source_view", side_effect=RuntimeError("view_fail")), pytest.raises(RuntimeError, match="view_fail"):
+            pipe.ingest_source("data", c2, unique_id_col="id")
+        assert (st.sources_dir / "data.parquet").read_bytes() == orig_bytes
+        assert list(st.sources_dir.glob("*.tmp*")) + list(st.sources_dir.glob("*.bak*")) == []
+
+        assert get_source_preview(st, file_path=cp_csv, limit=10, offset=0).rows == [{"id": 1, "name": "José François", "amt": "“€100”"}]
+        assert pipe.ingest_source("cp_src", cp_csv, unique_id_col="id").row_count == 1
+        assert inspect_source(st.get_duckdb_connection(), lat_csv, encoding="ISO-8859-1")[1] == ["id", "name"]
+        with pytest.raises(RuntimeError, match="abort_csv"):
+            _transcode_utf16be_to_utf8(cp_csv, tmp_path / "aborted.csv", encoding="cp1252", check_cancelled=lambda: (_ for _ in ()).throw(RuntimeError("abort_csv")))
+
+        with patch("fused_engine.ingest.os.link", side_effect=OSError(17, "EXDEV")), patch("fused_engine.ingest.shutil.copyfile", side_effect=OSError(28, "disk_full")), pytest.raises(OSError, match="disk_full"):
+            pipe.ingest_source("data", c2, unique_id_col="id")
+        assert (st.sources_dir / "data.parquet").read_bytes() == orig_bytes
+        assert st.get_duckdb_connection().execute('SELECT COUNT(*) FROM "src_data"').fetchone() == (2,)
+
+    ex = tmp_path / "snap.parquet"
+    ex.write_bytes(b"pq-v1")
+    with patch("fused_engine.ingest.os.link", side_effect=OSError(17, "EXDEV")):
+        bak = _snapshot_existing_parquet(ex, tmp_path, "snap")
+        assert bak.read_bytes() == b"pq-v1"
+        bak.unlink()
+
+    def _partial_copy(_src: Path, dst: Path) -> Path:
+        dst.write_bytes(b"half")
+        raise OSError(28, "ENOSPC")
+
+    with patch("fused_engine.ingest.os.link", side_effect=OSError(17, "EXDEV")), patch("fused_engine.ingest.shutil.copyfile", side_effect=_partial_copy), pytest.raises(OSError, match="ENOSPC"):
+        _snapshot_existing_parquet(ex, tmp_path, "snap")
+    assert list(tmp_path.glob("*.bak*")) == []
+
+
+def test_resolve_preview_ref_ensures_excel_extension_for_xlsx(tmp_path: Path) -> None:
+    """Verify _resolve_preview_ref calls ensure_excel_extension when format is XLSX."""
+    xlsx_file = tmp_path / "mock_unmounted.xlsx"
+    xlsx_file.write_bytes(b"PK\x03\x04" + b"\x00" * 64)
+
+    with ProjectStore(tmp_path / "p_xlsx") as st:
+        st.initialize_layout("XLSX Preview Guard")
+        st.write_config({"sources": [{"name": "mock_xlsx", "file_path": str(xlsx_file)}]})
+        con = duckdb.connect(":memory:")
+        try:
+            with patch("fused_engine.ingest.ensure_excel_extension") as mock_ensure:
+                ref = _resolve_preview_ref(st, con, "mock_xlsx")
+                assert ref is not None
+                assert "read_xlsx" in ref
+                mock_ensure.assert_called_once_with(con)
+        finally:
+            con.close()
+
+
+def test_owasp_formula_sanitization_excel_row_cap_and_path_traversal(tmp_path: Path) -> None:
+    """Verify F-04 OWASP formula sanitization (=, +, -, @, \\t, \\r), G-15 >1,048,575 Excel row cap, and export confinement."""
+    assert EXCEL_MAX_DATA_ROWS == 1_048_575
+    assert sanitize_sheet_name("Sales/Q1:2024*Report?[UK]") == "Sales_Q1_2024_Report__UK_"
+    assert sanitize_sheet_name("A" * 50) == "A" * 31
+    assert sanitize_sheet_name("'''") == "Sheet"
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE sc (id INT, f VARCHAR); INSERT INTO sc VALUES (1,'=SUM(A1)'),(2,'+cmd'),(3,'-123'),(4,'@mac'),(5,'\tcmd'),(6,'\rcmd'),(7,'Ok'); CREATE VIEW big_v AS SELECT 1 AS id FROM range(1048576);")
+        csv_p = tmp_path / "san.csv"
+        export_to_csv(csv_p, con=con, table_name="sc", sanitize_formulas=True)
+        csv_txt = csv_p.read_text(encoding="utf-8")
+        assert all(tok in csv_txt for tok in ("'=SUM(A1)", "'+cmd", "'-123", "'@mac", "'\tcmd", "Ok"))
+
+        xlsx_p = export_to_excel(tmp_path / "exports" / "out.xlsx", con=con, table_name="sc", sheet_name="Export", sanitize_formulas=True)
+        with zipfile.ZipFile(xlsx_p, "r") as zf:
+            xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            assert 't="inlineStr"' in xml
+            assert "&apos;=SUM(A1)" in xml or "'=SUM(A1)" in xml
+
+        with pytest.raises(ValueError, match="EXCEL_ROW_LIMIT_EXCEEDED"):
+            export_to_excel(tmp_path / "too_big.xlsx", con=con, table_name="big_v", sheet_name="Export")
+
+        pq_p = tmp_path / "out.parquet"
+        export_to_parquet(pq_p, con=con, table_name="sc")
+        assert con.execute(f"SELECT COUNT(*) FROM read_parquet('{pq_p.as_posix()}')").fetchone() == (7,)
+    finally:
+        con.close()
+
+    with ProjectStore(tmp_path / "proj_exp") as st:
+        exp_dir = (tmp_path / "proj_exp" / "exports").resolve()
+        assert resolve_export_destination("../../secret.csv", st) == exp_dir / "secret.csv"
+        assert resolve_export_destination(tmp_path / "outside" / "evil.xlsx", st) == exp_dir / "evil.xlsx"
+        inside = tmp_path / "proj_exp" / "custom" / "v.parquet"
+        assert resolve_export_destination(inside, st) == inside.resolve()
+
+    lin = write_guild_lineage_json(tmp_path / "lin.xlsx")
+    assert json.loads(lin.read_text(encoding="utf-8"))["standard"] == "GUILD"
+
+
+def test_utf16be_preview_and_ingest(tmp_path: Path) -> None:
+    """Verify UTF-16BE CSV/TSV preview and full Parquet ingest without temp leaks."""
+    u16_csv = tmp_path / "people_be.csv"
+    u16_csv.write_bytes(b"\xfe\xff" + "id,name\n1,Alice\n2,Élodie\n".encode("utf-16-be"))
+    u16_tsv = tmp_path / "people_be.tsv"
+    u16_tsv.write_bytes(b"\xfe\xff" + "id\tname\n10\tBob\n".encode("utf-16-be"))
+
+    with ProjectStore(tmp_path / "p_u16") as st:
+        st.initialize_layout("UTF16BE")
+        pv_csv = get_source_preview(st, file_path=u16_csv, limit=10)
+        assert pv_csv.columns == ["id", "name"]
+        assert pv_csv.total_rows == 2
+        assert [r["name"] for r in pv_csv.rows] == ["Alice", "Élodie"]
+
+        st.write_config({**st.read_config(), "sources": [{"name": "be_tsv", "file_path": str(u16_tsv)}]})
+        pv_ref = get_source_preview(st, "be_tsv", limit=10)
+        assert pv_ref.columns == ["id", "name"]
+        assert pv_ref.rows[0]["name"] == "Bob"
+        assert st.get_table_count("be_tsv") is None
+
+        res = IngestPipeline(st).ingest_source("be_src", u16_csv, unique_id_col="id")
+        assert res.row_count == 2
+        assert res.columns == ["__row", "id", "name"]
+        assert list(st.sources_dir.glob("*.u16be*")) == []
+
+
+def test_reingest_drops_norm_cache_view_rollback_and_truth_validation(tmp_path: Path) -> None:
+    """Verify norm_ cache drop, post-mapping unique_id validation, view rollback on failure, and run_ingest_job truth_col validation."""
+    with ProjectStore(tmp_path / "p_stale") as st:
+        st.initialize_layout("Stale Norm")
+        c1 = tmp_path / "s1.csv"
+        c2 = tmp_path / "s2.csv"
+        c1.write_text("raw_id,name,cluster\n1,Alice,c1\n", encoding="utf-8")
+        c2.write_text("raw_id,name,cluster\n1,Alice,c1\n2,Bob,c2\n", encoding="utf-8")
+
+        pipe = IngestPipeline(st)
+        pipe.ingest_source("s", c1, unique_id_col="raw_id")
+        con = st.get_duckdb_connection()
+        con.execute('CREATE TABLE "norm_s" AS SELECT * FROM "src_s"')
+        norm_pq = st.cache_dir / "norm_s.parquet"
+        norm_pq.write_bytes(b"stale")
+
+        pipe.ingest_source("s", c2, unique_id_col="raw_id")
+        assert not norm_pq.exists()
+        assert con.execute("SELECT 1 FROM information_schema.tables WHERE table_name='norm_s'").fetchone() is None
+
+        c3 = tmp_path / "s3.csv"
+        c3.write_text("raw_id,name,cluster\n9,Eve,c9\n", encoding="utf-8")
+        with patch.object(pipe, "_catalog_source", side_effect=RuntimeError("cat_fail")), pytest.raises(RuntimeError, match="cat_fail"):
+            pipe.ingest_source("s", c3, unique_id_col="raw_id")
+        assert con.execute('SELECT COUNT(*) FROM "src_s"').fetchone() == (2,)
+
+        with patch.object(pipe, "_catalog_source", side_effect=RuntimeError("init_fail")), pytest.raises(RuntimeError, match="init_fail"):
+            pipe.ingest_source("new_src", c3, unique_id_col="raw_id")
+        assert not (st.sources_dir / "new_src.parquet").exists()
+        assert con.execute("SELECT 1 FROM information_schema.tables WHERE table_name='src_new_src'").fetchone() is None
+
+        st.write_config({**st.read_config(), "sources": [{"name": "s", "unique_id_col": "raw_id", "mapping": {"raw_id": "unique_id"}}]})
+        register_source_view(st, "s", st.sources_dir / "s.parquet", unique_id_col="unique_id")
+        with pytest.raises(ValueError, match="raw_id"):
+            register_source_view(st, "s", st.sources_dir / "s.parquet", unique_id_col="raw_id")
+        re_mapped = pipe.ingest_source("s", c2, unique_id_col="raw_id")
+        assert re_mapped.unique_id_col == "unique_id"
+        assert "unique_id" in re_mapped.columns
+
+        c4 = tmp_path / "s4_extra.csv"
+        c4.write_text("raw_id,name,cluster,extra_col\n9,Eve,c9,ex\n", encoding="utf-8")
+        with patch.object(pipe, "_catalog_source", side_effect=RuntimeError("schema_fail")), pytest.raises(RuntimeError, match="schema_fail"):
+            pipe.ingest_source("s", c4, unique_id_col="raw_id")
+        assert "extra_col" not in [r[0] for r in con.execute('DESCRIBE "src_s"').fetchall()]
+
+        st.write_config({**st.read_config(), "sources": [{"name": "t_map", "mapping": {"raw_id": "unique_id", "cluster": "truth_cluster"}}]})
+        with st.get_sqlite_session() as sess:
+            sess.add_all([Job(id="j_bad_truth", kind="import", status="running"), Job(id="j_none_truth", kind="import", status="running"), Job(id="j_map_truth", kind="import", status="running")])
+            sess.commit()
+        with patch("fused_engine.ingest.submit_profile_job"):
+            with pytest.raises(ValueError, match="truth_col"):
+                run_ingest_job(JobContext("j_bad_truth", "import", {"name": "t_bad", "file_path": str(c1), "unique_id_col": "raw_id", "truth_col": "missing_col"}, st, threading.Event()))
+            assert not (st.sources_dir / "t_bad.parquet").exists()
+            run_ingest_job(JobContext("j_none_truth", "import", {"name": "t_none", "file_path": str(c1), "unique_id_col": "raw_id", "truth_col": "__none__"}, st, threading.Event()))
+            run_ingest_job(JobContext("j_map_truth", "import", {"name": "t_map", "file_path": str(c1), "unique_id_col": "raw_id", "truth_col": "cluster"}, st, threading.Event()))
+        srcs = {s["name"]: s for s in st.read_config()["sources"]}
+        assert srcs["t_none"]["truth_col"] == "__none__"
+        assert srcs["t_map"]["truth_col"] == "truth_cluster"
+
+
+def _seed_cached_source(st: ProjectStore, tmp_path: Path) -> tuple[IngestPipeline, duckdb.DuckDBPyConnection, Path, Path, Path]:
+    st.initialize_layout("Preserve Caches")
+    c1 = tmp_path / "s1.csv"
+    c2 = tmp_path / "s2.csv"
+    c1.write_text("raw_id,name\n1,Alice\n", encoding="utf-8")
+    c2.write_text("raw_id,name\n1,Alice\n2,Bob\n", encoding="utf-8")
+    pipe = IngestPipeline(st)
+    pipe.ingest_source("t_none", c1, unique_id_col="raw_id", truth_col="__none__")
+    con = st.get_duckdb_connection()
+    ensure_profile_table(con, "t_none")
+    save_column_profile(con, "t_none", ColumnProfile("name", "VARCHAR", 1, 0, 0.0, 1, "Alice", "Alice", 5.0, [], [], JunkStats(), None, None, datetime.now(UTC)))
+    prof_pq = st.cache_dir / "profile_t_none.parquet"
+    prof_pq.write_bytes(b"prof")
+    con.execute('CREATE TABLE "norm_t_none" AS SELECT * FROM "src_t_none"')
+    norm_t_pq = st.cache_dir / "norm_t_none.parquet"
+    norm_t_pq.write_bytes(b"norm")
+    st.mark_stage_done("normalize")
+    return pipe, con, c2, prof_pq, norm_t_pq
+
+
+def test_reingest_pre_errors_preserve_profile_and_norm_caches(tmp_path: Path) -> None:
+    """Verify early re-ingest validation/corruption/pre-cancel errors preserve existing profile and norm caches."""
+    with ProjectStore(tmp_path / "p_pre_err") as st:
+        pipe, con, c2, prof_pq, norm_t_pq = _seed_cached_source(st, tmp_path)
+        bad_csv = tmp_path / "corrupt_empty.csv"
+        bad_csv.write_bytes(b"")
+        pre_cancel = threading.Event()
+        pre_cancel.set()
+        with st.get_sqlite_session() as sess:
+            sess.add(Job(id="j_pre_can", kind="import", status="running"))
+            sess.commit()
+
+        bad_calls: tuple[Callable[[], object], ...] = (
+            lambda: pipe.ingest_source("t_none", bad_csv, unique_id_col="raw_id"),
+            lambda: pipe.ingest_source("t_none", c2, unique_id_col="raw_id", job_ctx=JobContext("j_pre_can", "import", {}, st, pre_cancel)),
+            lambda: pipe.ingest_source("t_none", c2, unique_id_col="missing_uid"),
+            lambda: pipe.ingest_source("t_none", c2, unique_id_col="raw_id", truth_col="missing_truth"),
+        )
+        for fn in bad_calls:
+            with pytest.raises((CorruptedFileError, EmptyFileError, JobCancelledException, ValueError)):
+                fn()
+
+        assert con.execute('SELECT COUNT(*) FROM "src_t_none"').fetchone() == (1,)
+        assert get_column_profile_cache(con, "t_none", "name") is not None
+        assert prof_pq.is_file()
+        assert norm_t_pq.is_file()
+        assert st.get_stage_state()["normalize"]["status"] == "done"
+
+
+def test_reingest_midflight_cancels_preserve_profile_and_norm_caches(tmp_path: Path) -> None:
+    """Verify mid-flight replace/view cancellations and config write failures roll back cleanly before succeeding."""
+    with ProjectStore(tmp_path / "p_preserve") as st:
+        pipe, con, c2, prof_pq, norm_t_pq = _seed_cached_source(st, tmp_path)
+        with st.get_sqlite_session() as sess:
+            sess.add_all([Job(id="j_post_rep", kind="import", status="running"), Job(id="j_post_syn", kind="import", status="running")])
+            sess.commit()
+
+        post_ev = threading.Event()
+        orig_replace = su.replace_atomic
+
+        def _cancel_after_replace(src: Path, dst: Path) -> None:
+            orig_replace(src, dst)
+            if dst.name == "t_none.parquet" and not post_ev.is_set():
+                post_ev.set()
+
+        with patch("fused_engine.sqlutil.replace_atomic", side_effect=_cancel_after_replace), pytest.raises(JobCancelledException):
+            pipe.ingest_source("t_none", c2, unique_id_col="raw_id", job_ctx=JobContext("j_post_rep", "import", {}, st, post_ev))
+
+        syn_ev = threading.Event()
+        orig_reg_view = register_source_view
+
+        def _cancel_after_view(store: ProjectStore, source_name: str, parquet_path: Path | str, unique_id_col: str | None = None, *, con: duckdb.DuckDBPyConnection | None = None, invalidate_caches: bool = True) -> str:
+            res = orig_reg_view(store, source_name, parquet_path, unique_id_col, con=con, invalidate_caches=invalidate_caches)
+            if source_name == "t_none" and not syn_ev.is_set():
+                syn_ev.set()
+            return res
+
+        with patch("fused_engine.ingest.register_source_view", side_effect=_cancel_after_view), pytest.raises(JobCancelledException):
+            pipe.ingest_source("t_none", c2, unique_id_col="raw_id", job_ctx=JobContext("j_post_syn", "import", {}, st, syn_ev))
+        with patch.object(st, "write_config", side_effect=OSError("cfg_write_fail")), pytest.raises(OSError, match="cfg_write_fail"):
+            pipe.ingest_source("t_none", c2, unique_id_col="raw_id")
+
+        assert con.execute('SELECT COUNT(*) FROM "src_t_none"').fetchone() == (1,)
+        assert get_column_profile_cache(con, "t_none", "name") is not None
+        assert prof_pq.is_file()
+        assert norm_t_pq.is_file()
+        assert st.get_stage_state()["normalize"]["status"] == "done"
+
+        pipe.ingest_source("t_none", c2, unique_id_col="raw_id")
+        assert con.execute('SELECT COUNT(*) FROM "src_t_none"').fetchone() == (2,)
+        assert get_column_profile_cache(con, "t_none", "name") is None
+        assert not prof_pq.exists()
+        assert not norm_t_pq.exists()
+
+
+def test_presets_transactions_lr_and_fake1000_dob_sentinel() -> None:
+    """Verify transactions_origin_destination l/r date offset rules + Same day level, and fake_1000 dob sentinel."""
+    tx_cfg = _PRESET_CONFIGS["transactions_origin_destination"]
+    tx_rules = {b["id"]: b["rule_sql"] for b in tx_cfg["blocking"]}
+    assert '(r."transaction_date" + INTERVAL 1 DAY) = l."transaction_date"' in tx_rules["br_memo4_plus1d"]
+    assert '(r."transaction_date" + INTERVAL 2 DAY) = l."transaction_date"' in tx_rules["br_memo4_plus2d"]
+    tx_date_cmp = next(c for c in tx_cfg["comparisons"] if c["output_column_name"] == "transaction_date")
+    tx_lvls = tx_date_cmp["comparison_levels"]
+    assert tx_lvls[0]["is_null_level"] is True
+    assert tx_lvls[1]["sql_condition"] == '"transaction_date_l" = "transaction_date_r"'
+    assert tx_lvls[1]["label"] == "Same day"
+
+    f1k_cfg = _PRESET_CONFIGS["fake_1000"]
+    dob_cmp = next(c for c in f1k_cfg["comparisons"] if c["output_column_name"] == "dob")
+    dob_null = dob_cmp["comparison_levels"][0]
+    assert dob_null["is_null_level"] is True
+    assert 'damerau_levenshtein(CAST("dob_l" AS VARCHAR), CAST("dob_r" AS VARCHAR)) = -100' in dob_null["sql_condition"]
+
+
+def test_catalog_source_syncs_top_level_unique_id_and_handles_null_sources(tmp_path: Path) -> None:
+    """Verify _catalog_source syncs unique_id_column_name and treats null sources config as empty."""
+    with ProjectStore(tmp_path / "p_uid_sync") as st:
+        st.initialize_layout("UID Sync")
+        pipe = IngestPipeline(st)
+        c_a = tmp_path / "a.csv"
+        c_b = tmp_path / "b.csv"
+        c_a2 = tmp_path / "a2.csv"
+        c_a.write_text("id_a,name\n1,Alice\n", encoding="utf-8")
+        c_b.write_text("id_b,name\n2,Bob\n", encoding="utf-8")
+        c_a2.write_text("id_b,name\n3,Carol\n", encoding="utf-8")
+
+        pipe.ingest_source("a", c_a, unique_id_col="id_a")
+        assert st.read_config().get("unique_id_column_name") == "id_a"
+        pipe.ingest_source("b", c_b, unique_id_col="id_b")
+        assert "unique_id_column_name" not in st.read_config()
+        pipe.ingest_source("a", c_a2, unique_id_col="id_b")
+        assert st.read_config().get("unique_id_column_name") == "id_b"
+
+    with ProjectStore(tmp_path / "p_null_src") as st_null:
+        st_null.initialize_layout("Null Sources")
+        st_null.write_config({**st_null.read_config(), "sources": None})
+        csv_path = tmp_path / "only.csv"
+        csv_path.write_text("id,name\n1,Alice\n", encoding="utf-8")
+        IngestPipeline(st_null).ingest_source("a", csv_path, unique_id_col="id")
+        assert [s["name"] for s in st_null.read_config()["sources"]] == ["a"]
+
+
+def test_reingest_cancel_then_resume_and_preview_encoding_override(tmp_path: Path) -> None:
+    """Verify re-ingest cancel-then-resume does not reuse restored backup, and preview passes encoding override."""
+    with ProjectStore(tmp_path / "p_res_enc") as st:
+        st.initialize_layout("Resume And Preview Encoding")
+        pipe = IngestPipeline(st)
+        r1 = tmp_path / "r1.csv"
+        r2 = tmp_path / "r2.csv"
+        r1.write_text("id,val\n1,old1\n2,old2\n", encoding="utf-8")
+        r2.write_text("id,val\n10,new1\n20,new2\n", encoding="utf-8")
+        pipe.ingest_source("r_src", r1, unique_id_col="id")
+
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_re_res", kind="import", status="running"))
+            s.commit()
+
+        cancel_ev = threading.Event()
+        ctx = JobContext("j_re_res", "import", {"name": "r_src", "file_path": str(r2), "unique_id_col": "id"}, st, cancel_ev)
+        orig_reg = register_source_view
+
+        def _cancel_on_view(store: ProjectStore, source_name: str, parquet_path: Path | str, unique_id_col: str | None = None, *, con: duckdb.DuckDBPyConnection | None = None, invalidate_caches: bool = True) -> str:
+            res = orig_reg(store, source_name, parquet_path, unique_id_col, con=con, invalidate_caches=invalidate_caches)
+            cancel_ev.set()
+            return res
+
+        with patch("fused_engine.ingest.register_source_view", side_effect=_cancel_on_view), pytest.raises(JobCancelledException):
+            pipe.ingest_source("r_src", r2, unique_id_col="id", job_ctx=ctx)
+
+        con = st.get_duckdb_connection()
+        assert con.execute('SELECT val FROM "src_r_src" ORDER BY id').fetchall() == [("old1",), ("old2",)]
+        assert ctx.is_checkpoint_done("convert", "r_src") is True
+
+        cancel_ev.clear()
+        resumed = pipe.ingest_source("r_src", r2, unique_id_col="id", job_ctx=ctx)
+        assert resumed.row_count == 2
+        assert con.execute('SELECT id, val FROM "src_r_src" ORDER BY id').fetchall() == [(10, "new1"), (20, "new2")]
+
+        late_latin = tmp_path / "late_latin.csv"
+        pad_rows = "".join(f"{i},ascii\n" for i in range(8000))
+        late_latin.write_bytes(b"id,name\n" + pad_rows.encode("ascii") + b"9999,Ren\xe9\n")
+        assert sniff_csv_charset(late_latin) == "utf-8"
+        pv = get_source_preview(st, file_path=late_latin, limit=5, encoding="latin-1")
+        assert pv.columns == ["id", "name"]
+        assert pv.total_rows == 8001
+
+
+def _write_mixed_and_hidden_xlsx(path: Path) -> None:
+    cells = [f'<row r="{r}"><c r="A{r}"><v>{r - 1}</v></c><c r="B{r}"><v>{10000 + r}</v></c><c r="C{r}"><v>{r - 1}.5</v></c></row>' for r in range(2, 2055)]
+    cells.append('<row r="2055"><c r="A2055"><v>2054</v></c><c r="B2055" t="inlineStr"><is><t>ABC-99</t></is></c><c r="C2055"><v>2054.5</v></c></row>')
+    vis_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="B1" t="inlineStr"><is><t>zip</t></is></c><c r="C1" t="inlineStr"><is><t>amt</t></is></c></row>' + "".join(cells) + "</sheetData></worksheet>"
+    )
+    hid_xml = '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>wrong</t></is></c></row></sheetData></worksheet>'
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="HiddenFirst" sheetId="1" state="hidden" r:id="rId1"/><sheet name="VisibleData" sheetId="2" r:id="rId2"/></sheets></workbook>',
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>',
+        )
+        zf.writestr("xl/worksheets/sheet1.xml", hid_xml)
+        zf.writestr("xl/worksheets/sheet2.xml", vis_xml)
+
+
+def test_post64k_cp1252_csv_xlsx_mixed_bigint_ids_and_raw_catalog_cols(tmp_path: Path) -> None:
+    """Verify post-64KB CP1252 CSV retry, XLSX mixed-type + integral DOUBLE->BIGINT IDs + visible sheet preview, and raw catalog columns."""
+    late_cp1252 = tmp_path / "late_cp1252.csv"
+    late_cp1252.write_bytes(b"id,name\n" + b"1,John Smith\n" * 6000 + "6001,René Descartes — €100\n".encode("cp1252"))
+    bom_corrupt = tmp_path / "bom_corrupt.csv"
+    bom_corrupt.write_bytes(b"\xef\xbb\xbfid,name\n" + b"1,John Smith\n" * 6000 + b"6001,\xff\xfe\n")
+
+    int_xlsx = tmp_path / "int_ids.xlsx"
+    con0 = duckdb.connect(":memory:")
+    try:
+        ensure_excel_extension(con0)
+        con0.execute(f"COPY (SELECT 1 AS id, 'Alice' AS given_name, 19.99 AS price UNION ALL SELECT 2, 'Bob', 20.0) TO '{int_xlsx.as_posix()}' (FORMAT xlsx, HEADER true)")
+    finally:
+        con0.close()
+
+    mixed_xlsx = tmp_path / "mixed_hidden.xlsx"
+    _write_mixed_and_hidden_xlsx(mixed_xlsx)
+
+    with ProjectStore(tmp_path / "p_edge_ingest") as st:
+        st.initialize_layout("Edge Ingest")
+        pipe = IngestPipeline(st)
+
+        res_cp = pipe.ingest_source("cp_late", late_cp1252, unique_id_col="id")
+        assert res_cp.row_count == 6001
+        con = st.get_duckdb_connection()
+        assert con.execute("SELECT name FROM src_cp_late WHERE id = 6001").fetchone() == ("René Descartes — €100",)
+        assert get_source_preview(st, file_path=late_cp1252, limit=5).total_rows > 0
+
+        with pytest.raises(CorruptedFileError):
+            pipe.ingest_source("bom_bad", bom_corrupt, unique_id_col="id")
+
+        res_int = pipe.ingest_source("xlsx_int", int_xlsx, unique_id_col="id")
+        assert res_int.row_count == 2
+        assert res_int.schema["id"] == "BIGINT"
+        assert res_int.schema["price"] == "DOUBLE"
+        assert [r[0] for r in con.execute("SELECT CAST(id AS VARCHAR) FROM src_xlsx_int ORDER BY id").fetchall()] == ["1", "2"]
+
+        res_mix = pipe.ingest_source("xlsx_mix", mixed_xlsx, unique_id_col="id")
+        assert res_mix.row_count == 2054
+        assert con.execute("SELECT CAST(id AS VARCHAR), zip FROM src_xlsx_mix WHERE CAST(id AS VARCHAR) = '2054'").fetchone() == ("2054", "ABC-99")
+
+        st.write_config({**st.read_config(), "sources": [*st.read_config()["sources"], {"name": "unmounted_mix", "file_path": str(mixed_xlsx)}]})
+        ref_sql = _resolve_preview_ref(st, con, "unmounted_mix")
+        assert ref_sql is not None
+        assert "VisibleData" in ref_sql
+
+        st.write_config({**st.read_config(), "sources": [{"name": "sec", "columns": ["id", "given_name", "price"], "mapping": {"given_name": "fname"}}]})
+        pipe.ingest_source("sec", int_xlsx, unique_id_col="id")
+        sec_cfg = next(s for s in st.read_config()["sources"] if s["name"] == "sec")
+        assert sec_cfg["columns"] == ["id", "given_name", "price"]
+        assert sec_cfg["mapping"] == {"given_name": "fname"}
+        assert "fname" in [r[0] for r in con.execute("DESCRIBE src_sec").fetchall()]
+
+
+def test_transcode_utf16be_max_bytes_and_register_view_limit_zero(tmp_path: Path) -> None:
+    """Verify _transcode_utf16be_to_utf8 max_bytes truncation, ensure_excel_extension fallback, and register_source_view LIMIT 0 validation."""
+    src_u16 = tmp_path / "be_trunc.csv"
+    dst_u8 = tmp_path / "be_trunc.utf8.csv"
+    src_u16.write_bytes(b"\xfe\xff" + "id,name\n1,Alice\n2,Bob\n3,Carol\n".encode("utf-16-be"))
+    ext_dir = tmp_path / "ext_bundle"
+    ext_dir.mkdir()
+    bundled_ext = ext_dir / "fake_ext.duckdb_extension"
+    bundled_ext.write_bytes(b"not-a-valid-extension")
+    mock_con = MagicMock()
+    mock_con.execute.side_effect = [duckdb.IOException("not installed"), None]
+
+    _transcode_utf16be_to_utf8(src_u16, dst_u8, max_bytes=40)
+    with patch("fused_engine.ingest._find_bundled_extension_dir", return_value=ext_dir):
+        ensure_excel_extension(mock_con, "fake_ext")
+
+    assert dst_u8.read_text(encoding="utf-8") == "id,name\n1,Alice\n"
+    assert mock_con.execute.call_count == 2
+    assert bundled_ext.resolve().as_posix() in mock_con.execute.call_args_list[1].args[0]
+
+    with duckdb.connect(":memory:") as real_con:
+        with patch("fused_engine.ingest._find_bundled_extension_dir", return_value=None), pytest.raises(CorruptedFileError, match="not found"):
+            ensure_excel_extension(real_con, "fake_ext")
+        with patch("fused_engine.ingest._find_bundled_extension_dir", return_value=ext_dir), pytest.raises(CorruptedFileError, match="extension load failed"):
+            ensure_excel_extension(real_con, "fake_ext")
+
+    pq_path = tmp_path / "src.parquet"
+    pq.write_table(pa.table({"id": [1, 2, 3], "name": ["a", "b", "c"]}), str(pq_path))
+    with ProjectStore(tmp_path / "p_reg") as st:
+        st.initialize_layout("RegLimitZero")
+        spy_con = MagicMock(wraps=st.get_duckdb_connection())
+        view_name = register_source_view(st, "s_fast", pq_path, unique_id_col="id", con=spy_con)
+        assert view_name == "src_s_fast"
+        executed_sql = [str(c.args[0]) for c in spy_con.execute.call_args_list]
+        assert f'SELECT 1 FROM "{view_name}" LIMIT 0' in executed_sql
+        assert not any("count(" in sql.lower() for sql in executed_sql)

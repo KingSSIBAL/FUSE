@@ -1,0 +1,556 @@
+"""Unit tests for Splink Layer predict/pool adapters, term-frequency caching/registration, clustering, and truth metrics."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import patch
+
+import pytest
+import splink.comparison_library as cl
+from splink import Linker, SettingsCreator, block_on
+
+from fused_engine import review
+from fused_engine.splink_layer import cluster, predict, slt_scoring, training
+from fused_engine.splink_layer import tf as splink_tf
+from fused_engine.sqlutil import table_exists
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    import duckdb
+
+
+def test_v4_relation_registration_and_predict_adapters(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify V4 relation registration in create_splink_linker and chunked blocking/scoring adapters."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE people (unique_id INT, fn VARCHAR, sn VARCHAR, active BOOLEAN); "
+        "INSERT INTO people VALUES (1,'Alice','Smith',true),(2,'Alice','Smith',false),(3,'Bob','Jones',true); "
+        'CREATE TABLE "order" (unique_id INT, fn VARCHAR); INSERT INTO "order" VALUES (1,\'A\'); '
+        'CREATE TABLE "tbl-hyphen" (unique_id INT, fn VARCHAR); INSERT INTO "tbl-hyphen" VALUES (1,\'A\');'
+    )
+    sc = SettingsCreator(link_type="dedupe_only", comparisons=[cl.ExactMatch("fn")], blocking_rules_to_generate_predictions=[block_on("fn")])
+    rel = con.sql("SELECT unique_id, fn FROM people WHERE active = true")
+
+    # Act / Assert
+    for idx, inp in enumerate([{"r": rel}, {"people": "people"}, {"order": "order"}, {"tbl-hyphen": "tbl-hyphen"}]):
+        lnk = predict.create_splink_linker(con, cast("Any", inp), sc, tmp_path / f"l_{idx}")
+        assert isinstance(lnk, Linker)
+
+    with pytest.raises(ValueError, match="missing"):
+        predict.create_splink_linker(con, {"evil": "people; DROP TABLE people; --"}, sc, tmp_path)
+
+    lnk_p = predict.create_splink_linker(con, {"people": "people"}, sc, tmp_path / "p")
+    c1 = predict.compute_blocked_pairs_for_chunk(lnk_p, (1, 1), (1, 1), tmp_path / "c1.parquet")
+    s1 = predict.score_blocked_pairs_chunk(lnk_p, c1, tmp_path / "s1.parquet", threshold_match_weight=-20.0)
+    assert {"match_weight", "match_probability", "unique_id_l", "unique_id_r"} <= set(con.read_parquet(str(s1)).columns)
+
+
+def test_compute_splink_graph_metrics_with_node_id_and_missing_probability(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify GRAPH-METRICS-HAIRBALL-NODE-ID-SPLINK-BINDER-CRASH: compute_splink_graph_metrics creates adapter views for node_id and computes match_probability."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE cl_node_id (cluster_id INT, node_id INT); INSERT INTO cl_node_id VALUES (1, 1), (1, 2), (2, 3); CREATE TABLE ed_node_id (node_id_l INT, node_id_r INT, match_weight DOUBLE); INSERT INTO ed_node_id VALUES (1, 2, 5.0);"
+    )
+
+    # Act
+    cent, bridges, dens = cluster.compute_splink_graph_metrics(con, "cl_node_id", "ed_node_id")
+    remaining = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '_fused_gm_%' OR table_name LIKE '__splink__%'").fetchall()]
+
+    # Assert
+    assert 1 in dens
+    assert cent[1] == 1.0
+    assert cent[2] == 1.0
+    assert bridges == [(1, 2)]
+    assert remaining == []
+
+
+def test_compute_splink_graph_metrics_multisource_compositing(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify multi-source compute_splink_graph_metrics composites source_dataset + unique_id and _filter_hairball_subtables counts distinct composite nodes."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE ms_cl (cluster_id VARCHAR, unique_id INT, source_dataset VARCHAR); "
+        "INSERT INTO ms_cl VALUES ('c1', 1, 's1'), ('c1', 1, 's2'); "
+        "CREATE TABLE ms_ed (unique_id_l INT, unique_id_r INT, source_dataset_l VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO ms_ed VALUES (1, 1, 's1', 's2', 5.0);"
+    )
+    con.execute(
+        "CREATE TABLE hb_ms_cl AS SELECT 'hb' AS cluster_id, i::INT AS unique_id, 's1' AS source_dataset FROM range(1, 301) t(i) "
+        "UNION ALL SELECT 'hb', i::INT, 's2' FROM range(1, 301) t(i); "
+        "CREATE TABLE hb_ms_ed AS SELECT 1::INT AS unique_id_l, 1::INT AS unique_id_r, 's1' AS source_dataset_l, 's2' AS source_dataset_r;"
+    )
+
+    # Act
+    cent, bridges, dens = cluster.compute_splink_graph_metrics(con, "ms_cl", "ms_ed")
+    cs, _es, hb_dens, drop_tbls = cluster._filter_hairball_subtables(con, "hb_ms_cl", "hb_ms_ed")
+    try:
+        row_cnt = con.execute(f'SELECT COUNT(*) FROM "{cs}"').fetchone()
+    finally:
+        cluster._drop_tbls(con, *drop_tbls)
+
+    # Assert
+    assert dens["c1"] == 1.0
+    assert cent["s1:1"] == 1.0
+    assert cent["s2:1"] == 1.0
+    assert bridges == [("s1:1", "s2:1")]
+    assert "hb" in hb_dens
+    assert row_cnt is not None
+    assert row_cnt[0] == 0
+
+
+def test_custom_unique_id_pool_flip_histogram_and_truth_metrics(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify score_pool_pairs, compute_pool_flip_rate, histogram, and pairwise truth metrics work with custom unique_id_column_name."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE people_cid (person_id INT, fn VARCHAR, cluster INT); INSERT INTO people_cid VALUES (10, 'Alice', 1), (20, 'Alice', 1), (30, 'Bob', 2);")
+    cfg = {"link_type": "dedupe_only", "unique_id_column_name": "person_id", "comparisons": [cl.ExactMatch("fn")], "blocking_rules_to_generate_predictions": ["l.fn = r.fn"]}
+    lnk = predict.create_splink_linker(con, "people_cid", cfg, tmp_path / "cid_lnk", validate_settings=False)
+    con.execute("CREATE TABLE raw_pool_cid (person_id_l INT, person_id_r INT); INSERT INTO raw_pool_cid VALUES (10, 20);")
+    p_prev = tmp_path / "flip_prev.parquet"
+    p_curr = tmp_path / "flip_curr.parquet"
+    con.execute(f"COPY (SELECT 10 AS person_id_l, 20 AS person_id_r, 1.5::DOUBLE AS match_weight) TO '{p_prev.as_posix()}' (FORMAT PARQUET)")
+    con.execute(f"COPY (SELECT 10 AS person_id_l, 20 AS person_id_r, -1.5::DOUBLE AS match_weight) TO '{p_curr.as_posix()}' (FORMAT PARQUET)")
+    con.execute("CREATE TABLE scored_cid (person_id_l INT, person_id_r INT, match_weight DOUBLE); INSERT INTO scored_cid VALUES (10, 20, 4.0), (20, 30, -3.0);")
+
+    # Act
+    pool_out = predict.score_pool_pairs(lnk, "raw_pool_cid", tmp_path / "pool_cid.parquet", threshold_match_weight=None)
+    pool_cols = set(con.read_parquet(str(pool_out)).columns)
+    sampled = review.sample_review_batch_cte(con, pool_out, batch_size=5, threshold_weight=0.0, seed=42)
+    flips, rate = predict.compute_pool_flip_rate(con, p_prev, p_curr, threshold_weight=0.0)
+    hist = training.generate_splink_match_weights_histogram(con, "scored_cid")
+    metrics = training.compute_splink_pairwise_truth_metrics(con, "scored_cid", "people_cid", "person_id", "CAST(cluster AS VARCHAR)", threshold_weight=0.0)
+
+    # Assert
+    assert {"person_id_l", "person_id_r", "unique_id_l", "unique_id_r", "pair_id", "source_dataset_l", "source_dataset_r", "match_weight"} <= pool_cols
+    assert {str(r["unique_id"]) for r in sampled} == {"10", "20"}
+    assert flips == 1
+    assert rate == pytest.approx(1.0)
+    assert len(hist) > 0
+    assert metrics["precision"] == pytest.approx(1.0)
+    assert metrics["recall"] == pytest.approx(1.0)
+
+
+def test_asymmetric_multisource_score_pairs_wide_and_waterfall_with_tf(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify score_pairs_wide and score_pair_waterfall_from_settings pad asymmetric dicts and temp views for TF."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE asym_l (unique_id INT, fn VARCHAR, email VARCHAR); INSERT INTO asym_l VALUES (1, 'Alice', 'a@x'); CREATE TABLE asym_r (unique_id INT, fn VARCHAR, phone VARCHAR); INSERT INTO asym_r VALUES (2, 'Alice', '555');")
+    cfg: dict[str, Any] = {
+        "link_type": "link_only",
+        "comparisons": [
+            {"output_column_name": "fn", "comparison_levels": [{"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True}, {"sql_condition": '"fn_l" = "fn_r"', "tf_adjustment_column": "fn"}, {"sql_condition": "ELSE"}]},
+            {
+                "output_column_name": "email",
+                "comparison_levels": [{"sql_condition": '"email_l" IS NULL OR "email_r" IS NULL', "is_null_level": True}, {"sql_condition": '"email_l" = "email_r"', "tf_adjustment_column": "email"}, {"sql_condition": "ELSE"}],
+            },
+            {
+                "output_column_name": "phone",
+                "comparison_levels": [{"sql_condition": '"phone_l" IS NULL OR "phone_r" IS NULL', "is_null_level": True}, {"sql_condition": '"phone_l" = "phone_r"', "tf_adjustment_column": "phone"}, {"sql_condition": "ELSE"}],
+            },
+        ],
+    }
+    rec_l = {"unique_id": 1, "fn": "Alice", "email": "a@x", "source_dataset": "asym_l"}
+    rec_r = {"unique_id": 2, "fn": "Alice", "phone": "555", "source_dataset": "asym_r"}
+    it = {"asym_l": "asym_l", "asym_r": "asym_r"}
+
+    # Act
+    wide = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "asym_sw", [(rec_l, rec_r)], input_tables=it)
+    wf = slt_scoring.score_pair_waterfall_from_settings(con, cfg, tmp_path / "asym_wf", rec_l, rec_r, input_tables=it)
+    leaked = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%' OR table_name LIKE '_fuse_dummy_wide_%'").fetchall()]
+
+    # Assert
+    assert len(wide) == 1
+    assert isinstance(wide[0].get("match_weight"), float)
+    assert isinstance(wide[0].get("match_probability"), float)
+    assert 0.0 < wide[0]["match_probability"] < 1.0
+    assert wide[0].get("gamma_fn") == 1
+    assert wide[0].get("gamma_email") == -1
+    assert wide[0].get("gamma_phone") == -1
+    assert isinstance(wf, dict)
+    assert "layer" in wf or "encoding" in wf
+    assert leaked == []
+
+
+def test_cluster_multisource_colon_uid_no_prefix_collision(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify colon-containing UIDs across sources are qualified via qualify_uid_sql without colliding in SBL, hairball filter, or graph metrics."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE col_nodes (unique_id VARCHAR, source_dataset VARCHAR); "
+        "INSERT INTO col_nodes VALUES ('urn:1', 'src_a'), ('urn:1', 'src_b'), ('b:b_id', 'src_a'), ('b_id', 'src_b'); "
+        "CREATE TABLE col_edges (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO col_edges VALUES ('urn:1', 'src_a', 'urn:1', 'src_b', 6.0);"
+    )
+    con.execute(
+        "CREATE TABLE col_cl (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR); "
+        "INSERT INTO col_cl VALUES ('c1', 'urn:1', 'src_a'), ('c1', 'urn:1', 'src_b'), ('c2', 'b:b_id', 'src_a'), ('c2', 'b_id', 'src_b'); "
+        "CREATE TABLE col_ed (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO col_ed VALUES ('urn:1', 'src_a', 'urn:1', 'src_b', 6.0), ('b:b_id', 'src_a', 'b_id', 'src_b', 6.0);"
+    )
+
+    # Act
+    cluster.cluster_single_best_links_standalone(con, "col_nodes", "col_edges", "col_sbl_out")
+    sbl_rows = {(str(u), str(s)): str(c) for c, u, s in con.execute("SELECT cluster_id, unique_id, source_dataset FROM col_sbl_out").fetchall()}
+    cent, bridges, dens = cluster.compute_splink_graph_metrics(con, "col_cl", "col_ed")
+
+    # Assert
+    assert sbl_rows[("urn:1", "src_a")] == sbl_rows[("urn:1", "src_b")]
+    assert sbl_rows[("b:b_id", "src_a")] != sbl_rows[("b_id", "src_b")]
+    assert len({sbl_rows[("urn:1", "src_a")], sbl_rows[("b:b_id", "src_a")], sbl_rows[("b_id", "src_b")]}) == 3
+    assert set(cent) == {"a:urn:1", "b:urn:1", "a:b:b_id", "b:b_id"}
+    assert bridges == [("a:b:b_id", "b:b_id"), ("a:urn:1", "b:urn:1")]
+    assert dens["c1"] == 1.0
+    assert dens["c2"] == 1.0
+
+
+def test_score_pairs_wide_and_waterfall_distinct_uids_and_cfg(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify score_pairs_wide and score_pair_waterfall_from_settings thread cfg, preserve aliases, resolve per-source UIDs, and handle numeric uc."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE sw_tl (left_pk INT, fn VARCHAR); INSERT INTO sw_tl VALUES (1, 'Alice'), (2, 'Alice'), (3, 'Bob'); CREATE TABLE sw_tr (right_pk VARCHAR, fn VARCHAR); INSERT INTO sw_tr VALUES ('r1', 'Alice'), ('r2', 'Bob');")
+    project_cfg: dict[str, Any] = {"link_mode": "link_only", "sources": [{"name": "left_alias", "unique_id_col": "left_pk"}, {"name": "right_alias", "unique_id_col": "right_pk"}]}
+    fn_comp = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.9, "u_probability": 0.1, "tf_adjustment_column": "fn"},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    link_settings: dict[str, Any] = {"link_type": "link_only", "unique_id_column_name": "left_pk", "comparisons": [fn_comp]}
+    pairs = [
+        ({"left_pk": 1, "fn": "Alice", "source_dataset": "left_alias"}, {"right_pk": "r1", "fn": "Alice", "source_dataset": "right_alias"}),
+        ({"left_pk": 3, "fn": "Bob", "source_dataset": "left_alias"}, {"right_pk": "r2", "fn": "Bob", "source_dataset": "right_alias"}),
+    ]
+    dedupe_settings: dict[str, Any] = {"link_type": "dedupe_only", "unique_id_column_name": "left_pk", "comparisons": [fn_comp]}
+
+    # Act
+    wide = slt_scoring.score_pairs_wide(con, link_settings, tmp_path / "dist_sw", pairs, input_tables={"left_alias": "sw_tl", "right_alias": "sw_tr"}, cfg=project_cfg)
+    wf = slt_scoring.score_pair_waterfall_from_settings(con, link_settings, tmp_path / "dist_wf", pairs[0][0], pairs[0][1], input_tables={"left_alias": "sw_tl", "right_alias": "sw_tr"}, cfg=project_cfg)
+    num_wide = slt_scoring.score_pairs_wide(
+        con, dedupe_settings, tmp_path / "num_sw", [({"left_pk": 1, "fn": "Alice"}, {"left_pk": 2, "fn": "Alice"}), ({"left_pk": 1, "fn": "Alice"}, {"left_pk": 3, "fn": "Bob"})], input_tables={"sw_tl": "sw_tl"}
+    )
+
+    # Assert
+    assert [(r["left_pk_l"], r["left_pk_r"]) for r in wide] == [(1, "r1"), (3, "r2")]
+    assert wide[0].get("tf_fn_l") == pytest.approx(0.6)
+    assert wide[1].get("tf_fn_l") == pytest.approx(0.4)
+    assert isinstance(wf, dict)
+    assert "layer" in wf
+    assert [(r["left_pk_l"], r["left_pk_r"]) for r in num_wide] == [(1, 2), (1, 3)]
+    assert num_wide[0]["match_weight"] > num_wide[1]["match_weight"]
+
+
+def test_create_splink_linker_strips_fuse_keys_on_compile_fallback(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify create_splink_linker strips __fuse_* metadata keys before compile_settings and Linker fallback."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE fk_tbl (unique_id INT, fn VARCHAR); INSERT INTO fk_tbl VALUES (1, 'Alice');")
+    raw_settings: dict[str, Any] = {"link_type": "dedupe_only", "comparisons": [], "__fuse_splink_version": "5.0.0", "__fuse_extra": True}
+
+    # Act
+    with patch.object(predict, "compile_settings", side_effect=ValueError("uncompilable")):
+        lnk = predict.create_splink_linker(con, {"fk_tbl": "fk_tbl"}, raw_settings, tmp_path / "fk_dir", validate_settings=False)
+
+    # Assert
+    settings_obj: Any = lnk._settings_obj
+    as_dict = settings_obj.as_dict()
+    assert not any(str(k).startswith("__fuse_") for k in as_dict)
+    assert "__fuse_splink_version" in raw_settings
+
+
+def test_compute_pairwise_truth_metrics_qualified_uids_and_link_only_filter(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify compute_splink_pairwise_truth_metrics handles already-qualified UIDs and filters intra-source pairs in link_only."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE qt_truth (unique_id VARCHAR, source_dataset VARCHAR, cluster INT); "
+        "INSERT INTO qt_truth VALUES ('a:1', 'src_a', 1), ('b:1', 'src_b', 1); "
+        "CREATE TABLE qt_scored (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO qt_scored VALUES ('a:1', 'src_a', 'b:1', 'src_b', 5.0);"
+        "CREATE TABLE lo_truth (unique_id INT, source_dataset VARCHAR, cluster INT); "
+        "INSERT INTO lo_truth VALUES (1, 'lt_a', 1), (2, 'lt_a', 1), (10, 'lt_b', 1), (20, 'lt_b', 2); "
+        "CREATE TABLE lo_scored (unique_id_l INT, source_dataset_l VARCHAR, unique_id_r INT, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO lo_scored VALUES (1, 'lt_a', 10, 'lt_b', 5.0), (1, 'lt_a', 2, 'lt_a', 5.0);"
+    )
+
+    # Act
+    m_qual = training.compute_splink_pairwise_truth_metrics(con, "qt_scored", "qt_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_only")
+    m_lo = training.compute_splink_pairwise_truth_metrics(con, "lo_scored", "lo_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_only")
+    m_link = training.compute_splink_pairwise_truth_metrics(con, "lo_scored", "lo_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link")
+
+    # Assert
+    assert m_qual["precision"] == pytest.approx(1.0)
+    assert m_qual["recall"] == pytest.approx(1.0)
+    assert m_qual["f1"] == pytest.approx(1.0)
+    assert m_lo["precision"] == pytest.approx(1.0)
+    assert m_lo["recall"] == pytest.approx(0.5)
+    assert m_link["precision"] == pytest.approx(1.0)
+    assert m_link["recall"] == pytest.approx(0.5)
+
+
+def test_compute_pairwise_truth_metrics_dedupe_only_on_multisource(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify dedupe/dedupe_only evaluates intra-source pairs and filters cross-source pairs on multi-source truth tables."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE dm_truth (unique_id INT, source_dataset VARCHAR, cluster INT); "
+        "INSERT INTO dm_truth VALUES (1, 'src_a', 1), (2, 'src_a', 1), (3, 'src_a', 2), (10, 'src_b', 1), (20, 'src_b', 3); "
+        "CREATE TABLE dm_scored (unique_id_l INT, source_dataset_l VARCHAR, unique_id_r INT, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO dm_scored VALUES (1, 'src_a', 2, 'src_a', 5.0), (1, 'src_a', 10, 'src_b', 5.0);"
+    )
+
+    # Act
+    m_do = training.compute_splink_pairwise_truth_metrics(con, "dm_scored", "dm_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe_only")
+    m_d = training.compute_splink_pairwise_truth_metrics(con, "dm_scored", "dm_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe")
+
+    # Assert
+    for m in (m_do, m_d):
+        assert m["precision"] == pytest.approx(1.0)
+        assert m["recall"] == pytest.approx(1.0)
+        assert m["f1"] == pytest.approx(1.0)
+
+
+def test_compute_pairwise_truth_metrics_single_source_qualified_and_mixed_prefix(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify 1-source _fuse_multi_truth qualifies bare UIDs, respects link_only, and groups mixed src_ prefixes by canonical source."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE s1_truth (source_dataset VARCHAR, unique_id VARCHAR, cluster INT); "
+        "INSERT INTO s1_truth VALUES ('a', '1', 1), ('a', '2', 1), ('a', '3', 2); "
+        "CREATE TABLE s1_scored (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO s1_scored VALUES ('a:1', 'a', 'a:2', 'a', 5.0), ('a:1', 'a', 'b:1', 'b', 5.0); "
+        "CREATE TABLE mp_truth (source_dataset VARCHAR, unique_id VARCHAR, cluster INT); "
+        "INSERT INTO mp_truth VALUES ('src_a', '1', 1), ('a', '2', 1), ('src_a', '3', 2), ('a', '4', 3); "
+        "CREATE TABLE mp_scored (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO mp_scored VALUES ('1', 'src_a', '2', 'a', 5.0), ('3', 'src_a', '4', 'a', 5.0);"
+    )
+
+    # Act
+    m_def = training.compute_splink_pairwise_truth_metrics(con, "s1_scored", "s1_truth", "unique_id", "CAST(cluster AS VARCHAR)")
+    m_ld = training.compute_splink_pairwise_truth_metrics(con, "s1_scored", "s1_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_and_dedupe")
+    m_de = training.compute_splink_pairwise_truth_metrics(con, "s1_scored", "s1_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe_only")
+    m_lo = training.compute_splink_pairwise_truth_metrics(con, "s1_scored", "s1_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_only")
+    m_mp_def = training.compute_splink_pairwise_truth_metrics(con, "mp_scored", "mp_truth", "unique_id", "CAST(cluster AS VARCHAR)")
+    m_mp_de = training.compute_splink_pairwise_truth_metrics(con, "mp_scored", "mp_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe_only")
+
+    # Assert
+    for m in (m_def, m_ld, m_de):
+        assert m["precision"] == pytest.approx(1.0)
+        assert m["recall"] == pytest.approx(1.0)
+        assert m["f1"] == pytest.approx(1.0)
+    assert m_lo["precision"] == pytest.approx(0.0)
+    assert m_lo["recall"] == pytest.approx(0.0)
+    assert m_lo["f1"] == pytest.approx(0.0)
+    assert m_mp_def["precision"] == pytest.approx(0.5)
+    assert m_mp_def["recall"] == pytest.approx(1.0)
+    assert m_mp_de["precision"] == pytest.approx(0.5)
+    assert m_mp_de["recall"] == pytest.approx(1.0)
+
+
+def test_compute_pairwise_truth_metrics_case_insensitive_src_and_prefix_strip(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify truth/scored source_dataset matching ignores casing, whitespace, and SRC_/NORM_ prefixes."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE ci_truth (unique_id VARCHAR, source_dataset VARCHAR, cluster INT); "
+        "INSERT INTO ci_truth VALUES ('1', 'Sales_A', 1), ('Sales_A:2', 'NORM_Sales_A', 1), ('3', 'Sales_B', 1), ('4', 'SRC_Sales_B', 2); "
+        "CREATE TABLE ci_scored (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO ci_scored VALUES ('1', 'sales_a', 'SRC_Sales_A:2', '  src_sales_a ', 5.0), ('1', 'sales_a', '3', 'SRC_Sales_B', 5.0);"
+    )
+
+    # Act
+    m_all = training.compute_splink_pairwise_truth_metrics(con, "ci_scored", "ci_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_and_dedupe")
+    m_lo = training.compute_splink_pairwise_truth_metrics(con, "ci_scored", "ci_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_only")
+    m_de = training.compute_splink_pairwise_truth_metrics(con, "ci_scored", "ci_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe_only")
+
+    # Assert
+    assert m_all["precision"] == pytest.approx(1.0)
+    assert m_all["recall"] == pytest.approx(2 / 3)
+    assert m_lo["precision"] == pytest.approx(1.0)
+    assert m_lo["recall"] == pytest.approx(0.5)
+    assert m_lo["f1"] == pytest.approx(2 / 3)
+    assert m_de["precision"] == pytest.approx(1.0)
+    assert m_de["recall"] == pytest.approx(1.0)
+    assert m_de["f1"] == pytest.approx(1.0)
+
+
+def test_score_blocked_pairs_chunk_allows_none_threshold(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify score_blocked_pairs_chunk accepts threshold_match_weight=None for unthresholded scoring."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE p_none (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO p_none VALUES (1, 'Alice', 'Smith'), (2, 'Alice', 'Jones');")
+    sc = SettingsCreator(link_type="dedupe_only", comparisons=[cl.ExactMatch("fn"), cl.ExactMatch("sn")], blocking_rules_to_generate_predictions=[block_on("fn")])
+    lnk = predict.create_splink_linker(con, {"p_none": "p_none"}, sc, tmp_path / "p_none_dir")
+    chunk_pq = predict.compute_blocked_pairs_for_chunk(lnk, (1, 1), (1, 1), tmp_path / "chunk_none.parquet")
+
+    # Act
+    scored_pq = predict.score_blocked_pairs_chunk(lnk, chunk_pq, tmp_path / "scored_none.parquet", threshold_match_weight=None)
+    rows = con.read_parquet(str(scored_pq)).fetchall()
+
+    # Assert
+    assert len(rows) == 1
+
+
+def test_cluster_single_best_links_multi_round_chain_and_random_ties(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify cluster_single_best_links_standalone peels multi-round chains and breaks equal-weight ties with hash(u, v) in random mode."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE ch_n (unique_id INT); INSERT INTO ch_n VALUES (1), (2), (3), (4); "
+        "CREATE TABLE ch_e (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+        "INSERT INTO ch_e VALUES (1, 2, 10.0), (2, 3, 5.0), (3, 4, 2.0); "
+        "CREATE TABLE st_n (unique_id INT); INSERT INTO st_n SELECT range FROM range(1, 10); "
+        "CREATE TABLE st_e (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO st_e SELECT 1, range, 5.0 FROM range(2, 10);"
+    )
+    best_row = con.execute("SELECT range FROM range(2, 10) ORDER BY hash(1::INT, range::INT, 42) ASC, range ASC LIMIT 1").fetchone()
+    assert best_row is not None
+    expected_partner = int(best_row[0])
+
+    # Act
+    cluster.cluster_single_best_links_standalone(con, "ch_n", "ch_e", "ch_out")
+    cluster.cluster_single_best_links_standalone(con, "st_n", "st_e", "st_low", ties_method="lowest_id")
+    cluster.cluster_single_best_links_standalone(con, "st_n", "st_e", "st_rnd", ties_method="random")
+    ch_map = dict(con.execute("SELECT unique_id, cluster_id FROM ch_out").fetchall())
+    low_map = dict(con.execute("SELECT unique_id, cluster_id FROM st_low").fetchall())
+    rnd_map = dict(con.execute("SELECT unique_id, cluster_id FROM st_rnd").fetchall())
+
+    # Assert
+    assert ch_map[1] == ch_map[2]
+    assert ch_map[3] == ch_map[4]
+    assert ch_map[1] != ch_map[3]
+    assert [u for u, c in low_map.items() if c == low_map[1] and u != 1] == [2]
+    assert expected_partner != 2
+    assert [u for u, c in rnd_map.items() if c == rnd_map[1] and u != 1] == [expected_partner]
+
+
+def test_tf_caching_compute_materialize_and_register(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify splink_layer.tf computes cache/tf_<col>.parquet, mounts views, and registers lookups on a Linker."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE tf_src (unique_id INT, city VARCHAR); INSERT INTO tf_src VALUES (1,'London'),(2,'London'),(3,'Paris'),(4,NULL);")
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    pq_path = cache_dir / "tf_city.parquet"
+    cfg = SettingsCreator(link_type="dedupe_only", comparisons=[cl.ExactMatch("city").configure(term_frequency_adjustments=True)]).create_settings_dict("duckdb")
+
+    # Act
+    view_name = splink_tf.compute_tf_table(con, "tf_src", "city", cache_dir=cache_dir)
+    tf_rows = dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())
+    linker = predict.create_splink_linker(con, {"tf_src": "tf_src"}, cfg, validate_settings=False)
+    sdfs = splink_tf.materialize_tf_tables(con, linker, {"tf_src": "tf_src"}, cache_dir=cache_dir)
+
+    # Assert
+    assert view_name == "tf_city"
+    assert pq_path.is_file()
+    assert tf_rows["London"] == pytest.approx(2.0 / 3.0)
+    assert tf_rows["Paris"] == pytest.approx(1.0 / 3.0)
+    assert len(sdfs) == 1
+    assert "__splink__df_tf_city" in linker._intermediate_table_cache
+
+    con.execute("DROP VIEW tf_city")
+    assert splink_tf.compute_tf_table(con, "tf_src", "city", cache_dir=cache_dir) == "tf_city"
+    sdf_pq = splink_tf.register_term_frequency_lookup(linker, con, pq_path, "city")
+    assert sdf_pq is not None
+
+    con.execute("DROP VIEW tf_city")
+    pq_path.unlink()
+    assert splink_tf.compute_tf_table(con, "tf_src", "city", cache_dir=None) == "tf_city"
+    assert not pq_path.exists()
+    assert splink_tf.compute_tf_table(con, "tf_src", "city", cache_dir=cache_dir) == "tf_city"
+    assert pq_path.is_file()
+    assert splink_tf.compute_tf_table(con, "tf_src", "city", cache_dir=None, force=True) == "tf_city"
+
+
+def test_wide_linker_registers_population_tf_without_leaking_temp_tables(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify _wide_linker registers population tf_<col> tables/views for 1-pair scoring and keeps con clean."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    rows_sql = ", ".join([*(f"({idx}, 'Bob')" for idx in range(1, 10)), "(10, 'Alice')"])
+    con.execute(f"CREATE TABLE tf_pop_src (unique_id INT, fn VARCHAR); INSERT INTO tf_pop_src VALUES {rows_sql};")
+    cfg = SettingsCreator(
+        link_type="dedupe_only",
+        probability_two_random_records_match=0.05,
+        comparisons=[
+            {
+                "output_column_name": "fn",
+                "comparison_levels": [
+                    {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+                    {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.9, "u_probability": 0.1, "tf_adjustment_column": "fn", "tf_adjustment_weight": 1.0},
+                    {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+                ],
+            }
+        ],
+    ).create_settings_dict("duckdb")
+    pairs = [({"unique_id": 10, "fn": "Alice"}, {"unique_id": 10, "fn": "Alice"}), ({"unique_id": 1, "fn": "Bob"}, {"unique_id": 2, "fn": "Bob"})]
+
+    # Act / Assert
+    wide_pop = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "pop_sw", pairs, input_tables={"tf_pop_src": "tf_pop_src"})
+    assert wide_pop[0]["match_weight"] > wide_pop[1]["match_weight"] + 2.0
+    assert not table_exists(con, "tf_fn")
+
+    wf_alice = slt_scoring.score_pair_waterfall_from_settings(con, cfg, tmp_path / "wf_a", {"unique_id": 10, "fn": "Alice"}, {"unique_id": 10, "fn": "Alice"}, input_tables={"tf_pop_src": "tf_pop_src"})
+    wf_bob = slt_scoring.score_pair_waterfall_from_settings(con, cfg, tmp_path / "wf_b", {"unique_id": 1, "fn": "Bob"}, {"unique_id": 2, "fn": "Bob"}, input_tables={"tf_pop_src": "tf_pop_src"})
+    assert wf_alice["data"]["values"][-1]["log2_bayes_factor"] > wf_bob["data"]["values"][-1]["log2_bayes_factor"] + 2.0
+    assert not table_exists(con, "tf_fn")
+
+    con.execute("CREATE VIEW tf_fn AS SELECT 'Alice' AS fn, 0.05::DOUBLE AS tf_fn UNION ALL SELECT 'Bob' AS fn, 0.95::DOUBLE AS tf_fn")
+    wide_hydrated = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "hyd_sw", pairs)
+    assert wide_hydrated[0]["match_weight"] > wide_hydrated[1]["match_weight"] + 3.0
+    assert table_exists(con, "tf_fn")
+
+
+def test_compute_pool_flip_rate_two_thresholds_eq6(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify compute_pool_flip_rate evaluates prev_threshold_weight against pool_prev and threshold_weight against pool_curr per Eq. (6)."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    p_prev = tmp_path / "eq6_prev.parquet"
+    p_curr = tmp_path / "eq6_curr.parquet"
+    con.execute(
+        f"COPY (SELECT 1::UBIGINT AS pair_id, 1.0::DOUBLE AS match_weight UNION ALL SELECT 2::UBIGINT, -1.0::DOUBLE) TO '{p_prev.as_posix()}' (FORMAT PARQUET); "
+        f"COPY (SELECT 1::UBIGINT AS pair_id, 1.0::DOUBLE AS match_weight UNION ALL SELECT 2::UBIGINT, -1.0::DOUBLE) TO '{p_curr.as_posix()}' (FORMAT PARQUET);"
+    )
+
+    # Act
+    same_flips, same_rate = predict.compute_pool_flip_rate(con, p_prev, p_curr, threshold_weight=0.0)
+    down_flips, down_rate = predict.compute_pool_flip_rate(con, p_prev, p_curr, threshold_weight=0.0, prev_threshold_weight=2.4)
+    up_flips, up_rate = predict.compute_pool_flip_rate(con, p_prev, p_curr, threshold_weight=2.4, prev_threshold_weight=0.0)
+
+    # Assert
+    assert same_flips == 0
+    assert same_rate == pytest.approx(0.0)
+    assert down_flips == 1
+    assert down_rate == pytest.approx(0.5)
+    assert up_flips == 1
+    assert up_rate == pytest.approx(0.5)
+
+
+def test_cluster_single_best_links_three_sources_triangle_and_ties(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify cluster_single_best_links_standalone forms 3-record 1:1 clusters across 3+ sources instead of binary ['0', '1'] capping."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE s3_nodes (unique_id VARCHAR, source_dataset VARCHAR); "
+        "INSERT INTO s3_nodes VALUES ('1', 'A'), ('1', 'B'), ('1', 'C'), ('2', 'C'); "
+        "CREATE TABLE s3_edges (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO s3_edges VALUES ('1', 'A', '1', 'B', 9.0), ('1', 'B', '1', 'C', 8.0), ('1', 'A', '1', 'C', 7.0), ('1', 'B', '2', 'C', 3.0); "
+        "CREATE TABLE s3_qual_nodes (unique_id VARCHAR); "
+        "INSERT INTO s3_qual_nodes VALUES ('A:1'), ('B:1'), ('C:1'), ('A:2'), ('B:2'), ('B:3'); "
+        "CREATE TABLE s3_qual_edges (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO s3_qual_edges VALUES ('A:1', 'B:1', 5.0), ('B:1', 'C:1', 5.0), ('A:1', 'C:1', 5.0), ('A:2', 'B:2', 5.0), ('A:2', 'B:3', 5.0);"
+    )
+
+    # Act
+    cluster.cluster_single_best_links_standalone(con, "s3_nodes", "s3_edges", "s3_out", ties_method="lowest_id")
+    cluster.cluster_single_best_links_standalone(con, "s3_qual_nodes", "s3_qual_edges", "s3_drop_out", ties_method="drop")
+    s3_map = {(str(s), str(u)): str(c) for c, u, s in con.execute("SELECT cluster_id, unique_id, source_dataset FROM s3_out").fetchall()}
+    drop_map = {str(u): str(c) for c, u in con.execute("SELECT cluster_id, unique_id FROM s3_drop_out").fetchall()}
+
+    # Assert
+    assert s3_map[("A", "1")] == s3_map[("B", "1")] == s3_map[("C", "1")]
+    assert s3_map[("C", "2")] != s3_map[("A", "1")]
+    assert drop_map["A:1"] == drop_map["B:1"] == drop_map["C:1"]
+    assert len({drop_map["A:2"], drop_map["B:2"], drop_map["B:3"]}) == 3

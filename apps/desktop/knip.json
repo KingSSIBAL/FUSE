@@ -1,0 +1,25 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "index.html",
+    "src/**/*.test.{ts,tsx}",
+    "e2e/**/*.ts"
+  ],
+  "project": [
+    "src/**/*.{ts,tsx,css}",
+    "!src/api/generated/**",
+    "!src/bindings.ts"
+  ],
+  "ignoreDependencies": [
+    "@tauri-apps/plugin-window-state"
+  ],
+  "ignoreIssues": {
+    "src/components/ui/StageErrorFallback.tsx": ["duplicates"]
+  },
+  "ignoreExportsUsedInFile": true,
+  "rules": {
+    "exports": "off",
+    "types": "off",
+    "duplicates": "error"
+  }
+}

@@ -1,0 +1,658 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Statistical Methodology &amp; Fellegi-Sunter Lab — FUSE Research Portal</title>
+  <meta name="description" content="Mathematical formulation of Fellegi-Sunter log-odds scoring, fast two-stage EM, post-hoc term-frequency weights, sentinel-hoisted null handling, Dirichlet-Multinomial shrinkage, and reservoir pool convergence in FUSE v0.1.0.">
+  <meta name="author" content="Reijel C. Agub">
+  <link rel="preload" href="assets/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="assets/styles.css">
+  <script type="module" src="assets/site.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="site-brand" href="index.html">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+          <path d="M12 4.2A7.8 7.8 0 0 1 19.13 15.17" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+          <path d="M12 19.8A7.8 7.8 0 0 1 4.87 8.83" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+          <circle cx="12" cy="12" r="3.4" fill="currentColor"/>
+        </svg>
+        <span>FUSE</span>
+        <span class="version-pill">v0.1.0</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Research portal navigation">
+        <a href="index.html">Paper &amp; Architecture</a>
+        <a href="methodology.html" aria-current="page">Statistical Methodology</a>
+        <a href="systems.html">Out-of-Core Systems &amp; B³</a>
+        <a href="benchmarks.html">Benchmark Suite</a>
+        <a href="cite.html">Cite &amp; Supply Chain</a>
+      </nav>
+
+      <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Toggle color theme">Theme</button>
+      <a class="repo-link" href="https://github.com/KingSSIBAL/FUSE">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/>
+          <path d="M9 18c-4.51 2-5-2-7-2"/>
+        </svg>
+        <span>GitHub</span>
+      </a>
+    </div>
+  </header>
+
+  <main id="main-content" class="paper-shell">
+    <aside class="toc-rail" aria-label="On this page">
+      <h2>On this page</h2>
+      <ul>
+        <li><a href="#chapter-summary">Overview</a></li>
+        <li><a href="#fellegi-sunter">Fellegi-Sunter log-odds</a></li>
+        <li><a href="#fast-em">Two-stage fast EM &amp; TF</a></li>
+        <li><a href="#sentinel-nulls">Sentinel-hoisted nulls</a></li>
+        <li><a href="#active-learning">Stratified active learning</a></li>
+        <li><a href="#dirichlet-shrinkage">Dirichlet shrinkage (α₀ = 20)</a></li>
+        <li><a href="#stopping-rule">Reservoir flip-rate stopping</a></li>
+        <li><a href="#interactive-lab">Interactive FS &amp; shrinkage lab</a></li>
+      </ul>
+      <div class="toc-meta">
+        <div><strong>Engine:</strong> <code>Splink 5.0.0</code></div>
+        <div><strong>Shrinkage:</strong> <code>α₀ = 20.0</code></div>
+        <div><strong>Pool band:</strong> <code>±6.0 bits</code></div>
+      </div>
+    </aside>
+
+    <article class="paper-article">
+      <header class="paper-header">
+        <h1 class="paper-title">Statistical Methodology: Probabilistic Fellegi-Sunter Scoring, Fast Expectation-Maximisation, and Dirichlet-Shrunk Active Learning</h1>
+        <p class="paper-subtitle">Formalizing unsupervised two-stage parameter estimation, sentinel-hoisted null semantics, and small-sample Bayesian clerical calibration in FUSE <code>v0.1.0</code>.</p>
+
+        <div class="author-byline">
+          <strong>Reijel C. Agub</strong>
+          <span class="badge-outline"><code>@KingSSIBAL</code></span>
+          <span>Companion Chapter 2 of 5</span>
+        </div>
+
+        <div class="meta-strip" aria-label="Chapter technical parameters">
+          <span class="meta-pill">Clamping <code>[10⁻⁶, 1 − 10⁻⁶]</code></span>
+          <span class="meta-pill">Random-pair <math><mi>u</mi></math> <code>5 × 10⁶</code></span>
+          <span class="meta-pill">Queue strata <code>70% / 20% / 10%</code></span>
+          <span class="meta-pill">Dirichlet prior <code>α₀ = 20.0</code></span>
+          <span class="meta-pill">Stopping <code>flip_rate &lt; 0.01</code></span>
+        </div>
+      </header>
+
+      <section id="chapter-summary" class="abstract-box" aria-labelledby="summary-heading">
+        <h2 id="summary-heading">Chapter summary</h2>
+        <p>Classical Fellegi-Sunter linkage expresses record-pair evidence on an interpretable base-2 log-likelihood ratio scale (bits of information), yet naïve operationalizations break down at both extremes of scale: unsupervised Expectation-Maximisation (EM) over full term-frequency tables is computationally prohibitive on multi-million-row datasets, whereas supervised retraining from small human-labelled clerical batches suffers severe zero-count variance whenever rare comparison levels go unobserved in early rounds. This chapter derives FUSE's end-to-end statistical pipeline—combining random-pair <math><mi>u</mi></math>-anchoring, blocked fast EM, post-hoc term-frequency adjustments, sentinel-hoisted SQL null evaluation, single-pass stratified active learning, conjugate Dirichlet-Multinomial <math><mi>m</mi></math>-shrinkage, and reservoir flip-rate convergence.</p>
+      </section>
+
+      <section id="fellegi-sunter" class="section-block">
+        <h2>Generative Fellegi-Sunter formulation and base-2 match weights</h2>
+        <p>Let <math><mi>&#x3A9;</mi><mo>=</mo><mi>M</mi><mo>&#x222A;</mo><mi>U</mi></math> denote the space of candidate record pairs <math><mo>(</mo><msub><mi>r</mi><mi>l</mi></msub><mo>,</mo><msub><mi>r</mi><mi>r</mi></msub><mo>)</mo></math>, partitioned into disjoint sets of true matches <math><mi>M</mi></math> (co-referent entities) and true non-matches <math><mi>U</mi></math>, with global prior match probability <math><mi>&#x3BB;</mi><mo>=</mo><mi>P</mi><mo>(</mo><mo>(</mo><msub><mi>r</mi><mi>l</mi></msub><mo>,</mo><msub><mi>r</mi><mi>r</mi></msub><mo>)</mo><mo>&#x2208;</mo><mi>M</mi><mo>)</mo></math>. Across <math><mi>K</mi></math> configured comparison fields (such as <code>forename_surname</code>, <code>dob</code>, <code>postcode</code>, or <code>email</code>), each pair produces a discrete comparison vector <math><mi>&#x3B3;</mi><mo>=</mo><mo>(</mo><msub><mi>&#x3B3;</mi><mn>1</mn></msub><mo>,</mo><mo>&#x2026;</mo><mo>,</mo><msub><mi>&#x3B3;</mi><mi>K</mi></msub><mo>)</mo></math>, where component <math><msub><mi>&#x3B3;</mi><mi>j</mi></msub><mo>&#x2208;</mo><mo>{</mo><mtext>null</mtext><mo>,</mo><mn>1</mn><mo>,</mo><mo>&#x2026;</mo><mo>,</mo><msub><mi>L</mi><mi>j</mi></msub><mo>}</mo></math> selects the first satisfied mutually exclusive similarity level.</p>
+
+        <p>Under conditional independence of comparison fields given latent match status, each non-null level <math><mi>l</mi></math> of field <math><mi>j</mi></math> is parameterized by two conditional probabilities: the match reliability <math><msub><mi>m</mi><mrow><mi>j</mi><mi>l</mi></mrow></msub><mo>=</mo><mi>P</mi><mo>(</mo><msub><mi>&#x3B3;</mi><mi>j</mi></msub><mo>=</mo><mi>l</mi><mo>&#x2223;</mo><mi>M</mi><mo>)</mo></math> (reflecting data quality, typographic noise, and temporal drift) and the chance agreement rate <math><msub><mi>u</mi><mrow><mi>j</mi><mi>l</mi></mrow></msub><mo>=</mo><mi>P</mi><mo>(</mo><msub><mi>&#x3B3;</mi><mi>j</mi></msub><mo>=</mo><mi>l</mi><mo>&#x2223;</mo><mi>U</mi><mo>)</mo></math> (driven by attribute cardinality and skew). Following Good (1950), Winkler (1990), and <code>Splink 5.0.0</code>, FUSE expresses partial Bayes factors in base-2 logarithms ("shannons" or bits of match evidence):</p>
+
+        <div class="math-block">
+          <div class="math-row">
+            <math display="block">
+              <mrow>
+                <msub><mi>w</mi><mrow><mi>j</mi><mi>l</mi></mrow></msub>
+                <mo>=</mo>
+                <msub><mo>log</mo><mn>2</mn></msub>
+                <mspace width="-0.15em"/>
+                <mrow>
+                  <mo>(</mo>
+                  <mfrac>
+                    <msub><mi>m</mi><mrow><mi>j</mi><mi>l</mi></mrow></msub>
+                    <msub><mi>u</mi><mrow><mi>j</mi><mi>l</mi></mrow></msub>
+                  </mfrac>
+                  <mo>)</mo>
+                </mrow>
+                <mo>,</mo>
+                <mspace width="2em"/>
+                <mi>W</mi><mo>(</mo><mi>&#x3B3;</mi><mo>)</mo>
+                <mo>=</mo>
+                <msub><mo>log</mo><mn>2</mn></msub>
+                <mspace width="-0.15em"/>
+                <mrow>
+                  <mo>(</mo>
+                  <mfrac>
+                    <mi>&#x3BB;</mi>
+                    <mrow><mn>1</mn><mo>&#x2212;</mo><mi>&#x3BB;</mi></mrow>
+                  </mfrac>
+                  <mo>)</mo>
+                </mrow>
+                <mo>+</mo>
+                <munderover>
+                  <mo>&#x2211;</mo>
+                  <mrow><mi>j</mi><mo>=</mo><mn>1</mn></mrow>
+                  <mi>K</mi>
+                </munderover>
+                <msub><mi>w</mi><mrow><mi>j</mi><mo>,</mo><msub><mi>&#x3B3;</mi><mi>j</mi></msub></mrow></msub>
+              </mrow>
+            </math>
+            <span class="math-tag">(1)</span>
+          </div>
+          <p class="math-caption">Every <math><mo>+</mo><mn>1.0</mn></math> bit increase in total match weight <math><mi>W</mi><mo>(</mo><mi>&#x3B3;</mi><mo>)</mo></math> doubles the posterior match odds <math><mi>P</mi><mo>(</mo><mi>M</mi><mo>&#x2223;</mo><mi>&#x3B3;</mi><mo>)</mo><mo>/</mo><mi>P</mi><mo>(</mo><mi>U</mi><mo>&#x2223;</mo><mi>&#x3B3;</mi><mo>)</mo></math>.</p>
+        </div>
+
+        <p>Inverting the base-2 log-odds yields the calibrated posterior match probability:</p>
+
+        <div class="math-block">
+          <div class="math-row">
+            <math display="block">
+              <mrow>
+                <mi>P</mi><mo>(</mo><mi>M</mi><mo>&#x2223;</mo><mi>&#x3B3;</mi><mo>)</mo>
+                <mo>=</mo>
+                <mfrac>
+                  <msup><mn>2</mn><mrow><mi>W</mi><mo>(</mo><mi>&#x3B3;</mi><mo>)</mo></mrow></msup>
+                  <mrow><mn>1</mn><mo>+</mo><msup><mn>2</mn><mrow><mi>W</mi><mo>(</mo><mi>&#x3B3;</mi><mo>)</mo></mrow></msup></mrow>
+                </mfrac>
+                <mo>=</mo>
+                <msup>
+                  <mrow>
+                    <mo>(</mo>
+                    <mrow><mn>1</mn><mo>+</mo><msup><mn>2</mn><mrow><mo>&#x2212;</mo><mi>W</mi><mo>(</mo><mi>&#x3B3;</mi><mo>)</mo></mrow></msup></mrow>
+                    <mo>)</mo>
+                  </mrow>
+                  <mrow><mo>&#x2212;</mo><mn>1</mn></mrow>
+                </msup>
+              </mrow>
+            </math>
+            <span class="math-tag">(2)</span>
+          </div>
+          <p class="math-caption">FUSE initializes uncalibrated models at decision threshold <math><msup><mi>&#x3C4;</mi><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msup><mo>=</mo><mo>+</mo><mn>2.4</mn></math> bits (<math><mi>P</mi><mo>&#x2248;</mo><mn>0.841</mn></math>), prior to threshold optimization over human clerical labels.</p>
+        </div>
+
+        <h3>Strict probability clamping for IEEE-754 and RFC 8259 safety</h3>
+        <p>In empirical linkage runs, rare comparison levels or synthetic test sets can produce degenerate parameter estimates <math><msub><mi>m</mi><mrow><mi>j</mi><mi>l</mi></mrow></msub><mo>&#x2208;</mo><mo>{</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo>}</mo></math> or <math><msub><mi>u</mi><mrow><mi>j</mi><mi>l</mi></mrow></msub><mo>=</mo><mn>0</mn></math>, driving <math><msub><mo>log</mo><mn>2</mn></msub><mo>(</mo><msub><mi>m</mi><mrow><mi>j</mi><mi>l</mi></mrow></msub><mo>/</mo><msub><mi>u</mi><mrow><mi>j</mi><mi>l</mi></mrow></msub><mo>)</mo></math> to <math><mo>&#xB1;</mo><mi>&#x221E;</mi></math> or <code>NaN</code> and violating strict RFC 8259 JSON contracts (`allow_inf_nan=False` in <code>FuseBaseModel</code>). Every model loaded or saved in <code>splink_layer</code> clamps all level probabilities into <math><mo>[</mo><mi>&#x3F5;</mi><mo>,</mo><mn>1</mn><mo>&#x2212;</mo><mi>&#x3F5;</mi><mo>]</mo></math> with <math><mi>&#x3F5;</mi><mo>=</mo><msup><mn>10</mn><mrow><mo>&#x2212;</mo><mn>6</mn></mrow></msup></math> (bounding any single comparison level to <math><mo>[</mo><mo>&#x2212;</mo><mn>19.93</mn><mo>,</mo><mo>+</mo><mn>19.93</mn><mo>]</mo></math> bits) and clamps global prior <math><mi>&#x3BB;</mi></math> into <math><mo>[</mo><msup><mn>10</mn><mrow><mo>&#x2212;</mo><mn>9</mn></mrow></msup><mo>,</mo><mn>1</mn><mo>&#x2212;</mo><msup><mn>10</mn><mrow><mo>&#x2212;</mo><mn>9</mn></mrow></msup><mo>]</mo></math>.</p>
+      </section>
+
+      <section id="fast-em" class="section-block">
+        <h2>Two-stage fast EM estimation and post-hoc term-frequency adjustments</h2>
+        <p>Estimating <math><mo>(</mo><mi>&#x3BB;</mi><mo>,</mo><mi mathvariant="bold">m</mi><mo>,</mo><mi mathvariant="bold">u</mi><mo>)</mo></math> jointly inside a single blocked EM session introduces a well-known identifiability pathology: any pair admitted by blocking rule <math><msub><mi>B</mi><mi>r</mi></msub></math> (for instance, <code>l.postcode = r.postcode</code>) exhibits deterministic agreement on the blocking columns and elevated agreement on geographically correlated columns, biasing blocked <math><mi>u</mi></math> estimates upward by orders of magnitude. FUSE implements Splink 5's decoupled two-stage training protocol with bounded sampling defaults tailored for multi-million-row desktop execution:</p>
+
+        <ol>
+          <li><strong>Unblocked random-pair <math><mi>u</mi></math>-estimation:</strong> Because true matches constitute an infinitesimal fraction of the Cartesian product (<math><mi>&#x3BB;</mi><mo>&#x226A;</mo><msup><mn>10</mn><mrow><mo>&#x2212;</mo><mn>3</mn></mrow></msup></math>), random cross-pairs approximate <math><mi>U</mi></math> with negligible contamination. FUSE invokes <code>estimate_u_using_random_sampling(max_pairs=5_000_000, num_chunks=10, seed=seed)</code>, partitioning the sample into 10 streaming DuckDB chunks so peak memory stays flat on <code>8 GB</code> machines.</li>
+          <li><strong>Fixed-<math><mi>u</mi></math> blocked EM sessions:</strong> Across deterministic training blocks that hold distinct comparison subsets constant in turn, FUSE executes <code>estimate_parameters_using_expectation_maximisation</code> with <code>fix_u_probabilities=True</code> and <code>estimate_without_term_frequencies=True</code>. Whenever total input rows exceed <code>500,000</code>, guided training automatically sets <code>record_sample_proportion = 500_000 / total_rows</code> and caps session pairs at <code>max_pairs = 1_000_000</code>.</li>
+        </ol>
+
+        <div class="math-block">
+          <div class="math-row">
+            <math display="block">
+              <mrow>
+                <msubsup><mi>&#x3BE;</mi><mi>i</mi><mrow><mo>(</mo><mi>t</mi><mo>)</mo></mrow></msubsup>
+                <mo>=</mo>
+                <mfrac>
+                  <mrow>
+                    <msup><mi>&#x3BB;</mi><mrow><mo>(</mo><mi>t</mi><mo>)</mo></mrow></msup>
+                    <munder><mo>&#x220F;</mo><mrow><mi>j</mi><mo>&#x2209;</mo><mi mathvariant="script">B</mi></mrow></munder>
+                    <msubsup><mi>m</mi><mrow><mi>j</mi><mo>,</mo><msubsup><mi>&#x3B3;</mi><mi>j</mi><mrow><mo>(</mo><mi>i</mi><mo>)</mo></mrow></msubsup></mrow><mrow><mo>(</mo><mi>t</mi><mo>)</mo></mrow></msubsup>
+                  </mrow>
+                  <mrow>
+                    <msup><mi>&#x3BB;</mi><mrow><mo>(</mo><mi>t</mi><mo>)</mo></mrow></msup>
+                    <munder><mo>&#x220F;</mo><mrow><mi>j</mi><mo>&#x2209;</mo><mi mathvariant="script">B</mi></mrow></munder>
+                    <msubsup><mi>m</mi><mrow><mi>j</mi><mo>,</mo><msubsup><mi>&#x3B3;</mi><mi>j</mi><mrow><mo>(</mo><mi>i</mi><mo>)</mo></mrow></msubsup></mrow><mrow><mo>(</mo><mi>t</mi><mo>)</mo></mrow></msubsup>
+                    <mo>+</mo>
+                    <mo>(</mo><mn>1</mn><mo>&#x2212;</mo><msup><mi>&#x3BB;</mi><mrow><mo>(</mo><mi>t</mi><mo>)</mo></mrow></msup><mo>)</mo>
+                    <munder><mo>&#x220F;</mo><mrow><mi>j</mi><mo>&#x2209;</mo><mi mathvariant="script">B</mi></mrow></munder>
+                    <msub><mi>u</mi><mrow><mi>j</mi><mo>,</mo><msubsup><mi>&#x3B3;</mi><mi>j</mi><mrow><mo>(</mo><mi>i</mi><mo>)</mo></mrow></msubsup></mrow></msub>
+                  </mrow>
+                </mfrac>
+                <mo>,</mo>
+                <mspace width="1.6em"/>
+                <msubsup><mi>m</mi><mrow><mi>j</mi><mi>l</mi></mrow><mrow><mo>(</mo><mi>t</mi><mo>+</mo><mn>1</mn><mo>)</mo></mrow></msubsup>
+                <mo>=</mo>
+                <mfrac>
+                  <mrow>
+                    <munder><mo>&#x2211;</mo><mrow><mi>i</mi><mo>:</mo><mspace width="0.15em"/><msubsup><mi>&#x3B3;</mi><mi>j</mi><mrow><mo>(</mo><mi>i</mi><mo>)</mo></mrow></msubsup><mo>=</mo><mi>l</mi></mrow></munder>
+                    <msubsup><mi>&#x3BE;</mi><mi>i</mi><mrow><mo>(</mo><mi>t</mi><mo>)</mo></mrow></msubsup>
+                  </mrow>
+                  <mrow>
+                    <munder><mo>&#x2211;</mo><mrow><mi>i</mi><mo>:</mo><mspace width="0.15em"/><msubsup><mi>&#x3B3;</mi><mi>j</mi><mrow><mo>(</mo><mi>i</mi><mo>)</mo></mrow></msubsup><mo>&#x2260;</mo><mtext>null</mtext></mrow></munder>
+                    <msubsup><mi>&#x3BE;</mi><mi>i</mi><mrow><mo>(</mo><mi>t</mi><mo>)</mo></mrow></msubsup>
+                  </mrow>
+                </mfrac>
+              </mrow>
+            </math>
+            <span class="math-tag">(3)</span>
+          </div>
+          <p class="math-caption">In each EM session blocked on column set <math><mi mathvariant="script">B</mi></math>, <math><msub><mi>u</mi></math> remains anchored to its random-sampling estimate while non-blocked fields update <math><msubsup><mi>m</mi><mrow><mi>j</mi><mi>l</mi></mrow><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msubsup></math>.</p>
+        </div>
+
+        <h3>Post-hoc term-frequency adjustments</h3>
+        <p>Average exact-match weights treat all attribute values identically, over-scoring frequent surnames (<code>"Smith"</code>, <code>"Garcia"</code>) and under-scoring rare ones. Rather than embedding high-cardinality value tables inside iterative EM SQL, FUSE materializes column relative frequencies <math><mi>f</mi><mo>(</mo><mi>v</mi><mo>)</mo></math> once into <code>&lt;project&gt;/cache/tf_&lt;col&gt;.parquet</code> and applies an additive log-ratio adjustment at prediction time whenever two records share exact value <math><mi>v</mi></math>:</p>
+
+        <div class="math-block">
+          <div class="math-row">
+            <math display="block">
+              <mrow>
+                <mo>&#x394;</mo><msub><mi>w</mi><mtext>TF</mtext></msub><mo>(</mo><mi>v</mi><mo>)</mo>
+                <mo>=</mo>
+                <msub><mo>log</mo><mn>2</mn></msub>
+                <mspace width="-0.15em"/>
+                <mrow>
+                  <mo>(</mo>
+                  <mfrac>
+                    <msub><mi>u</mi><mtext>exact</mtext></msub>
+                    <mrow><msup><mi>f</mi><mn>2</mn></msup><mo>(</mo><mi>v</mi><mo>)</mo></mrow>
+                  </mfrac>
+                  <mo>)</mo>
+                </mrow>
+              </mrow>
+            </math>
+            <span class="math-tag">(4)</span>
+          </div>
+          <p class="math-caption">Wait-free post-hoc adjustment (shown at unit TF weight <math><msub><mi>&#x3C9;</mi><mi>j</mi></msub><mo>=</mo><mn>1</mn></math> and subject to optional floor <math><msub><mi>u</mi><mo>min</mo></msub></math>): since two independent non-matching records share value <math><mi>v</mi></math> with probability <math><msup><mi>f</mi><mn>2</mn></msup><mo>(</mo><mi>v</mi><mo>)</mo></math> and average exact-match chance is <math><msub><mi>u</mi><mtext>exact</mtext></msub><mo>=</mo><msub><mo>&#x2211;</mo><mi>x</mi></msub><msup><mi>f</mi><mn>2</mn></msup><mo>(</mo><mi>x</mi><mo>)</mo></math>, adding <math><mo>&#x394;</mo><msub><mi>w</mi><mtext>TF</mtext></msub><mo>(</mo><mi>v</mi><mo>)</mo></math> replaces average <math><msub><mi>u</mi><mtext>exact</mtext></msub></math> with value-specific chance agreement.</p>
+        </div>
+      </section>
+
+      <section id="sentinel-nulls" class="section-block">
+        <h2>Sentinel-hoisted null handling on fuzzy string comparisons</h2>
+        <p>Multi-threshold string distance comparisons in DuckDB (`jaro_winkler_similarity`, `damerau_levenshtein`, `levenshtein`, `jaccard`) introduce two subtle pitfalls when compiled naively into SQL <code>CASE WHEN</code> expressions: first, sentinel return codes (<code>-100</code>) emitted by null-guarded UDF wrappers can fall through into the terminal <code>ELSE</code> disagreement branch, falsely penalizing missing values as strong evidence against a match; second, placing null checks below or interleaved with fuzzy predicates prevents short-circuit evaluation.</p>
+        <p>FUSE's comparison compiler (<code>comparisons.py::hoist_sentinel_null_level</code>) inspects all intermediate fuzzy predicates, extracts every similarity call over suffixed column pairs (strictly using <code>"&lt;col&gt;_l"</code> and <code>"&lt;col&gt;_r"</code> identifiers rather than table aliases so Splink's <code>CustomLevel</code> validator stays composable across widened multi-source views), and hoists sentinel predicates directly into level 0 with <code>is_null_level=True</code>:</p>
+
+        <div class="code-panel">
+          <div class="code-panel-header">
+            <span>Compiled sentinel-hoisted SQL cascade (neutral null weight = <code>0.0 bits</code>)</span>
+            <div class="code-panel-actions">
+              <button type="button" class="copy-btn" data-copy-target="#sentinel-sql-code">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                <span>Copy SQL</span>
+              </button>
+            </div>
+          </div>
+          <pre id="sentinel-sql-code">CASE
+  -- Level 0 (is_null_level = True -> Bayes factor 1.0, partial weight 0.0 bits)
+  WHEN jaro_winkler_similarity("company_name_l", "company_name_r") = -100
+    OR "company_name_l" IS NULL OR "company_name_r" IS NULL THEN -1
+  -- Level 1: Exact normalized agreement
+  WHEN "company_name_l" = "company_name_r" THEN 3
+  -- Level 2: High typographic similarity
+  WHEN jaro_winkler_similarity("company_name_l", "company_name_r") >= 0.92 THEN 2
+  -- Level 3: Moderate similarity
+  WHEN jaro_winkler_similarity("company_name_l", "company_name_r") >= 0.88 THEN 1
+  -- Level 4: Substantive disagreement
+  ELSE 0
+END</pre>
+        </div>
+
+        <p>Under the Missing-At-Random (MAR) assumption, pairs matching level 0 bypass Bayes-factor multiplication altogether (<math><msub><mi>w</mi><mrow><mi>j</mi><mo>,</mo><mtext>null</mtext></mrow></msub><mo>=</mo><mn>0.0</mn></math>), while DuckDB's vectorized common-subexpression optimizer evaluates the underlying C++ string kernel at most once per non-null candidate pair—reducing fuzzy scoring CPU time by <code>50%</code>–<code>70%</code>.</p>
+      </section>
+
+      <section id="active-learning" class="section-block">
+        <h2>Human-in-the-loop active learning and single-pass CTE sampling</h2>
+        <p>Unsupervised EM converges reliably when comparison fields are conditionally independent, but real-world datasets frequently exhibit correlated errors (for example, household members sharing surname, address, and landline phone while differing on given name and birth date). Human clerical review resolves these ambiguities—provided the active-learning sampler avoids both <em>boundary tunnel vision</em> and <em>external disk-sort stalls</em>.</p>
+        <p>In <code>review.py::sample_review_batch_cte</code>, FUSE constructs each clerical batch (default <math><mi>N</mi><mo>=</mo><mn>10</mn></math> focal records, with top-50 candidate pairs pre-materialized into <code>review/round_&lt;id&gt;_candidates.parquet</code> for <code>&lt; 2 ms</code> Focus Mode navigation) in a <strong>single streaming CTE pass</strong> over <code>pairs/&lt;hash16&gt;/pool/review_pool_v&lt;N&gt;.parquet</code>, anti-joined against previously reviewed pairs in <code>labels_current</code> and ordered deterministically via <code>hash(source_dataset, unique_id, seed)</code> with zero <code>ORDER BY random()</code> sorting:</p>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <caption>Table 1. Stratified 70% / 20% / 10% active-learning queue allocation in FUSE.</caption>
+            <thead>
+              <tr>
+                <th scope="col">Stratum</th>
+                <th scope="col" class="num">Batch share</th>
+                <th scope="col">Ranking / priority criterion</th>
+                <th scope="col">Statistical purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>uncertain</code></td>
+                <td class="num">70%</td>
+                <td>Minimizes <math><mo>|</mo><mi>W</mi><mo>&#x2212;</mo><mi>&#x3C4;</mi><mo>|</mo></math> around current decision threshold <math><mi>&#x3C4;</mi></math></td>
+                <td>Maximizes Fisher information for threshold <math><mi>&#x3C4;</mi></math> calibration and resolves ambiguous borderline pairs.</td>
+              </tr>
+              <tr>
+                <td><code>stratified</code></td>
+                <td class="num">20%</td>
+                <td>Uniform coverage across intermediate weight bands in <math><mo>[</mo><mi>&#x3C4;</mi><mo>&#x2212;</mo><mn>6</mn><mo>,</mo><mi>&#x3C4;</mi><mo>+</mo><mn>6</mn><mo>]</mo></math></td>
+                <td>Prevents sampling bias if <math><msup><mi>&#x3C4;</mi><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msup></math> starts far from the true precision-recall optimum and supplies diverse comparison vectors for <math><mi>m</mi></math>-updates.</td>
+              </tr>
+              <tr>
+                <td><code>suspicious</code></td>
+                <td class="num">10%</td>
+                <td>Filters against <code>suspicious_uids</code> &amp; Tarjan <code>bridge_edges</code> from <code>ModelVersion.metrics_json</code>, ordered by <code>-ABS(match_weight)</code></td>
+                <td>Audits transitive false-merge chains ("hairballs") and high-weight false positives missed by margin sampling.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout-box callout-warning">
+          <div class="callout-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+            <span>Positive-label filter invariant in Splink 5 retraining</span>
+          </div>
+          <p><code>Splink 5.0.0</code>'s <code>linker.training.estimate_m_from_pairwise_labels()</code> treats every input row as a positive match and ignores the numeric value of <code>clerical_match_score</code>. Passing negative clerical labels (<code>0.0</code>) unfiltered contaminates <math><mi>m</mi></math> toward <math><mi>u</mi></math> and collapses model discrimination. FUSE's retraining pipeline registers canonicalized <code>labels_current</code> via zero-copy PyArrow, aligns <code>unique_id</code> SQL types (<code>BIGINT</code> or <code>VARCHAR</code>), filters <strong>strictly</strong> <code>WHERE clerical_match_score = 1.0</code>, reads exact non-null level counts from Splink's <code>m_u_counts</code> table anchored against the baseline EM prior <math><msup><mi mathvariant="bold">m</mi><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msup></math> (keeping random-sampling <math><mi>u</mi></math> probabilities fixed), and passes the complete labelled set (<code>1.0</code> and <code>0.0</code>, rounded to <code>0.1</code> bits) to <code>accuracy_analysis_from_labels_table()</code> to locate the empirical F1-optimal threshold <math><msub><mover><mi>&#x3C4;</mi><mo>^</mo></mover><mtext>F1</mtext></msub></math>; once at least 2 positive and 2 negative labels exist (<math><msup><mi>N</mi><mo>+</mo></msup><mo>&#x2265;</mo><mn>2</mn></math>, <math><msup><mi>N</mi><mo>&#x2212;</mo></msup><mo>&#x2265;</mo><mn>2</mn></math>), FUSE linearly shrinks <math><msub><mover><mi>&#x3C4;</mi><mo>^</mo></mover><mtext>F1</mtext></msub></math> toward the EM prior threshold <math><msup><mi>&#x3C4;</mi><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msup></math> via <math><msup><mi>&#x3C4;</mi><mrow><mo>(</mo><mi>r</mi><mo>)</mo></mrow></msup><mo>=</mo><msup><mi>&#x3C4;</mi><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msup><mo>+</mo><mi>w</mi><mo>(</mo><msub><mover><mi>&#x3C4;</mi><mo>^</mo></mover><mtext>F1</mtext></msub><mo>&#x2212;</mo><msup><mi>&#x3C4;</mi><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msup><mo>)</mo></math> with <math><mi>w</mi><mo>=</mo><mo>min</mo><mo>(</mo><mn>1</mn><mo>,</mo><mo>(</mo><msup><mi>N</mi><mo>+</mo></msup><mo>+</mo><msup><mi>N</mi><mo>&#x2212;</mo></msup><mo>)</mo><mo>/</mo><mn>50</mn><mo>)</mo></math> (retaining <math><msup><mi>&#x3C4;</mi><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msup></math> otherwise).</p>
+        </div>
+      </section>
+
+      <section id="dirichlet-shrinkage" class="section-block">
+        <h2>Dirichlet-Multinomial <math><mi>m</mi></math>-parameter shrinkage (<math><msub><mi>&#x3B1;</mi><mn>0</mn></msub><mo>=</mo><mn>20.0</mn></math>)</h2>
+        <p>During early clerical rounds, a reviewer may confirm only <math><msubsup><mi>N</mi><mi>j</mi><mo>+</mo></msubsup><mo>=</mo><mn>5</mn></math> to <math><mn>15</mn></math> positive matches. Suppose field <math><mi>j</mi></math> (for example, <code>dob</code>) includes an intermediate typographic level (1-character Damerau-Levenshtein transposition) whose unsupervised EM prior is <math><msubsup><mi>m</mi><mrow><mi>j</mi><mi>l</mi></mrow><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msubsup><mo>=</mo><mn>0.08</mn></math> against chance rate <math><msub><mi>u</mi><mrow><mi>j</mi><mi>l</mi></mrow></msub><mo>=</mo><mn>0.0004</mn></math> (<math><mo>+</mo><mn>7.64</mn></math> bits). If none of the first 5 positive pairs happen to exhibit a birth-date typo (<math><msubsup><mi>n</mi><mrow><mi>j</mi><mi>l</mi></mrow><mo>+</mo></msubsup><mo>=</mo><mn>0</mn></math>), the unregularized maximum-likelihood estimator <math><msub><mover><mi>m</mi><mo>~</mo></mover><mrow><mi>j</mi><mi>l</mi></mrow></msub><mo>=</mo><msubsup><mi>n</mi><mrow><mi>j</mi><mi>l</mi></mrow><mo>+</mo></msubsup><mo>/</mo><msubsup><mi>N</mi><mi>j</mi><mo>+</mo></msubsup><mo>=</mo><mn>0</mn></math> collapses to the clamping floor <math><msup><mn>10</mn><mrow><mo>&#x2212;</mo><mn>6</mn></mrow></msup></math>—inverting a <math><mo>+</mo><mn>7.64</mn></math>-bit positive signal into a catastrophic <math><mo>&#x2212;</mo><mn>8.64</mn></math>-bit penalty!</p>
+        <p>Conversely, if all 5 early matches agree exactly on <code>postcode</code> (<math><msubsup><mi>n</mi><mrow><mi>j</mi><mo>,</mo><mtext>exact</mtext></mrow><mo>+</mo></msubsup><mo>=</mo><mn>5</mn></math>), raw MLE forces <math><msub><mover><mi>m</mi><mo>~</mo></mover><mrow><mi>j</mi><mo>,</mo><mtext>ELSE</mtext></mrow></msub><mo>&#x2192;</mo><msup><mn>10</mn><mrow><mo>&#x2212;</mo><mn>6</mn></mrow></msup></math> (<math><mo>&#x2212;</mo><mn>19.91</mn></math> bits), making it mathematically impossible to link any person who ever changed residential address.</p>
+        <p>To eliminate small-sample collapse without sacrificing large-sample consistency, FUSE places a conjugate Dirichlet prior over the multinomial level vector of each comparison <math><mi>j</mi></math>, centered at the unsupervised EM estimate <math><msubsup><mi mathvariant="bold">m</mi><mi>j</mi><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msubsup></math> with concentration strength <math><msub><mi>&#x3B1;</mi><mn>0</mn></msub><mo>=</mo><mn>20.0</mn></math> pseudo-counts:</p>
+
+        <div class="math-block">
+          <div class="math-row">
+            <math display="block">
+              <mrow>
+                <msub><mi mathvariant="bold">m</mi><mi>j</mi></msub>
+                <mo>&#x223C;</mo>
+                <mo>Dirichlet</mo>
+                <mspace width="-0.15em"/>
+                <mrow>
+                  <mo>(</mo>
+                  <mrow>
+                    <msub><mi>&#x3B1;</mi><mn>0</mn></msub><msubsup><mi>m</mi><mrow><mi>j</mi><mo>,</mo><mn>1</mn></mrow><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msubsup>
+                    <mo>,</mo>
+                    <mo>&#x2026;</mo>
+                    <mo>,</mo>
+                    <msub><mi>&#x3B1;</mi><mn>0</mn></msub><msubsup><mi>m</mi><mrow><mi>j</mi><mo>,</mo><msub><mi>L</mi><mi>j</mi></msub></mrow><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msubsup>
+                  </mrow>
+                  <mo>)</mo>
+                </mrow>
+                <mspace width="1.2em"/>
+                <mo>&#x27F9;</mo>
+                <mspace width="1.2em"/>
+                <msub><mover><mi>m</mi><mo>^</mo></mover><mrow><mi>j</mi><mi>l</mi></mrow></msub>
+                <mo>=</mo>
+                <mfrac>
+                  <mrow>
+                    <msubsup><mi>n</mi><mrow><mi>j</mi><mi>l</mi></mrow><mo>+</mo></msubsup>
+                    <mo>+</mo>
+                    <msub><mi>&#x3B1;</mi><mn>0</mn></msub>
+                    <mspace width="0.15em"/>
+                    <msubsup><mi>m</mi><mrow><mi>j</mi><mi>l</mi></mrow><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msubsup>
+                  </mrow>
+                  <mrow>
+                    <msubsup><mi>N</mi><mi>j</mi><mo>+</mo></msubsup>
+                    <mo>+</mo>
+                    <msub><mi>&#x3B1;</mi><mn>0</mn></msub>
+                  </mrow>
+                </mfrac>
+              </mrow>
+            </math>
+            <span class="math-tag">(5)</span>
+          </div>
+          <p class="math-caption">Posterior mean estimator with <math><msub><mi>&#x3B1;</mi><mn>0</mn></msub><mo>=</mo><mn>20.0</mn></math>, where <math><msubsup><mi>N</mi><mi>j</mi><mo>+</mo></msubsup><mo>=</mo><munderover><mo>&#x2211;</mo><mrow><mi>l</mi><mo>=</mo><mn>1</mn></mrow><msub><mi>L</mi><mi>j</mi></msub></munderover><msubsup><mi>n</mi><mrow><mi>j</mi><mi>l</mi></mrow><mo>+</mo></msubsup></math> counts non-null positive clerical labels on field <math><mi>j</mi></math>.</p>
+        </div>
+
+        <p>Equation (5) acts as an exact convex combination <math><msub><mover><mi>m</mi><mo>^</mo></mover><mrow><mi>j</mi><mi>l</mi></mrow></msub><mo>=</mo><msub><mi>&#x3BA;</mi><mi>j</mi></msub><mspace width="0.1em"/><msub><mover><mi>m</mi><mo>~</mo></mover><mrow><mi>j</mi><mi>l</mi></mrow></msub><mo>+</mo><mo>(</mo><mn>1</mn><mo>&#x2212;</mo><msub><mi>&#x3BA;</mi><mi>j</mi></msub><mo>)</mo><msubsup><mi>m</mi><mrow><mi>j</mi><mi>l</mi></mrow><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msubsup></math> with empirical credibility weight <math><msub><mi>&#x3BA;</mi><mi>j</mi></msub><mo>=</mo><msubsup><mi>N</mi><mi>j</mi><mo>+</mo></msubsup><mo>/</mo><mo>(</mo><msubsup><mi>N</mi><mi>j</mi><mo>+</mo></msubsup><mo>+</mo><mn>20</mn><mo>)</mo></math>: at <math><msubsup><mi>N</mi><mi>j</mi><mo>+</mo></msubsup><mo>=</mo><mn>0</mn></math> it reproduces the EM baseline identically; at <math><msubsup><mi>N</mi><mi>j</mi><mo>+</mo></msubsup><mo>=</mo><mn>20</mn></math> positive labels it assigns equal weight to human judgements and the unsupervised prior; and as <math><msubsup><mi>N</mi><mi>j</mi><mo>+</mo></msubsup><mo>&#x2192;</mo><mi>&#x221E;</mi></math> it is asymptotically unbiased with posterior variance bounded by <math><mi>O</mi><mo>(</mo><mo>(</mo><msubsup><mi>N</mi><mi>j</mi><mo>+</mo></msubsup><mo>+</mo><msub><mi>&#x3B1;</mi><mn>0</mn></msub><msup><mo>)</mo><mrow><mo>&#x2212;</mo><mn>1</mn></mrow></msup><mo>)</mo></math>.</p>
+      </section>
+
+      <section id="stopping-rule" class="section-block">
+        <h2>Reservoir pool tracking and 64-bit flip-rate stopping criterion</h2>
+        <p>Re-scoring tens of millions of blocked candidate pairs after every 10-record clerical round would violate interactive desktop latency budgets, yet analysts require a principled, quantitative stopping signal indicating when additional labelling ceases to change classification decisions. FUSE solves this via a fixed, representative <code>200,000</code>-pair active-learning evaluation pool (<code>pairs/&lt;hash16&gt;/pool/review_pool_v&lt;N&gt;.parquet</code> + <code>.link_type</code> sidecar):</p>
+        <ul>
+          <li><strong>Out-of-core Vitter reservoir construction:</strong> During initial bulk prediction, FUSE samples <code>USING SAMPLE 200000 ROWS (RESERVOIR, seed)</code> across the sensitive <math><mo>[</mo><msub><mi>&#x3C4;</mi><mtext>pool</mtext></msub><mo>&#x2212;</mo><mn>6.0</mn><mo>,</mo><mspace width="0.2em"/><msub><mi>&#x3C4;</mi><mtext>pool</mtext></msub><mo>+</mo><mn>6.0</mn><mo>]</mo></math> match-weight band in one streaming scan, computing a deterministic 64-bit integer key <code>hash(source_dataset_l, unique_id_l, source_dataset_r, unique_id_r)::UBIGINT AS pair_id</code> sorted on write by <code>unique_id_l</code>.</li>
+          <li><strong>Threshold-free re-scoring:</strong> At the end of round <math><mi>r</mi></math>, <code>score_pool</code> re-evaluates the exact same <code>200,000</code> pairs with <code>threshold_match_weight=None</code> so low-scoring pairs are never dropped between rounds.</li>
+          <li><strong>Sub-10-ms flip-rate equi-join:</strong> Decision instability between consecutive rounds <math><mi>r</mi><mo>&#x2212;</mo><mn>1</mn></math> and <math><mi>r</mi></math> is measured in DuckDB via an integer hash-join on <code>pair_id</code>:</li>
+        </ul>
+
+        <div class="math-block">
+          <div class="math-row">
+            <math display="block">
+              <mrow>
+                <msup><mtext>flip_rate</mtext><mrow><mo>(</mo><mi>r</mi><mo>)</mo></mrow></msup>
+                <mo>=</mo>
+                <mfrac>
+                  <mn>1</mn>
+                  <mrow><mo>|</mo><mi mathvariant="script">P</mi><mo>|</mo></mrow>
+                </mfrac>
+                <munder>
+                  <mo>&#x2211;</mo>
+                  <mrow><mi>p</mi><mo>&#x2208;</mo><mi mathvariant="script">P</mi></mrow>
+                </munder>
+                <mi>&#x1D540;</mi>
+                <mspace width="-0.15em"/>
+                <mrow>
+                  <mo>[</mo>
+                  <mrow>
+                    <mi>&#x1D540;</mi>
+                    <mrow><mo>(</mo><mrow><msubsup><mi>W</mi><mi>p</mi><mrow><mo>(</mo><mi>r</mi><mo>)</mo></mrow></msubsup><mo>&#x2265;</mo><msup><mi>&#x3C4;</mi><mrow><mo>(</mo><mi>r</mi><mo>)</mo></mrow></msup></mrow><mo>)</mo></mrow>
+                    <mo>&#x2260;</mo>
+                    <mi>&#x1D540;</mi>
+                    <mrow><mo>(</mo><mrow><msubsup><mi>W</mi><mi>p</mi><mrow><mo>(</mo><mi>r</mi><mo>&#x2212;</mo><mn>1</mn><mo>)</mo></mrow></msubsup><mo>&#x2265;</mo><msup><mi>&#x3C4;</mi><mrow><mo>(</mo><mi>r</mi><mo>&#x2212;</mo><mn>1</mn><mo>)</mo></mrow></msup></mrow><mo>)</mo></mrow>
+                  </mrow>
+                  <mo>]</mo>
+                </mrow>
+              </mrow>
+            </math>
+            <span class="math-tag">(6)</span>
+          </div>
+          <p class="math-caption"><code>RoundSummaryCard</code> recommends stopping clerical review once <math><msup><mtext>flip_rate</mtext><mrow><mo>(</mo><mi>r</mi><mo>)</mo></mrow></msup><mo>&lt;</mo><mn>0.01</mn></math> (<code>&lt; 1%</code> classification churn) holds across <strong>2 consecutive rounds</strong>. If cumulative threshold movement exceeds <math><mo>|</mo><mo>&#x394;</mo><mi>&#x3C4;</mi><mo>|</mo><mo>&gt;</mo><mn>3.0</mn></math> weight points relative to the pool origin, FUSE surfaces an amber pool-drift notice prompting a full-dataset re-score.</p>
+        </div>
+      </section>
+
+      <section id="interactive-lab" class="section-block">
+        <h2>Interactive Fellegi-Sunter &amp; Dirichlet shrinkage lab</h2>
+        <p>Explore how prior odds, field-level <math><mi>m</mi><mo>/</mo><mi>u</mi></math> probabilities, sentinel nulls, positive clerical counts <math><msup><mi>N</mi><mo>+</mo></msup></math>, and Dirichlet concentration <math><msub><mi>&#x3B1;</mi><mn>0</mn></msub></math> interact in real time. Try setting <code>α₀ = 0</code> under the first preset to observe raw MLE collapse when a true match contains a birth-date typo (`dob` in <code>ELSE</code> disagreement while all <math><msup><mi>N</mi><mo>+</mo></msup><mo>=</mo><mn>3</mn></math> labelled matches agreed on <code>dob</code>), then restore <code>α₀ = 20</code> to see Bayesian shrinkage stabilize the waterfall.</p>
+
+        <div id="fs-lab" class="interactive-lab" role="region" aria-label="Interactive Fellegi-Sunter and Dirichlet shrinkage sandbox">
+          <h3>Live parameter &amp; waterfall workbench</h3>
+          <p>Select a calibrated scenario preset or adjust any parameter slider directly. Negative evidence renders in colour-blind-safe vermilion; positive evidence renders in match blue; the hollow diamond on the final row marks where unregularized MLE (<math><msub><mi>&#x3B1;</mi><mn>0</mn></msub><mo>=</mo><mn>0</mn></math>) would land.</p>
+
+          <div class="tab-strip" role="group" aria-label="Fellegi-Sunter scenario presets">
+            <button type="button" class="tab-btn is-active" data-fs-preset="collapse_guard" aria-pressed="true">Sparse round-1 guard (N⁺ = 3)</button>
+            <button type="button" class="tab-btn" data-fs-preset="demographic_match" aria-pressed="false">Strong match + null postcode</button>
+            <button type="button" class="tab-btn" data-fs-preset="boundary_uncertain" aria-pressed="false">Boundary uncertain (W ≈ τ)</button>
+            <button type="button" class="tab-btn" data-fs-preset="large_sample" aria-pressed="false">Large clerical sample (N⁺ = 160)</button>
+          </div>
+
+          <div class="lab-controls">
+            <div class="lab-control">
+              <label for="fs-prior-log10">
+                <span>Prior probability λ</span>
+                <output id="fs-prior-out" for="fs-prior-log10">λ = 0.00200</output>
+              </label>
+              <input type="range" id="fs-prior-log10" min="-4.5" max="-1.0" step="0.05" value="-2.7">
+              <span class="lab-hint">Log₁₀ scale (<code>10⁻⁴·⁵</code> to <code>0.10</code>)</span>
+            </div>
+
+            <div class="lab-control">
+              <label for="fs-threshold">
+                <span>Decision threshold τ</span>
+                <output id="fs-threshold-out" for="fs-threshold">+2.4 bits</output>
+              </label>
+              <input type="range" id="fs-threshold" min="-6.0" max="10.0" step="0.1" value="2.4">
+              <span class="lab-hint">Default uncalibrated τ = <code>+2.4</code> bits</span>
+            </div>
+
+            <div class="lab-control">
+              <label for="fs-alpha0">
+                <span>Concentration α₀</span>
+                <output id="fs-alpha0-out" for="fs-alpha0">α₀ = 20</output>
+              </label>
+              <input type="range" id="fs-alpha0" min="0" max="60" step="1" value="20">
+              <span class="lab-hint">FUSE default <code>20</code> (<code>0</code> = raw MLE)</span>
+            </div>
+
+            <div class="lab-control">
+              <label for="fs-npos">
+                <span>Positive labels N⁺</span>
+                <output id="fs-npos-out" for="fs-npos">N⁺ = 3</output>
+              </label>
+              <input type="range" id="fs-npos" min="0" max="200" step="1" value="3">
+              <span class="lab-hint">Confirmed clerical matches (<code>score = 1.0</code>)</span>
+            </div>
+          </div>
+
+          <div class="lab-field-grid">
+            <!-- Field 1: given_name -->
+            <div class="lab-field-panel">
+              <div class="lab-field-header">
+                <strong>given_name</strong>
+                <label class="sr-only" for="fs-given_name-state">Observed state for given_name</label>
+                <select id="fs-given_name-state" aria-label="Observed state for given_name">
+                  <option value="agree" selected>Exact / high agreement</option>
+                  <option value="disagree">Disagreement (ELSE)</option>
+                  <option value="null">Null / sentinel (-100)</option>
+                </select>
+              </div>
+              <div class="lab-field-sliders">
+                <div class="lab-mini-slider">
+                  <label for="fs-given_name-m0"><span>EM m₀</span><output id="fs-given_name-m0-out">0.92</output></label>
+                  <input type="range" id="fs-given_name-m0" min="0.50" max="0.99" step="0.01" value="0.92">
+                </div>
+                <div class="lab-mini-slider">
+                  <label for="fs-given_name-u"><span>Chance u</span><output id="fs-given_name-u-out">0.0080</output></label>
+                  <input type="range" id="fs-given_name-u" min="0.0005" max="0.1000" step="0.0005" value="0.0080">
+                </div>
+                <div class="lab-mini-slider">
+                  <label for="fs-given_name-nmatch"><span>Agree n⁺</span><output id="fs-given_name-nmatch-out">3 / 3</output></label>
+                  <input type="range" id="fs-given_name-nmatch" min="0" max="3" step="1" value="3">
+                </div>
+              </div>
+            </div>
+
+            <!-- Field 2: surname -->
+            <div class="lab-field-panel">
+              <div class="lab-field-header">
+                <strong>surname</strong>
+                <label class="sr-only" for="fs-surname-state">Observed state for surname</label>
+                <select id="fs-surname-state" aria-label="Observed state for surname">
+                  <option value="agree" selected>Exact / high agreement</option>
+                  <option value="disagree">Disagreement (ELSE)</option>
+                  <option value="null">Null / sentinel (-100)</option>
+                </select>
+              </div>
+              <div class="lab-field-sliders">
+                <div class="lab-mini-slider">
+                  <label for="fs-surname-m0"><span>EM m₀</span><output id="fs-surname-m0-out">0.95</output></label>
+                  <input type="range" id="fs-surname-m0" min="0.50" max="0.99" step="0.01" value="0.95">
+                </div>
+                <div class="lab-mini-slider">
+                  <label for="fs-surname-u"><span>Chance u</span><output id="fs-surname-u-out">0.0020</output></label>
+                  <input type="range" id="fs-surname-u" min="0.0005" max="0.1000" step="0.0005" value="0.0020">
+                </div>
+                <div class="lab-mini-slider">
+                  <label for="fs-surname-nmatch"><span>Agree n⁺</span><output id="fs-surname-nmatch-out">3 / 3</output></label>
+                  <input type="range" id="fs-surname-nmatch" min="0" max="3" step="1" value="3">
+                </div>
+              </div>
+            </div>
+
+            <!-- Field 3: dob -->
+            <div class="lab-field-panel">
+              <div class="lab-field-header">
+                <strong>dob</strong>
+                <label class="sr-only" for="fs-dob-state">Observed state for dob</label>
+                <select id="fs-dob-state" aria-label="Observed state for dob">
+                  <option value="agree">Exact / high agreement</option>
+                  <option value="disagree" selected>Disagreement (ELSE)</option>
+                  <option value="null">Null / sentinel (-100)</option>
+                </select>
+              </div>
+              <div class="lab-field-sliders">
+                <div class="lab-mini-slider">
+                  <label for="fs-dob-m0"><span>EM m₀</span><output id="fs-dob-m0-out">0.89</output></label>
+                  <input type="range" id="fs-dob-m0" min="0.50" max="0.99" step="0.01" value="0.89">
+                </div>
+                <div class="lab-mini-slider">
+                  <label for="fs-dob-u"><span>Chance u</span><output id="fs-dob-u-out">0.0030</output></label>
+                  <input type="range" id="fs-dob-u" min="0.0005" max="0.1000" step="0.0005" value="0.0030">
+                </div>
+                <div class="lab-mini-slider">
+                  <label for="fs-dob-nmatch"><span>Agree n⁺</span><output id="fs-dob-nmatch-out">3 / 3</output></label>
+                  <input type="range" id="fs-dob-nmatch" min="0" max="3" step="1" value="3">
+                </div>
+              </div>
+            </div>
+
+            <!-- Field 4: postcode -->
+            <div class="lab-field-panel">
+              <div class="lab-field-header">
+                <strong>postcode</strong>
+                <label class="sr-only" for="fs-postcode-state">Observed state for postcode</label>
+                <select id="fs-postcode-state" aria-label="Observed state for postcode">
+                  <option value="agree" selected>Exact / high agreement</option>
+                  <option value="disagree">Disagreement (ELSE)</option>
+                  <option value="null">Null / sentinel (-100)</option>
+                </select>
+              </div>
+              <div class="lab-field-sliders">
+                <div class="lab-mini-slider">
+                  <label for="fs-postcode-m0"><span>EM m₀</span><output id="fs-postcode-m0-out">0.84</output></label>
+                  <input type="range" id="fs-postcode-m0" min="0.50" max="0.99" step="0.01" value="0.84">
+                </div>
+                <div class="lab-mini-slider">
+                  <label for="fs-postcode-u"><span>Chance u</span><output id="fs-postcode-u-out">0.0120</output></label>
+                  <input type="range" id="fs-postcode-u" min="0.0005" max="0.1000" step="0.0005" value="0.0120">
+                </div>
+                <div class="lab-mini-slider">
+                  <label for="fs-postcode-nmatch"><span>Agree n⁺</span><output id="fs-postcode-nmatch-out">2 / 3</output></label>
+                  <input type="range" id="fs-postcode-nmatch" min="0" max="3" step="1" value="2">
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="lab-readout-grid" aria-live="polite">
+            <div class="lab-readout">
+              <span class="readout-label">Prior log-odds w₀</span>
+              <span class="readout-value" id="fs-kpi-prior">-8.97 bits</span>
+              <span class="readout-sub" id="fs-kpi-prior-sub">log₂(λ / (1 − λ))</span>
+            </div>
+            <div class="lab-readout">
+              <span class="readout-label">Final match weight W</span>
+              <span class="readout-value" id="fs-kpi-weight">+9.51 bits</span>
+              <span class="readout-sub" id="fs-kpi-weight-sub">Shrunk vs. raw MLE</span>
+            </div>
+            <div class="lab-readout">
+              <span class="readout-label">Posterior P(M | γ)</span>
+              <span class="readout-value" id="fs-kpi-prob">0.9986</span>
+              <span class="readout-sub" id="fs-kpi-prob-sub">(1 + 2⁻ᵂ)⁻¹</span>
+            </div>
+            <div class="lab-readout">
+              <span class="readout-label">Threshold classification</span>
+              <span class="readout-value" id="fs-kpi-decision"><span class="badge-match">Match (W ≥ τ)</span></span>
+              <span class="readout-sub" id="fs-kpi-decision-sub">Active-learning band</span>
+            </div>
+          </div>
+
+          <div class="lab-chart-box">
+            <svg id="fs-waterfall-svg" viewBox="0 0 760 300" role="img" aria-label="Diverging Fellegi-Sunter match-weight waterfall chart"></svg>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <caption>Live comparison-level Bayes factors and Dirichlet-Multinomial shrinkage breakdown.</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Component</th>
+                  <th scope="col">Observed level</th>
+                  <th scope="col" class="num">Prior m₀</th>
+                  <th scope="col" class="num">Chance u</th>
+                  <th scope="col" class="num">Clerical (n⁺/N⁺)</th>
+                  <th scope="col" class="num">Raw MLE m̃</th>
+                  <th scope="col" class="num">Shrunk m̂</th>
+                  <th scope="col" class="num">Weight (bits)</th>
+                  <th scope="col" class="num">Cumulative W</th>
+                </tr>
+              </thead>
+              <tbody id="fs-breakdown-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <p><strong>FUSE Academic Research Portal</strong> · Version <code>0.1.0</code> · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
+      <div class="site-footer-links">
+        <a href="index.html">Previous: Paper &amp; Architecture</a>
+        <a href="systems.html">Next: Out-of-Core Systems &amp; B³</a>
+        <a href="https://github.com/KingSSIBAL/FUSE">GitHub Repository</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

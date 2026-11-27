@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: "FUSE: Offline Desktop Entity-Resolution Workbench"
+message: "If you use FUSE in your research or record-linkage workflows, please cite it using the metadata from this file."
+type: software
+authors:
+  - family-names: "Agub"
+    given-names: "Reijel C."
+    alias: "KingSSIBAL"
+version: "0.1.0"
+date-released: "2026-11-27"
+license: "GPL-3.0-or-later"
+repository-code: "https://github.com/KingSSIBAL/FUSE"
+url: "https://kingssibal.github.io/FUSE/"
+abstract: "An offline Windows x64 desktop workbench for probabilistic entity resolution, out-of-core graph clustering, and human-in-the-loop active-learning clerical review built on Tauri 2, FastAPI, Splink 5.0.0, and DuckDB 1.5.6."
+keywords:
+  - "entity resolution"
+  - "record linkage"
+  - "deduplication"
+  - "fellegi-sunter"
+  - "active learning"
+  - "splink"
+  - "duckdb"
+  - "b-cubed"
+  - "offline desktop"
