@@ -1,0 +1,834 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Out-of-Core Systems &amp; B³ — FUSE Research Portal</title>
+  <meta name="description" content="Bounded-memory 1D coarse blocking, skinny ZSTD Parquet scoring, dictionary-accelerated normalization, 500-node hairball isolation, and O(N) spillable DuckDB SQL Extended B-Cubed evaluation in FUSE.">
+  <meta name="author" content="Reijel C. Agub">
+  <link rel="preload" href="assets/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="assets/styles.css">
+  <style>
+    #b3-lab .b3-preset-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+    }
+    #b3-lab .b3-preset-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      min-height: 32px;
+      padding: 0.375rem 0.75rem;
+      border-radius: 6px;
+      border: 1px solid var(--border, #cbd5e1);
+      background: var(--card, #ffffff);
+      color: var(--foreground, #0f172a);
+      font: inherit;
+      font-size: 0.8125rem;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    html[data-theme="dark"] #b3-lab .b3-preset-btn {
+      border-color: var(--border, #334155);
+      background: var(--card, #111827);
+      color: var(--foreground, #e5e7eb);
+    }
+    #b3-lab .b3-preset-btn[aria-pressed="true"] {
+      border-color: var(--primary, #0f766e);
+      background: var(--accent-tint, #f0fdfa);
+      color: var(--primary, #0f766e);
+      font-weight: 600;
+    }
+    html[data-theme="dark"] #b3-lab .b3-preset-btn[aria-pressed="true"] {
+      border-color: var(--primary, #2dd4bf);
+      background: var(--accent-tint, #042f2e);
+      color: var(--primary, #2dd4bf);
+    }
+    #b3-lab .b3-split-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: 1rem;
+      align-items: start;
+      margin-top: 1rem;
+    }
+    @media (max-width: 900px) {
+      #b3-lab .b3-split-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+    #b3-lab .b3-canvas-panel,
+    #b3-lab .b3-editor-panel {
+      min-width: 0;
+      border: 1px solid var(--border, #e2e8f0);
+      border-radius: 8px;
+      padding: 0.875rem;
+      background: var(--card, #ffffff);
+    }
+    html[data-theme="dark"] #b3-lab .b3-canvas-panel,
+    html[data-theme="dark"] #b3-lab .b3-editor-panel {
+      border-color: var(--border, #1f2937);
+      background: var(--card, #111827);
+    }
+    #b3-lab .b3-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.875rem;
+      font-size: 0.75rem;
+      color: var(--muted-foreground, #475569);
+      margin-top: 0.625rem;
+    }
+    html[data-theme="dark"] #b3-lab .b3-legend {
+      color: var(--muted-foreground, #9ca3af);
+    }
+    #b3-lab .b3-legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.375rem;
+    }
+    #b3-lab .b3-custom-textarea {
+      width: 100%;
+      min-height: 148px;
+      padding: 0.625rem;
+      border-radius: 6px;
+      border: 1px solid var(--border, #cbd5e1);
+      background: var(--background, #f8fafc);
+      color: var(--foreground, #0f172a);
+      font-family: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
+      font-size: 0.78rem;
+      line-height: 1.45;
+      resize: vertical;
+    }
+    html[data-theme="dark"] #b3-lab .b3-custom-textarea {
+      border-color: var(--border, #334155);
+      background: var(--background, #0b1220);
+      color: var(--foreground, #e5e7eb);
+    }
+    #b3-lab .b3-meter-bar {
+      display: inline-block;
+      width: 72px;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--muted, #f1f5f9);
+      overflow: hidden;
+      vertical-align: middle;
+      margin-right: 0.5rem;
+      border: 1px solid var(--border, #e2e8f0);
+    }
+    html[data-theme="dark"] #b3-lab .b3-meter-bar {
+      background: var(--muted, #1f2937);
+      border-color: var(--border, #334155);
+    }
+    #b3-lab .b3-meter-fill {
+      display: block;
+      height: 100%;
+      background: var(--primary, #0f766e);
+    }
+    html[data-theme="dark"] #b3-lab .b3-meter-fill {
+      background: var(--primary, #2dd4bf);
+    }
+    .chapter-pager {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 1rem;
+      margin-top: 2.5rem;
+      padding-top: 1.5rem;
+      border-top: 1px solid var(--border, #e2e8f0);
+    }
+    html[data-theme="dark"] .chapter-pager {
+      border-top-color: var(--border, #1f2937);
+    }
+    .chapter-pager a {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      min-height: 36px;
+      padding: 0.5rem 0.875rem;
+      border: 1px solid var(--border, #cbd5e1);
+      border-radius: 6px;
+      text-decoration: none;
+      color: var(--foreground, #0f172a);
+      font-size: 0.875rem;
+      font-weight: 500;
+    }
+    html[data-theme="dark"] .chapter-pager a {
+      border-color: var(--border, #334155);
+      color: var(--foreground, #e5e7eb);
+    }
+  </style>
+  <script type="module" src="assets/site.js"></script>
+  <script type="module" src="assets/deep-labs.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="site-brand" href="index.html">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+          <path d="M12 4.2A7.8 7.8 0 0 1 19.13 15.17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          <path d="M12 19.8A7.8 7.8 0 0 1 4.87 8.83" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          <circle cx="12" cy="12" r="3.2" fill="currentColor" />
+        </svg>
+        <span>FUSE</span>
+        <span class="version-pill">v0.1.0</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Research portal navigation">
+        <a href="index.html">Paper &amp; Architecture</a>
+        <a href="methodology.html">Statistical Methodology</a>
+        <a href="systems.html" aria-current="page">Out-of-Core Systems &amp; B³</a>
+        <a href="benchmarks.html">Benchmark Suite</a>
+        <a href="cite.html">Cite &amp; Supply Chain</a>
+      </nav>
+
+      <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Toggle color theme">Theme</button>
+      <a class="repo-link" href="https://github.com/KingSSIBAL/FUSE">GitHub</a>
+    </div>
+  </header>
+
+  <main id="main-content" class="paper-shell">
+    <aside class="toc-rail" aria-label="On this page">
+      <h2>On this page</h2>
+      <ul>
+        <li><a href="#blocking-skinny">1D coarse blocking &amp; skinny Parquet</a></li>
+        <li><a href="#dictionary-sqlglot">Dictionary pushdown &amp; sqlglot safety</a></li>
+        <li><a href="#clustering-hairball">Active-node clustering &amp; hairball gate</a></li>
+        <li><a href="#incremental-bridges">Incremental subgraphs &amp; bridges</a></li>
+        <li><a href="#bcubed-derivation">Spillable O(N) Extended B-Cubed</a></li>
+        <li><a href="#b3-topology-lab">Interactive B³ vs. pairwise lab</a></li>
+      </ul>
+    </aside>
+
+    <article class="paper-article">
+      <header class="paper-header">
+        <h1 class="paper-title">Out-of-core execution, graph topology, and spillable O(N) Extended B-Cubed</h1>
+        <p class="paper-subtitle">Bounded-memory 1D blocking slices, narrow columnar scoring, dictionary-accelerated normalization, active-node graph partitioning, and linear-time contingency evaluation on commodity 8 GB Windows x64 hardware.</p>
+        <div class="author-byline">
+          <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Independent Systems &amp; Entity Resolution Research · FUSE <code>v0.1.0</code>
+        </div>
+        <div class="meta-strip">
+          <span class="meta-pill">DuckDB 1.5.6 zero-WAL <code>:memory:</code></span>
+          <span class="meta-pill">ZSTD L3 · <code>ROW_GROUP_SIZE 122,880</code></span>
+          <span class="meta-pill">2,000,000-pair uniform chunks</span>
+          <span class="meta-pill">500-node <code>igraph</code> hairball gate</span>
+          <span class="meta-pill"><code>O(N)</code> contingency SQL <code>B³</code></span>
+        </div>
+      </header>
+
+      <div class="abstract-box">
+        <p><strong>Chapter abstract.</strong> Probabilistic record linkage across 10<sup>5</sup>–10<sup>7</sup> records routinely emits tens of millions of candidate pairs. Executing that pipeline on an air-gapped 8 GB Windows device fails under five classic failure modes: (1) Cartesian or 2D grid blocking rules exhausting heap memory and write-ahead logs; (2) carrying wide string attributes through bulk Fellegi-Sunter scoring; (3) evaluating phonetic and Unicode normalization row-by-row over skewed text columns; (4) shuffling millions of degree-0 singletons through iterative connected components or running Tarjan bridge traversal on giant false-merge hairballs; and (5) evaluating cluster quality with quadratic pairwise metrics that let a single oversized cluster dominate thousands of true entities. This chapter details the exact physical algorithms in <code>fused_engine</code> that bound memory, disk I/O, and CPU across all five stages, culminating in an interactive topology sandbox contrasting Pairwise <em>F</em><sub>1</sub> against <code>O(N)</code> Extended B-Cubed (<em>B</em><sup>3</sup>).</p>
+      </div>
+
+      <section id="blocking-skinny" class="section-block">
+        <h2>1D coarse blocking and skinny Parquet scoring</h2>
+        <p>Naive blocking materializes the union of all blocking predicates in a single monolithic query or decomposes the input into a 2D <code>B × B</code> chunk grid. On an 8 GB device running Windows 11 and WebView2, monolithic blocking triggers uncontrolled hash-join spills when skewed blocks collide, whereas fine-grained 2D grids rebuild the right-hand hash table <code>B²</code> times and incur persistent <code>.duckdb</code> write-ahead log (WAL) double-write amplification.</p>
+
+        <p>FUSE eliminates persistent database WAL overhead entirely by opening DuckDB as an ephemeral <code>:memory:</code> instance configured with <code>SET temp_directory = '&lt;project&gt;/temp'</code> and adaptive limits computed by <code>MemoryGovernor</code> before every heavy job:</p>
+
+        <div class="math-block">
+          <math display="block" xmlns="http://www.w3.org/1998/Math/MathML">
+            <mrow>
+              <msub><mi>M</mi><mtext>duckdb</mtext></msub>
+              <mo>=</mo>
+              <mi>max</mi>
+              <mo>⁡</mo>
+              <mrow>
+                <mo>(</mo>
+                <mrow><mn>256</mn><mtext>&#xA0;MiB</mtext></mrow>
+                <mo>,</mo>
+                <mrow>
+                  <mi>min</mi>
+                  <mo>⁡</mo>
+                  <mrow>
+                    <mo>(</mo>
+                    <mrow><mo>⌊</mo><mn>0.45</mn><mo>⋅</mo><msub><mi>R</mi><mtext>avail</mtext></msub><mo>⌋</mo></mrow>
+                    <mo>,</mo>
+                    <mrow><msub><mi>R</mi><mtext>total</mtext></msub><mo>−</mo><mn>1,536</mn><mtext>&#xA0;MiB</mtext></mrow>
+                    <mo>)</mo>
+                  </mrow>
+                </mrow>
+                <mo>)</mo>
+              </mrow>
+            </mrow>
+          </math>
+        </div>
+
+        <p>Given the preflight pair estimate <math xmlns="http://www.w3.org/1998/Math/MathML"><mover><mi>P</mi><mo>^</mo></mover></math>, <code>predict.py</code> partitions the left input into <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>B</mi><mo>∈</mo><mo>[</mo><mn>1</mn><mo>,</mo><mn>16</mn><mo>]</mo></math> coarse <strong>1D slices</strong> while keeping the right relation whole (<math xmlns="http://www.w3.org/1998/Math/MathML"><mtext>left_chunk</mtext><mo>=</mo><mo>(</mo><mi>i</mi><mo>,</mo><mi>B</mi><mo>)</mo></math>, <math xmlns="http://www.w3.org/1998/Math/MathML"><mtext>right_chunk</mtext><mo>=</mo><mo>(</mo><mn>1</mn><mo>,</mo><mn>1</mn><mo>)</mo></math>):</p>
+
+        <div class="math-block">
+          <math display="block" xmlns="http://www.w3.org/1998/Math/MathML">
+            <mrow>
+              <mi>B</mi>
+              <mo>=</mo>
+              <mi>min</mi>
+              <mo>⁡</mo>
+              <mrow>
+                <mo>(</mo>
+                <mn>16</mn>
+                <mo>,</mo>
+                <mrow>
+                  <mi>max</mi>
+                  <mo>⁡</mo>
+                  <mrow>
+                    <mo>(</mo>
+                    <mn>1</mn>
+                    <mo>,</mo>
+                    <mrow>
+                      <mo>⌈</mo>
+                      <mfrac>
+                        <mrow><mi>max</mi><mo>⁡</mo><mo>(</mo><mn>1</mn><mo>,</mo><mover><mi>P</mi><mo>^</mo></mover><mo>)</mo></mrow>
+                        <mrow>
+                          <mi>max</mi>
+                          <mo>⁡</mo>
+                          <mrow>
+                            <mo>(</mo>
+                            <mrow><mn>2</mn><mo>×</mo><msup><mn>10</mn><mn>6</mn></msup></mrow>
+                            <mo>,</mo>
+                            <mrow><mi>min</mi><mo>⁡</mo><mo>(</mo><msup><mn>10</mn><mn>7</mn></msup><mo>,</mo><mrow><mo>⌊</mo><msub><mi>M</mi><mtext>duckdb</mtext></msub><mo>/</mo><mn>128</mn><mo>⌋</mo></mrow><mo>)</mo></mrow>
+                            <mo>)</mo>
+                          </mrow>
+                        </mrow>
+                      </mfrac>
+                      <mo>⌉</mo>
+                    </mrow>
+                    <mo>)</mo>
+                  </mrow>
+                </mrow>
+                <mo>)</mo>
+              </mrow>
+            </mrow>
+          </math>
+        </div>
+
+        <p>Each slice executes <code>compute_blocked_pairs_for_predict_chunk(left_chunk=(i, B), right_chunk=(1, 1))</code>, emitting only the narrow 3-column key schema <code>(match_key, join_key_l, join_key_r)</code>. Whenever a slice exceeds <code>BLOCKING_PARTITION_SIZE = 2,000,000</code> rows, PyArrow streams batches into uniform 2,000,000-pair ZSTD level-3 Parquet files (<code>blocked_slice_{i}_part_{k}.parquet</code>, <code>ROW_GROUP_SIZE 122880</code>) committed via Windows-Defender-retried <code>os.replace()</code> and recorded in SQLite under <code>step='block_slice', chunk_key='slice_{i}_of_{B}'</code>.</p>
+
+        <figure class="diagram-frame">
+          <svg viewBox="0 0 860 220" width="100%" role="img" aria-labelledby="svg-1d-title svg-1d-desc">
+            <title id="svg-1d-title">1D coarse blocking, uniform 2M-pair Parquet partitioning, and skinny vs. on-demand wide scoring pipeline</title>
+            <desc id="svg-1d-desc">Flow diagram from normalized Parquet views through 1D blocking slices (i, B), uniform 2M-pair ZSTD blocked files, skinny bulk scoring and 200k reservoir pool, to bounded wide hydration for clerical review and diagnostics.</desc>
+            <rect x="14" y="26" width="168" height="168" rx="8" fill="none" stroke="currentColor" stroke-opacity="0.35" stroke-width="1.5" />
+            <text x="28" y="52" fill="currentColor" font-size="12.5" font-weight="600">1. Input views (:memory:)</text>
+            <text x="28" y="76" fill="currentColor" font-size="11" opacity="0.82" font-family="JetBrains Mono, monospace">src_&lt;source&gt; · norm_&lt;source&gt;</text>
+            <text x="28" y="96" fill="currentColor" font-size="11" opacity="0.78">Explicit column projection</text>
+            <text x="28" y="114" fill="currentColor" font-size="11" opacity="0.78">left_chunk = (i, B)</text>
+            <text x="28" y="132" fill="currentColor" font-size="11" opacity="0.78">right_chunk = (1, 1)</text>
+            <text x="28" y="162" fill="var(--primary)" font-size="11" font-weight="600">ckpt: slice_{i}_of_{B}</text>
+
+            <path d="M186 110 H218" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            <path d="M213 105 L220 110 L213 115" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+
+            <rect x="224" y="26" width="192" height="168" rx="8" fill="none" stroke="currentColor" stroke-opacity="0.35" stroke-width="1.5" />
+            <text x="238" y="52" fill="currentColor" font-size="12.5" font-weight="600">2. Uniform 2M-pair Parquet</text>
+            <text x="238" y="76" fill="currentColor" font-size="11" opacity="0.82" font-family="JetBrains Mono, monospace">blocked_slice_i_part_k</text>
+            <text x="238" y="96" fill="currentColor" font-size="11" opacity="0.78">match_key, join_key_l/r</text>
+            <text x="238" y="114" fill="currentColor" font-size="11" opacity="0.78">ZSTD L3 · RG 122,880</text>
+            <text x="238" y="132" fill="currentColor" font-size="11" opacity="0.78">Atomic os.replace() retry</text>
+            <text x="238" y="162" fill="var(--primary)" font-size="11" font-weight="600">Zero wide payload cols</text>
+
+            <path d="M420 110 H452" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            <path d="M447 105 L454 110 L447 115" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+
+            <rect x="458" y="20" width="196" height="84" rx="8" fill="none" stroke="var(--primary)" stroke-width="1.5" />
+            <text x="472" y="42" fill="currentColor" font-size="12" font-weight="600">3a. Skinny score_full</text>
+            <text x="472" y="61" fill="currentColor" font-size="10.5" opacity="0.82" font-family="JetBrains Mono, monospace">retain_matching = False</text>
+            <text x="472" y="78" fill="currentColor" font-size="10.5" opacity="0.78">&gt; 75% I/O &amp; disk reduction</text>
+            <text x="472" y="94" fill="var(--primary)" font-size="10.5" font-weight="600">ckpt: score_chunk</text>
+
+            <rect x="458" y="116" width="196" height="84" rx="8" fill="none" stroke="var(--match)" stroke-width="1.5" />
+            <text x="472" y="138" fill="currentColor" font-size="12" font-weight="600">3b. RESERVOIR 200k pool</text>
+            <text x="472" y="157" fill="currentColor" font-size="10.5" opacity="0.82" font-family="JetBrains Mono, monospace">|W - τ| ≤ 6.0 · pair_id</text>
+            <text x="472" y="174" fill="currentColor" font-size="10.5" opacity="0.78">64-bit UBIGINT flip join</text>
+            <text x="472" y="190" fill="var(--match)" font-size="10.5" font-weight="600">&lt; 10 ms round-end delta</text>
+
+            <path d="M658 62 H686" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            <path d="M658 158 H686" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            <path d="M681 57 L688 62 L681 67" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M681 153 L688 158 L681 163" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+
+            <rect x="692" y="26" width="154" height="168" rx="8" fill="none" stroke="currentColor" stroke-opacity="0.35" stroke-width="1.5" />
+            <text x="704" y="52" fill="currentColor" font-size="12" font-weight="600">4. Wide hydration</text>
+            <text x="704" y="74" fill="currentColor" font-size="10.5" opacity="0.8">• slt.js (≤ 50 pairs)</text>
+            <text x="704" y="94" fill="currentColor" font-size="10.5" opacity="0.8">• Waterfall (1 pair)</text>
+            <text x="704" y="114" fill="currentColor" font-size="10.5" opacity="0.8">• Cluster studio (K=10)</text>
+            <text x="704" y="134" fill="currentColor" font-size="10.5" opacity="0.8">• Viewer (10k sample)</text>
+            <text x="704" y="162" fill="currentColor" font-size="10.5" font-weight="600">&lt; 2 ms Focus Mode</text>
+          </svg>
+          <figcaption>Figure 3.1. Out-of-core 1D blocking and skinny scoring pipeline. Wide record attributes and Bayes-factor intermediates are omitted during bulk prediction and hydrated strictly on bounded diagnostic slices.</figcaption>
+        </figure>
+
+        <p>During bulk scoring (<code>score_full</code> and <code>score_pool</code>), <code>splink_layer</code> enforces <code>retain_matching_columns=False</code> and <code>retain_intermediate_calculation_columns=False</code>. Instead of repeating raw names, addresses, gamma levels, and partial Bayes factors on every candidate row, scored Parquet chunks persist only endpoint identifiers, <code>match_weight</code>, <code>match_probability</code>, and <code>match_key</code>—cutting intermediate Parquet I/O and disk footprint by <strong>more than 75%</strong> (10×–15× on wide demographic schemas, averaging 48–80 bytes per pair).</p>
+
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Skinny versus wide Parquet scoring execution paths">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Execution path</th>
+                <th><code>retain_matching_columns</code></th>
+                <th><code>retain_intermediate</code></th>
+                <th>Row bound</th>
+                <th>Latency &amp; I/O profile</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>score_full</code> (bulk chunks)</td>
+                <td><code>False</code></td>
+                <td><code>False</code></td>
+                <td>2,000,000 / file</td>
+                <td>48–80 B/pair ZSTD; resumable per <code>scored_slice_i_part_k.parquet</code></td>
+              </tr>
+              <tr>
+                <td><code>score_pool</code> (active-learning pool)</td>
+                <td><code>False</code></td>
+                <td><code>False</code></td>
+                <td>200,000 reservoir</td>
+                <td><code>threshold_match_weight=None</code>; sorted by <code>unique_id_l</code>; 64-bit <code>pair_id</code></td>
+              </tr>
+              <tr>
+                <td>Focus Mode <code>slt.js</code> &amp; waterfall</td>
+                <td><code>True</code></td>
+                <td><code>True</code></td>
+                <td>≤ 500 / round (50/rec)</td>
+                <td>Pre-materialized <code>round_&lt;id&gt;_candidates.parquet</code>; &lt; 2 ms per record</td>
+              </tr>
+              <tr>
+                <td><code>cluster_studio_dashboard</code></td>
+                <td><code>True</code></td>
+                <td><code>True</code></td>
+                <td>≤ 500 pairs (<em>K</em> = 10)</td>
+                <td>On-demand <code>score_pairs()</code> over sampled cluster subgraphs</td>
+              </tr>
+              <tr>
+                <td><code>comparison_viewer_dashboard</code></td>
+                <td><code>True</code></td>
+                <td><code>True</code></td>
+                <td>10,000-row sample</td>
+                <td>Seeded <code>REPEATABLE (seed)</code> sample; <code>minimum_comparison_vector_count=5</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="code-panel">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;margin-bottom:0.5rem;">
+            <span><code>engine/src/fused_engine/predict.py</code> — Checkpointed 1D slice blocking &amp; skinny chunk scoring</span>
+            <button type="button" class="copy-btn" data-copy-target="#code-1d-blocking">Copy Python</button>
+          </div>
+          <pre><code id="code-1d-blocking"># 1. Coarse 1D blocking slice (i, B) x (1, 1) -> uniform 2,000,000-pair ZSTD Parquet partitions
+compute_blocked_pairs_for_chunk(
+    linker=linker,
+    left_chunk=(i, total_slices),
+    right_chunk=(1, 1),
+    output_path=target_slice_parquet,
+    overwrite=True,
+)
+ctx.record_checkpoint("block_slice", f"slice_{i}_of_{total_slices}", str(part_path), num_rows, duration_ms)
+
+# 2. Skinny bulk scoring (relations registered via DuckDBAPI, never raw unquoted Windows paths)
+score_blocked_pairs_chunk(
+    linker=linker,
+    blocked_pairs_path=part_path,
+    output_path=scored_target,
+    threshold_match_weight=score_floor,
+    retain_matching_columns=False,
+    retain_intermediate_calculation_columns=False,
+    overwrite=True,
+)
+ctx.record_checkpoint("score_chunk", scored_target.name, str(scored_target), scored_rows, score_ms)</code></pre>
+        </div>
+      </section>
+
+      <section id="dictionary-sqlglot" class="section-block">
+        <h2>Dictionary-accelerated normalization and sqlglot AST safety</h2>
+        <p>Administrative and census columns follow steep Zipfian frequency distributions: a 10,000,000-row voter or parish register typically contains fewer than 180,000 distinct surnames, 40,000 postcodes, and a few hundred corporate suffixes. Evaluating UAX #15 <code>NFKC</code> canonicalization, UTS #39 confusable/zero-width stripping, E.164 phone parsing, token sorting, or Double Metaphone phonetics row-by-row wastes up to 98% of CPU cycles recomputing identical strings.</p>
+
+        <p>In <code>normalize.py</code>, <code>MacroCompiler</code> inspects the profiled cardinality ratio <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>r</mi><mo>=</mo><mtext>approx_count_distinct</mtext><mo>(</mo><mi>c</mi><mo>)</mo><mo>/</mo><mi>N</mi></math> alongside the macro's operator DAG. Whenever <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>r</mi><mo>&lt;</mo><mn>0.25</mn></math> or the chain includes any heavy or non-spillable operator (<code>double_metaphone</code>, <code>soundex</code>, <code>token_sort</code>, <code>synonym_replace</code>, <code>nfkc</code>, <code>phone_e164</code>), FUSE pushes evaluation down to a temporary distinct dictionary table (<code>@distinct_values</code>) and hash-joins back with null-safe semantics:</p>
+
+        <div class="code-panel">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;margin-bottom:0.5rem;">
+            <span>Compiled <code>@distinct_values</code> dictionary pushdown SQL (15×–40× speedup on 10M rows)</span>
+            <button type="button" class="copy-btn" data-copy-target="#code-dict-norm">Copy SQL</button>
+          </div>
+          <pre><code id="code-dict-norm">CREATE OR REPLACE TEMP TABLE "__dict_0_48291" AS
+SELECT DISTINCT
+    "__raw_val",
+    CASE
+        WHEN "__raw_val" IS NULL THEN NULL
+        ELSE CAST(double_metaphone(TRIM(REGEXP_REPLACE(
+            fuse_nfkc(CAST("__raw_val" AS VARCHAR)), '[\u200b-\u200d\ufeff]', '', 'g'
+        ))) AS VARCHAR[])
+    END AS "__norm_val"
+FROM (SELECT DISTINCT "surname" AS "__raw_val" FROM "src_census") AS __dr;
+
+SELECT
+    "src"."unique_id",
+    "src"."surname",
+    "__dict_0_48291"."__norm_val" AS "surname_dmeta"
+FROM "src_census" AS "src"
+LEFT JOIN "__dict_0_48291"
+    ON "src"."surname" IS NOT DISTINCT FROM "__dict_0_48291"."__raw_val";</code></pre>
+        </div>
+
+        <p>Two companion SQL compilation guards prevent CPU blowups and Cartesian joins before execution begins:</p>
+        <ul>
+          <li><strong>Sentinel-hoisted fuzzy comparisons (<code>comparisons.py</code>):</strong> Multi-threshold string similarity comparisons emit Splink 5's sentinel null level using <code>_l</code> and <code>_r</code> column suffixes—<code>CustomLevel('jaro_winkler_similarity("surname_l", "surname_r") = -100 OR "surname_l" IS NULL OR "surname_r" IS NULL').configure(is_null_level=True)</code>—allowing DuckDB's common-subexpression optimizer to evaluate the C++ similarity kernel once per candidate pair rather than once per threshold level (cutting fuzzy comparison CPU by 50%–70%).</li>
+          <li><strong><code>sqlglot</code> AST equi-join enforcement &amp; top-level <code>OR</code> splitting (<code>blocking.py</code>):</strong> Every blocking predicate is parsed into a DuckDB AST via <code>sqlglot</code>. DDL, DML, sub-<code>SELECT</code>s, window functions, file-reading functions, and non-spillable aggregators (<code>list</code>, <code>array_agg</code>, <code>string_agg</code>, <code>pivot</code>) are rejected. Top-level <code>OR</code> clauses are automatically decomposed into independent Splink blocking rules with per-branch <code>arrays_to_explode</code> inference, and every branch must contain at least one strict cross-side equality anchor <code>l.&lt;expr&gt; = r.&lt;expr&gt;</code>; pure inequality or unanchored similarity predicates fail immediately with RFC 9457 <code>422 BLOCKING_NO_EQUI_JOIN</code>.</li>
+        </ul>
+      </section>
+
+      <section id="clustering-hairball" class="section-block">
+        <h2>Active-node clustering and the 500-node hairball gate</h2>
+        <p>In sparse entity resolution graphs, 60%–95% of input records have zero scored edges above the clustering threshold <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>τ</mi></math>. Feeding the entire node table into iterative label-propagation connected components repeatedly scans and re-hashes millions of isolated degree-0 vertices on every SQL iteration.</p>
+
+        <p><code>cluster/runner.py</code> isolates the active subgraph first (delivering a 4×–8× clustering speedup):</p>
+        <ol>
+          <li><strong>Minimum-weight edge cache:</strong> Materializes <code>cache/edges_&lt;hash16&gt;_v&lt;N&gt;_above_min.parquet</code> containing only edges with <code>match_weight &gt;= -2.0</code>, avoiding full scans of sub-threshold pairs when analysts sweep clustering thresholds interactively.</li>
+          <li><strong>Active-node connected components (or 1:1 assignment):</strong> Extracts distinct endpoints with degree <math xmlns="http://www.w3.org/1998/Math/MathML"><mo>≥</mo><mn>1</mn></math> at threshold <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>τ</mi></math> into <code>_fused_active_nodes</code>, runs standalone <code>splink.clustering.cluster_pairwise_predictions_at_threshold</code> (or <code>one_to_one_clustering</code> with deterministic <code>ties_method</code> for strict 1:1 bipartite matching), and appends degree-0 singletons in one final anti-join pass (<code>UNION ALL ... WHERE c.node_id IS NULL</code>) so singletons are never duplicated or lost.</li>
+          <li><strong>500-node hairball gate before <code>igraph</code> metrics:</strong> Computing Tarjan bridge edges (<code>articulation bridges</code>), edge density <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>ρ</mi><mo>=</mo><mfrac><mrow><mn>2</mn><mo>|</mo><mi>E</mi><mo>|</mo></mrow><mrow><mo>|</mo><mi>V</mi><mo>|</mo><mo>(</mo><mo>|</mo><mi>V</mi><mo>|</mo><mo>−</mo><mn>1</mn><mo>)</mo></mrow></mfrac></math>, and node centrality inside Python <code>igraph</code> can stall RAM when a permissive blocking rule chains tens of thousands of records into a transitive "hairball". FUSE pre-filters any connected component with <math xmlns="http://www.w3.org/1998/Math/MathML"><mo>|</mo><mi>V</mi><mo>|</mo><mo>&gt;</mo><mn>500</mn></math> nodes or <math xmlns="http://www.w3.org/1998/Math/MathML"><mo>|</mo><mi>E</mi><mo>|</mo><mo>&gt;</mo><mn>5,000</mn></math> edges in DuckDB SQL, runs <code>igraph</code> bridge detection strictly on bounded components (<math xmlns="http://www.w3.org/1998/Math/MathML"><mn>2</mn><mo>≤</mo><mo>|</mo><mi>V</mi><mo>|</mo><mo>≤</mo><mn>500</mn></math>), and <code>UNION ALL</code>s SQL-computed summary diagnostics flagged with <code>is_oversized_hairball = True</code> onto the cluster dashboard.</li>
+        </ol>
+      </section>
+
+      <section id="incremental-bridges" class="section-block">
+        <h2>Touched-subgraph incremental linkage and bridge resolution</h2>
+        <p>Production entity registries receive periodic delta batches <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>Δ</mi></math> against an already-curated entity corpus <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>E</mi></math>. Re-clustering <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>E</mi><mo>∪</mo><mi>Δ</mi></math> globally invalidates downstream foreign keys and risks silently fusing two verified historical clusters via a single noisy arrival.</p>
+
+        <p>FUSE scores intra-batch pairs <code>predict_within(Δ)</code> and cross-batch pairs <code>predict_between(Δ, E)</code>, routing each delta component through three disjoint topological rules in <code>cluster/incremental.py</code>:</p>
+        <ul>
+          <li><strong>Zero external links (<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>k</mi><mo>=</mo><mn>0</mn></math> touched clusters in <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>E</mi></math>):</strong> Assigned deterministic new cluster IDs immediately without touching existing partitions.</li>
+          <li><strong>Single-cluster attachment (<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>k</mi><mo>=</mo><mn>1</mn></math> touched cluster <math xmlns="http://www.w3.org/1998/Math/MathML"><msub><mi>C</mi><mi>a</mi></msub><mo>∈</mo><mi>E</mi></math>):</strong> Extracts and re-clusters <em>only</em> the induced subgraph <code>WHERE cluster_id IN (touched_ids)</code>, preserving 100% of untouched cluster identifiers across <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>E</mi></math>.</li>
+          <li><strong>Multi-cluster bridge quarantine (<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>k</mi><mo>≥</mo><mn>2</mn></math> distinct clusters <math xmlns="http://www.w3.org/1998/Math/MathML"><msub><mi>C</mi><mi>a</mi></msub><mo>≠</mo><msub><mi>C</mi><mi>b</mi></msub></math>):</strong> Quarantined into <code>bridge_resolutions</code> rather than auto-merging established clusters. Reviewers adjudicate each bridge in Focus Mode (<em>Merge clusters</em>, <em>Attach to cluster</em>, or <em>Create new cluster</em>) backed by atomic Parquet rollback snapshots.</li>
+        </ul>
+      </section>
+
+      <section id="bcubed-derivation" class="section-block">
+        <h2>Spillable O(N) Extended B-Cubed versus quadratic pairwise metrics</h2>
+        <p>Standard entity-resolution evaluations report pairwise precision, recall, and <math xmlns="http://www.w3.org/1998/Math/MathML"><msub><mi>F</mi><mn>1</mn></msub></math> over the set of unordered intra-cluster record pairs. Because a component of size <math xmlns="http://www.w3.org/1998/Math/MathML"><mo>|</mo><mi>C</mi><mo>|</mo><mo>=</mo><mi>k</mi></math> generates quadratically many pairs,</p>
+
+        <div class="math-block">
+          <math display="block" xmlns="http://www.w3.org/1998/Math/MathML">
+            <mrow>
+              <mrow><mo>|</mo><mtext>Pairs</mtext><mo>(</mo><mi>C</mi><mo>)</mo><mo>|</mo></mrow>
+              <mo>=</mo>
+              <mrow>
+                <mo>(</mo>
+                <mfrac linethickness="0">
+                  <mrow><mo>|</mo><mi>C</mi><mo>|</mo></mrow>
+                  <mn>2</mn>
+                </mfrac>
+                <mo>)</mo>
+              </mrow>
+              <mo>=</mo>
+              <mfrac>
+                <mrow><mo>|</mo><mi>C</mi><mo>|</mo><mo>(</mo><mo>|</mo><mi>C</mi><mo>|</mo><mo>−</mo><mn>1</mn><mo>)</mo></mrow>
+                <mn>2</mn>
+              </mfrac>
+              <mo>,</mo>
+            </mrow>
+          </math>
+        </div>
+
+        <p>pairwise metrics violate Amigó et al.'s (2009) <em>cluster-size versus quantity</em> constraint. Consider a 2,100-record benchmark consisting of 1,000 true 2-record entities (1,000 positive pairs) and 100 isolated singletons. Suppose a linkage pipeline recovers all 1,000 true 2-record entities without error, yet a single noisy postcode rule chains the 100 singletons into one 100-node hairball component. That single structural defect injects <math xmlns="http://www.w3.org/1998/Math/MathML"><mrow><mo>(</mo><mfrac linethickness="0"><mn>100</mn><mn>2</mn></mfrac><mo>)</mo></mrow><mo>=</mo><mn>4,950</mn></math> false-positive pairs—collapsing Pairwise Precision from <math xmlns="http://www.w3.org/1998/Math/MathML"><mn>1.000</mn></math> to <math xmlns="http://www.w3.org/1998/Math/MathML"><mfrac><mn>1,000</mn><mrow><mn>1,000</mn><mo>+</mo><mn>4,950</mn></mrow></mfrac><mo>≈</mo><mn>0.168</mn></math> (<math xmlns="http://www.w3.org/1998/Math/MathML"><msub><mi>F</mi><mn>1</mn></msub><mo>≈</mo><mn>0.288</mn></math>), even though 2,000 of the 2,100 records (95.2%) sit in exact ground-truth partitions.</p>
+
+        <p><strong>Extended B-Cubed (<math xmlns="http://www.w3.org/1998/Math/MathML"><msup><mi>B</mi><mn>3</mn></msup></math>)</strong> remedies quadratic skew by assigning every record <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>i</mi><mo>∈</mo><mo>{</mo><mn>1</mn><mo>,</mo><mo>…</mo><mo>,</mo><mi>N</mi><mo>}</mo></math> equal weight <math xmlns="http://www.w3.org/1998/Math/MathML"><mn>1</mn><mo>/</mo><mi>N</mi></math>. Let <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>P</mi><mo>(</mo><mi>i</mi><mo>)</mo></math> denote the predicted cluster containing record <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>i</mi></math>, and let <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>T</mi><mo>(</mo><mi>i</mi><mo>)</mo></math> denote its ground-truth cluster (with null or placeholder truth tokens mapped to distinct singletons). Per-record precision and recall measure the fraction of shared truth/predicted co-members:</p>
+
+        <div class="math-block">
+          <math display="block" xmlns="http://www.w3.org/1998/Math/MathML">
+            <mrow>
+              <msub><mi>P</mi><mi>i</mi></msub>
+              <mo>=</mo>
+              <mfrac>
+                <mrow><mo>|</mo><mi>P</mi><mo>(</mo><mi>i</mi><mo>)</mo><mo>∩</mo><mi>T</mi><mo>(</mo><mi>i</mi><mo>)</mo><mo>|</mo></mrow>
+                <mrow><mo>|</mo><mi>P</mi><mo>(</mo><mi>i</mi><mo>)</mo><mo>|</mo></mrow>
+              </mfrac>
+              <mo>,</mo>
+              <mspace width="2em" />
+              <msub><mi>R</mi><mi>i</mi></msub>
+              <mo>=</mo>
+              <mfrac>
+                <mrow><mo>|</mo><mi>P</mi><mo>(</mo><mi>i</mi><mo>)</mo><mo>∩</mo><mi>T</mi><mo>(</mo><mi>i</mi><mo>)</mo><mo>|</mo></mrow>
+                <mrow><mo>|</mo><mi>T</mi><mo>(</mo><mi>i</mi><mo>)</mo><mo>|</mo></mrow>
+              </mfrac>
+            </mrow>
+          </math>
+        </div>
+
+        <p>Corpus-level Extended B-Cubed precision, recall, and generalized <math xmlns="http://www.w3.org/1998/Math/MathML"><msub><mi>F</mi><mi>β</mi></msub></math> average over all <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>N</mi></math> records:</p>
+
+        <div class="math-block">
+          <math display="block" xmlns="http://www.w3.org/1998/Math/MathML">
+            <mrow>
+              <msub><mi>P</mi><msup><mi>B</mi><mn>3</mn></msup></msub>
+              <mo>=</mo>
+              <mfrac><mn>1</mn><mi>N</mi></mfrac>
+              <munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>N</mi></munderover>
+              <msub><mi>P</mi><mi>i</mi></msub>
+              <mo>,</mo>
+              <mspace width="1.5em" />
+              <msub><mi>R</mi><msup><mi>B</mi><mn>3</mn></msup></msub>
+              <mo>=</mo>
+              <mfrac><mn>1</mn><mi>N</mi></mfrac>
+              <munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>N</mi></munderover>
+              <msub><mi>R</mi><mi>i</mi></msub>
+              <mo>,</mo>
+              <mspace width="1.5em" />
+              <msub><mi>F</mi><mrow><mi>β</mi><mo>,</mo><msup><mi>B</mi><mn>3</mn></msup></mrow></msub>
+              <mo>=</mo>
+              <mrow><mo>(</mo><mn>1</mn><mo>+</mo><msup><mi>β</mi><mn>2</mn></msup><mo>)</mo></mrow>
+              <mfrac>
+                <mrow><msub><mi>P</mi><msup><mi>B</mi><mn>3</mn></msup></msub><mo>⋅</mo><msub><mi>R</mi><msup><mi>B</mi><mn>3</mn></msup></msub></mrow>
+                <mrow><msup><mi>β</mi><mn>2</mn></msup><msub><mi>P</mi><msup><mi>B</mi><mn>3</mn></msup></msub><mo>+</mo><msub><mi>R</mi><msup><mi>B</mi><mn>3</mn></msup></msub></mrow>
+              </mfrac>
+            </mrow>
+          </math>
+        </div>
+
+        <p><strong>Exact reduction to <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>O</mi><mo>(</mo><mi>N</mi><mo>)</mo></math> spillable contingency SQL:</strong> Evaluating <math xmlns="http://www.w3.org/1998/Math/MathML"><mo>|</mo><mi>P</mi><mo>(</mo><mi>i</mi><mo>)</mo><mo>∩</mo><mi>T</mi><mo>(</mo><mi>i</mi><mo>)</mo><mo>|</mo></math> naively via self-joins takes <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>O</mi><mo>(</mo><msub><mo>∑</mo><mi>p</mi></msub><mo>|</mo><msub><mi>C</mi><mi>p</mi></msub><msup><mo>|</mo><mn>2</mn></msup><mo>)</mo></math> work—reintroducing quadratic blowup on hairballs! Instead, partition the <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>N</mi></math> records into non-empty contingency cells <math xmlns="http://www.w3.org/1998/Math/MathML"><mo>(</mo><mi>p</mi><mo>,</mo><mi>t</mi><mo>)</mo></math> with cell count <math xmlns="http://www.w3.org/1998/Math/MathML"><msub><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow></msub><mo>=</mo><mo>|</mo><msub><mi>C</mi><mi>p</mi></msub><mo>∩</mo><msub><mi>C</mi><mi>t</mi></msub><mo>|</mo><mo>&gt;</mo><mn>0</mn></math>. Every one of the <math xmlns="http://www.w3.org/1998/Math/MathML"><msub><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow></msub></math> records inside cell <math xmlns="http://www.w3.org/1998/Math/MathML"><mo>(</mo><mi>p</mi><mo>,</mo><mi>t</mi><mo>)</mo></math> has identical <math xmlns="http://www.w3.org/1998/Math/MathML"><mo>|</mo><mi>P</mi><mo>(</mo><mi>i</mi><mo>)</mo><mo>∩</mo><mi>T</mi><mo>(</mo><mi>i</mi><mo>)</mo><mo>|</mo><mo>=</mo><msub><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow></msub></math>, <math xmlns="http://www.w3.org/1998/Math/MathML"><mo>|</mo><mi>P</mi><mo>(</mo><mi>i</mi><mo>)</mo><mo>|</mo><mo>=</mo><mo>|</mo><msub><mi>C</mi><mi>p</mi></msub><mo>|</mo></math>, and <math xmlns="http://www.w3.org/1998/Math/MathML"><mo>|</mo><mi>T</mi><mo>(</mo><mi>i</mi><mo>)</mo><mo>|</mo><mo>=</mo><mo>|</mo><msub><mi>C</mi><mi>t</mi></msub><mo>|</mo></math>. Summing <math xmlns="http://www.w3.org/1998/Math/MathML"><msub><mi>P</mi><mi>i</mi></msub></math> and <math xmlns="http://www.w3.org/1998/Math/MathML"><msub><mi>R</mi><mi>i</mi></msub></math> across the <math xmlns="http://www.w3.org/1998/Math/MathML"><msub><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow></msub></math> records in cell <math xmlns="http://www.w3.org/1998/Math/MathML"><mo>(</mo><mi>p</mi><mo>,</mo><mi>t</mi><mo>)</mo></math> yields <math xmlns="http://www.w3.org/1998/Math/MathML"><msub><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow></msub><mo>⋅</mo><mfrac><msub><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow></msub><mrow><mo>|</mo><msub><mi>C</mi><mi>p</mi></msub><mo>|</mo></mrow></mfrac><mo>=</mo><mfrac><msubsup><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow><mn>2</mn></msubsup><mrow><mo>|</mo><msub><mi>C</mi><mi>p</mi></msub><mo>|</mo></mrow></mfrac></math> and <math xmlns="http://www.w3.org/1998/Math/MathML"><mfrac><msubsup><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow><mn>2</mn></msubsup><mrow><mo>|</mo><msub><mi>C</mi><mi>t</mi></msub><mo>|</mo></mrow></mfrac></math>:</p>
+
+        <div class="math-block">
+          <math display="block" xmlns="http://www.w3.org/1998/Math/MathML">
+            <mrow>
+              <msub><mi>P</mi><msup><mi>B</mi><mn>3</mn></msup></msub>
+              <mo>=</mo>
+              <mfrac>
+                <mrow>
+                  <munder>
+                    <mo>∑</mo>
+                    <mrow><mo>(</mo><mi>p</mi><mo>,</mo><mi>t</mi><mo>)</mo><mo>:</mo><msub><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow></msub><mo>&gt;</mo><mn>0</mn></mrow>
+                  </munder>
+                  <mfrac><msubsup><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow><mn>2</mn></msubsup><mrow><mo>|</mo><msub><mi>C</mi><mi>p</mi></msub><mo>|</mo></mrow></mfrac>
+                </mrow>
+                <mrow>
+                  <munder>
+                    <mo>∑</mo>
+                    <mrow><mo>(</mo><mi>p</mi><mo>,</mo><mi>t</mi><mo>)</mo><mo>:</mo><msub><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow></msub><mo>&gt;</mo><mn>0</mn></mrow>
+                  </munder>
+                  <msub><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow></msub>
+                </mrow>
+              </mfrac>
+              <mo>,</mo>
+              <mspace width="2em" />
+              <msub><mi>R</mi><msup><mi>B</mi><mn>3</mn></msup></msub>
+              <mo>=</mo>
+              <mfrac>
+                <mrow>
+                  <munder>
+                    <mo>∑</mo>
+                    <mrow><mo>(</mo><mi>p</mi><mo>,</mo><mi>t</mi><mo>)</mo><mo>:</mo><msub><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow></msub><mo>&gt;</mo><mn>0</mn></mrow>
+                  </munder>
+                  <mfrac><msubsup><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow><mn>2</mn></msubsup><mrow><mo>|</mo><msub><mi>C</mi><mi>t</mi></msub><mo>|</mo></mrow></mfrac>
+                </mrow>
+                <mrow>
+                  <munder>
+                    <mo>∑</mo>
+                    <mrow><mo>(</mo><mi>p</mi><mo>,</mo><mi>t</mi><mo>)</mo><mo>:</mo><msub><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow></msub><mo>&gt;</mo><mn>0</mn></mrow>
+                  </munder>
+                  <msub><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow></msub>
+                </mrow>
+              </mfrac>
+            </mrow>
+          </math>
+        </div>
+
+        <p>Because each record belongs to exactly one cell <math xmlns="http://www.w3.org/1998/Math/MathML"><mo>(</mo><mi>p</mi><mo>,</mo><mi>t</mi><mo>)</mo></math>, the number of non-zero cells satisfies <math xmlns="http://www.w3.org/1998/Math/MathML"><mo>|</mo><mo>{</mo><mo>(</mo><mi>p</mi><mo>,</mo><mi>t</mi><mo>)</mo><mo>:</mo><msub><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow></msub><mo>&gt;</mo><mn>0</mn><mo>}</mo><mo>|</mo><mo>≤</mo><mi>N</mi></math> regardless of hairball size—even if all 10,000,000 records collapse into a single component! Three streaming DuckDB hash aggregations evaluate exact <math xmlns="http://www.w3.org/1998/Math/MathML"><msup><mi>B</mi><mn>3</mn></msup></math> in <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>O</mi><mo>(</mo><mi>N</mi><mo>)</mo></math> time and spillable memory:</p>
+
+        <div class="code-panel">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;margin-bottom:0.5rem;">
+            <span><code>engine/src/fused_engine/cluster/runner.py</code> — Exact <code>O(N)</code> spillable Extended B-Cubed SQL</span>
+            <button type="button" class="copy-btn" data-copy-target="#code-b3-sql">Copy SQL</button>
+          </div>
+          <pre><code id="code-b3-sql">WITH joined AS (
+    SELECT
+        CAST(c."unique_id" AS VARCHAR) AS uid,
+        CAST(c."cluster_id" AS VARCHAR) AS pred_cid,
+        COALESCE(clean_truth, '__singleton_truth__' || CAST(c."unique_id" AS VARCHAR)) AS truth_cid
+    FROM "clusters" c
+    JOIN "norm_source" t ON CAST(c."unique_id" AS VARCHAR) = CAST(t."unique_id" AS VARCHAR)
+),
+pc AS (SELECT pred_cid, COUNT(*)::DOUBLE AS ps FROM joined GROUP BY pred_cid),
+tc AS (SELECT truth_cid, COUNT(*)::DOUBLE AS ts FROM joined GROUP BY truth_cid),
+ic AS (SELECT pred_cid, truth_cid, COUNT(*)::DOUBLE AS isz FROM joined GROUP BY pred_cid, truth_cid)
+SELECT
+    COALESCE(SUM((ic.isz * ic.isz) / pc.ps) / NULLIF(SUM(ic.isz), 0), 0.0) AS b3_precision,
+    COALESCE(SUM((ic.isz * ic.isz) / tc.ts) / NULLIF(SUM(ic.isz), 0), 0.0) AS b3_recall
+FROM ic
+JOIN pc ON ic.pred_cid = pc.pred_cid
+JOIN tc ON ic.truth_cid = tc.truth_cid;</code></pre>
+        </div>
+      </section>
+
+      <section id="b3-topology-lab" class="section-block">
+        <h2>Interactive cluster topology and B³ vs. pairwise comparator</h2>
+        <p>Select a structural topology scenario below—or sweep the false-merge chain slider and edit individual <code>record_id, truth_cluster, predicted_cluster</code> memberships—to inspect how quadratic pairwise metrics react versus record-weighted Extended B-Cubed (<math xmlns="http://www.w3.org/1998/Math/MathML"><msup><mi>B</mi><mn>3</mn></msup></math>).</p>
+
+        <div class="interactive-lab" id="b3-lab">
+          <div class="b3-preset-bar" role="group" aria-label="Cluster topology preset scenarios">
+            <button type="button" class="b3-preset-btn" data-b3-preset="hairball" aria-pressed="true">Chain / bridge over-merge hairball</button>
+            <button type="button" class="b3-preset-btn" data-b3-preset="clean" aria-pressed="false">Clean partition</button>
+            <button type="button" class="b3-preset-btn" data-b3-preset="undersplit" aria-pressed="false">Under-split fragmentation</button>
+            <button type="button" class="b3-preset-btn" data-b3-preset="singleton_skew" aria-pressed="false">Singleton-heavy skew</button>
+          </div>
+
+          <div class="lab-controls">
+            <div class="lab-control">
+              <label for="b3-chain-slider">
+                <span>Spurious hairball chain size (merged singletons alongside 4 clean pairs)</span>
+                <output id="b3-chain-value" for="b3-chain-slider">8</output>
+              </label>
+              <input type="range" id="b3-chain-slider" min="1" max="12" step="1" value="8">
+            </div>
+          </div>
+
+          <div class="callout-box" id="b3-diagnostic-box" aria-live="polite">
+            <p id="b3-diagnostic-text"><strong>Bridge over-merge hairball:</strong> Chaining 8 singletons into one component P5 creates 28 false pairs against only 4 true pairs—dragging Pairwise F₁ down to 0.222 while B³ F₁ (0.720) reflects that 50% of records remain cleanly resolved and the other 50% suffer a localized over-merge.</p>
+          </div>
+
+          <div class="b3-split-grid">
+            <div class="b3-canvas-panel">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.5rem;">
+                <strong>Predicted cluster containers &amp; intra-cluster edge truth</strong>
+                <span class="badge-teal" id="b3-node-summary">16 records · 5 pred · 12 truth</span>
+              </div>
+              <svg id="b3-topology-svg" viewBox="0 0 560 320" width="100%" role="img" aria-label="Node-link diagram of predicted cluster containers, ground-truth entity labels, true intra-cluster links, and false-merge bridges"></svg>
+              <div class="b3-legend">
+                <span class="b3-legend-item">
+                  <svg width="20" height="10" viewBox="0 0 20 10" aria-hidden="true"><line x1="1" y1="5" x2="19" y2="5" stroke="var(--match)" stroke-width="2" /></svg>
+                  True co-member link (<code>T(u) = T(v)</code>)
+                </span>
+                <span class="b3-legend-item">
+                  <svg width="20" height="10" viewBox="0 0 20 10" aria-hidden="true"><line x1="1" y1="5" x2="19" y2="5" stroke="var(--nonmatch)" stroke-width="2" stroke-dasharray="4 3" /></svg>
+                  False-merge bridge (<code>T(u) ≠ T(v)</code>)
+                </span>
+                <span class="b3-legend-item">
+                  <svg width="16" height="12" viewBox="0 0 16 12" aria-hidden="true"><rect x="1" y="1" width="14" height="10" rx="2" fill="none" stroke="var(--nonmatch)" stroke-width="1.5" stroke-dasharray="3 2" /></svg>
+                  Impure predicted cluster
+                </span>
+              </div>
+            </div>
+
+            <div class="b3-editor-panel">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.375rem;">
+                <label for="b3-custom-input"><strong>Custom partition editor</strong> (<code>record, truth, pred</code>)</label>
+                <span class="badge-outline" id="b3-parse-status">Valid partition</span>
+              </div>
+              <textarea id="b3-custom-input" class="b3-custom-textarea" spellcheck="false" aria-describedby="b3-editor-hint">r1, T1, P1
+r2, T1, P1
+r3, T2, P2
+r4, T2, P2
+r5, T3, P3
+r6, T3, P3
+r7, T4, P4
+r8, T4, P4
+r9, T5, P5
+r10, T6, P5
+r11, T7, P5
+r12, T8, P5
+r13, T9, P5
+r14, T10, P5
+r15, T11, P5
+r16, T12, P5</textarea>
+              <p id="b3-editor-hint" style="font-size:0.75rem;margin:0.4rem 0 0;opacity:0.8;">Edit any line or add records to recompute live Pairwise and O(N) Extended B-Cubed metrics.</p>
+            </div>
+          </div>
+
+          <div class="lab-readout" style="margin-top:1rem;">
+            <div class="table-wrap" tabindex="0" role="region" aria-label="Side-by-side comparison of Pairwise metrics versus Extended B-Cubed metrics">
+              <table class="data-table" aria-label="Side-by-side comparison of Pairwise metrics versus Extended B-Cubed metrics">
+                <thead>
+                  <tr>
+                    <th>Metric</th>
+                    <th>Pairwise (<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>O</mi><mo>(</mo><mo>∑</mo><mrow><mo>(</mo><mfrac linethickness="0"><mrow><mo>|</mo><mi>C</mi><mo>|</mo></mrow><mn>2</mn></mfrac><mo>)</mo></mrow><mo>)</mo></math> pairs)</th>
+                    <th>Extended B-Cubed (<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>O</mi><mo>(</mo><mi>N</mi><mo>)</mo></math> records)</th>
+                    <th>Signed delta (<math xmlns="http://www.w3.org/1998/Math/MathML"><msup><mi>B</mi><mn>3</mn></msup><mo>−</mo><mtext>Pairwise</mtext></math>)</th>
+                  </tr>
+                </thead>
+                <tbody id="b3-metrics-tbody">
+                  <tr>
+                    <td><strong>Precision</strong></td>
+                    <td id="pw-p">0.125</td>
+                    <td id="b3-p">0.563</td>
+                    <td id="delta-p">+0.438</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Recall</strong></td>
+                    <td id="pw-r">1.000</td>
+                    <td id="b3-r">1.000</td>
+                    <td id="delta-r">+0.000</td>
+                  </tr>
+                  <tr>
+                    <td><strong>F<sub>1</sub> (harmonic mean)</strong></td>
+                    <td id="pw-f1">0.222</td>
+                    <td id="b3-f1">0.720</td>
+                    <td id="delta-f1">+0.498</td>
+                  </tr>
+                  <tr>
+                    <td><strong>F<sub>0.5</sub> (precision-weighted)</strong></td>
+                    <td id="pw-f05">0.152</td>
+                    <td id="b3-f05">0.616</td>
+                    <td id="delta-f05">+0.465</td>
+                  </tr>
+                  <tr>
+                    <td><strong>F<sub>2</sub> (recall-weighted)</strong></td>
+                    <td id="pw-f2">0.417</td>
+                    <td id="b3-f2">0.865</td>
+                    <td id="delta-f2">+0.449</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Combinatorial work units</strong></td>
+                    <td id="pw-counts">TP 4 · FP 28 · FN 0 (32 pred pairs)</td>
+                    <td id="b3-counts">12 non-empty (pred, truth) SQL cells</td>
+                    <td id="delta-work">Linear O(N) hash-group</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <details style="margin-top:0.875rem;">
+              <summary style="cursor:pointer;font-weight:600;font-size:0.85rem;">Inspect O(N) DuckDB contingency cells (<code>ic JOIN pc JOIN tc</code>)</summary>
+              <div class="table-wrap" tabindex="0" role="region" aria-label="Contingency cell breakdown for O(N) Extended B-Cubed SQL" style="margin-top:0.625rem;">
+                <table class="data-table" aria-label="Contingency cell breakdown for O(N) Extended B-Cubed SQL">
+                  <thead>
+                    <tr>
+                      <th><code>pred_cid</code></th>
+                      <th><code>truth_cid</code></th>
+                      <th><code>isz</code> (<math xmlns="http://www.w3.org/1998/Math/MathML"><msub><mi>m</mi><mrow><mi>p</mi><mo>,</mo><mi>t</mi></mrow></msub></math>)</th>
+                      <th><code>ps</code> (<math xmlns="http://www.w3.org/1998/Math/MathML"><mo>|</mo><msub><mi>C</mi><mi>p</mi></msub><mo>|</mo></math>)</th>
+                      <th><code>ts</code> (<math xmlns="http://www.w3.org/1998/Math/MathML"><mo>|</mo><msub><mi>C</mi><mi>t</mi></msub><mo>|</mo></math>)</th>
+                      <th><code>isz² / ps</code></th>
+                      <th><code>isz² / ts</code></th>
+                    </tr>
+                  </thead>
+                  <tbody id="b3-contingency-body">
+                    <tr><td>P1</td><td>T1</td><td>2</td><td>2</td><td>2</td><td>2.000</td><td>2.000</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <nav class="chapter-pager" aria-label="Chapter pagination">
+        <a href="methodology.html">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>
+          <span>Previous: Statistical Methodology</span>
+        </a>
+        <a href="benchmarks.html">
+          <span>Next: Benchmark Suite &amp; Protocol</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+        </a>
+      </nav>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <p><strong>FUSE v0.1.0</strong> · Offline Desktop Entity-Resolution Workbench · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
+      <p><a href="index.html">Paper &amp; Architecture</a> · <a href="methodology.html">Statistical Methodology</a> · <a href="systems.html">Out-of-Core Systems &amp; B³</a> · <a href="benchmarks.html">Benchmark Suite</a> · <a href="cite.html">Cite &amp; Supply Chain</a> · <a href="https://github.com/KingSSIBAL/FUSE">GitHub Repository</a></p>
+    </div>
+  </footer>
+</body>
+</html>

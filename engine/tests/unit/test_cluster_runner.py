@@ -1,0 +1,543 @@
+"""Unit tests for cluster job runner: scored-input discovery, autotune, persistence, SQLite retries, and pipeline wiring."""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import duckdb
+import pytest
+from sqlalchemy import select
+
+from fused_engine import predict as pred_mod
+from fused_engine import sqlutil
+from fused_engine import training as tr_mod
+from fused_engine.api.routers import blocking as blk_router
+from fused_engine.api.routers import projects as proj_router
+from fused_engine.cluster import incremental, runner
+from fused_engine.jobs.context import CancellableCursor, JobCancelledException, JobContext
+from fused_engine.splink_layer import training as splink_training
+from fused_engine.splink_layer.tf import materialize_tf_tables
+from fused_engine.storage.models import BridgeResolution, Job, Label, LabelSet, ModelVersion
+from fused_engine.storage.store import ProjectStore
+
+
+def _lnk(uid: str, *ws: tuple[str, float]) -> dict[str, Any]:
+    return {"unique_id": uid, "candidate_links": [{"target_uid": t, "match_weight": w} for t, w in ws]}
+
+
+def test_auto_tune_cluster_schema_order(tmp_path: Path) -> None:
+    """Verify _auto_tune_cluster_threshold emits canonical (cluster_id, unique_id) schema."""
+    with ProjectStore(tmp_path / "tune_proj") as st:
+        st.initialize_layout("TuneProj")
+        con = st.get_duckdb_cursor()
+        con.execute(
+            "CREATE TABLE src_t (unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO src_t VALUES ('1','c1'),('2','c1'),('3','c2'),('4','c2'); "
+            "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO scored_pairs VALUES ('1','2',5.0,0.99),('3','4',5.0,0.99);"
+        )
+        st.write_config({**st.read_config(), "sources": [{"name": "t", "truth_col": "cluster"}]})
+        ctx = JobContext("j_tune", "cluster", {}, st, threading.Event())
+        _th, summary = runner._auto_tune_cluster_threshold(con=con, ctx=ctx, scored_input=None, threshold=0.0, method="connected_components", ties_method="lowest_id", input_tables_list=["src_t"], is_link_only=False)
+        assert summary is not None
+        col_names = [r[0] for r in con.execute("DESCRIBE clusters").fetchall()]
+        assert col_names[:2] == ["cluster_id", "unique_id"]
+
+
+def test_runner_scored_dir_prioritized_over_fallback(tmp_path: Path) -> None:
+    """Verify RUNNER-SCORED-DIR-IGNORED: configured scored_pairs_dir is prioritized over fallback pairs root."""
+    with ProjectStore(tmp_path / "scored_dir_proj") as st:
+        st.initialize_layout("ScoredDirProj")
+        fallback_dir = st.pairs_dir / "hash1" / "scored" / "v0001"
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        fb_pq = fallback_dir / "fallback.parquet"
+        con = duckdb.connect(":memory:")
+        con.execute("CREATE TABLE fb (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO fb VALUES ('fb1', 'fb2', 1.0);")
+        con.execute(f"COPY fb TO '{fb_pq.as_posix()}' (FORMAT PARQUET);")
+
+        custom_dir = tmp_path / "custom_scored"
+        custom_dir.mkdir(parents=True, exist_ok=True)
+        cust_pq = custom_dir / "custom.parquet"
+        con.execute("CREATE TABLE cs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO cs VALUES ('cs1', 'cs2', 9.0);")
+        con.execute(f"COPY cs TO '{cust_pq.as_posix()}' (FORMAT PARQUET);")
+        con.close()
+
+        ctx = JobContext("j_scored", "cluster", {"scored_pairs_dir": str(custom_dir), "model_version": "v0001"}, st, threading.Event())
+        scored_input, _mv = runner._discover_job_scored_input(ctx, {}, ctx.params or {}, "v0001")
+        assert scored_input is not None
+        assert len(scored_input) == 1
+        assert scored_input[0].resolve() == cust_pq.resolve()
+
+
+def test_runner_cursor_leak_closed_on_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify RUNNER-CURSOR-LEAK: cursor is closed in finally block even when cluster execution aborts."""
+    with ProjectStore(tmp_path / "cursor_leak_proj") as st:
+        st.initialize_layout("CursorLeakProj")
+        ctx = JobContext("j_leak", "cluster", {"model_version": "v0001"}, st, threading.Event())
+
+        captured_cursor: list[Any] = []
+        orig_get_cursor = ctx.get_duckdb_cursor
+
+        def _track_cursor() -> Any:
+            cur = orig_get_cursor()
+            captured_cursor.append(cur)
+            return cur
+
+        monkeypatch.setattr(ctx, "get_duckdb_cursor", _track_cursor)
+
+        def _raise_error(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("Simulated failure during clustering")
+
+        monkeypatch.setattr(runner, "cluster_predictions", _raise_error)
+
+        with pytest.raises(RuntimeError, match="Simulated failure"):
+            runner.run_cluster_job(ctx)
+
+        assert len(captured_cursor) == 1
+        assert captured_cursor[0]._closed.is_set()
+        with pytest.raises(duckdb.ConnectionException):
+            captured_cursor[0].execute("SELECT 1")
+
+
+def test_runner_hairball_cutoff_autotune_cancel_and_uow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify hairball_node_cutoff forwarding, autotune cancel propagation, and store.uow() persistence."""
+    with ProjectStore(tmp_path / "hb_cut") as st:
+        st.initialize_layout("HbCutoff")
+        with st.uow() as s:
+            s.add(Job(id="jh", kind="cluster", status="running"))
+        ac = st.get_duckdb_cursor()
+        ac.execute(
+            "CREATE TABLE src_h (unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO src_h VALUES ('1','t1'),('2','t1'),('3','t1'),('4','t1'),('5','t1'); "
+            "CREATE TABLE clusters_h AS SELECT 'c1' AS cluster_id, unique_id FROM src_h; "
+            "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO scored_pairs VALUES ('1','2',5.0,0.99),('2','3',5.0,0.99),('3','4',5.0,0.99),('4','5',5.0,0.99);"
+        )
+        gm = runner.compute_cluster_graph_metrics(ac, "clusters_h", "scored_pairs", hairball_node_cutoff=4)
+        assert len(gm.suspicious_clusters) >= 1
+        assert gm.suspicious_clusters[0]["is_oversized_hairball"] is True
+        assert "Oversized hairball (> 4 nodes)" in gm.suspicious_clusters[0]["reason"]
+
+        ev = threading.Event()
+        ctx_c = JobContext("j_tune_cancel", "cluster", {}, st, ev)
+        with monkeypatch.context() as mp:
+            mp.setattr(runner, "cluster_predictions", lambda **_kw: (_ for _ in ()).throw(JobCancelledException("cancelled")))
+            with pytest.raises(JobCancelledException):
+                runner._auto_tune_cluster_threshold(ac, ctx_c, None, 0.0, "connected_components", "lowest_id", ["src_h"], False)
+
+        uow_calls = 0
+        orig_uow = st.uow
+
+        def _track_uow() -> Any:
+            nonlocal uow_calls
+            uow_calls += 1
+            return orig_uow()
+
+        monkeypatch.setattr(st, "uow", _track_uow)
+        with orig_uow() as s:
+            s.add(ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={}, metrics_json={}))
+        runner.run_cluster_job(JobContext("jh", "cluster", {"threshold_match_weight": 0.0, "hairball_node_cutoff": 4, "model_version": "v1"}, st, threading.Event()))
+        assert uow_calls >= 1
+        with orig_uow() as s:
+            mv = s.get(ModelVersion, "v1")
+            assert mv is not None
+            susp = (mv.metrics_json or {}).get("cluster_metrics", {}).get("suspicious_clusters", [])
+            assert any(c.get("is_oversized_hairball") is True for c in susp)
+
+
+def test_discover_job_scored_input_in_memory_store(tmp_path: Path) -> None:
+    """Verify CLUST-DISCOVER-INMEM-PAIRS: in-memory store resolves pairs_root from _in_memory_base_dir / pairs and discovers parquet files."""
+    st: Any = ProjectStore(":memory:")
+    st.initialize_layout("InMemProj")
+    in_mem_base = tmp_path / "in_mem_base"
+    st._in_memory_base_dir = in_mem_base
+    pairs_dir = in_mem_base / "pairs" / "hash123" / "scored" / "v0001"
+    pairs_dir.mkdir(parents=True)
+    pq_file = pairs_dir / "part_0.parquet"
+
+    con = duckdb.connect(":memory:")
+    con.execute("CREATE TABLE s (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO s VALUES ('1', '2', 5.0);")
+    con.execute(f"COPY s TO '{pq_file.as_posix()}' (FORMAT PARQUET);")
+    con.close()
+
+    ctx = JobContext("j_inmem", "cluster", {"model_version": "v0001"}, st, threading.Event())
+    scored_input, _mv = runner._discover_job_scored_input(ctx, {"active_blocking_hash": "hash123"}, ctx.params or {}, "v0001")
+    assert scored_input is not None
+    assert len(scored_input) == 1
+    assert scored_input[0].resolve() == pq_file.resolve()
+
+
+def test_recluster_autotune_replaces_existing_clusters_view(tmp_path: Path) -> None:
+    """Verify auto-tune drops pre-existing 'clusters' view instead of failing silently and keeping stale clusters."""
+    with ProjectStore(tmp_path / "recluster_view") as st:
+        st.initialize_layout("ReclusterView")
+        with st.uow() as s:
+            s.add(Job(id="jr", kind="cluster", status="running"))
+        con = st.get_duckdb_cursor()
+        con.execute(
+            "CREATE TABLE src_r (unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO src_r VALUES ('1','c1'),('2','c1'),('3','c2'); "
+            "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO scored_pairs VALUES ('1','2',6.0,0.99); "
+            "CREATE TABLE clusters_v0001 AS SELECT 'stale' AS cluster_id, 'stale_u' AS unique_id; "
+            'CREATE VIEW "clusters" AS SELECT cluster_id, unique_id FROM clusters_v0001;'
+        )
+        st.write_config({**st.read_config(), "sources": [{"name": "r", "truth_col": "cluster"}]})
+        runner.run_cluster_job(JobContext("jr", "cluster", {"auto_threshold": True, "model_version": "v0002"}, st, threading.Event()))
+        rows = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+        assert "stale_u" not in rows
+        assert len(rows) == 3
+        assert rows["1"] == rows["2"]
+        assert rows["3"] != rows["1"]
+
+
+def test_discover_job_scored_input_version_padding(tmp_path: Path) -> None:
+    """Verify _discover_job_scored_input matches zero-padded version variants in pairs_root and custom_dir without jumping to latest_v."""
+    with ProjectStore(tmp_path / "disc_ver_pad") as st:
+        st.initialize_layout("DiscVerPad")
+        con = duckdb.connect(":memory:")
+        try:
+            for root in (st.pairs_dir / "h1" / "scored", tmp_path / "custom_scored"):
+                for vdir, uid in (("v1", "1"), ("v2", "2")):
+                    d = root / vdir
+                    d.mkdir(parents=True, exist_ok=True)
+                    con.execute(f"COPY (SELECT '{uid}' AS unique_id_l, 'x' AS unique_id_r, 5.0::DOUBLE AS match_weight) TO '{(d / 'p.parquet').as_posix()}' (FORMAT PARQUET)")
+        finally:
+            con.close()
+
+        p_v1, mv_v1 = runner._discover_job_scored_input(JobContext("j1", "cluster", {"model_version": "v0001"}, st, threading.Event()), {"active_blocking_hash": "h1"}, {"model_version": "v0001"}, "v0001")
+        assert p_v1 is not None
+        assert len(p_v1) == 1
+        assert "v1" in p_v1[0].parts
+        assert mv_v1 == "v0001"
+
+        c_dir = str(tmp_path / "custom_scored")
+        c_p1, c_mv1 = runner._discover_job_scored_input(JobContext("j2", "cluster", {"scored_dir": c_dir, "model_version": "v0001"}, st, threading.Event()), {}, {"scored_dir": c_dir, "model_version": "v0001"}, "v0001")
+        assert c_p1 is not None
+        assert len(c_p1) == 1
+        assert "v1" in c_p1[0].parts
+        assert c_mv1 == "v0001"
+
+        for stale in (st.pairs_dir / "h1" / "scored" / "v1").glob("*"):
+            stale.unlink()
+        (st.pairs_dir / "h1" / "scored" / "v1").rmdir()
+        p_no, mv_no = runner._discover_job_scored_input(JobContext("j3", "cluster", {}, st, threading.Event()), {"active_blocking_hash": "h1"}, {}, "v0001")
+        assert p_no is not None
+        assert len(p_no) == 1
+        assert "v2" in p_no[0].parts
+        assert mv_no == "v2"
+        p_exp, mv_exp = runner._discover_job_scored_input(JobContext("j4", "cluster", {"model_version": "v0003"}, st, threading.Event()), {"active_blocking_hash": "h1"}, {"model_version": "v0003"}, "v0003")
+        assert p_exp is not None
+        assert "v2" in p_exp[0].parts
+        assert mv_exp == "v0003"
+
+
+def test_discover_job_scored_input_ignores_ancestor_version_dirs(tmp_path: Path) -> None:
+    """Verify _discover_job_scored_input ignores ancestor '1'/'v1' dirs and bare-digit folder names."""
+    anc = tmp_path / "1" / "v1"
+    with ProjectStore(anc / "proj") as st:
+        st.initialize_layout("AncVer")
+        custom = anc / "custom_scored"
+        con = duckdb.connect(":memory:")
+        try:
+            for d in (st.pairs_dir / "h1" / "scored" / "v2", st.pairs_dir / "h1" / "scored" / "v3", custom / "1", custom / "v2"):
+                d.mkdir(parents=True, exist_ok=True)
+                con.execute(f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 5.0::DOUBLE AS match_weight) TO '{(d / 'p.parquet').as_posix()}' (FORMAT PARQUET)")
+        finally:
+            con.close()
+
+        for cfg in ({"active_blocking_hash": "h1"}, {}):
+            p_res, mv_res = runner._discover_job_scored_input(JobContext("j_anc", "cluster", {}, st, threading.Event()), cfg, {}, "v0001")
+            assert p_res == [st.pairs_dir / "h1" / "scored" / "v3" / "p.parquet"]
+            assert mv_res == "v3"
+
+        c_all, _ = runner._discover_job_scored_input(JobContext("j_cd1", "cluster", {"scored_dir": str(custom), "model_version": "v0001"}, st, threading.Event()), {}, {"scored_dir": str(custom), "model_version": "v0001"}, "v0001")
+        assert c_all is not None
+        assert sorted(c_all) == sorted([custom / "1" / "p.parquet", custom / "v2" / "p.parquet"])
+        c_v2, _ = runner._discover_job_scored_input(JobContext("j_cd2", "cluster", {"scored_dir": str(custom), "model_version": "v0002"}, st, threading.Event()), {}, {"scored_dir": str(custom), "model_version": "v0002"}, "v0002")
+        assert c_v2 == [custom / "v2" / "p.parquet"]
+
+
+def test_persist_clusters_propagates_parquet_errors_and_cancellation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify persist_clusters & run_cluster_job propagate Parquet I/O errors and CancellableCursor cancellations, and re-export incremental APIs."""
+    assert "overwrite" not in inspect.signature(runner.persist_clusters).parameters
+    assert runner.match_incremental_subgraph is incremental.match_incremental_subgraph
+    assert runner.persist_incremental_results is incremental.persist_incremental_results
+
+    with ProjectStore(tmp_path / "persist_err") as st:
+        st.initialize_layout("PersistErr")
+        with st.uow() as s:
+            s.add(Job(id="j_pe", kind="cluster", status="running"))
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('1'), ('2'); "
+                "CREATE TABLE cl_seed (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_seed VALUES ('c1', '1'), ('c2', '2'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('1', '2', 5.0);"
+            )
+            rb = incremental.match_incremental_subgraph(con, st, [_lnk("b1", ("1", 6.0), ("2", 6.0))], clusters_table="cl_seed", persist=False, model_version="1")
+            assert rb["bridges_queued"][0]["model_version"] == "v1"
+
+            with monkeypatch.context() as mp:
+                mp.setattr(st, "write_parquet_atomic", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+                with pytest.raises(OSError, match="disk full"):
+                    runner.run_cluster_job(JobContext("j_pe", "cluster", {"threshold_match_weight": 0.0, "model_version": "v1"}, st, threading.Event()))
+
+            ev = threading.Event()
+            ctx_cancel = JobContext("j_pe", "cluster", {"threshold_match_weight": 0.0, "model_version": "v1"}, st, ev)
+            orig_write = st.write_parquet_atomic
+
+            def _cancel_on_persist(query_sql: str, target_path: Path | str, *, con: Any = None, mount_view_as: str | None = None) -> int:
+                ev.set()
+                return orig_write(query_sql, target_path, con=con, mount_view_as=mount_view_as)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(st, "write_parquet_atomic", _cancel_on_persist)
+                with pytest.raises(JobCancelledException):
+                    runner.run_cluster_job(ctx_cancel)
+
+            cc_con: Any = CancellableCursor(st.get_duckdb_cursor(), ctx_cancel)
+            try:
+                with pytest.raises(JobCancelledException):
+                    runner.persist_clusters(st, "v1", con=cc_con)
+            finally:
+                cc_con.close()
+        finally:
+            con.close()
+
+
+def test_persist_clusters_and_bridge_resolutions_retry_on_sqlite_busy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify persist_clusters and _persist_bridge_resolutions retry transient SQLITE_BUSY via @retriable_uow()."""
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    with ProjectStore(tmp_path / "uow_retry") as st:
+        st.initialize_layout("UowRetry")
+        with st.uow() as s:
+            s.add(Job(id="j_ret", kind="cluster", status="running"))
+            s.add(ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={"link_type": "dedupe_only"}))
+
+        orig_uow = st.uow
+        attempts = {"clusters": 0, "bridges": 0}
+
+        def _flaky_uow(key: str) -> Any:
+            attempts[key] += 1
+            if attempts[key] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return orig_uow()
+
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', '1');")
+            with monkeypatch.context() as mp:
+                mp.setattr(st, "uow", lambda: _flaky_uow("clusters"))
+                runner.persist_clusters(store=st, model_version="v1", clusters_table="clusters", con=con, threshold_weight=2.75)
+            with monkeypatch.context() as mp:
+                mp.setattr(st, "uow", lambda: _flaky_uow("bridges"))
+                incremental._persist_bridge_resolutions(st, [{"uid": "u9", "src": "delta", "candidate_cluster_ids": ["c1", "c2"]}], record_count=1)
+        finally:
+            con.close()
+
+        assert attempts == {"clusters": 2, "bridges": 2}
+        with st.get_sqlite_session() as s:
+            mv = s.get(ModelVersion, "v1")
+            assert mv is not None
+            assert mv.threshold_weight == pytest.approx(2.75)
+            assert mv.metrics_json["cluster_metrics"]["total_clusters"] == 1
+            br_rows = s.scalars(select(BridgeResolution)).all()
+            assert len(br_rows) == 1
+            assert br_rows[0].uid == "u9"
+
+
+def test_run_cluster_job_omitted_version_prefers_active_model_and_stages_cleanly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify omitted model_version resolves active ModelVersion v2 over v1 and persist_clusters writes directly from staging."""
+    proj_v2 = tmp_path / "omitted_v2"
+    with ProjectStore(proj_v2) as st:
+        st.initialize_layout("OmittedV2")
+        with st.uow() as s:
+            s.add_all(
+                [
+                    Job(id="j_om_v2", kind="cluster", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=False, threshold_weight=0.0, settings_json={}),
+                    ModelVersion(version="v2", kind="labels", applied=True, threshold_weight=0.0, settings_json={}),
+                ]
+            )
+        st.write_config({**st.read_config(), "active_blocking_hash": "bh1", "active_model_version": "v2", "sources": [{"name": "a"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute("CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('1'), ('2'), ('3');")
+            st.write_parquet_atomic("SELECT unique_id FROM src_a", st.sources_dir / "src_a.parquet", con=con, mount_view_as="src_a")
+            for vdir, ur in (("v1", "2"), ("v2", "3")):
+                d = st.pairs_dir / "bh1" / "scored" / vdir
+                d.mkdir(parents=True, exist_ok=True)
+                con.execute(f"COPY (SELECT '1' AS unique_id_l, '{ur}' AS unique_id_r, 5.0::DOUBLE AS match_weight) TO '{(d / 'p.parquet').as_posix()}' (FORMAT PARQUET)")
+        finally:
+            con.close()
+
+        write_calls: list[tuple[str, Path, str | None]] = []
+        orig_wpa = st.write_parquet_atomic
+
+        def _spy_wpa(query_sql: str, target_path: Path | str, *, con: Any = None, mount_view_as: str | None = None) -> int:
+            write_calls.append((query_sql, Path(target_path), mount_view_as))
+            return orig_wpa(query_sql, target_path, con=con, mount_view_as=mount_view_as)
+
+        monkeypatch.setattr(st, "write_parquet_atomic", _spy_wpa)
+        runner.run_cluster_job(JobContext("j_om_v2", "cluster", {"threshold_match_weight": 0.0}, st, threading.Event()))
+
+        assert len(write_calls) == 1
+        q_sql, out_pq, mounted_as = write_calls[0]
+        assert "_fused_persist_clusters_tmp" not in q_sql
+        assert "clusters_v2__staging" in q_sql
+        assert out_pq.name == "clusters_v2.parquet"
+        assert mounted_as == "clusters_v2"
+        assert not (st.cache_dir / "clusters_v0001.parquet").exists()
+        with contextlib.closing(st.get_duckdb_cursor()) as chk:
+            assert not sqlutil.table_exists(chk, "clusters_v2__staging")
+
+    with ProjectStore(proj_v2) as reopened, contextlib.closing(reopened.get_duckdb_cursor()) as rcon:
+        cmap = dict(rcon.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+        assert cmap["1"] == cmap["3"]
+        assert cmap["2"] != cmap["1"]
+
+
+def test_run_cluster_job_omitted_version_propagates_disk_v1_without_sqlite_row(tmp_path: Path) -> None:
+    """Verify omitted model_version with scored/v1 on disk and no SQLite ModelVersion propagates v1 instead of v0001."""
+    proj_v1 = tmp_path / "omitted_v1"
+    with ProjectStore(proj_v1) as st1:
+        st1.initialize_layout("OmittedV1")
+        with st1.uow() as s:
+            s.add(Job(id="j_om_v1", kind="cluster", status="running"))
+        st1.write_config({**st1.read_config(), "active_blocking_hash": "bh1", "active_model_version": "v1", "sources": [{"name": "a"}]})
+        with contextlib.closing(st1.get_duckdb_cursor()) as con1:
+            st1.write_parquet_atomic("SELECT '1' AS unique_id UNION ALL SELECT '2'", st1.sources_dir / "src_a.parquet", con=con1, mount_view_as="src_a")
+            d1 = st1.pairs_dir / "bh1" / "scored" / "v1"
+            d1.mkdir(parents=True, exist_ok=True)
+            con1.execute(f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 5.0::DOUBLE AS match_weight) TO '{(d1 / 'p.parquet').as_posix()}' (FORMAT PARQUET)")
+        runner.run_cluster_job(JobContext("j_om_v1", "cluster", {"threshold_match_weight": 0.0}, st1, threading.Event()))
+        assert (st1.cache_dir / "clusters_v1.parquet").is_file()
+        assert not (st1.cache_dir / "clusters_v0001.parquet").exists()
+
+    with ProjectStore(proj_v1) as reopened1, contextlib.closing(reopened1.get_duckdb_cursor()) as rcon1:
+        cmap1 = dict(rcon1.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+        assert len(cmap1) == 2
+        assert cmap1["1"] == cmap1["2"]
+
+
+def test_persist_clusters_removes_stale_sibling_version_variant_files(tmp_path: Path) -> None:
+    """Verify persist_clusters unlinks stale sibling clusters_<variant>.parquet files so reopen binds to the latest run."""
+    proj = tmp_path / "stale_variant"
+    with ProjectStore(proj) as st:
+        st.initialize_layout("StaleVariant")
+        st.write_config({**st.read_config(), "active_model_version": "v1"})
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            con.execute("CREATE TABLE cl_old AS SELECT 'c_stale' AS cluster_id, 'u1' AS unique_id")
+            runner.persist_clusters(st, "v0001", clusters_table="cl_old", con=con)
+            assert (st.cache_dir / "clusters_v0001.parquet").is_file()
+
+            con.execute("CREATE TABLE cl_new AS SELECT 'c_fresh' AS cluster_id, 'u1' AS unique_id")
+            runner.persist_clusters(st, "v1", clusters_table="cl_new", con=con)
+            assert (st.cache_dir / "clusters_v1.parquet").is_file()
+            assert not (st.cache_dir / "clusters_v0001.parquet").exists()
+
+    with ProjectStore(proj) as reopened, contextlib.closing(reopened.get_duckdb_cursor()) as rcon:
+        assert dict(rcon.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()) == {"u1": "c_fresh"}
+        assert dict(rcon.execute("SELECT unique_id, cluster_id FROM clusters_v1").fetchall()) == {"u1": "c_fresh"}
+
+
+def _write_slice5_config(st: ProjectStore) -> None:
+    st.write_config(
+        {
+            **st.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "a"}],
+            "deterministic_matching_rules": ["l.sn = r.sn AND l.fn = r.fn"],
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [
+                {
+                    "output_column_name": "sn",
+                    "comparison_levels": [{"sql_condition": '"sn_l" IS NULL OR "sn_r" IS NULL', "is_null_level": True}, {"sql_condition": '"sn_l" = "sn_r"', "tf_adjustment": True, "tf_adjustment_column": "sn"}, {"sql_condition": "ELSE"}],
+                },
+                {"output_column_name": "fn", "comparison_levels": [{"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True}, {"sql_condition": '"fn_l" = "fn_r"'}, {"sql_condition": "ELSE"}]},
+            ],
+        }
+    )
+
+
+def test_slice5_projects_status_and_blocking_suggestion_pair_estimates(tmp_path: Path) -> None:
+    """Verify projects config/status fields and blocking suggestion pair estimates for dedupe_only and link_only."""
+    with ProjectStore(tmp_path / "slice5_proj_blk") as st:
+        st.initialize_layout("Slice5Blk")
+        _write_slice5_config(st)
+        assert blk_router.get_blocking_suggestions(store=st) == []
+        cfg_resp = proj_router.get_project_config(store=st)
+        assert cfg_resp.deterministic_matching_rules == ["l.sn = r.sn AND l.fn = r.fn"]
+        status_resp = proj_router.get_project_status(store=st)
+        assert status_resp.disk_total_bytes >= status_resp.disk_free_bytes > 0
+
+        with contextlib.closing(st.get_duckdb_cursor()) as cur:
+            cur.execute("CREATE TABLE src_a (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_a VALUES (1,'Alice','Smith'),(2,'Alice','Smith'),(3,'Bob','Smith'),(4,'Carl','Jones');")
+        sugs_ded = {s.rule_sql: s.estimated_pairs for s in blk_router.get_blocking_suggestions(store=st)}
+        assert sugs_ded['l."fn" = r."fn" AND l."sn" = r."sn"'] == 1
+        assert sugs_ded['l."sn" = r."sn"'] == 3
+
+        with contextlib.closing(st.get_duckdb_cursor()) as cur:
+            cur.execute("CREATE TABLE src_b (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_b VALUES (10,'Alice','Smith'),(11,'Dan','Smith');")
+        st.write_config({**st.read_config(), "link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]})
+        sugs_lnk = {s.rule_sql: s.estimated_pairs for s in blk_router.get_blocking_suggestions(store=st)}
+        assert sugs_lnk['l."fn" = r."fn" AND l."sn" = r."sn"'] == 2
+        assert sugs_lnk['l."sn" = r."sn"'] == 6
+
+
+def test_slice5_training_prior_skip_tf_reuse_and_predict_chunk_size(tmp_path: Path) -> None:
+    """Verify kind='u' prior skip vs explicit deterministic rules, TF reuse without force, and predict chunk_size."""
+    with ProjectStore(tmp_path / "slice5_proj_trn") as st:
+        st.initialize_layout("Slice5Trn")
+        _write_slice5_config(st)
+        with contextlib.closing(st.get_duckdb_cursor()) as cur:
+            cur.execute("CREATE TABLE src_a (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_a VALUES (1,'Alice','Smith'),(2,'Alice','Smith'),(3,'Bob','Smith'),(4,'Carl','Jones');")
+
+        with st.uow() as s:
+            s.add_all(
+                [
+                    Job(id="j_u_skip", kind="train_u", status="running"),
+                    Job(id="j_u_exp", kind="train_u", status="running"),
+                    Job(id="j_rt_tf", kind="train_retrain_round", status="running"),
+                    Job(id="j_pr_cs", kind="score_full", status="running"),
+                ]
+            )
+        with patch.object(splink_training, "estimate_probability_two_random_records_match", side_effect=AssertionError("prior should not run on kind='u'")):
+            tr_mod.run_training_job(JobContext("j_u_skip", "train_u", {"kind": "u"}, st, threading.Event()))
+
+        with patch.object(splink_training, "estimate_probability_two_random_records_match", wraps=splink_training.estimate_probability_two_random_records_match) as spy_prior:
+            tr_mod.run_training_job(JobContext("j_u_exp", "train_u", {"kind": "u", "deterministic_matching_rules": ["l.sn = r.sn"]}, st, threading.Event()))
+        assert spy_prior.call_count == 1
+
+        with st.uow() as s:
+            s.add(LabelSet(id="ls_tf", name="TF", kind="human"))
+            s.flush()
+            s.add(Label(id="l_tf1", label_set_id="ls_tf", uid_l="1", uid_r="2", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"))
+            s.add(Label(id="l_tf2", label_set_id="ls_tf", uid_l="1", uid_r="4", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"))
+
+        with patch("fused_engine.training.materialize_tf_tables", wraps=materialize_tf_tables) as spy_tr_tf:
+            tr_mod.run_retrain_round_job(JobContext("j_rt_tf", "train_retrain_round", {"kind": "retrain_round", "label_set_id": "ls_tf"}, st, threading.Event()))
+        assert spy_tr_tf.call_count >= 1
+        assert spy_tr_tf.call_args.kwargs.get("force") is False
+
+        with st.get_sqlite_session() as s:
+            mv = s.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True)))
+            assert mv is not None
+            mv_ver = mv.version
+
+        with patch("fused_engine.splink_layer.tf.materialize_tf_tables", wraps=materialize_tf_tables) as spy_pr_tf:
+            pred_mod.run_predict_job(JobContext("j_pr_cs", "score_full", {"mode": "full", "model_version": mv_ver, "num_chunks": 1, "chunk_size": 1, "threshold": -15.0, "score_floor": -15.0}, st, threading.Event()))
+        assert spy_pr_tf.call_count >= 1
+        assert spy_pr_tf.call_args.kwargs.get("force") is False
+        with contextlib.closing(st.get_duckdb_cursor()) as cur:
+            bhash = pred_mod.compute_blocking_hash(cur, {"a": "src_a"}, ["l.sn = r.sn"])
+        bdir = pred_mod.get_blocking_cache_dir(st.project_dir, bhash)
+        assert len(list(bdir.glob("blocked_slice_1_part_*.parquet"))) == 3

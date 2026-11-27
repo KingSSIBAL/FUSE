@@ -1,0 +1,236 @@
+"""Unit tests for Normalize and Libraries router endpoints and guards (/api/v1/normalize/*, /api/v1/libraries/*)."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+
+import pytest
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from httpx import AsyncClient
+
+    from fused_engine.storage.store import ProjectStore
+
+
+def test_invalidate_normalize_marks_normalize_stale(temp_project_store: ProjectStore) -> None:
+    """Verify normalize stage marked stale when synonyms mutate (ENG-API-STALE-NORM)."""
+    temp_project_store.mark_stage_done("ingest")
+    temp_project_store.mark_stage_done("normalize")
+    assert temp_project_store.get_stage_state()["normalize"]["status"] == "done"
+
+    temp_project_store.invalidate_downstream_stages("ingest", reason="Synonym created")
+    assert temp_project_store.get_stage_state()["normalize"]["status"] == "stale"
+    assert temp_project_store.get_stage_state()["normalize"]["stale_reason"] == "Synonym created"
+
+
+@pytest.mark.asyncio
+async def test_normalize_routes_validate_macros_and_handle_typeerror(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify normalize routes validate columns, catch TypeError as 422, preserve 403 SQL violation, and block bad saves."""
+    bad_type_macro = {"id": "m1", "name": "Bad Param", "input_column": "name", "output_column": "name_c", "steps": [{"type": "regex_extract", "params": {"pattern": 123}}]}
+    r_prev = await client.post("/api/v1/normalize/macros/preview", json={"macro": bad_type_macro, "sample_values": ["abc"]})
+    assert r_prev.status_code == 422
+    assert r_prev.json()["code"] == "INVALID_MACRO_DEFINITION"
+
+    r_put_bad_col = await client.put("/api/v1/normalize/macros", json=[{"id": "m2", "name": "Blank", "input_column": "   ", "output_column": "o", "steps": [{"type": "trim"}]}])
+    assert r_put_bad_col.status_code == 400
+    assert r_put_bad_col.json()["code"] == "INVALID_COLUMN_NAME"
+
+    r_put_bad_step = await client.put("/api/v1/normalize/macros", json=[bad_type_macro])
+    assert r_put_bad_step.status_code == 422
+    assert r_put_bad_step.json()["code"] == "INVALID_MACRO_DEFINITION"
+
+    sql_inj_macro = {"id": "m3", "name": "SQLi", "input_column": "name", "output_column": "o", "steps": [{"type": "custom_sql", "params": {"sql_expression": "{col}; DROP TABLE x"}}]}
+    r_put_sqli = await client.put("/api/v1/normalize/macros", json=[sql_inj_macro], headers={"Origin": "http://127.0.0.1:5173"})
+    assert r_put_sqli.status_code == 403
+    assert r_put_sqli.headers.get("access-control-allow-origin") == "http://127.0.0.1:5173"
+    assert r_put_sqli.json()["code"] == "SQL_READ_ONLY_VIOLATION"
+    assert r_put_sqli.json()["title"] == "Read-Only SQL Violation"
+    assert temp_project_store.read_config().get("macros", []) == []
+
+    r_prev_sqli = await client.post("/api/v1/normalize/macros/preview", json={"macro": sql_inj_macro, "sample_values": ["abc"]}, headers={"Origin": "http://127.0.0.1:5173"})
+    assert r_prev_sqli.status_code == 403
+    assert r_prev_sqli.headers.get("access-control-allow-origin") == "http://127.0.0.1:5173"
+    assert r_prev_sqli.json()["code"] == "SQL_READ_ONLY_VIOLATION"
+
+    r_trig_bad = await client.post("/api/v1/normalize", json={"macros": [bad_type_macro]})
+    assert r_trig_bad.status_code == 422
+    assert r_trig_bad.json()["code"] == "INVALID_MACRO_DEFINITION"
+
+    valid_macro = {"id": "m_ok", "name": "Clean", "input_column": "name", "output_column": "name_c", "steps": [{"type": "trim"}, {"type": "lower"}]}
+    r_put_ok = await client.put("/api/v1/normalize/macros", json=[valid_macro])
+    assert r_put_ok.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_libraries_routes_seed_export_validate_and_import(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify /libraries/synonyms, /import-csv, and /export-csv seed defaults, reject blanks, and delegate cleanly."""
+    r_blank = await client.post("/api/v1/libraries/synonyms", json={"category": "   ", "term": "co", "canonical": "Company"})
+    assert r_blank.status_code == 400
+    assert r_blank.json()["code"] == "INVALID_SYNONYM"
+
+    r_fresh_csv = await client.get("/api/v1/libraries/export-csv")
+    assert r_fresh_csv.status_code == 200
+    assert "text/csv" in r_fresh_csv.headers["content-type"]
+    assert len(r_fresh_csv.text.strip().splitlines()) > 1
+
+    r_create = await client.post("/api/v1/libraries/synonyms", json={"category": "custom_cat", "term": "=cmd", "canonical": "Cmd"})
+    assert r_create.status_code == 201
+    assert r_create.json()["term"] == "=cmd"
+
+    r_list = await client.get("/api/v1/libraries/synonyms", params={"category": "custom_cat"})
+    assert r_list.status_code == 200
+    assert r_list.json()["total"] == 1
+
+    r_bad_scope = await client.get("/api/v1/libraries/synonyms", params={"scope": "invalid"})
+    assert r_bad_scope.status_code == 422
+    assert r_bad_scope.json()["code"] == "INVALID_SYNONYM_SCOPE"
+
+    imp_file = tmp_path / "syn_import.csv"
+    imp_file.write_text("term,canonical,variants\ncorp,Corporation,corp.\n", encoding="utf-8")
+    r_imp_blank = await client.post("/api/v1/libraries/import-csv", params={"file_path": str(imp_file), "category": "   "})
+    assert r_imp_blank.status_code == 400
+    assert r_imp_blank.json()["code"] == "INVALID_SYNONYM"
+
+    r_imp = await client.post("/api/v1/libraries/import-csv", params={"file_path": str(imp_file), "category": "  custom_cat  "})
+    assert r_imp.status_code == 200
+    assert r_imp.json() == {"status": "imported", "category": "custom_cat", "count": 1}
+
+    empty_csv = tmp_path / "empty.csv"
+    empty_csv.write_bytes(b"")
+    r_emp = await client.post("/api/v1/libraries/import-csv", params={"file_path": str(empty_csv), "category": "custom_cat"})
+    assert r_emp.status_code == 422
+    assert r_emp.json()["code"] == "EMPTY_FILE"
+
+    bad_csv = tmp_path / "malformed.csv"
+    bad_csv.write_text(f"term,canonical\n{'a' * 135_000},baz\n", encoding="utf-8")
+    r_mal = await client.post("/api/v1/libraries/import-csv", params={"file_path": str(bad_csv), "category": "custom_cat"})
+    assert r_mal.status_code == 422
+    assert r_mal.json()["code"] == "LIBRARY_CSV_PARSE_ERROR"
+
+    dest_csv = temp_project_store.project_dir / "exports" / "libs_out.csv"
+    r_exp_file = await client.get("/api/v1/libraries/export-csv", params={"category": "custom_cat", "destination_path": str(dest_csv)})
+    assert r_exp_file.status_code == 200
+    assert r_exp_file.json()["count"] == 2
+    assert "'=cmd" in dest_csv.read_text(encoding="utf-8")
+
+    created_id = r_create.json()["id"]
+    r_del = await client.delete(f"/api/v1/libraries/synonyms/{created_id}")
+    assert r_del.status_code == 204
+
+    r_del_404 = await client.delete(f"/api/v1/libraries/synonyms/{created_id}")
+    assert r_del_404.status_code == 404
+    assert r_del_404.json()["code"] == "SYNONYM_NOT_FOUND"
+
+    with patch("fused_engine.api.routers.libraries.SynonymStore", side_effect=AssertionError("must validate path before SQLite")):
+        r_bad_ext = await client.get("/api/v1/libraries/export-csv", params={"destination_path": "bad.txt"})
+    assert r_bad_ext.status_code == 400
+    assert r_bad_ext.json()["code"] == "INVALID_EXPORT_PATH"
+
+
+@pytest.mark.asyncio
+async def test_normalize_row_guard_list_re2_preview_and_trigger_paths(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify __row output guard, GET /normalize/macros, RE2 preview 422, and POST /normalize 400/404/422/202."""
+    row_macro = {"id": "m_row", "name": "RowOut", "input_column": "name", "output_column": " __ROW ", "steps": [{"type": "trim"}]}
+    r_row = await client.put("/api/v1/normalize/macros", json=[row_macro])
+    assert r_row.status_code == 400
+    assert r_row.json()["code"] == "INVALID_COLUMN_NAME"
+
+    re2_macro = {"id": "m_re2", "name": "BadRE2", "input_column": "name", "output_column": "name_c", "steps": [{"type": "regex_replace", "params": {"pattern": "[unclosed", "replacement": ""}}]}
+    r_re2 = await client.post("/api/v1/normalize/macros/preview", json={"macro": re2_macro, "sample_values": ["abc"]})
+    assert r_re2.status_code == 422
+    assert r_re2.json()["code"] == "INVALID_MACRO_DEFINITION"
+
+    ok_macro = {"id": "m_ok", "name": "Clean", "input_column": "name", "output_column": "name_c", "steps": [{"type": "trim"}]}
+    r_put_ok = await client.put("/api/v1/normalize/macros", json=[ok_macro])
+    assert r_put_ok.status_code == 200
+
+    r_get = await client.get("/api/v1/normalize/macros")
+    assert r_get.status_code == 200
+    assert [m["id"] for m in r_get.json()] == ["m_ok"]
+
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": []})
+    r_empty = await client.post("/api/v1/normalize", json={})
+    assert r_empty.status_code == 400
+    assert r_empty.json()["code"] == "MISSING_PARAMETER"
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE VIEW src_people AS SELECT 1 AS __row, 'u1' AS uid, ' Alice ' AS name")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "people"}], "macros": [{"id": "m_bad", "name": "Bad", "input_column": "name", "output_column": "o", "steps": [{"type": "no_such_step"}]}]})
+
+    for payload, exp_status, exp_code in [({"source_name": "missing_src"}, 404, "SOURCE_NOT_FOUND"), ({}, 422, "INVALID_MACRO_DEFINITION")]:
+        r_err = await client.post("/api/v1/normalize", json=payload)
+        assert r_err.status_code == exp_status
+        assert r_err.json()["code"] == exp_code
+
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "people"}], "macros": [ok_macro]})
+    with patch("fused_engine.api.routers.normalize.submit_normalize_job", return_value="job_norm_1") as mock_sub:
+        r_def = await client.post("/api/v1/normalize", json={"source_name": "default"})
+        assert r_def.status_code == 202
+        assert r_def.json()["job_id"] == "job_norm_1"
+        assert mock_sub.call_args.kwargs["source_name"] == "people"
+
+        r_auto = await client.post("/api/v1/normalize")
+        assert r_auto.status_code == 202
+        assert mock_sub.call_args.kwargs["source_name"] is None
+
+
+@pytest.mark.asyncio
+async def test_macro_and_synonym_mutations_drop_norm_views_and_parquet_and_reject_inplace_array(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify PUT /normalize/macros and synonym mutations drop norm_<src> views + cache/norm_<src>.parquet, and reject in-place VARCHAR[]."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE VIEW src_people AS SELECT 1 AS __row, 'u1' AS uid, 'Acme Limited' AS name")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "people", "columns": ["uid", "name"]}]})
+
+    def _seed_norm() -> Path:
+        norm_pq = temp_project_store.cache_dir / "norm_people.parquet"
+        norm_pq.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({"__row": [1], "uid": ["u1"], "name": ["Acme Limited"]}), norm_pq)
+        con.execute(f"CREATE OR REPLACE VIEW norm_people AS SELECT * FROM read_parquet('{norm_pq.as_posix()}')")
+        temp_project_store.mark_stage_done("ingest")
+        temp_project_store.mark_stage_done("normalize")
+        return norm_pq
+
+    bad_dm = [{"id": "m_dm", "name": "DM", "input_column": "name", "output_column": "name", "steps": [{"type": "double_metaphone"}]}]
+    r_bad_dm = await client.put("/api/v1/normalize/macros", json=bad_dm)
+    assert r_bad_dm.status_code == 422
+    assert r_bad_dm.json()["code"] == "INVALID_MACRO_DEFINITION"
+
+    npq1 = _seed_norm()
+    r_put = await client.put("/api/v1/normalize/macros", json=[{"id": "m1", "name": "Trim", "input_column": "name", "output_column": "name", "steps": [{"type": "trim"}]}])
+    assert r_put.status_code == 200
+    assert not npq1.exists()
+    assert con.execute("SELECT 1 FROM information_schema.tables WHERE table_name = 'norm_people'").fetchone() is None
+    assert temp_project_store.get_stage_state()["normalize"]["status"] == "stale"
+
+    npq2 = _seed_norm()
+    r_syn1 = await client.post("/api/v1/libraries/synonyms", json={"category": "company_suffixes", "term": "limited", "canonical": "Ltd"})
+    assert r_syn1.status_code == 201
+    syn_id = r_syn1.json()["id"]
+    assert not npq2.exists()
+    assert con.execute("SELECT 1 FROM information_schema.tables WHERE table_name = 'norm_people'").fetchone() is None
+    assert temp_project_store.get_stage_state()["normalize"]["status"] == "stale"
+
+    r_syn2 = await client.post("/api/v1/libraries/synonyms", json={"category": "company_suffixes", "term": "limited", "canonical": "LTD."})
+    assert r_syn2.status_code == 201
+    assert r_syn2.json()["id"] == syn_id
+    assert r_syn2.json()["canonical"] == "LTD."
+
+    npq3 = _seed_norm()
+    imp_csv = tmp_path / "ovr.csv"
+    imp_csv.write_text("term,canonical\ncorporation,Corp\n", encoding="utf-8")
+    r_imp = await client.post("/api/v1/libraries/import-csv", params={"file_path": str(imp_csv), "category": "company_suffixes"})
+    assert r_imp.status_code == 200
+    assert not npq3.exists()
+    assert temp_project_store.get_stage_state()["normalize"]["status"] == "stale"
+
+    npq4 = _seed_norm()
+    r_del = await client.delete(f"/api/v1/libraries/synonyms/{syn_id}")
+    assert r_del.status_code == 204
+    assert not npq4.exists()
+    assert temp_project_store.get_stage_state()["normalize"]["status"] == "stale"

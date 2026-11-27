@@ -1,0 +1,90 @@
+name: Nightly Assurance
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: nightly-assurance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  assurance:
+    name: Property Fuzzing & Mutation Suites (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: "engine/uv.lock"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ".node-version"
+          cache: "pnpm"
+          cache-dependency-path: "pnpm-lock.yaml"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+        with:
+          components: clippy, rustfmt
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+
+      - name: Install Cargo mutation tools
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-mutants
+          checksum: true
+          fallback: none
+
+      - name: Install Python dependencies
+        run: uv sync --directory engine --frozen
+
+      - name: Install Node.js dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend assets for Tauri mutation harness
+        run: pnpm --dir apps/desktop build
+
+      - name: Run deep Hypothesis property and stateful suites
+        env:
+          HYPOTHESIS_PROFILE: "nightly"
+        run: uv run --frozen --directory engine pytest tests/unit tests/integration tests/contract -q --tb=short
+
+      - name: Run Python mutation testing (cosmic-ray)
+        run: uv run --frozen --directory engine just --justfile ../Justfile mutate
+
+      - name: Run frontend mutation testing (Stryker)
+        run: uv run --frozen --directory engine just --justfile ../Justfile mutate-ui
+
+      - name: Run Rust shell mutation testing (cargo-mutants)
+        run: uv run --frozen --directory engine just --justfile ../Justfile mutate-rust

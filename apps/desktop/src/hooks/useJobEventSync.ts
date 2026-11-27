@@ -1,0 +1,217 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { useEngine } from '../context/EngineContext';
+import { connectSSE, fetchJobsSnapshot, type HydratedJobSnapshot, type JobEventEnvelope } from '../api/sse';
+import { useJobStore } from '../state/useJobStore';
+import { showToast } from '../lib/toast';
+import { ApiClient, type EngineEndpoint } from '../api/client';
+import { markDownstreamStale } from '../lib/columnUtils';
+import { useJobProgressStore } from '../state/useJobProgressStore';
+import { useUIStore } from '../state/useUIStore';
+import { queryKeys } from '../api/queryKeys';
+
+type ModelRow = { version?: number | string; applied?: boolean; threshold_weight?: number | null };
+let modelSyncSeq = 0;
+
+export async function syncActiveModelMetadata(
+  client: Pick<ApiClient, 'get'>,
+  isCancelled: () => boolean = () => false,
+): Promise<void> {
+  const reqProject = useUIStore.getState().selectedProject;
+  const seq = ++modelSyncSeq;
+  try {
+    const modelsRes = await client.get<{ rows?: ModelRow[] } | ModelRow[]>('/api/v1/training/models');
+    if (isCancelled() || seq !== modelSyncSeq || useUIStore.getState().selectedProject !== reqProject) return;
+    const list = Array.isArray(modelsRes) ? modelsRes : (modelsRes?.rows ?? []);
+    const activeModel = list.find((item) => item.applied) ?? list[0];
+    if (!activeModel) return;
+    const idx = list.indexOf(activeModel);
+    const ver = typeof activeModel.version === 'number'
+      ? activeModel.version
+      : typeof activeModel.version === 'string'
+        ? parseInt(activeModel.version.replace(/^v/i, ''), 10) || (idx + 1)
+        : (idx + 1);
+    useUIStore.getState().updateProjectMetadata({
+      activeModelVersion: ver,
+      hasModel: true,
+      isModelApplied: activeModel.applied ?? true,
+      ...(typeof activeModel.threshold_weight === 'number' && Number.isFinite(activeModel.threshold_weight)
+        ? { decisionThreshold: activeModel.threshold_weight }
+        : {}),
+    });
+  } catch { /* non-fatal if models fetch fails */ }
+}
+
+function invalidateByKind(qc: ReturnType<typeof useQueryClient>, rawKind: string | null | undefined): void {
+  const k = (rawKind || '').toLowerCase(), inv = (key: readonly unknown[]) => void qc.invalidateQueries({ queryKey: key });
+  const invDownstream = () => [queryKeys.dashboard.all, queryKeys.review.all, queryKeys.outputs.all, queryKeys.charts.all].forEach(inv);
+  const setMeta = (patch: Parameters<ReturnType<typeof useUIStore.getState>['updateProjectMetadata']>[0]) => useUIStore.getState().updateProjectMetadata(patch);
+  if (k.includes('profile')) { inv(queryKeys.profile.all); inv(queryKeys.charts.all); setMeta({ isProfiled: true }); }
+  else if (k.includes('block')) inv(queryKeys.blocking.all);
+  else if (k.includes('norm')) { inv(queryKeys.normalize.all); inv(queryKeys.charts.all); setMeta({ isNormalized: true }); }
+  else if (k.includes('ingest') || k.includes('import')) { [queryKeys.tables.all, queryKeys.sources.all, queryKeys.projects.config(), queryKeys.charts.all].forEach(inv); setMeta({ hasSources: true }); }
+  else if (k.includes('train') || k.includes('retrain')) {
+    inv(queryKeys.training.all);
+    inv(queryKeys.predict.all);
+    setMeta({ hasModel: true, isModelApplied: true });
+    markDownstreamStale(
+      k.includes('retrain') ? 'review' : 'train',
+      k.includes('retrain')
+        ? 'Model retrained — re-run Predict & Cluster to update clusters.'
+        : 'Model trained — re-run Predict & Cluster to update clusters.',
+    );
+    invDownstream();
+  }
+  else if (k.includes('incremental_match') || k.includes('match_incremental')) [queryKeys.outputs.all, queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.predict.all, queryKeys.tables.all].forEach(inv);
+  else if (k.includes('score_pool')) [queryKeys.predict.all, queryKeys.review.all, queryKeys.dashboard.all, queryKeys.charts.all].forEach(inv);
+  else if (k.includes('predict') || k.includes('score') || k.includes('cluster') || k.includes('match')) {
+    inv(queryKeys.predict.all);
+    const isCluster = k.includes('cluster') || k.includes('predict_full') || k.includes('match');
+    setMeta(isCluster ? { hasPredictions: true, hasClusters: true } : { hasPredictions: true });
+    const ui = useUIStore.getState();
+    if (ui.stageStatuses.review.status === 'stale' && ui.isStageUnlocked('review')) ui.setStageStatus('review', 'ready');
+    if (isCluster && ui.isStageUnlocked('matching')) ui.setStageStatus('matching', 'done');
+    if (isCluster && ui.isStageUnlocked('outputs')) ui.setStageStatus('outputs', 'ready');
+    invDownstream();
+  } else if (k.includes('review')) inv(queryKeys.review.all);
+  else if (k.includes('export')) { inv(queryKeys.outputs.all); inv(queryKeys.charts.all); }
+  else { [queryKeys.sources.all, queryKeys.training.all, queryKeys.profile.all, queryKeys.predict.all].forEach(inv); invDownstream(); }
+}
+
+const SSE_RECONNECT_DELAY_MS = 2000;
+
+export function useJobEventSync(endpointProp?: EngineEndpoint | null): void {
+  const queryClient = useQueryClient();
+  const { endpoint: engineEndpoint, status: engineStatus, isTauriMode, restartSeq, retryConnect } = useEngine();
+  const selectedProject = useUIStore((s) => s.selectedProject);
+  const endpoint = endpointProp !== undefined ? endpointProp : engineEndpoint;
+  const status = endpointProp !== undefined ? (endpointProp ? 'online' : 'connecting') : engineStatus;
+  const baseUrl = endpoint?.baseUrl;
+  const token = endpoint?.token;
+  const handleJobEvent = useJobStore((s) => s.handleJobEvent), setDrawerOpen = useJobStore((s) => s.setDrawerOpen);
+  const disconnectRef = useRef<(() => void) | null>(null);
+  const initialHydrationProjectRef = useRef<string | null | undefined>(undefined);
+  const [reconnectSeq, setReconnectSeq] = useState(0);
+
+  const applyHydratedJobs = useCallback((jobs: HydratedJobSnapshot[], isCancelled: () => boolean = () => false): void => {
+    if (isCancelled()) return;
+    const terminated = useJobStore.getState().hydrateJobs(jobs);
+    if (terminated.length === 0) return;
+    void queryClient.invalidateQueries({ queryKey: queryKeys.jobs.all });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.projects.status() });
+    let hasCompleted = false;
+    let hasTrained = false;
+    const tsById = new Map(jobs.map((j) => [j.id, j.finished_at ?? j.created_at]));
+    const chronological = [...terminated].sort((a, b) => {
+      const sa = tsById.get(a.id) ?? '', sb = tsById.get(b.id) ?? '';
+      const ta = Date.parse(sa), tb = Date.parse(sb);
+      return Number.isFinite(ta) && Number.isFinite(tb) ? ta - tb : sa.localeCompare(sb);
+    });
+    for (const tj of chronological) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.jobs.detail(tj.id) });
+      if (tj.status === 'completed' || tj.status === 'done') {
+        hasCompleted = true;
+        invalidateByKind(queryClient, tj.kind);
+        const tk = (tj.kind || '').toLowerCase();
+        if (tk.includes('train') || tk.includes('retrain')) hasTrained = true;
+      }
+    }
+    if (hasCompleted) void queryClient.invalidateQueries({ queryKey: queryKeys.projects.config() });
+    if (hasTrained && baseUrl) void syncActiveModelMetadata(new ApiClient({ port: 0, baseUrl, token: token ?? '' }), isCancelled);
+  }, [queryClient, baseUrl, token]);
+
+  useEffect(() => {
+    if (status !== 'online' || !baseUrl) { disconnectRef.current?.(); disconnectRef.current = null; return; }
+    let disposed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    initialHydrationProjectRef.current = useUIStore.getState().selectedProject;
+    const syncModels = (): void => { void syncActiveModelMetadata(new ApiClient({ port: 0, baseUrl, token: token ?? '' }), () => disposed); };
+    const hydrateNow = (): void => {
+      const targetProj = useUIStore.getState().selectedProject;
+      void fetchJobsSnapshot(baseUrl, token).then((rows) => {
+        if (rows && !disposed && useUIStore.getState().selectedProject === targetProj) applyHydratedJobs(rows, () => disposed);
+      }).catch(() => {});
+    };
+    const scheduleReconnect = (): void => {
+      if (disposed || reconnectTimer !== null) return;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!disposed) setReconnectSeq((n) => n + 1);
+      }, SSE_RECONNECT_DELAY_MS);
+    };
+    const onEvent = (ev: JobEventEnvelope): void => {
+      if (ev.event_type !== 'job.progress') handleJobEvent(ev);
+      if (ev.event_type === 'engine.restarted') {
+        useJobProgressStore.getState().resetProgress();
+        void queryClient.invalidateQueries({ queryKey: queryKeys.jobs.all });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.projects.status() });
+        hydrateNow();
+        return;
+      }
+      const progressState = useJobProgressStore.getState();
+      const activeId = progressState.activeJobId;
+      const jobId = ev.job_id ?? 'unknown';
+      const isTerminal = ev.event_type === 'job.failed' || ev.event_type === 'job.cancelled' || ev.event_type === 'job.interrupted';
+      if (ev.event_type === 'job.progress' || ev.event_type === 'job.started' || ev.event_type === 'job.step') {
+        const progress = ev.progress ?? (ev.event_type === 'job.step' && activeId === jobId ? progressState.progress : 0);
+        progressState.updateProgress({ jobId, progress, eta_s: ev.eta_s ?? undefined, message: ev.message || undefined, step: ev.step || undefined, unitsDone: ev.units_done, unitsTotal: ev.units_total, status: 'running' });
+      } else if (ev.event_type === 'job.done' && (!activeId || activeId === ev.job_id)) {
+        progressState.updateProgress({ jobId, progress: 1.0, status: 'done' });
+      } else if (isTerminal && (!activeId || activeId === ev.job_id)) {
+        progressState.updateProgress({ jobId, status: ev.event_type === 'job.failed' ? 'failed' : ev.event_type === 'job.interrupted' ? 'interrupted' : 'cancelled', message: ev.error || ev.message || null, step: ev.step || undefined, progress: 0 });
+      }
+      const kind = ev.kind ?? (ev.job_id ? useJobStore.getState().jobs[ev.job_id]?.kind : undefined);
+      if (ev.event_type === 'job.step' || ev.event_type === 'job.done' || isTerminal) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.jobs.all });
+        if (ev.job_id) void queryClient.invalidateQueries({ queryKey: queryKeys.jobs.detail(ev.job_id) });
+        if (ev.event_type === 'job.done' || isTerminal) void queryClient.invalidateQueries({ queryKey: queryKeys.projects.status() });
+        if (ev.event_type === 'job.done') void queryClient.invalidateQueries({ queryKey: queryKeys.projects.config() });
+        if (ev.event_type === 'job.done') {
+          invalidateByKind(queryClient, kind);
+          const k = (kind || '').toLowerCase();
+          if (k.includes('train') || k.includes('retrain')) syncModels();
+        }
+      }
+      if ((ev.event_type === 'job.done' || isTerminal) && ev.job_id) {
+        const openDrawer = () => { setDrawerOpen(true); }, kLow = (kind || '').toLowerCase();
+        const title = kLow === 'profile' ? 'Column profiling' : kLow === 'normalize' ? 'Normalization' : (kLow === 'ingest' || kLow === 'import') ? 'Source ingestion' : (kind ? kind.charAt(0).toUpperCase() + kind.slice(1).replace(/_/g, ' ') : 'Task');
+        if (ev.event_type === 'job.done') {
+          if (kLow === 'profile' || kLow === 'normalize' || kLow === 'ingest' || kLow === 'import') showToast.job(ev.job_id, 'done', `${title} completed.`, openDrawer);
+        } else if (ev.event_type === 'job.failed') showToast.job(ev.job_id, 'failed', ev.error || ev.message || `${title} failed with error`, openDrawer);
+        else if (ev.event_type === 'job.interrupted') showToast.job(ev.job_id, 'interrupted', ev.message || `${title} interrupted`, openDrawer);
+        else showToast.job(ev.job_id, 'cancelled', ev.message || `${title} cancelled by user`, openDrawer);
+      } else if (ev.event_type === 'governor.low_memory') showToast.warning('Memory Governor Alert', 'Available RAM is low. DuckDB query memory clamped.');
+    };
+    disconnectRef.current = connectSSE(baseUrl, token, onEvent, {
+      maxRetries: 8,
+      onJobsHydrated: (jobs) => { applyHydratedJobs(jobs, () => disposed); },
+      onStatusChange: (s) => {
+        if (s !== 'error' || disposed || status !== 'online') return;
+        if (endpointProp === undefined && isTauriMode) void retryConnect().finally(scheduleReconnect);
+        else scheduleReconnect();
+      },
+    });
+    return () => {
+      disposed = true;
+      if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      disconnectRef.current?.();
+      disconnectRef.current = null;
+    };
+  }, [baseUrl, token, endpointProp, status, isTauriMode, retryConnect, queryClient, handleJobEvent, setDrawerOpen, reconnectSeq, applyHydratedJobs]);
+
+  useEffect(() => {
+    if (status !== 'online' || !baseUrl || !selectedProject) {
+      initialHydrationProjectRef.current = selectedProject;
+      return;
+    }
+    if (initialHydrationProjectRef.current === selectedProject && restartSeq === 0) return;
+    initialHydrationProjectRef.current = selectedProject;
+    const ctrl = new AbortController();
+    void fetchJobsSnapshot(baseUrl, token, ctrl.signal).then((rows) => {
+      if (rows && !ctrl.signal.aborted && useUIStore.getState().selectedProject === selectedProject) {
+        applyHydratedJobs(rows, () => ctrl.signal.aborted);
+      }
+    }).catch(() => {});
+    return () => { ctrl.abort(); };
+  }, [status, baseUrl, token, selectedProject, restartSeq, applyHydratedJobs]);
+}

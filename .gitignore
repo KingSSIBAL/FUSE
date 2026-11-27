@@ -1,0 +1,180 @@
+# ==============================================================================
+# FUSE Monorepo Root .gitignore
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Dependencies & Package Managers
+# ------------------------------------------------------------------------------
+node_modules/
+.pnpm-store/
+
+# ------------------------------------------------------------------------------
+# Python Virtual Environments & Packaging
+# ------------------------------------------------------------------------------
+.venv/
+venv/
+env/
+.env/
+ENV/
+env.bak/
+venv.bak/
+*.egg-info/
+*.egg
+.eggs/
+eggs/
+develop-eggs/
+sdist/
+wheels/
+*.whl
+pip-wheel-metadata/
+
+# ------------------------------------------------------------------------------
+# Python Bytecode & Interpreter Caches
+# ------------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+
+# ------------------------------------------------------------------------------
+# Rust & Tauri Desktop Shell Build Artifacts
+# ------------------------------------------------------------------------------
+target/
+src-tauri/target/
+**/src-tauri/gen/
+*.pdb
+*.dmp
+*.ilk
+*.exp
+*.lib
+
+# ------------------------------------------------------------------------------
+# Native Compiled Binaries & Libraries
+# ------------------------------------------------------------------------------
+*.exe
+*.dll
+*.pyd
+*.so
+*.dylib
+
+# ------------------------------------------------------------------------------
+# Frontend & Web Build Outputs & Caches (Vite, TypeScript, React)
+# ------------------------------------------------------------------------------
+dist/
+dist-ssr/
+build/
+out/
+.vite/
+*.tsbuildinfo
+
+# ------------------------------------------------------------------------------
+# Test Caches & Code Coverage (pytest, mypy, ruff, vitest, nyc)
+# ------------------------------------------------------------------------------
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+coverage/
+htmlcov/
+.nyc_output/
+test-results/
+playwright-report/
+blob-report/
+
+# ------------------------------------------------------------------------------
+# Data Files, Databases & Runtime Storage (SQLite WAL, DuckDB, Parquet, Arrow)
+# ------------------------------------------------------------------------------
+# Columnar and interchange data files (keep bundled Splink 5 preset datasets tracked)
+*.parquet
+!resources/datasets/*.parquet
+*.arrow
+*.feather
+*.ipc
+
+# SQLite databases, journals, WAL and SHM files
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite.bak
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.fused
+*.fused-wal
+*.fused-shm
+.fuse.lock
+*.fuse.lock
+
+# DuckDB databases and spill files
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp
+*.duckdb.tmp/
+
+# Temporary files and logs
+*.tmp
+*.bak
+temp/
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Project generated execution data (blocked pairs & exports)
+pairs/
+exports/
+
+# ------------------------------------------------------------------------------
+# Environment Variables & Secrets
+# ------------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+!.env.template
+
+# ------------------------------------------------------------------------------
+# IDE, Editors & OS System Files
+# ------------------------------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+*.sublime-project
+*.sublime-workspace
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# ------------------------------------------------------------------------------
+# Multi-Agent Coordination Metadata & Local-Only Internal Specs
+# ------------------------------------------------------------------------------
+.agent/
+.agents/
+.impeccable/
+.system_generated/
+graphify-out/
+/GEMINI.md
+/docs/*
+!/docs/licenses.md
+/3.12/
+/temp_spill/
+
+# Downloaded Python embeddable zip, offline wheelhouse & generated release SBOM
+tools/python-*-embed-*.zip*
+wheelhouse/
+[Ss][Bb][Oo][Mm].cdx.json

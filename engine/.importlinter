@@ -1,0 +1,54 @@
+[importlinter]
+root_packages =
+    fused_engine
+    splink
+include_external_packages = True
+
+[importlinter:contract:layered]
+name = Strict layered architecture (C-05)
+type = layers
+containers =
+    fused_engine
+exhaustive = True
+layers =
+    __main__
+    app : api
+    jobs
+    export : review : predict : cluster : normalize : ingest : profile : libraries : blocking : comparisons : training : presets
+    splink_layer : storage : governor : schemas
+    diagnostics : cache : sqlutil : errors : logging
+
+[importlinter:contract:splink_internals_quarantine]
+name = Quarantine splink.internals to splink_layer._compat
+type = forbidden
+source_modules =
+    fused_engine
+forbidden_modules =
+    splink.internals
+allow_indirect_imports = True
+ignore_imports =
+    fused_engine.splink_layer._compat -> splink.internals
+    fused_engine.splink_layer._compat -> splink.internals.**
+unmatched_ignore_imports_alerting = none
+
+[importlinter:contract:banned_packages]
+name = Banned runtime packages (NFR-P6, C-05)
+type = forbidden
+source_modules =
+    fused_engine
+forbidden_modules =
+    pandas
+    numpy
+    altair
+    plotly
+    openpyxl
+    xlsxwriter
+    splink_datasets
+ignore_imports =
+    splink -> pandas
+    splink -> numpy
+    splink -> altair
+    splink.** -> pandas
+    splink.** -> numpy
+    splink.** -> altair
+unmatched_ignore_imports_alerting = none

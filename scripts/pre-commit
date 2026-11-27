@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+cd "$REPO_ROOT"
+exec uv run --frozen --directory engine just --justfile "$REPO_ROOT/Justfile" hook-fast

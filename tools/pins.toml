@@ -1,0 +1,42 @@
+# FUSE Cryptographic Supply Chain Pins (S-13)
+# Tracks verified SHA-256 digests for all external binaries, extensions, datasets, and seed libraries.
+
+schema_version = "1.0.0"
+
+[runtime]
+python_version = "3.12.8"
+python_embed_url = "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip"
+python_embed_sha256 = "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb"
+
+[duckdb_extensions]
+version = "1.5.6"
+platform = "windows_amd64"
+"resources/duckdb_extensions/v1.5.6/windows_amd64/splink_udfs.duckdb_extension" = "7d844372e47ac611176440f618f20bc4013c09638f6b43d47c0f7aebe512219b"
+"resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension" = "c22ea1d85cf50654772e3b0b41ed2d534df0f05d4072ae3c678dc26fbd954682"
+
+[labelling_tool]
+"resources/labelling_tool/slt.js" = "592793e72ec7243c23075ef1dda7fba5d830a0c95c82878bc90e0fa290f4dfa5"
+"resources/labelling_tool/d3.js" = "d6b03aefc9f6c44c7bc78713679c78c295028fa914319119e5cc4b4954855b1c"
+"resources/labelling_tool/stdlib.js" = "55baa81f51f7d42be4b38f0f446d7ed4fc2294be8ffe7469e326b0f309f20e9c"
+"resources/labelling_tool/template.html" = "e9579051137590bff9e72e569ccb7d5765ddf1089c7e1de492113af16085d40e"
+"resources/labelling_tool/LICENSE" = "639afc4aa5c4ad6b005580d82c81c6ec1a129ee04957e0c102397e9f956ca6cc"
+
+[datasets]
+encoding = "PARQUET"
+compression = "ZSTD"
+compression_level = 3
+row_group_size = 122880
+"resources/datasets/fake_1000.parquet" = "20531589df00060afbad67575b6fc410f70c54bb26e232150298a84dbc498bed"
+"resources/datasets/fake_1000_labels.parquet" = "9aba51acf352c911c691bbe1f1ef80379e17a36df19222792301267be3660a8e"
+"resources/datasets/historical_50k.parquet" = "95f3b020f678fb186acb80fd229da97c21db6c1886ac0c839fa9ecf1e27794ab"
+"resources/datasets/febrl3.parquet" = "f106cbf3efff4dab2cf76f19e347bed0e9c9e185a44ca513727a1c3fffe5e6bc"
+"resources/datasets/febrl4a.parquet" = "347540997404e5a2b20af2149e9be54742e352d4a2d4a1af4aeb0282390304f9"
+"resources/datasets/febrl4b.parquet" = "450e4b869d503749ff99cd6ad3a9fa9f57adaf091f03f431429fcd1326e59d0f"
+"resources/datasets/transactions_origin.parquet" = "cd20af0c6f19cededf204d027f68dc11dd47b99c880a67ccb62d7126ef2ed679"
+"resources/datasets/transactions_destination.parquet" = "750674af20a582a1b4f48c12345f7467dd14423d537d992caecf544992ff0cee"
+
+[libraries]
+# Digests are over the canonical LF bytes stored by git (.gitattributes `eol=lf`).
+"resources/libraries/seed/company_legal_forms.csv" = "1b40a2ba52ebe5ac3a01ea3b932bbbd4789ec81225304868eb9f3edad343fdd3"
+"resources/libraries/seed/person_given_names.csv" = "415d1d7fc4830b37fe8b1992f7c3021b167700b131ac638a0239d63b6bbc9fe5"
+"resources/libraries/seed/address_terms.csv" = "9781c827ddb8e265d479ed5f1fa375700cab12f80b29c1fcb81cef8806f055ed"

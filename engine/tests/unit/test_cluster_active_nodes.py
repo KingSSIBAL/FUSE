@@ -1,0 +1,474 @@
+"""Unit tests for active-node clustering, single-pass singletons, 1:1 ties, UID/PK resolution, and edge caching."""
+
+from __future__ import annotations
+
+import threading
+from typing import TYPE_CHECKING
+
+import duckdb
+import pytest
+
+from fused_engine import sqlutil
+from fused_engine.cluster import incremental, runner
+from fused_engine.jobs.context import JobCancelledException, JobContext
+from fused_engine.splink_layer import cluster as splink_cluster
+from fused_engine.storage.models import Job
+from fused_engine.storage.store import ProjectStore
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def test_p12_a05_active_node_clustering_singletons_1to1_and_s02_metrics() -> None:
+    """Verify P-12/A-05 active-node degree >= 1 clustering + single-pass degree-0 singletons, 1:1 ties, and S-02 B-Cubed/pairwise metrics."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE people (unique_id BIGINT); INSERT INTO people VALUES (1),(2),(3),(10),(11),(100),(101),(999); "
+            "CREATE TABLE scored (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE); "
+            "INSERT INTO scored VALUES (1,2,5.0),(2,3,4.0),(10,11,6.0),(100,101,-2.0); "
+            "CREATE TABLE emp_sc (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE); "
+            "CREATE TABLE p3 (unique_id BIGINT); INSERT INTO p3 VALUES (1),(2),(3); "
+            "CREATE TABLE s3 (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE); INSERT INTO s3 VALUES (1,2,10.0),(2,3,8.0),(1,3,4.0); "
+            "CREATE TABLE tn (unique_id VARCHAR); INSERT INTO tn VALUES ('n1'),('n2'),('n3'); "
+            "CREATE TABLE te (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO te VALUES ('n1','n2',5.0),('n1','n3',5.0);"
+        )
+        sm = runner.cluster_predictions(con, "scored", threshold_match_weight=0.0, output_table="c_cc", input_tables=["people"])
+        assert (sm.total_clusters, sm.singletons, sm.multi_record_clusters, sm.max_cluster_size, sm.total_records) == (5, 3, 2, 3, 8)
+        rows = con.execute("SELECT unique_id, cluster_id FROM c_cc").fetchall()
+        assert len(rows) == 8
+        assert len({r[0] for r in rows}) == 8
+        cmap = dict(rows)
+        assert cmap[1] == cmap[2] == cmap[3]
+        assert cmap[10] == cmap[11]
+        assert cmap[1] != cmap[10]
+        assert cmap[100] == 100
+        assert cmap[999] == 999
+
+        sm_emp = runner.cluster_predictions(con, "emp_sc", output_table="c_emp", input_tables=["people"])
+        assert (sm_emp.total_clusters, sm_emp.singletons) == (8, 8)
+
+        s11 = runner.cluster_predictions(con, "s3", threshold_match_weight=0.0, single_best_links=True, output_table="c11", input_tables=["p3"])
+        m11 = dict(con.execute("SELECT unique_id, cluster_id FROM c11").fetchall())
+        assert s11.total_clusters == 2
+        assert m11[1] == m11[2]
+        assert m11[3] == "3"
+
+        splink_cluster.cluster_single_best_links_standalone(con, "tn", "te", "sbl_drop", ties_method="drop")
+        assert len({r[1] for r in con.execute("SELECT unique_id, cluster_id FROM sbl_drop").fetchall()}) == 3
+
+        # S-02 Extended B-Cubed + Pairwise truth metrics
+        con.execute(
+            "CREATE TABLE cl_b (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO cl_b VALUES ('src_a:1','c1'),('src_a:2','c1'); "
+            "CREATE TABLE tr_b (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); INSERT INTO tr_b VALUES ('src_a','src_a:1','tc1'),('src_a','src_a:2','tc1'); "
+            "CREATE TABLE tm (source_dataset VARCHAR, unique_id INT, cluster VARCHAR); INSERT INTO tm VALUES ('a',1,'e1'),('a',2,'e1'),('b',1,'e1'),('b',2,'e2'); "
+            "CREATE TABLE sm_p (source_dataset_l VARCHAR, unique_id_l INT, source_dataset_r VARCHAR, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO sm_p VALUES ('a',1,'a',2,5.0),('a',1,'b',1,5.0),('a',2,'b',1,5.0);"
+        )
+        bm = runner.compute_bcubed_metrics(con, "cl_b", "tr_b", "cluster")
+        assert (bm["b3_precision"], bm["b3_recall"], bm["b3_f1"]) == (1.0, 1.0, 1.0)
+        pm = runner.compute_pairwise_truth_metrics(con, "sm_p", "tm", "cluster", threshold_weight=0.0, link_type="link_and_dedupe")
+        assert (pm["precision"], pm["recall"]) == (1.0, 1.0)
+    finally:
+        con.close()
+
+
+def test_run_cluster_job_apostrophe_project_directory_safety(tmp_path: Path) -> None:
+    """Verify apostrophe project directory safety during run_cluster_job."""
+    with ProjectStore(tmp_path / "O'Connor_proj") as st:
+        st.initialize_layout("O'Connor")
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="ja", kind="cluster", status="running"))
+            s.commit()
+        ac = st.get_duckdb_cursor()
+        ac.execute("CREATE TABLE src_a (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_a VALUES ('1','t1'),('2','t1'),('3','t2')")
+        sd = st.project_dir / "scored_O'Connor"
+        sd.mkdir()
+        spq = (sd / "p.parquet").as_posix().replace("'", "''")
+        ac.execute(f"COPY (SELECT '1' AS unique_id_l,'2' AS unique_id_r,6.0::DOUBLE AS match_weight,0.98::DOUBLE AS match_probability) TO '{spq}'")
+        st.write_config({**st.read_config(), "sources": [{"name": "a"}], "truth_column": "cluster"})
+        runner.run_cluster_job(JobContext("ja", "cluster", {"scored_dir": str(sd), "auto_threshold": True, "model_version": "v0001"}, st, threading.Event()))
+        assert ac.execute("SELECT COUNT(*) FROM clusters").fetchone() == (3,)
+
+
+def test_sbl_cluster_id_type_safety_numeric_ids() -> None:
+    """Verify SBL-CLUSTER-ID-TYPE-SAFETY: cluster_id is cast to VARCHAR and numeric IDs avoid COALESCE binder error."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE num_nodes (unique_id BIGINT); INSERT INTO num_nodes VALUES (10), (20), (30); CREATE TABLE num_edges (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE); INSERT INTO num_edges VALUES (10, 20, 8.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "num_nodes", "num_edges", "out_sbl")
+        rows = con.execute("SELECT unique_id, cluster_id FROM out_sbl").fetchall()
+        assert len(rows) == 3
+        col_types = {r[0]: r[1] for r in con.execute("DESCRIBE out_sbl").fetchall()}
+        assert col_types["cluster_id"].upper() == "VARCHAR"
+        r_map = dict(rows)
+        assert r_map[10] == r_map[20]
+        assert str(r_map[30]) == "30"
+    finally:
+        con.close()
+
+
+def test_clustering_and_truth_metrics_with_id_l_r_scored_inputs(tmp_path: Path) -> None:
+    """Verify cluster_predictions, _build_all_nodes_sql, compute_cluster_graph_metrics, and compute_pairwise_truth_metrics support id_l/id_r."""
+    with ProjectStore(tmp_path / "id_lr_proj") as st:
+        st.initialize_layout("IdLRProj")
+        con = st.get_duckdb_cursor()
+        con.execute(
+            "CREATE TABLE src_a (id BIGINT, cluster VARCHAR); INSERT INTO src_a VALUES (1,'e1'),(2,'e1'),(3,'e2'); "
+            "CREATE TABLE src_b (id BIGINT, cluster VARCHAR); INSERT INTO src_b VALUES (1,'e1'),(4,'e3'); "
+            "CREATE TABLE sc_single (id_l BIGINT, id_r BIGINT, match_weight DOUBLE); "
+            "INSERT INTO sc_single VALUES (1,2,6.0),(2,3,-1.0); "
+            "CREATE TABLE sc_multi (source_dataset_l VARCHAR, id_l BIGINT, source_dataset_r VARCHAR, id_r BIGINT, join_key_l VARCHAR, join_key_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sc_multi VALUES ('a',1,'a',2,'a-__-1','a-__-2',6.0),('a',1,'b',1,'a-__-1','b-__-1',6.0),('a',2,'b',1,'a-__-2','b-__-1',6.0);"
+        )
+        st.write_config({**st.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "a", "truth_col": "cluster"}, {"name": "b", "truth_col": "cluster"}]})
+
+        sm1 = runner.cluster_predictions(con, scored_table="sc_single", threshold_match_weight=0.0, output_table="cl_single", input_tables=["src_a"])
+        assert (sm1.total_clusters, sm1.singletons) == (2, 1)
+        sm2 = runner.cluster_predictions(con, scored_table="sc_single", threshold_match_weight=0.0, output_table="cl_edge_only", input_tables=[])
+        assert sm2.total_records == 3
+        assert sm2.total_clusters == 2
+
+        gm_s = runner.compute_cluster_graph_metrics(con, "cl_single", scored_table="sc_single", threshold_match_weight=0.0)
+        assert gm_s.total_clusters == 2
+        assert gm_s.density_summary["min_density"] == 1.0
+
+        t_tbl, _, t_col = runner.resolve_truth_table_and_col(con, st) or ("", "", "")
+        assert t_tbl == "_fuse_multi_truth"
+        pm = runner.compute_pairwise_truth_metrics(con, "sc_multi", t_tbl, t_col, threshold_weight=0.0, link_type="link_and_dedupe")
+        assert (pm["precision"], pm["recall"]) == (1.0, 1.0)
+
+        sm_ms = runner.cluster_predictions(con, scored_table="sc_multi", threshold_match_weight=0.0, output_table="cl_multi", input_tables=["src_a", "src_b"])
+        assert (sm_ms.total_clusters, sm_ms.total_records) == (3, 5)
+        gm_ms = runner.compute_cluster_graph_metrics(con, "cl_multi", scored_table="sc_multi", threshold_match_weight=0.0)
+        assert gm_ms.total_clusters == 3
+        assert gm_ms.multi_record_clusters == 1
+
+
+def test_pk_non_id_key_with_join_key_decoy_across_cluster_and_truth(tmp_path: Path) -> None:
+    """Verify non-'id'-suffixed pk/pk_l/pk_r beats join_key_l/join_key_r in cluster_predictions, pairwise truth, and B-Cubed."""
+    with ProjectStore(tmp_path / "pk_lr_proj") as st:
+        st.initialize_layout("PkLRProj")
+        con = st.get_duckdb_cursor()
+        con.execute(
+            "CREATE TABLE src_pa (pk BIGINT, cluster VARCHAR); INSERT INTO src_pa VALUES (1,'e1'),(2,'e1'),(3,'e2'); "
+            "CREATE TABLE src_pb (pk BIGINT, cluster VARCHAR); INSERT INTO src_pb VALUES (1,'e1'),(4,'e3'); "
+            "CREATE TABLE sc_pk_single (join_key_l VARCHAR, join_key_r VARCHAR, pk_l BIGINT, pk_r BIGINT, match_weight DOUBLE); "
+            "INSERT INTO sc_pk_single VALUES ('pa-__-1','pa-__-2',1,2,6.0),('pa-__-2','pa-__-3',2,3,-1.0); "
+            "CREATE TABLE sc_pk_multi (source_dataset_l VARCHAR, join_key_l VARCHAR, pk_l BIGINT, source_dataset_r VARCHAR, join_key_r VARCHAR, pk_r BIGINT, match_weight DOUBLE); "
+            "INSERT INTO sc_pk_multi VALUES ('pa','pa-__-1',1,'pa','pa-__-2',2,6.0),('pa','pa-__-1',1,'pb','pb-__-1',1,6.0),('pa','pa-__-2',2,'pb','pb-__-1',1,6.0);"
+        )
+        st.write_config({**st.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "pa", "truth_col": "cluster"}, {"name": "pb", "truth_col": "cluster"}]})
+
+        sm_s = runner.cluster_predictions(con, scored_table="sc_pk_single", threshold_match_weight=0.0, output_table="cl_pk_single", input_tables=["src_pa"])
+        assert (sm_s.total_clusters, sm_s.singletons, sm_s.total_records) == (2, 1, 3)
+        pm_s = runner.compute_pairwise_truth_metrics(con, "sc_pk_single", "src_pa", "cluster", threshold_weight=0.0)
+        assert (pm_s["precision"], pm_s["recall"]) == (1.0, 1.0)
+        bm_s = runner.compute_bcubed_metrics(con, "cl_pk_single", "src_pa", "cluster")
+        assert (bm_s["b3_precision"], bm_s["b3_recall"], bm_s["b3_f1"]) == (1.0, 1.0, 1.0)
+
+        t_tbl, _, t_col = runner.resolve_truth_table_and_col(con, st) or ("", "", "")
+        assert t_tbl == "_fuse_multi_truth"
+        sm_m = runner.cluster_predictions(con, scored_table="sc_pk_multi", threshold_match_weight=0.0, output_table="cl_pk_multi", input_tables=["src_pa", "src_pb"])
+        assert (sm_m.total_clusters, sm_m.total_records) == (3, 5)
+        pm_m = runner.compute_pairwise_truth_metrics(con, "sc_pk_multi", t_tbl, t_col, threshold_weight=0.0, link_type="link_and_dedupe")
+        assert (pm_m["precision"], pm_m["recall"]) == (1.0, 1.0)
+        bm_m = runner.compute_bcubed_metrics(con, "cl_pk_multi", t_tbl, t_col)
+        assert (bm_m["b3_precision"], bm_m["b3_recall"], bm_m["b3_f1"]) == (1.0, 1.0, 1.0)
+
+
+def test_custom_uid_cfg_threading_and_join_key_beats_attr_pairs(tmp_path: Path) -> None:
+    """Verify cfg['sources'][*]['unique_id_col'] threading in runner and join_key beating attribute pairs."""
+    with ProjectStore(tmp_path / "custom_uid_proj") as st:
+        st.initialize_layout("CustomUIDProj")
+        con = st.get_duckdb_cursor()
+        con.execute(
+            "CREATE TABLE src_cust (__row BIGINT, id BIGINT, cust_key VARCHAR, cluster VARCHAR); "
+            "INSERT INTO src_cust VALUES (1, 901, 'ck_1', 'e1'), (2, 902, 'ck_2', 'e1'), (3, 903, 'ck_3', 'e2'); "
+            "CREATE TABLE sc_uid (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sc_uid VALUES ('ck_1', 'ck_2', 6.0), ('ck_2', 'ck_3', -1.0); "
+            "CREATE TABLE sc_attr (first_name_l VARCHAR, first_name_r VARCHAR, join_key_l VARCHAR, join_key_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sc_attr VALUES ('Alice', 'Alice', 'jk_1', 'jk_2', 6.0), ('Bob', 'Bob', 'jk_2', 'jk_3', -1.0); "
+            "CREATE TABLE tr_jk (join_key VARCHAR, cluster VARCHAR); INSERT INTO tr_jk VALUES ('jk_1','e1'),('jk_2','e1'),('jk_3','e2');"
+        )
+        cfg = {**st.read_config(), "sources": [{"name": "cust", "unique_id_col": "cust_key", "truth_col": "cluster"}]}
+        st.write_config(cfg)
+        ctx = JobContext("j_cust", "cluster", {}, st, threading.Event())
+
+        assert runner.resolve_all_truth_tables(con, st) == [("src_cust", "cust_key", "cluster")]
+        sm = runner.cluster_predictions(con, scored_table="sc_uid", threshold_match_weight=0.0, output_table="cl_cust", input_tables=["src_cust"], ctx=ctx)
+        assert (sm.total_clusters, sm.singletons, sm.total_records) == (2, 1, 3)
+        cl_uids = {r[0] for r in con.execute("SELECT unique_id FROM cl_cust").fetchall()}
+        assert cl_uids == {"ck_1", "ck_2", "ck_3"}
+
+        pm = runner.compute_pairwise_truth_metrics(con, "sc_uid", "src_cust", "cluster", threshold_weight=0.0, cfg=cfg)
+        assert (pm["precision"], pm["recall"]) == (1.0, 1.0)
+        bm = runner.compute_bcubed_metrics(con, "cl_cust", "src_cust", "cluster", cfg=cfg)
+        assert (bm["b3_precision"], bm["b3_recall"], bm["b3_f1"]) == (1.0, 1.0, 1.0)
+
+        sm_jk = runner.cluster_predictions(con, scored_table="sc_attr", threshold_match_weight=0.0, output_table="cl_jk", input_tables=[])
+        assert (sm_jk.total_clusters, sm_jk.total_records) == (2, 3)
+        assert {r[0] for r in con.execute("SELECT unique_id FROM cl_jk").fetchall()} == {"jk_1", "jk_2", "jk_3"}
+        gm_jk = runner.compute_cluster_graph_metrics(con, "cl_jk", scored_table="sc_attr", threshold_match_weight=0.0)
+        assert gm_jk.total_clusters == 2
+        assert gm_jk.multi_record_clusters == 1
+        pm_jk = runner.compute_pairwise_truth_metrics(con, "sc_attr", "tr_jk", "cluster", threshold_weight=0.0)
+        assert (pm_jk["precision"], pm_jk["recall"]) == (1.0, 1.0)
+
+        con.execute(
+            "CREATE TABLE src_ref (__row BIGINT, cust_ref VARCHAR, cluster VARCHAR); "
+            "INSERT INTO src_ref VALUES (1, 'cr_1', 'e1'), (2, 'cr_2', 'e1'), (3, 'cr_3', 'e2'); "
+            "CREATE TABLE sc_ref (join_key_l VARCHAR, join_key_r VARCHAR, dept_id_l VARCHAR, dept_id_r VARCHAR, cust_ref_l VARCHAR, cust_ref_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sc_ref VALUES ('ref-__-1', 'ref-__-2', 'd1', 'd2', 'cr_1', 'cr_2', 6.0);"
+        )
+        cfg_ref = {"link_mode": "dedupe_only", "sources": [{"name": "ref", "unique_id_col": "cust_ref", "truth_col": "cluster"}]}
+        sm_ref = runner.cluster_predictions(con, scored_table="sc_ref", threshold_match_weight=0.0, output_table="cl_ref", cfg=cfg_ref)
+        assert (sm_ref.total_clusters, sm_ref.multi_record_clusters, sm_ref.total_records) == (2, 1, 3)
+        assert {r[0] for r in con.execute("SELECT unique_id FROM cl_ref").fetchall()} == {"cr_1", "cr_2", "cr_3"}
+        gm_ref = runner.compute_cluster_graph_metrics(con, "cl_ref", scored_table="sc_ref", threshold_match_weight=0.0, cfg=cfg_ref)
+        assert gm_ref.multi_record_clusters == 1
+        assert gm_ref.density_summary["min_density"] == 1.0
+
+
+def test_multisource_colon_uid_prefix_in_clustering_and_graph_metrics() -> None:
+    """Verify colon-containing UIDs get canonical source prefix in multi-source clustering, edge-only nodes, and graph metrics unless already prefixed."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('ns:1'), ('ns:2'); "
+            "CREATE TABLE src_b (unique_id VARCHAR); INSERT INTO src_b VALUES ('urn:10'); "
+            "CREATE TABLE sc_colon (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sc_colon VALUES ('src_a', 'ns:1', 'a', 'ns:2', 6.0), ('a', 'a:ns:2', 'src_b', 'urn:10', 6.0);"
+        )
+        sm = runner.cluster_predictions(con, scored_table="sc_colon", threshold_match_weight=0.0, output_table="cl_colon", input_tables=["src_a", "src_b"])
+        assert (sm.total_records, sm.total_clusters, sm.multi_record_clusters) == (3, 1, 1)
+        uids = {r[0] for r in con.execute("SELECT unique_id FROM cl_colon").fetchall()}
+        assert uids == {"a:ns:1", "a:ns:2", "b:urn:10"}
+
+        nodes_sql, has_ms, edge_has_src = runner._build_all_nodes_sql(con, [], "SELECT * FROM sc_colon")
+        assert has_ms is False or edge_has_src is True
+        edge_nodes = {r[0] for r in con.execute(f"SELECT unique_id FROM ({nodes_sql})").fetchall()} if nodes_sql else set()
+        assert {"ns:1", "a:ns:2", "urn:10"} <= edge_nodes
+
+        nodes_ms_sql, ms_flag, _ = runner._build_all_nodes_sql(con, ["", ""], "SELECT * FROM sc_colon")
+        assert ms_flag is True
+        assert nodes_ms_sql is not None
+        assert {r[0] for r in con.execute(nodes_ms_sql).fetchall()} == {"a:ns:1", "a:ns:2", "b:urn:10"}
+
+        gm = runner.compute_cluster_graph_metrics(con, "cl_colon", scored_table="sc_colon", threshold_match_weight=0.0)
+        assert gm.total_clusters == 1
+        assert gm.multi_record_clusters == 1
+        assert gm.density_summary["min_density"] == pytest.approx(round(2.0 * 2.0 / (3.0 * 2.0), 4))
+    finally:
+        con.close()
+
+
+def test_build_all_nodes_sql_and_cluster_predictions_no_double_prefix() -> None:
+    """Verify _build_all_nodes_sql and cluster_predictions do not double-prefix 'a:ns:2' or 'src_a:ns:3'."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('ns:1'), ('a:ns:2'), ('src_a:ns:3'); "
+            "CREATE TABLE src_b (unique_id VARCHAR); INSERT INTO src_b VALUES ('urn:4'); "
+            "CREATE TABLE ed_ms_pfx (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO ed_ms_pfx VALUES ('src_a', 'a:ns:2', 'src_b', 'urn:4', 6.0), ('src_a', 'src_a:ns:3', 'src_b', 'urn:4', 6.0);"
+        )
+        nodes_sql, has_ms, _ = runner._build_all_nodes_sql(con, ["src_a", "src_b"], "SELECT * FROM ed_ms_pfx")
+        assert has_ms is True
+        assert nodes_sql is not None
+        assert {r[0] for r in con.execute(nodes_sql).fetchall()} == {"a:ns:1", "a:ns:2", "a:ns:3", "b:urn:4"}
+        sm_pfx = runner.cluster_predictions(con, scored_table="ed_ms_pfx", threshold_match_weight=0.0, output_table="cl_ms_nopfx", input_tables=["src_a", "src_b"])
+        assert (sm_pfx.total_records, sm_pfx.total_clusters, sm_pfx.singletons) == (4, 2, 1)
+    finally:
+        con.close()
+
+
+def test_normalized_link_mode_helpers_and_detect_multisource(tmp_path: Path) -> None:
+    """Verify _is_explicit_single_dedupe, _extra_known_sources, and incremental._detect_multisource normalize link_mode."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE src_a (unique_id VARCHAR); CREATE TABLE src_b (unique_id VARCHAR);")
+        for mode in ("DEDUPE", " dedupe_only ", None):
+            assert runner._is_explicit_single_dedupe({"link_mode": mode, "sources": [{"name": "a"}]}) is True
+        assert runner._is_explicit_single_dedupe({"link_mode": "LINK", "sources": [{"name": "a"}]}) is False
+
+        assert runner._extra_known_sources(con, {"link_mode": "DEDUPE", "sources": [{"name": "a"}, {"name": "b"}]}) == (["a"], False)
+        assert runner._extra_known_sources(con, {"link_mode": " dedupe_only ", "sources": [{"name": "a"}, {"name": "b"}]}) == (["a"], False)
+        assert runner._extra_known_sources(con, {"sources": [{"name": "a"}, {"name": "b"}]}) == (["a", "b", "delta"], True)
+        assert runner._extra_known_sources(con, {"link_mode": None, "sources": [{"name": "a"}, {"name": "b"}]}) == (["a", "b", "delta"], True)
+        assert runner._extra_known_sources(con, {"link_mode": "LINK", "sources": [{"name": "a"}, {"name": "b"}]}) == (["a", "b", "delta"], True)
+    finally:
+        con.close()
+
+    with ProjectStore(tmp_path / "norm_lm_inc") as st:
+        st.initialize_layout("NormLmInc")
+        ic = st.get_duckdb_cursor()
+        try:
+            ic.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'ns:1'); "
+                "CREATE TABLE clusters_plain (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_plain VALUES ('c1', '1'); "
+                "CREATE TABLE edges_same_row (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR); "
+                "INSERT INTO edges_same_row VALUES ('src_a', '1', 'src_a', '2'), ('src_b', '3', 'src_b', '4');"
+            )
+            st.write_config({**st.read_config(), "link_mode": "DEDUPE", "sources": [{"name": "a"}, {"name": "b"}]})
+            assert incremental._detect_multisource(ic, st, "clusters_plain", "missing_edges") is False
+
+            for ss_mode in ("DEDUPE", " dedupe_only ", None):
+                st.write_config({**st.read_config(), "link_mode": ss_mode, "sources": [{"name": "a"}]})
+                assert incremental._detect_multisource(ic, st, "clusters", "edges_same_row") is False
+
+            st.write_config({**st.read_config(), "link_mode": "LINK", "sources": [{"name": "a"}, {"name": "b"}]})
+            assert incremental._detect_multisource(ic, st, "clusters_plain", "missing_edges") is True
+        finally:
+            ic.close()
+
+
+def test_run_cluster_job_normalizes_link_mode_to_single_best_links(tmp_path: Path) -> None:
+    """Verify run_cluster_job selects single_best_links when cfg['link_mode'] is unnormalized 'LINK'."""
+    with ProjectStore(tmp_path / "link_norm_proj") as st:
+        st.initialize_layout("LinkNormProj")
+        with st.uow() as s:
+            s.add(Job(id="j_link_norm", kind="cluster", status="running"))
+        st.write_config({**st.read_config(), "link_mode": "LINK", "sources": [{"name": "a"}, {"name": "b"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('a1'), ('a2'); "
+                "CREATE TABLE src_b (unique_id VARCHAR); INSERT INTO src_b VALUES ('b1'); "
+                "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('src_a', 'a1', 'src_b', 'b1', 10.0), ('src_a', 'a2', 'src_b', 'b1', 5.0);"
+            )
+        finally:
+            con.close()
+
+        runner.run_cluster_job(JobContext("j_link_norm", "cluster", {"threshold_match_weight": 0.0, "model_version": "v1"}, st, threading.Event()))
+
+        chk = st.get_duckdb_cursor()
+        try:
+            cmap = dict(chk.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert cmap["a:a1"] == cmap["b:b1"]
+            assert cmap["a:a2"] != cmap["a:a1"]
+        finally:
+            chk.close()
+
+
+def test_maybe_cache_edges_above_min_cancellation_and_v_tag_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _maybe_cache_edges_above_min re-raises cancellation/interrupts and isolates custom scored_dir keys from ancestor v* dirs."""
+    with ProjectStore(tmp_path / "cache_iso") as st:
+        st.initialize_layout("CacheIso")
+        con = st.get_duckdb_cursor()
+        try:
+            run_a = tmp_path / "v99" / "run_a" / "scored.parquet"
+            run_b = tmp_path / "v99" / "run_b" / "scored.parquet"
+            run_a.parent.mkdir(parents=True)
+            run_b.parent.mkdir(parents=True)
+            con.execute(f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 3.0 AS match_weight) TO '{run_a.as_posix()}'")
+            con.execute(f"COPY (SELECT '1' AS unique_id_l, '3' AS unique_id_r, 4.0 AS match_weight) TO '{run_b.as_posix()}'")
+            ctx = JobContext("j_iso", "cluster", {"blocking_hash": "bh1", "model_version": "v1"}, st, threading.Event())
+            sql_a = runner._maybe_cache_edges_above_min(con, f"SELECT * FROM read_parquet('{run_a.as_posix()}')", [run_a], 0.0, ctx)
+            sql_b = runner._maybe_cache_edges_above_min(con, f"SELECT * FROM read_parquet('{run_b.as_posix()}')", [run_b], 0.0, ctx)
+            assert con.execute(f"SELECT unique_id_r FROM ({sql_a})").fetchall() == [("2",)]
+            assert con.execute(f"SELECT unique_id_r FROM ({sql_b})").fetchall() == [("3",)]
+            assert not any("v99" in p.name for p in st.cache_dir.glob("edges_*_above_min.parquet"))
+            assert len(list(st.cache_dir.glob("edges_*_v1_above_min.parquet"))) == 2
+
+            std_pq = tmp_path / "v99" / "proj" / "pairs" / "bh_std" / "scored" / "v2" / "part.parquet"
+            std_pq.parent.mkdir(parents=True)
+            con.execute(f"COPY (SELECT '1' AS unique_id_l, '4' AS unique_id_r, 5.0 AS match_weight) TO '{std_pq.as_posix()}'")
+            sql_std = runner._maybe_cache_edges_above_min(con, f"SELECT * FROM read_parquet('{std_pq.as_posix()}')", [std_pq], 0.0, None)
+            assert "edges_bh_std_v2_above_min.parquet" in sql_std
+
+            uncached_pq = tmp_path / "v99" / "uncached" / "part.parquet"
+            uncached_pq.parent.mkdir(parents=True)
+            con.execute(f"COPY (SELECT '1' AS unique_id_l, '5' AS unique_id_r, 5.0 AS match_weight) TO '{uncached_pq.as_posix()}'")
+            for exc_cls, msg in ((JobCancelledException, "cancelled"), (duckdb.InterruptException, "interrupted")):
+                with monkeypatch.context() as mp:
+                    mp.setattr(sqlutil, "copy_parquet_atomic", lambda *_a, _c=exc_cls, _m=msg, **_kw: (_ for _ in ()).throw(_c(_m)))
+                    with pytest.raises(exc_cls, match=msg):
+                        runner._maybe_cache_edges_above_min(con, f"SELECT * FROM read_parquet('{uncached_pq.as_posix()}')", [uncached_pq], 0.0, ctx)
+        finally:
+            con.close()
+
+
+def test_one_to_one_clustering_all_ties_methods() -> None:
+    """Verify cluster_single_best_links_standalone handles drop, lowest_id, highest_weight (even >54), random, and rejects invalid ties_method."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE sbl_n (unique_id INT); INSERT INTO sbl_n VALUES (1), (2), (3), (4); "
+            "CREATE TABLE sbl_eq (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO sbl_eq VALUES (1, 2, 5.0), (1, 3, 5.0); "
+            "CREATE TABLE sbl_sat (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO sbl_sat VALUES (1, 2, 60.0), (1, 3, 70.0), (2, 4, 60.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "sbl_n", "sbl_eq", "out_drop", ties_method="drop")
+        assert len({r[1] for r in con.execute("SELECT unique_id, cluster_id FROM out_drop").fetchall()}) == 4
+
+        splink_cluster.cluster_single_best_links_standalone(con, "sbl_n", "sbl_eq", "out_low", ties_method="lowest_id")
+        low = dict(con.execute("SELECT unique_id, cluster_id FROM out_low").fetchall())
+        assert low[1] == low[2]
+        assert low[3] != low[1]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "sbl_n", "sbl_sat", "out_hw", ties_method="highest_weight")
+        hw = dict(con.execute("SELECT unique_id, cluster_id FROM out_hw").fetchall())
+        assert hw[1] == hw[3]
+        assert hw[2] == hw[4]
+        assert hw[1] != hw[2]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "sbl_n", "sbl_sat", "out_drop_sat", ties_method="drop")
+        ds = dict(con.execute("SELECT unique_id, cluster_id FROM out_drop_sat").fetchall())
+        assert ds[1] == ds[3]
+        assert ds[2] != ds[4]
+
+        con.execute(
+            "CREATE TABLE sbl_nodrop (unique_id INT); INSERT INTO sbl_nodrop VALUES (1), (2), (3); CREATE TABLE sbl_nd_e (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO sbl_nd_e VALUES (1, 2, 60.0), (1, 3, 70.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "sbl_nodrop", "sbl_nd_e", "out_nd", ties_method="drop")
+        nd = dict(con.execute("SELECT unique_id, cluster_id FROM out_nd").fetchall())
+        assert nd[1] == nd[3]
+        assert nd[2] != nd[1]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "sbl_n", "sbl_eq", "out_rnd", ties_method="random")
+        rnd = dict(con.execute("SELECT unique_id, cluster_id FROM out_rnd").fetchall())
+        assert len(set(rnd.values())) == 3
+
+        with pytest.raises(ValueError, match="Unsupported ties_method"):
+            splink_cluster.cluster_single_best_links_standalone(con, "sbl_n", "sbl_eq", "out_bad", ties_method="unknown_mode")
+    finally:
+        con.close()
+
+
+def test_sbl_seed_sensitive_random_and_highest_weight_vs_lowest_id() -> None:
+    """Verify seed-sensitive random SBL tie-breaking, highest_weight b DESC vs lowest_id b ASC, and runner seed forwarding."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE sbl_tie_n (unique_id INT); INSERT INTO sbl_tie_n SELECT range FROM range(1, 11); "
+            "CREATE TABLE sbl_tie_e (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO sbl_tie_e SELECT 1, range, 5.0 FROM range(2, 11);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "sbl_tie_n", "sbl_tie_e", "out_low", ties_method="lowest_id")
+        splink_cluster.cluster_single_best_links_standalone(con, "sbl_tie_n", "sbl_tie_e", "out_hw", ties_method="highest_weight")
+        low_map = dict(con.execute("SELECT unique_id, cluster_id FROM out_low").fetchall())
+        hw_map = dict(con.execute("SELECT unique_id, cluster_id FROM out_hw").fetchall())
+        assert [u for u, c in low_map.items() if c == low_map[1] and u != 1] == [2]
+        assert [u for u, c in hw_map.items() if c == hw_map[1] and u != 1] == [10]
+
+        partners_by_seed: dict[int, int] = {}
+        for s in (1, 2, 7, 42):
+            splink_cluster.cluster_single_best_links_standalone(con, "sbl_tie_n", "sbl_tie_e", f"out_r_{s}", ties_method="random", seed=s)
+            rmap = dict(con.execute(f"SELECT unique_id, cluster_id FROM out_r_{s}").fetchall())
+            partners_by_seed[s] = next(u for u, c in rmap.items() if c == rmap[1] and u != 1)
+        assert len(set(partners_by_seed.values())) >= 2
+
+        splink_cluster.cluster_single_best_links_standalone(con, "sbl_tie_n", "sbl_tie_e", "out_r_42_b", ties_method="random", seed=42)
+        rmap_b = dict(con.execute("SELECT unique_id, cluster_id FROM out_r_42_b").fetchall())
+        assert next(u for u, c in rmap_b.items() if c == rmap_b[1] and u != 1) == partners_by_seed[42]
+
+        runner.cluster_predictions(con, scored_table="sbl_tie_e", threshold_match_weight=0.0, output_table="out_run_s", single_best_links=True, input_tables=["sbl_tie_n"], ties_method="random", cfg={"seed": 7})
+        run_map = dict(con.execute("SELECT unique_id, cluster_id FROM out_run_s").fetchall())
+        assert next(u for u, c in run_map.items() if c == run_map[1] and u != 1) == partners_by_seed[7]
+    finally:
+        con.close()

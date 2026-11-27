@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <title>Splink Clerical Labelling Tool (FUSE Offline Bundle)</title>
+    <meta name="description" content="FUSE offline clerical labelling tool (NFR-S1, G-02, G-13, S-03)" />
+    <style>
+        :root {
+            --fuse-bg: #F8FAFC;
+            --fuse-surface: #FFFFFF;
+            --fuse-border: #E2E8F0;
+            --fuse-text: #0F172A;
+            --fuse-match: #1D4ED8;
+            --fuse-non-match: #C2410C;
+            --fuse-unsure: #64748B;
+            font-family: "Inter", system-ui, -apple-system, sans-serif;
+            color: var(--fuse-text);
+            background: var(--fuse-bg);
+        }
+        code, pre, td {
+            font-family: "JetBrains Mono", monospace;
+            font-variant-numeric: tabular-nums;
+        }
+    </style>
+</head>
+
+<body>
+    <script>@@{stdlib}</script>
+    <script>@@{d3}</script>
+
+    <script>
+        const lib = new window.observablehq.Library();
+        width = lib.width();
+        html = lib.html();
+        Generators = lib.Generators;
+        DOM = lib.DOM;
+    </script>
+
+    <div id="observablehq-styles"></div>
+    <div id="outer_container">
+        <h1>Splink Clerical Labelling Tool</h1>
+        <div id="observablehq-beta_header"></div>
+        <div id="observablehq-blurb"></div>
+        <div id="observablehq-checkboxes"></div>
+        @@{prediction_control}
+        <div id="observablehq-existing_labels_csv"></div>
+        <div id="observablehq-table-interface"></div>
+        <div id="observablehq-dl"></div>
+        @@{labels_textarea}
+    </div>
+
+    <script>
+        window.FUSE_NONCE = "@@{fuse_nonce}";
+        window.SHOW_SPLINK_PREDICTIONS = @@{show_predictions};
+        window.pairwise_comparison_data_from_splink = @@{pairwise_comparison_data};
+        window.splink_settings_from_splink = @@{splink_settings_data};
+    </script>
+
+    <script>@@{slt}</script>
+
+    <script type="module">
+        const runtime = new slt.Runtime({});
+        const main = runtime.module(slt.define, name => {
+            if (name === "styles") return new slt.Inspector(document.querySelector("#observablehq-styles"));
+            if (name === "viewof checkboxes") return new slt.Inspector(document.querySelector("#observablehq-checkboxes"));
+            @@{prediction_inspector}
+            if (name === "viewof table_interface") return new slt.Inspector(document.querySelector("#observablehq-table-interface"));
+            if (name === "viewof existing_labels_csv") return new slt.Inspector(document.querySelector("#observablehq-existing_labels_csv"));
+            if (name === "dl") return new slt.Inspector(document.querySelector("#observablehq-dl"));
+            if (name === "blurb") return new slt.Inspector(document.querySelector("#observablehq-blurb"));
+            if (name === "beta_header") return new slt.Inspector(document.querySelector("#observablehq-beta_header"));
+            @@{labels_inspector}
+            if (name === "output_data") {
+                return {
+                    fulfilled(value) {
+                        window.__fuse_output_data = Array.isArray(value) ? value : [];
+                        if (typeof window.postFuseLabels === "function") {
+                            window.postFuseLabels(window.__fuse_output_data);
+                        }
+                    }
+                };
+            }
+        });
+    </script>
+</body>
+
+</html>

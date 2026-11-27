@@ -1,0 +1,307 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { Alert, Badge, Button, Group, Modal, Paper, SimpleGrid, Slider, Stack, Table, Text } from '@mantine/core';
+import { AlertTriangle, GitCommitHorizontal, Sliders } from 'lucide-react';
+import type { ColumnDef } from '@tanstack/react-table';
+import { useQuery } from '@tanstack/react-query';
+import { ApiError } from '@/api/client';
+import type { ClusterDetailResponse } from '@/api/generated/model';
+import { queryKeys } from '@/api/queryKeys';
+import { DataGrid } from '@/components/common/DataGrid';
+import { useEngine } from '@/context/EngineContext';
+import { formatInt, formatProb, formatWeight } from '@/lib/format';
+import { useUIStore } from '@/state/useUIStore';
+
+export interface ClusterMetrics {
+  total_clusters?: number | undefined; singletons?: number | undefined; total_records?: number | undefined;
+  f1?: number | undefined; b3_f1?: number | undefined; truth_col?: string | null | undefined;
+  suspicious_clusters?: Array<Record<string, unknown>> | undefined;
+}
+export interface ClusterSummaryRow extends Record<string, unknown> {
+  cluster_id: string; size: number; density: number; is_oversized_hairball: boolean;
+}
+interface SuspiciousClusterView {
+  clusterId: string;
+  size: number;
+  density: number;
+  reason: string;
+  bridgeEdges: Array<[string, string]>;
+  isOversizedHairball: boolean;
+}
+interface DetailEdgeRow extends Record<string, unknown> {
+  leftNode: string;
+  rightNode: string;
+  matchWeight: number | null;
+  matchProbability: number | null;
+  isBridge: boolean;
+}
+
+const canonBridgeEndpoint = (raw: string): string => {
+  const idx = raw.indexOf(':');
+  if (idx <= 0) return raw.toLowerCase();
+  const src = raw.slice(0, idx).trim().replace(/^(?:src_|norm_)/i, '');
+  return `${src}:${raw.slice(idx + 1)}`.toLowerCase();
+};
+const edgePairKey = (a: string, b: string): string => {
+  const ca = canonBridgeEndpoint(a);
+  const cb = canonBridgeEndpoint(b);
+  return ca <= cb ? `${ca}\0${cb}` : `${cb}\0${ca}`;
+};
+const edgeSideId = (row: Record<string, unknown>, side: 'l' | 'r'): string => {
+  const raw = row[`unique_id_${side}`] ?? row[`join_key_${side}`] ?? row[`id_${side}`];
+  return typeof raw === 'string' || typeof raw === 'number' ? String(raw) : '';
+};
+const formatEdgeNodeId = (id: string, rawSrc: unknown): string => {
+  const src = typeof rawSrc === 'string' ? rawSrc.trim().replace(/^(?:src_|norm_)/i, '') : '';
+  if (!src || !id) return id;
+  return id.toLowerCase().startsWith(`${src.toLowerCase()}:`) ? id : `${src}:${id}`;
+};
+const parseSuspiciousClusters = (rawList: Array<Record<string, unknown>> | undefined): SuspiciousClusterView[] => {
+  if (!Array.isArray(rawList)) return [];
+  const out: SuspiciousClusterView[] = [];
+  for (const item of rawList) {
+    const cid = item.cluster_id;
+    const clusterId = typeof cid === 'string' || typeof cid === 'number' ? String(cid) : '';
+    if (!clusterId) continue;
+    const size = typeof item.size === 'number' && Number.isFinite(item.size) ? item.size : 0;
+    const density = typeof item.density === 'number' && Number.isFinite(item.density) ? item.density : 0;
+    const reason = typeof item.reason === 'string' ? item.reason : '';
+    const rawBridges = Array.isArray(item.bridge_edges) ? item.bridge_edges : [];
+    const bridgeEdges: Array<[string, string]> = [];
+    for (const pair of rawBridges) {
+      if (Array.isArray(pair) && pair.length >= 2 && pair[0] != null && pair[1] != null) {
+        bridgeEdges.push([String(pair[0]), String(pair[1])]);
+      }
+    }
+    out.push({ clusterId, size, density, reason, bridgeEdges, isOversizedHairball: Boolean(item.is_oversized_hairball) || size > 500 });
+  }
+  return out;
+};
+
+export function ClusterExplorer({
+  modelVersion, clusterMetrics,
+}: {
+  modelVersion?: string | undefined; clusterMetrics?: ClusterMetrics | null | undefined;
+}): React.JSX.Element {
+  const { client } = useEngine(), selectedProject = useUIStore((s) => s.selectedProject);
+  const [density, setDensity] = useState(0), [pageIdx, setPageIdx] = useState(0), [selCluster, setSelCluster] = useState<string | null>(null);
+  const mParams = modelVersion ? { model_version: modelVersion } : undefined;
+  useEffect(() => { setSelCluster(null); setPageIdx(0); }, [selectedProject]);
+
+  const { data: clusterListData, error: clErr } = useQuery({
+    queryKey: queryKeys.outputs.clusters(modelVersion, selectedProject),
+    queryFn: async () => (client ? client.get<ClusterSummaryRow[]>('/api/v1/outputs/clusters', mParams) : []),
+    enabled: Boolean(client), retry: false,
+  });
+  const { data: detail, isLoading: detailLoading, error: detailErr } = useQuery({
+    queryKey: [...queryKeys.outputs.all, 'cluster-detail', selectedProject, modelVersion ?? 'active', selCluster],
+    queryFn: async () => (client && selCluster ? client.get<ClusterDetailResponse>(`/api/v1/outputs/clusters/${encodeURIComponent(selCluster)}`, mParams) : null),
+    enabled: Boolean(client && selCluster), retry: false,
+  });
+
+  const clusterList = useMemo(() => (Array.isArray(clusterListData) ? clusterListData : []), [clusterListData]);
+  const error = clErr && !(clErr instanceof ApiError && (clErr.status === 404 || clErr.status === 409)) ? (clErr instanceof Error ? clErr.message : 'Failed to load clusters') : null;
+  const oversizedCount = useMemo(() => clusterList.filter((c) => c.is_oversized_hairball || (c.size ?? 0) > 500).length, [clusterList]);
+  const filtered = useMemo(() => clusterList.filter((c) => (typeof c.density === 'number' && Number.isFinite(c.density) ? c.density : 0) >= density), [clusterList, density]);
+  const suspiciousList = useMemo(() => parseSuspiciousClusters(clusterMetrics?.suspicious_clusters), [clusterMetrics?.suspicious_clusters]);
+  const suspiciousById = useMemo(() => new Map(suspiciousList.map((s) => [s.clusterId, s])), [suspiciousList]);
+  const totalBridgeEdges = useMemo(() => suspiciousList.reduce((acc, s) => acc + s.bridgeEdges.length, 0), [suspiciousList]);
+
+  const total = clusterMetrics?.total_clusters ?? clusterList.length, singletons = clusterMetrics?.singletons ?? 0;
+  const isTruncated = clusterList.length > 0 && total > clusterList.length;
+  const ratio = total > 0 ? `${((singletons / total) * 100).toFixed(1)}%` : '0.0%';
+  const mean = clusterList.length > 0 ? formatProb(clusterList.reduce((a, c) => a + (typeof c.density === 'number' && Number.isFinite(c.density) ? c.density : 0), 0) / clusterList.length) : '0.000';
+
+  const columns = useMemo<ColumnDef<ClusterSummaryRow>[]>(() => [
+    { accessorKey: 'cluster_id', header: 'Cluster ID' },
+    { accessorKey: 'size', header: 'Node count (size)', meta: { isNumeric: true }, cell: (i) => formatInt(Number(i.getValue() ?? 0)) },
+    { accessorKey: 'density', header: 'Edge density', meta: { isNumeric: true }, cell: (i) => formatProb(Number(i.getValue() ?? 0)) },
+    {
+      accessorKey: 'is_oversized_hairball',
+      header: 'Hairball gate (> 500)',
+      cell: (i) => {
+        const isHairball = Boolean(i.getValue()) || (i.row.original.size ?? 0) > 500;
+        const bridges = suspiciousById.get(i.row.original.cluster_id)?.bridgeEdges.length ?? 0;
+        return (
+          <Group gap={4}>
+            {isHairball ? <Badge color="orange" size="xs" data-testid="hairball-warning-badge">Oversized Hairball</Badge> : 'Normal'}
+            {bridges > 0 && <Badge color="teal" size="xs" variant="light">{formatInt(bridges)} Bridge{bridges === 1 ? '' : 's'}</Badge>}
+          </Group>
+        );
+      },
+    },
+  ], [suspiciousById]);
+
+  const detailRecs = useMemo(() => (Array.isArray(detail?.records) ? detail.records : []), [detail]);
+  const detailEdges = useMemo(() => (Array.isArray(detail?.edges) ? detail.edges : []), [detail]);
+  const detailCols = useMemo<ColumnDef<Record<string, unknown>>[]>(() => {
+    const keys = Array.from(new Set(detailRecs.flatMap((r) => Object.keys(r)))).filter((k) => !k.startsWith('__'));
+    return keys.length > 0 ? keys.map((k) => ({ id: k, header: k, accessorFn: (row) => row[k] })) : [{ id: 'unique_id', header: 'unique_id', accessorFn: (row) => row['unique_id'] }];
+  }, [detailRecs]);
+  const selectedSuspicious = selCluster ? suspiciousById.get(selCluster) : undefined;
+  const selectedBridgeKeys = useMemo(() => new Set((selectedSuspicious?.bridgeEdges ?? []).map(([u, v]) => edgePairKey(u, v))), [selectedSuspicious]);
+
+  const edgeRows = useMemo<DetailEdgeRow[]>(
+    () => detailEdges.map((edge) => {
+      const lId = edgeSideId(edge, 'l');
+      const rId = edgeSideId(edge, 'r');
+      const sL = formatEdgeNodeId(lId, edge.source_dataset_l);
+      const sR = formatEdgeNodeId(rId, edge.source_dataset_r);
+      const isBridge = selectedBridgeKeys.has(edgePairKey(lId, rId)) || selectedBridgeKeys.has(edgePairKey(sL, sR));
+      const mw = typeof edge.match_weight === 'number' && Number.isFinite(edge.match_weight) ? edge.match_weight : null;
+      const mp = typeof edge.match_probability === 'number' && Number.isFinite(edge.match_probability) ? edge.match_probability : null;
+      return { leftNode: sL || '—', rightNode: sR || '—', matchWeight: mw, matchProbability: mp, isBridge };
+    }),
+    [detailEdges, selectedBridgeKeys],
+  );
+  const edgeCols = useMemo<ColumnDef<DetailEdgeRow>[]>(() => [
+    { accessorKey: 'leftNode', header: 'Left ID' },
+    { accessorKey: 'rightNode', header: 'Right ID' },
+    { accessorKey: 'matchWeight', header: 'Match weight', meta: { isNumeric: true }, cell: (i) => formatWeight(i.getValue<number | null>()) },
+    { accessorKey: 'matchProbability', header: 'Probability', meta: { isNumeric: true }, cell: (i) => formatProb(i.getValue<number | null>()) },
+    {
+      accessorKey: 'isBridge',
+      header: 'Topology',
+      cell: (i) => (i.getValue<boolean>()
+        ? <Badge color="teal" variant="light" size="xs" data-testid="detail-bridge-edge-badge">Bridge Edge</Badge>
+        : <Text size="xs" c="dimmed">Internal</Text>),
+    },
+  ], []);
+
+  return (
+    <Stack gap="md">
+      {error && <Alert color="orange" icon={<AlertTriangle size={16} />}>Outputs Error: {error}</Alert>}
+      <SimpleGrid cols={{ base: 1, sm: 2, lg: 4 }} spacing="sm">
+        {([
+          ['Total Resolved Clusters', formatInt(total), false, null],
+          ['Singleton Ratio', ratio, false, null],
+          ['Mean Cluster Density', mean, false, isTruncated ? `Top ${formatInt(clusterList.length)} largest clusters` : null],
+          ['Oversized Clusters (> 500 nodes)', formatInt(oversizedCount), oversizedCount > 0, null],
+        ] as const).map(([label, val, badge, sub]) => (
+          <Paper key={label} withBorder p="sm">
+            <Group justify="space-between"><Text size="xs" c="dimmed" fw={600} tt="uppercase">{label}</Text>{badge && <Badge color="orange" size="xs" leftSection={<AlertTriangle size={11} />}>Large</Badge>}</Group>
+            <Text size="xl" fw={700} ff="monospace" className="tabular-nums">{val}</Text>
+            {sub && <Text size="xs" c="dimmed">{sub}</Text>}
+          </Paper>
+        ))}
+      </SimpleGrid>
+      <Paper withBorder p="sm">
+        <Group justify="space-between" mb={4}>
+          <Group gap="xs">
+            <Sliders size={14} aria-hidden="true" />
+            <Text size="xs" fw={600}>Minimum cluster density filter</Text>
+            {isTruncated && <Text size="xs" c="dimmed">(top {formatInt(clusterList.length)} largest clusters)</Text>}
+          </Group>
+          <Text size="xs" fw={700} ff="monospace" className="tabular-nums">{density.toFixed(2)}</Text>
+        </Group>
+        <Slider
+          size="sm"
+          min={0}
+          max={1}
+          step={0.05}
+          value={density}
+          onChange={(val) => { setDensity(val); setPageIdx(0); }}
+          thumbLabel="Minimum cluster density filter"
+          label={(val) => val.toFixed(2)}
+        />
+      </Paper>
+      {suspiciousList.length > 0 && (
+        <Paper withBorder p="sm" data-testid="suspicious-clusters-section">
+          <Group justify="space-between" mb="xs" wrap="wrap" gap="xs">
+            <Group gap="xs"><AlertTriangle size={15} aria-hidden="true" /><Text size="xs" fw={600}>Suspicious clusters &amp; bridge edges</Text></Group>
+            <Group gap="xs">
+              <Badge color="orange" size="xs" variant="light" className="tabular-nums">{formatInt(suspiciousList.length)} Flagged</Badge>
+              {totalBridgeEdges > 0 && <Badge color="teal" size="xs" variant="light" className="tabular-nums" data-testid="total-bridge-edges-badge">{formatInt(totalBridgeEdges)} Bridge Edge{totalBridgeEdges === 1 ? '' : 's'}</Badge>}
+            </Group>
+          </Group>
+          <Table striped highlightOnHover withTableBorder fz="xs">
+            <Table.Thead>
+              <Table.Tr>
+                <Table.Th>Cluster ID</Table.Th>
+                <Table.Th ta="right">Size</Table.Th>
+                <Table.Th ta="right">Density</Table.Th>
+                <Table.Th>Flags &amp; reason</Table.Th>
+                <Table.Th>Bridge edges</Table.Th>
+              </Table.Tr>
+            </Table.Thead>
+            <Table.Tbody>
+              {suspiciousList.map((sc) => (
+                <Table.Tr key={sc.clusterId}>
+                  <Table.Td>
+                    <Button size="compact-xs" variant="subtle" ff="monospace" onClick={() => setSelCluster(sc.clusterId)}>
+                      {sc.clusterId}
+                    </Button>
+                  </Table.Td>
+                  <Table.Td ta="right" ff="monospace" className="tabular-nums">{formatInt(sc.size)}</Table.Td>
+                  <Table.Td ta="right" ff="monospace" className="tabular-nums">{formatProb(sc.density)}</Table.Td>
+                  <Table.Td>
+                    <Group gap={4} wrap="wrap">
+                      {sc.isOversizedHairball && <Badge color="orange" size="xs" variant="light">Hairball</Badge>}
+                      {sc.bridgeEdges.length > 0 && <Badge color="teal" size="xs" variant="light" className="tabular-nums">{formatInt(sc.bridgeEdges.length)} Bridge{sc.bridgeEdges.length === 1 ? '' : 's'}</Badge>}
+                      {sc.reason && <Text size="xs" c="dimmed">{sc.reason}</Text>}
+                    </Group>
+                  </Table.Td>
+                  <Table.Td>
+                    {sc.bridgeEdges.length > 0 ? (
+                      <Group gap={4} wrap="wrap">
+                        {sc.bridgeEdges.slice(0, 5).map(([u, v]) => (
+                          <Badge key={`${u}-${v}`} variant="outline" color="teal" size="xs" ff="monospace">{u} ↔ {v}</Badge>
+                        ))}
+                        {sc.bridgeEdges.length > 5 && <Badge variant="light" color="gray" size="xs" className="tabular-nums">+{formatInt(sc.bridgeEdges.length - 5)} more</Badge>}
+                      </Group>
+                    ) : (
+                      <Text size="xs" c="dimmed">—</Text>
+                    )}
+                  </Table.Td>
+                </Table.Tr>
+              ))}
+            </Table.Tbody>
+          </Table>
+        </Paper>
+      )}
+      <DataGrid data={filtered} columns={columns} pageSize={20} pageIndex={pageIdx} onPageChange={setPageIdx} onRowClick={(r) => setSelCluster(r.cluster_id)} />
+      <Modal opened={selCluster !== null} onClose={() => setSelCluster(null)} title={`Cluster ${selCluster ?? ''} Member Records`} size="xl" closeButtonProps={{ 'aria-label': 'Close cluster member records modal' }}>
+        {detailLoading ? <Text size="xs" c="dimmed" p="md">Loading member records...</Text> : detailErr ? <Alert color="orange" icon={<AlertTriangle size={16} />} role="alert">Failed to load cluster member records: {detailErr instanceof Error ? detailErr.message : String(detailErr)}</Alert> : (
+          <Stack gap="md">
+            {(Boolean(detail?.records_truncated) || Boolean(detail?.edges_truncated)) && (
+              <Alert color="orange" variant="light" icon={<AlertTriangle size={16} aria-hidden="true" />} role="status" data-testid="cluster-truncation-alert">
+                <Text size="xs" fw={600}>
+                  Large cluster preview truncated:
+                  {detail?.records_truncated ? ` showing ${formatInt(detailRecs.length)} of ${formatInt(detail.total_records ?? detailRecs.length)} total records` : ''}
+                  {detail?.records_truncated && detail?.edges_truncated ? ';' : ''}
+                  {detail?.edges_truncated ? ` showing ${formatInt(detailEdges.length)} of ${formatInt(detail.total_edges ?? detailEdges.length)} total edges` : ''}.
+                </Text>
+              </Alert>
+            )}
+            {selectedSuspicious && (selectedSuspicious.reason || selectedSuspicious.bridgeEdges.length > 0) && (
+              <Paper withBorder p="xs" data-testid="cluster-detail-suspicious-banner">
+                <Group justify="space-between" wrap="wrap" gap="xs">
+                  <Group gap="xs">
+                    <GitCommitHorizontal size={14} aria-hidden="true" />
+                    <Text size="xs" fw={600}>{selectedSuspicious.reason || 'Suspicious cluster'}</Text>
+                  </Group>
+                  {selectedSuspicious.bridgeEdges.length > 0 && (
+                    <Group gap={4} wrap="wrap">
+                      {selectedSuspicious.bridgeEdges.slice(0, 5).map(([u, v]) => (
+                        <Badge key={`${u}-${v}`} variant="light" color="teal" size="xs" ff="monospace">{u} ↔ {v}</Badge>
+                      ))}
+                    </Group>
+                  )}
+                </Group>
+              </Paper>
+            )}
+            <DataGrid data={detailRecs} columns={detailCols} pageSize={10} />
+            {edgeRows.length > 0 && (
+              <Stack gap="xs" data-testid="cluster-detail-edges-section">
+                <Group justify="space-between">
+                  <Text size="xs" fw={600}>Intra-cluster edges</Text>
+                  <Badge size="xs" variant="light" className="tabular-nums">{formatInt(edgeRows.length)} Edge{edgeRows.length === 1 ? '' : 's'}</Badge>
+                </Group>
+                <DataGrid data={edgeRows} columns={edgeCols} pageSize={500} />
+              </Stack>
+            )}
+          </Stack>
+        )}
+      </Modal>
+    </Stack>
+  );
+}

@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cite FUSE &amp; Supply-Chain Verification — FUSE Research Portal</title>
+  <meta name="description" content="Multi-format academic citations (BibTeX, APA 7th, IEEE, ACM, MLA, CITATION.cff), GitHub OIDC SLSA build provenance, CycloneDX v1.6 SBOM verification, and open-science licensing for FUSE v0.1.0.">
+  <meta name="author" content="Reijel C. Agub">
+  <link rel="preload" href="assets/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="assets/styles.css">
+  <style>
+    #citation-studio .cite-actions-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 0.75rem;
+    }
+    #citation-studio .cite-btn-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+    #citation-studio .cite-meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 0.625rem;
+      margin-top: 0.875rem;
+    }
+    #citation-studio .cite-meta-cell {
+      border: 1px solid var(--border, #e2e8f0);
+      border-radius: 8px;
+      padding: 0.6rem 0.75rem;
+      background: var(--card, #ffffff);
+      font-size: 0.8125rem;
+    }
+    html[data-theme="dark"] #citation-studio .cite-meta-cell {
+      border-color: var(--border, #1f2937);
+      background: var(--card, #111827);
+    }
+    #citation-studio .cite-meta-key {
+      display: block;
+      font-size: 0.72rem;
+      color: var(--muted-foreground, #475569);
+      margin-bottom: 0.15rem;
+    }
+    html[data-theme="dark"] #citation-studio .cite-meta-key {
+      color: var(--muted-foreground, #9ca3af);
+    }
+    .references-list {
+      padding-left: 1.25rem;
+      line-height: 1.65;
+    }
+    .references-list li {
+      margin-bottom: 0.75rem;
+    }
+    .chapter-pager {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 1rem;
+      margin-top: 2.5rem;
+      padding-top: 1.5rem;
+      border-top: 1px solid var(--border, #e2e8f0);
+    }
+    html[data-theme="dark"] .chapter-pager {
+      border-top-color: var(--border, #1f2937);
+    }
+    .chapter-pager a {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      min-height: 36px;
+      padding: 0.5rem 0.875rem;
+      border: 1px solid var(--border, #cbd5e1);
+      border-radius: 6px;
+      text-decoration: none;
+      color: var(--foreground, #0f172a);
+      font-size: 0.875rem;
+      font-weight: 500;
+    }
+    html[data-theme="dark"] .chapter-pager a {
+      border-color: var(--border, #334155);
+      color: var(--foreground, #e5e7eb);
+    }
+  </style>
+  <script type="module" src="assets/site.js"></script>
+  <script type="module" src="assets/deep-labs.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="site-brand" href="index.html">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+          <path d="M12 4.2A7.8 7.8 0 0 1 19.13 15.17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          <path d="M12 19.8A7.8 7.8 0 0 1 4.87 8.83" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          <circle cx="12" cy="12" r="3.2" fill="currentColor" />
+        </svg>
+        <span>FUSE</span>
+        <span class="version-pill">v0.1.0</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Research portal navigation">
+        <a href="index.html">Paper &amp; Architecture</a>
+        <a href="methodology.html">Statistical Methodology</a>
+        <a href="systems.html">Out-of-Core Systems &amp; B³</a>
+        <a href="benchmarks.html">Benchmark Suite</a>
+        <a href="cite.html" aria-current="page">Cite &amp; Supply Chain</a>
+      </nav>
+
+      <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Toggle color theme">Theme</button>
+      <a class="repo-link" href="https://github.com/KingSSIBAL/FUSE">GitHub</a>
+    </div>
+  </header>
+
+  <main id="main-content" class="paper-shell">
+    <aside class="toc-rail" aria-label="On this page">
+      <h2>On this page</h2>
+      <ul>
+        <li><a href="#citation-studio-section">Multi-format citation studio</a></li>
+        <li><a href="#supply-chain-verification">SLSA &amp; checksum verification</a></li>
+        <li><a href="#sbom-and-pins">CycloneDX v1.6 SBOM &amp; pins</a></li>
+        <li><a href="#license-and-open-science">Open-science licensing &amp; stack</a></li>
+        <li><a href="#scholarly-acknowledgments">References &amp; acknowledgments</a></li>
+      </ul>
+    </aside>
+
+    <article class="paper-article">
+      <header class="paper-header">
+        <h1 class="paper-title">Software citation, cryptographic supply-chain verification, and open science</h1>
+        <p class="paper-subtitle">Version-pinned bibliographic exports, Sigstore OIDC SLSA build provenance, CycloneDX v1.6 bill-of-materials auditing, and offline SHA-256 artifact digests for FUSE v0.1.0.</p>
+        <div class="author-byline">
+          <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Release <code>v0.1.0</code> (2026) · <code>GPL-3.0-or-later</code>
+        </div>
+        <div class="meta-strip">
+          <span class="meta-pill"><code>CITATION.cff</code> 1.2.0</span>
+          <span class="meta-pill">SLSA v1.0 OIDC Provenance</span>
+          <span class="meta-pill">CycloneDX v1.6 SBOM</span>
+          <span class="meta-pill">PSF Authenticode Verified</span>
+          <span class="meta-pill">Zero Runtime Telemetry</span>
+        </div>
+      </header>
+
+      <div class="abstract-box">
+        <p><strong>Chapter abstract.</strong> Research software handling sensitive demographic, clinical, or financial records carries dual scholarly obligations: empirical studies must cite the exact software version and mathematical configuration used to produce linked cohorts, and institutional security teams must verify that the executable archive running on air-gapped workstations was built cleanly from audited source code without tampered dependencies. This chapter provides an interactive multi-format citation studio alongside step-by-step cryptographic verification commands for FUSE's portable Windows x64 release artifacts.</p>
+      </div>
+
+      <section id="citation-studio-section" class="section-block">
+        <h2>Interactive multi-format citation studio</h2>
+        <p>If you use FUSE, its active-learning oracle simulation, or its out-of-core Extended B-Cubed implementation in academic, public-policy, or industrial research, please cite the software release below. Select your venue's reference style to copy or download machine-readable metadata.</p>
+
+        <div class="interactive-lab" id="citation-studio">
+          <div class="cite-actions-row">
+            <div class="tab-strip" role="tablist" aria-label="Citation style formats">
+              <button type="button" class="tab-btn" role="tab" id="tab-bibtex" aria-selected="true" aria-controls="citation-panel" data-cite-format="bibtex">BibTeX</button>
+              <button type="button" class="tab-btn" role="tab" id="tab-apa" aria-selected="false" aria-controls="citation-panel" tabindex="-1" data-cite-format="apa">APA 7th</button>
+              <button type="button" class="tab-btn" role="tab" id="tab-ieee" aria-selected="false" aria-controls="citation-panel" tabindex="-1" data-cite-format="ieee">IEEE</button>
+              <button type="button" class="tab-btn" role="tab" id="tab-acm" aria-selected="false" aria-controls="citation-panel" tabindex="-1" data-cite-format="acm">ACM</button>
+              <button type="button" class="tab-btn" role="tab" id="tab-mla" aria-selected="false" aria-controls="citation-panel" tabindex="-1" data-cite-format="mla">MLA 9th</button>
+              <button type="button" class="tab-btn" role="tab" id="tab-cff" aria-selected="false" aria-controls="citation-panel" tabindex="-1" data-cite-format="cff">CITATION.cff</button>
+            </div>
+
+            <div class="cite-btn-group">
+              <button type="button" class="copy-btn" data-copy-target="#citation-output">Copy citation</button>
+              <button type="button" class="download-btn" data-download-target="#bibtex-download-source" data-download-name="fuse-2026.bib">Download .bib</button>
+              <button type="button" class="download-btn" data-download-target="#cff-download-source" data-download-name="CITATION.cff">Download CITATION.cff</button>
+            </div>
+          </div>
+
+          <div class="code-panel" id="citation-panel" role="tabpanel" aria-labelledby="tab-bibtex">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.45rem;">
+              <span id="citation-format-label"><strong>BibTeX</strong> · <code>@software{agub2026fuse}</code></span>
+              <span class="badge-outline">UTF-8</span>
+            </div>
+            <pre><code id="citation-output">@software{agub2026fuse,
+  author  = {Agub, Reijel C.},
+  title   = {{FUSE: Offline Desktop Entity-Resolution Workbench}},
+  version = {0.1.0},
+  year    = {2026},
+  license = {GPL-3.0-or-later},
+  url     = {https://github.com/KingSSIBAL/FUSE},
+  note    = {Research portal: https://kingssibal.github.io/FUSE/}
+}</code></pre>
+          </div>
+
+          <pre id="bibtex-download-source" hidden>@software{agub2026fuse,
+  author  = {Agub, Reijel C.},
+  title   = {{FUSE: Offline Desktop Entity-Resolution Workbench}},
+  version = {0.1.0},
+  year    = {2026},
+  license = {GPL-3.0-or-later},
+  url     = {https://github.com/KingSSIBAL/FUSE},
+  note    = {Research portal: https://kingssibal.github.io/FUSE/}
+}
+</pre>
+          <pre id="cff-download-source" hidden>cff-version: 1.2.0
+title: "FUSE: Offline Desktop Entity-Resolution Workbench"
+message: "If you use FUSE in your research or record-linkage workflows, please cite it using the metadata from this file."
+type: software
+authors:
+  - family-names: "Agub"
+    given-names: "Reijel C."
+    alias: "KingSSIBAL"
+version: "0.1.0"
+date-released: "2026-11-27"
+license: "GPL-3.0-or-later"
+repository-code: "https://github.com/KingSSIBAL/FUSE"
+url: "https://kingssibal.github.io/FUSE/"
+abstract: "An offline Windows x64 desktop workbench for probabilistic entity resolution, out-of-core graph clustering, and human-in-the-loop active-learning clerical review built on Tauri 2, FastAPI, Splink 5.0.0, and DuckDB 1.5.6."
+keywords:
+  - "entity resolution"
+  - "record linkage"
+  - "deduplication"
+  - "fellegi-sunter"
+  - "active learning"
+  - "splink"
+  - "duckdb"
+  - "b-cubed"
+  - "offline desktop"
+</pre>
+
+          <div class="cite-meta-grid">
+            <div class="cite-meta-cell">
+              <span class="cite-meta-key">Creator &amp; lead engineer</span>
+              <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>)
+            </div>
+            <div class="cite-meta-cell">
+              <span class="cite-meta-key">Release version &amp; year</span>
+              <code>v0.1.0</code> · <code>2026</code>
+            </div>
+            <div class="cite-meta-cell">
+              <span class="cite-meta-key">SPDX license expression</span>
+              <code>GPL-3.0-or-later</code>
+            </div>
+            <div class="cite-meta-cell">
+              <span class="cite-meta-key">Source &amp; research portal</span>
+              <a href="https://github.com/KingSSIBAL/FUSE">GitHub</a> · <a href="index.html">Portal</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="supply-chain-verification" class="section-block">
+        <h2>Step-by-step artifact and SLSA build provenance verification</h2>
+        <p>Every tagged FUSE release (<code>.github/workflows/release.yml</code>) builds on an isolated Windows x64 runner with build-cache poisoning vectors disabled (<code>enable-cache: false</code>, <code>persist-credentials: false</code>, SHA-pinned GitHub Actions audited by <code>zizmor</code> and <code>actionlint</code>) and publishes three artifacts: <code>FUSE-win-x64.zip</code>, <code>FUSE-win-x64.zip.sha256</code>, and <code>sbom.cdx.json</code>. Institutional auditors can verify artifact integrity prior to air-gapped transfer in three steps:</p>
+
+        <h3>1. Verify SHA-256 archive checksum on Windows PowerShell</h3>
+        <div class="code-panel">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;margin-bottom:0.5rem;">
+            <span>PowerShell SHA-256 digest check (<code>Get-FileHash</code>)</span>
+            <button type="button" class="copy-btn" data-copy-target="#code-verify-sha">Copy PowerShell</button>
+          </div>
+          <pre><code id="code-verify-sha">$expected = (Get-Content .\FUSE-win-x64.zip.sha256).Split()[0].ToLower()
+$actual   = (Get-FileHash -Path .\FUSE-win-x64.zip -Algorithm SHA256).Hash.ToLower()
+if ($actual -ne $expected) {
+    throw "SHA-256 digest mismatch! Expected $expected, got $actual"
+}
+"OK: FUSE-win-x64.zip matches $actual"</code></pre>
+        </div>
+
+        <h3>2. Verify GitHub OIDC SLSA build provenance &amp; CycloneDX SBOM attestations</h3>
+        <p>Release builds mint short-lived Sigstore OIDC certificates via <code>actions/attest-build-provenance</code> and <code>actions/attest-sbom</code>, binding the exact SHA-256 digest of <code>FUSE-win-x64.zip</code> to the immutable commit SHA and workflow definition in <code>KingSSIBAL/FUSE</code>:</p>
+
+        <div class="code-panel">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;margin-bottom:0.5rem;">
+            <span>GitHub CLI cryptographic attestation verification</span>
+            <button type="button" class="copy-btn" data-copy-target="#code-verify-slsa">Copy CLI</button>
+          </div>
+          <pre><code id="code-verify-slsa"># Verify SLSA v1.0 build provenance against Sigstore transparency log
+gh attestation verify .\FUSE-win-x64.zip --owner KingSSIBAL
+
+# Verify attested CycloneDX v1.6 Software Bill of Materials predicate
+gh attestation verify .\FUSE-win-x64.zip --owner KingSSIBAL --predicate-type https://cyclonedx.org/bom</code></pre>
+        </div>
+
+        <h3>3. Verify embedded Python Authenticode signatures offline</h3>
+        <p><code>tools/build_portable.ps1</code> validates both the SHA-256 archive hash and Microsoft Authenticode digital signatures from the Python Software Foundation on <code>python.exe</code> and <code>python312.dll</code> before packaging:</p>
+
+        <div class="code-panel">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;margin-bottom:0.5rem;">
+            <span>Offline PSF Authenticode signature inspection</span>
+            <button type="button" class="copy-btn" data-copy-target="#code-verify-authenticode">Copy PowerShell</button>
+          </div>
+          <pre><code id="code-verify-authenticode">Expand-Archive -Path .\FUSE-win-x64.zip -DestinationPath .\FUSE-verified -Force
+Get-AuthenticodeSignature .\FUSE-verified\FUSE\python\python.exe, .\FUSE-verified\FUSE\python\python312.dll |
+    Format-Table Path, Status, SignerCertificate -AutoSize</code></pre>
+        </div>
+      </section>
+
+      <section id="sbom-and-pins" class="section-block">
+        <h2>CycloneDX v1.6 SBOM and offline digest pinning</h2>
+        <p>Unlike post-hoc filesystem scanners that miss statically linked Rust crates or vendored frontend bundles, <code>tools/generate_sbom.py</code> synthesizes a lockfile-exact CycloneDX v1.6 bill of materials (<code>sbom.cdx.json</code>) across all four dependency ecosystems—<code>tools/pins.toml</code> binary/data pins, <code>engine/uv.lock</code> (<code>cp312-win_amd64</code> wheels), <code>Cargo.lock</code> (<code>x86_64-pc-windows-msvc</code> runtime graph), and <code>pnpm-lock.yaml</code> (decoded SHA-512 integrity hashes)—validated against <code>JsonStrictValidator(SchemaVersion.V1_6)</code> and an explicit SPDX license allowlist.</p>
+
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Pinned offline artifacts and SHA-256 digest prefixes">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Pinned offline artifact (<code>tools/pins.toml</code>)</th>
+                <th>Version / Format</th>
+                <th>SHA-256 digest prefix</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>python-3.12.8-embed-amd64.zip</code></td>
+                <td>Python 3.12.8 (PSF-2.0)</td>
+                <td><code>8d3f33be9eb810f23c102f08...</code></td>
+              </tr>
+              <tr>
+                <td><code>resources/duckdb_extensions/v1.5.6/windows_amd64/splink_udfs.duckdb_extension</code></td>
+                <td>DuckDB 1.5.6 (MIT)</td>
+                <td><code>7d844372e47ac611176440f6...</code></td>
+              </tr>
+              <tr>
+                <td><code>resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension</code></td>
+                <td>DuckDB 1.5.6 (MIT)</td>
+                <td><code>c22ea1d85cf50654772e3b0b...</code></td>
+              </tr>
+              <tr>
+                <td><code>resources/labelling_tool/slt.js</code> (+ <code>d3.js</code>, <code>stdlib.js</code>, <code>template.html</code>)</td>
+                <td>Splink 5.0.0 offline bundle</td>
+                <td><code>592793e72ec7243c23075ef1...</code></td>
+              </tr>
+              <tr>
+                <td><code>resources/datasets/*.parquet</code> (8 benchmark files)</td>
+                <td>ZSTD L3 · RG 122,880</td>
+                <td><code>20531589df00...</code> – <code>9aba51acf352...</code></td>
+              </tr>
+              <tr>
+                <td><code>resources/libraries/seed/*.csv</code> (3 curated domain seed tables)</td>
+                <td>Canonical LF UTF-8 CSV</td>
+                <td><code>1b40a2ba52eb...</code> – <code>9781c827ddb8...</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="license-and-open-science" class="section-block">
+        <h2>Open-science licensing and third-party runtime inventory</h2>
+        <p>FUSE is free and open-source software distributed under the <strong>GNU General Public License v3.0 or later (<code>GPL-3.0-or-later</code>)</strong>. Every exported cluster table or pairwise link file writes a companion <code>&lt;destination&gt;.lineage.json</code> manifest recording input table fingerprints, active model version, threshold weight, blocking hash, deterministic seed, and clerical label-set counts so published cohorts remain auditable years later.</p>
+
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Third-party runtime dependencies and SPDX licenses">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Component</th>
+                <th>Pinned version</th>
+                <th>SPDX license</th>
+                <th>Role in FUSE</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>FUSE Workbench &amp; Engine</strong></td><td><code>0.1.0</code></td><td><code>GPL-3.0-or-later</code></td><td>Desktop supervisor, FastAPI engine, active-learning &amp; clustering pipeline</td></tr>
+              <tr><td><strong>Splink</strong></td><td><code>5.0.0</code></td><td><code>MIT</code></td><td>Fellegi-Sunter EM compiler, SQL blocking/scoring primitives, Vega-Lite diagnostics</td></tr>
+              <tr><td><strong>DuckDB + <code>splink_udfs</code> &amp; <code>excel</code></strong></td><td><code>1.5.6</code></td><td><code>MIT</code></td><td>Out-of-core columnar SQL execution, phonetic C++ UDFs, streaming <code>.xlsx</code> I/O</td></tr>
+              <tr><td><strong><code>python-igraph</code></strong></td><td>Pinned via <code>uv.lock</code></td><td><code>GPL-2.0-or-later</code></td><td>Tarjan bridge-edge detection &amp; graph topology metrics on ≤ 500-node clusters</td></tr>
+              <tr><td><strong>Apache Arrow (<code>pyarrow</code>)</strong></td><td><code>≥ 17.0.0</code></td><td><code>Apache-2.0</code></td><td>Zero-copy DuckDB-to-JSON grid paging, SQLite label registration, ZSTD Parquet partitioning</td></tr>
+              <tr><td><strong>SQLGlot</strong></td><td><code>≥ 25.0.0</code></td><td><code>MIT</code></td><td>DuckDB AST identifier quoting, blocking equi-join validation, top-level <code>OR</code> splitting</td></tr>
+              <tr><td><strong>FastAPI / Pydantic v2 / SQLAlchemy 2.0</strong></td><td>Pinned via <code>uv.lock</code></td><td><code>MIT</code></td><td>Strict OpenAPI 3.1 contract, RFC 9457 errors, 6-pragma WAL SQLite state persistence</td></tr>
+              <tr><td><strong>Tauri 2 &amp; <code>win32job</code></strong></td><td><code>2.x</code></td><td><code>Apache-2.0 OR MIT</code></td><td><code>#![forbid(unsafe_code)]</code> Win32 Job Object supervisor, CSP L3, single-instance shell</td></tr>
+              <tr><td><strong>React 18 / Mantine v7 / TanStack</strong></td><td>Pinned via <code>pnpm-lock.yaml</code></td><td><code>MIT</code></td><td>Accessible WCAG 2.2 AA UI, virtualized 10k-row grids, 4 Hz Zustand progress store</td></tr>
+              <tr><td><strong>Vega-Lite / Vega-Embed / D3.js</strong></td><td>Pinned via <code>pnpm-lock.yaml</code></td><td><code>BSD-3-Clause / ISC</code></td><td>Color-blind-safe match-weight waterfalls, threshold curves, vendored <code>slt.js</code></td></tr>
+              <tr><td><strong>Inter &amp; JetBrains Mono Variable</strong></td><td><code>@fontsource-variable</code></td><td><code>OFL-1.1</code></td><td>Self-hosted offline WOFF2 variable typography with tabular numerals</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="scholarly-acknowledgments" class="section-block">
+        <h2>Foundational literature and open-source acknowledgments</h2>
+        <p>FUSE builds directly upon six decades of statistical record-linkage theory, extrinsic clustering evaluation research, and open-source analytical systems:</p>
+        <ol class="references-list">
+          <li><strong>Fellegi, I. P., &amp; Sunter, A. B. (1969).</strong> A theory for record linkage. <em>Journal of the American Statistical Association</em>, 64(328), 1183–1210.</li>
+          <li><strong>Winkler, W. E. (1990).</strong> String comparator metrics and enhanced decision rules in the Fellegi-Sunter model of record linkage. <em>Proceedings of the Section on Survey Research Methods, American Statistical Association</em>, 354–359.</li>
+          <li><strong>Amigó, E., Gonzalo, J., Artiles, J., &amp; Verdejo, F. (2009).</strong> A comparison of extrinsic clustering evaluation metrics based on formal constraints. <em>Information Retrieval</em>, 12(4), 461–486.</li>
+          <li><strong>Linacre, R., Lindsay, S., Manassis, T., Slade, Z., Hepworth, T., Kennedy, R., &amp; Bond, A. (2022–2026).</strong> <em>Splink: Fast probabilistic record linkage at scale (Version 5.0.0)</em>. UK Ministry of Justice Analytical Services.</li>
+          <li><strong>Raasveldt, M., &amp; Mühleisen, H. (2019).</strong> DuckDB: An embeddable analytical database. <em>Proceedings of the 2019 International Conference on Management of Data (SIGMOD)</em>, 1981–1984.</li>
+          <li><strong>Christen, P. (2012).</strong> <em>Data matching: Concepts and techniques for record linkage, entity resolution, and duplicate detection</em>. Springer.</li>
+          <li><strong>Csárdi, G., &amp; Nepusz, T. (2006).</strong> The igraph software package for complex network research. <em>InterJournal, Complex Systems</em>, 1695.</li>
+        </ol>
+      </section>
+
+      <nav class="chapter-pager" aria-label="Chapter pagination">
+        <a href="benchmarks.html">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>
+          <span>Previous: Benchmark Suite &amp; Protocol</span>
+        </a>
+        <a href="index.html">
+          <span>Return to Paper &amp; Architecture</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+        </a>
+      </nav>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <p><strong>FUSE v0.1.0</strong> · Offline Desktop Entity-Resolution Workbench · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
+      <p><a href="index.html">Paper &amp; Architecture</a> · <a href="methodology.html">Statistical Methodology</a> · <a href="systems.html">Out-of-Core Systems &amp; B³</a> · <a href="benchmarks.html">Benchmark Suite</a> · <a href="cite.html">Cite &amp; Supply Chain</a> · <a href="https://github.com/KingSSIBAL/FUSE">GitHub Repository</a></p>
+    </div>
+  </footer>
+</body>
+</html>

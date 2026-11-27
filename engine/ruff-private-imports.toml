@@ -1,0 +1,36 @@
+# Ratchet gate: tests must not import private (`_`-prefixed) names from fused_engine,
+# in particular `fused_engine.api.routers.*._*` router helpers (Wave 1 split, #24/#29).
+# Run via `just py-lint`: `ruff check tests --config ruff-private-imports.toml`.
+# PLC2701 is a preview rule; `explicit-preview-rules` keeps every other rule on stable
+# behaviour, and `select` limits this pass to PLC2701 only (ruff is pinned by uv.lock).
+# Legacy files below still import non-router feature-module privates and are grandfathered;
+# delete an entry once its file is clean. Never add new entries.
+extend = "pyproject.toml"
+
+[lint]
+preview = true
+explicit-preview-rules = true
+select = ["PLC2701"]
+
+[lint.per-file-ignores]
+"tests/integration/test_accuracy_baselines.py" = ["PLC2701"]
+"tests/integration/test_incremental_export.py" = ["PLC2701"]
+"tests/integration/test_reopen_recovery.py" = ["PLC2701"]
+"tests/integration/test_training_review_flow.py" = ["PLC2701"]
+"tests/unit/test_cluster_metrics.py" = ["PLC2701"]
+"tests/unit/test_ingest_and_export.py" = ["PLC2701"]
+"tests/unit/test_jobs.py" = ["PLC2701"]
+"tests/unit/test_jobs_lifecycle.py" = ["PLC2701"]
+"tests/unit/test_jobs_recovery.py" = ["PLC2701"]
+"tests/unit/test_libraries.py" = ["PLC2701"]
+"tests/unit/test_matching_rules.py" = ["PLC2701"]
+"tests/unit/test_normalize.py" = ["PLC2701"]
+"tests/unit/test_observability.py" = ["PLC2701"]
+"tests/unit/test_profile.py" = ["PLC2701"]
+"tests/unit/test_property_invariants.py" = ["PLC2701"]
+"tests/unit/test_review_queue.py" = ["PLC2701"]
+"tests/unit/test_splink_and_hygiene.py" = ["PLC2701"]
+"tests/unit/test_splink_settings.py" = ["PLC2701"]
+"tests/unit/test_splink_slt.py" = ["PLC2701"]
+"tests/unit/test_splink_training.py" = ["PLC2701"]
+"tests/unit/test_storage.py" = ["PLC2701"]

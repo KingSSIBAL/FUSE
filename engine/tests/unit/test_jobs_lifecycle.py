@@ -1,0 +1,466 @@
+"""Unit tests for JobManager lifecycle races, cancellation, store draining, error redaction, and ID reservation."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
+
+import pytest
+
+import fused_engine.jobs.manager as manager_mod
+from fused_engine.cache import cache, get_cache_size
+from fused_engine.errors import FuseProblemError
+from fused_engine.governor import LOW_MEMORY_THRESHOLD_BYTES
+from fused_engine.jobs.events import EngineEvent, EventBus, event_bus
+from fused_engine.jobs.manager import JobManager, _upsert_queued
+from fused_engine.storage.models import Job
+
+if TYPE_CHECKING:
+    from fused_engine.jobs.context import JobContext
+    from fused_engine.storage.store import ProjectStore
+
+
+def test_queued_cancel_race_in_worker_loop(temp_project_store: ProjectStore) -> None:
+    """Verify queued race cancellation in _worker_loop transitions SQLite row to cancelled and emits SSE."""
+    st = temp_project_store
+    jm = JobManager()
+    gate_started = threading.Event()
+    gate_release = threading.Event()
+    cancelled_events: list[str] = []
+    orig_pub = event_bus.publish_sync
+
+    def _spy(et: str, d: dict[str, Any]) -> Any:
+        if et == "job.cancelled" and (jid := d.get("job_id")):
+            cancelled_events.append(str(jid))
+        return orig_pub(et, d)
+
+    def _gate_runner(_c: JobContext) -> None:
+        gate_started.set()
+        gate_release.wait(timeout=5.0)
+
+    try:
+        with patch.object(event_bus, "publish_sync", side_effect=_spy):
+            jm.submit_job(st, "predict", {}, _gate_runner, job_id="j_gate")
+            assert gate_started.wait(timeout=5.0)
+            jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_race")
+            assert jm.signal_cancel_flag("j_race") is True
+            gate_release.set()
+            assert jm.wait_for_job_idle("j_race", timeout=5.0)
+            assert jm.wait_for_job_idle("j_gate", timeout=5.0)
+
+        with st.get_sqlite_session() as s:
+            raced = s.get(Job, "j_race")
+            assert raced is not None
+            assert raced.status == "cancelled"
+        assert "j_race" in cancelled_events
+    finally:
+        gate_release.set()
+        jm.shutdown()
+
+
+def test_cancel_store_jobs_and_shutdown_cancel_sqlite_rows(temp_project_store: ProjectStore) -> None:
+    """Verify cancel_store_jobs and shutdown cancel both active and queued jobs in SQLite."""
+    st = temp_project_store
+    jm = JobManager()
+    s2_started = threading.Event()
+    s2_release = threading.Event()
+    sh_started = threading.Event()
+    sh_release = threading.Event()
+
+    def _hold(ctx: JobContext) -> None:
+        s2_started.set()
+        while not ctx.is_cancelled():
+            s2_release.wait(timeout=0.02)
+
+    def _hold_sh(ctx: JobContext) -> None:
+        sh_started.set()
+        while not ctx.is_cancelled():
+            sh_release.wait(timeout=0.02)
+
+    try:
+        jm.submit_job(st, "predict", {}, _hold, job_id="j_cs_run")
+        assert s2_started.wait(timeout=5.0)
+        jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_cs_q")
+        assert jm.cancel_store_jobs(st, timeout=5.0) is True
+        assert not jm.has_store_jobs(st)
+        with st.get_sqlite_session() as s:
+            cs_run = s.get(Job, "j_cs_run")
+            cs_q = s.get(Job, "j_cs_q")
+            assert cs_run is not None
+            assert cs_q is not None
+            assert cs_run.status == "cancelled"
+            assert cs_q.status == "cancelled"
+
+        jm.submit_job(st, "predict", {}, _hold_sh, job_id="j_sh_run")
+        assert sh_started.wait(timeout=5.0)
+        jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_sh_q")
+        jm.shutdown()
+        sh_release.set()
+        with st.get_sqlite_session() as s:
+            sh_q = s.get(Job, "j_sh_q")
+            sh_run = s.get(Job, "j_sh_run")
+            assert sh_q is not None
+            assert sh_run is not None
+            assert sh_q.status == "cancelled"
+            assert sh_run.status == "cancelled"
+    finally:
+        s2_release.set()
+        sh_release.set()
+        jm.shutdown()
+
+
+def test_eta_cleared_across_terminal_and_resumed_transitions(temp_project_store: ProjectStore) -> None:
+    """Verify eta_s is cleared on _mark_done, _upsert_queued, resume_job, _mark_job_status, and _cancel_in_db."""
+    st = temp_project_store
+    jm = JobManager()
+    done_ev = threading.Event()
+
+    def _eta_done(ctx: JobContext) -> None:
+        ctx.report_progress(1, 2, eta_s=15, commit_db=True)
+        done_ev.set()
+
+    try:
+        jm.submit_job(st, "predict", {}, _eta_done, job_id="j_eta")
+        assert done_ev.wait(timeout=5.0)
+        assert jm.wait_for_job_idle("j_eta", timeout=5.0)
+        with st.get_sqlite_session() as s:
+            j_eta = s.get(Job, "j_eta")
+            assert j_eta is not None
+            assert j_eta.status == "done"
+            assert j_eta.eta_s is None
+            j_eta.status = "failed"
+            j_eta.eta_s = 99
+            s.commit()
+
+        _upsert_queued(st, "j_eta_up", "predict", {})
+        with st.get_sqlite_session() as s:
+            j_up = s.get(Job, "j_eta_up")
+            assert j_up is not None
+            j_up.eta_s = 77
+            s.commit()
+        _upsert_queued(st, "j_eta_up", "predict", {})
+        with st.get_sqlite_session() as s:
+            j_up_after = s.get(Job, "j_eta_up")
+            assert j_up_after is not None
+            assert j_up_after.eta_s is None
+
+        with patch("fused_engine.jobs.manager._resolve_runner", return_value=lambda _c: None), patch.object(jm, "_enqueue", return_value="j_eta"):
+            jm.resume_job(st, "j_eta")
+        with st.get_sqlite_session() as s:
+            j_res = s.get(Job, "j_eta")
+            assert j_res is not None
+            assert j_res.status == "queued"
+            assert j_res.eta_s is None
+
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    Job(id="j_eta_fail", kind="predict", params_json={}, status="running", eta_s=30),
+                    Job(id="j_eta_canc", kind="predict", params_json={}, status="running", eta_s=45),
+                    Job(id="j_eta_qcanc", kind="predict", params_json={}, status="queued", eta_s=60),
+                ]
+            )
+            s.commit()
+        assert jm._mark_job_status(st, "j_eta_fail", "failed", error="boom")
+        assert jm._mark_job_status(st, "j_eta_canc", "cancelled")
+        assert manager_mod._cancel_in_db(st, "j_eta_qcanc") == (True, "predict", 0.0, True)
+        with st.get_sqlite_session() as s:
+            term_jobs = [s.get(Job, jid) for jid in ("j_eta_fail", "j_eta_canc", "j_eta_qcanc")]
+            assert [(r.status, r.eta_s) for r in term_jobs if r is not None] == [("failed", None), ("cancelled", None), ("cancelled", None)]
+    finally:
+        jm.shutdown()
+
+
+def test_backpressure_evicts_non_terminal_before_terminal_and_redacts_job_error(temp_project_store: ProjectStore) -> None:
+    """Verify put_subscriber_event evicts non-terminal job.step before terminal events and failed job errors are redacted."""
+    q: asyncio.Queue[EngineEvent | None] = asyncio.Queue(maxsize=2)
+    EventBus.put_subscriber_event(q, EngineEvent("job.done", {"job_id": "j1"}))
+    EventBus.put_subscriber_event(q, EngineEvent("job.step", {"job_id": "j2"}))
+    EventBus.put_subscriber_event(q, EngineEvent("job.failed", {"job_id": "j2"}))
+    assert [it.event_type for it in (q.get_nowait(), q.get_nowait()) if it] == ["job.done", "job.failed"]
+
+    EventBus.put_subscriber_event(q, EngineEvent("job.done", {"job_id": "j1"}))
+    EventBus.put_subscriber_event(q, EngineEvent("job.cancelled", {"job_id": "j2"}))
+    EventBus.put_subscriber_event(q, EngineEvent("job.failed", {"job_id": "j3"}))
+    assert [it.event_type for it in (q.get_nowait(), q.get_nowait()) if it] == ["job.cancelled", "job.failed"]
+
+    st = temp_project_store
+    jm = JobManager()
+    orig_pub = event_bus.publish_sync
+    failed_events: list[dict[str, Any]] = []
+    cancelled_events: list[dict[str, Any]] = []
+    failed_ev = threading.Event()
+    canc_ev = threading.Event()
+
+    def _spy(et: str, d: dict[str, Any]) -> Any:
+        if et == "job.failed" and d.get("job_id") == "j_fail_pii":
+            failed_events.append(d)
+            failed_ev.set()
+        elif et == "job.cancelled" and d.get("job_id") == "j_canc_pii":
+            cancelled_events.append(d)
+            canc_ev.set()
+        return orig_pub(et, d)
+
+    def _failing_query(ctx: JobContext) -> None:
+        ctx.get_duckdb_cursor().execute("SELECT * FROM missing_tbl_xyz WHERE ssn = '999-88-7777' AND email = 'alice@secret.test' AND auth = 'Bearer super_secret_tok'")
+
+    def _cancel_with_pii_exc(ctx: JobContext) -> None:
+        ctx.cancel_flag.set()
+        raise RuntimeError("SELECT * FROM tbl WHERE ssn = '999-88-7777' AND email = 'alice@secret.test' AND auth = 'Bearer super_secret_tok'")
+
+    try:
+        with patch.object(event_bus, "publish_sync", side_effect=_spy):
+            jm.submit_job(st, "predict", {}, _failing_query, job_id="j_fail_pii")
+            assert failed_ev.wait(timeout=5.0)
+            jm.submit_job(st, "predict", {}, _cancel_with_pii_exc, job_id="j_canc_pii")
+            assert canc_ev.wait(timeout=5.0)
+            assert jm.wait_for_job_idle("j_fail_pii", timeout=5.0)
+            assert jm.wait_for_job_idle("j_canc_pii", timeout=5.0)
+
+        with st.get_sqlite_session() as s:
+            job = s.get(Job, "j_fail_pii")
+            assert job is not None
+            assert job.status == "failed"
+            assert job.error is not None
+            persisted_err = job.error
+        for text_val in (persisted_err, str(failed_events[0].get("error") or ""), str(failed_events[0].get("message") or ""), str(cancelled_events[0].get("message") or "")):
+            assert "999-88-7777" not in text_val
+            assert "alice@secret.test" not in text_val
+            assert "super_secret_tok" not in text_val
+    finally:
+        jm.shutdown()
+
+
+def test_prestart_cancel_race_emits_job_cancelled_sse(temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify cancel_job racing between prestart check and running transition emits job.cancelled SSE and does not run job."""
+    st = temp_project_store
+    jm = JobManager()
+    in_window = threading.Event()
+    cancel_ev_set = threading.Event()
+    worker_done = threading.Event()
+    seen_events: dict[str, list[dict[str, Any]]] = {"job.cancelled": [], "job.started": []}
+    cancel_results: list[bool] = []
+    executed = False
+    orig_pub = event_bus.publish_sync
+    orig_cancel_in_db = manager_mod._cancel_in_db
+    orig_apply_gov = st.apply_governor_limits
+
+    def _spy_pub(et: str, d: dict[str, Any]) -> Any:
+        if d.get("job_id") == "j_pre_race" and et in seen_events:
+            seen_events[et].append(d)
+        return orig_pub(et, d)
+
+    def _paused_apply_gov() -> None:
+        orig_apply_gov()
+        in_window.set()
+        cancel_ev_set.wait(timeout=5.0)
+
+    def _raced_cancel_in_db(store: ProjectStore, jid: str) -> tuple[bool, str, float, bool]:
+        if jid == "j_pre_race" and threading.current_thread().name != "JobWorker":
+            cancel_ev_set.set()
+            worker_done.wait(timeout=5.0)
+        return orig_cancel_in_db(store, jid)
+
+    def _never_run(_ctx: JobContext) -> None:
+        nonlocal executed
+        executed = True
+
+    try:
+        monkeypatch.setattr(st, "apply_governor_limits", _paused_apply_gov)
+        monkeypatch.setattr(manager_mod, "_cancel_in_db", _raced_cancel_in_db)
+        with patch.object(event_bus, "publish_sync", side_effect=_spy_pub):
+            jm.submit_job(st, "predict", {}, _never_run, job_id="j_pre_race")
+            assert in_window.wait(timeout=5.0)
+            t = threading.Thread(target=lambda: cancel_results.append(jm.cancel_job("j_pre_race")))
+            t.start()
+            assert jm.wait_for_job_idle("j_pre_race", timeout=5.0)
+            worker_done.set()
+            t.join(timeout=5.0)
+
+        assert not executed
+        assert seen_events["job.started"] == []
+        assert len(seen_events["job.cancelled"]) == 1
+        assert cancel_results == [False]
+        with st.get_sqlite_session() as s:
+            j = s.get(Job, "j_pre_race")
+            assert j is not None
+            assert j.status == "cancelled"
+    finally:
+        cancel_ev_set.set()
+        worker_done.set()
+        jm.shutdown()
+
+
+def test_submit_job_id_reservation_race(temp_project_store: ProjectStore) -> None:
+    """Verify ID reservation prevents concurrent submit_job SQLite races."""
+    st = temp_project_store
+    jm = JobManager(active_wait_timeout_s=0.05)
+    in_upsert = threading.Event()
+    release_upsert = threading.Event()
+    orig_upsert = manager_mod._upsert_queued
+    upsert_calls = 0
+
+    def _gated_upsert(store: ProjectStore, jid: str, kind: str, params: dict[str, Any]) -> None:
+        nonlocal upsert_calls
+        upsert_calls += 1
+        orig_upsert(store, jid, kind, params)
+        in_upsert.set()
+        release_upsert.wait(timeout=5.0)
+
+    try:
+        with patch.object(manager_mod, "_upsert_queued", side_effect=_gated_upsert):
+            t_sub = threading.Thread(target=lambda: jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_sub_r"))
+            t_sub.start()
+            assert in_upsert.wait(timeout=5.0)
+            assert jm.is_job_id_free("j_sub_r") is False
+            with pytest.raises(FuseProblemError) as sub_exc:
+                jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_sub_r")
+            assert sub_exc.value.status_code == 409
+            assert sub_exc.value.code == "JOB_ALREADY_ACTIVE"
+            assert upsert_calls == 1
+            release_upsert.set()
+            t_sub.join(timeout=5.0)
+            assert jm.wait_for_job_idle("j_sub_r", timeout=5.0)
+    finally:
+        release_upsert.set()
+        jm.shutdown()
+
+
+def test_resume_job_id_reservation_race_and_active_guard(temp_project_store: ProjectStore) -> None:
+    """Verify ID reservation prevents concurrent resume_job races and blocks resuming active jobs."""
+    st = temp_project_store
+    jm = JobManager(active_wait_timeout_s=0.05)
+    in_resolve = threading.Event()
+    release_resolve = threading.Event()
+    act_started = threading.Event()
+    act_release = threading.Event()
+
+    def _gated_resolve(_kind: str) -> Any:
+        in_resolve.set()
+        release_resolve.wait(timeout=5.0)
+        return lambda _c: None
+
+    def _hold_act(_ctx: JobContext) -> None:
+        act_started.set()
+        act_release.wait(timeout=5.0)
+
+    try:
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_res_r", kind="predict", params_json={}, status="failed"))
+            s.commit()
+
+        with patch.object(manager_mod, "_resolve_runner", side_effect=_gated_resolve):
+            t_res = threading.Thread(target=lambda: jm.resume_job(st, "j_res_r"))
+            t_res.start()
+            assert in_resolve.wait(timeout=5.0)
+            assert jm.is_job_id_free("j_res_r") is False
+            with pytest.raises(FuseProblemError) as res_exc:
+                jm.resume_job(st, "j_res_r")
+            assert res_exc.value.status_code == 409
+            assert res_exc.value.code == "JOB_ALREADY_ACTIVE"
+            release_resolve.set()
+            t_res.join(timeout=5.0)
+            assert jm.wait_for_job_idle("j_res_r", timeout=5.0)
+
+        with pytest.raises(ValueError, match="not found"):
+            jm.resume_job(st, "missing_res_id")
+        assert jm.is_job_id_free("missing_res_id") is True
+
+        jm.submit_job(st, "predict", {}, _hold_act, job_id="j_act_guard")
+        assert act_started.wait(timeout=5.0)
+        with pytest.raises(FuseProblemError) as act_exc:
+            jm.resume_job(st, "j_act_guard")
+        assert act_exc.value.status_code == 409
+        assert act_exc.value.code == "JOB_ALREADY_ACTIVE"
+    finally:
+        release_resolve.set()
+        act_release.set()
+        jm.shutdown()
+
+
+def test_worker_loop_prestart_failure_sse_and_prestart_low_memory(temp_project_store: ProjectStore) -> None:
+    """Verify _worker_loop emits redacted job.failed on pre-run exceptions and invalidates cache on pre-run low memory."""
+    st = temp_project_store
+    jm = JobManager()
+    orig_pub = event_bus.publish_sync
+    done_ev = threading.Event()
+    failed_ev = threading.Event()
+    lowm_events: list[tuple[str, dict[str, Any]]] = []
+    failed_events: list[dict[str, Any]] = []
+    cache_sizes_in_runner: list[int] = []
+
+    @cache(expire=60, namespace="pre_lowm")
+    def _seed_cache_entry(val: str) -> str:
+        return val
+
+    def _spy(et: str, d: dict[str, Any]) -> Any:
+        if d.get("job_id") == "j_pre_lowm":
+            lowm_events.append((et, d))
+            if et == "job.done":
+                done_ev.set()
+        elif et == "job.failed" and d.get("job_id") == "j_pre_boom":
+            failed_events.append(d)
+            failed_ev.set()
+        return orig_pub(et, d)
+
+    try:
+        assert _seed_cache_entry("cached") == "cached"
+        assert get_cache_size() >= 1
+        with patch.object(event_bus, "publish_sync", side_effect=_spy), patch.object(st.governor, "is_low_memory", return_value=True):
+            jm.submit_job(st, "predict", {}, lambda _c: cache_sizes_in_runner.append(get_cache_size()), job_id="j_pre_lowm")
+            assert done_ev.wait(timeout=5.0)
+            assert jm.wait_for_job_idle("j_pre_lowm", timeout=5.0)
+
+        assert cache_sizes_in_runner == [0]
+        assert [et for et, _ in lowm_events] == ["job.queued", "governor.low_memory", "job.started", "job.done"]
+        assert lowm_events[1][1]["threshold_bytes"] == LOW_MEMORY_THRESHOLD_BYTES
+
+        boom = RuntimeError("SELECT * FROM secret_tbl WHERE ssn = '999-88-7777' AND email = 'eve@secret.test'")
+        with patch.object(event_bus, "publish_sync", side_effect=_spy), patch.object(manager_mod, "JobContext", side_effect=boom):
+            jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_pre_boom")
+            assert failed_ev.wait(timeout=5.0)
+            assert jm.wait_for_job_idle("j_pre_boom", timeout=5.0)
+
+        with st.get_sqlite_session() as s:
+            j = s.get(Job, "j_pre_boom")
+            assert j is not None
+            assert j.status == "failed"
+            assert j.error is not None
+            db_err = j.error
+        assert len(failed_events) == 1
+        assert failed_events[0]["kind"] == "predict"
+        for txt in (db_err, str(failed_events[0].get("error", "")), str(failed_events[0].get("message", ""))):
+            assert "Internal worker loop error:" in txt
+            assert "999-88-7777" not in txt
+            assert "eve@secret.test" not in txt
+    finally:
+        jm.shutdown()
+
+
+def test_execute_ctx_invalidates_cache_on_failed_and_cancelled_jobs(temp_project_store: ProjectStore) -> None:
+    """Verify JobManager._execute_ctx invalidates @cache in finally when a job fails or is cancelled."""
+    from fused_engine.jobs.context import JobCancelledException
+
+    st = temp_project_store
+    jm = JobManager()
+
+    @cache(expire=60, namespace="fail_canc_cache")
+    def _cached_val(key: str) -> str:
+        return key
+
+    try:
+        assert _cached_val("before_fail") == "before_fail"
+        assert get_cache_size() >= 1
+        jm.submit_job(st, "predict", {}, lambda _c: (_ for _ in ()).throw(RuntimeError("runner failed")), job_id="j_cache_fail")
+        assert jm.wait_for_job_idle("j_cache_fail", timeout=5.0)
+        assert get_cache_size() == 0
+
+        assert _cached_val("before_cancel") == "before_cancel"
+        assert get_cache_size() >= 1
+        jm.submit_job(st, "predict", {}, lambda _c: (_ for _ in ()).throw(JobCancelledException("runner cancelled")), job_id="j_cache_canc")
+        assert jm.wait_for_job_idle("j_cache_canc", timeout=5.0)
+        assert get_cache_size() == 0
+    finally:
+        jm.shutdown()

@@ -1,0 +1,486 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Benchmark Suite &amp; Evaluation Protocol — FUSE Research Portal</title>
+  <meta name="description" content="Reproducible offline Splink 5 benchmark presets (fake_1000, febrl3, febrl3_link_and_dedupe, febrl4, historical_50k, transactions_origin_destination), 50M-pair ground-truth combinatorial guards, oracle active-learning simulation, and commodity hardware calibration in FUSE v0.1.0.">
+  <meta name="author" content="Reijel C. Agub">
+  <link rel="preload" href="assets/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="assets/styles.css">
+  <style>
+    #benchmark-explorer .bench-preset-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin: 0.875rem 0 1.25rem;
+    }
+    #benchmark-explorer .bench-preset-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      min-height: 34px;
+      padding: 0.4rem 0.85rem;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--card);
+      color: var(--foreground);
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+    }
+    #benchmark-explorer .bench-preset-btn:hover {
+      background: var(--muted);
+    }
+    #benchmark-explorer .bench-preset-btn[aria-pressed="true"] {
+      border-color: var(--primary);
+      background: var(--accent-tint);
+      color: var(--primary);
+      font-weight: 600;
+    }
+    #benchmark-explorer .bench-detail-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 0.5rem;
+    }
+    #benchmark-explorer .bench-detail-header h3 {
+      margin: 0;
+      font-size: 1.0625rem;
+    }
+    #benchmark-explorer .bench-empty {
+      padding: 1.5rem;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--card);
+      color: var(--muted-foreground);
+      font-size: 0.875rem;
+      text-align: center;
+    }
+    #benchmark-explorer .bench-subhead {
+      margin: 1.25rem 0 0.5rem;
+      font-size: 0.875rem;
+      font-weight: 600;
+      color: var(--foreground);
+    }
+  </style>
+  <script type="module" src="assets/site.js"></script>
+  <script type="module" src="assets/deep-labs.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="site-brand" href="index.html">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+          <path d="M12 4.2A7.8 7.8 0 0 1 19.13 15.17" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+          <path d="M12 19.8A7.8 7.8 0 0 1 4.87 8.83" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+          <circle cx="12" cy="12" r="3.4" fill="currentColor"/>
+        </svg>
+        <span>FUSE</span>
+        <span class="version-pill">v0.1.0</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Research portal navigation">
+        <a href="index.html">Paper &amp; Architecture</a>
+        <a href="methodology.html">Statistical Methodology</a>
+        <a href="systems.html">Out-of-Core Systems &amp; B³</a>
+        <a href="benchmarks.html" aria-current="page">Benchmark Suite</a>
+        <a href="cite.html">Cite &amp; Supply Chain</a>
+      </nav>
+
+      <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Toggle color theme">Theme</button>
+      <a class="repo-link" href="https://github.com/KingSSIBAL/FUSE">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/>
+          <path d="M9 18c-4.51 2-5-2-7-2"/>
+        </svg>
+        <span>GitHub</span>
+      </a>
+    </div>
+  </header>
+
+  <main id="main-content" class="paper-shell">
+    <aside class="toc-rail" aria-label="On this page">
+      <h2>On this page</h2>
+      <ul>
+        <li><a href="#benchmark-overview">Benchmark suite overview</a></li>
+        <li><a href="#explorer-section">Interactive dataset inspector</a></li>
+        <li><a href="#explosion-guard">50M-pair truth cardinality guard</a></li>
+        <li><a href="#oracle-protocol">4-Line oracle &amp; seed protocol</a></li>
+        <li><a href="#hardware-calibration">0.8 s calibration &amp; RAM envelopes</a></li>
+      </ul>
+      <div class="toc-meta">
+        <div><strong>Presets:</strong> <code>6 presets</code></div>
+        <div><strong>Truth cap:</strong> <code>50 × 10⁶ pairs</code></div>
+        <div><strong>Seed SQL:</strong> <code>REPEATABLE (42)</code></div>
+      </div>
+    </aside>
+
+    <article class="paper-article">
+      <header class="paper-header">
+        <h1 class="paper-title">Reproducible Benchmark Suite, Ground-Truth Cardinality Guards, and Commodity Hardware Calibration</h1>
+        <p class="paper-subtitle">Offline SHA-256-pinned Splink 5 corpora, combinatorial truth-space explosion safeguards, round-level active-learning oracle simulation, and bounded-memory execution envelopes on Windows x64 workstations.</p>
+
+        <div class="author-byline">
+          <strong>Reijel C. Agub</strong>
+          <span class="badge-outline"><code>@KingSSIBAL</code></span>
+          <span>Companion Chapter 4 of 5</span>
+        </div>
+
+        <div class="meta-strip" aria-label="Chapter technical parameters">
+          <span class="meta-pill">Offline pins <code>tools/pins.toml</code></span>
+          <span class="meta-pill">Truth guard <code>∑ C(n_c, 2) ≤ 50M</code></span>
+          <span class="meta-pill">Oracle route <code>/rounds/{id}/auto-label</code></span>
+          <span class="meta-pill">Calibration <code>≤ 0.8 s (10k pairs)</code></span>
+        </div>
+      </header>
+
+      <section id="benchmark-overview" class="abstract-box" aria-labelledby="bench-abstract-heading">
+        <h2 id="bench-abstract-heading">Chapter summary</h2>
+        <p>Evaluating probabilistic record-linkage systems reproducibly requires more than reporting a single aggregate <math><msub><mi>F</mi><mn>1</mn></msub></math> score on an online notebook dataset. Network-fetched corpora drift across upstream package releases, uncleaned ground-truth placeholder tokens can trigger multi-billion-row self-join explosions during accuracy scoring, and unseeded reservoir sampling undermines cross-machine regression testing. FUSE ships six pre-configured offline <code>Splink 5.0.0</code> benchmark presets backed by SHA-256-pinned Parquet tables in <code>resources/datasets/*.parquet</code>—spanning typographic deduplication, OCR/phonetic census deduplication, joint multi-source link-and-dedupe, 1:1 bipartite linkage, 50,578-row longitudinal block skew, and 90,652-row financial settlement matching—paired with pre-flight truth-cardinality verification, round-level oracle simulation, and sub-second hardware calibration.</p>
+      </section>
+
+      <section id="explorer-section" class="section-block">
+        <h2>Bundled offline Splink 5 benchmark catalog and schema inspector</h2>
+        <p>Because FUSE enforces a strict zero-network runtime guardrail (<code>splink_datasets</code> network downloads are banned via <code>ruff TID251</code> and DuckDB runs with <code>autoinstall_known_extensions=false</code>), all six benchmark presets materialize from offline ZSTD level-3 Parquet tables verified against 64-character SHA-256 digests in <code>tools/pins.toml</code>. Filter by linkage topology, corpus scale, or attribute keyword below to inspect each preset's Arrow schema, pre-configured equi-join blocking SQL, and cryptographic file pins.</p>
+
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Comparative matrix of the six bundled offline Splink 5 benchmark presets">
+          <table class="data-table">
+            <caption>Table 4.1. Summary of offline benchmark presets bundled in FUSE <code>v0.1.0</code>.</caption>
+            <thead>
+              <tr>
+                <th scope="col">Preset identifier</th>
+                <th scope="col">Link mode</th>
+                <th scope="col" class="num">Input rows</th>
+                <th scope="col" class="num">True entities</th>
+                <th scope="col" class="num">Cartesian pairs</th>
+                <th scope="col">Primary stress regime</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>fake_1000</code></td>
+                <td><code>dedupe_only</code></td>
+                <td class="num">1,000</td>
+                <td class="num">251</td>
+                <td class="num">499,500</td>
+                <td>Name reversals, nulls, and 3,176 pairwise calibration labels</td>
+              </tr>
+              <tr>
+                <td><code>febrl3</code></td>
+                <td><code>dedupe_only</code></td>
+                <td class="num">5,000</td>
+                <td class="num">2,000</td>
+                <td class="num">12,497,500</td>
+                <td>OCR, phonetic, and keyboard transposition corruptions</td>
+              </tr>
+              <tr>
+                <td><code>febrl3_link_and_dedupe</code></td>
+                <td><code>link_and_dedupe</code></td>
+                <td class="num">5,000</td>
+                <td class="num">2,000</td>
+                <td class="num">12,497,500</td>
+                <td>Deterministic 2.5k + 2.5k split testing joint cross-source link &amp; dedupe</td>
+              </tr>
+              <tr>
+                <td><code>febrl4</code> (<code>4a</code> + <code>4b</code>)</td>
+                <td><code>link_only</code></td>
+                <td class="num">10,000</td>
+                <td class="num">5,000</td>
+                <td class="num">25,000,000</td>
+                <td>Shuffled cross-source keys &amp; 1:1 bipartite assignment</td>
+              </tr>
+              <tr>
+                <td><code>historical_50k</code></td>
+                <td><code>dedupe_only</code></td>
+                <td class="num">50,578</td>
+                <td class="num">5,156</td>
+                <td class="num">1,279,041,753</td>
+                <td>Zipfian surname skew, <code>@distinct_values</code> pushdown, 1D slicing</td>
+              </tr>
+              <tr>
+                <td><code>transactions_origin_destination</code></td>
+                <td><code>link_only</code></td>
+                <td class="num">90,652</td>
+                <td class="num">45,326</td>
+                <td class="num">2,054,446,276</td>
+                <td>1–14 day settlement lag, FX tolerance bands, memo prefixes</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="interactive-lab" id="benchmark-explorer">
+          <div class="filter-bar" role="region" aria-label="Benchmark dataset filters">
+            <label for="bench-mode-filter">
+              <span>Link mode</span>
+              <select id="bench-mode-filter">
+                <option value="all" selected>All modes</option>
+                <option value="dedupe_only">dedupe_only</option>
+                <option value="link_only">link_only</option>
+                <option value="link_and_dedupe">link_and_dedupe</option>
+              </select>
+            </label>
+            <label for="bench-scale-filter">
+              <span>Scale tier</span>
+              <select id="bench-scale-filter">
+                <option value="all" selected>All scales</option>
+                <option value="small">Small (1k–10k rows)</option>
+                <option value="large">Large (50k–90k rows)</option>
+              </select>
+            </label>
+            <label for="bench-search-input">
+              <span>Filter</span>
+              <input type="search" id="bench-search-input" placeholder="Column, tag, or SQL...">
+            </label>
+            <button type="button" class="copy-btn" id="bench-reset-btn">Reset filters</button>
+          </div>
+
+          <div class="bench-preset-bar" role="group" aria-label="Select bundled benchmark dataset">
+            <button type="button" class="bench-preset-btn" data-bench-id="fake_1000" aria-pressed="true">fake_1000</button>
+            <button type="button" class="bench-preset-btn" data-bench-id="febrl3" aria-pressed="false">febrl3</button>
+            <button type="button" class="bench-preset-btn" data-bench-id="febrl3_link_and_dedupe" aria-pressed="false">febrl3_link_and_dedupe</button>
+            <button type="button" class="bench-preset-btn" data-bench-id="febrl4" aria-pressed="false">febrl4</button>
+            <button type="button" class="bench-preset-btn" data-bench-id="historical_50k" aria-pressed="false">historical_50k</button>
+            <button type="button" class="bench-preset-btn" data-bench-id="transactions_origin_destination" aria-pressed="false">transactions_origin_destination</button>
+          </div>
+
+          <div id="bench-empty-state" class="bench-empty" hidden>
+            No bundled benchmark preset matches the current mode, scale, and keyword filters. Use <strong>Reset filters</strong> above to restore all six presets.
+          </div>
+
+          <div id="bench-detail-panel">
+            <div class="bench-detail-header">
+              <h3 id="bench-detail-title">fake_1000 — Synthetic person deduplication &amp; pairwise label calibration</h3>
+              <span class="badge-teal"><code id="bench-detail-mode">dedupe_only</code></span>
+            </div>
+            <p id="bench-detail-desc">Canonical Splink 5 person deduplication corpus pairing 1,000 noisy demographic records (251 true entities) with 3,176 ground-truth pairwise labels for commit-time accuracy regression and 5-round active-learning oracle testing.</p>
+
+            <div class="lab-readout-grid" aria-live="polite">
+              <div class="lab-readout">
+                <span class="readout-label">Total input rows</span>
+                <span class="readout-value" id="bench-kpi-rows">1,000</span>
+                <span class="readout-sub">Normalized Parquet records</span>
+              </div>
+              <div class="lab-readout">
+                <span class="readout-label">Ground-truth entities</span>
+                <span class="readout-value" id="bench-kpi-clusters">251</span>
+                <span class="readout-sub">Distinct truth clusters</span>
+              </div>
+              <div class="lab-readout">
+                <span class="readout-label">Cartesian pair space</span>
+                <span class="readout-value" id="bench-kpi-cartesian">499,500</span>
+                <span class="readout-sub">Unblocked pair ceiling</span>
+              </div>
+              <div class="lab-readout">
+                <span class="readout-label">EM recall parameter</span>
+                <span class="readout-value" id="bench-kpi-recall">0.700</span>
+                <span class="readout-sub">Assumed blocking recall for EM</span>
+              </div>
+              <div class="lab-readout">
+                <span class="readout-label">Pinned Parquet footprint</span>
+                <span class="readout-value" id="bench-kpi-bytes">21,420 B</span>
+                <span class="readout-sub" id="bench-kpi-bytes-sub">Records (+9,376 B labels)</span>
+              </div>
+            </div>
+
+            <div class="code-panel">
+              <div class="code-panel-header">
+                <span><code>engine/src/fused_engine/presets.py</code> — Pre-configured prediction &amp; EM blocking SQL</span>
+                <div class="code-panel-actions">
+                  <button type="button" class="copy-btn" data-copy-target="#bench-rules-sql">Copy SQL</button>
+                </div>
+              </div>
+              <pre tabindex="0" role="region" aria-label="Pre-configured prediction and EM blocking SQL"><code id="bench-rules-sql">-- Blocking rules (8 equi-join rules)
+l."first_name" = r."first_name"
+l."surname" = r."surname"
+l."dob" = r."dob"
+l."email" = r."email"</code></pre>
+            </div>
+
+            <h4 class="bench-subhead">Arrow schema, semantic roles, and Splink 5 comparison treatment</h4>
+            <div class="table-wrap" tabindex="0" role="region" aria-label="Selected benchmark Arrow schema and comparison roles">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Column</th>
+                    <th scope="col">Arrow type</th>
+                    <th scope="col">Semantic role</th>
+                    <th scope="col">Normalization &amp; comparison configuration</th>
+                  </tr>
+                </thead>
+                <tbody id="bench-schema-tbody">
+                  <tr><td><code>unique_id</code></td><td><code>int64</code></td><td>Primary key</td><td>Exact join identifier</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h4 class="bench-subhead">Offline artifact pins (<code>tools/pins.toml</code>)</h4>
+            <div class="table-wrap" tabindex="0" role="region" aria-label="Pinned Parquet files and SHA-256 digests">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Relative path</th>
+                    <th scope="col" class="num">Row count</th>
+                    <th scope="col" class="num">Bytes</th>
+                    <th scope="col">SHA-256 digest</th>
+                  </tr>
+                </thead>
+                <tbody id="bench-pins-tbody">
+                  <tr><td><code>resources/datasets/fake_1000.parquet</code></td><td>1,000</td><td>21,420</td><td><code>20531589df00060afbad67575b6fc410f70c54bb26e232150298a84dbc498bed</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="explosion-guard" class="section-block">
+        <h2>Ground-truth combinatorial explosion guard (50M-pair ceiling)</h2>
+        <p>When analysts evaluate a model against a ground-truth entity identifier column (either a preset's built-in <code>cluster</code> column or a user-designated column via <code>PUT /api/v1/sources/truth-column</code>), pairwise precision-recall curves (<code>truth_space_table_from_labels_with_predictions_sqls</code>) must enumerate positive ground-truth pairs within each non-null truth cluster <math><mi>c</mi><mo>∈</mo><msub><mi>𝒞</mi><mtext>valid</mtext></msub></math>. If an operational extract encodes missing identifiers with sentinel strings such as <code>"UNKNOWN"</code>, <code>"N/A"</code>, <code>"NULL"</code>, <code>"-1"</code>, or <code>"999999999"</code> across <math><msub><mi>n</mi><mtext>unk</mtext></msub><mo>=</mo><mn>50,000</mn></math> rows, treating that token as a shared entity cluster materializes <math><mrow><mo>(</mo><mfrac linethickness="0"><mn>50,000</mn><mn>2</mn></mfrac><mo>)</mo></mrow><mo>≈</mo><mn>1.25</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup></math> synthetic positive pairs—exhausting memory and corrupting recall.</p>
+
+        <p>Before any ground-truth evaluation or oracle round executes, <code>verify_truth_cluster_cardinality()</code> runs a single-pass DuckDB aggregation that maps null, whitespace, and canonical placeholder tokens to isolated singletons (<math><msub><mi>n</mi><mi>c</mi></msub><mo>=</mo><mn>1</mn></math>) and computes exact implied positive pair volume:</p>
+
+        <div class="math-block" tabindex="0" role="region" aria-label="Ground-truth combinatorial pair ceiling inequality">
+          <div class="math-row">
+            <math display="block">
+              <mrow>
+                <msub><mi>𝒫</mi><mtext>truth</mtext></msub>
+                <mo>=</mo>
+                <munder>
+                  <mo>∑</mo>
+                  <mrow><mi>c</mi><mo>∈</mo><msub><mi>𝒞</mi><mtext>valid</mtext></msub></mrow>
+                </munder>
+                <mrow>
+                  <mo>(</mo>
+                  <mfrac linethickness="0">
+                    <msub><mi>n</mi><mi>c</mi></msub>
+                    <mn>2</mn>
+                  </mfrac>
+                  <mo>)</mo>
+                </mrow>
+                <mo>=</mo>
+                <munder>
+                  <mo>∑</mo>
+                  <mrow><mi>c</mi><mo>∈</mo><msub><mi>𝒞</mi><mtext>valid</mtext></msub></mrow>
+                </munder>
+                <mfrac>
+                  <mrow><msub><mi>n</mi><mi>c</mi></msub><mo>(</mo><msub><mi>n</mi><mi>c</mi></msub><mo>−</mo><mn>1</mn><mo>)</mo></mrow>
+                  <mn>2</mn>
+                </mfrac>
+                <mo>≤</mo>
+                <mn>50</mn><mo>×</mo><msup><mn>10</mn><mn>6</mn></msup>
+              </mrow>
+            </math>
+            <span class="math-tag">(4.1)</span>
+          </div>
+          <div class="math-caption">Equation 4.1. Pre-flight combinatorial truth-pair bound enforced on <code>__fuse_truth_cluster</code> / custom <code>truth_col</code> before pairwise truth-space joins run.</div>
+        </div>
+
+        <p>Whenever <math><msub><mi>𝒫</mi><mtext>truth</mtext></msub><mo>&gt;</mo><mn>50</mn><mo>×</mo><msup><mn>10</mn><mn>6</mn></msup></math> (for example, if a user accidentally selects a low-cardinality attribute such as <code>gender</code> or <code>state</code> as the ground-truth entity column), FUSE rejects the designation with an RFC 9457 <code>422 ProblemDetails</code> payload reporting the exact implied <code>total_pairs</code> and largest cluster cardinality (<code>max_size</code>) while keeping <math><mi>O</mi><mo>(</mo><mi>N</mi><mo>)</mo></math> Extended B-Cubed (<math><msup><mi>B</mi><mn>3</mn></msup></math>) safe against arbitrary partition skew.</p>
+      </section>
+
+      <section id="oracle-protocol" class="section-block">
+        <h2>4-Line oracle simulation protocol and fixed-seed determinism</h2>
+        <p>To benchmark human-in-the-loop convergence without confounding reviewer fatigue, Stage 3's <strong>Benchmark Lab</strong> implements a deterministic <strong>4-Line Evaluation Protocol</strong> over any preset or truth-annotated workspace:</p>
+        <ol>
+          <li><strong>Line 1 — Unsupervised EM Baseline (<code>v1</code>):</strong> Trained strictly via two-stage random-pair <math><mi>u</mi></math> sampling + blocked EM (<code>estimate_without_term_frequencies=True</code>, <code>fix_u_probabilities=True</code>) with zero ground-truth access.</li>
+          <li><strong>Line 2 — Human Clerical Trajectory:</strong> Evaluated on quarantined holdout pairs after each blind Focus Mode round retrained with Dirichlet-Multinomial shrinkage (<math><msub><mi>α</mi><mn>0</mn></msub><mo>=</mo><mn>20.0</mn></math>) on <code>WHERE clerical_match_score = 1.0</code>.</li>
+          <li><strong>Line 3 — Simulated Oracle Active Learning (<code>POST /api/v1/review/rounds/{round_id}/auto-label</code>):</strong> Draws the identical single-pass <code>70% / 20% / 10%</code> active-learning queue batch, resolves each candidate pair's <code>clerical_match_score</code> (<code>1.0</code> if <math><mi>T</mi><mo>(</mo><mi>l</mi><mo>)</mo><mo>=</mo><mi>T</mi><mo>(</mo><mi>r</mi><mo>)</mo></math>, <code>0.0</code> otherwise) against the isolated truth column, retrains <math><mover><mi>m</mi><mo>^</mo></mover></math>, and records Pairwise <math><msub><mi>F</mi><mn>1</mn></msub></math>, MCC (<math><mi>ϕ</mi></math>), PR-AUC, Extended <math><msup><mi>B</mi><mn>3</mn></msup><mspace width="0.2em"/><msub><mi>F</mi><mn>1</mn></msub></math>, and <code>pool_flip_rate</code>.</li>
+          <li><strong>Line 4 — Full-Corpus Supervised Reference:</strong> Upper-bound reference parameterization estimated across the complete ground-truth label set, isolating blocking recall ceilings from scoring weight error.</li>
+        </ol>
+
+        <div class="callout-box">
+          <div class="callout-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+            <span>Bit-reproducible sampling across runs (<code>REPEATABLE (seed)</code>)</span>
+          </div>
+          <p>Every stochastic operation in FUSE—<code>estimate_u_using_random_sampling(..., seed=seed)</code>, <code>200,000</code>-row active-learning pool construction via <code>USING SAMPLE 200000 ROWS (RESERVOIR, seed)</code>, <code>10,000</code>-row comparison viewer sub-sampling, and <code>50,000</code>-row unlinkables diagnostics—threads the workspace's explicit integer seed (default <code>42</code>, surfaced in the TopBar badge and persisted in <code>.lineage.json</code>).</p>
+        </div>
+      </section>
+
+      <section id="hardware-calibration" class="section-block">
+        <h2>Sub-second hardware calibration and commodity RAM envelopes</h2>
+        <p>Desktop hardware varies widely between institutional VDI instances (<code>4 GB</code>–<code>8 GB</code> RAM) and dedicated analyst workstations (<code>16 GB</code>–<code>32 GB</code> RAM). Rather than relying on hardcoded row-count heuristics, FUSE executes a bounded <strong><code>≤ 0.8 s</code> synthetic 10,000-pair calibration micro-benchmark</strong> using native <code>:memory:</code> DuckDB <code>jaro_winkler_similarity</code> kernels on first launch (or on demand from Stage 0), measuring local throughput (<code>pairs_per_sec</code>) alongside a calibrated skinny-pair footprint constant (<code>bytes_per_pair = 48.0</code>) to project wall-clock duration and <code>&lt;project&gt;/temp</code> SSD spill budgets prior to blocking.</p>
+
+        <div class="table-wrap" tabindex="0" role="region" aria-label="MemoryGovernor DuckDB limits and benchmark execution envelopes across Windows x64 RAM tiers">
+          <table class="data-table">
+            <caption>Table 4.2. <code>MemoryGovernor</code> resource clamps (<math><mo>min</mo><mo>(</mo><mrow><mo>⌊</mo><mn>0.45</mn><mo>⋅</mo><msub><mi>M</mi><mtext>avail</mtext></msub><mo>⌋</mo><mo>,</mo><mspace width="0.15em"/><msub><mi>M</mi><mtext>total</mtext></msub><mo>−</mo><mn>1.5</mn><mtext> GiB</mtext></mrow><mo>)</mo></math>) and target execution envelopes across Windows x64 hardware tiers.</caption>
+            <thead>
+              <tr>
+                <th scope="col">Host RAM tier</th>
+                <th scope="col" class="num">DuckDB <code>memory_limit</code></th>
+                <th scope="col" class="num">1D slice target</th>
+                <th scope="col">Spill &amp; UI motion policy</th>
+                <th scope="col">Validated corpus envelope</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>4 GB – 6 GB</strong> (constrained VDI)</td>
+                <td class="num">0.9 GiB – 2.0 GiB (≤ 2.7 GiB max)</td>
+                <td class="num">B ≥ 8 slices</td>
+                <td>Aggressive SSD spill to <code>temp/</code>; <code>governor.low_memory</code> disables CSS transitions</td>
+                <td><code>fake_1000</code>, <code>febrl3</code>, <code>febrl4</code>, <code>historical_50k</code></td>
+              </tr>
+              <tr>
+                <td><strong>8 GB</strong> (baseline device)</td>
+                <td class="num">1.8 GiB – 2.7 GiB (≤ 3.6 GiB max)</td>
+                <td class="num">B = 4–8 slices</td>
+                <td>2M-pair skinny ZSTD chunks; zero-WAL <code>:memory:</code> views</td>
+                <td>All 6 presets + up to ~1M–2M input rows</td>
+              </tr>
+              <tr>
+                <td><strong>16 GB</strong> (standard workstation)</td>
+                <td class="num">4.5 GiB – 5.9 GiB (≤ 7.2 GiB max)</td>
+                <td class="num">B = 2–4 slices</td>
+                <td>In-RAM hash dictionaries + parallel worker threads</td>
+                <td>All 6 presets + 5M-row demographic deduplication</td>
+              </tr>
+              <tr>
+                <td><strong>32 GB+</strong> (research desktop)</td>
+                <td class="num">10.8 GiB – 13.5 GiB (14.4 GiB @ 32 GB)</td>
+                <td class="num">B = 1–4 slices</td>
+                <td>Full vector parallelism; sub-10 ms 200k reservoir flip joins</td>
+                <td>10M+ input rows / 50M+ candidate pairs</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <nav class="chapter-pager" aria-label="Chapter pagination">
+        <a href="systems.html">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>
+          <span>Previous: Out-of-Core Systems &amp; B³</span>
+        </a>
+        <a href="cite.html">
+          <span>Next: Cite &amp; Supply Chain</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+        </a>
+      </nav>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <p><strong>FUSE v0.1.0</strong> · Offline Desktop Entity-Resolution Workbench · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
+      <div class="site-footer-links">
+        <a href="index.html">Paper &amp; Architecture</a>
+        <a href="methodology.html">Statistical Methodology</a>
+        <a href="systems.html">Out-of-Core Systems &amp; B³</a>
+        <a href="benchmarks.html">Benchmark Suite</a>
+        <a href="cite.html">Cite &amp; Supply Chain</a>
+        <a href="https://github.com/KingSSIBAL/FUSE">GitHub Repository</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
