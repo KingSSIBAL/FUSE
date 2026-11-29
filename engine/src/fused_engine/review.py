@@ -399,9 +399,11 @@ def _band0_rel_sql(con: Any, blocked_src: Any, scored_norm_sql: str, q_ho_scored
     if has_blocked:
         blocked_norm = _holdout_norm_rel_sql(con, blocked_src, preferred_uid=preferred_uid, default_source=default_source, pair_tbl=pair_tbl, with_scores=False)
         return (
-            "SELECT b.canon_src_l, b.uid_l, b.canon_src_r, b.uid_r, b.match_weight, b.match_probability "
+            "SELECT b.canon_src_l, b.uid_l, b.canon_src_r, b.uid_r, "
+            "MAX(b.match_weight) AS match_weight, MAX(b.match_probability) AS match_probability "
             f"FROM ({blocked_norm}) b ANTI JOIN {q_ho_scored} s "
-            "ON b.canon_src_l = s.canon_src_l AND b.uid_l = s.uid_l AND b.canon_src_r = s.canon_src_r AND b.uid_r = s.uid_r"
+            "ON b.canon_src_l = s.canon_src_l AND b.uid_l = s.uid_l AND b.canon_src_r = s.canon_src_r AND b.uid_r = s.uid_r "
+            "GROUP BY b.canon_src_l, b.uid_l, b.canon_src_r, b.uid_r"
         )
     return f"SELECT canon_src_l, uid_l, canon_src_r, uid_r, MAX(match_weight) AS match_weight, MAX(match_probability) AS match_probability FROM ({scored_norm_sql}) WHERE match_weight < {c0} GROUP BY canon_src_l, uid_l, canon_src_r, uid_r"
 

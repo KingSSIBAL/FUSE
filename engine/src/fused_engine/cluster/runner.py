@@ -280,13 +280,38 @@ def compute_bcubed_metrics(con: duckdb.DuckDBPyConnection, clustered_table: str,
         )
     else:
         uid_expr = f"CAST(c.{q_cu} AS VARCHAR)"
+    if "source_dataset" in t_cols:
+        t_src_ref = f"t.{su.escape_identifier(t_cols['source_dataset'])}"
+        truth_uid_expr = (
+            _qualify_uid_sql(f"t.{q_tu}", t_src_ref, src_canon_map, lower_pfx=True)
+            if use_pfx
+            else f"CASE WHEN {t_src_ref} IS NULL OR TRIM(CAST({t_src_ref} AS VARCHAR)) = '' THEN CAST(t.{q_tu} AS VARCHAR) ELSE (LOWER({_canon_src_sql(t_src_ref, src_canon_map)}) || ':' || CAST(t.{q_tu} AS VARCHAR)) END"
+        )
+    else:
+        truth_uid_expr = f"CAST(t.{q_tu} AS VARCHAR)"
+    uid_expr = f"COALESCE({uid_expr}, {truth_uid_expr})"
     q = (
-        f"WITH joined AS (SELECT {uid_expr} AS uid, CAST(c.cluster_id AS VARCHAR) AS pred_cid, COALESCE({clean_sql}, '__singleton_truth__' || ({uid_expr})) AS truth_cid FROM {c_id} c JOIN {t_id} t ON {join_cond}), "
+        f"WITH joined AS (SELECT {uid_expr} AS uid, "
+        f"struct_pack(is_missing := c.{q_cu} IS NULL, is_null_cluster := c.cluster_id IS NULL, "
+        f"cluster_id := COALESCE(CAST(c.cluster_id AS VARCHAR), ''), "
+        f"uid := CASE WHEN c.{q_cu} IS NULL THEN COALESCE(CAST({uid_expr} AS VARCHAR), '') ELSE '' END) AS pred_cid, "
+        f"struct_pack(is_null := ({clean_sql}) IS NULL, truth_value := COALESCE(({clean_sql}), ''), "
+        f"uid := CASE WHEN ({clean_sql}) IS NULL THEN COALESCE(CAST({uid_expr} AS VARCHAR), '') ELSE '' END) AS truth_cid "
+        f"FROM {t_id} t LEFT JOIN {c_id} c ON {join_cond}), "
+        "invalid_uids AS (SELECT COUNT(*)::BIGINT AS n FROM (SELECT uid FROM joined GROUP BY uid HAVING uid IS NULL OR COUNT(*) > 1)), "
         "pc AS (SELECT pred_cid, COUNT(*)::DOUBLE AS ps FROM joined GROUP BY pred_cid), tc AS (SELECT truth_cid, COUNT(*)::DOUBLE AS ts FROM joined GROUP BY truth_cid), "
         "ic AS (SELECT pred_cid, truth_cid, COUNT(*)::DOUBLE AS isz FROM joined GROUP BY pred_cid, truth_cid) "
-        "SELECT COALESCE(SUM((ic.isz * ic.isz) / pc.ps) / NULLIF(SUM(ic.isz), 0), 0.0), COALESCE(SUM((ic.isz * ic.isz) / tc.ts) / NULLIF(SUM(ic.isz), 0), 0.0) FROM ic JOIN pc ON ic.pred_cid = pc.pred_cid JOIN tc ON ic.truth_cid = tc.truth_cid"
+        "SELECT COALESCE(SUM((ic.isz * ic.isz) / pc.ps) / NULLIF(SUM(ic.isz), 0), 0.0), "
+        "COALESCE(SUM((ic.isz * ic.isz) / tc.ts) / NULLIF(SUM(ic.isz), 0), 0.0), MAX(invalid_uids.n) "
+        "FROM ic JOIN pc ON ic.pred_cid = pc.pred_cid JOIN tc ON ic.truth_cid = tc.truth_cid CROSS JOIN invalid_uids"
     )
     row = con.execute(q).fetchone()
+    invalid_uid_count = int(row[2] or 0) if row else 0
+    if invalid_uid_count:
+        raise ValueError(
+            f"B-Cubed metrics require non-null, unique UIDs; found {invalid_uid_count} "
+            f"duplicate or NULL effective UID group(s) across the clustered and truth tables."
+        )
     b3_p, b3_r = (float(row[0] or 0.0), float(row[1] or 0.0)) if row else (0.0, 0.0)
     return {"b3_precision": round(b3_p, 6), "b3_recall": round(b3_r, 6), "b3_f1": round((2.0 * b3_p * b3_r / (b3_p + b3_r)) if (b3_p + b3_r) > 0.0 else 0.0, 6)}
 

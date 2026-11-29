@@ -483,7 +483,7 @@ export function RoundSummaryCard({
   const r = summary.poolFlipRate, okR = !isHoldout && r != null && Number.isFinite(r), isStab = !isHoldout && summary.isRetrained !== false && isLowFlipRate(r) && isLowFlipRate(summary.prevPoolFlipRate);
   const d = summary.thresholdWeightDrift, okD = !isHoldout && Number.isFinite(d), highDrift = okD && Math.abs(d) > 3.0;
   const f1Txt = Number.isFinite(summary.currentF1) && summary.currentF1 >= 0 ? summary.currentF1.toFixed(3) : '—';
-  const ciSub = isHoldout && typeof summary.f1Ci95 === 'number' && Number.isFinite(summary.f1Ci95) && f1Txt !== '—' ? `±${summary.f1Ci95.toFixed(3)} (95% CI)` : undefined;
+  const ciSub = isHoldout && typeof summary.f1Ci95 === 'number' && Number.isFinite(summary.f1Ci95) && f1Txt !== '—' ? `±${summary.f1Ci95.toFixed(3)} (approx. 95% CI, delta method)` : undefined;
   const bandN = typeof summary.nPerBand === 'number' && summary.nPerBand > 0 ? summary.nPerBand : 250;
   const df1 = !isHoldout && typeof summary.deltaF1 === 'number' && Number.isFinite(summary.deltaF1) ? summary.deltaF1 : undefined;
   const flipsTxt = isHoldout || summary.isRetrained === false || !Number.isFinite(summary.poolPairFlips) ? '—' : summary.poolPairFlips.toLocaleString('en-US');
@@ -494,7 +494,7 @@ export function RoundSummaryCard({
         ['Pairs annotated', addedFmt, `Pairs annotated: ${addedFmt}`, undefined],
         ['Sampling design', `4 × ${bandN.toLocaleString('en-US')}`, `Sampling design: 4 by ${bandN.toLocaleString('en-US')} stratified bands`, undefined],
         ['Review mode', 'Blind', 'Review mode: Blind', undefined],
-        ['Unbiased HT F1', f1Txt, `Unbiased Horvitz-Thompson F1: ${f1Txt}`, ciSub],
+        ['Estimated HT F1', f1Txt, `Estimated Horvitz-Thompson F1: ${f1Txt}`, ciSub],
       ] as const)
     : ([
         ['Pool pair flips', flipsTxt, `Pool pair flips: ${flipsTxt}`, undefined],
@@ -530,7 +530,7 @@ export function RoundSummaryCard({
           {isHoldout ? (
             <Group gap="xs" wrap="wrap">
               {roundId && onImportAnnotations && <HoldoutWorksheetControls roundId={roundId} onImportAnnotations={onImportAnnotations} />}
-              <Tooltip label="Holdout evaluation datasets are quarantined from model training to prevent data leakage and preserve unbiased Horvitz-Thompson accuracy estimates.">
+              <Tooltip label="Holdout evaluation datasets are quarantined from model training to prevent data leakage. HT-expanded confusion totals are design-unbiased under the sampling assumptions; F1 and other ratio metrics are estimates. Evaluation covers blocker-generated eligible candidate pairs, not all possible pairs or blocker recall.">
                 <span className="inline-flex" data-testid="retrain-quarantine-tooltip-wrap">
                   <Button size="xs" data-testid="retrain-round-btn" disabled leftSection={<RefreshCw size={14} />}>Retrain Model</Button>
                 </span>

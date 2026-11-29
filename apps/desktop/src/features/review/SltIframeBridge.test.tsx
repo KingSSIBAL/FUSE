@@ -406,7 +406,7 @@ describe('SltIframeBridge layout, error recovery & axe accessibility', () => {
 });
 
 describe('ReviewRoundControls holdout band sizing & Orval-typed MSW handlers', () => {
-  it('supports Quick/Standard/Full holdout band size selection, Abort Holdout escape hatch, and 4xN + 95% CI summary', async () => {
+  it('supports Quick/Standard/Full holdout band size selection, Abort Holdout escape hatch, and approximate 4xN F1 interval summary', async () => {
     const user = userEvent.setup();
     const sampleBodies: HoldoutSampleRequest[] = [];
     const cursorBodies: ReviewCursorUpdateRequest[] = [];
@@ -464,7 +464,7 @@ describe('ReviewRoundControls holdout band sizing & Orval-typed MSW handlers', (
     expect(onAborted).toHaveBeenCalledTimes(1);
 
     expect(screen.getByText('4 × 50')).toBeInstanceOf(HTMLElement);
-    expect(screen.getByText('±0.024 (95% CI)')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('±0.024 (approx. 95% CI, delta method)')).toBeInstanceOf(HTMLElement);
     expect(await axe(container)).toHaveNoViolations();
   });
 });

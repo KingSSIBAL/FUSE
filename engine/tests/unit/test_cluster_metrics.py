@@ -175,6 +175,50 @@ def test_bcubed_null_truth_and_summary_contracts() -> None:
     assert not hasattr(runner.GraphMetricsSummary, "__getitem__")
 
 
+def test_bcubed_null_truth_sentinel_collision_is_unambiguous() -> None:
+    """Verify NULL truth singleton keys cannot collide with valid truth labels."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE clusters (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO clusters VALUES ('1', 'pred'), ('2', 'pred'); "
+            "CREATE TABLE truth (unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO truth VALUES ('1', '__singleton_truth__2'), ('2', NULL);"
+        )
+
+        metrics = runner.compute_bcubed_metrics(con, "clusters", "truth")
+
+        assert metrics == {"b3_precision": 0.5, "b3_recall": 1.0, "b3_f1": 0.666667}
+    finally:
+        con.close()
+
+
+def test_bcubed_missing_predictions_count_as_singletons_and_invalid_uids_fail() -> None:
+    """Verify omitted assignments count in B-Cubed denominators and duplicate or NULL UIDs are rejected."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE clusters (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO clusters VALUES ('1', 'pred'); "
+            "CREATE TABLE truth (unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO truth VALUES ('1', 'entity'), ('2', 'entity');"
+        )
+
+        metrics = runner.compute_bcubed_metrics(con, "clusters", "truth")
+
+        assert metrics == {"b3_precision": 1.0, "b3_recall": 0.5, "b3_f1": 0.666667}
+
+        con.execute("INSERT INTO clusters VALUES ('1', 'duplicate');")
+        with pytest.raises(ValueError, match=r"non-null, unique UIDs.*duplicate or NULL"):
+            runner.compute_bcubed_metrics(con, "clusters", "truth")
+
+        con.execute("DELETE FROM clusters WHERE cluster_id = 'duplicate'; INSERT INTO truth VALUES (NULL, 'entity');")
+        with pytest.raises(ValueError, match=r"non-null, unique UIDs.*duplicate or NULL"):
+            runner.compute_bcubed_metrics(con, "clusters", "truth")
+    finally:
+        con.close()
+
+
 def test_filter_hairball_subtables_with_node_id_column() -> None:
     """Verify GRAPH-METRICS-HAIRBALL-NODE-ID-COLUMN: _filter_hairball_subtables supports node_id column in clusters table."""
     con = duckdb.connect(":memory:")

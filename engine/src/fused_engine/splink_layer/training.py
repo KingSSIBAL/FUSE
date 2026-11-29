@@ -209,17 +209,41 @@ def _clamp(val: float) -> float:
     return max(PROB_EPSILON, min(1.0 - PROB_EPSILON, float(val)))
 
 
+def _fixed_m_probability_mass(fixed_levels: Sequence[tuple[Any, float | None]], comparison_name: str) -> float:
+    probabilities: list[float] = []
+    for _, probability in fixed_levels:
+        if probability is None or not math.isfinite(float(probability)) or not 0.0 <= float(probability) <= 1.0:
+            raise ValueError(f"Fixed m probabilities for comparison '{comparison_name}' must be finite values in [0, 1].")
+        probabilities.append(float(probability))
+    mass = sum(probabilities)
+    if mass > 1.0:
+        raise ValueError(f"Fixed m probabilities for comparison '{comparison_name}' sum to more than 1.0.")
+    return mass
+
+
 def clamp_linker_probabilities(linker: Linker) -> None:
     so = getattr(linker, "_settings_obj", None)
     if so is not None and isinstance(rp := getattr(so, "_probability_two_random_records_match", None), (int, float)):
         so._probability_two_random_records_match = max(1e-9, min(1.0 - 1e-9, float(rp)))
     for comp in getattr(so, "comparisons", None) or ():
-        for lv in getattr(comp, "comparison_levels", ()):
+        levels = list(getattr(comp, "comparison_levels", ()))
+        non_null_levels = [lv for lv in levels if not getattr(lv, "is_null_level", False)]
+        fixed_levels = [(lv, _c.safe_level_probabilities(lv)[0]) for lv in non_null_levels if getattr(lv, "_fix_m_probability", False)]
+        fixed_mass = _fixed_m_probability_mass(fixed_levels, str(getattr(comp, "output_column_name", None) or "")) if fixed_levels else 0.0
+        free_levels = [lv for lv in non_null_levels if not getattr(lv, "_fix_m_probability", False)] if fixed_levels else []
+        for lv in levels:
             m, u = _c.safe_level_probabilities(lv)
             if u is not None:
                 _c.set_level_probability(lv, "u", _clamp(u))
-            if m is not None:
+            if m is not None and (not fixed_levels or getattr(lv, "is_null_level", False)):
                 _c.set_level_probability(lv, "m", _clamp(m))
+        if fixed_levels and free_levels and all(_c.safe_level_probabilities(lv)[0] is not None for lv in free_levels):
+            residual_mass = 1.0 - fixed_mass
+            free_m = [_clamp(float(_c.safe_level_probabilities(lv)[0])) for lv in free_levels]
+            free_total = sum(free_m)
+            normalized = [residual_mass / len(free_levels)] * len(free_levels) if free_total == 0.0 else [residual_mass * probability / free_total for probability in free_m]
+            for lv, probability in zip(free_levels, normalized, strict=True):
+                _c.set_level_probability(lv, "m", probability)
 
 
 def estimate_u_using_random_sampling(linker: Linker, max_pairs: int | float = 5_000_000, seed: int | None = 42, **kw: Any) -> None:
@@ -376,13 +400,36 @@ def _apply_dirichlet_m_shrinkage(
         cname = str(getattr(comp, "output_column_name", None) or "")
         n_c = comp_counts.get(cname, 0.0) if has_mu else float(pos_cnt)
         kl = max(1, len(nn))
-        for lv, pv in zip(nn, pr, strict=True):
-            if getattr(lv, "_fix_m_probability", False):
-                continue
-            reg = pv if pv is not None else (1.0 / kl)
+        fixed_levels = [(lv, pv) for lv, pv in zip(nn, pr, strict=True) if getattr(lv, "_fix_m_probability", False)]
+        if not fixed_levels:
+            for lv, pv in zip(nn, pr, strict=True):
+                reg = pv if pv is not None else (1.0 / kl)
+                cvv = int(getattr(lv, "comparison_vector_value", -1))
+                c_k = level_counts.get((cname, cvv), 0.0) if has_mu else n_c * float(_c.safe_level_probabilities(lv, raw=True)[0] or 0.0)
+                clamped = _clamp(_shrink_level_m(c_k, n_c, reg, alpha_0))
+                _c.set_level_probability(lv, "m", clamped)
+                lv._trained_m_probabilities = [{"probability": clamped, "description": "estimate m from pairwise labels", "m_or_u": "m"}]
+            continue
+
+        fixed_mass = _fixed_m_probability_mass(fixed_levels, cname)
+
+        free_levels = [(lv, pv) for lv, pv in zip(nn, pr, strict=True) if not getattr(lv, "_fix_m_probability", False)]
+        if not free_levels:
+            continue
+
+        free_priors = [pv if pv is not None else (1.0 / kl) for _, pv in free_levels]
+        prior_total = sum(free_priors)
+        conditional_priors = [p / prior_total for p in free_priors] if prior_total > 0.0 else [1.0 / len(free_levels)] * len(free_levels)
+        free_counts = []
+        for lv, _ in free_levels:
             cvv = int(getattr(lv, "comparison_vector_value", -1))
             c_k = level_counts.get((cname, cvv), 0.0) if has_mu else n_c * float(_c.safe_level_probabilities(lv, raw=True)[0] or 0.0)
-            clamped = _clamp(_shrink_level_m(c_k, n_c, reg, alpha_0))
+            free_counts.append(c_k)
+
+        free_n = sum(free_counts)
+        residual_mass = 1.0 - fixed_mass
+        for (lv, _), c_k, conditional_prior in zip(free_levels, free_counts, conditional_priors, strict=True):
+            clamped = _clamp(residual_mass * _shrink_level_m(c_k, free_n, conditional_prior, alpha_0))
             _c.set_level_probability(lv, "m", clamped)
             lv._trained_m_probabilities = [{"probability": clamped, "description": "estimate m from pairwise labels", "m_or_u": "m"}]
 
@@ -397,6 +444,11 @@ def estimate_m_from_pairwise_labels(linker: Linker, labels_table_name: str | Non
         tgt, pos_tbl, pos_cnt = _prepare_positive_labels_target(con, tbl, te, cnames, ecols, pos_cnt, need_alias)
         nn_list = [[lv for lv in getattr(c, "comparison_levels", ()) if not getattr(lv, "is_null_level", False)] for c in comps]
         saved_priors, priors = _snapshot_level_priors(nn_list)
+        for comp, nn, prior in zip(comps, nn_list, priors, strict=True):
+            _fixed_m_probability_mass(
+                [(lv, pv) for lv, pv in zip(nn, prior, strict=True) if getattr(lv, "_fix_m_probability", False)],
+                str(getattr(comp, "output_column_name", None) or ""),
+            )
         try:
             cast("Any", linker.training).estimate_m_from_pairwise_labels(tgt)
             has_mu, level_counts, comp_counts = _read_mu_nonnull_counts(con, linker, before)

@@ -214,6 +214,78 @@ def test_dirichlet_shrinkage_preserves_fixed_m_probabilities(ephemeral_duckdb_co
     assert exact_lvl.m_probability == 0.95
 
 
+@pytest.mark.parametrize("label_pair", [(1, 2), (1, 3)], ids=["fixed-level-hit", "free-level-hit"])
+def test_dirichlet_shrinkage_normalizes_around_fixed_m_probability(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, label_pair: tuple[int, int]
+) -> None:
+    """Fixed-level observations do not enter the free-level posterior, which is scaled to residual probability mass."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE df_fixed_mass (unique_id INT, fn VARCHAR); "
+        "INSERT INTO df_fixed_mass VALUES (1, 'Alice'), (2, 'Alice'), (3, 'Bob'); "
+        "CREATE TABLE labels_fixed_mass (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); "
+        f"INSERT INTO labels_fixed_mass VALUES ({label_pair[0]}, {label_pair[1]}, 1.0);"
+    )
+    linker = predict.create_splink_linker(con, "df_fixed_mass", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False)
+    levels = [lv for lv in linker._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
+    fixed_level, free_level = levels
+    _compat.set_level_probability(fixed_level, "m", 0.8)
+    fixed_level._fix_m_probability = True
+
+    training.estimate_m_from_pairwise_labels(linker, "labels_fixed_mass", alpha_0=20.0)
+
+    assert fixed_level.m_probability == pytest.approx(0.8)
+    assert free_level.m_probability == pytest.approx(0.2)
+    assert sum(float(lv.m_probability) for lv in levels) == pytest.approx(1.0)
+
+
+def test_dirichlet_shrinkage_preserves_zero_residual_mass(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE df_zero_residual (unique_id INT, fn VARCHAR); "
+        "INSERT INTO df_zero_residual VALUES (1, 'Alice'), (2, 'Alice'); "
+        "CREATE TABLE labels_zero_residual (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); "
+        "INSERT INTO labels_zero_residual VALUES (1, 2, 1.0);"
+    )
+    linker = predict.create_splink_linker(con, "df_zero_residual", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False)
+    levels = [lv for lv in linker._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
+    fixed_level, free_level = levels
+    _compat.set_level_probability(fixed_level, "m", 1.0)
+    fixed_level._fix_m_probability = True
+
+    training.estimate_m_from_pairwise_labels(linker, "labels_zero_residual")
+
+    assert fixed_level.m_probability == 1.0
+    assert free_level.m_probability == 0.0
+    assert sum(float(lv.m_probability) for lv in levels) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    "fixed_values",
+    [(1.01, None), (-0.01, None), (float("nan"), None), (float("inf"), None), (0.6, 0.6)],
+    ids=["over-one", "negative", "nan", "infinite", "total-over-one"],
+)
+def test_dirichlet_shrinkage_rejects_invalid_fixed_m_probabilities(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, fixed_values: tuple[float, float | None]
+) -> None:
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE df_invalid_fixed_mass (unique_id INT, fn VARCHAR); "
+        "INSERT INTO df_invalid_fixed_mass VALUES (1, 'Alice'), (2, 'Alice'); "
+        "CREATE TABLE labels_invalid_fixed_mass (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); "
+        "INSERT INTO labels_invalid_fixed_mass VALUES (1, 2, 1.0);"
+    )
+    linker = predict.create_splink_linker(con, "df_invalid_fixed_mass", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False)
+    levels = [lv for lv in linker._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
+    for level, probability in zip(levels, fixed_values, strict=True):
+        if probability is not None:
+            _compat.set_level_probability(level, "m", probability)
+            level._fix_m_probability = True
+
+    with pytest.raises(ValueError, match="Fixed m probabilities"):
+        training.estimate_m_from_pairwise_labels(linker, "labels_invalid_fixed_mass")
+
+
 def test_compute_splink_n_largest_blocks_asymmetric_multi_table(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
     """Verify compute_splink_n_largest_blocks formats per-table filters without column not found crash on asymmetric rules."""
     # Arrange
@@ -249,11 +321,17 @@ def test_dirichlet_shrinkage_per_comparison_null_counts_and_scoped_cleanup(ephem
     )
     linker = predict.create_splink_linker(con, "df_null_m", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn"), cl.LevenshteinAtThresholds("sn", [1, 2])]}, validate_settings=False)
     sn_comp = linker._settings_obj.comparisons[1]
-    _compat.set_level_probability(sn_comp.comparison_levels[1], "m", 0.8)
-    sn_comp.comparison_levels[1]._fix_m_probability = True
+    fixed_lvl = sn_comp.comparison_levels[1]
+    _compat.set_level_probability(fixed_lvl, "m", 0.8)
+    fixed_lvl._fix_m_probability = True
     unfixed_lvl = sn_comp.comparison_levels[2]
     prior_m = _compat.safe_level_probabilities(unfixed_lvl, raw=False)[0]
     assert prior_m is not None
+    free_prior_total = sum(
+        float(_compat.safe_level_probabilities(lv, raw=False)[0] or 0.0)
+        for lv in sn_comp.comparison_levels
+        if not lv.is_null_level and lv is not fixed_lvl
+    )
 
     # Act
     training.estimate_m_from_pairwise_labels(linker, "lbl_null_m", alpha_0=20.0)
@@ -266,7 +344,8 @@ def test_dirichlet_shrinkage_per_comparison_null_counts_and_scoped_cleanup(ephem
     training.estimate_m_from_pairwise_labels(linker2, "lbl_null_m", alpha_0=20.0)
 
     # Assert
-    assert _compat.safe_level_probabilities(unfixed_lvl)[0] == pytest.approx(prior_m)
+    assert _compat.safe_level_probabilities(unfixed_lvl)[0] == pytest.approx(0.2 * prior_m / free_prior_total)
+    assert sum(float(_compat.safe_level_probabilities(lv)[0] or 0.0) for lv in sn_comp.comparison_levels if not lv.is_null_level) == pytest.approx(1.0)
     assert remaining_mu == ["__splink__m_u_counts_otherjob"]
     expected = (20.0 * prior_sn2) / 21.0
     assert _compat.safe_level_probabilities(sn2_exact)[0] == pytest.approx(expected, rel=1e-4)
@@ -552,7 +631,6 @@ def test_dirichlet_shrinkage_reused_linker_fixed_absorb_and_trained_m_sync(ephem
     fix_levels = [lv for lv in linker_fix._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
     _compat.set_level_probability(fix_levels[0], "m", 0.95)
     fix_levels[0]._fix_m_probability = True
-    reg_unfixed = float(_compat.safe_level_probabilities(fix_levels[1], raw=False)[0] or 0.0)
     training.estimate_m_from_pairwise_labels(linker_fix, "lbl_exact_hit", alpha_0=20.0)
 
     linker_mle = predict.create_splink_linker(con, "df_reuse", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False)
@@ -566,7 +644,8 @@ def test_dirichlet_shrinkage_reused_linker_fixed_absorb_and_trained_m_sync(ephem
     assert float(fn_levels[1].m_probability or 0.0) == pytest.approx(shrunk_lev1)
     assert "parameter_estimate_comparisons_chart" in charts
     assert fix_levels[0].m_probability == pytest.approx(0.95)
-    assert fix_levels[1].m_probability == pytest.approx((20.0 * reg_unfixed) / 21.0)
+    assert sum(float(lv.m_probability) for lv in fix_levels[1:]) == pytest.approx(0.05)
+    assert sum(float(lv.m_probability) for lv in fix_levels) == pytest.approx(1.0)
     assert mle_levels[0].m_probability == pytest.approx(1.0 - 1e-6)
     assert mle_levels[1].m_probability == pytest.approx(1e-6)
 

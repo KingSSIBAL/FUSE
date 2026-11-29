@@ -148,7 +148,7 @@ export function AccuracyCurvesViewer({
     return (
       <div role="status" aria-label="No PR or ROC curves available" className="flex flex-col items-center justify-center p-8 border border-border rounded bg-muted/60 text-muted-foreground text-xs" style={{ minHeight: height }}>
         <Activity className="w-6 h-6 mb-2 text-subtle" />
-        <span>{evalMode === 'holdout' ? 'No holdout annotations available yet. Annotate or import holdout pairs to render unbiased Horvitz-Thompson PR and ROC curves.' : 'No labeled pairs available to compute Precision-Recall and ROC curves.'}</span>
+        <span>{evalMode === 'holdout' ? 'No holdout annotations available yet. Annotate or import holdout pairs to render HT-weighted precision-recall and ROC estimates.' : 'No labeled pairs available to compute Precision-Recall and ROC curves.'}</span>
       </div>
     );
   }
@@ -499,10 +499,10 @@ export function AccuracyDashboard({
               <FlaskConical size={14} /><Text size="xs" fw={600}>Evaluation Dataset:</Text>
               <Group gap={4} role="group" aria-label="Evaluation dataset" data-testid="eval-dataset-toggle">
                 <Button size="compact-xs" variant={evalMode === 'auto' ? 'light' : 'subtle'} aria-pressed={evalMode === 'auto'} data-testid="eval-mode-auto-btn" onClick={() => setEvalMode('auto')}>Auto</Button>
-                <Button size="compact-xs" color="grape" variant={evalMode === 'holdout' ? 'light' : 'subtle'} aria-pressed={evalMode === 'holdout'} data-testid="eval-mode-holdout-btn" onClick={() => { setEvalMode('holdout'); setChartTab('curves'); }}>Holdout Evaluation (Horvitz-Thompson unbiased)</Button>
+                <Button size="compact-xs" color="grape" variant={evalMode === 'holdout' ? 'light' : 'subtle'} aria-pressed={evalMode === 'holdout'} data-testid="eval-mode-holdout-btn" onClick={() => { setEvalMode('holdout'); setChartTab('curves'); }}>Holdout Evaluation (HT-weighted estimates)</Button>
                 <Button size="compact-xs" variant={evalMode === 'training' ? 'light' : 'subtle'} aria-pressed={evalMode === 'training'} data-testid="eval-mode-training-btn" onClick={() => setEvalMode('training')}>Training Pairs</Button>
               </Group>
-              {evalMode === 'holdout' && <Badge size="xs" color="grape" variant="light" data-testid="ht-unbiased-badge">Horvitz-Thompson Weighted</Badge>}
+              {evalMode === 'holdout' && <Badge size="xs" color="grape" variant="light" data-testid="ht-weighted-badge">HT Weighted</Badge>}
             </Group>
             <Group gap="xs" wrap="wrap">
               <NativeSelect size="xs" aria-label="Evaluation report format" data-testid="eval-report-format-select" data={[{ value: 'html', label: 'HTML (.html)' }, { value: 'md', label: 'Markdown (.md)' }]} value={reportFormat} onChange={(e) => setReportFormat(e.currentTarget.value === 'md' ? 'md' : 'html')} />
@@ -518,14 +518,15 @@ export function AccuracyDashboard({
             <NativeSelect size="xs" aria-label="Ground-truth cluster column" disabled={evalMode !== 'auto'} data={truthOpts} value={selectedTruthCol} onChange={(e) => { void handleTruthColChange(e.currentTarget.value); }} />
             <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">Labels: {formatInt(metrics?.labelsCount ?? 0)}</Text>
           </Group>
+          {evalMode === 'holdout' && <Text size="xs" c="dimmed" data-testid="holdout-estimator-scope">HT-expanded confusion totals are design-unbiased under the sampling assumptions; precision, recall, F1, and AUC are ratio estimates, not generally unbiased. Estimates cover blocker-generated eligible candidate pairs only—not all possible pairs or blocker recall.</Text>}
         </Stack>
       </Paper>
       <PairwiseLabelImportModal open={showImp} onClose={() => setShowImp(false)} client={client} defaultKind={evalMode === 'holdout' ? 'holdout' : 'imported'} onSuccess={loadKpis} />
-      {metrics && !hasEval && <Alert color="gray" role="status" aria-label="No ground-truth labels available">{evalMode === 'holdout' ? 'No holdout annotations available yet. Generate and annotate a 4-band holdout dataset in Review to compute unbiased Horvitz-Thompson metrics.' : 'No ground-truth labels available for this project. Select a ground-truth column above or import/review pairs.'}</Alert>}
+      {metrics && !hasEval && <Alert color="gray" role="status" aria-label="No ground-truth labels available">{evalMode === 'holdout' ? 'No holdout annotations available yet. Generate and annotate a 4-band holdout dataset in Review to compute HT-weighted metric estimates.' : 'No ground-truth labels available for this project. Select a ground-truth column above or import/review pairs.'}</Alert>}
       <SimpleGrid cols={{ base: 2, lg: 4 }} spacing="sm" role="region" aria-label="Accuracy KPIs">
         <Paper withBorder p="sm" aria-label={`Pairwise F${fBeta} score: ${fmt(hasEval, activeF)}`}>
           <Group justify="space-between"><Text size="xs" c="dimmed" fw={600} tt="uppercase">Pairwise F{fBeta} Score</Text><Group gap={2} role="group" aria-label="F-beta weight selector">{(['0.5', '1', '2'] as const).map((b) => <Button key={b} size="compact-xs" variant={fBeta === b ? 'light' : 'subtle'} aria-pressed={fBeta === b} onClick={() => setFBeta(b)}>F{b}</Button>)}</Group></Group>
-          <Group gap="xs" align="baseline"><Text size="xl" fw={700} ff="monospace" className="tabular-nums">{fmt(hasEval, activeF)}</Text>{hasEval && fBeta === '1' && metrics?.f1Ci95 != null && <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums" data-testid="ht-f1-ci95">±{formatProb(metrics.f1Ci95)} (95% CI)</Text>}</Group>
+          <Group gap="xs" align="baseline"><Text size="xl" fw={700} ff="monospace" className="tabular-nums">{fmt(hasEval, activeF)}</Text>{hasEval && fBeta === '1' && metrics?.f1Ci95 != null && <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums" title="Approximate delta-method interval; coverage is not guaranteed to be exactly 95%." data-testid="ht-f1-ci95">±{formatProb(metrics.f1Ci95)} (approx. 95% CI)</Text>}</Group>
           <Group justify="space-between"><Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">P: {fmt(hasEval, metrics?.pairwisePrecision)}</Text><Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">R: {fmt(hasEval, metrics?.pairwiseRecall)}</Text></Group>
         </Paper>
         <Paper withBorder p="sm" aria-label={`Extended B-Cubed F1: ${fmt(hasB3, metrics?.b3F1)}`}>
