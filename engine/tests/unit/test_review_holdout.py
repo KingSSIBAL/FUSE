@@ -162,35 +162,15 @@ def test_holdout_bands_partition_and_round_robin_invariants() -> None:
 def test_holdout_band0_counts_and_samples_unique_canonical_blocked_pairs() -> None:
     con = duckdb.connect(":memory:")
     try:
-        con.register(
-            "b_tbl",
-            pa.table(
-                {
-                    "join_key_l": ["1", "1", "2", "3"],
-                    "join_key_r": ["2", "2", "1", "4"],
-                }
-            ),
-        )
-        con.register(
-            "s_tbl",
-            pa.table(
-                {
-                    "unique_id_l": pa.array([], type=pa.string()),
-                    "unique_id_r": pa.array([], type=pa.string()),
-                    "match_weight": pa.array([], type=pa.float64()),
-                }
-            ),
-        )
+        con.register("b_tbl", pa.table({"join_key_l": ["1", "1", "2", "3"], "join_key_r": ["2", "2", "1", "4"]}))
+        con.register("s_tbl", pa.table({"unique_id_l": pa.array([], type=pa.string()), "unique_id_r": pa.array([], type=pa.string()), "match_weight": pa.array([], type=pa.float64())}))
 
         result = sample_holdout_bands(con, "b_tbl", "s_tbl", n_per_band=10, seed=42)
 
         assert result["N_h"] == [2, 0, 0, 0]
         assert result["n_sampled"] == [2, 0, 0, 0]
         assert len(result["record_ids"]) == len(set(result["record_ids"])) == 2
-        assert set(result["record_ids"]) == {
-            "default:::1:::default:::2",
-            "default:::3:::default:::4",
-        }
+        assert set(result["record_ids"]) == {"default:::1:::default:::2", "default:::3:::default:::4"}
     finally:
         con.close()
 

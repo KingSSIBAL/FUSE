@@ -308,10 +308,7 @@ def compute_bcubed_metrics(con: duckdb.DuckDBPyConnection, clustered_table: str,
     row = con.execute(q).fetchone()
     invalid_uid_count = int(row[2] or 0) if row else 0
     if invalid_uid_count:
-        raise ValueError(
-            f"B-Cubed metrics require non-null, unique UIDs; found {invalid_uid_count} "
-            f"duplicate or NULL effective UID group(s) across the clustered and truth tables."
-        )
+        raise ValueError(f"B-Cubed metrics require non-null, unique UIDs; found {invalid_uid_count} duplicate or NULL effective UID group(s) across the clustered and truth tables.")
     b3_p, b3_r = (float(row[0] or 0.0), float(row[1] or 0.0)) if row else (0.0, 0.0)
     return {"b3_precision": round(b3_p, 6), "b3_recall": round(b3_r, 6), "b3_f1": round((2.0 * b3_p * b3_r / (b3_p + b3_r)) if (b3_p + b3_r) > 0.0 else 0.0, 6)}
 

@@ -198,10 +198,7 @@ def test_bcubed_missing_predictions_count_as_singletons_and_invalid_uids_fail() 
     con = duckdb.connect(":memory:")
     try:
         con.execute(
-            "CREATE TABLE clusters (unique_id VARCHAR, cluster_id VARCHAR); "
-            "INSERT INTO clusters VALUES ('1', 'pred'); "
-            "CREATE TABLE truth (unique_id VARCHAR, cluster VARCHAR); "
-            "INSERT INTO truth VALUES ('1', 'entity'), ('2', 'entity');"
+            "CREATE TABLE clusters (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO clusters VALUES ('1', 'pred'); CREATE TABLE truth (unique_id VARCHAR, cluster VARCHAR); INSERT INTO truth VALUES ('1', 'entity'), ('2', 'entity');"
         )
 
         metrics = runner.compute_bcubed_metrics(con, "clusters", "truth")

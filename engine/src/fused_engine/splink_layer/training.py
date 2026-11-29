@@ -445,10 +445,7 @@ def estimate_m_from_pairwise_labels(linker: Linker, labels_table_name: str | Non
         nn_list = [[lv for lv in getattr(c, "comparison_levels", ()) if not getattr(lv, "is_null_level", False)] for c in comps]
         saved_priors, priors = _snapshot_level_priors(nn_list)
         for comp, nn, prior in zip(comps, nn_list, priors, strict=True):
-            _fixed_m_probability_mass(
-                [(lv, pv) for lv, pv in zip(nn, prior, strict=True) if getattr(lv, "_fix_m_probability", False)],
-                str(getattr(comp, "output_column_name", None) or ""),
-            )
+            _fixed_m_probability_mass([(lv, pv) for lv, pv in zip(nn, prior, strict=True) if getattr(lv, "_fix_m_probability", False)], str(getattr(comp, "output_column_name", None) or ""))
         try:
             cast("Any", linker.training).estimate_m_from_pairwise_labels(tgt)
             has_mu, level_counts, comp_counts = _read_mu_nonnull_counts(con, linker, before)

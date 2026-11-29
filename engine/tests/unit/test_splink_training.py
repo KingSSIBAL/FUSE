@@ -215,9 +215,7 @@ def test_dirichlet_shrinkage_preserves_fixed_m_probabilities(ephemeral_duckdb_co
 
 
 @pytest.mark.parametrize("label_pair", [(1, 2), (1, 3)], ids=["fixed-level-hit", "free-level-hit"])
-def test_dirichlet_shrinkage_normalizes_around_fixed_m_probability(
-    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, label_pair: tuple[int, int]
-) -> None:
+def test_dirichlet_shrinkage_normalizes_around_fixed_m_probability(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, label_pair: tuple[int, int]) -> None:
     """Fixed-level observations do not enter the free-level posterior, which is scaled to residual probability mass."""
     con = ephemeral_duckdb_con
     con.execute(
@@ -260,14 +258,8 @@ def test_dirichlet_shrinkage_preserves_zero_residual_mass(ephemeral_duckdb_con: 
     assert sum(float(lv.m_probability) for lv in levels) == pytest.approx(1.0)
 
 
-@pytest.mark.parametrize(
-    "fixed_values",
-    [(1.01, None), (-0.01, None), (float("nan"), None), (float("inf"), None), (0.6, 0.6)],
-    ids=["over-one", "negative", "nan", "infinite", "total-over-one"],
-)
-def test_dirichlet_shrinkage_rejects_invalid_fixed_m_probabilities(
-    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, fixed_values: tuple[float, float | None]
-) -> None:
+@pytest.mark.parametrize("fixed_values", [(1.01, None), (-0.01, None), (float("nan"), None), (float("inf"), None), (0.6, 0.6)], ids=["over-one", "negative", "nan", "infinite", "total-over-one"])
+def test_dirichlet_shrinkage_rejects_invalid_fixed_m_probabilities(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, fixed_values: tuple[float, float | None]) -> None:
     con = ephemeral_duckdb_con
     con.execute(
         "CREATE TABLE df_invalid_fixed_mass (unique_id INT, fn VARCHAR); "
@@ -327,11 +319,7 @@ def test_dirichlet_shrinkage_per_comparison_null_counts_and_scoped_cleanup(ephem
     unfixed_lvl = sn_comp.comparison_levels[2]
     prior_m = _compat.safe_level_probabilities(unfixed_lvl, raw=False)[0]
     assert prior_m is not None
-    free_prior_total = sum(
-        float(_compat.safe_level_probabilities(lv, raw=False)[0] or 0.0)
-        for lv in sn_comp.comparison_levels
-        if not lv.is_null_level and lv is not fixed_lvl
-    )
+    free_prior_total = sum(float(_compat.safe_level_probabilities(lv, raw=False)[0] or 0.0) for lv in sn_comp.comparison_levels if not lv.is_null_level and lv is not fixed_lvl)
 
     # Act
     training.estimate_m_from_pairwise_labels(linker, "lbl_null_m", alpha_0=20.0)
