@@ -66,12 +66,15 @@ export default defineConfig({
     include: isStrykerSandbox
       ? [
           'src/api/client.test.ts',
+          'src/api/sse.test.ts',
           'src/hooks/useJobEventSync.test.ts',
           'src/state/stores.test.ts',
           'src/features/review/SltIframeBridge.test.tsx',
           'src/features/review/SltIframeBridge.guards.test.tsx',
+          'src/features/review/labelValidator.test.ts',
           'src/hooks/useGlobalHotkeys.test.ts',
           'src/state/useJobProgressStore.test.ts',
+          'src/lib/columnUtils.test.ts',
         ]
       : ['src/**/*.{test,spec}.{ts,tsx}'],
     setupFiles: ['./src/test/setup.ts'],
