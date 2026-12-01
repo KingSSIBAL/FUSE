@@ -114,7 +114,40 @@ def _normalize_input_tables(con: duckdb.DuckDBPyConnection, input_tables: Mappin
     return norm, tvs
 
 
-def estimate_predict_resources(  # noqa: C901  # ponytail: split when next touched
+def _resolve_avail_disk(project_dir: Path | str | None, disk_free_bytes: int | None) -> int:
+    if disk_free_bytes is not None:
+        return int(disk_free_bytes)
+    with contextlib.suppress(Exception):
+        u: Any = shutil.disk_usage(Path(project_dir) if project_dir is not None else Path.cwd())
+        if hasattr(u, "free"):
+            return int(u.free)
+        return int(u[2] if isinstance(u, (tuple, list)) and len(u) >= 3 else u)
+    return 10 * 1024**3
+
+
+def _fallback_est_pairs(con: duckdb.DuckDBPyConnection, norm_tables: dict[str, str], store: Any, link_type: str) -> int:
+    lt_n = su.normalize_link_mode(link_type)
+    tbl_list = list(norm_tables.values())
+    targets = tbl_list if lt_n not in ("dedupe", "dedupe_only") and len(tbl_list) > 1 else [tbl_list[0]]
+    cnts = [su.count_table_rows(con, tbl, store) for tbl in targets]
+    return min(sum(cnts) * 20, bc.total_pairs_from_counts(cnts, lt_n))
+
+
+def _estimate_enabled_pairs(con: duckdb.DuckDBPyConnection, norm_tables: dict[str, str], enabled: list[Any], sample_fraction: float, store: Any, link_type: str) -> int:
+    sprop = float(sample_fraction) if 0.0 < sample_fraction < 1.0 else None
+    try:
+        norm_rules = [_normalize_rule(r, i) for i, r in enumerate(enabled)]
+        res = bc.count_comparisons(con=con, input_tables=norm_tables, rules=norm_rules, record_sample_proportion=sprop, store=store, link_type=link_type)
+        return res[-1].cumulative_pair_count if res else 0
+    except Exception as exc:
+        if type(exc).__name__ in ("JobCancelledException", "InterruptException"):
+            raise
+        if (c := getattr(con, "_ctx", None)) is not None:
+            c.check_cancelled()
+        return _fallback_est_pairs(con, norm_tables, store, link_type)
+
+
+def estimate_predict_resources(
     con: duckdb.DuckDBPyConnection,
     input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str,
     rules: list[str] | list[dict[str, Any]] | list[Any],
@@ -128,42 +161,34 @@ def estimate_predict_resources(  # noqa: C901  # ponytail: split when next touch
     store: Any = None,
     link_type: str = "dedupe_only",
 ) -> PredictResourceEstimate:
-    if disk_free_bytes is not None:
-        avail = int(disk_free_bytes)
-    else:
-        try:
-            u: Any = shutil.disk_usage(Path(project_dir) if project_dir is not None else Path.cwd())
-            avail = int(u.free if hasattr(u, "free") else (u[2] if isinstance(u, (tuple, list)) and len(u) >= 3 else u))
-        except Exception:
-            avail = 10 * 1024**3
+    avail = _resolve_avail_disk(project_dir, disk_free_bytes)
     norm_tables, temp_views = _normalize_input_tables(con, input_tables)
-    est_pairs, enabled = 0, ([r for r in rules if bc.is_rule_enabled(r)] if rules else [])
+    enabled = [r for r in rules if bc.is_rule_enabled(r)] if rules else []
     try:
-        if enabled:
-            sprop = float(sample_fraction) if 0.0 < sample_fraction < 1.0 else None
-            try:
-                res = bc.count_comparisons(con=con, input_tables=norm_tables, rules=[_normalize_rule(r, i) for i, r in enumerate(enabled)], record_sample_proportion=sprop, store=store, link_type=link_type)
-                est_pairs = res[-1].cumulative_pair_count if res else 0
-            except Exception as exc:
-                if type(exc).__name__ in ("JobCancelledException", "InterruptException"):
-                    raise
-                if (c := getattr(con, "_ctx", None)) is not None:
-                    c.check_cancelled()
-                tot = sum(su.count_table_rows(con, tbl, store) for tbl in norm_tables.values())
-                est_pairs = min(tot * 20, tot * max(0, tot - 1) // 2)
+        est_pairs = _estimate_enabled_pairs(con, norm_tables, enabled, sample_fraction, store, link_type) if enabled else 0
     finally:
         for tv in temp_views:
             with contextlib.suppress(Exception):
                 con.unregister(tv)
-    proj, dur = int(est_pairs * bytes_per_pair), round(max(0.1, est_pairs / 10_000.0), 2)
+    proj = int(est_pairs * bytes_per_pair)
+    dur = round(max(0.1, est_pairs / 10_000.0), 2)
     req = proj + buffer_bytes
-    allowed, warn = avail >= req, None
+    allowed = avail >= req
+    warn: str | None = None
     if not allowed:
         gb = 1024**3
         warn = f"Insufficient disk space for prediction: available {avail / gb:.2f} GB, required {req / gb:.2f} GB (projected {proj / gb:.2f} GB + {buffer_bytes / gb:.2f} GB safety buffer)."
         if raise_if_insufficient:
             raise InsufficientDiskError(warn)
     return PredictResourceEstimate(est_pairs, proj, dur, avail, allowed, warn)
+
+
+def _part_sort_key(p: Path) -> tuple[int, int, str]:
+    if m := re.search(r"(?:blocked|scored)_slice_(\d+)_part_(\d+)$", p.stem):
+        return (int(m.group(1)), int(m.group(2)), p.name)
+    if m2 := re.search(r"_part_(\d+)$", p.stem):
+        return (0, int(m2.group(1)), p.name)
+    return (0, 0, p.name)
 
 
 def _resolve_scored_paths(src: Path | Sequence[Path | str] | str) -> list[Path]:
@@ -175,23 +200,43 @@ def _resolve_scored_paths(src: Path | Sequence[Path | str] | str) -> list[Path]:
     if isinstance(src, (str, Path)):
         p = Path(src).resolve()
         if p.is_dir():
-            return [f for f in sorted(p.glob("*.parquet")) if su.is_valid_parquet(f)]
+            return sorted((f for f in p.glob("*.parquet") if su.is_valid_parquet(f)), key=_part_sort_key)
         if p.is_file():
             return [p]
         if p.parent.is_dir() and ("*" in p.name or "?" in p.name):
-            return sorted(p.parent.glob(p.name))
+            return sorted(p.parent.glob(p.name), key=_part_sort_key)
         raise FileNotFoundError(f"Scored directory or file does not exist: '{p}'")
     raise TypeError(f"Unsupported scored_dir_or_files type: {type(src)}")
 
 
-def _jk_expr(cols: list[str], col_map: Mapping[str, str], s: str, preferred_uid: str | None = None) -> str:
-    jk, src = f"join_key_{s}", f"source_dataset_{s}"
+def _jk_expr(cols: list[str], col_map: Mapping[str, str], s: str, preferred_uid: str | None = None, *, multi_source: bool = False) -> str:
+    jk = f"join_key_{s}"
     if jk_col := col_map.get(jk):
         return su.escape_identifier(jk_col)
     if (uid := su.resolve_pair_id_col(cols, s, preferred_uid=preferred_uid)) is None:
         raise ValueError(f"Scored input files must contain '{jk}' or 'unique_id_{s}' column. Found: {cols}")
-    q_jk, q_uid = su.escape_identifier(jk), su.escape_identifier(uid)
-    return f"CAST({su.escape_identifier(src_col)} AS VARCHAR) || '-__-' || CAST({q_uid} AS VARCHAR) AS {q_jk}" if (src_col := col_map.get(src)) else f"{q_uid} AS {q_jk}"
+    q_jk = su.escape_identifier(jk)
+    q_uid = su.escape_identifier(uid)
+    src_col = col_map.get(f"source_dataset_{s}")
+    if multi_source and src_col:
+        return f"CAST({su.escape_identifier(src_col)} AS VARCHAR) || '-__-' || CAST({q_uid} AS VARCHAR) AS {q_jk}"
+    return f"{q_uid} AS {q_jk}"
+
+
+def _infer_pool_multi_source(con: duckdb.DuckDBPyConnection, input_paths: list[Path], col_map: Mapping[str, str], multi_source: bool | None) -> bool:
+    if multi_source is not None:
+        return multi_source
+    src_l = col_map.get("source_dataset_l")
+    src_r = col_map.get("source_dataset_r")
+    if not src_l or not src_r:
+        return False
+    flist = ", ".join(su.sql_str(p) for p in input_paths)
+    c_sl = _sp.canon_src_sql(su.escape_identifier(src_l))
+    c_sr = _sp.canon_src_sql(su.escape_identifier(src_r))
+    with contextlib.suppress(Exception):
+        q = f"SELECT 1 FROM read_parquet([{flist}], union_by_name=true) WHERE {c_sl} != {c_sr} LIMIT 1"
+        return con.execute(q).fetchone() is not None
+    return False
 
 
 def _write_empty_pool(con: duckdb.DuckDBPyConnection, input_paths: list[Path], target_path: Path) -> Path:
@@ -216,26 +261,32 @@ def generate_review_pool(
     seed: int = 42,
     *,
     preferred_uid: str | None = None,
+    multi_source: bool | None = None,
 ) -> Path:
     if not str(output_path).endswith(".parquet"):
         raise ValueError(f"output_path must end with '.parquet', got '{output_path}'")
-    target_path, input_paths = Path(output_path).resolve(), _resolve_scored_paths(scored_dir_or_files)
+    target_path = Path(output_path).resolve()
+    input_paths = _resolve_scored_paths(scored_dir_or_files)
     if not input_paths or pool_size <= 0 or sum(pq.read_metadata(p).num_rows for p in input_paths) == 0:
         return _write_empty_pool(con, input_paths, target_path)
     cols = list(pq.read_schema(input_paths[0]).names)
     col_map = {c.lower(): c for c in cols}
     if (mw_col := col_map.get("match_weight")) is None:
         raise ValueError(f"Scored input files must contain 'match_weight' column. Found columns: {cols}")
+    is_multi = _infer_pool_multi_source(con, input_paths, col_map, multi_source)
     q_mw = su.escape_identifier(mw_col)
-    def_jk_l, def_jk_r = col_map.get("join_key_l", "join_key_l"), col_map.get("join_key_r", "join_key_r")
+    def_jk_l = col_map.get("join_key_l", "join_key_l")
+    def_jk_r = col_map.get("join_key_r", "join_key_r")
     uid_l = su.resolve_pair_id_col(cols, "l", preferred_uid=preferred_uid, default=def_jk_l) or def_jk_l
     uid_r = su.resolve_pair_id_col(cols, "r", preferred_uid=preferred_uid, default=def_jk_r) or def_jk_r
-    q_uid_l, q_uid_r = su.escape_identifier(uid_l), su.escape_identifier(uid_r)
-    exprs, names = [su.escape_identifier(c) for c in cols], list(cols)
+    q_uid_l = su.escape_identifier(uid_l)
+    q_uid_r = su.escape_identifier(uid_r)
+    exprs = [su.escape_identifier(c) for c in cols]
+    names = list(cols)
     mp_expr = f"1.0 / (1.0 + pow(2.0, -{q_mw})) AS {su.escape_identifier('match_probability')}"
     for cn, ce in (
-        ("join_key_l", _jk_expr(cols, col_map, "l", preferred_uid=preferred_uid)),
-        ("join_key_r", _jk_expr(cols, col_map, "r", preferred_uid=preferred_uid)),
+        ("join_key_l", _jk_expr(cols, col_map, "l", preferred_uid=preferred_uid, multi_source=is_multi)),
+        ("join_key_r", _jk_expr(cols, col_map, "r", preferred_uid=preferred_uid, multi_source=is_multi)),
         ("unique_id_l", f"{q_uid_l} AS {su.escape_identifier('unique_id_l')}"),
         ("unique_id_r", f"{q_uid_r} AS {su.escape_identifier('unique_id_r')}"),
         ("match_key", "'0' AS match_key"),
@@ -245,10 +296,11 @@ def generate_review_pool(
             exprs.append(ce)
             names.append(cn)
     names_lower = {n.lower() for n in names}
-    acols, flist = ", ".join(su.escape_identifier(c) for c in names), ", ".join(su.sql_str(p) for p in input_paths)
+    acols = ", ".join(su.escape_identifier(c) for c in names)
+    flist = ", ".join(su.sql_str(p) for p in input_paths)
     sl = f"COALESCE(CAST({su.escape_identifier(src_l)} AS VARCHAR), 'default')" if (src_l := col_map.get("source_dataset_l")) else "'default'"
     sr = f"COALESCE(CAST({su.escape_identifier(src_r)} AS VARCHAR), 'default')" if (src_r := col_map.get("source_dataset_r")) else "'default'"
-    pid_sel = "" if "pair_id" in names_lower else f", hash({sl}, CAST({q_uid_l} AS VARCHAR), {sr}, CAST({q_uid_r} AS VARCHAR))::UBIGINT AS {su.escape_identifier('pair_id')}"
+    pid_sel = "" if "pair_id" in names_lower else f", {_sp.canonical_pair_id_sql(sl, q_uid_l, sr, q_uid_r)} AS {su.escape_identifier('pair_id')}"
     eff_seed = su.resolve_project_seed(override_seed=seed)
     q = (
         f"WITH sampled AS ("
@@ -374,9 +426,11 @@ def _record_block_slice_ckpt(ctx: JobContext | None, tot_r: int, skey: str, ckey
 
 def _block_single_slice(out_path: Path, slice_tup: tuple[int, int, int, int], is_1d: bool, psize: int, linker: Linker, ctx: JobContext | None) -> list[Path]:
     i, tot_l, j, tot_r = slice_tup
-    ckey, skey, target = f"{i}_{j}", f"slice_{i}_of_{tot_l}", out_path / f"blocked_{i}_{j}.parquet"
+    ckey = f"{i}_{j}"
+    skey = f"slice_{i}_of_{tot_l}"
+    target = out_path / f"blocked_{i}_{j}.parquet"
     raw_parts = list(out_path.glob(f"blocked_slice_{i}_part_*.parquet"))
-    parts = sorted(p for p in raw_parts if su.is_valid_parquet(p))
+    parts = sorted((p for p in raw_parts if su.is_valid_parquet(p)), key=_part_sort_key)
     if (cached := _cached_block_files(ctx, is_1d, tot_r, skey, ckey, target, parts)) is not None:
         return cached
     if tot_r == 1:
@@ -385,10 +439,11 @@ def _block_single_slice(out_path: Path, slice_tup: tuple[int, int, int, int], is
                 stale_p.unlink(missing_ok=True)
     t0 = time.perf_counter()
     _sp.compute_blocked_pairs_for_chunk(linker=linker, left_chunk=(i, tot_l), right_chunk=(j, tot_r), output_path=target, overwrite=True)
-    num_rows, dur = pq.read_metadata(target).num_rows, int((time.perf_counter() - t0) * 1000)
+    num_rows = pq.read_metadata(target).num_rows
+    dur = int((time.perf_counter() - t0) * 1000)
     if num_rows > psize:
         pfiles = _write_slice_partitions(target, out_path, i, psize, ctx)
-        _record_block_slice_ckpt(ctx, 1, skey, ckey, pfiles[0], min(num_rows, psize), dur)
+        _record_block_slice_ckpt(ctx, 1, skey, ckey, out_path, num_rows, dur)
         return pfiles
     if is_1d and target != (p1 := out_path / f"blocked_slice_{i}_part_1.parquet"):
         su.replace_atomic(target, p1)
@@ -423,7 +478,27 @@ def block_pairs_chunked(
     return chunk_files
 
 
-def score_pairs_chunked(  # noqa: C901  # ponytail: split when next touched
+def _resolve_blocked_inputs(blocked_dir: Path | str, blocked_files: Sequence[Path | str] | None) -> list[Path]:
+    if blocked_files is not None:
+        return [p for f in blocked_files if su.is_valid_parquet(p := Path(f).resolve())]
+    bi = Path(blocked_dir).resolve()
+    if bi.is_file():
+        return [bi]
+    return sorted((f for f in bi.glob("*.parquet") if su.is_valid_parquet(f)), key=_part_sort_key)
+
+
+def _is_score_chunk_cached(ctx: JobContext | None, target: Path, ckey: str, b_path: Path) -> bool:
+    if ctx is None:
+        return False
+    ctx.check_cancelled()
+    done = ctx.is_checkpoint_done("score_chunk", target.name) or ctx.is_checkpoint_done("score", ckey)
+    if not (done and target.is_file()):
+        return False
+    t_stat = target.stat()
+    return t_stat.st_size > 0 and t_stat.st_mtime_ns >= b_path.stat().st_mtime_ns and su.is_valid_parquet(target)
+
+
+def score_pairs_chunked(
     con: duckdb.DuckDBPyConnection, blocked_dir: Path | str, output_dir: Path | str, linker: Linker | None = None, threshold_match_weight: float = -8.0, ctx: JobContext | None = None, *, blocked_files: Sequence[Path | str] | None = None
 ) -> list[Path]:
     del con
@@ -434,31 +509,21 @@ def score_pairs_chunked(  # noqa: C901  # ponytail: split when next touched
     if (sobj := getattr(linker, "_settings_obj", None)) is not None:
         with contextlib.suppress(Exception):
             sobj._retain_matching_columns = sobj._retain_intermediate_calculation_columns = False
-    if blocked_files is not None:
-        resolved = [p for f in blocked_files if su.is_valid_parquet(p := Path(f).resolve())]
-    else:
-        bi = Path(blocked_dir).resolve()
-        resolved = [bi] if bi.is_file() else [f for f in sorted(bi.glob("*.parquet")) if su.is_valid_parquet(f)]
+    resolved = _resolve_blocked_inputs(blocked_dir, blocked_files)
     if not resolved:
         return []
     scored: list[Path] = []
     for b_path in resolved:
-        ckey, target = b_path.stem.removeprefix("blocked_"), out_path / f"scored_{b_path.stem.removeprefix('blocked_')}.parquet"
-        if ctx is not None:
-            ctx.check_cancelled()
-            if (
-                (ctx.is_checkpoint_done("score_chunk", target.name) or ctx.is_checkpoint_done("score", ckey))
-                and target.is_file()
-                and (t_stat := target.stat()).st_size > 0
-                and t_stat.st_mtime_ns >= b_path.stat().st_mtime_ns
-                and su.is_valid_parquet(target)
-            ):
-                scored.append(target)
-                continue
+        ckey = b_path.stem.removeprefix("blocked_")
+        target = out_path / f"scored_{ckey}.parquet"
+        if _is_score_chunk_cached(ctx, target, ckey, b_path):
+            scored.append(target)
+            continue
         t0 = time.perf_counter()
         _sp.score_blocked_pairs_chunk(linker=linker, blocked_pairs_path=b_path, output_path=target, threshold_match_weight=threshold_match_weight, retain_matching_columns=False, retain_intermediate_calculation_columns=False, overwrite=True)
         if ctx is not None:
-            nr, dur = pq.read_metadata(target).num_rows, int((time.perf_counter() - t0) * 1000)
+            nr = pq.read_metadata(target).num_rows
+            dur = int((time.perf_counter() - t0) * 1000)
             ctx.record_checkpoint("score_chunk", target.name, str(target), nr, dur)
             ctx.record_checkpoint("score", ckey, str(target), nr, dur)
         scored.append(target)
@@ -466,7 +531,8 @@ def score_pairs_chunked(  # noqa: C901  # ponytail: split when next touched
 
 
 def _resolve_predict_model(ctx: JobContext, params: dict[str, Any]) -> tuple[ModelVersion | None, str, float, float]:
-    req_ver, mode = params.get("model_version"), str(params.get("mode", "pool")).lower()
+    req_ver = params.get("model_version")
+    mode = str(params.get("mode", "pool")).lower()
     req_canon = canonical_model_version_id(str(req_ver)) if req_ver is not None else None
     mv: ModelVersion | None = ctx.store.get_active_or_latest_model(req_ver)
     if mv is None:
@@ -479,7 +545,7 @@ def _resolve_predict_model(ctx: JobContext, params: dict[str, Any]) -> tuple[Mod
     mver = canonical_model_version_id(mv.version) if mv.version else (req_canon or "v1")
     tval = params["threshold"] if params.get("threshold") is not None else params.get("threshold_match_weight")
     center = float(tval) if tval is not None else float(mv.threshold_weight or 0.0)
-    floor = float(params["score_floor"]) if params.get("score_floor") is not None else (min(-8.0, center - 6.0) if mode == "pool" else min(center, -4.0))
+    floor = float(params["score_floor"]) if params.get("score_floor") is not None else (min(-8.0, center - 6.0) if mode == "pool" else min(-4.0, center - 6.0))
     return mv, mver, center, floor
 
 
@@ -653,9 +719,15 @@ def _finalize_review_pool(
         ctx.report_progress(75, 100, eta_s=2)
         seed = su.resolve_project_seed(cfg, params.get("seed"))
         su.apply_deterministic_seed(con, seed)
-        generate_review_pool(con, sfiles, pfile, threshold_weight=center if center > -8.0 else 0.0, pool_size=pool_size, seed=seed, preferred_uid=sdict.get("unique_id_column_name"))
+        is_multi = su.normalize_link_mode(eff_link_type) not in ("dedupe", "dedupe_only")
+        pref_uid = sdict.get("unique_id_column_name")
+        generate_review_pool(con, sfiles, pfile, threshold_weight=center, pool_size=pool_size, seed=seed, preferred_uid=pref_uid, multi_source=is_multi)
+        pool_rows = pq.read_metadata(pfile).num_rows
+        if pool_rows == 0 and any(pq.read_metadata(sf).num_rows > 0 for sf in sfiles):
+            generate_review_pool(con, sfiles, pfile, threshold_weight=center, pool_size=pool_size, boundary_width=1e9, seed=seed, preferred_uid=pref_uid, multi_source=is_multi)
+            pool_rows = pq.read_metadata(pfile).num_rows
         _write_pool_link_type(pfile, eff_link_type, seed=seed)
-        ctx.record_checkpoint("pool", "0_0", str(pfile), pq.read_metadata(pfile).num_rows, 0)
+        ctx.record_checkpoint("pool", "0_0", str(pfile), pool_rows, 0)
     except Exception as exc:
         if mode == "pool" or type(exc).__name__ in ("JobCancelledException", "InterruptException") or ctx.is_cancelled():
             raise

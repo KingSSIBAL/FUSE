@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 import pytest
 import splink.comparison_library as cl
 from splink import SettingsCreator, block_on
+from sqlalchemy import select
 
 import fused_engine.api.routers.predict as predict_router
 import fused_engine.predict as pred_mod
@@ -23,7 +24,7 @@ from fused_engine.jobs.context import CancellableCursor, JobCancelledException, 
 from fused_engine.schemas import PreflightRequest
 from fused_engine.splink_layer import predict as splink_predict_mod
 from fused_engine.splink_layer.predict import create_splink_linker
-from fused_engine.storage.models import Job, ModelVersion
+from fused_engine.storage.models import Job, JobCheckpoint, ModelVersion
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
@@ -557,3 +558,43 @@ def test_predict_preflight_floor_warning_and_superseded_interrupt_409(tmp_path: 
             predict_router.predict_preflight(PreflightRequest(), store=st)
         assert exc_irq_pre.value.status_code == 409
         assert exc_irq_pre.value.code == "PREFLIGHT_SUPERSEDED"
+
+
+def test_block_slice_checkpoint_row_count_numeric_part_sort_and_link_only_fallback_clamp(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify block_slice records full num_rows, _part_k sorts numerically across >=10 parts, and link_only fallback clamps to cartesian max."""
+    con = ephemeral_duckdb_con
+    with ProjectStore(tmp_path / "proj_part_order") as st:
+        st.initialize_layout("PartOrder")
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_p12", kind="score_full", status="running"))
+            s.commit()
+        ctx = JobContext("j_p12", "score_full", {}, st, threading.Event())
+        t12 = pa.table({"unique_id_l": list(range(12)), "unique_id_r": list(range(100, 112)), "match_weight": [1.0] * 12})
+        monkeypatch.setattr(splink_predict_mod, "compute_blocked_pairs_for_chunk", lambda *_a, **kw: pq.write_table(t12, kw["output_path"]))
+        bdir = tmp_path / "b12"
+        sdir = tmp_path / "s12"
+        p_built = pred_mod.block_pairs_chunked(con, "d", bdir, num_chunks=1, linker=MagicMock(), ctx=ctx, chunk_size=1)
+        assert len(p_built) == 12
+        with st.get_sqlite_session() as s:
+            ckpt = s.scalar(select(JobCheckpoint).where(JobCheckpoint.job_id == "j_p12", JobCheckpoint.step == "block_slice", JobCheckpoint.chunk_key == "slice_1_of_1"))
+            assert ckpt is not None
+            assert ckpt.row_count == 12
+
+        p_resumed = pred_mod.block_pairs_chunked(con, "d", bdir, num_chunks=1, linker=MagicMock(), ctx=ctx, chunk_size=1)
+        assert [p.name for p in p_resumed] == [f"blocked_slice_1_part_{k}.parquet" for k in range(1, 13)]
+
+        seen_inputs: list[str] = []
+
+        def _fake_score(**kw: Any) -> None:
+            seen_inputs.append(kw["blocked_pairs_path"].name)
+            pq.write_table(t12.slice(0, 1), kw["output_path"])
+
+        monkeypatch.setattr(splink_predict_mod, "score_blocked_pairs_chunk", _fake_score)
+        scored = pred_mod.score_pairs_chunked(con, bdir, sdir, linker=MagicMock())
+        assert seen_inputs == [f"blocked_slice_1_part_{k}.parquet" for k in range(1, 13)]
+        assert [p.name for p in scored] == [f"scored_slice_1_part_{k}.parquet" for k in range(1, 13)]
+
+    con.execute("CREATE TABLE lo_big (unique_id INT, sn VARCHAR); INSERT INTO lo_big SELECT i, 'S' FROM range(1, 101) t(i); CREATE TABLE lo_one (unique_id INT, sn VARCHAR); INSERT INTO lo_one VALUES (999, 'S');")
+    monkeypatch.setattr(bc, "count_comparisons", lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    est_lo = pred_mod.estimate_predict_resources(con, {"a": "lo_big", "b": "lo_one"}, ["l.sn = r.sn"], link_type="link_only")
+    assert est_lo.estimated_pairs == 100

@@ -141,6 +141,165 @@ def _pair_excl_sql(pair_tbl: str | None, uid_l_expr: str, src_l_expr: str, uid_r
     return f" AND NOT EXISTS (SELECT 1 FROM {q_tbl} p WHERE {m1} OR {m2})"
 
 
+def _apportion_batch_quotas(batch_size: int, mix_uncertain: float, mix_random: float, mix_suspicious: float) -> tuple[tuple[int, int, int], tuple[float, float, float]]:
+    w0 = max(0.0, float(mix_uncertain))
+    w1 = max(0.0, float(mix_random))
+    w2 = max(0.0, float(mix_suspicious))
+    tot = w0 + w1 + w2
+    ws = (w0 / tot, w1 / tot, w2 / tot) if tot > 0.0 else (1.0, 0.0, 0.0)
+    floors = [math.floor(batch_size * ws[0]), math.floor(batch_size * ws[1]), math.floor(batch_size * ws[2])]
+    rem = batch_size - (floors[0] + floors[1] + floors[2])
+    order = sorted((i for i in (0, 1, 2) if ws[i] > 0.0), key=lambda i: (-(batch_size * ws[i] - floors[i]), i))
+    for idx in order[:rem]:
+        floors[idx] += 1
+    return (floors[0], floors[1], floors[2]), ws
+
+
+def _non_susp_stratum_sql(n_unc: int, n_str: int, n_sus: int, w_unc: float, w_str: float) -> str:
+    if w_unc <= 0.0:
+        return "'stratified'"
+    if w_str <= 0.0:
+        return "'uncertain'"
+    unc_share = w_unc / (w_unc + w_str)
+    eff_unc = f"GREATEST({n_unc}, LEAST(cnt_ns - {n_str}, {n_unc} + CAST(CEIL(GREATEST(0, {n_sus} - cnt_sus) * {unc_share}) AS BIGINT)))"
+    return f"CASE WHEN ns_rn <= {eff_unc} THEN 'uncertain' ELSE 'stratified' END"
+
+
+def _build_review_batch_sql(
+    src_sql: str,
+    q_uid_l: str,
+    q_uid_r: str,
+    src_l: str,
+    src_r: str,
+    q_mw: str,
+    mp: str,
+    seen_sql: str,
+    susp_sql: str,
+    pair_sql: str,
+    quotas: tuple[int, int, int],
+    weights: tuple[float, float, float],
+    *,
+    batch_size: int,
+    th: float,
+    sd: int,
+    dedup_pairs: bool,
+) -> str:
+    n_unc, n_str, n_sus = quotas
+    w_unc, w_str, w_sus = weights
+    eff_susp = susp_sql if w_sus > 0.0 else "FALSE"
+    ns_stratum = _non_susp_stratum_sql(n_unc, n_str, n_sus, w_unc, w_str)
+    c_list = "unique_id, source_dataset, best_candidate_id, best_candidate_src, match_weight, match_probability, dist_to_thresh, stratum, priority_metric"
+    q_pred = f"(stratum = 'uncertain' AND srn <= {n_unc}) OR (stratum = 'stratified' AND srn <= {n_str}) OR (stratum = 'suspicious' AND srn <= {n_sus})"
+    sq_expr = f"CASE stratum WHEN 'uncertain' THEN {max(1e-6, batch_size * w_unc)} WHEN 'stratified' THEN {max(1e-6, batch_size * w_str)} ELSE {max(1e-6, batch_size * w_sus)} END"
+    pos_clauses = [f"stratum = {su.sql_str(nm)}" for nm, w in (("uncertain", w_unc), ("stratified", w_str), ("suspicious", w_sus)) if w > 0.0]
+    pos_pred = " OR ".join(pos_clauses) if pos_clauses else "TRUE"
+    ord_cond = "(ns_a < ns_b OR (ns_a = ns_b AND unique_id <= best_candidate_id))"
+    mirror_sql = (
+        ""
+        if dedup_pairs
+        else (
+            " UNION ALL SELECT unique_id, source_dataset, best_candidate_id, best_candidate_src, "
+            "match_weight, match_probability, dist_to_thresh, "
+            "CASE WHEN is_susp THEN 'suspicious' ELSE 'uncertain' END AS stratum, dist_to_thresh AS priority_metric, "
+            f"ROW_NUMBER() OVER (ORDER BY dist_to_thresh ASC, hash(source_dataset, unique_id, {sd}) ASC) AS srn, "
+            "1.0 AS sq, 3 AS fb FROM pair_ranked WHERE pair_rn > 1"
+        )
+    )
+    return f"""
+        WITH pair_base AS (
+            SELECT CAST({q_uid_l} AS VARCHAR) AS uid_l, {src_l} AS src_l,
+                   CAST({q_uid_r} AS VARCHAR) AS uid_r, {src_r} AS src_r,
+                   COALESCE(CAST({q_mw} AS DOUBLE), 0.0) AS match_weight,
+                   CAST({mp} AS DOUBLE) AS match_probability
+            FROM {src_sql}
+            WHERE (CAST({q_uid_l} AS VARCHAR) != CAST({q_uid_r} AS VARCHAR) OR {src_l} != {src_r}){pair_sql}
+        ),
+        record_candidates AS (
+            SELECT uid_l AS unique_id, src_l AS source_dataset, uid_r AS best_candidate_id,
+                   src_r AS best_candidate_src, match_weight, match_probability,
+                   ABS(match_weight - {th}) AS dist_to_thresh FROM pair_base
+            UNION ALL
+            SELECT uid_r AS unique_id, src_r AS source_dataset, uid_l AS best_candidate_id,
+                   src_l AS best_candidate_src, match_weight, match_probability,
+                   ABS(match_weight - {th}) AS dist_to_thresh FROM pair_base
+        ),
+        record_best AS (
+            SELECT unique_id, source_dataset, best_candidate_id, best_candidate_src,
+                   match_weight, match_probability, dist_to_thresh,
+                   ({eff_susp}) AS is_susp,
+                   regexp_replace(LOWER(source_dataset), '^(?:norm_|src_|input_)+', '') AS ns_a,
+                   regexp_replace(LOWER(best_candidate_src), '^(?:norm_|src_|input_)+', '') AS ns_b
+            FROM record_candidates {seen_sql}
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY source_dataset, unique_id
+                ORDER BY CASE WHEN ({eff_susp}) AND match_weight >= {th} THEN 0 ELSE 1 END ASC,
+                         CASE WHEN ({eff_susp}) AND match_weight >= {th} THEN -(match_weight - {th}) ELSE dist_to_thresh END ASC,
+                         hash(source_dataset, unique_id, best_candidate_src, best_candidate_id, {sd}) ASC
+            ) = 1
+        ),
+        pair_ranked AS (
+            SELECT unique_id, source_dataset, best_candidate_id, best_candidate_src,
+                   match_weight, match_probability, dist_to_thresh, is_susp,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY CASE WHEN {ord_cond} THEN ns_a ELSE ns_b END,
+                                    CASE WHEN {ord_cond} THEN unique_id ELSE best_candidate_id END,
+                                    CASE WHEN {ord_cond} THEN ns_b ELSE ns_a END,
+                                    CASE WHEN {ord_cond} THEN best_candidate_id ELSE unique_id END
+                       ORDER BY CASE WHEN is_susp THEN 0 ELSE 1 END ASC,
+                                dist_to_thresh ASC,
+                                hash(source_dataset, unique_id, {sd}) ASC
+                   ) AS pair_rn
+            FROM record_best
+        ),
+        primary_pairs AS (
+            SELECT unique_id, source_dataset, best_candidate_id, best_candidate_src,
+                   match_weight, match_probability, dist_to_thresh, is_susp,
+                   COUNT(*) FILTER (WHERE NOT is_susp) OVER () AS cnt_ns,
+                   COUNT(*) FILTER (WHERE is_susp) OVER () AS cnt_sus,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY is_susp
+                       ORDER BY dist_to_thresh ASC, hash(source_dataset, unique_id, {sd}) ASC
+                   ) AS ns_rn
+            FROM pair_ranked WHERE pair_rn = 1
+        ),
+        dedup_records AS (
+            SELECT unique_id, source_dataset, best_candidate_id, best_candidate_src,
+                   match_weight, match_probability, dist_to_thresh,
+                   CASE WHEN is_susp THEN 'suspicious' ELSE {ns_stratum} END AS stratum,
+                   CASE WHEN is_susp THEN (CASE WHEN match_weight >= {th} THEN -(match_weight - {th}) ELSE dist_to_thresh END)
+                        WHEN ({ns_stratum}) = 'uncertain' THEN dist_to_thresh
+                        ELSE CAST(ABS(hash(source_dataset, unique_id, {sd}) % 1000) AS DOUBLE) END AS priority_metric
+            FROM primary_pairs
+        ),
+        band_ranked AS (
+            SELECT {c_list}, ROW_NUMBER() OVER (
+                PARTITION BY stratum,
+                    CASE WHEN stratum = 'stratified' THEN CAST(FLOOR(match_weight) AS BIGINT) ELSE 0 END
+                ORDER BY priority_metric ASC, hash(source_dataset, unique_id, {sd}) ASC
+            ) AS brn FROM dedup_records
+        ),
+        ranked_strata AS (
+            SELECT {c_list}, ROW_NUMBER() OVER (
+                PARTITION BY stratum
+                ORDER BY CASE WHEN stratum = 'stratified' THEN brn ELSE 0 END ASC,
+                         priority_metric ASC, hash(source_dataset, unique_id, {sd}) ASC
+            ) AS srn FROM band_ranked
+        ),
+        quota_selected AS (
+            SELECT {c_list}, srn, {sq_expr} AS sq, 0 AS fb FROM ranked_strata WHERE {q_pred}
+            UNION ALL
+            SELECT {c_list}, srn, {sq_expr} AS sq, 1 AS fb FROM ranked_strata WHERE NOT ({q_pred}) AND ({pos_pred})
+            UNION ALL
+            SELECT {c_list}, srn, 1.0 AS sq, 2 AS fb FROM ranked_strata WHERE NOT ({q_pred}) AND NOT ({pos_pred}){mirror_sql}
+        )
+        SELECT unique_id, source_dataset, best_candidate_id, best_candidate_src,
+               match_weight, match_probability, stratum
+        FROM quota_selected
+        ORDER BY fb ASC, (CAST(srn AS DOUBLE) - 0.5) / sq ASC, dist_to_thresh ASC, hash(source_dataset, unique_id, {sd}) ASC
+        LIMIT {int(batch_size)}
+    """
+
+
 def sample_review_batch_cte(
     con: Any,
     pool_table_or_path: Any,
@@ -155,82 +314,21 @@ def sample_review_batch_cte(
     mix_random: float = 0.20,
     mix_suspicious: float = 0.10,
     preferred_uid: str | None = None,
+    dedup_pairs: bool = False,
 ) -> list[dict[str, Any]]:
     if batch_size <= 0:
         return []
-    tot = max(1e-6, float(mix_uncertain) + float(mix_random) + float(mix_suspicious))
-    n_unc = max(1, round(batch_size * float(mix_uncertain) / tot)) if mix_uncertain > 0 else 0
-    n_str = max(0, round(batch_size * float(mix_random) / tot))
-    n_sus = max(0, batch_size - n_unc - n_str)
+    quotas, weights = _apportion_batch_quotas(batch_size, mix_uncertain, mix_random, mix_suspicious)
     src_sql, _, uid_l, uid_r, src_l, src_r, mw, mp = _source_meta(con, pool_table_or_path, preferred_uid=preferred_uid)
-    q_uid_l, q_uid_r, q_mw = su.escape_identifier(uid_l), su.escape_identifier(uid_r), su.escape_identifier(mw)
-    th, sd = float(threshold_weight), int(seed)
-    c_list = "unique_id, source_dataset, best_candidate_id, best_candidate_src, match_weight, match_probability, dist_to_thresh, stratum, priority_metric"
-    q_pred = f"(stratum = 'uncertain' AND srn <= {n_unc}) OR (stratum = 'stratified' AND srn <= {n_str}) OR (stratum = 'suspicious' AND srn <= {n_sus})"
-    sq_expr = f"CASE stratum WHEN 'uncertain' THEN {max(1, n_unc)} WHEN 'stratified' THEN {max(1, n_str)} ELSE {max(1, n_sus)} END"
+    q_uid_l = su.escape_identifier(uid_l)
+    q_uid_r = su.escape_identifier(uid_r)
+    q_mw = su.escape_identifier(mw)
     with _register_uid_table(con, seen_uids) as seen_meta, _register_uid_table(con, suspicious_uids) as susp_meta, _register_pair_table(con, seen_pairs) as pair_tbl:
         seen_sql, _ = _uid_cond(seen_meta, "unique_id", "source_dataset", negate=True)
         susp_sql, _ = _uid_cond(susp_meta, "unique_id", "source_dataset")
         pair_sql = _pair_excl_sql(pair_tbl, f"CAST({q_uid_l} AS VARCHAR)", src_l, f"CAST({q_uid_r} AS VARCHAR)", src_r)
-        rel = con.sql(f"""
-            WITH pair_base AS (
-                SELECT CAST({q_uid_l} AS VARCHAR) AS uid_l, {src_l} AS src_l,
-                       CAST({q_uid_r} AS VARCHAR) AS uid_r, {src_r} AS src_r,
-                       COALESCE(CAST({q_mw} AS DOUBLE), 0.0) AS match_weight,
-                       CAST({mp} AS DOUBLE) AS match_probability
-                FROM {src_sql}
-                WHERE (CAST({q_uid_l} AS VARCHAR) != CAST({q_uid_r} AS VARCHAR) OR {src_l} != {src_r}){pair_sql}
-            ),
-            record_candidates AS (
-                SELECT uid_l AS unique_id, src_l AS source_dataset, uid_r AS best_candidate_id,
-                       src_r AS best_candidate_src, match_weight, match_probability,
-                       ABS(match_weight - {th}) AS dist_to_thresh FROM pair_base
-                UNION ALL
-                SELECT uid_r AS unique_id, src_r AS source_dataset, uid_l AS best_candidate_id,
-                       src_l AS best_candidate_src, match_weight, match_probability,
-                       ABS(match_weight - {th}) AS dist_to_thresh FROM pair_base
-            ),
-            dedup_records AS (
-                SELECT unique_id, source_dataset, best_candidate_id, best_candidate_src,
-                       match_weight, match_probability, dist_to_thresh,
-                       CASE WHEN {susp_sql} THEN 'suspicious' WHEN dist_to_thresh <= 2.0
-                            THEN 'uncertain' ELSE 'stratified' END AS stratum,
-                       CASE WHEN {susp_sql} THEN -ABS(match_weight) WHEN dist_to_thresh <= 2.0
-                            THEN dist_to_thresh
-                            ELSE CAST(ABS(hash(source_dataset, unique_id, {sd}) % 1000) AS DOUBLE) END AS priority_metric
-                FROM record_candidates {seen_sql}
-                QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY source_dataset, unique_id
-                    ORDER BY dist_to_thresh ASC,
-                             hash(source_dataset, unique_id, best_candidate_src, best_candidate_id, {sd}) ASC
-                ) = 1
-            ),
-            band_ranked AS (
-                SELECT {c_list}, ROW_NUMBER() OVER (
-                    PARTITION BY stratum,
-                        CASE WHEN stratum = 'stratified' THEN CAST(FLOOR(match_weight) AS BIGINT) ELSE 0 END
-                    ORDER BY priority_metric ASC, hash(source_dataset, unique_id, {sd}) ASC
-                ) AS brn FROM dedup_records
-            ),
-            ranked_strata AS (
-                SELECT {c_list}, ROW_NUMBER() OVER (
-                    PARTITION BY stratum
-                    ORDER BY CASE WHEN stratum = 'stratified' THEN brn ELSE 0 END ASC,
-                             priority_metric ASC, hash(source_dataset, unique_id, {sd}) ASC
-                ) AS srn FROM band_ranked
-            ),
-            quota_selected AS (
-                SELECT {c_list}, srn, {sq_expr} AS sq, 0 AS fb FROM ranked_strata WHERE {q_pred}
-                UNION ALL
-                SELECT {c_list}, srn, 1 AS sq, 1 AS fb FROM ranked_strata WHERE NOT ({q_pred})
-            )
-            SELECT unique_id, source_dataset, best_candidate_id, best_candidate_src,
-                   match_weight, match_probability, stratum
-            FROM quota_selected
-            ORDER BY fb ASC, (CAST(srn AS DOUBLE) - 0.5) / sq ASC, dist_to_thresh ASC, hash(source_dataset, unique_id, {sd}) ASC
-            LIMIT {int(batch_size)}
-        """)
-        return cast("list[dict[str, Any]]", rel.to_arrow_table().to_pylist())
+        sql = _build_review_batch_sql(src_sql, q_uid_l, q_uid_r, src_l, src_r, q_mw, mp, seen_sql, susp_sql, pair_sql, quotas, weights, batch_size=batch_size, th=float(threshold_weight), sd=int(seed), dedup_pairs=dedup_pairs)
+        return cast("list[dict[str, Any]]", con.sql(sql).to_arrow_table().to_pylist())
 
 
 def _min_weight_filter_sql(q_mw: str, min_weight: float | None) -> str:
@@ -399,9 +497,10 @@ def _band0_rel_sql(con: Any, blocked_src: Any, scored_norm_sql: str, q_ho_scored
     if has_blocked:
         blocked_norm = _holdout_norm_rel_sql(con, blocked_src, preferred_uid=preferred_uid, default_source=default_source, pair_tbl=pair_tbl, with_scores=False)
         return (
-            "SELECT b.canon_src_l, b.uid_l, b.canon_src_r, b.uid_r, b.match_weight, b.match_probability "
+            "SELECT b.canon_src_l, b.uid_l, b.canon_src_r, b.uid_r, MAX(b.match_weight) AS match_weight, MAX(b.match_probability) AS match_probability "
             f"FROM ({blocked_norm}) b ANTI JOIN {q_ho_scored} s "
-            "ON b.canon_src_l = s.canon_src_l AND b.uid_l = s.uid_l AND b.canon_src_r = s.canon_src_r AND b.uid_r = s.uid_r"
+            "ON b.canon_src_l = s.canon_src_l AND b.uid_l = s.uid_l AND b.canon_src_r = s.canon_src_r AND b.uid_r = s.uid_r "
+            "GROUP BY b.canon_src_l, b.uid_l, b.canon_src_r, b.uid_r"
         )
     return f"SELECT canon_src_l, uid_l, canon_src_r, uid_r, MAX(match_weight) AS match_weight, MAX(match_probability) AS match_probability FROM ({scored_norm_sql}) WHERE match_weight < {c0} GROUP BY canon_src_l, uid_l, canon_src_r, uid_r"
 
