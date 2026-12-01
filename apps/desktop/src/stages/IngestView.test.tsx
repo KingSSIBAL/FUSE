@@ -18,7 +18,8 @@ import {
   buildProjectConfig,
   typedProblemResponse,
 } from '@/test/mswTyped';
-import { FilePickerIngest, IngestView } from './IngestView';
+import { IngestView } from './IngestView';
+import { FilePickerIngest } from './ingest/FilePickerIngest';
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: vi.fn(() => false) }));

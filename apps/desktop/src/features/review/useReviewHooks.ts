@@ -1,14 +1,13 @@
 import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { QueryClientContext, useMutation } from '@tanstack/react-query';
 import { waitForJob } from '@/api/client';
-import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
 import { syncActiveModelMetadata } from '@/hooks/useJobEventSync';
 import { markDownstreamStale } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
-import { useUIStore } from '@/state/useUIStore';
+import { invalidateMatchingCaches, useUIStore } from '@/state/useUIStore';
 
 export function useProjectGuard(onProjectChange: () => void) {
   const currentProjectId = useUIStore((s) => s.currentProjectId);
@@ -132,9 +131,7 @@ export function useRetrainRound(onComplete?: () => void) {
         if (isStaleOrCancelled()) return;
         useJobProgressStore.getState().updateProgress({ jobId: job_id, progress: 1, status: 'done' });
         setDrawerOpen(false);
-        for (const queryKey of [queryKeys.training.all, queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.predict.all, queryKeys.outputs.all]) {
-          void qc?.invalidateQueries({ queryKey });
-        }
+        invalidateMatchingCaches(qc);
         await syncActiveModelMetadata(client, isStaleOrCancelled);
         if (isStaleOrCancelled()) return;
         markDownstreamStale('review', 'Model retrained — re-run Predict & Cluster to update clusters.');

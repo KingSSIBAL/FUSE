@@ -20,7 +20,6 @@ import {
   KeyboardShortcutsModal,
   NextStepBanner,
   StalenessBanner,
-  type StalenessOriginKey,
 } from './AppShell';
 import { StageSidebar } from './StageSidebar';
 import App from '@/App';
@@ -306,9 +305,11 @@ describe('StalenessBanner reason routing & Focus Mode chrome suppression', () =>
     ['Labels imported', 'matching', 'training'],
     ['Simulation oracle auto-labeled pairs', 'matching', 'training'],
     ['Source files modified', 'ingest', 'profile'],
+    ['Source mapping applied', 'ingest', 'profile'],
     ['Column mappings modified', 'ingest', 'profile'],
     ['Unique ID updated for src_a', 'ingest', 'profile'],
     ['Normalization macros modified', 'ingest', 'macros'],
+    ['Normalization macro applied', 'ingest', 'macros'],
     ['Synonym overrides modified', 'ingest', 'macros'],
     ['Blocking rules modified', 'matching', 'predict'],
     ['Model v2 applied from clerical review', 'matching', 'predict'],
@@ -367,116 +368,46 @@ describe('StalenessBanner reason routing & Focus Mode chrome suppression', () =>
   });
 });
 
-describe('StalenessBanner typed stage-key routing & fallbacks', () => {
+describe('StalenessBanner persisted origin, pre-model guard & onRecompute', () => {
   beforeEach(setupShellEnv);
   afterEach(teardownShellEnv);
 
-  it.each([
-    ['sources', 'ingest', 'sources'],
-    ['ingest_schema', 'ingest', 'profile'],
-    ['normalize', 'ingest', 'macros'],
-    ['materialized_norm', 'matching', 'training'],
-    ['blocking', 'matching', 'predict'],
-    ['comparisons', 'matching', 'training'],
-    ['training_config', 'matching', 'training'],
-    ['model_applied', 'matching', 'predict'],
-    ['review_labels', 'matching', 'training'],
-    ['ground_truth', 'review', 'dashboard'],
-    ['predict', 'matching', 'predict'],
-    ['outputs', 'matching', 'predict'],
-  ] as ReadonlyArray<readonly [StalenessOriginKey, string, string]>)('routes explicit originStage "%s" to %s/%s', (originKey, expectedStage, expectedSubStep) => {
-    useUIStore.getState().setSelectedProject('proj_origin_keys', {
-      id: 'proj_origin_keys',
-      name: 'Origin Keys',
-      path: 'C:/origin',
-      linkMode: 'dedupe_only',
-      activeModelVersion: 1,
-      isModelApplied: true,
-      hasSources: true,
-      isProfiled: true,
-      isNormalized: true,
-      hasModel: true,
-      hasPredictions: true,
-      hasClusters: true,
-      labelCount: 0,
+  it('routes persisted StageStatusRecord.origin directly without string matching and enforces !hasModel on all predict routes', () => {
+    useUIStore.getState().setSelectedProject('proj_origin', {
+      id: 'proj_origin', name: 'Origin', path: 'C:/origin', linkMode: 'dedupe_only',
+      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true,
+      isNormalized: true, hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 0,
     });
     useUIStore.getState().setActiveStage('outputs', 'clusters');
-    useUIStore.getState().setStageStatus('outputs', 'stale', 'Generic stale notice');
+    useUIStore.getState().setStageStatus('outputs', 'stale', 'Opaque server message', 'normalize');
 
-    renderWithProviders(<StalenessBanner originStage={originKey} />);
-    fireEvent.click(screen.getByRole('button', { name: /Recompute Artifacts/i }));
-
-    expect(useUIStore.getState().activeStage).toBe(expectedStage);
-    expect(useUIStore.getState().activeSubStep[expectedStage]).toBe(expectedSubStep);
-  });
-
-  it.each([
-    ['projects', 'ingest', 'sources'],
-    ['ingest', 'ingest', 'profile'],
-    ['matching', 'matching', 'predict'],
-    ['review', 'matching', 'predict'],
-    ['outputs', 'matching', 'predict'],
-  ] as const)('falls back cleanly for stage "%s" when reason is unrecognized', (stageOverride, expectedStage, expectedSubStep) => {
-    useUIStore.getState().setSelectedProject('proj_fallback', {
-      id: 'proj_fallback',
-      name: 'Fallback',
-      path: 'C:/fallback',
-      linkMode: 'dedupe_only',
-      activeModelVersion: 1,
-      isModelApplied: true,
-      hasSources: true,
-      isProfiled: true,
-      isNormalized: true,
-      hasModel: true,
-      hasPredictions: true,
-      hasClusters: true,
-      labelCount: 0,
-    });
-    useUIStore.getState().setActiveStage('outputs', 'clusters');
-    useUIStore.getState().setStageStatus(stageOverride, 'stale', 'Unrecognized custom warning');
-
-    renderWithProviders(<StalenessBanner stageOverride={stageOverride} />);
-    fireEvent.click(screen.getByRole('button', { name: /Recompute Artifacts/i }));
-
-    expect(useUIStore.getState().activeStage).toBe(expectedStage);
-    expect(useUIStore.getState().activeSubStep[expectedStage]).toBe(expectedSubStep);
-  });
-
-  it('enforces metadata preconditions (!hasSources, !hasModel) and honors onRecompute', () => {
-    useUIStore.getState().setSelectedProject('proj_precond', {
-      id: 'proj_precond',
-      name: 'Preconditions',
-      path: 'C:/precond',
-      linkMode: 'dedupe_only',
-      activeModelVersion: null,
-      isModelApplied: false,
-      hasSources: false,
-      isProfiled: false,
-      isNormalized: false,
-      hasModel: false,
-      hasPredictions: false,
-      hasClusters: false,
-      labelCount: 0,
-    });
-    useUIStore.getState().setActiveStage('ingest', 'profile');
-    useUIStore.getState().setStageStatus('ingest', 'stale', 'Missing source');
-
-    const { rerender } = renderWithProviders(<StalenessBanner originStage="ground_truth" />);
+    const { rerender } = renderWithProviders(<StalenessBanner />);
     fireEvent.click(screen.getByRole('button', { name: /Recompute Artifacts/i }));
     expect(useUIStore.getState().activeStage).toBe('ingest');
-    expect(useUIStore.getState().activeSubStep.ingest).toBe('sources');
+    expect(useUIStore.getState().activeSubStep.ingest).toBe('macros');
 
     act(() => {
-      useUIStore.getState().updateProjectMetadata({ hasSources: true, isNormalized: true, hasModel: false });
-      useUIStore.getState().setStageStatus('matching', 'stale', 'Blocking updated');
+      useUIStore.getState().updateProjectMetadata({ hasModel: false });
+      useUIStore.getState().setActiveStage('matching', 'blocking');
+      useUIStore.getState().setStageStatus('matching', 'stale', 'Model v2 applied', 'predict');
     });
-    rerender(<StalenessBanner stageOverride="matching" originStage="blocking" />);
+    rerender(<StalenessBanner />);
     fireEvent.click(screen.getByRole('button', { name: /Recompute Artifacts/i }));
     expect(useUIStore.getState().activeStage).toBe('matching');
     expect(useUIStore.getState().activeSubStep.matching).toBe('training');
 
+    act(() => {
+      useUIStore.getState().updateProjectMetadata({ hasSources: false, isNormalized: false });
+      useUIStore.getState().setActiveStage('ingest', 'profile');
+      useUIStore.getState().setStageStatus('ingest', 'stale', 'Missing source');
+    });
+    rerender(<StalenessBanner />);
+    fireEvent.click(screen.getByRole('button', { name: /Recompute Artifacts/i }));
+    expect(useUIStore.getState().activeStage).toBe('ingest');
+    expect(useUIStore.getState().activeSubStep.ingest).toBe('sources');
+
     const customSpy = vi.fn();
-    rerender(<StalenessBanner stageOverride="matching" onRecompute={customSpy} />);
+    rerender(<StalenessBanner stageOverride="ingest" onRecompute={customSpy} />);
     fireEvent.click(screen.getByRole('button', { name: /Recompute Artifacts/i }));
     expect(customSpy).toHaveBeenCalledTimes(1);
   });

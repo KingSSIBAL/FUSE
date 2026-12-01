@@ -4,23 +4,22 @@ import { Badge, Button, Card, Group, NumberInput, SegmentedControl, SimpleGrid, 
 import { useQueryClient } from '@tanstack/react-query';
 import { waitForJob } from '@/api/client';
 import { useEngine } from '@/context/EngineContext';
-import { useUIStore } from '@/state/useUIStore';
+import { invalidateMatchingCaches, useUIStore } from '@/state/useUIStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { GlossaryTerm } from '@/components/common/GlossaryTerm';
 import { showToast } from '@/lib/toast';
 import { PreflightFeasibilityAlert, type PreflightFeasibilityInfo } from '@/features/matching/TrainingOptionsPanel';
-import {
-  clearManualThreshold,
-  DEFAULT_PREFLIGHT,
-  formatCutoffProb,
-  formatModelVer,
-  invalidateMatchingCaches,
-  isManualThresholdProject,
-  markManualThresholdProject,
-  roundThreshold,
-  SLIDER_MARKS,
-  subscribeManualThreshold,
-} from './matchingConstants';
+
+const SLIDER_MARKS = [-20, 0, 20, 40].map((v) => ({ value: v, label: v > 0 ? `+${v}` : String(v) }));
+const roundThreshold = (v: number): number => Math.max(-60, Math.min(60, Number(v.toFixed(1)))) || 0;
+const formatCutoffProb = (th: number): string => {
+  const p = 1 / (1 + 2 ** -th);
+  return p > 0.999 ? '>99.9%' : p < 0.001 ? '<0.1%' : `~${(p * 100).toFixed(1)}%`;
+};
+const formatModelVer = (raw: string | number | null | undefined): string =>
+  `v${raw !== null && raw !== undefined ? String(raw).replace(/^v/i, '') || '1' : '1'}`;
+const DEFAULT_PREFLIGHT: PreflightFeasibilityInfo = { isFeasible: true, warning: null, estimatedDiskBytes: 0, diskAvailableBytes: 0 };
+const NO_PROJECT = '__none__';
 
 export interface PredictClusterSliderProps {
   isActive?: boolean | undefined;
@@ -35,6 +34,8 @@ export function PredictClusterSlider({ isActive = true, onRunPredict }: PredictC
   const linkMode = useUIStore((s) => s.projectMetadata?.linkMode);
   const hasClusters = useUIStore((s) => Boolean(s.projectMetadata?.hasClusters));
   const storedThreshold = useUIStore((s) => s.projectMetadata?.decisionThreshold);
+  const manualThresholdProject = useUIStore((s) => s.manualThresholdProject);
+  const isManual = manualThresholdProject === (selectedProject ?? NO_PROJECT);
   const [threshold, setThreshold] = useState<number>(typeof storedThreshold === 'number' && Number.isFinite(storedThreshold) ? roundThreshold(storedThreshold) : 2.4);
   const [clusterMethod, setClusterMethod] = useState<'connected_components' | 'single_best_links'>(linkMode === 'link_only' ? 'single_best_links' : 'connected_components');
   const [tiesMethod, setTiesMethod] = useState<'lowest_id' | 'drop' | 'highest_weight' | 'random'>('lowest_id');
@@ -52,29 +53,19 @@ export function PredictClusterSlider({ isActive = true, onRunPredict }: PredictC
   const thresholdRef = useRef(threshold);
   const autoThresholdRef = useRef(autoThreshold);
   const onRunRef = useRef(onRunPredict);
-  const touchedRef = useRef<boolean>(isManualThresholdProject(selectedProject));
   projectRef.current = selectedProject;
   thresholdRef.current = threshold;
   autoThresholdRef.current = autoThreshold;
   onRunRef.current = onRunPredict;
 
   useEffect(() => { setClusterMethod(linkMode === 'link_only' ? 'single_best_links' : 'connected_components'); }, [linkMode]);
-  useEffect(() => subscribeManualThreshold(() => {
-    touchedRef.current = false;
-    const next = useUIStore.getState().projectMetadata?.decisionThreshold;
-    if (!runningRef.current) {
-      const clean = typeof next === 'number' && Number.isFinite(next) ? roundThreshold(next) : 2.4;
-      thresholdRef.current = clean;
-      setThreshold(clean);
-    }
-  }), []);
   useEffect(() => {
-    if (!touchedRef.current && !runningRef.current && typeof storedThreshold === 'number' && Number.isFinite(storedThreshold)) {
-      const clean = roundThreshold(storedThreshold);
+    if (!isManual && !runningRef.current) {
+      const clean = typeof storedThreshold === 'number' && Number.isFinite(storedThreshold) ? roundThreshold(storedThreshold) : 2.4;
       thresholdRef.current = clean;
       setThreshold(clean);
     }
-  }, [storedThreshold]);
+  }, [isManual, storedThreshold]);
   useEffect(() => {
     if (prevProjectRef.current === selectedProject) return;
     prevProjectRef.current = selectedProject;
@@ -86,7 +77,6 @@ export function PredictClusterSlider({ isActive = true, onRunPredict }: PredictC
     const nextThreshold = typeof meta?.decisionThreshold === 'number' && Number.isFinite(meta.decisionThreshold) ? roundThreshold(meta.decisionThreshold) : 2.4;
     thresholdRef.current = nextThreshold;
     setThreshold(nextThreshold);
-    touchedRef.current = isManualThresholdProject(selectedProject);
     setClusterMethod(meta?.linkMode === 'link_only' ? 'single_best_links' : 'connected_components');
     setTiesMethod('lowest_id');
     setAutoThreshold(false);
@@ -169,7 +159,7 @@ export function PredictClusterSlider({ isActive = true, onRunPredict }: PredictC
             finalThreshold = roundThreshold(row.threshold_weight);
             thresholdRef.current = finalThreshold;
             setThreshold(finalThreshold);
-            clearManualThreshold();
+            useUIStore.getState().setManualThresholdProject(null);
           }
         } catch {
           if (isStale()) return;
@@ -198,9 +188,8 @@ export function PredictClusterSlider({ isActive = true, onRunPredict }: PredictC
 
   const updateThreshold = (val: number) => {
     const clean = roundThreshold(val);
-    markManualThresholdProject(projectRef.current);
+    useUIStore.getState().setManualThresholdProject(projectRef.current ?? NO_PROJECT);
     thresholdRef.current = clean;
-    touchedRef.current = true;
     setThreshold(clean); useUIStore.getState().updateProjectMetadata({ decisionThreshold: clean });
   };
 

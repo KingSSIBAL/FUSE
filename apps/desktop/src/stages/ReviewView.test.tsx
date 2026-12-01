@@ -12,7 +12,7 @@ import * as columnUtils from '@/lib/columnUtils';
 import { queryKeys } from '@/api/queryKeys';
 import { useGlobalHotkeys } from '@/hooks/useGlobalHotkeys';
 import { ReviewView } from './ReviewView';
-import { PredictClusterSlider } from './MatchingView';
+import { PredictClusterSlider } from './matching/PredictClusterSlider';
 
 function resetReviewTestState() {
   useUIStore.getState().resetUIStore();

@@ -8,12 +8,8 @@ import { renderWithMantine, renderWithProviders } from '@/test/utils';
 import { queryKeys } from '@/api/queryKeys';
 import { useUIStore } from '@/state/useUIStore';
 import { useReviewStore } from '@/state/useReviewStore';
-import {
-  BridgeInspectionBanner,
-  PriorRoundsTable,
-  ReviewActionsBar,
-  RoundSummaryCard,
-} from './ReviewRoundControls';
+import { BridgeInspectionBanner } from './HoldoutAndBridgeControls';
+import { PriorRoundsTable, ReviewActionsBar, RoundSummaryCard } from './ReviewRoundControls';
 
 describe('ReviewActionsBar semantic tokens & PriorRoundsTable numeric formatting', () => {
   beforeEach(() => {

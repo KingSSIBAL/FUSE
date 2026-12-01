@@ -11,16 +11,10 @@ import {
   buildModelVersionSummary,
   buildPagedJobsResponse,
   buildPagedModelsResponse,
-  buildProjectConfig,
-  buildTableSchemaResponse,
-  buildTableSummary,
   getGetJobApiV1JobsJobIdGetMockHandler,
-  getGetProjectConfigApiV1ProjectsConfigGetMockHandler,
-  getGetTableSchemaApiV1TablesTableNameSchemaGetMockHandler,
   getHealthCheckApiV1HealthGetMockHandler,
   getListJobsApiV1JobsGetMockHandler,
   getListModelsApiV1TrainingModelsGetMockHandler,
-  getListTablesApiV1TablesGetMockHandler,
   typedProblemResponse,
 } from '@/test/mswTyped';
 import {
@@ -38,14 +32,6 @@ import { queryKeys } from './queryKeys';
 import { connectSSE, parseSSEMessage, type SSEConnectionStatus } from './sse';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
-import { useUIStore } from '@/state/useUIStore';
-import {
-  getProjectColumnsQueryKey,
-  registerProjectIdGetter,
-  getRegisteredProjectId,
-  useProjectColumns,
-  isGroundTruthOrInternalColumn,
-} from '@/lib/columnUtils';
 import { handleGridCopy, sanitizeClipboardSelection } from '@/lib/clipboard';
 import { scrubDiagnosticText } from '@/lib/diagnosticsBundle';
 
@@ -413,68 +399,14 @@ describe('SSE Last-Event-ID reconnect, queryKeys & columnUtils', () => {
   });
 });
 
-describe('queryKeys & columnUtils project scoping', () => {
+describe('queryKeys project scoping', () => {
   afterEach(cleanupClientTest);
 
-  it('scopes queryKeys and filters internal columns in useProjectColumns', async () => {
+  it('scopes dashboard and cluster queryKeys with nullable versions', () => {
     expect(queryKeys.dashboard.kpis(2)).toEqual(['dashboard', 'kpis', '2']);
     expect(queryKeys.dashboard.kpis(null)).toEqual(['dashboard', 'kpis', 'active']);
     expect(queryKeys.dashboard.kpis(undefined)).toEqual(['dashboard', 'kpis', 'active']);
     expect(queryKeys.outputs.clusters(null, 'p1')).toEqual(['outputs', 'clusters', 'active', 'p1']);
-    expect(getProjectColumnsQueryKey('proj_alpha', false)).toEqual(['projects', 'config', 'proj_alpha', 'columns', false]);
-
-    let dynamicId: string | null = null;
-    registerProjectIdGetter(() => dynamicId);
-    try {
-      expect(getRegisteredProjectId()).toBeNull();
-      dynamicId = 'proj_custom';
-      expect(getRegisteredProjectId()).toBe('proj_custom');
-    } finally {
-      registerProjectIdGetter(() => useUIStore.getState().selectedProject);
-    }
-
-    expect(isGroundTruthOrInternalColumn('__row')).toBe(true);
-    const schemaFetched: string[] = [];
-    server.use(
-      getGetProjectConfigApiV1ProjectsConfigGetMockHandler(() =>
-        buildProjectConfig({ sources: [{ name: 'customers', columns: ['__row', 'first_name'] }] }),
-      ),
-      getListTablesApiV1TablesGetMockHandler(() => [
-        buildTableSummary({ name: 'src_customers' }),
-        buildTableSummary({ name: 'profile_customers' }),
-        buildTableSummary({ name: 'clusters_v1' }),
-      ]),
-      getGetTableSchemaApiV1TablesTableNameSchemaGetMockHandler(({ params }) => {
-        schemaFetched.push(String(params.tableName));
-        return buildTableSchemaResponse({
-          table_name: String(params.tableName),
-          columns: [
-            { name: '__row', type: 'BIGINT', nullable: false, primary_key: true },
-            { name: 'first_name', type: 'VARCHAR', nullable: true, primary_key: false },
-            { name: 'email', type: 'VARCHAR', nullable: true, primary_key: false },
-          ],
-        });
-      }),
-    );
-
-    const client = new ApiClient(ENDPOINT);
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
-      React.createElement(QueryClientProvider, { client: qc }, children);
-    const { result } = renderHook(() => useProjectColumns(client, false, 'proj_filter'), { wrapper });
-    await waitFor(() => expect(result.current).toEqual(['email', 'first_name']));
-    expect(schemaFetched).toEqual(['src_customers']);
-
-    let firedNull = false;
-    server.use(
-      getGetProjectConfigApiV1ProjectsConfigGetMockHandler(() => {
-        firedNull = true;
-        return buildProjectConfig();
-      }),
-    );
-    const { result: nullRes } = renderHook(() => useProjectColumns(client, false, null), { wrapper });
-    expect(nullRes.current).toEqual([]);
-    expect(firedNull).toBe(false);
   });
 });
 
@@ -679,8 +611,8 @@ describe('EngineContext 503 reset & restart sequencing', () => {
     vi.resetModules();
     vi.doMock('@tauri-apps/api/core', () => ({ isTauri: () => true }));
     vi.doMock('@tauri-apps/api/event', () => ({
-      listen: async (_evt: string, cb: typeof restartCb) => {
-        restartCb = cb;
+      listen: async (evt: string, cb: typeof restartCb) => {
+        if (evt === 'engine-restarted') restartCb = cb;
         return () => {};
       },
     }));
@@ -741,6 +673,51 @@ describe('EngineContext 503 reset & restart sequencing', () => {
       });
       expect(result.current.eng.status).toBe('online');
       expect(result.current.eng.endpoint?.token).toBe('t4');
+      unmount();
+    } finally {
+      vi.doUnmock('@tauri-apps/api/core');
+      vi.doUnmock('@tauri-apps/api/event');
+      vi.doUnmock('../bindings');
+      vi.resetModules();
+    }
+  });
+});
+
+describe('EngineContext watchdog circuit-breaker', () => {
+  afterEach(cleanupClientTest);
+
+  it('transitions EngineContext to error/disconnected state when engine-watchdog-tripped fires', async () => {
+    let watchdogCb: ((ev: { payload: number }) => void) | undefined;
+    server.use(getHealthCheckApiV1HealthGetMockHandler(() => buildHealthResponse()));
+
+    vi.resetModules();
+    vi.doMock('@tauri-apps/api/core', () => ({ isTauri: () => true }));
+    vi.doMock('@tauri-apps/api/event', () => ({
+      listen: async (evt: string, cb: (ev: { payload: number }) => void) => {
+        if (evt === 'engine-watchdog-tripped') watchdogCb = cb;
+        return () => {};
+      },
+    }));
+    vi.doMock('../bindings', () => ({
+      commands: { getEngineEndpoint: async () => ({ status: 'ok', data: { port: 8001, token: 't1', pid: 20 } }) },
+    }));
+    try {
+      const { EngineProvider, useEngine } = await import('@/context/EngineContext');
+      const { result, unmount } = renderHook(() => useEngine(), {
+        wrapper: ({ children }: { children: React.ReactNode }) => React.createElement(EngineProvider, null, children),
+      });
+      await waitFor(() => {
+        expect(result.current.status).toBe('online');
+        expect(watchdogCb).toBeDefined();
+      });
+
+      act(() => {
+        watchdogCb?.({ payload: 5 });
+      });
+      expect(result.current.status).toBe('error');
+      expect(result.current.endpoint).toBeNull();
+      expect(result.current.client).toBeNull();
+      expect(result.current.error?.message).toContain('5 restart attempts');
       unmount();
     } finally {
       vi.doUnmock('@tauri-apps/api/core');

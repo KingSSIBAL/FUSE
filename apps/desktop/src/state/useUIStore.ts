@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import type { QueryClient } from '@tanstack/react-query';
 import type { ApiClient } from '@/api/client';
 import { queryKeys } from '@/api/queryKeys';
-import { registerStaleHandler, registerProjectIdGetter } from '@/lib/columnUtils';
+import { registerStaleHandler, registerProjectIdGetter, type StaleOriginStage } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
 import { useJobProgressStore } from './useJobProgressStore';
 import { useJobStore } from './useJobStore';
@@ -25,7 +25,7 @@ export type OutputsSubStep = 'clusters' | 'graph' | 'export' | 'incremental';
 export type ProjectsSubStep = 'recent' | 'settings' | 'list';
 export type PipelineSubStep = IngestSubStep | MatchingSubStep | ReviewSubStep | OutputsSubStep | ProjectsSubStep;
 export type LinkMode = 'dedupe_only' | 'link_only' | 'link_and_dedupe';
-export interface StageStatusRecord { status: StageStatus; reason?: string | undefined; }
+export interface StageStatusRecord { status: StageStatus; reason?: string | undefined; origin?: StaleOriginStage | undefined; }
 export interface NextStepGuidance { message: string; actionLabel: string; targetStage: PipelineStage; targetSubStep?: PipelineSubStep | undefined; runsAction?: boolean | undefined; }
 export interface ProjectMetadata { id: string; name: string; path: string; linkMode: LinkMode; seed?: number | undefined; activeModelVersion: string | number | null; isModelApplied: boolean; hasSources: boolean; isProfiled: boolean; isNormalized: boolean; hasModel: boolean; hasPredictions: boolean; hasClusters: boolean; labelCount: number; totalRows?: number | undefined; decisionThreshold?: number | undefined; }
 
@@ -42,6 +42,7 @@ export interface UIState {
   sidebarCollapsed: boolean;
   isFocusMode: boolean;
   pendingAction: PipelineSubStep | null;
+  manualThresholdProject: string | null;
   theme: ThemeMode;
   themePreference: ThemePreference;
   fitToScreenZoom: boolean;
@@ -56,7 +57,8 @@ export interface UIState {
   setActiveSubStep: (stage: PipelineStage, subStep: string) => void;
   setSelectedProject: (projectId: string | null, metadata?: ProjectMetadata | null) => void;
   updateProjectMetadata: (metadata: Partial<ProjectMetadata>) => void;
-  setStageStatus: (stage: PipelineStage, status: StageStatus, reason?: string) => void;
+  setStageStatus: (stage: PipelineStage, status: StageStatus, reason?: string, origin?: StaleOriginStage) => void;
+  setManualThresholdProject: (project: string | null) => void;
   openModal: (modalId: ModalType, payload?: unknown) => void;
   closeModal: () => void;
   setCommandPaletteOpen: (open: boolean) => void;
@@ -75,7 +77,8 @@ const FUSE_FIT_ZOOM_NOTICE_KEY = 'fuse_fit_zoom_notice_dismissed';
 
 const SUB_STEPS: Record<PipelineStage, string> = { projects: 'list', ingest: 'sources', matching: 'blocking', review: 'queue', outputs: 'clusters' };
 const LOCKED_STATUSES: Record<PipelineStage, StageStatusRecord> = { projects: { status: 'ready' }, ingest: { status: 'locked', reason: 'Open or create a project first' }, matching: { status: 'locked', reason: 'Complete data ingestion and normalization first' }, review: { status: 'locked', reason: 'Train a model and score candidate pairs first' }, outputs: { status: 'locked', reason: 'Execute clustering at threshold first' } };
-const CLEARED = { selectedProject: null, currentProjectId: null, projectMetadata: null, activeStage: 'projects' as PipelineStage, stageStatuses: LOCKED_STATUSES, isFocusMode: false, pendingAction: null, activeSubStep: SUB_STEPS };
+const CLEARED = { selectedProject: null, currentProjectId: null, projectMetadata: null, activeStage: 'projects' as PipelineStage, stageStatuses: LOCKED_STATUSES, isFocusMode: false, pendingAction: null, manualThresholdProject: null as string | null, activeSubStep: SUB_STEPS };
+const normVer = (v: string | number): string => String(v).replace(/^v/i, '') || '1';
 let linkModeSeq = 0;
 let seedSeq = 0;
 let systemThemeCleanup: (() => void) | null = null;
@@ -198,9 +201,17 @@ export const useUIStore = create<UIState>()((set, get) => {
     isStageUnlocked: (st) => { const { selectedProject, projectMetadata: m } = get(); return st === 'projects' ? true : !selectedProject || !m ? false : st === 'ingest' ? true : st === 'matching' ? m.hasSources && m.isNormalized : st === 'review' ? m.hasPredictions : m.hasClusters; },
     setActiveStage: (stage, subStep) => { if (!get().isStageUnlocked(stage)) return false; set((s) => ({ activeStage: stage, activeSubStep: subStep ? { ...s.activeSubStep, [stage]: subStep } : s.activeSubStep, isFocusMode: stage === 'review' ? s.isFocusMode : false })); return true; },
     setActiveSubStep: (stage, subStep) => set((s) => ({ activeSubStep: { ...s.activeSubStep, [stage]: subStep } })),
-    setSelectedProject: (id, metadata) => { if (!id) { linkModeSeq += 1; seedSeq += 1; set(CLEARED); return; } const switched = id !== get().selectedProject; if (switched) { linkModeSeq += 1; seedSeq += 1; } const m = metadata ?? makeMeta(id), reset = switched ? { isFocusMode: false, pendingAction: null, activeSubStep: SUB_STEPS } : {}; set({ selectedProject: id, currentProjectId: id, projectMetadata: m, activeStage: 'ingest', stageStatuses: deriveStatuses(m), ...reset }); },
-    updateProjectMetadata: (partial) => set((s) => { if (!s.projectMetadata) return s; const meta = { ...s.projectMetadata, ...partial }, derived = deriveStatuses(meta), next = { ...s.stageStatuses }; for (const st of Object.keys(derived) as PipelineStage[]) if (derived[st].status === 'locked' || (next[st].status !== 'stale' && next[st].status !== 'running')) next[st] = derived[st]; return { projectMetadata: meta, stageStatuses: next }; }),
-    setStageStatus: (stage, status, reason) => set((s) => ({ stageStatuses: { ...s.stageStatuses, [stage]: { status, reason } } })),
+    setSelectedProject: (id, metadata) => { if (!id) { linkModeSeq += 1; seedSeq += 1; set(CLEARED); return; } const switched = id !== get().selectedProject; if (switched) { linkModeSeq += 1; seedSeq += 1; } const m = metadata ?? makeMeta(id), reset = switched ? { isFocusMode: false, pendingAction: null, manualThresholdProject: null, activeSubStep: SUB_STEPS } : {}; set({ selectedProject: id, currentProjectId: id, projectMetadata: m, activeStage: 'ingest', stageStatuses: deriveStatuses(m), ...reset }); },
+    updateProjectMetadata: (partial) => set((s) => {
+      if (!s.projectMetadata) return s;
+      const meta = { ...s.projectMetadata, ...partial }, derived = deriveStatuses(meta), next = { ...s.stageStatuses };
+      for (const st of Object.keys(derived) as PipelineStage[]) if (derived[st].status === 'locked' || (next[st].status !== 'stale' && next[st].status !== 'running')) next[st] = derived[st];
+      const prevVer = s.projectMetadata.activeModelVersion, nextVer = meta.activeModelVersion;
+      const clearManual = (prevVer != null && nextVer != null && normVer(nextVer) !== normVer(prevVer)) || (!s.projectMetadata.isModelApplied && meta.isModelApplied);
+      return { projectMetadata: meta, stageStatuses: next, ...(clearManual ? { manualThresholdProject: null } : {}) };
+    }),
+    setStageStatus: (stage, status, reason, origin) => set((s) => ({ stageStatuses: { ...s.stageStatuses, [stage]: { status, reason, ...(origin ? { origin } : {}) } } })),
+    setManualThresholdProject: (manualThresholdProject) => set({ manualThresholdProject }),
     openModal: (modalId, payload = null) => set({ activeModal: modalId, modalPayload: payload, commandPaletteOpen: modalId === 'command_palette' }),
     closeModal: () => set({ activeModal: null, modalPayload: null, commandPaletteOpen: false }),
     setCommandPaletteOpen: (open) => set((s) => ({ commandPaletteOpen: open, activeModal: open ? 'command_palette' : (s.activeModal === 'command_palette' ? null : s.activeModal) })),
@@ -249,11 +260,18 @@ registerStaleHandler((stage, reason) => {
   if (stage === 'normalize') useUIStore.getState().updateProjectMetadata({ isNormalized: false });
   const targets: readonly PipelineStage[] = stage === 'review' ? ['outputs'] : stage === 'train' || stage === 'predict' ? ['review', 'outputs'] : ['matching', 'review', 'outputs'];
   for (const st of targets) {
-    if (useUIStore.getState().isStageUnlocked(st)) useUIStore.getState().setStageStatus(st, 'stale', reason);
+    if (useUIStore.getState().isStageUnlocked(st)) useUIStore.getState().setStageStatus(st, 'stale', reason, stage);
   }
 });
 
 registerProjectIdGetter(() => useUIStore.getState().selectedProject);
+
+export function invalidateMatchingCaches(qc?: QueryClient | null): void {
+  if (!qc) return;
+  for (const queryKey of [queryKeys.training.all, queryKeys.charts.all, queryKeys.dashboard.all, queryKeys.outputs.all, queryKeys.predict.all]) {
+    void qc.invalidateQueries({ queryKey });
+  }
+}
 
 export async function closeActiveWorkspace(client: ApiClient | null, queryClient?: QueryClient | null): Promise<boolean> {
   const prevName = useUIStore.getState().projectMetadata?.name;
@@ -292,7 +310,7 @@ export async function persistLinkModeChange(client: ApiClient | null, newMode: L
   } catch (err: unknown) {
     if (isStale()) return;
     if (prevMode !== undefined) useUIStore.getState().updateProjectMetadata({ linkMode: prevMode });
-    (['matching', 'review', 'outputs'] as PipelineStage[]).forEach((st) => useUIStore.getState().setStageStatus(st, prev[st].status, prev[st].reason));
+    (['matching', 'review', 'outputs'] as PipelineStage[]).forEach((st) => useUIStore.getState().setStageStatus(st, prev[st].status, prev[st].reason, prev[st].origin));
     showToast.error(`Failed to update link mode: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
@@ -320,7 +338,7 @@ export async function persistSeedChange(client: ApiClient | null, newSeed: numbe
     if (isStale()) return;
     useUIStore.getState().updateProjectMetadata({ seed: prevSeed });
     (['matching', 'review', 'outputs'] as PipelineStage[]).forEach((st) => {
-      useUIStore.getState().setStageStatus(st, prev[st].status, prev[st].reason);
+      useUIStore.getState().setStageStatus(st, prev[st].status, prev[st].reason, prev[st].origin);
     });
     showToast.error(`Failed to update random seed: ${err instanceof Error ? err.message : String(err)}`);
   }

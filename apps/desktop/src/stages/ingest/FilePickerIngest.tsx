@@ -11,7 +11,25 @@ import { useJobStore } from '@/state/useJobStore';
 import { markDownstreamStale } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
 import { normalizePath } from '../ProjectsView';
-import { ALLOWED_EXTS, asStr, inferFormat, isTermJob, type SourceFileItem } from './ingestTypes';
+
+interface SourceFileItem {
+  id: string;
+  name: string;
+  path: string;
+  format: 'csv' | 'tsv' | 'parquet' | 'xlsx';
+  sizeBytes: number;
+  rowCount?: number | undefined;
+  uniqueIdCol?: string | undefined;
+  truthCol?: string | undefined;
+}
+
+const ALLOWED_EXTS = ['.csv', '.tsv', '.tab', '.parquet', '.pq', '.xlsx'];
+const asStr = (v: unknown, fb = ''): string => (typeof v === 'string' && v ? v : fb);
+const inferFormat = (p: string): SourceFileItem['format'] => {
+  const ext = p.split('.').pop()?.toLowerCase();
+  return ext === 'parquet' || ext === 'pq' ? 'parquet' : ext === 'xlsx' ? 'xlsx' : ext === 'tsv' || ext === 'tab' ? 'tsv' : 'csv';
+};
+const isTermJob = (st?: string): boolean => st === 'completed' || st === 'done' || st === 'failed' || st === 'cancelled' || st === 'interrupted';
 
 export function FilePickerIngest(): React.JSX.Element {
   const { client } = useEngine();

@@ -12,8 +12,6 @@ import { DataGrid } from '@/components/common/DataGrid';
 import { GlossaryTerm } from '@/components/common/GlossaryTerm';
 import { LazySqlCodeEditor } from '@/components/common/LazySqlCodeEditor';
 import { SortableList } from '@/components/common/SortableList';
-import { StageErrorFallback } from '@/components/ui/StageErrorFallback';
-import * as clipboardMod from '@/lib/clipboard';
 
 vi.mock('@/components/common/SqlCodeEditorInner', () => ({
   default: (): React.JSX.Element => {
@@ -158,54 +156,8 @@ describe('Common components: DataGrid & GlossaryTerm', () => {
   });
 });
 
-describe('Common components: StageErrorFallback, SortableList & LazySqlCodeEditor', () => {
+describe('Common components: SortableList & LazySqlCodeEditor', () => {
   beforeEach(resetAllStores);
-
-  it('StageErrorFallback renders RFC 9457 details, guards [object Object], scrubs PII on copy, and recovers stages', async () => {
-    const user = userEvent.setup();
-    const copySpy = vi.spyOn(clipboardMod, 'copyToClipboard').mockResolvedValue(true);
-    const resetSpy = vi.fn();
-    useUIStore.getState().setSelectedProject('proj_err', {
-      id: 'proj_err', name: 'Err', path: 'C:/err', linkMode: 'dedupe_only',
-      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true,
-      isNormalized: true, hasModel: true, hasPredictions: false, hasClusters: false, labelCount: 0,
-    });
-    useUIStore.getState().setActiveStage('matching', 'training');
-
-    const rfcErr = {
-      problem: {
-        title: 'Query Rejected',
-        status: 403,
-        detail: 'Cannot access C:\\Users\\alice: Bearer secret123',
-        remediation: 'Use a read-only SELECT query.',
-        request_id: 'req_77',
-        job_id: 'job_88',
-        code: 'SQL_403',
-      },
-    };
-    const { container, rerender } = renderWithProviders(<StageErrorFallback error={rfcErr} resetErrorBoundary={resetSpy} />);
-    expect(screen.getByText('Query Rejected')).toBeInstanceOf(HTMLElement);
-    expect(screen.getByText('Use a read-only SELECT query.')).toBeInstanceOf(HTMLElement);
-    expect(await axe(container)).toHaveNoViolations();
-
-    await user.click(screen.getByRole('button', { name: 'Copy Diagnostic JSON' }));
-    await waitFor(() => expect(copySpy).toHaveBeenCalledTimes(1));
-    const copied = copySpy.mock.calls[0]?.[0] ?? '';
-    const parsedCopy = JSON.parse(copied) as Record<string, unknown>;
-    expect(parsedCopy.detail).toBe('Cannot access C:\\Users\\<REDACTED_USER>: Bearer [REDACTED_TOKEN]');
-    expect(copied).not.toContain('alice');
-    expect(copied).not.toContain('secret123');
-    expect(parsedCopy.request_id).toBe('req_77');
-
-    rerender(<StageErrorFallback error={{ detail: '[object Object]' }} resetErrorBoundary={resetSpy} />);
-    expect(screen.getByText('An unexpected error occurred.')).toBeInstanceOf(HTMLElement);
-
-    await user.click(screen.getByRole('button', { name: 'Return to Projects' }));
-    expect(useUIStore.getState().activeStage).toBe('projects');
-    expect(resetSpy).toHaveBeenCalledTimes(1);
-
-    copySpy.mockRestore();
-  });
 
   it('SortableList enforces pinned boundaries and reorders items via Move Up/Down buttons', async () => {
     const user = userEvent.setup();

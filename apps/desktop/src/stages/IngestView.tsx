@@ -1,4 +1,3 @@
-/* eslint-disable react-refresh/only-export-components */
 import React from 'react';
 import { Group, Tabs, Text, Title } from '@mantine/core';
 import { Activity, BookOpen, Database, Link2, Wand2 } from 'lucide-react';
@@ -8,24 +7,6 @@ import { MacroStepChain } from '@/features/normalize/MacroStepChain';
 import { FilePickerIngest } from './ingest/FilePickerIngest';
 import { ColumnMappingEditor } from './ingest/ColumnMappingEditor';
 import { ProfileView } from './ingest/ProfileView';
-import {
-  buildLoadedPairs,
-  findDuplicateRightColumns,
-  pairsToMappingRecords,
-  useColumnMappings,
-} from './ingest/useColumnMappings';
-import type { ColumnMappingPair, ColumnProfileData, SourceFileItem } from './ingest/ingestTypes';
-
-export {
-  buildLoadedPairs,
-  ColumnMappingEditor,
-  FilePickerIngest,
-  findDuplicateRightColumns,
-  pairsToMappingRecords,
-  ProfileView,
-  useColumnMappings,
-};
-export type { ColumnMappingPair, ColumnProfileData, SourceFileItem };
 
 export function IngestView(): React.JSX.Element {
   const ingestSubStep = useUIStore((s) => s.activeSubStep.ingest);
