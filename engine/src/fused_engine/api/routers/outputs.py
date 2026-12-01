@@ -513,8 +513,8 @@ def submit_incremental_match(req: IncrementalMatchRequest, store: ProjectStore =
 def _parse_cutoff(val: Any) -> int | None:
     if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
         return val
-    if isinstance(val, str) and val.strip().isdigit() and int(val.strip()) >= 1:
-        return int(val.strip())
+    if isinstance(val, str) and (s := val.strip()).isascii() and s.isdigit() and int(s) >= 1:
+        return int(s)
     return None
 
 

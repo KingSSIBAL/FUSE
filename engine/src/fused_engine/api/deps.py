@@ -154,7 +154,7 @@ def find_scored_parquets(store: ProjectStore, model_version: str | None = None, 
         return _latest_ver_dir_files(found_pairs, _ver_key)
     v_tag = model_version if model_version.startswith("v") else f"v{model_version}"
     tags = {v_tag, canonical_model_version_id(model_version)}
-    if (digits := model_version.removeprefix("v")).isdigit():
+    if (digits := model_version.removeprefix("v")).isascii() and digits.isdigit():
         tags.update({f"v{int(digits):04d}", f"scored_v{int(digits):04d}", f"v{int(digits)}", f"scored_v{int(digits)}"})
     scoped = [(b, f) for b, f in found_pairs if any(t in f.relative_to(b).parts or f.stem == t or f.stem.endswith(f"_{t}") for t in tags)]
     return _latest_ver_dir_files(scoped, _ver_key) if scoped else (_latest_ver_dir_files(found_pairs, _ver_key) if fallback_any else [])
@@ -177,7 +177,7 @@ def find_pool_parquets(store: ProjectStore, model_version: str | None = None, *,
         return [max(found, key=lambda f: (_ver_key(f), str(f)))]
     v_tag = model_version if model_version.startswith("v") else f"v{model_version}"
     forms = {v_tag, canonical_model_version_id(model_version)}
-    if (digits := model_version.removeprefix("v")).isdigit():
+    if (digits := model_version.removeprefix("v")).isascii() and digits.isdigit():
         forms.update({f"v{int(digits):04d}", f"v{int(digits)}"})
     stems = forms | {f"review_pool_{v}" for v in forms} | {f"pool_{v}" for v in forms}
     scoped = [f for f in found if f.stem in stems or any(p in forms for p in f.parent.parts)]
@@ -196,7 +196,7 @@ def _find_versioned_scored_table(con: Any, model_version: str) -> str | None:
 
     v_tag = model_version if model_version.startswith("v") else f"v{model_version}"
     candidates = [f"scored_{v_tag}", f"scored_{canonical_model_version_id(model_version)}"]
-    if (digits := model_version.removeprefix("v")).isdigit():
+    if (digits := model_version.removeprefix("v")).isascii() and digits.isdigit():
         candidates.extend([f"v{int(digits):04d}", f"scored_v{int(digits):04d}", f"v{int(digits)}", f"scored_v{int(digits)}"])
     for cand in dict.fromkeys(candidates):
         if table_exists(con, cand):

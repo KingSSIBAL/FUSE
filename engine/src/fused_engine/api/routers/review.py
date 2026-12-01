@@ -322,7 +322,7 @@ def _fallback_colon_pair_split(s: str, known_sources: Iterable[str] | None, know
         if len(parts) % 2 == 0:
             mid = len(parts) // 2
             return (None, ":".join(parts[:mid]), None, ":".join(parts[mid:]))
-        if parts[0].isdigit() and not parts[-1].isdigit():
+        if parts[0].isascii() and parts[0].isdigit() and not (parts[-1].isascii() and parts[-1].isdigit()):
             return (None, parts[0], None, ":".join(parts[1:]))
         return (None, ":".join(parts[:-1]), None, parts[-1])
     return (parts[0], parts[1], parts[2], ":".join(parts[3:])) if len(parts) >= 4 else None
@@ -377,7 +377,8 @@ def split_pair_id(
 
 def _uid_sort_key(uid: object) -> tuple[int, int | str]:
     s = str(uid).strip()
-    return (0, int(s)) if s.isdigit() or (s.startswith("-") and s[1:].isdigit()) else (1, s)
+    is_int = (s.isascii() and s.isdigit()) or (s.startswith("-") and s[1:].isascii() and s[1:].isdigit())
+    return (0, int(s)) if is_int else (1, s)
 
 
 def _invalidate_label_stages(session: Any, reason: str) -> None:
@@ -519,7 +520,7 @@ def _discover_pair_parquets(store: ProjectStore, model_ver: str) -> tuple[list[s
     scored_paths = find_scored_parquets(store, model_ver, fallback_any=False)
     if scored_paths:
         variants = set(_model_version_variants(model_ver))
-        stems = {f"scored_{v}" for v in variants} | {v for v in variants if v and not v.isdigit()}
+        stems = {f"scored_{v}" for v in variants} | {v for v in variants if v and not (v.isascii() and v.isdigit())}
         bases = {p.parent for p in scored_paths} | {p.parent.parent for p in scored_paths if p.parent.name in variants}
         scored_paths = [*scored_paths, *(c for b in bases for st in stems if (c := b / f"{st}.parquet").is_file() and is_valid_parquet(c))]
     return sorted({str(p) for p in pool_paths}), sorted({str(p) for p in scored_paths})
@@ -747,7 +748,7 @@ def _sample_round_ids(
 
 def _model_order_key(mv: ModelVersion) -> tuple[datetime, int, int, str]:
     digits = str(mv.version or "").removeprefix("v")
-    is_num = digits.isdigit()
+    is_num = digits.isascii() and digits.isdigit()
     return (mv.created_at, 1 if is_num else 0, int(digits) if is_num else 0, str(mv.version or ""))
 
 
