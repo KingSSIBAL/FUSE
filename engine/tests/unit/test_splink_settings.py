@@ -57,6 +57,8 @@ def test_sentinel_null_level_suffixes_and_settings_compiler() -> None:
     assert settings.normalize_custom_level_sql("address_l.postcode = address_r.postcode") == "address_l.postcode = address_r.postcode"
     with pytest.raises(ValueError, match="Invalid table alias"):
         settings.normalize_custom_level_sql("other_tbl.postcode = address_r.postcode")
+    with pytest.raises(ValueError, match="scalar boolean predicate"):
+        settings.normalize_custom_level_sql(r"l.fn = E'\\' AND l.sn = 'x'")
 
     lv_clamped = settings._build_comparison_level_creator({"sql_condition": "l.d = r.d", "m_probability": 1e-9, "u_probability": 1.0 - 1e-9}, "d")
     m_val, u_val = _compat.safe_level_probabilities(lv_clamped.get_comparison_level("duckdb"))

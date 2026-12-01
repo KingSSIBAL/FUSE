@@ -1432,8 +1432,8 @@ def _validate_scalar_col_ast(raw_col: str, col_map: Mapping[str, str]) -> Column
         raise ValueError("Prohibited SQL function in column expression.")
     validate_where_clause(raw_col)
     ast = sqlglot.parse_one(raw_col, read="duckdb")
-    if any(isinstance(n, (exp.Query, exp.AggFunc, exp.Window)) for n in ast.walk()):
-        raise ValueError("Profile column expression must be a scalar expression without subqueries, aggregates, or windows.")
+    if any(isinstance(n, (exp.Query, exp.AggFunc, exp.Window, exp.ByteString)) for n in ast.walk()):
+        raise ValueError("Profile column expression must be a scalar expression without subqueries, aggregates, windows, or escape strings.")
     cols = list(ast.find_all(exp.Column))
     if not cols or any(col.table or col.name.lower() not in col_map for col in cols):
         raise ValueError("Profile column expression must reference valid unqualified columns of the source table.")

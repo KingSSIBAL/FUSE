@@ -17,9 +17,6 @@ from sqlglot import exp
 SAFE_IDENTIFIER_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 TRUTH_COL_CANDIDATES: tuple[str, ...] = ("__fuse_truth_cluster", "cluster", "ground_truth", "rec_id", "__raw_rec_id")
 _PQ_OPTS = "(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880)"
-_SC_RE = re.compile(r"(?i:\be'(?:\\.|''|[^'\\])*')|'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|\$([A-Za-z_][A-Za-z0-9_]*|)\$[\s\S]*?\$\1\$|--[^\r\n]*|/\*[\s\S]*?\*/")
-_WS = r"(?:\s+|--[^\r\n]*|/\*[\s\S]*?\*/)"
-_EXPLAIN_RE = re.compile(rf"^{_WS}*\bEXPLAIN{_WS}+(?:ANALYZE{_WS}+)?", re.IGNORECASE)
 _FFS = (
     "read_text read_blob read_csv read_csv_auto read_parquet read_json read_json_auto "
     "glob query read_json_objects read_json_objects_auto read_ndjson read_ndjson_auto "
@@ -37,13 +34,14 @@ _FFS = (
 )
 _FF = set(re.findall(r"\w+", _FFS))
 PROHIBITED_FILE_FUNC_PATTERN = re.compile(rf"\b({'|'.join(sorted(_FF, key=len)[::-1])})\s*\(", re.I)
-_AN = "Drop Delete Insert Update Create Alter Command Copy LoadData Pragma Set Attach Detach Kill Merge"
+_AN = "Drop Delete Insert Update Create Alter Command Copy LoadData Pragma Set Attach Detach Kill Merge Into TruncateTable Use Transaction Commit Rollback Grant Revoke Export Execute"
 _BAD_AST = tuple(getattr(exp, n) for n in re.findall(r"\w+", _AN) if hasattr(exp, n))
 _ROOTS = (exp.Select, exp.SetOperation, exp.Describe, exp.Show, exp.Summarize)
 _CMD_RE = re.compile(
     r"\b(DELETE|INSERT|UPDATE|DROP|ATTACH|DETACH|INSTALL|TRUNCATE|CHECKPOINT|PRAGMA|ALTER|CREATE|COPY|RESET)\b|\bCALL\s+[A-Za-z0-9_.]+\s*\(|\bSET\s+[A-Za-z0-9_.]+\s*(=|TO\b)|\bLOAD\s+(['\"][^'\"]+['\"]|[A-Za-z0-9_]+(?:\s*;|\s*\)|\s*$))",
     re.I,
 )
+_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_\u0080-\U0010ffff]*)?\$")
 _EXTS = "parquet csv json jsonl ndjson xlsx db ddb sqlite duckdb txt tsv arrow feather ipc orc avro"
 _BAD_EXT = tuple(f".{x}" for x in re.findall(r"\w+", _EXTS))
 _COMP_EXT_RE = re.compile(r"\.(?:b?gz|zst)$")
@@ -53,6 +51,127 @@ _EXCL = tuple(re.findall(r"\S+", _EXS))
 
 class ReadOnlySQLViolationError(ValueError):
     pass
+
+
+def _skip_line_comment(sql: str, pos: int) -> int:
+    pos += 2
+    while pos < len(sql) and sql[pos] not in "\r\n":
+        pos += 1
+    return pos
+
+
+def _skip_block_comment(sql: str, pos: int) -> int:
+    pos, depth = pos + 2, 1
+    while pos < len(sql) and depth:
+        if sql.startswith("/*", pos):
+            depth += 1
+            pos += 2
+        elif sql.startswith("*/", pos):
+            depth -= 1
+            pos += 2
+        else:
+            pos += 1
+    return pos if not depth else -1
+
+
+def _skip_sql_trivia(sql: str, pos: int) -> int:
+    while pos < len(sql):
+        if sql[pos].isspace():
+            pos += 1
+        elif sql.startswith("--", pos):
+            pos = _skip_line_comment(sql, pos)
+        elif sql.startswith("/*", pos):
+            end = _skip_block_comment(sql, pos)
+            if end < 0:
+                return len(sql)
+            pos = end
+        else:
+            break
+    return pos
+
+
+def explain_prefix(sql: str) -> int | None:
+    pos = _skip_sql_trivia(sql, 0)
+    if sql[pos : pos + 7].upper() != "EXPLAIN":
+        return None
+    after_ex = pos + 7
+    pos = _skip_sql_trivia(sql, after_ex)
+    if pos == after_ex:
+        return None
+    if sql[pos : pos + 7].upper() == "ANALYZE":
+        after_an = pos + 7
+        nxt = _skip_sql_trivia(sql, after_an)
+        if nxt > after_an:
+            pos = nxt
+    return pos if pos < len(sql) else None
+
+
+def _scan_quoted(sql: str, pos: int, quote: str, *, escape_backslash: bool = False) -> int:
+    pos += 1
+    while pos < len(sql):
+        ch = sql[pos]
+        if escape_backslash and ch == "\\":
+            pos += 2
+        elif ch == quote:
+            if pos + 1 < len(sql) and sql[pos + 1] == quote:
+                pos += 2
+            else:
+                return pos + 1
+        else:
+            pos += 1
+    raise ReadOnlySQLViolationError("Invalid SQL syntax")
+
+
+def _scan_dollar_quote(sql: str, pos: int) -> int | None:
+    if not (m := _DOLLAR_TAG_RE.match(sql, pos)):
+        return None
+    delim = m.group(0)
+    close = sql.find(delim, m.end())
+    if close == -1:
+        raise ReadOnlySQLViolationError("Invalid SQL syntax")
+    return close + len(delim)
+
+
+def _is_escape_str_start(sql: str, pos: int) -> bool:
+    return pos + 1 < len(sql) and sql[pos] in "eE" and sql[pos + 1] == "'" and (pos == 0 or not (sql[pos - 1].isalnum() or sql[pos - 1] == "_"))
+
+
+def _mask_sql_quote(sql: str, pos: int) -> tuple[str, int] | None:
+    ch = sql[pos]
+    if ch == "'":
+        return "''", _scan_quoted(sql, pos, "'")
+    if ch == '"':
+        return '""', _scan_quoted(sql, pos, '"')
+    if _is_escape_str_start(sql, pos):
+        return "''", _scan_quoted(sql, pos + 1, "'", escape_backslash=True)
+    if ch == "$" and (nxt := _scan_dollar_quote(sql, pos)) is not None:
+        return "''", nxt
+    return None
+
+
+def _mask_sql(sql: str) -> tuple[str, bool]:
+    if "\x00" in sql:
+        raise ReadOnlySQLViolationError("Invalid SQL syntax")
+    out: list[str] = []
+    pos, eof_comment = 0, False
+    while pos < len(sql):
+        if quoted := _mask_sql_quote(sql, pos):
+            tok, pos = quoted
+            out.append(tok)
+        elif sql.startswith("--", pos):
+            pos = _skip_line_comment(sql, pos)
+            eof_comment = pos == len(sql)
+            out.append(" ")
+        elif sql.startswith("/*", pos):
+            end = _skip_block_comment(sql, pos)
+            if end < 0:
+                raise ReadOnlySQLViolationError("Invalid SQL syntax")
+            pos = end
+            out.append(" ")
+        else:
+            out.append(sql[pos])
+            pos += 1
+    return "".join(out), eof_comment
 
 
 def resolve_resources_dir() -> Path:
@@ -409,11 +528,11 @@ def validate_read_only_sql(sql: str) -> exp.Expression:
     raw_sql: object = sql
     if not isinstance(raw_sql, str) or not (s := raw_sql.strip().rstrip(";").strip()):
         raise ReadOnlySQLViolationError("SQL query cannot be empty")
-    cl = _SC_RE.sub(lambda m: "''" if m[0][0] in ("'", "$", "e", "E") else ('""' if m[0][0] == '"' else " "), s)
+    cl, _ = _mask_sql(s)
     if ";" in cl or _CMD_RE.search(cl) or PROHIBITED_FILE_FUNC_PATTERN.search(cl):
         raise ReadOnlySQLViolationError("Prohibited SQL command or file function")
-    em = _EXPLAIN_RE.match(s)
-    if not (pt := s[em.end() :].strip() if em else s):
+    ex_end = explain_prefix(s)
+    if not (pt := s[ex_end:].strip() if ex_end is not None else s):
         raise ReadOnlySQLViolationError("SQL query cannot be empty")
     try:
         stmts = sqlglot.parse(pt, read="duckdb")
@@ -429,7 +548,10 @@ def validate_read_only_sql(sql: str) -> exp.Expression:
 def validate_where_clause(where_clause: str) -> None:
     raw_wc: object = where_clause
     c = raw_wc.strip() if isinstance(raw_wc, str) else ""
-    if not c or ";" in _SC_RE.sub(" ", c) or any(m[0].startswith("--") and m.end() == len(c) for m in _SC_RE.finditer(c)):
+    if not c:
+        raise ReadOnlySQLViolationError("Invalid WHERE clause")
+    cl, eof_comment = _mask_sql(c)
+    if ";" in cl or eof_comment:
         raise ReadOnlySQLViolationError("Invalid WHERE clause")
     st = validate_read_only_sql(f"SELECT 1 WHERE {c}")
     if not isinstance(st, exp.Select) or ({k for k, v in st.args.items() if v} - {"expressions", "where"}):

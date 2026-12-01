@@ -20,6 +20,19 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.asyncio
+async def test_relative_project_path_traversal_rejected_by_endpoints(client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify relative project paths cannot escape the managed projects directory via create or open endpoints."""
+    monkeypatch.setenv("FUSED_DATA_DIR", str(tmp_path))
+    for bad_path in ("../outside", "projects/../WebView2Data", "projects/..", "projects", ".", "C:relative", "a" * 35_000):
+        r_create = await client.post("/api/v1/projects/create", json={"name": "Bad", "path": bad_path})
+        assert r_create.status_code == 400, (bad_path, r_create.text)
+        assert r_create.json()["code"] == "INVALID_PROJECT_PATH"
+        r_open = await client.post("/api/v1/projects/open", json={"path": bad_path})
+        assert r_open.status_code == 400, (bad_path, r_open.text)
+        assert r_open.json()["code"] == "INVALID_PROJECT_PATH"
+
+
+@pytest.mark.asyncio
 async def test_febrl3_split_in_memory_temp_dir_does_not_crash(client: AsyncClient, tmp_path: Path) -> None:
     """Verify loading febrl3 preset when store is in-memory uses tempfile.gettempdir() avoiding WinError 123."""
     import pyarrow as pa
@@ -253,10 +266,24 @@ async def test_null_sources_profile_null_name_force_switch_drain_and_preset_inva
 
 @pytest.mark.asyncio
 async def test_execute_query_with_trailing_line_comment(client: AsyncClient, temp_project_store: ProjectStore) -> None:
-    """Verify POST /api/v1/queries/execute succeeds on SQL ending with single-line comments."""
+    """Verify POST /api/v1/queries/execute handles comments, EXPLAIN ANALYZE, and blocks SELECT INTO / escape-string injection."""
     r_comment = await client.post("/api/v1/queries/execute", json={"sql": "SELECT 1 AS num -- trailing line comment without newline"})
-    assert r_comment.status_code == 200
+    assert r_comment.status_code == 200, r_comment.text
     assert r_comment.json()["rows"] == [{"num": 1}]
+
+    r_explain = await client.post("/api/v1/queries/execute", json={"sql": "EXPLAIN ANALYZE SELECT 1 AS num"})
+    assert r_explain.status_code == 200, r_explain.text
+    assert len(r_explain.json()["rows"]) > 0
+
+    r_into = await client.post("/api/v1/queries/execute", json={"sql": "EXPLAIN ANALYZE SELECT 1 AS a INTO pwned_into"})
+    assert r_into.status_code == 403, r_into.text
+
+    escape_sql = r"SELECT E'\\' AS a, ') AS _q; CREATE TABLE pwned_exec (x INT); --' AS b"
+    r_escape = await client.post("/api/v1/queries/execute", json={"sql": escape_sql})
+    assert r_escape.status_code == 200, r_escape.text
+    assert r_escape.json()["rows"] == [{"a": "\\", "b": ") AS _q; CREATE TABLE pwned_exec (x INT); --"}]
+    con = temp_project_store.get_duckdb_connection()
+    assert con.execute("SELECT table_name FROM information_schema.tables WHERE table_name IN ('pwned_exec', 'pwned_into')").fetchall() == []
 
 
 @pytest.mark.asyncio

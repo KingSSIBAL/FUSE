@@ -225,7 +225,7 @@ def normalize_custom_level_sql(sql_condition: str) -> str:
         ast = sqlglot.parse_one(clean, read="duckdb")
     except Exception as exc:
         raise ValueError(f"Invalid CustomLevel SQL syntax: {exc}") from exc
-    if isinstance(ast, exp.Query) or ast.find(exp.Query, exp.AggFunc, exp.Window):
+    if isinstance(ast, exp.Query) or ast.find(exp.Query, exp.AggFunc, exp.Window, exp.ByteString):
         raise ValueError("CustomLevel sql_condition must be a scalar boolean predicate")
     has_lr = False
     for col in ast.find_all(exp.Column):

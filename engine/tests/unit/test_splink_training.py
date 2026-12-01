@@ -576,6 +576,7 @@ def test_exploratory_completeness_display_names_and_profile_column_sampling_clea
         ("row_number() OVER ()", "scalar expression"),
         ("(SELECT max(age) FROM prof_tbl)", r"(?i)(subquer|scalar|select|prohibited)"),
         ("first_name; DROP TABLE prof_tbl", "Invalid WHERE clause"),
+        (r"first_name || E'\\'", "scalar expression"),
         ("CAST(first_name AS INT)", r"(?i)(convert|cast|evaluation)"),
     ]
 

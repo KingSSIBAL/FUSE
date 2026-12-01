@@ -468,8 +468,8 @@ def hydrate_views(store: Any, con: duckdb.DuckDBPyConnection | None = None) -> l
 
 
 def write_parquet_atomic(store: Any, query_sql: str, target_path: Path | str, *, con: duckdb.DuckDBPyConnection | None = None, mount_view_as: str | None = None) -> int:
-    with nullcontext(con) if con is not None else closing(store.get_duckdb_cursor()) as tc:
-        if store.in_memory:
+    if store.in_memory:
+        with nullcontext(con) if con is not None else closing(store.get_duckdb_cursor()) as tc:
             if not mount_view_as:
                 return 0
             q_mv = escape_identifier(mount_view_as)
@@ -486,7 +486,19 @@ def write_parquet_atomic(store: Any, query_sql: str, target_path: Path | str, *,
             if hasattr(store, "_hydrated_views"):
                 store._hydrated_views.add(mount_view_as) if isinstance(store._hydrated_views, set) else store._hydrated_views.append(mount_view_as)
             return cnt
-        fp = Path(target_path) if Path(target_path).is_absolute() else store.project_dir / target_path
+    project_root = os.path.realpath(store.project_dir)
+    raw_target = Path(target_path)
+    if raw_target.drive and not raw_target.is_absolute():
+        raise ValueError("Parquet output path must not use a drive-relative path.")
+    target = raw_target if raw_target.is_absolute() else Path(project_root) / raw_target
+    resolved_target = os.path.realpath(target)
+    root_for_check = os.path.normcase(project_root)
+    target_for_check = os.path.normcase(resolved_target)
+    root_prefix = root_for_check if root_for_check.endswith(os.sep) else root_for_check + os.sep
+    if not target_for_check.startswith(root_prefix):
+        raise ValueError("Parquet output path must remain inside the project directory.")
+    fp = Path(resolved_target)
+    with nullcontext(con) if con is not None else closing(store.get_duckdb_cursor()) as tc:
         rows = copy_parquet_atomic(tc, query_sql, fp)
         if mount_view_as:
             _mount_view(tc, mount_view_as, f"SELECT * FROM read_parquet({sql_str(fp.resolve())})")

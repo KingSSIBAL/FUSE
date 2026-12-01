@@ -23,6 +23,8 @@ from fused_engine.splink_layer.slt_scoring import drop_temp_views, render_labell
 from fused_engine.storage.models import Job, Label, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
 
+from .conftest import extract_script_bodies
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
     from pathlib import Path
@@ -61,7 +63,7 @@ def _raiser(exc: BaseException) -> Callable[..., Any]:
 
 
 def _eval_slt_bridge(html_text: str, nonce: str, msg_type: str) -> dict[str, Any]:
-    bridge_js = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html_text, flags=re.IGNORECASE)[-1]
+    bridge_js = extract_script_bodies(html_text)[-1]
     show_pred = "window.SHOW_SPLINK_PREDICTIONS = true" in html_text
     m = re.search(r"window\.pairwise_comparison_data_from_splink = (\[[\s\S]*?\]);", html_text)
     assert m is not None
