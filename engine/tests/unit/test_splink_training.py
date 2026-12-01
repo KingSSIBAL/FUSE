@@ -360,6 +360,20 @@ def test_dirichlet_shrinkage_ieee_sum_near_boundary_projection_charts_and_save_r
     training.clamp_linker_probabilities(lnk_proj)
     assert [float(lv.m_probability or 0.0) for lv in proj_lvs] == pytest.approx([0.999995, 4e-6, 1e-6], abs=1e-12)
 
+    # 5. Unfixed level holding Splink LEVEL_NOT_OBSERVED_TEXT alongside 0.0 or 5e-6 still projects cleanly
+    proj_lvs[1]._m_probability = 0.0
+    proj_lvs[2]._m_probability = "level not observed in training dataset"
+    training.clamp_linker_probabilities(lnk_proj)
+    got_lno_zero = [float(lv.m_probability or 0.0) for lv in proj_lvs]
+    assert sum(got_lno_zero) == pytest.approx(1.0, abs=1e-12)
+    assert all(p >= training.PROB_EPSILON for p in got_lno_zero)
+    assert "match_weights_chart" in training.generate_model_charts(lnk_proj)
+
+    proj_lvs[1]._m_probability = 5e-6
+    proj_lvs[2]._m_probability = "level not observed in training dataset"
+    training.clamp_linker_probabilities(lnk_proj)
+    assert [float(lv.m_probability or 0.0) for lv in proj_lvs] == pytest.approx([0.999995, 4e-6, 1e-6], abs=1e-12)
+
 
 def test_custom_unique_id_labels_aliasing_for_m_and_eval(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify _chk_lbls aliases unique_id_l/r to <uid_col>_l/r for custom unique_id_column_name (with or without clerical_match_score)."""

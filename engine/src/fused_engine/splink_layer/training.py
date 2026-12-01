@@ -327,6 +327,17 @@ def _clamp_level_u(lv: Any) -> None:
         _c.set_level_probability(lv, "u", _clamp(u))
 
 
+def _unfixed_clamp_m(lv: Any) -> float | None:
+    raw = _raw_level_m(lv)
+    if _is_finite_num(raw):
+        return float(raw)
+    if isinstance(raw, str):
+        m_val = _c.safe_level_probabilities(lv, raw=False)[0]
+        if _is_finite_num(m_val):
+            return float(m_val)
+    return None
+
+
 def _clamp_comparison_levels(comp: Any) -> None:
     levels = list(getattr(comp, "comparison_levels", ()))
     for lv in levels:
@@ -334,9 +345,9 @@ def _clamp_comparison_levels(comp: Any) -> None:
     nn = [lv for lv in levels if not getattr(lv, "is_null_level", False)]
     if any(getattr(lv, "_fix_m_probability", False) for lv in nn):
         _, unfixed, fixed_mass = _validate_fixed_m_levels(nn, str(getattr(comp, "output_column_name", None) or ""))
-        raw_vals = [_raw_level_m(lv) for lv in unfixed]
-        if unfixed and all(_is_finite_num(v) for v in raw_vals):
-            projected = _project_bounded_simplex([float(v) for v in raw_vals], max(len(unfixed) * PROB_EPSILON, 1.0 - fixed_mass))
+        m_vals = [_unfixed_clamp_m(lv) for lv in unfixed]
+        if unfixed and all(v is not None for v in m_vals):
+            projected = _project_bounded_simplex([v for v in m_vals if v is not None], max(len(unfixed) * PROB_EPSILON, 1.0 - fixed_mass))
             for lv, prob in zip(unfixed, projected, strict=True):
                 _c.set_level_probability(lv, "m", prob)
         return

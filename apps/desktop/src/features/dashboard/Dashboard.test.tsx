@@ -780,7 +780,10 @@ describe('ClusterExplorer & AccuracyDashboard math and parity fixes (#18-UI, #20
           recall: 0.86,
           f1_ci95: null,
           ci_95: null,
-          round_history: [],
+          round_history: [
+            { round_id: 'r_aborted', round_number: 1, label_set_id: 'ls_1', is_holdout: true, status: 'aborted', model_in_version: 'v1', labeled_count: 10, started_at: '2026-01-01T00:00:00Z' },
+            { round_id: 'r_empty', round_number: 2, label_set_id: 'ls_2', is_holdout: true, status: 'in_progress', model_in_version: 'v1', labeled_count: 0, started_at: '2026-01-02T00:00:00Z' },
+          ],
         }),
       ),
     );

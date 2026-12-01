@@ -227,7 +227,7 @@ function useAccuracyKPIs(client: ApiClient | null, evalMode: EvalDatasetMode) {
       ci95: res.ci_95 && typeof res.ci_95.lower === 'number' && typeof res.ci_95.upper === 'number' ? { lower: res.ci_95.lower, upper: res.ci_95.upper } : null,
       evaluationSource: typeof res.evaluation_source === 'string' ? res.evaluation_source : null,
       effectiveSampleSize: typeof res.effective_sample_size === 'number' && Number.isFinite(res.effective_sample_size) ? res.effective_sample_size : null,
-      hasHoldoutRound: Array.isArray(res.round_history) && res.round_history.some((r) => Boolean(r?.is_holdout)),
+      hasHoldoutRound: Array.isArray(res.round_history) && res.round_history.some((r) => Boolean(r?.is_holdout) && r?.status !== 'aborted' && (r?.labeled_count == null || r.labeled_count > 0)),
       mcc: num(res.mcc), prAuc: num(res.pr_auc), b3Precision: num(res.b3_precision), b3Recall: num(res.b3_recall), b3F1: num(res.b3_f1),
       totalClusters: num(res.clusters_count), totalSingletons: num(dist['1']), labelsCount: num(res.labels_count),
       truthCol: typeof res.truth_col === 'string' ? res.truth_col : '', sourceName: typeof res.source_name === 'string' ? res.source_name : 'default',
