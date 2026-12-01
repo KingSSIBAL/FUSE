@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import json
+import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
-from fused_engine.sqlutil import SAFE_IDENTIFIER_REGEX, copy_parquet_atomic, drop_rel, escape_identifier, is_valid_parquet, project_select_sql, sql_str, table_exists, unquote_identifier
+from fused_engine.sqlutil import SAFE_IDENTIFIER_REGEX, copy_parquet_atomic, drop_rel, escape_identifier, is_valid_parquet, project_select_sql, replace_atomic, sql_str, table_exists, unquote_identifier
 
 from . import _compat as _c
 
 type _Con = duckdb.DuckDBPyConnection
+_INMEM_TF_SIGS: dict[tuple[int, str], str] = {}
 
 
 def tf_table_name(column: str) -> str:
@@ -35,6 +40,52 @@ def _normalize_tables(tables: Mapping[str, str] | Sequence[str] | str) -> list[s
     return items
 
 
+def _tf_meta_path(cache_dir: Path, tf_view: str) -> Path:
+    return cache_dir / f"{tf_view}.meta.json"
+
+
+def _write_tf_meta(meta_path: Path, col: str, num_tables: int, sig: str) -> None:
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = meta_path.parent / f".{meta_path.name}.tmp_{uuid.uuid4().hex[:8]}"
+    payload = {"column": col, "num_tables": num_tables, "signature": sig}
+    try:
+        tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        replace_atomic(tmp, meta_path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
+def _read_tf_meta_sig(meta_path: Path) -> str | None:
+    if not meta_path.is_file():
+        return None
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(sig := data.get("signature"), str):
+            return sig
+    return None
+
+
+def _table_col_fingerprint(con: _Con, tbl: str, qc: str) -> tuple[int, int, str]:
+    qt = escape_identifier(tbl)
+    try:
+        row = con.execute(f"SELECT COUNT(*), COUNT({qc}), COALESCE(SUM(CAST(hash({qc}) AS HUGEINT)), 0)::VARCHAR FROM {qt}").fetchone()
+        if row is not None:
+            return int(row[0] or 0), int(row[1] or 0), str(row[2] or "0")
+    except Exception:
+        row = con.execute(f"SELECT COUNT(*), COUNT({qc}) FROM {qt}").fetchone()
+        if row is not None:
+            return int(row[0] or 0), int(row[1] or 0), tbl
+    return 0, 0, tbl
+
+
+def _compute_tf_signature(con: _Con, tbl_list: Sequence[str], col: str) -> str:
+    qc = escape_identifier(col)
+    fps = sorted(_table_col_fingerprint(con, t, qc) for t in tbl_list)
+    raw = json.dumps({"col": col.lower(), "n": len(tbl_list), "fps": fps}, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def _mount_cached_tf_parquet(con: _Con, tf_view: str, qtf: str, cache_dir: Path | None) -> bool:
     if cache_dir is None:
         return False
@@ -46,11 +97,14 @@ def _mount_cached_tf_parquet(con: _Con, tf_view: str, qtf: str, cache_dir: Path 
     return True
 
 
-def _can_reuse_existing_tf(con: _Con, tf_view: str, qtf: str, cache_dir: Path | None) -> bool:
+def _can_reuse_existing_tf(con: _Con, tf_view: str, qtf: str, cache_dir: Path | None, sig: str) -> bool:
     if cache_dir is None:
-        return table_exists(con, tf_view)
+        raw_id = id(getattr(con, "_raw", con))
+        return table_exists(con, tf_view) and _INMEM_TF_SIGS.get((raw_id, tf_view)) == sig
     tf_pq = cache_dir / f"{tf_view}.parquet"
     if not (tf_pq.is_file() and is_valid_parquet(tf_pq)):
+        return False
+    if _read_tf_meta_sig(_tf_meta_path(cache_dir, tf_view)) != sig:
         return False
     return table_exists(con, tf_view) or _mount_cached_tf_parquet(con, tf_view, qtf, cache_dir)
 
@@ -61,20 +115,23 @@ def compute_tf_table(con: _Con, tables: Mapping[str, str] | Sequence[str] | str,
     tf_view = tf_table_name(col)
     qtf = escape_identifier(tf_view)
     cdir = Path(cache_dir) if cache_dir is not None else None
-    if not force and _can_reuse_existing_tf(con, tf_view, qtf, cdir):
-        return tf_view
     tbl_list = _normalize_tables(tables)
+    sig = _compute_tf_signature(con, tbl_list, col)
+    if not force and _can_reuse_existing_tf(con, tf_view, qtf, cdir, sig):
+        return tf_view
     qc = escape_identifier(col)
     src_sql = escape_identifier(tbl_list[0]) if len(tbl_list) == 1 else f"({' UNION ALL '.join(f'SELECT {qc} FROM {escape_identifier(t)}' for t in tbl_list)})"
     tf_sql = f"SELECT {qc}, CAST(COUNT(*) AS DOUBLE) / NULLIF(CAST(SUM(COUNT(*)) OVER () AS DOUBLE), 0.0) AS {qtf} FROM {src_sql} WHERE {qc} IS NOT NULL GROUP BY {qc}"
     if cdir is not None:
         tf_pq = cdir / f"{tf_view}.parquet"
         copy_parquet_atomic(con, tf_sql, tf_pq)
+        _write_tf_meta(_tf_meta_path(cdir, tf_view), col, len(tbl_list), sig)
         drop_rel(con, tf_view)
         con.execute(f"CREATE OR REPLACE VIEW {qtf} AS {project_select_sql(con, f'read_parquet({sql_str(tf_pq.resolve())})', is_table=False)}")
     else:
         drop_rel(con, tf_view)
         con.execute(f"CREATE OR REPLACE TABLE {qtf} AS {tf_sql}")
+        _INMEM_TF_SIGS[(id(getattr(con, "_raw", con)), tf_view)] = sig
     return tf_view
 
 

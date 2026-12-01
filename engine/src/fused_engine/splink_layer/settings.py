@@ -450,7 +450,8 @@ def _build_str_m_cmp(base: str, column_name: str, col_arg: Any, cast_str: bool, 
             sc = column_name.strip('"').replace('"', '""')
             al = f'CAST("{sc}_l" AS VARCHAR)' if cast_str else f'"{sc}_l"'
             ar = f'CAST("{sc}_r" AS VARCHAR)' if cast_str else f'"{sc}_r"'
-            nl = cll.CustomLevel(f'{fn}({al}, {ar}) = -100 OR "{sc}_l" IS NULL OR "{sc}_r" IS NULL', "Null")
+            null_sql = f'"{sc}_l" IS NULL OR "{sc}_r" IS NULL OR length({al}) = 0 OR length({ar}) = 0' if base == "jaccard" else f'{fn}({al}, {ar}) = -100 OR "{sc}_l" IS NULL OR "{sc}_r" IS NULL'
+            nl = cll.CustomLevel(null_sql, "Null")
             nl.configure(is_null_level=True)
             lvs[0] = nl
         comp = cl.CustomComparison(lvs, output_column_name=comp.create_output_column_name() or column_name, comparison_description=comp.create_description())
@@ -514,22 +515,32 @@ def _validate_tf_col(raw: Any) -> str | None:
     return col
 
 
+def _validate_open_unit_prob(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be in (0.0, 1.0), got {val}")
+    fp = float(val)
+    if not math.isfinite(fp) or not (0.0 < fp < 1.0):
+        raise ValueError(f"{name} must be in (0.0, 1.0), got {val}")
+    return fp
+
+
 def _apply_prob_and_fix_flags(kw: dict[str, Any], d: dict[str, Any], is_nl: bool) -> None:
-    for a in ("m_probability", "u_probability"):
+    for a, f in (("m_probability", "fix_m_probability"), ("u_probability", "fix_u_probability")):
+        has_valid = False
         if (pv := d.get(a)) is not None:
-            if not (0.0 < (fp := float(pv)) < 1.0):
-                raise ValueError(f"{a} must be in (0.0, 1.0), got {pv}")
+            fp = _validate_open_unit_prob(pv, a)
+            has_valid = True
             if not is_nl:
                 kw[a] = max(1e-6, min(1.0 - 1e-6, fp))
-    if not is_nl:
-        for f in ("fix_m_probability", "fix_u_probability"):
-            if d.get(f):
-                kw[f] = True
+        if not is_nl and has_valid and d.get(f):
+            kw[f] = True
 
 
 def _apply_tf_config(kw: dict[str, Any], d: dict[str, Any], sql_cond: str, parent_col: str, is_nl: bool, allow_non_exact_tf: bool, exact_cols: set[str]) -> None:
     explicit_tc = _validate_tf_col(d.get("tf_adjustment_column"))
     if is_nl or sql_cond.strip().upper() == "ELSE":
+        return
+    if (tw := d.get("tf_adjustment_weight")) is not None and not isinstance(tw, bool) and isinstance(tw, (int, float)) and math.isfinite(float(tw)) and float(tw) == 0.0:
         return
     dis_tf = bool(d.get("disable_tf_exact_match_detection"))
     tc = explicit_tc or (parent_col if d.get("tf_adjustment") else None)
@@ -716,13 +727,17 @@ def _parse_raw_config(config: Any) -> dict[str, Any]:
     raise TypeError(f"Unsupported configuration input type: {type(config)}")
 
 
-def compile_settings(config: Any, sql_dialect: Any = "duckdb") -> SettingsCreator:  # noqa: C901  # ponytail: split when next touched
-    ds, d = _nd(sql_dialect), _parse_raw_config(config)
-    rlt = d.get("link_type") if "link_type" in d else d.get("link_mode", "dedupe_only")
-    if not isinstance(rlt, str) or (lt := _LT_MAP.get(rlt.strip().lower())) is None:
-        raise ValueError(f"Invalid link_type '{rlt}'")
-    if not (comps := list(d.get("comparisons") or ())):
-        raise ValueError("At least one comparison is required")
+def _compile_blocking_rules(d: dict[str, Any]) -> list[Any]:
+    raw_brs = d[_BR_K] if _BR_K in d else (d.get("blocking_rules") if "blocking_rules" in d else d.get("blocking"))
+    brs: list[Any] = []
+    for r in raw_brs or ():
+        if _g(r, "enabled", True) is not False:
+            b = _build_blocking_rule_creator(r)
+            brs.extend(b) if isinstance(b, list) else brs.append(b)
+    return brs
+
+
+def _resolve_compile_kwargs(d: dict[str, Any]) -> dict[str, Any]:
     kw: dict[str, Any] = {k: d.get(k, v) if d.get(k) is not None else v for k, v in _DEFAULTS.items()}
     if "linker_uid" in d:
         kw["linker_uid"] = d["linker_uid"]
@@ -730,17 +745,23 @@ def compile_settings(config: Any, sql_dialect: Any = "duckdb") -> SettingsCreato
         if not (cid := str(kw[fn]).strip()) or not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", cid):
             raise ValueError(f"'{kw[fn]}' is not a valid identifier")
         kw[fn] = cid
-    if not (0.0 < float(kw["probability_two_random_records_match"]) < 1.0):
-        raise ValueError("probability_two_random_records_match must be in (0.0, 1.0)")
+    pr = _validate_open_unit_prob(kw["probability_two_random_records_match"], "probability_two_random_records_match")
+    kw["probability_two_random_records_match"] = max(1e-9, min(1.0 - 1e-9, pr))
     if float(kw["em_convergence"]) <= 0.0 or int(kw["max_iterations"]) <= 0:
         raise ValueError("em_convergence and max_iterations must be positive")
-    raw_brs = d[_BR_K] if _BR_K in d else (d.get("blocking_rules") if "blocking_rules" in d else d.get("blocking"))
-    brs: list[Any] = []
-    for r in raw_brs or ():
-        if _g(r, "enabled", True) is not False:
-            b = _build_blocking_rule_creator(r)
-            brs.extend(b) if isinstance(b, list) else brs.append(b)
-    kw[_BR_K] = brs
+    kw[_BR_K] = _compile_blocking_rules(d)
+    return kw
+
+
+def compile_settings(config: Any, sql_dialect: Any = "duckdb") -> SettingsCreator:
+    ds = _nd(sql_dialect)
+    d = _parse_raw_config(config)
+    rlt = d.get("link_type") if "link_type" in d else d.get("link_mode", "dedupe_only")
+    if not isinstance(rlt, str) or (lt := _LT_MAP.get(rlt.strip().lower())) is None:
+        raise ValueError(f"Invalid link_type '{rlt}'")
+    if not (comps := list(d.get("comparisons") or ())):
+        raise ValueError("At least one comparison is required")
+    kw = _resolve_compile_kwargs(d)
     sc = SettingsCreator(link_type=cast("LinkTypeLiteral", lt), comparisons=[_build_cmp(c) for c in comps], **kw)
     try:
         sc.get_settings(ds)

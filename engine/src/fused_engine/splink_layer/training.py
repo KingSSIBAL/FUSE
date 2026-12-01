@@ -9,7 +9,7 @@ import re
 import threading
 import uuid
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
 
 import duckdb
 import splink.blocking_analysis as ba
@@ -18,7 +18,7 @@ import sqlglot
 from splink import ColumnExpression, DuckDBAPI
 from sqlglot import exp
 
-from fused_engine.sqlutil import PROHIBITED_FILE_FUNC_PATTERN, drop_rel, escape_identifier, normalize_link_mode, resolve_unique_id_col, unquote_identifier, validate_where_clause
+from fused_engine.sqlutil import PROHIBITED_FILE_FUNC_PATTERN, drop_rel, escape_identifier, normalize_link_mode, resolve_unique_id_col, unquote_identifier, validate_arrays_to_explode, validate_where_clause
 
 from . import _compat as _c
 from .predict import create_splink_linker
@@ -48,8 +48,11 @@ def _describe_cols_types(con: _Con, target: Any) -> list[tuple[str, str]]:
     return [(str(c), str(t)) for c, t in zip(target.columns, target.types, strict=True)]
 
 
-def _project_union_targets(con: _Con, it_map: Mapping[str, Any], t_desc: Mapping[str, list[tuple[str, str]]], *, synth_uid: bool) -> tuple[dict[str, duckdb.DuckDBPyRelation], dict[str, tuple[str, str]]]:
-    union_cols = widened_union_cols(con, list(it_map), t_desc, skip_col_low="__fuse_uid" if synth_uid else None)
+def _project_union_targets(
+    con: _Con, it_map: Mapping[str, Any], t_desc: Mapping[str, list[tuple[str, str]]], *, synth_uid: bool, skip_src_cols: frozenset[str] = frozenset({"source_dataset"})
+) -> tuple[dict[str, duckdb.DuckDBPyRelation], dict[str, tuple[str, str]]]:
+    base_skip: frozenset[str] = frozenset({"__fuse_uid"}) if synth_uid else frozenset()
+    union_cols = widened_union_cols(con, list(it_map), t_desc, skip_col_low=skip_src_cols | base_skip) or widened_union_cols(con, list(it_map), t_desc, skip_col_low=base_skip or None)
     tgt_map: dict[str, duckdb.DuckDBPyRelation] = {}
     for k, v in it_map.items():
         exprs = union_proj_exprs(union_cols, t_desc[k])
@@ -170,9 +173,42 @@ def _format_table_where(where_sql: str, t_cols: set[str], t_idx: int, multi: boo
     return " AND ".join(kept) if kept else "1=1"
 
 
+def _n_largest_blocks_multi_link(raw: Any, queries: Sequence[str], engine_sql: str, n_largest: int, arrays_to_explode: Any) -> list[tuple[str, int]]:
+    br = create_custom_blocking_rule(engine_sql, arrays_to_explode=arrays_to_explode).get_blocking_rule("duckdb")
+    ejc = list(getattr(br, "_equi_join_conditions", None) or ())
+    if not ejc:
+        return []
+    arr_cols = validate_arrays_to_explode(arrays_to_explode) or []
+    src_ctes: list[str] = []
+    for idx, q in enumerate(queries):
+        base_q = f"({q})"
+        if arr_cols:
+            repl = ", ".join(f"unnest({escape_identifier(c)}) AS {escape_identifier(c)}" for c in arr_cols)
+            base_q = f"(SELECT * REPLACE ({repl}) FROM {base_q})"
+        key_exprs = [f"({l_expr if idx == 0 else r_expr}) AS key_{k}" for k, (l_expr, r_expr) in enumerate(ejc)]
+        key_names = ", ".join(f"key_{k}" for k in range(len(ejc)))
+        not_null = " AND ".join(f"key_{k} IS NOT NULL" for k in range(len(ejc)))
+        src_ctes.append(f"SELECT {idx} AS __src_idx, {key_names}, COUNT(*)::HUGEINT AS c FROM (SELECT {', '.join(key_exprs)} FROM {base_q}) WHERE {not_null} GROUP BY {key_names}")
+    key_names = ", ".join(f"key_{k}" for k in range(len(ejc)))
+    agg_sql = (
+        f"WITH per_src AS ({' UNION ALL '.join(src_ctes)}) "
+        f"SELECT {key_names}, CAST(SUM(c) AS BIGINT) AS total_c "
+        f"FROM per_src GROUP BY {key_names} HAVING COUNT(*) >= 2 "
+        f"ORDER BY ((SUM(c) * SUM(c) - SUM(c * c)) // 2) DESC, total_c DESC LIMIT {int(n_largest)}"
+    )
+    rows = raw.execute(agg_sql).fetchall()
+    out: list[tuple[str, int]] = []
+    for row in rows:
+        ks = " - ".join(str(v) for v in row[: len(ejc)])
+        if ks not in ("None", "NULL", "null", ""):
+            out.append((ks, int(row[len(ejc)])))
+    return out
+
+
 def compute_splink_n_largest_blocks(con: object, table_name: str | Sequence[str], engine_sql: str, where_valid: str, n_keys: int, **kw: Any) -> list[tuple[str, int]]:
     raw: Any = getattr(con, "_raw", con)
-    api, n_largest = DuckDBAPI(connection=raw), int(kw.get("n_largest", 10))
+    api = DuckDBAPI(connection=raw)
+    n_largest = int(kw.get("n_largest", 10))
     lt = normalize_link_mode(kw.get("link_type"), default="link_and_dedupe")
     tbls = [table_name] if isinstance(table_name, str) else list(table_name)
     t_desc = {t: _describe_cols_types(raw, t) for t in tbls}
@@ -184,7 +220,10 @@ def compute_splink_n_largest_blocks(con: object, table_name: str | Sequence[str]
         w_t = _format_table_where(where_valid, t_cols, i, multi)
         proj = union_proj_exprs(union_cols, t_desc[t])
         queries.append(f"SELECT {', '.join(proj)} FROM {escape_identifier(t)} WHERE {w_t}")
-    two_link, tok = (lt in ("link", "link_only") and len(tbls) == 2), uuid.uuid4().hex[:8]
+    if lt in ("link", "link_only") and len(tbls) >= 3:
+        return _n_largest_blocks_multi_link(raw, queries, engine_sql, n_largest, kw.get("arrays_to_explode"))
+    two_link = lt in ("link", "link_only") and len(tbls) == 2
+    tok = uuid.uuid4().hex[:8]
     sdfs = (
         [api.register(raw.sql(q), dataset_display_name=t, table_name=f"_fuse_sk_{i}_{tok}") for i, (t, q) in enumerate(zip(tbls, queries, strict=True))]
         if two_link
@@ -205,21 +244,68 @@ def compute_splink_n_largest_blocks(con: object, table_name: str | Sequence[str]
         _c.drop_created_tables(raw, api)
 
 
+def _is_finite_num(val: Any) -> TypeGuard[int | float]:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
+
+
 def _clamp(val: float) -> float:
+    if not _is_finite_num(val):
+        raise ValueError(f"Probability must be a finite float, got {val!r}")
     return max(PROB_EPSILON, min(1.0 - PROB_EPSILON, float(val)))
 
 
 def clamp_linker_probabilities(linker: Linker) -> None:
     so = getattr(linker, "_settings_obj", None)
-    if so is not None and isinstance(rp := getattr(so, "_probability_two_random_records_match", None), (int, float)):
+    if so is not None and _is_finite_num(rp := getattr(so, "_probability_two_random_records_match", None)):
         so._probability_two_random_records_match = max(1e-9, min(1.0 - 1e-9, float(rp)))
     for comp in getattr(so, "comparisons", None) or ():
         for lv in getattr(comp, "comparison_levels", ()):
+            raw_m = getattr(lv, "_m_probability", None)
+            raw_u = getattr(lv, "_u_probability", None)
             m, u = _c.safe_level_probabilities(lv)
-            if u is not None:
+            if u is not None and _is_finite_num(u) and (raw_u is None or _is_finite_num(raw_u)):
                 _c.set_level_probability(lv, "u", _clamp(u))
-            if m is not None:
+            if m is not None and _is_finite_num(m) and (raw_m is None or _is_finite_num(raw_m)):
                 _c.set_level_probability(lv, "m", _clamp(m))
+
+
+def probe_em_rule_pair_count(linker: Any, blocking_rule: _Rule, record_sample_proportion: float) -> float | None:
+    """Estimate total blocked pairs for a single EM rule so explicit record_sample_proportion < 1.0 downsamples in Splink 5."""
+    con = _c.get_linker_duckdb_con(linker)
+    idfs = list((getattr(linker, "_input_tables_dict", None) or {}).values())
+    if con is None or not idfs:
+        return None
+    so = getattr(linker, "_settings_obj", None)
+    cis = getattr(so, "column_info_settings", None)
+    lt = str(getattr(so, "_link_type", None) or "dedupe_only")
+    uid_col = str(getattr(cis, "unique_id_column_name", None) or getattr(so, "_unique_id_column_name", None) or "unique_id")
+    src_col = getattr(cis, "source_dataset_column_name", None)
+    built = _build_blocking_rule_creator(blocking_rule)
+    brs = built if isinstance(built, list) else [built]
+    before = _c.splink_table_names(linker)
+    try:
+        with SPLINK_BLOCKING_ANALYSIS_LOCK:
+            recs = ba.count_comparisons_from_blocking_rules(
+                idfs if len(idfs) > 1 else idfs[0],
+                blocking_rules=brs,
+                link_type=cast("Any", lt),
+                unique_id_column_name=uid_col,
+                source_dataset_column_name=src_col if len(idfs) > 1 else None,
+                record_sample_proportion=float(record_sample_proportion),
+            )
+        if not recs:
+            return None
+        last = recs[-1]
+        est = float(last.get("cumulative_comparison_count") or 0.0)
+        tot = float(last.get("total_possible_comparison_count") or 0.0)
+        return min(est, tot) if tot > 0.0 else est
+    except Exception:
+        return None
+    finally:
+        with contextlib.suppress(Exception):
+            getattr(con, "_raw", con).unregister("result_df")
+        drop_rel(con, "result_df")
+        _c.drop_created_tables(con, linker, before)
 
 
 def estimate_u_using_random_sampling(linker: Linker, max_pairs: int | float = 5_000_000, seed: int | None = 42, **kw: Any) -> None:
@@ -369,22 +455,39 @@ def _shrink_level_m(c_k: float, n_c: float, reg: float, alpha_0: float) -> float
     return (c_k + alpha_0 * reg) / (n_c + alpha_0)
 
 
+def _shrink_comparison_m(comp: Any, nn: Sequence[Any], pr: Sequence[float | None], *, has_mu: bool, level_counts: Mapping[tuple[str, int], float], comp_counts: Mapping[str, float], pos_cnt: int, alpha_0: float) -> None:
+    cname = str(getattr(comp, "output_column_name", None) or "")
+    n_c = comp_counts.get(cname, 0.0) if has_mu else float(pos_cnt)
+    fixed_lvs = [lv for lv in nn if getattr(lv, "_fix_m_probability", False)]
+    unfixed = [(lv, pv) for lv, pv in zip(nn, pr, strict=True) if not getattr(lv, "_fix_m_probability", False)]
+    if not unfixed:
+        return
+    if n_c <= 0.0:
+        kl = max(1, len(nn))
+        for lv, pv in unfixed:
+            clamped = _clamp(pv if pv is not None else (1.0 / kl))
+            _c.set_level_probability(lv, "m", clamped)
+            lv._trained_m_probabilities = [{"probability": clamped, "description": "estimate m from pairwise labels", "m_or_u": "m"}]
+        return
+    sum_fixed = sum(float(_c.safe_level_probabilities(lv, raw=False)[0] or 0.0) for lv in fixed_lvs)
+    residual_mass = max(0.0, 1.0 - sum_fixed)
+    raw_regs = [float(pv) if pv is not None and pv > 0.0 else (1.0 / len(unfixed)) for _, pv in unfixed]
+    reg_sum = sum(raw_regs)
+    norm_regs = [r / reg_sum for r in raw_regs] if reg_sum > 0.0 else [1.0 / len(unfixed)] * len(unfixed)
+    counts = [level_counts.get((cname, int(getattr(lv, "comparison_vector_value", -1))), 0.0) if has_mu else n_c * float(_c.safe_level_probabilities(lv, raw=True)[0] or 0.0) for lv, _ in unfixed]
+    n_unfixed = sum(counts)
+    for (lv, _), c_k, nreg in zip(unfixed, counts, norm_regs, strict=True):
+        p_unit = _shrink_level_m(c_k, n_unfixed, nreg, alpha_0)
+        clamped = _clamp(residual_mass * p_unit)
+        _c.set_level_probability(lv, "m", clamped)
+        lv._trained_m_probabilities = [{"probability": clamped, "description": "estimate m from pairwise labels", "m_or_u": "m"}]
+
+
 def _apply_dirichlet_m_shrinkage(
     comps: Sequence[Any], nn_list: Sequence[Sequence[Any]], priors: Sequence[Sequence[float | None]], *, has_mu: bool, level_counts: Mapping[tuple[str, int], float], comp_counts: Mapping[str, float], pos_cnt: int, alpha_0: float
 ) -> None:
     for comp, nn, pr in zip(comps, nn_list, priors, strict=True):
-        cname = str(getattr(comp, "output_column_name", None) or "")
-        n_c = comp_counts.get(cname, 0.0) if has_mu else float(pos_cnt)
-        kl = max(1, len(nn))
-        for lv, pv in zip(nn, pr, strict=True):
-            if getattr(lv, "_fix_m_probability", False):
-                continue
-            reg = pv if pv is not None else (1.0 / kl)
-            cvv = int(getattr(lv, "comparison_vector_value", -1))
-            c_k = level_counts.get((cname, cvv), 0.0) if has_mu else n_c * float(_c.safe_level_probabilities(lv, raw=True)[0] or 0.0)
-            clamped = _clamp(_shrink_level_m(c_k, n_c, reg, alpha_0))
-            _c.set_level_probability(lv, "m", clamped)
-            lv._trained_m_probabilities = [{"probability": clamped, "description": "estimate m from pairwise labels", "m_or_u": "m"}]
+        _shrink_comparison_m(comp, nn, pr, has_mu=has_mu, level_counts=level_counts, comp_counts=comp_counts, pos_cnt=pos_cnt, alpha_0=alpha_0)
 
 
 def estimate_m_from_pairwise_labels(linker: Linker, labels_table_name: str | None = None, **kw: Any) -> None:
@@ -428,80 +531,150 @@ def _resolve_prior_uid(con: _Con, table_name: str, cl: dict[str, str], kw: dict[
     return None
 
 
-def _build_prior_targets(con: _Con, table_name: str, cols: list[str], cl: dict[str, str], kw: dict[str, Any]) -> tuple[str, Any, str]:
-    uc = _resolve_prior_uid(con, table_name, cl, kw)
-    input_tables, link_type = kw.get("input_tables"), normalize_link_mode(kw.get("link_type"))
+def _normalize_prior_input_map(input_tables: Any) -> dict[str, Any]:
     if isinstance(input_tables, Mapping):
-        it_map: dict[str, Any] = dict(input_tables)
-    elif isinstance(input_tables, (list, tuple)):
-        it_map = {str(t): t for t in input_tables}
-    else:
-        it_map = {}
-    if len(it_map) > 1:
-        t_desc = {k: _describe_cols_types(con, v) for k, v in it_map.items()}
+        return dict(input_tables)
+    if isinstance(input_tables, (list, tuple)):
+        return {str(t): t for t in input_tables}
+    return {}
+
+
+def _count_target_rows(con: _Con, target: Any) -> int:
+    if isinstance(target, str):
+        row = con.execute(f"SELECT count(*) FROM {escape_identifier(target)}").fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+    row = target.aggregate("count(*)").fetchone()
+    return int(row[0]) if row and row[0] is not None else 0
+
+
+def _prior_candidate_denom(cnts: Sequence[int], link_type: str) -> int:
+    if link_type in ("link", "link_only"):
+        return sum(cnts[i] * cnts[j] for i in range(len(cnts)) for j in range(i + 1, len(cnts)))
+    tot = sum(cnts)
+    return (tot * (tot - 1)) // 2
+
+
+def _build_prior_targets(con: _Con, table_name: str, cols: list[str], cl: dict[str, str], kw: dict[str, Any], non_empty_map: Mapping[str, Any]) -> tuple[str, Any, str]:
+    uc = _resolve_prior_uid(con, table_name, cl, kw)
+    link_type = normalize_link_mode(kw.get("link_type"))
+    src_col_low = str(kw.get("source_dataset_column_name") or (kw.get("cfg") or {}).get("source_dataset_column_name") or "source_dataset").lower()
+    skip_src = frozenset({"source_dataset", src_col_low})
+    if len(non_empty_map) > 1:
+        t_desc = {k: _describe_cols_types(con, v) for k, v in non_empty_map.items()}
+        if link_type in ("dedupe", "dedupe_only"):
+            tgt_map, _ = _project_union_targets(con, non_empty_map, t_desc, synth_uid=False, skip_src_cols=skip_src)
+            rels = list(tgt_map.values())
+            unioned = rels[0]
+            for r in rels[1:]:
+                unioned = unioned.union(r)
+            return "__fuse_uid", {"_prior": unioned.project("row_number() OVER () AS __fuse_uid, *")}, "dedupe_only"
         if uc is not None and not all(uc.lower() in {c.lower() for c, _ in cs} for cs in t_desc.values()):
             uc = None
-        lt = "link_only" if link_type in ("link", "link_only", "dedupe_only", "dedupe") else link_type
+        lt = "link_only" if link_type in ("link", "link_only") else link_type
         synth_uid = uc is None
-        tgt_map, union_cols = _project_union_targets(con, it_map, t_desc, synth_uid=synth_uid)
+        tgt_map, union_cols = _project_union_targets(con, non_empty_map, t_desc, synth_uid=synth_uid, skip_src_cols=skip_src)
         eff_uc = "__fuse_uid" if synth_uid or uc is None else union_cols[uc.lower()][0]
         return eff_uc, tgt_map, lt
-    if uc is not None:
-        return uc, table_name, "dedupe_only"
-    return "__fuse_uid", {"_prior": con.sql(f"SELECT row_number() OVER () AS __fuse_uid, {', '.join(escape_identifier(c) for c in cols)} FROM {escape_identifier(table_name)}")}, "dedupe_only"
+    only_tbl = next(iter(non_empty_map.values())) if len(non_empty_map) == 1 else table_name
+    if isinstance(only_tbl, str):
+        only_cols = [str(r[0]) for r in con.execute(f"DESCRIBE {escape_identifier(only_tbl)}").fetchall()]
+        only_cl = {c.lower(): c for c in only_cols}
+        only_uc = _resolve_prior_uid(con, only_tbl, only_cl, kw)
+        if only_uc is not None:
+            return only_uc, only_tbl, "dedupe_only"
+        proj = ", ".join(escape_identifier(c) for c in only_cols)
+        return "__fuse_uid", {"_prior": con.sql(f"SELECT row_number() OVER () AS __fuse_uid, {proj} FROM {escape_identifier(only_tbl)}")}, "dedupe_only"
+    return "__fuse_uid", {"_prior": only_tbl.project("row_number() OVER () AS __fuse_uid, *")}, "dedupe_only"
 
 
-def estimate_probability_two_random_records_match(con: _Con, table_name: str, deterministic_matching_rules: Any = None, recall: float = 1.0, **kw: Any) -> float:  # noqa: C901  # ponytail: split when next touched
-    rsp, input_tables = float(kw.get("record_sample_proportion", 1.0)), kw.get("input_tables")
-    if not (0.0 < recall <= 1.0) or not (0.0 < rsp <= 1.0):
-        raise ValueError(f"{'recall' if not (0.0 < recall <= 1.0) else 'record_sample_proportion'} must be in (0.0, 1.0]")
-    esc = escape_identifier(table_name)
-    try:
-        tot = int((con.execute(f"SELECT count(*) FROM {esc}").fetchone() or (0,))[0])
-    except Exception as e:
-        raise ValueError(f"Failed to query table '{table_name}': {e}") from e
-    if tot == 0:
-        raise ValueError(f"Table '{table_name}' contains 0 records.")
-    if tot == 1 and not (isinstance(input_tables, (dict, list, tuple)) and len(input_tables) > 1):
-        return 1e-9
-    cols = [str(r[0]) for r in con.execute(f"DESCRIBE {esc}").fetchall()]
-    cl = {c.lower(): c for c in cols}
+def _resolve_prior_rules(cols: list[str], cl: dict[str, str], deterministic_matching_rules: Any) -> list[Any]:
     if (dr := deterministic_matching_rules) is None:
         c = cl.get("surname") or cl.get("email") or next((x for x in cols if x.lower() not in _ID_SKIP), None)
         raw_rules: list[Any] = [f"l.{escape_identifier(c)} = r.{escape_identifier(c)}"] if c else []
     else:
         raw_rules = [dr] if isinstance(dr, (str, _c.BlockingRuleCreator, dict)) else list(dr)
-    rules = [x for r in raw_rules if r and (not isinstance(r, str) or r.strip()) and (b := _build_blocking_rule_creator(r)) for x in (b if isinstance(b, list) else [b])]
+    return [x for r in raw_rules if r and (not isinstance(r, str) or r.strip()) and (b := _build_blocking_rule_creator(r)) for x in (b if isinstance(b, list) else [b])]
+
+
+def _probe_prior_counts(con: _Con, table_name: str, it_map: Mapping[str, Any]) -> tuple[int, dict[str, Any], list[int]]:
+    if len(it_map) > 1:
+        row_counts: dict[str, int] = {}
+        for k, v in it_map.items():
+            try:
+                row_counts[k] = _count_target_rows(con, v)
+            except Exception as e:
+                raise ValueError(f"Failed to query table '{v}': {e}") from e
+        tot = sum(row_counts.values())
+        non_empty = {k: v for k, v in it_map.items() if row_counts[k] > 0}
+        return tot, non_empty, [row_counts[k] for k in non_empty]
+    try:
+        tot = _count_target_rows(con, table_name)
+    except Exception as e:
+        raise ValueError(f"Failed to query table '{table_name}': {e}") from e
+    return tot, {}, [tot] if tot > 0 else []
+
+
+def _cleanup_prior_linker(con: _Con, lnk: Any, table_name: str, input_tables: Any) -> None:
+    with contextlib.suppress(Exception):
+        getattr(con, "_raw", con).unregister("result_df")
+    drop_rel(con, "result_df")
+    if lnk is not None:
+        extra = input_tables.values() if isinstance(input_tables, dict) else (input_tables if isinstance(input_tables, (list, tuple, set)) else ())
+        caller_tbls = {table_name, *extra}
+        for s in (getattr(lnk, "_input_tables_dict", None) or {}).values():
+            if getattr(s, "physical_name", None) not in caller_tbls:
+                _c.drop_sdfs(s, force=True)
+    _c.drop_created_tables(con, lnk)
+
+
+def _run_prior_linker_estimate(con: _Con, tgt: Any, lt: str, uc: str, rules: list[Any], recall: float, tot: int, rsp: float) -> tuple[Any, float]:
+    lnk = create_splink_linker(con, tgt, {"link_type": lt, "unique_id_column_name": uc, "comparisons": []}, validate_settings=False)
+    try:
+        with SPLINK_BLOCKING_ANALYSIS_LOCK:
+            lnk.training.estimate_probability_two_random_records_match(rules, recall=recall, record_sample_proportion=1.0 if tot <= 100_000 else rsp)
+    except ValueError as ve:
+        if "recall must be at least" in str(ve):
+            return lnk, 1.0 - 1e-9
+        raise
+    rp = getattr(getattr(lnk, "_settings_obj", None), "_probability_two_random_records_match", None)
+    return lnk, float(max(1e-9, min(1.0 - 1e-9, float(rp) if _is_finite_num(rp) else 0.0001)))
+
+
+def estimate_probability_two_random_records_match(con: _Con, table_name: str, deterministic_matching_rules: Any = None, recall: float = 1.0, **kw: Any) -> float:
+    rsp = float(kw.get("record_sample_proportion", 1.0))
+    input_tables = kw.get("input_tables")
+    if not (0.0 < recall <= 1.0) or not (0.0 < rsp <= 1.0):
+        raise ValueError(f"{'recall' if not (0.0 < recall <= 1.0) else 'record_sample_proportion'} must be in (0.0, 1.0]")
+    it_map = _normalize_prior_input_map(input_tables)
+    tot, non_empty_map, active_cnts = _probe_prior_counts(con, table_name, it_map)
+    if tot == 0:
+        raise ValueError(f"Table '{table_name}' contains 0 records.")
+    link_mode = normalize_link_mode(kw.get("link_type"))
+    if _prior_candidate_denom(active_cnts, link_mode if len(it_map) > 1 else "dedupe_only") <= 0:
+        return 1e-9
+    cols = [str(r[0]) for r in con.execute(f"DESCRIBE {escape_identifier(table_name)}").fetchall()]
+    rules = _resolve_prior_rules(cols, {c.lower(): c for c in cols}, deterministic_matching_rules)
     if not rules:
         return 1e-9
-    uc, tgt, lt = _build_prior_targets(con, table_name, cols, cl, kw)
-    lnk = None
+    uc, tgt, lt = _build_prior_targets(con, table_name, cols, {c.lower(): c for c in cols}, kw, non_empty_map)
+    lnk: Any = None
     try:
-        lnk = create_splink_linker(con, tgt, {"link_type": lt, "unique_id_column_name": uc, "comparisons": []}, validate_settings=False)
-        try:
-            with SPLINK_BLOCKING_ANALYSIS_LOCK:
-                lnk.training.estimate_probability_two_random_records_match(rules, recall=recall, record_sample_proportion=1.0 if tot <= 100_000 else rsp)
-        except ValueError as ve:
-            if "recall must be at least" in str(ve):
-                return 1.0 - 1e-9
-            raise
-        rp = getattr(getattr(lnk, "_settings_obj", None), "_probability_two_random_records_match", None)
-        return float(max(1e-9, min(1.0 - 1e-9, float(rp) if isinstance(rp, (int, float)) else 0.0001)))
+        lnk, est = _run_prior_linker_estimate(con, tgt, lt, uc, rules, recall, tot, rsp)
+        return est
     except Exception as exc:
         if re.search(r"\b1\s*=\s*0\b", " ".join(getattr(r, "sql_condition", None) or str(r) for r in rules)):
             return 1e-9
         logger.warning("Prior estimation failed: %s; falling back to 0.001", exc)
         return 0.001
     finally:
-        with contextlib.suppress(Exception):
-            getattr(con, "_raw", con).unregister("result_df")
-        drop_rel(con, "result_df")
-        if lnk is not None:
-            caller_tbls = {table_name, *(input_tables.values() if isinstance(input_tables, dict) else (input_tables if isinstance(input_tables, (list, tuple, set)) else ()))}
-            for s in (getattr(lnk, "_input_tables_dict", None) or {}).values():
-                if getattr(s, "physical_name", None) not in caller_tbls:
-                    _c.drop_sdfs(s, force=True)
-        _c.drop_created_tables(con, lnk)
+        _cleanup_prior_linker(con, lnk, table_name, input_tables)
+
+
+def _normalize_truth_space_records(rows: list[_Rec]) -> list[_Rec]:
+    for r in rows:
+        if _is_finite_num(tt := r.get("truth_threshold")):
+            r["truth_threshold"] = round(float(tt), 6)
+    return rows
 
 
 def compute_splink_truth_space_from_scored(con: _Con, labels_with_predictions_sql: str, **kw: Any) -> list[_Rec]:
@@ -517,7 +690,7 @@ def compute_splink_truth_space_from_scored(con: _Con, labels_with_predictions_sq
             pipe = _c.CTEPipeline()
             pipe.enqueue_list_of_sqls(_c.truth_space_sqls(0.5, kw.get("match_weight_round_to_nearest", 0.1), kw.get("total_labels"), True))
             sdf = api.sql_pipeline_to_splink_dataframe(pipe)
-            return sdf.as_record_list()
+            return _normalize_truth_space_records(sdf.as_record_list())
         finally:
             _c.drop_sdfs(sdf)
             drop_rel(con, "__splink__labels_with_predictions")
@@ -527,10 +700,10 @@ def _clean_metric_float(v: float) -> float:
     return round(0.0 if math.isnan(v) or math.isinf(v) else v, 6)
 
 
-def _compute_pr_auc(val: Sequence[_Rec]) -> float:
+def compute_pr_auc(val: Sequence[_Rec]) -> float:
     pr_prev = 0.0
     raw_auc = 0.0
-    for r in sorted(val, key=lambda x: float(x["truth_threshold"]), reverse=True):
+    for r in sorted(val, key=lambda x: (float(x["truth_threshold"]), -float(x.get("recall") or 0.0)), reverse=True):
         rv = float(r.get("recall") or 0.0)
         dm = float(r.get("tp") or 0.0) + float(r.get("fp") or 0.0)
         pv = float(r.get("precision") or 0.0) if dm > 0.0 else 1.0
@@ -538,6 +711,9 @@ def _compute_pr_auc(val: Sequence[_Rec]) -> float:
             raw_auc += (rv - pr_prev) * pv
             pr_prev = rv
     return round(max(0.0, min(1.0, raw_auc)), 6)
+
+
+_compute_pr_auc = compute_pr_auc
 
 
 def extract_truth_space_metrics_at_threshold(recs: list[_Rec], threshold_weight: float | None = 0.0) -> dict[str, float]:
@@ -549,15 +725,17 @@ def extract_truth_space_metrics_at_threshold(recs: list[_Rec], threshold_weight:
     val = [r for r in recs if r.get("truth_threshold") is not None]
     if not val:
         return zero
-    auc = _compute_pr_auc(val)
-    bf1 = max(val, key=lambda r: _clean_metric_float(float(r.get("f1") or 0.0)))
+    auc = compute_pr_auc(val)
+    bf1 = max(val, key=lambda r: (_clean_metric_float(float(r.get("f1") or 0.0)), _clean_metric_float(float(r.get("accuracy") or 0.0)), float(r["truth_threshold"])))
     mf1 = _clean_metric_float(float(bf1.get("f1") or 0.0))
     otw = round(float(bf1["truth_threshold"]), 4)
-    target_tw = otw if threshold_weight is None else ftw
-    qual = [r for r in val if float(r["truth_threshold"]) >= target_tw]
-    if not qual:
-        return {**zero, "pr_auc": auc, "max_f1": mf1, "optimal_threshold_weight": otw}
-    row = min(qual, key=lambda r: float(r["truth_threshold"]))
+    if threshold_weight is None:
+        row = bf1
+    else:
+        qual = [r for r in val if float(r["truth_threshold"]) >= ftw - 1e-6]
+        if not qual:
+            return {**zero, "pr_auc": auc, "max_f1": mf1, "optimal_threshold_weight": otw}
+        row = min(qual, key=lambda r: float(r["truth_threshold"]))
     if float(row.get("p") or 0.0) <= 0.0:
         return {**zero, "pr_auc": auc, "max_f1": mf1, "optimal_threshold_weight": otw}
     denom = float(row.get("tp") or 0.0) + float(row.get("fp") or 0.0)
@@ -592,7 +770,7 @@ def _ht_truth_space_query_sql(pops_sql: str, fb_expr: str, band_expr: str, thres
         f"), "
         f"band_counts AS (SELECT band_id, COUNT(*)::DOUBLE AS n_decided FROM decided_obs GROUP BY band_id), "
         f"band_weights AS ("
-        f"SELECT bc.band_id, CASE WHEN bc.n_decided > 0.0 THEN COALESCE(bp.n_pop, bc.n_decided) / bc.n_decided ELSE 0.0::DOUBLE END AS ht_weight "
+        f"SELECT bc.band_id, CASE WHEN bc.n_decided > 0.0 THEN GREATEST(COALESCE(bp.n_pop, bc.n_decided), bc.n_decided) / bc.n_decided ELSE 0.0::DOUBLE END AS ht_weight "
         f"FROM band_counts bc LEFT JOIN band_pops bp ON bp.band_id = bc.band_id"
         f"), "
         f"weighted_obs AS ("
@@ -675,21 +853,33 @@ def compute_horvitz_thompson_truth_space_from_scored(con: _Con, scored_with_band
             drop_rel(con, "__fuse_ht_labels_with_predictions")
 
 
-def compute_splink_pairwise_truth_space(con: _Con, scored_table: str, truth_table: str, uid_col: str, clean_truth_sql: str, **kw: Any) -> list[_Rec]:
-    def _ns(col: str) -> str:
-        return f"LOWER(regexp_replace(TRIM(CAST({col} AS VARCHAR)), '^(src_|norm_)', '', 'i'))"
+def _ns_expr(col: str) -> str:
+    return f"LOWER(regexp_replace(TRIM(CAST({col} AS VARCHAR)), '^(src_|norm_)', '', 'i'))"
 
-    def _nuid(col_expr: str, src_expr: str) -> str:
-        u_str = f"CAST({col_expr} AS VARCHAR)"
-        pfx = f"({_ns(src_expr)} || ':')"
-        return (
-            f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {u_str} "
-            f"WHEN STARTS_WITH(LOWER({u_str}), {pfx}) THEN ({pfx} || SUBSTR({u_str}, LENGTH({pfx}) + 1)) "
-            f"WHEN STARTS_WITH(LOWER({u_str}), 'src_' || {pfx}) THEN ({pfx} || SUBSTR({u_str}, LENGTH({pfx}) + 5)) "
-            f"WHEN STARTS_WITH(LOWER({u_str}), 'norm_' || {pfx}) THEN ({pfx} || SUBSTR({u_str}, LENGTH({pfx}) + 6)) "
-            f"ELSE ({pfx} || {u_str}) END"
-        )
 
+def _tuid_expr(col_expr: str, src_expr: str) -> str:
+    u_str = f"CAST({col_expr} AS VARCHAR)"
+    return f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {u_str} ELSE ({_ns_expr(src_expr)} || ':' || {u_str}) END"
+
+
+def _nuid_strip_expr(col_expr: str, src_expr: str) -> str:
+    u_str = f"CAST({col_expr} AS VARCHAR)"
+    pfx = f"({_ns_expr(src_expr)} || ':')"
+    return (
+        f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {u_str} "
+        f"WHEN STARTS_WITH(LOWER({u_str}), {pfx}) THEN ({pfx} || SUBSTR({u_str}, LENGTH({pfx}) + 1)) "
+        f"WHEN STARTS_WITH(LOWER({u_str}), 'src_' || {pfx}) THEN ({pfx} || SUBSTR({u_str}, LENGTH({pfx}) + 5)) "
+        f"WHEN STARTS_WITH(LOWER({u_str}), 'norm_' || {pfx}) THEN ({pfx} || SUBSTR({u_str}, LENGTH({pfx}) + 6)) "
+        f"ELSE ({pfx} || {u_str}) END"
+    )
+
+
+def _nuid_src_strip_expr(col_expr: str, src_expr: str) -> str:
+    u_str = f"regexp_replace(CAST({col_expr} AS VARCHAR), '^(src_|norm_)', '', 'i')"
+    return f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {u_str} ELSE ({_ns_expr(src_expr)} || ':' || {u_str}) END"
+
+
+def _pairwise_truth_ctes_sql(con: _Con, scored_table: str, truth_table: str, uid_col: str, clean_truth_sql: str, **kw: Any) -> tuple[str, int]:
     raw_lt = kw.get("link_type")
     link_type = normalize_link_mode(raw_lt, default="") if raw_lt is not None else ""
     if link_type == "link":
@@ -703,30 +893,95 @@ def compute_splink_pairwise_truth_space(con: _Con, scored_table: str, truth_tabl
     su_r = next((sc_map[k] for k in (f"{uid_col.lower()}_r", "unique_id_r", "join_key_r") if k in sc_map), f"{uid_col}_r")
     sul_e, sur_e = f"s.{escape_identifier(su_l)}", f"s.{escape_identifier(su_r)}"
     if not bool(kw.get("single_dedupe")) and "source_dataset" in tc and "source_dataset_l" in sc and "source_dataset_r" in sc:
-        ns, nsl, nsr = _ns("source_dataset"), _ns("s.source_dataset_l"), _ns("s.source_dataset_r")
+        ns, nsl, nsr = _ns_expr("source_dataset"), _ns_expr("s.source_dataset_l"), _ns_expr("s.source_dataset_r")
         cnts = [int(r[0]) for r in con.execute(f"SELECT COUNT(*) FROM {te} GROUP BY {ns}").fetchall()]
         nt, multi = sum(cnts), len(cnts) > 1
         default_mode = ("link_and_dedupe" if con.execute(f"SELECT 1 FROM {se} s WHERE {nsl} = {nsr} LIMIT 1").fetchone() is not None else "link_only") if multi else "link_and_dedupe"
         mode = link_type or default_mode
         if mode == "link_and_dedupe":
-            tl, pc, sn_where = max(1, (nt * (nt - 1)) // 2), "l.truth_cid = r.truth_cid AND (l.src < r.src OR (l.src = r.src AND l.uid < r.uid))", ""
+            tl, pc, sn_cond = max(1, (nt * (nt - 1)) // 2), "l.truth_cid = r.truth_cid AND (l.src < r.src OR (l.src = r.src AND l.uid < r.uid))", "TRUE"
         elif mode == "dedupe_only":
-            tl, pc, sn_where = max(1, sum((c * (c - 1)) // 2 for c in cnts)), "l.truth_cid = r.truth_cid AND l.src = r.src AND l.uid < r.uid", f" WHERE {nsl} = {nsr}"
+            tl, pc, sn_cond = max(1, sum((c * (c - 1)) // 2 for c in cnts)), "l.truth_cid = r.truth_cid AND l.src = r.src AND l.uid < r.uid", f"{nsl} = {nsr}"
         else:
-            tl, pc, sn_where = max(1, sum(cnts[i] * cnts[j] for i in range(len(cnts)) for j in range(i + 1, len(cnts)))), "l.truth_cid = r.truth_cid AND l.src < r.src", f" WHERE {nsl} != {nsr}"
-        ssel, tu = f"{ns} AS src,", _nuid(ue, "source_dataset")
-        sul, sur = _nuid(sul_e, "s.source_dataset_l"), _nuid(sur_e, "s.source_dataset_r")
-    else:
-        nt = int((con.execute(f"SELECT COUNT(*) FROM {te}").fetchone() or (0,))[0])
-        tl, ssel, pc, sn_where = max(1, (nt * (nt - 1)) // 2), "", "l.truth_cid = r.truth_cid AND l.uid < r.uid", ""
-        tu, sul, sur = f"CAST({ue} AS VARCHAR)", f"CAST({sul_e} AS VARCHAR)", f"CAST({sur_e} AS VARCHAR)"
-    q = f"WITH tn AS (SELECT {ssel} {tu} AS uid, {clean_truth_sql} AS truth_cid FROM {te}), pp AS (SELECT LEAST(l.uid, r.uid) AS uid_l, GREATEST(l.uid, r.uid) AS uid_r FROM tn l JOIN tn r ON {pc} WHERE l.truth_cid IS NOT NULL), sn AS (SELECT LEAST({sul}, {sur}) AS uid_l, GREATEST({sul}, {sur}) AS uid_r, CAST(s.match_weight AS DOUBLE) AS match_weight, CASE WHEN tl.truth_cid IS NOT NULL AND tl.truth_cid = tr.truth_cid THEN 1.0::DOUBLE ELSE 0.0::DOUBLE END AS clerical_match_score FROM {se} s JOIN tn tl ON {sul} = tl.uid JOIN tn tr ON {sur} = tr.uid{sn_where}) SELECT clerical_match_score, TRUE AS found_by_blocking_rules, match_weight FROM sn UNION ALL SELECT 1.0::DOUBLE, FALSE, -999.0::DOUBLE FROM pp p WHERE NOT EXISTS (SELECT 1 FROM sn s WHERE s.uid_l = p.uid_l AND s.uid_r = p.uid_r)"
+            tl, pc, sn_cond = max(1, sum(cnts[i] * cnts[j] for i in range(len(cnts)) for j in range(i + 1, len(cnts)))), "l.truth_cid = r.truth_cid AND l.src < r.src", f"{nsl} != {nsr}"
+        tu = _tuid_expr(ue, "source_dataset")
+        rl_raw, rr_raw = _tuid_expr(sul_e, "s.source_dataset_l"), _tuid_expr(sur_e, "s.source_dataset_r")
+        rl_ss, rr_ss = _nuid_src_strip_expr(sul_e, "s.source_dataset_l"), _nuid_src_strip_expr(sur_e, "s.source_dataset_r")
+        rl_st, rr_st = _nuid_strip_expr(sul_e, "s.source_dataset_l"), _nuid_strip_expr(sur_e, "s.source_dataset_r")
+        ul_res, ur_res = "COALESCE(tl0.uid, tl1.uid, tl2.uid)", "COALESCE(tr0.uid, tr1.uid, tr2.uid)"
+        cid_l, cid_r = "COALESCE(tl0.truth_cid, tl1.truth_cid, tl2.truth_cid)", "COALESCE(tr0.truth_cid, tr1.truth_cid, tr2.truth_cid)"
+        sn_sql = (
+            f"SELECT LEAST({ul_res}, {ur_res}) AS uid_l, GREATEST({ul_res}, {ur_res}) AS uid_r, "
+            f"MAX(CAST(s.match_weight AS DOUBLE)) AS match_weight, "
+            f"MAX(CASE WHEN {cid_l} IS NOT NULL AND {cid_l} = {cid_r} THEN 1.0::DOUBLE ELSE 0.0::DOUBLE END) AS clerical_match_score "
+            f"FROM {se} s "
+            f"LEFT JOIN tn tl0 ON {rl_raw} = tl0.uid LEFT JOIN tn tl1 ON tl0.uid IS NULL AND {rl_ss} = tl1.uid LEFT JOIN tn tl2 ON tl0.uid IS NULL AND tl1.uid IS NULL AND {rl_st} = tl2.uid "
+            f"LEFT JOIN tn tr0 ON {rr_raw} = tr0.uid LEFT JOIN tn tr1 ON tr0.uid IS NULL AND {rr_ss} = tr1.uid LEFT JOIN tn tr2 ON tr0.uid IS NULL AND tr1.uid IS NULL AND {rr_st} = tr2.uid "
+            f"WHERE {ul_res} IS NOT NULL AND {ur_res} IS NOT NULL AND {ul_res} != {ur_res} AND ({sn_cond}) "
+            f"GROUP BY LEAST({ul_res}, {ur_res}), GREATEST({ul_res}, {ur_res})"
+        )
+        ctes = f"WITH tn AS (SELECT {ns} AS src, {tu} AS uid, {clean_truth_sql} AS truth_cid FROM {te}), pp AS (SELECT LEAST(l.uid, r.uid) AS uid_l, GREATEST(l.uid, r.uid) AS uid_r FROM tn l JOIN tn r ON {pc} WHERE l.truth_cid IS NOT NULL), sn AS ({sn_sql})"
+        return ctes, tl
+    nt = int((con.execute(f"SELECT COUNT(*) FROM {te}").fetchone() or (0,))[0])
+    tl = max(1, (nt * (nt - 1)) // 2)
+    tu, sul, sur = f"CAST({ue} AS VARCHAR)", f"CAST({sul_e} AS VARCHAR)", f"CAST({sur_e} AS VARCHAR)"
+    sn_sql = (
+        f"SELECT LEAST({sul}, {sur}) AS uid_l, GREATEST({sul}, {sur}) AS uid_r, "
+        f"MAX(CAST(s.match_weight AS DOUBLE)) AS match_weight, "
+        f"MAX(CASE WHEN tl.truth_cid IS NOT NULL AND tl.truth_cid = tr.truth_cid THEN 1.0::DOUBLE ELSE 0.0::DOUBLE END) AS clerical_match_score "
+        f"FROM {se} s JOIN tn tl ON {sul} = tl.uid JOIN tn tr ON {sur} = tr.uid "
+        f"WHERE {sul} != {sur} GROUP BY LEAST({sul}, {sur}), GREATEST({sul}, {sur})"
+    )
+    ctes = f"WITH tn AS (SELECT {tu} AS uid, {clean_truth_sql} AS truth_cid FROM {te}), pp AS (SELECT LEAST(l.uid, r.uid) AS uid_l, GREATEST(l.uid, r.uid) AS uid_r FROM tn l JOIN tn r ON l.truth_cid = r.truth_cid AND l.uid < r.uid WHERE l.truth_cid IS NOT NULL), sn AS ({sn_sql})"
+    return ctes, tl
+
+
+def compute_splink_pairwise_truth_space(con: _Con, scored_table: str, truth_table: str, uid_col: str, clean_truth_sql: str, **kw: Any) -> list[_Rec]:
+    ctes, tl = _pairwise_truth_ctes_sql(con, scored_table, truth_table, uid_col, clean_truth_sql, **kw)
+    q = f"{ctes} SELECT clerical_match_score, TRUE AS found_by_blocking_rules, match_weight FROM sn UNION ALL SELECT 1.0::DOUBLE, FALSE, -999.0::DOUBLE FROM pp p WHERE NOT EXISTS (SELECT 1 FROM sn s WHERE s.uid_l = p.uid_l AND s.uid_r = p.uid_r)"
     return compute_splink_truth_space_from_scored(con, q, total_labels=tl)
 
 
+def _exact_point_metrics_from_counts(tp: float, fp: float, p: float, total_labels: float, base: Mapping[str, float]) -> dict[str, float]:
+    fn = max(0.0, p - tp)
+    n = max(0.0, total_labels - p)
+    tn = max(0.0, n - fp)
+    if p <= 0.0:
+        return {**base, "precision": 0.0, "recall": 0.0, "f1": 0.0, "f0_5": 0.0, "f2": 0.0, "mcc": 0.0}
+    pr = tp / (tp + fp) if (tp + fp) > 0.0 else 0.0
+    rc = tp / p
+    f1 = (2.0 * tp) / (2.0 * tp + fn + fp) if (2.0 * tp + fn + fp) > 0.0 else 0.0
+    f0_5 = (1.25 * tp) / (1.25 * tp + 0.25 * fn + fp) if (1.25 * tp + 0.25 * fn + fp) > 0.0 else 0.0
+    f2 = (5.0 * tp) / (5.0 * tp + 4.0 * fn + fp) if (5.0 * tp + 4.0 * fn + fp) > 0.0 else 0.0
+    mcc_denom = (tp + fp) * p * n * (tn + fn)
+    mcc = ((tp * tn) - (fp * fn)) / math.sqrt(mcc_denom) if mcc_denom > 0.0 else 0.0
+    return {**base, "precision": _clean_metric_float(pr), "recall": _clean_metric_float(rc), "f1": _clean_metric_float(f1), "f0_5": _clean_metric_float(f0_5), "f2": _clean_metric_float(f2), "mcc": _clean_metric_float(mcc)}
+
+
 def compute_splink_pairwise_truth_metrics(con: _Con, scored_table: str, truth_table: str, uid_col: str, clean_truth_sql: str, **kw: Any) -> dict[str, float]:
-    recs = compute_splink_pairwise_truth_space(con, scored_table, truth_table, uid_col, clean_truth_sql, **kw)
-    return extract_truth_space_metrics_at_threshold(recs, threshold_weight=kw.get("threshold_weight", 0.0))
+    ctes, tl = _pairwise_truth_ctes_sql(con, scored_table, truth_table, uid_col, clean_truth_sql, **kw)
+    q = f"{ctes} SELECT clerical_match_score, TRUE AS found_by_blocking_rules, match_weight FROM sn UNION ALL SELECT 1.0::DOUBLE, FALSE, -999.0::DOUBLE FROM pp p WHERE NOT EXISTS (SELECT 1 FROM sn s WHERE s.uid_l = p.uid_l AND s.uid_r = p.uid_r)"
+    recs = compute_splink_truth_space_from_scored(con, q, total_labels=tl)
+    raw_tw = kw.get("threshold_weight", 0.0)
+    base = extract_truth_space_metrics_at_threshold(recs, threshold_weight=raw_tw)
+    if raw_tw is None or not recs:
+        return base
+    tw = float(raw_tw)
+    agg_sql = (
+        f"{ctes}, "
+        f"unblocked_pos AS (SELECT COUNT(*)::DOUBLE AS cnt FROM pp p WHERE NOT EXISTS (SELECT 1 FROM sn s WHERE s.uid_l = p.uid_l AND s.uid_r = p.uid_r)), "
+        f"sn_agg AS ("
+        f"SELECT COUNT(*) FILTER (WHERE s.match_weight >= ? AND s.clerical_match_score >= 0.5)::DOUBLE AS tp, "
+        f"COUNT(*) FILTER (WHERE s.match_weight >= ? AND s.clerical_match_score < 0.5)::DOUBLE AS fp, "
+        f"COUNT(*) FILTER (WHERE s.clerical_match_score >= 0.5)::DOUBLE AS sn_pos "
+        f"FROM sn s"
+        f") "
+        f"SELECT sa.tp, sa.fp, sa.sn_pos + up.cnt FROM sn_agg sa CROSS JOIN unblocked_pos up"
+    )
+    row = con.execute(agg_sql, [tw, tw]).fetchone()
+    if row is None:
+        return base
+    return _exact_point_metrics_from_counts(float(row[0] or 0.0), float(row[1] or 0.0), float(row[2] or 0.0), float(tl), base)
 
 
 def evaluate_thresholds_from_labels(linker: Linker, labels_table_name: str | None = None, **kw: Any) -> list[_Rec]:
@@ -744,15 +999,33 @@ def evaluate_thresholds_from_labels(linker: Linker, labels_table_name: str | Non
             "add_metrics": kw.get("add_metrics") or _EVAL_M,
         }
         df = cast("Any", linker.evaluation.accuracy_analysis_from_labels_table)(et, **ak)
-        return cast("list[_Rec]", df.as_record_list())
+        return _normalize_truth_space_records(cast("list[_Rec]", df.as_record_list()))
     finally:
         _c.drop_sdfs(df)
         drop_rel(con, tmp)
         _c.drop_created_tables(con, linker, before)
 
 
-def _linker_uid_is_integer(con: _Con, linker: Linker, uid_col: str) -> bool:
+def resolve_int_uid_sql_type(raw_types: Sequence[str]) -> str | None:
+    if not raw_types:
+        return None
+    ups = [t.strip().upper() for t in raw_types]
+    if any(u not in _INT_SQL_TYPES for u in ups):
+        return None
+    if any(u in ("UHUGEINT", "UINT128") for u in ups):
+        return "UHUGEINT" if all(u.startswith("U") for u in ups) else "HUGEINT"
+    if any(u in ("HUGEINT", "INT128") for u in ups):
+        return "HUGEINT"
+    has_ubig = any(u == "UBIGINT" for u in ups)
+    has_signed = any(not u.startswith("U") for u in ups)
+    if has_ubig and has_signed:
+        return "HUGEINT"
+    return "UBIGINT" if has_ubig else "BIGINT"
+
+
+def _linker_uid_int_sql_type(con: _Con, linker: Linker, uid_col: str) -> str | None:
     uid_low = uid_col.lower()
+    found: list[str] = []
     for sdf in (getattr(linker, "_input_tables_dict", None) or {}).values():
         pn = getattr(sdf, "physical_name", None)
         if not isinstance(pn, str) or not pn:
@@ -760,8 +1033,9 @@ def _linker_uid_is_integer(con: _Con, linker: Linker, uid_col: str) -> bool:
         with contextlib.suppress(Exception):
             for col_name, col_type, *_ in con.execute(f"DESCRIBE {escape_identifier(pn)}").fetchall():
                 if str(col_name).lower() == uid_low:
-                    return str(col_type).strip().upper() in _INT_SQL_TYPES
-    return False
+                    found.append(str(col_type).strip().upper())
+                    break
+    return resolve_int_uid_sql_type(found)
 
 
 def _eval_label_alias_map(cnames: set[str], uid_col: str, src_col: Any) -> dict[str, str]:
@@ -781,7 +1055,7 @@ def _prepare_eval_labels_temp(linker: Linker, labels_table_name: str | None) -> 
     cis = getattr(so, "column_info_settings", None)
     uid_col = str(getattr(cis, "unique_id_column_name", None) or getattr(so, "unique_id_column_name", None) or "unique_id")
     src_col = getattr(cis, "source_dataset_column_name", None)
-    is_int = _linker_uid_is_integer(con, linker, uid_col)
+    int_sql_type = _linker_uid_int_sql_type(con, linker, uid_col)
     alias_map = _eval_label_alias_map(cnames, uid_col, src_col)
     uid_targets = {f"{uid_col.lower()}_l", f"{uid_col.lower()}_r"}
     proj_parts: list[str] = []
@@ -790,8 +1064,7 @@ def _prepare_eval_labels_temp(linker: Linker, labels_table_name: str | None) -> 
         out_cn = alias_map.get(cn.lower(), cn)
         qc = escape_identifier(cn)
         qout = escape_identifier(out_cn)
-        cast_int = is_int and out_cn.lower() in uid_targets
-        expr = f"TRY_CAST({qc} AS BIGINT)" if cast_int else qc
+        expr = f"TRY_CAST({qc} AS {int_sql_type})" if (int_sql_type is not None and out_cn.lower() in uid_targets) else qc
         proj_parts.append(f"{expr} AS {qout}" if expr != qout else qout)
     tmp_name = f"_fuse_eval_lbls_{uuid.uuid4().hex[:8]}"
     where_sql = " WHERE clerical_match_score IS NOT NULL" if "clerical_match_score" in cnames else ""

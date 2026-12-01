@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import importlib.metadata
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 import splink.blocking_rule_library as brl
@@ -505,3 +505,52 @@ def test_custom_level_rejects_subquery_agg_window_and_custom_cmp_validates() -> 
     direct = settings.build_splink_comparison("CustomComparison", "fn", comparison_levels=[{"sql_condition": "l.fn = r.fn"}, {"sql_condition": "ELSE"}])
     built = settings.compile_settings_dict({"link_type": "dedupe_only", "comparisons": [direct]})
     assert [lv["sql_condition"] for lv in built["comparisons"][0]["comparison_levels"]] == ['"fn_l" = "fn_r"', "ELSE"]
+
+
+def test_jaccard_null_level_empty_strings_and_settings_prob_tf_guards(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify Jaccard empty-string null guard (#13), finite fix-flag & prior clamping (#10/#19), and zero TF weight (#23)."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE jac_tbl (unique_id INT, bio VARCHAR, fn VARCHAR); INSERT INTO jac_tbl VALUES (1, '', 'Alice'), (2, '', 'Alice'), (3, 'hello world', 'Alice');")
+    jac_cmp: Any = settings.build_splink_comparison("JaccardAtThresholds", "bio", score_thresholds=[0.9, 0.7]).get_comparison("duckdb")
+    null_sql = jac_cmp.as_dict()["comparison_levels"][0]["sql_condition"]
+
+    tf_zero_cfg: dict[str, Any] = {
+        "link_type": "dedupe_only",
+        "probability_two_random_records_match": 1e-12,
+        "comparisons": [
+            {
+                "output_column_name": "fn",
+                "comparison_levels": [
+                    {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+                    {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.9, "u_probability": 0.1, "fix_m_probability": True, "tf_adjustment_column": "fn", "tf_adjustment_weight": 0.0},
+                    {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9, "fix_u_probability": True},
+                ],
+            },
+            settings.build_splink_comparison("JaccardAtThresholds", "bio", score_thresholds=[0.9, 0.7]),
+        ],
+    }
+
+    # Act
+    compiled_low = settings.compile_settings_dict(tf_zero_cfg)
+    compiled_high = settings.compile_settings_dict({**tf_zero_cfg, "probability_two_random_records_match": 1.0 - 1e-12})
+    scored = slt_scoring.score_pairs_wide(con, compiled_low, tmp_path / "jac_sw", [({"unique_id": 1, "bio": "", "fn": "Alice"}, {"unique_id": 2, "bio": "", "fn": "Alice"})], input_tables={"jac_tbl": "jac_tbl"})
+    unfixed_creator = settings._build_comparison_level_creator({"sql_condition": "l.fn = r.fn", "fix_m_probability": True, "fix_u_probability": True}, "fn")
+    unfixed_dict = cast("dict[str, Any]", cast("Any", unfixed_creator.get_comparison_level("duckdb")).as_dict())
+
+    # Assert
+    assert "-100" not in null_sql
+    assert 'length("bio_l") = 0' in null_sql
+    assert 'length("bio_r") = 0' in null_sql
+    assert compiled_low["probability_two_random_records_match"] == pytest.approx(1e-9)
+    assert compiled_high["probability_two_random_records_match"] == pytest.approx(1.0 - 1e-9)
+    assert "tf_adjustment_column" not in compiled_low["comparisons"][0]["comparison_levels"][1]
+    assert scored[0]["gamma_bio"] == -1
+    assert unfixed_dict.get("fix_m_probability") is not True
+    assert unfixed_dict.get("fix_u_probability") is not True
+
+    for bad_prob in (True, False, float("nan"), float("inf"), -0.1, 1.0):
+        with pytest.raises((ValueError, TypeError)):
+            settings._build_comparison_level_creator({"sql_condition": "l.fn = r.fn", "m_probability": bad_prob}, "fn")
+        with pytest.raises((ValueError, TypeError)):
+            settings.compile_settings({"link_type": "dedupe_only", "probability_two_random_records_match": bad_prob, "comparisons": [_cmp("fn")]})

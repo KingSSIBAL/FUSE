@@ -8,6 +8,9 @@ from unittest.mock import MagicMock
 
 import pytest
 import splink.comparison_library as cl
+from hypothesis import given
+from hypothesis import settings as hyp_settings
+from hypothesis import strategies as st
 
 from fused_engine.splink_layer import _compat, predict, training
 
@@ -529,6 +532,7 @@ def test_dirichlet_shrinkage_reused_linker_fixed_absorb_and_trained_m_sync(ephem
     fn_levels = [lv for lv in linker._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
     m0_exact = float(fn_levels[0].m_probability or 0.0)
     m0_lev1 = float(fn_levels[1].m_probability or 0.0)
+    m0_sum = sum(float(_compat.safe_level_probabilities(lv, raw=False)[0] or 0.0) for lv in fn_levels)
     saved_trained_before_err = list(fn_levels[0]._trained_m_probabilities)
     assert len(saved_trained_before_err) > 0
 
@@ -553,6 +557,7 @@ def test_dirichlet_shrinkage_reused_linker_fixed_absorb_and_trained_m_sync(ephem
     _compat.set_level_probability(fix_levels[0], "m", 0.95)
     fix_levels[0]._fix_m_probability = True
     reg_unfixed = float(_compat.safe_level_probabilities(fix_levels[1], raw=False)[0] or 0.0)
+    unfixed_sum = sum(float(_compat.safe_level_probabilities(lv, raw=False)[0] or 0.0) for lv in fix_levels[1:])
     training.estimate_m_from_pairwise_labels(linker_fix, "lbl_exact_hit", alpha_0=20.0)
 
     linker_mle = predict.create_splink_linker(con, "df_reuse", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False)
@@ -560,13 +565,15 @@ def test_dirichlet_shrinkage_reused_linker_fixed_absorb_and_trained_m_sync(ephem
     training.estimate_m_from_pairwise_labels(linker_mle, "lbl_exact_hit", alpha_0=0.0)
 
     # Assert
-    assert shrunk_exact == pytest.approx((20.0 * m0_exact) / 21.0)
-    assert shrunk_lev1 == pytest.approx((1.0 + 20.0 * m0_lev1) / 21.0)
+    assert shrunk_exact == pytest.approx((20.0 * (m0_exact / m0_sum)) / 21.0)
+    assert shrunk_lev1 == pytest.approx((1.0 + 20.0 * (m0_lev1 / m0_sum)) / 21.0)
+    assert sum(float(lv.m_probability or 0.0) for lv in fn_levels) == pytest.approx(1.0)
     assert float(fn_levels[0].m_probability or 0.0) == pytest.approx(shrunk_exact)
     assert float(fn_levels[1].m_probability or 0.0) == pytest.approx(shrunk_lev1)
     assert "parameter_estimate_comparisons_chart" in charts
     assert fix_levels[0].m_probability == pytest.approx(0.95)
-    assert fix_levels[1].m_probability == pytest.approx((20.0 * reg_unfixed) / 21.0)
+    assert fix_levels[1].m_probability == pytest.approx(0.05 * (reg_unfixed / unfixed_sum))
+    assert sum(float(lv.m_probability or 0.0) for lv in fix_levels) == pytest.approx(1.0)
     assert mle_levels[0].m_probability == pytest.approx(1.0 - 1e-6)
     assert mle_levels[1].m_probability == pytest.approx(1e-6)
 
@@ -589,3 +596,101 @@ def test_pairwise_truth_metrics_single_dedupe_ignores_provenance_source_dataset(
     assert metrics["precision"] == pytest.approx(1.0)
     assert metrics["recall"] == pytest.approx(1.0)
     assert metrics["f1"] == pytest.approx(1.0)
+
+
+@given(
+    p0=st.floats(min_value=0.05, max_value=0.8),
+    p1=st.floats(min_value=0.05, max_value=0.8),
+    p2=st.floats(min_value=0.05, max_value=0.8),
+    c0=st.integers(min_value=0, max_value=20),
+    c1=st.integers(min_value=0, max_value=20),
+    c2=st.integers(min_value=1, max_value=20),
+)
+@hyp_settings(max_examples=25, deadline=None)
+def test_dirichlet_shrinkage_simplex_normalization_property(p0: float, p1: float, p2: float, c0: int, c1: int, c2: int) -> None:
+    """Verify _apply_dirichlet_m_shrinkage normalizes unfixed priors and posterior onto residual simplex mass (#21)."""
+    # Arrange
+    lv0 = MagicMock(_fix_m_probability=False, comparison_vector_value=2, is_null_level=False, _comparison_level_dict={})
+    lv1 = MagicMock(_fix_m_probability=False, comparison_vector_value=1, is_null_level=False, _comparison_level_dict={})
+    lv2 = MagicMock(_fix_m_probability=False, comparison_vector_value=0, is_null_level=False, _comparison_level_dict={})
+    comp = MagicMock(output_column_name="fn")
+    n_tot = float(c0 + c1 + c2)
+
+    # Act
+    training._apply_dirichlet_m_shrinkage([comp], [[lv0, lv1, lv2]], [[p0, p1, p2]], has_mu=True, level_counts={("fn", 2): float(c0), ("fn", 1): float(c1), ("fn", 0): float(c2)}, comp_counts={"fn": n_tot}, pos_cnt=int(n_tot), alpha_0=20.0)
+    out = [float(lv._m_probability) for lv in (lv0, lv1, lv2)]
+
+    # Assert
+    assert sum(out) == pytest.approx(1.0, abs=5e-6)
+
+
+def test_truth_space_float32_drift_pr_auc_ties_ht_greatest_and_ubigint_holdout(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify truth_space float32 normalization (#1), bf1/PR-AUC tie-breaking (#40), HT GREATEST (#27-partA), and UBIGINT holdout (#11)."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    lbl_sql = "SELECT 1.0::DOUBLE AS clerical_match_score, TRUE AS found_by_blocking_rules, -0.3::DOUBLE AS match_weight UNION ALL SELECT 0.0::DOUBLE, TRUE, -5.0::DOUBLE"
+    ht_sql = "SELECT 0 AS band_id, 1.0::DOUBLE AS clerical_match_score, 2.0::DOUBLE AS match_weight, TRUE AS found_by_blocking_rules UNION ALL SELECT 0, 0.0::DOUBLE, -2.0::DOUBLE, TRUE"
+    con.execute(
+        "CREATE TABLE ub_src (unique_id UBIGINT, fn VARCHAR); "
+        "INSERT INTO ub_src VALUES (10000000000000000001, 'Alice'), (10000000000000000002, 'Alice'), (10000000000000000003, 'Bob'); "
+        "CREATE TABLE ub_lbl (unique_id_l VARCHAR, unique_id_r VARCHAR, clerical_match_score DOUBLE, band_id INT); "
+        "INSERT INTO ub_lbl VALUES ('10000000000000000001', '10000000000000000002', 1.0, 0), ('10000000000000000001', '10000000000000000003', 0.0, 0);"
+    )
+    lnk = predict.create_splink_linker(con, "ub_src", {"link_type": "dedupe_only", "probability_two_random_records_match": 0.2, "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False)
+    tie_a = [{"truth_threshold": 1.0, "recall": 0.5, "precision": 1.0, "tp": 1.0, "fp": 0.0}, {"truth_threshold": 1.0, "recall": 1.0, "precision": 0.5, "tp": 2.0, "fp": 2.0}]
+    tie_b = list(reversed(tie_a))
+    p_zero_recs = [{"truth_threshold": -12.0, "f1": 0.0, "accuracy": 0.0, "p": 0.0, "n": 4.0, "tp": 0.0, "fp": 4.0}, {"truth_threshold": 3.5, "f1": 0.0, "accuracy": 0.75, "p": 0.0, "n": 4.0, "tp": 0.0, "fp": 1.0}]
+
+    # Act
+    recs = training.compute_splink_truth_space_from_scored(con, lbl_sql)
+    m_neg03 = training.extract_truth_space_metrics_at_threshold(recs, threshold_weight=-0.3)
+    m_none = training.extract_truth_space_metrics_at_threshold(recs, threshold_weight=None)
+    ht_recs = training.compute_horvitz_thompson_truth_space_from_scored(con, ht_sql, {0: 1.0})
+    m_pzero = training.extract_truth_space_metrics_at_threshold(p_zero_recs, threshold_weight=0.0)
+    ho_recs, ho_metrics = training.evaluate_holdout_with_linker(lnk, "ub_lbl", {0: 10})
+
+    # Assert
+    assert [r["truth_threshold"] for r in recs] == [-5.0, -0.3]
+    assert m_neg03["f1"] == pytest.approx(1.0)
+    assert m_none["f1"] == pytest.approx(1.0)
+    assert m_none["optimal_threshold_weight"] == pytest.approx(-0.3)
+    assert ht_recs[0]["total_clerical_labels"] == pytest.approx(2.0)
+    assert training._compute_pr_auc(tie_a) == pytest.approx(training._compute_pr_auc(tie_b))
+    assert training._compute_pr_auc(tie_a) == pytest.approx(0.75)
+    assert m_pzero["optimal_threshold_weight"] == pytest.approx(3.5)
+    assert len(ho_recs) == 2
+    assert ho_metrics["f1"] == pytest.approx(1.0)
+
+
+def test_prior_estimation_multisource_edge_denominators_and_3source_largest_blocks(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify prior lambda across (1,0), (0,3,3), multi-table dedupe_only, source_dataset shadowing (#10), K>=3 link_only blocks (#31-partA), and NaN/bool clamp (#39)."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE pr_one (unique_id INT, fn VARCHAR); INSERT INTO pr_one VALUES (1, 'Alice'); "
+        "CREATE TABLE pr_empty (unique_id INT, fn VARCHAR); "
+        "CREATE TABLE pr_t1 (unique_id INT, fn VARCHAR, source_dataset VARCHAR); INSERT INTO pr_t1 VALUES (1, 'Alice', 'same'), (2, 'Bob', 'same'), (3, 'Carol', 'same'); "
+        "CREATE TABLE pr_t2 (unique_id INT, fn VARCHAR, source_dataset VARCHAR); INSERT INTO pr_t2 VALUES (1, 'Alice', 'same'), (2, 'Alice', 'same'), (3, 'Dave', 'same'); "
+        "CREATE TABLE sk3_a (unique_id INT, city VARCHAR); INSERT INTO sk3_a SELECT i, 'London' FROM range(1, 101) t(i); "
+        "CREATE TABLE sk3_b (unique_id INT, city VARCHAR); INSERT INTO sk3_b VALUES (1, 'Paris'); "
+        "CREATE TABLE sk3_c (unique_id INT, city VARCHAR); INSERT INTO sk3_c VALUES (1, 'Paris');"
+    )
+    lnk = predict.create_splink_linker(con, "pr_one", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False)
+    lnk._settings_obj._probability_two_random_records_match = float("nan")
+    lvl = lnk._settings_obj.comparisons[0].comparison_levels[1]
+    lvl._m_probability = True
+
+    # Act
+    p_1_0 = training.estimate_probability_two_random_records_match(con, "pr_one", "l.fn = r.fn", input_tables={"a": "pr_one", "b": "pr_empty"}, link_type="link_only")
+    p_0_3_3 = training.estimate_probability_two_random_records_match(con, "pr_empty", "l.fn = r.fn", input_tables={"e": "pr_empty", "t1": "pr_t1", "t2": "pr_t2"}, link_type="link_only")
+    p_dedupe = training.estimate_probability_two_random_records_match(con, "pr_t1", "l.fn = r.fn", input_tables={"t1": "pr_t1", "t2": "pr_t2"}, link_type="dedupe_only")
+    blocks_3 = training.compute_splink_n_largest_blocks(con, ["sk3_a", "sk3_b", "sk3_c"], "l.city = r.city", "city IS NOT NULL", 1, link_type="link_only")
+    training.clamp_linker_probabilities(lnk)
+
+    # Assert
+    assert p_1_0 == pytest.approx(1e-9)
+    assert p_0_3_3 == pytest.approx(2.0 / 9.0)
+    assert p_dedupe == pytest.approx(3.0 / 15.0)
+    assert blocks_3 == [("Paris", 2)]
+    assert lnk._settings_obj._probability_two_random_records_match != pytest.approx(1.0 - 1e-9)
+    assert lvl._m_probability is True

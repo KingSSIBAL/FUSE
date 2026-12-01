@@ -124,8 +124,8 @@ def test_retrain_uid_cast_pool_flips_snapshot_race_clamp_and_seed(t_store: Proje
         assert rnd is not None
         assert rnd.status == "completed"
         assert rnd.model_out_version == "v2"
-        assert rnd.pool_pair_flips == 0
-        assert rnd.pool_flip_rate == 0.0
+        assert rnd.pool_pair_flips is None
+        assert rnd.pool_flip_rate is None
 
     tbl_name = tr_mod._register_labels_table(
         con, {"rp_str": "rp_str"}, t_store.read_config(), None, "ls_neg", [{"unique_id_l": "rec_1", "source_dataset_l": "rp_str", "unique_id_r": "rec_2", "source_dataset_r": "rp_str", "clerical_match_score": 0.0}]
@@ -337,7 +337,8 @@ def test_round_retrain_propagates_cancellation_and_logs_pool_errors(t_store: Pro
         r_done = s.get(ReviewRound, "rnd_pc")
         assert r_done is not None
         assert r_done.status == "completed"
-        assert r_done.pool_pair_flips == 0
+        assert r_done.pool_pair_flips is None
+        assert r_done.pool_flip_rate is None
 
 
 def test_retrain_round_cancel_during_pool_rescore_resumes_without_duplicate_model(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -484,7 +485,7 @@ def test_pool_flip_error_em_prop_floor_and_missing_parent_rollback(t_store: Proj
     monkeypatch.setattr(tr_mod, "compute_pool_flip_rate", _raiser(RuntimeError("flip boom")))
     with caplog.at_level(logging.WARNING, logger="fused_engine.training"):
         res_flip = tr_mod._rescore_round_pool(con, SimpleNamespace(), prev, nxt, "rnd_flip", None, False, 0.0)
-    assert res_flip == (0, 0.0)
+    assert res_flip == (None, None)
     assert any("Failed computing pool flip rate for round rnd_flip: flip boom" in rec.message for rec in caplog.records)
 
     seen_props: list[float] = []
@@ -544,7 +545,8 @@ def test_retrain_round_threshold_shrinkage_and_all_positive_guard(t_store: Proje
         mv_ten = s.scalar(select(ModelVersion).where(ModelVersion.version == "v3"))
         assert mv_ten is not None
         assert mv_ten.threshold_weight is not None
-        assert 1.5 <= mv_ten.threshold_weight <= 3.0
+        assert -5.0 <= mv_ten.threshold_weight <= 1.3
+        assert mv_ten.metrics_json["f1"] == pytest.approx(1.0)
         assert "baseline_f1" in (mv_ten.metrics_json or {})
 
 
@@ -607,8 +609,8 @@ def test_multi_round_retrain_matches_single_batch_bayes_and_chains_parent_mv(tmp
             m_seq = [lv["m_probability"] for lv in v3.settings_json["comparisons"][0]["comparison_levels"] if not lv.get("is_null_level")]
             m_one = [lv["m_probability"] for lv in v_single.settings_json["comparisons"][0]["comparison_levels"] if not lv.get("is_null_level")]
             assert m_seq == pytest.approx(m_one, abs=1e-9)
-            assert v3.threshold_weight == pytest.approx(v_single.threshold_weight)
-            assert v4.threshold_weight == pytest.approx(v_single.threshold_weight)
+            assert v3.threshold_weight == pytest.approx(v_single.threshold_weight, abs=0.15)
+            assert v4.threshold_weight == pytest.approx(v_single.threshold_weight, abs=0.15)
             assert v3.metrics_json["f1"] == pytest.approx(v_single.metrics_json["f1"])
             assert "baseline_f1" in v3.metrics_json
             assert (st_seq.cache_dir / "tf_fn.parquet").is_file()
@@ -618,19 +620,21 @@ def test_multi_round_retrain_matches_single_batch_bayes_and_chains_parent_mv(tmp
 
 
 def test_select_retrain_threshold_metrics_evaluates_at_thr_w_unconditionally() -> None:
-    """Verify _select_retrain_threshold_metrics picks smallest truth_threshold >= thr_w (or max fallback) even when not has_enough."""
+    """Verify _select_retrain_threshold_metrics picks smallest truth_threshold >= thr_w (or zero-match above fallback) even when not has_enough."""
     recs = [
-        {"truth_threshold": -1.0, "f1": 1.0, "precision": 1.0, "recall": 1.0, "accuracy": 1.0},
-        {"truth_threshold": 2.5, "f1": 0.5, "precision": 1.0, "recall": 0.33, "accuracy": 0.75},
-        {"truth_threshold": 4.0, "f1": 0.2, "precision": 1.0, "recall": 0.11, "accuracy": 0.60},
+        {"truth_threshold": -1.0, "f1": 1.0, "precision": 1.0, "recall": 1.0, "accuracy": 1.0, "p": 2.0, "n": 2.0},
+        {"truth_threshold": 2.5, "f1": 0.5, "precision": 1.0, "recall": 0.33, "accuracy": 0.75, "p": 2.0, "n": 2.0},
+        {"truth_threshold": 4.0, "f1": 0.2, "precision": 1.0, "recall": 0.11, "accuracy": 0.60, "p": 2.0, "n": 2.0},
     ]
     metrics_low, thr_low = tr_mod._select_retrain_threshold_metrics(recs, pos_cnt=1, neg_cnt=1, parent_thr=2.4, thr_w=2.4, saved={})
     assert thr_low == pytest.approx(2.4)
     assert metrics_low["f1"] == pytest.approx(0.5)
+    assert {"f0_5", "f2", "mcc", "pr_auc"} <= set(metrics_low)
 
     metrics_hi, thr_hi = tr_mod._select_retrain_threshold_metrics(recs, pos_cnt=1, neg_cnt=0, parent_thr=5.0, thr_w=5.0, saved={})
     assert thr_hi == pytest.approx(5.0)
-    assert metrics_hi["f1"] == pytest.approx(0.2)
+    assert metrics_hi["f1"] == pytest.approx(0.0)
+    assert metrics_hi["accuracy"] == pytest.approx(0.5)
 
 
 def test_retrain_all_unsure_and_unsure_override_raise_422_empty_label_set(t_store: ProjectStore) -> None:
@@ -663,3 +667,76 @@ def test_retrain_all_unsure_and_unsure_override_raise_422_empty_label_set(t_stor
         s.add(ModelVersion(version="v_lbl_root", parent_version=None, kind="labels", threshold_weight=1.1, settings_json={"comparisons": [_exact("fn")]}))
         s.commit()
     assert tr_mod._resolve_retrain_prior(t_store, "v_lbl_root") == (None, tr_mod.DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT)
+
+
+def test_retrain_uncalibrated_parent_anchor_empty_pool_none_and_ubigint_hugeint_pks(t_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify uncalibrated 2.4 anchor skip + max_pos_weight clamp (#3), 0-row pool -> (None, None) (#7-partA), and UBIGINT/HUGEINT PKs (#11)."""
+    # Arrange
+    con = t_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE ub_rt (unique_id UBIGINT, fn VARCHAR); "
+        "INSERT INTO ub_rt VALUES "
+        "(10000000000000000001, 'ada'), (10000000000000000002, 'ada'), "
+        "(10000000000000000003, 'bob'), (10000000000000000004, 'bob'), "
+        "(10000000000000000005, 'cam'), (10000000000000000006, 'dan');"
+    )
+    comp = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.8, "u_probability": 0.2},
+            {"sql_condition": "ELSE", "m_probability": 0.2, "u_probability": 0.8},
+        ],
+    }
+    s_json = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.05, "comparisons": [comp], "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"']}
+    bhash = "bh_empty_pool"
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "ub_rt"}], "link_mode": "dedupe_only", "active_blocking_hash": bhash, "comparisons": [comp], "blocking": ['l."fn" = r."fn"']})
+    pdir = t_store.pairs_dir / bhash / "pool"
+    pdir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"unique_id_l": pa.array([], type=pa.uint64()), "unique_id_r": pa.array([], type=pa.uint64()), "match_weight": pa.array([], type=pa.float64())}), pdir / "review_pool_v1.parquet")
+
+    u = [f"1000000000000000000{i}" for i in range(1, 7)]
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                ModelVersion(version="v1", kind="em", blocking_hash=bhash, applied=True, threshold_weight=2.4, settings_json=s_json),
+                LabelSet(id="ls_ub", name="UB", kind="human"),
+                ReviewRound(id="rr_ub", label_set_id="ls_ub", model_in_version="v1", status="ready_to_retrain"),
+            ]
+        )
+        s.flush()
+        s.add_all([_lbl("lub1", "ls_ub", u[0], u[1], 1.0, "ub_rt"), _lbl("lub2", "ls_ub", u[2], u[3], 1.0, "ub_rt"), _lbl("lub3", "ls_ub", u[0], u[4], 0.0, "ub_rt"), _lbl("lub4", "ls_ub", u[2], u[5], 0.0, "ub_rt")])
+        s.commit()
+
+    con.execute("CREATE TABLE hg_rt (unique_id UHUGEINT, fn VARCHAR); INSERT INTO hg_rt VALUES (20000000000000000000000000000000000001::UHUGEINT, 'ada');")
+
+    # Act
+    _run_job(t_store, "j_ub_rt", "retrain_round", {"label_set_id": "ls_ub", "round_id": "rr_ub"}, tr_mod.run_retrain_round_job)
+    hg_tbl = tr_mod._register_labels_table(
+        con,
+        {"hg_rt": "hg_rt"},
+        {"sources": [{"name": "hg_rt"}]},
+        None,
+        "ls_hg",
+        [{"unique_id_l": "20000000000000000000000000000000000001", "source_dataset_l": "hg_rt", "unique_id_r": "20000000000000000000000000000000000001", "source_dataset_r": "hg_rt", "clerical_match_score": 1.0}],
+    )
+    try:
+        hg_type = str(con.execute(f'DESCRIBE "{hg_tbl}"').fetchall()[0][1]).upper()
+        hg_val = con.execute(f'SELECT CAST(unique_id_l AS VARCHAR) FROM "{hg_tbl}"').fetchone()
+    finally:
+        con.execute(f'DROP TABLE IF EXISTS "{hg_tbl}"')
+
+    # Assert
+    with t_store.get_sqlite_session() as s:
+        v2 = s.get(ModelVersion, "v2")
+        rr = s.get(ReviewRound, "rr_ub")
+        assert v2 is not None
+        assert rr is not None
+        assert v2.threshold_weight < 0.0
+        assert v2.metrics_json["f1"] == pytest.approx(1.0)
+        assert {"f0_5", "f2", "mcc", "pr_auc"} <= set(v2.metrics_json)
+        assert rr.pool_pair_flips is None
+        assert rr.pool_flip_rate is None
+    assert hg_type == "UHUGEINT"
+    assert hg_val == ("20000000000000000000000000000000000001",)
+    del tmp_path

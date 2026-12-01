@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import html
 import logging
+import math
 import re
 import uuid
 from collections.abc import Mapping, Sequence
@@ -725,6 +726,13 @@ def score_pairs_wide(con: _Con, settings: _Rec, temp_dir: Path | str | None, pai
         return out
 
 
+def _finite_score(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
 def _slt_row(row: _Rec, uc: str, sc: str, pcols: set[str], hidden_low: frozenset[str] = frozenset()) -> _Rec:
     r = {k: v for k, v in row.items() if not k.startswith(("__row", "gamma_", "bf_")) and not (k.endswith(("_l", "_r")) and k[:-2].lower() in hidden_low)}
     r[f"{uc}_l"] = str(r.get(f"{uc}_l") or r.get("unique_id_l") or r.get("uid_l") or "0")
@@ -732,10 +740,12 @@ def _slt_row(row: _Rec, uc: str, sc: str, pcols: set[str], hidden_low: frozenset
     if f"{sc}_l" in r or f"{sc}_r" in r or "source_dataset_l" in r:
         r[f"{sc}_l"] = str(r.get(f"{sc}_l") or r.get("source_dataset_l") or "default")
         r[f"{sc}_r"] = str(r.get(f"{sc}_r") or r.get("source_dataset_r") or "default")
-    mw = float(r["match_weight"]) if isinstance(r.get("match_weight"), (int, float)) else 0.0
-    r["match_weight"], mp = mw, r.get("match_probability")
+    mw_val = _finite_score(r.get("match_weight"))
+    mw = mw_val if mw_val is not None else 0.0
+    r["match_weight"] = mw
+    mp_val = _finite_score(r.get("match_probability"))
     fb_p = float(1.0 / (1.0 + (2.0 ** (-max(-50.0, min(50.0, mw))))))
-    r["match_probability"] = float(mp) if isinstance(mp, (int, float)) else fb_p
+    r["match_probability"] = mp_val if mp_val is not None else fb_p
     for col in pcols:
         for s in ("_l", "_r"):
             if r.get(key := f"{col}{s}") is None and not key.startswith("tf_"):
