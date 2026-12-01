@@ -519,7 +519,66 @@ def test_run_predict_job_auto_chunks_and_stale_chunk_prune(tmp_path: Path, monke
             pred_mod, "estimate_predict_resources", lambda **_kw: pred_mod.PredictResourceEstimate(estimated_pairs=200_000_000, projected_disk_bytes=1_000_000, estimated_duration_s=1.0, disk_available_bytes=50 * 1024**3, allowed=True)
         )
         pred_mod.run_predict_job(JobContext("j_auto2", "score_full", {"mode": "full", "model_version": "v1", "threshold": -15.0}, st, threading.Event()))
-        assert seen_chunks == [3, 16]
+        assert seen_chunks == [3, 48]
+
+        monkeypatch.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: 256 * 1024**2)
+        monkeypatch.setattr(
+            pred_mod, "estimate_predict_resources", lambda **_kw: pred_mod.PredictResourceEstimate(estimated_pairs=1_000_000_000, projected_disk_bytes=1_000_000, estimated_duration_s=1.0, disk_available_bytes=50 * 1024**3, allowed=True)
+        )
+        with st.get_sqlite_session() as s:
+            s.add_all([Job(id="j_auto_cap", kind="score_full", status="running"), Job(id="j_explicit", kind="score_full", status="running")])
+            s.commit()
+        pred_mod.run_predict_job(JobContext("j_auto_cap", "score_full", {"mode": "full", "model_version": "v1", "threshold": -15.0}, st, threading.Event()))
+        pred_mod.run_predict_job(JobContext("j_explicit", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 20, "threshold": -15.0}, st, threading.Event()))
+        assert seen_chunks == [3, 48, pred_mod.MAX_AUTO_BLOCK_SLICES, 20]
+
+
+def test_run_predict_job_progress_monotonic_across_slices_and_chunks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify run_predict_job reports smooth, monotonic progress in [0, 1] across multi-slice blocking, scoring, cached resume, and pool finalization."""
+    with ProjectStore(tmp_path / "proj_prog") as st:
+        st.initialize_layout("ProgPred")
+        con = st.get_duckdb_connection()
+        con.execute("CREATE TABLE norm_c AS SELECT i::BIGINT AS unique_id, 'S' || (i % 10)::VARCHAR AS surname FROM range(1, 61) t(i);")
+        cmp = _sn_cmp()
+        rl = ["l.surname = r.surname"]
+        st.write_config({"blocking": rl, "comparisons": [cmp]})
+        mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
+        with st.get_sqlite_session() as s:
+            s.add_all([Job(id="j_prog", kind="score_full", status="running"), ModelVersion(version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=mvc)])
+            s.commit()
+
+        events: list[tuple[int, int, float]] = []
+        ctx = JobContext("j_prog", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 6, "threshold": -15.0}, st, threading.Event())
+        orig_report = ctx.report_progress
+
+        def _capture(units_done: int, units_total: int, eta_s: int | None = None, rows_out: int | None = None, *, commit_db: bool = False) -> None:
+            events.append((units_done, units_total, units_done / max(units_total, 1)))
+            orig_report(units_done, units_total, eta_s=eta_s, rows_out=rows_out, commit_db=commit_db)
+
+        monkeypatch.setattr(ctx, "report_progress", _capture)
+        pred_mod.run_predict_job(ctx)
+
+        pcts = [p for _, _, p in events]
+        assert pcts[0] == 0.0
+        assert pcts[-1] == 1.0
+        assert all(0.0 <= p <= 1.0 for p in pcts)
+        assert all(pcts[i] <= pcts[i + 1] for i in range(len(pcts) - 1))
+        blocking_pcts = [p for p in pcts if 0.1 < p <= 0.5]
+        scoring_pcts = [p for p in pcts if 0.5 < p <= 0.9]
+        assert len(set(blocking_pcts)) == 6
+        assert len(set(scoring_pcts)) == 6
+        assert any(0.9 < p < 1.0 for p in pcts)
+
+        # Resume over cached slices/chunks also advances monotonically without stalling
+        events.clear()
+        ctx._last_progress = 0.0
+        pred_mod.run_predict_job(ctx)
+        cached_pcts = [p for _, _, p in events]
+        assert cached_pcts[0] == 0.0
+        assert cached_pcts[-1] == 1.0
+        assert all(cached_pcts[i] <= cached_pcts[i + 1] for i in range(len(cached_pcts) - 1))
+        assert len({p for p in cached_pcts if 0.1 < p <= 0.5}) == 6
+        assert len({p for p in cached_pcts if 0.5 < p <= 0.9}) == 6
 
 
 def test_training_job_em_decouples_u_max_pairs_while_u_uses_max_pairs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -714,3 +714,64 @@ def test_negative_weight_graph_metrics_outputs_hairball_density_and_detail_dedup
         exp_rows = [r for r in pq.read_table(exp_pq).to_pylist() if r["cluster_id"] == "hb_star"]
         assert len(exp_rows) == 501
         assert exp_rows[0]["mean_weight"] == 7.5
+
+
+def test_splink_graph_metrics_chunked_fetchmany_and_singleton_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify compute_splink_graph_metrics streams via fetchmany without fetchall and excludes n_nodes<=1 singletons."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_chunk AS "
+            "SELECT 'c_' || g::VARCHAR AS cluster_id, (g * 10 + k)::BIGINT AS unique_id FROM range(1, 6) g(g), range(1, 4) k(k) "
+            "UNION ALL SELECT 's_' || s::VARCHAR, (1000 + s)::BIGINT FROM range(1, 51) s(s); "
+            "CREATE TABLE ed_chunk AS "
+            "SELECT (g * 10 + 1)::BIGINT AS unique_id_l, (g * 10 + 2)::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(1, 6) g(g) "
+            "UNION ALL SELECT (g * 10 + 2)::BIGINT, (g * 10 + 3)::BIGINT, 5.0::DOUBLE FROM range(1, 6) g(g) "
+            "UNION ALL SELECT 11::BIGINT, 1001::BIGINT, 5.0::DOUBLE;"
+        )
+        fetchmany_calls = 0
+
+        class _NoFetchallCursor:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def fetchmany(self, size: int = 1) -> list[tuple[Any, ...]]:
+                nonlocal fetchmany_calls
+                fetchmany_calls += 1
+                return list(self._inner.fetchmany(size))
+
+            def fetchall(self) -> list[tuple[Any, ...]]:
+                raise AssertionError("_read_splink_gm_outputs must not call fetchall()")
+
+        class _GuardedCon:
+            def __init__(self, inner: duckdb.DuckDBPyConnection) -> None:
+                self._raw = inner
+
+            def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                res = self._raw.execute(sql, *args, **kwargs)
+                return _NoFetchallCursor(res) if "__splink__" in sql else res
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._raw, name)
+
+        monkeypatch.setattr(splink_cluster, "_GM_FETCH_CHUNK_SIZE", 2)
+        guarded: Any = _GuardedCon(con)
+        cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(guarded, "cl_chunk", "ed_chunk")
+
+        assert fetchmany_calls >= 15
+        assert set(dens) == {f"c_{g}" for g in range(1, 6)}
+        assert all(dens[f"c_{g}"] == pytest.approx(2.0 / 3.0, abs=1e-4) for g in range(1, 6))
+        assert len(cent) == 15
+        assert all(1000 + s not in cent for s in range(1, 51))
+        assert len(bridges) == 10
+
+        cent_nodens, bridges_nodens, dens_empty = splink_cluster.compute_splink_graph_metrics(guarded, "cl_chunk", "ed_chunk", include_cluster_density=False)
+        assert dens_empty == {}
+        assert len(cent_nodens) == 15
+        assert bridges_nodens == bridges
+
+        con.execute("CREATE TABLE cl_sng_only AS SELECT 's_' || s::VARCHAR AS cluster_id, s::BIGINT AS unique_id FROM range(1, 11) s(s);")
+        assert splink_cluster.compute_splink_graph_metrics(con, "cl_sng_only", "ed_chunk") == ({}, [], {})
+        assert [r[0] for r in con.execute("SHOW TABLES").fetchall() if str(r[0]).startswith(("_fused_gm_", "__splink__"))] == []
+    finally:
+        con.close()

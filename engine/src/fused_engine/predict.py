@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     from fused_engine.splink_layer.predict import Linker
 
 BLOCKING_PARTITION_SIZE: int = 2_000_000
+MAX_AUTO_BLOCK_SLICES: int = 256
+_PROGRESS_TOTAL: int = 1000
 _BASE_EMPTY = (
     ("join_key_l", "CAST(0 AS BIGINT) AS join_key_l"),
     ("join_key_r", "CAST(0 AS BIGINT) AS join_key_r"),
@@ -424,7 +426,19 @@ def _record_block_slice_ckpt(ctx: JobContext | None, tot_r: int, skey: str, ckey
     ctx.record_checkpoint("block", ckey, str(path), rows, dur)
 
 
-def _block_single_slice(out_path: Path, slice_tup: tuple[int, int, int, int], is_1d: bool, psize: int, linker: Linker, ctx: JobContext | None) -> list[Path]:
+def _report_stage_progress(ctx: JobContext | None, done: int, total: int, progress_range: tuple[int, int] | None, *, rows_out: int | None = None) -> None:
+    if ctx is None or progress_range is None or total <= 0:
+        return
+    lo = max(0, min(_PROGRESS_TOTAL, int(progress_range[0])))
+    hi = max(lo, min(_PROGRESS_TOTAL, int(progress_range[1])))
+    frac = min(1.0, max(0.0, float(done) / float(total)))
+    units = min(hi, max(lo, lo + round((hi - lo) * frac)))
+    ctx.report_progress(units, _PROGRESS_TOTAL, rows_out=rows_out)
+
+
+def _block_single_slice(
+    out_path: Path, slice_tup: tuple[int, int, int, int], is_1d: bool, psize: int, linker: Linker, ctx: JobContext | None, *, slice_pos: int = 1, total_slices: int = 1, progress_range: tuple[int, int] | None = None
+) -> list[Path]:
     i, tot_l, j, tot_r = slice_tup
     ckey = f"{i}_{j}"
     skey = f"slice_{i}_of_{tot_l}"
@@ -432,6 +446,7 @@ def _block_single_slice(out_path: Path, slice_tup: tuple[int, int, int, int], is
     raw_parts = list(out_path.glob(f"blocked_slice_{i}_part_*.parquet"))
     parts = sorted((p for p in raw_parts if su.is_valid_parquet(p)), key=_part_sort_key)
     if (cached := _cached_block_files(ctx, is_1d, tot_r, skey, ckey, target, parts)) is not None:
+        _report_stage_progress(ctx, slice_pos, total_slices, progress_range)
         return cached
     if tot_r == 1:
         for stale_p in (*raw_parts, *out_path.glob(f"blocked_slice_{i}_part_*.tmp_*")):
@@ -443,11 +458,13 @@ def _block_single_slice(out_path: Path, slice_tup: tuple[int, int, int, int], is
     dur = int((time.perf_counter() - t0) * 1000)
     if num_rows > psize:
         pfiles = _write_slice_partitions(target, out_path, i, psize, ctx)
+        _report_stage_progress(ctx, slice_pos, total_slices, progress_range, rows_out=num_rows)
         _record_block_slice_ckpt(ctx, 1, skey, ckey, out_path, num_rows, dur)
         return pfiles
     if is_1d and target != (p1 := out_path / f"blocked_slice_{i}_part_1.parquet"):
         su.replace_atomic(target, p1)
         target = p1
+    _report_stage_progress(ctx, slice_pos, total_slices, progress_range, rows_out=num_rows)
     _record_block_slice_ckpt(ctx, tot_r, skey, ckey, target, num_rows, dur)
     return [target]
 
@@ -464,6 +481,7 @@ def block_pairs_chunked(
     rules: Sequence[Any] | None = None,
     *,
     chunk_size: int | None = None,
+    progress_range: tuple[int, int] | None = (100, 500),
 ) -> list[Path]:
     del con, table_name, rules
     if linker is None:
@@ -472,9 +490,10 @@ def block_pairs_chunked(
     out_path.mkdir(parents=True, exist_ok=True)
     psize = max(1, int(chunk_size)) if chunk_size is not None else BLOCKING_PARTITION_SIZE
     grid, is_1d = _block_grid(num_chunks, left_chunk, right_chunk)
+    total_slices = len(grid)
     chunk_files: list[Path] = []
-    for slice_tup in grid:
-        chunk_files.extend(_block_single_slice(out_path, slice_tup, is_1d, psize, linker, ctx))
+    for slice_pos, slice_tup in enumerate(grid, start=1):
+        chunk_files.extend(_block_single_slice(out_path, slice_tup, is_1d, psize, linker, ctx, slice_pos=slice_pos, total_slices=total_slices, progress_range=progress_range))
     return chunk_files
 
 
@@ -499,7 +518,15 @@ def _is_score_chunk_cached(ctx: JobContext | None, target: Path, ckey: str, b_pa
 
 
 def score_pairs_chunked(
-    con: duckdb.DuckDBPyConnection, blocked_dir: Path | str, output_dir: Path | str, linker: Linker | None = None, threshold_match_weight: float = -8.0, ctx: JobContext | None = None, *, blocked_files: Sequence[Path | str] | None = None
+    con: duckdb.DuckDBPyConnection,
+    blocked_dir: Path | str,
+    output_dir: Path | str,
+    linker: Linker | None = None,
+    threshold_match_weight: float = -8.0,
+    ctx: JobContext | None = None,
+    *,
+    blocked_files: Sequence[Path | str] | None = None,
+    progress_range: tuple[int, int] | None = (500, 900),
 ) -> list[Path]:
     del con
     if linker is None:
@@ -511,12 +538,15 @@ def score_pairs_chunked(
             sobj._retain_matching_columns = sobj._retain_intermediate_calculation_columns = False
     resolved = _resolve_blocked_inputs(blocked_dir, blocked_files)
     if not resolved:
+        _report_stage_progress(ctx, 1, 1, progress_range)
         return []
+    total_chunks = len(resolved)
     scored: list[Path] = []
-    for b_path in resolved:
+    for idx, b_path in enumerate(resolved, start=1):
         ckey = b_path.stem.removeprefix("blocked_")
         target = out_path / f"scored_{ckey}.parquet"
         if _is_score_chunk_cached(ctx, target, ckey, b_path):
+            _report_stage_progress(ctx, idx, total_chunks, progress_range)
             scored.append(target)
             continue
         t0 = time.perf_counter()
@@ -524,6 +554,7 @@ def score_pairs_chunked(
         if ctx is not None:
             nr = pq.read_metadata(target).num_rows
             dur = int((time.perf_counter() - t0) * 1000)
+            _report_stage_progress(ctx, idx, total_chunks, progress_range, rows_out=nr)
             ctx.record_checkpoint("score_chunk", target.name, str(target), nr, dur)
             ctx.record_checkpoint("score", ckey, str(target), nr, dur)
         scored.append(target)
@@ -700,7 +731,8 @@ def _resolve_num_chunks(con: duckdb.DuckDBPyConnection, ctx: JobContext, params:
         mem = int(ctx.store.governor.calculate_duckdb_memory_limit())
     except Exception:
         mem = 512 * 1024**2
-    return max(1, min(16, math.ceil(max(1, est.estimated_pairs) / max(2_000_000, min(10_000_000, mem // 128)))))
+    pairs_per_slice = max(BLOCKING_PARTITION_SIZE, min(10_000_000, mem // 128))
+    return max(1, min(MAX_AUTO_BLOCK_SLICES, math.ceil(max(1, est.estimated_pairs) / pairs_per_slice)))
 
 
 def _prune_stale_pair_files(bdir: Path, bfiles: list[Path], sdir: Path, sfiles: list[Path]) -> None:
@@ -716,7 +748,7 @@ def _finalize_review_pool(
 ) -> None:
     try:
         ctx.check_cancelled()
-        ctx.report_progress(75, 100, eta_s=2)
+        ctx.report_progress(920, _PROGRESS_TOTAL, eta_s=2)
         seed = su.resolve_project_seed(cfg, params.get("seed"))
         su.apply_deterministic_seed(con, seed)
         is_multi = su.normalize_link_mode(eff_link_type) not in ("dedupe", "dedupe_only")
@@ -737,14 +769,14 @@ def _run_pool_rescore_fast_path(
     con: duckdb.DuckDBPyConnection, ctx: JobContext, mv: ModelVersion | None, cfg: dict[str, Any], base_dir: Path, bhash: str, prev_pool: Path, pfile: Path, eff_link_type: str, linker: Linker, *, seed: int = 42
 ) -> None:
     ctx.check_cancelled()
-    ctx.report_progress(50, 100, eta_s=2)
+    ctx.report_progress(500, _PROGRESS_TOTAL, eta_s=2)
     _sp.score_pool_pairs(linker, prev_pool, pfile, threshold_match_weight=None, overwrite=True)
     _write_pool_link_type(pfile, eff_link_type, seed=seed)
     ctx.record_checkpoint("pool", "0_0", str(pfile), pq.read_metadata(pfile).num_rows, 0)
     _sync_model_blocking_hash(ctx, mv, bhash)
     if cfg.get("active_blocking_hash") != bhash:
         _restore_scored_pairs_count(ctx, base_dir, bhash, _sync_active_blocking_hash(ctx, bhash))
-    ctx.report_progress(100, 100, eta_s=0)
+    ctx.report_progress(_PROGRESS_TOTAL, _PROGRESS_TOTAL, eta_s=0)
 
 
 def run_predict_job(ctx: JobContext) -> None:
@@ -757,7 +789,7 @@ def run_predict_job(ctx: JobContext) -> None:
         mode, pool_size = str(params.get("mode", "pool")).lower(), int(params.get("pool_size") or 200_000)
         partition_size = max(1, int(cs)) if (cs := params.get("chunk_size")) is not None else BLOCKING_PARTITION_SIZE
         mv, mver, center, floor = _resolve_predict_model(ctx, params)
-        ctx.report_progress(0, 100, eta_s=10)
+        ctx.report_progress(0, _PROGRESS_TOTAL, eta_s=10)
         ctx.check_cancelled()
         cfg = ctx.store.read_config()
         if not (tbl_map := su.resolve_input_tables(con, cfg)):
@@ -782,17 +814,17 @@ def run_predict_job(ctx: JobContext) -> None:
         linker = _create_predict_linker(con, aligned_tables, sdict, temp_dir, ctx.store)
         bdir, sdir = get_blocking_cache_dir(base_dir, bhash), get_scored_cache_dir(base_dir, bhash, mver)
         ctx.check_cancelled()
-        ctx.report_progress(10, 100, eta_s=8)
-        bfiles = block_pairs_chunked(con, next(iter(aligned_tables.values())), bdir, num_chunks=nchunks, linker=linker, rules=rules, ctx=ctx, chunk_size=partition_size)
+        ctx.report_progress(100, _PROGRESS_TOTAL, eta_s=8)
+        bfiles = block_pairs_chunked(con, next(iter(aligned_tables.values())), bdir, num_chunks=nchunks, linker=linker, rules=rules, ctx=ctx, chunk_size=partition_size, progress_range=(100, 500))
         ctx.check_cancelled()
-        ctx.report_progress(50, 100, eta_s=4)
-        sfiles = score_pairs_chunked(con, bdir, sdir, linker=linker, threshold_match_weight=floor, ctx=ctx, blocked_files=bfiles)
+        ctx.report_progress(500, _PROGRESS_TOTAL, eta_s=4)
+        sfiles = score_pairs_chunked(con, bdir, sdir, linker=linker, threshold_match_weight=floor, ctx=ctx, blocked_files=bfiles, progress_range=(500, 900))
         _prune_stale_pair_files(bdir, bfiles, sdir, sfiles)
         _sync_model_blocking_hash(ctx, mv, bhash)
         cfg = _sync_active_blocking_hash(ctx, bhash)
         if not ctx.store.in_memory:
             _restore_scored_pairs_count(ctx, base_dir, bhash, cfg)
         _finalize_review_pool(con, ctx, cfg, params, sfiles, pfile, center, pool_size, eff_link_type, sdict, mode)
-        ctx.report_progress(100, 100, eta_s=0)
+        ctx.report_progress(_PROGRESS_TOTAL, _PROGRESS_TOTAL, eta_s=0)
     finally:
         _cleanup_predict_cursor(con, linker, temp_views=temp_views)
