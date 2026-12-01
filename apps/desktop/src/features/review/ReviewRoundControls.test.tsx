@@ -276,6 +276,7 @@ describe('RoundSummaryCard 2-consecutive-round stabilization gate', () => {
         onFinishReview={() => {}}
       />,
     );
-    expect(screen.getByText('[0.875, 1.000] (95% CI)')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('[0.875, 1.000] (approx. 95% CI, delta method)')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('Estimated HT F1')).toBeInstanceOf(HTMLElement);
   });
 });

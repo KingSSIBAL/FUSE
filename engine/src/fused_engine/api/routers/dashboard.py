@@ -1137,6 +1137,14 @@ def _resolve_opt_threshold(metrics: Mapping[str, Any], threshold_w: float, has_s
     return round(opt_tw, 4), round(_safe_float(prob_val), 6)
 
 
+def _raise_known_truth_error(exc: ValueError) -> None:
+    msg = str(exc)
+    if "TRUTH_CLUSTER_EXPLOSION" in msg:
+        raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "TRUTH_CLUSTER_EXPLOSION", msg, "Sanitize placeholder values or choose a higher-cardinality ground-truth entity column.") from exc
+    if "BCUBED_INVALID_UIDS" in msg:
+        raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "BCUBED_INVALID_UIDS", msg, "Ensure unique_id values are non-null and unique across clustered and ground-truth tables.") from exc
+
+
 def _query_kpis_duckdb(
     store: ProjectStore, session: Any, mv: ModelVersion | None, metrics: dict[str, Any], label_count: int, threshold_w: float, has_saved_tw: bool, mode: str, holdout_ctx: HoldoutEvalContext | None
 ) -> tuple[dict[str, Any], int, int, float, dict[str, int], str | None, str | None, list[str], int, EvaluationSourceKind]:
@@ -1160,8 +1168,7 @@ def _query_kpis_duckdb(
     except (FuseProblemError, HTTPException):
         raise
     except ValueError as e:
-        if "TRUTH_CLUSTER_EXPLOSION" in str(e):
-            raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "TRUTH_CLUSTER_EXPLOSION", str(e), "Sanitize placeholder values or choose a higher-cardinality ground-truth entity column.") from e
+        _raise_known_truth_error(e)
         logger.debug("Failed computing cluster/ground-truth metrics for dashboard: %s", e)
     except Exception as e:
         logger.debug("Failed computing cluster/ground-truth metrics for dashboard: %s", e)

@@ -12,6 +12,7 @@ from hypothesis import strategies as st
 
 from fused_engine.api.routers.dashboard import compare_models, compute_ht_f1_ci95, get_dashboard_curves, get_dashboard_errors, get_dashboard_kpis, get_evaluation_report, query_benchmark_errors
 from fused_engine.cluster.runner import compute_pairwise_truth_metrics
+from fused_engine.errors import FuseProblemError
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound
 
 if TYPE_CHECKING:
@@ -304,3 +305,25 @@ def test_property_compute_ht_f1_ci95_bounds_and_boundary_invariants(data: tuple[
     has_err = any((r["clerical_match_score"] >= 0.5) != (r["found_by_blocking_rules"] and r["match_weight"] >= 0.0) for r in rows)
     if incomplete and (not has_tp or not has_err):
         assert ci > 0.0
+
+
+def test_dashboard_kpis_surfaces_bcubed_invalid_uids_as_422(temp_project_store: ProjectStore) -> None:
+    """Verify dashboard KPIs surface BCUBED_INVALID_UIDS as an explicit RFC 9457 422 problem rather than swallowing it."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_baduid (unique_id VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_baduid VALUES ('1', 'e1'), ('2', 'e1'); "
+        "CREATE TABLE clusters_v1 (unique_id VARCHAR, cluster_id VARCHAR); "
+        "INSERT INTO clusters_v1 VALUES ('1', 'c1'), ('1', 'c2'); "
+        "CREATE VIEW clusters AS SELECT * FROM clusters_v1;"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "baduid", "truth_col": "cluster"}], "link_mode": "dedupe_only"})
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, settings_json={"link_type": "dedupe_only"}, applied=True, threshold_weight=0.0))
+        sess.commit()
+
+    with pytest.raises(FuseProblemError) as exc_info:
+        get_dashboard_kpis(store=temp_project_store)
+
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.code == "BCUBED_INVALID_UIDS"

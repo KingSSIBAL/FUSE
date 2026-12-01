@@ -484,7 +484,7 @@ export function RoundSummaryCard({
   const d = summary.thresholdWeightDrift, okD = !isHoldout && Number.isFinite(d), highDrift = okD && Math.abs(d) > 3.0;
   const f1Txt = Number.isFinite(summary.currentF1) && summary.currentF1 >= 0 ? summary.currentF1.toFixed(3) : '—';
   const hw = summary.f1Ci95, hasCi = isHoldout && typeof hw === 'number' && Number.isFinite(hw) && f1Txt !== '—';
-  const ciSub = !hasCi || hw == null ? undefined : (summary.currentF1 - hw < 0 || summary.currentF1 + hw > 1 ? `[${Math.max(0, summary.ci95 ? summary.ci95.lower : summary.currentF1 - hw).toFixed(3)}, ${Math.min(1, summary.ci95 ? summary.ci95.upper : summary.currentF1 + hw).toFixed(3)}] (95% CI)` : `±${hw.toFixed(3)} (95% CI)`);
+  const ciSub = !hasCi || hw == null ? undefined : (summary.currentF1 - hw < 0 || summary.currentF1 + hw > 1 ? `[${Math.max(0, summary.ci95 ? summary.ci95.lower : summary.currentF1 - hw).toFixed(3)}, ${Math.min(1, summary.ci95 ? summary.ci95.upper : summary.currentF1 + hw).toFixed(3)}] (approx. 95% CI, delta method)` : `±${hw.toFixed(3)} (approx. 95% CI, delta method)`);
   const bandN = typeof summary.nPerBand === 'number' && summary.nPerBand > 0 ? summary.nPerBand : 250;
   const df1 = !isHoldout && typeof summary.deltaF1 === 'number' && Number.isFinite(summary.deltaF1) ? summary.deltaF1 : undefined;
   const flipsTxt = isHoldout || summary.isRetrained === false || !Number.isFinite(summary.poolPairFlips) ? '—' : summary.poolPairFlips.toLocaleString('en-US');
@@ -495,7 +495,7 @@ export function RoundSummaryCard({
         ['Pairs annotated', addedFmt, `Pairs annotated: ${addedFmt}`, undefined],
         ['Sampling design', `4 × ${bandN.toLocaleString('en-US')}`, `Sampling design: 4 by ${bandN.toLocaleString('en-US')} stratified bands`, undefined],
         ['Review mode', 'Blind', 'Review mode: Blind', undefined],
-        ['Unbiased HT F1', f1Txt, `Unbiased Horvitz-Thompson F1: ${f1Txt}`, ciSub],
+        ['Estimated HT F1', f1Txt, `Estimated Horvitz-Thompson F1: ${f1Txt}`, ciSub],
       ] as const)
     : ([
         ['Pool pair flips', flipsTxt, `Pool pair flips: ${flipsTxt}`, undefined],
@@ -531,7 +531,7 @@ export function RoundSummaryCard({
           {isHoldout ? (
             <Group gap="xs" wrap="wrap">
               {roundId && onImportAnnotations && <HoldoutWorksheetControls roundId={roundId} onImportAnnotations={onImportAnnotations} />}
-              <Tooltip label="Holdout evaluation datasets are quarantined from model training to prevent data leakage and preserve unbiased Horvitz-Thompson accuracy estimates.">
+              <Tooltip label="Holdout evaluation datasets are quarantined from model training to prevent data leakage. For generated stratified rounds, HT-expanded confusion totals are design-unbiased under the sampling assumptions while F1 and other ratio metrics are estimates covering blocker-generated eligible candidate pairs only—not all possible pairs or blocker recall.">
                 <span className="inline-flex" data-testid="retrain-quarantine-tooltip-wrap">
                   <Button size="xs" data-testid="retrain-round-btn" disabled leftSection={<RefreshCw size={14} />}>Retrain Model</Button>
                 </span>

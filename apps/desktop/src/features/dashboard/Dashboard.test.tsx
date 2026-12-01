@@ -755,12 +755,40 @@ describe('ClusterExplorer & AccuracyDashboard math and parity fixes (#18-UI, #20
     explorer.unmount();
 
     renderWithProviders(<AccuracyDashboard />);
-    expect(await screen.findByTestId('ht-unbiased-badge')).toBeInstanceOf(HTMLElement);
-    expect((await screen.findByTestId('ht-f1-ci95')).textContent).toBe('[0.875, 1.000] (95% CI)');
+    const htBadge = await screen.findByTestId('ht-unbiased-badge');
+    expect(htBadge).toBeInstanceOf(HTMLElement);
+    expect(htBadge.textContent).toBe('HT Weighted');
+    expect((await screen.findByTestId('ht-f1-ci95')).textContent).toBe('[0.875, 1.000] (approx. 95% CI)');
+    expect((await screen.findByTestId('holdout-estimator-scope')).textContent).toContain('ratio estimates');
     expect(await screen.findByText('Current Threshold: -1.5')).toBeInstanceOf(HTMLElement);
 
     await user.click(screen.getByRole('tab', { name: 'PR & ROC Curves' }));
     expect((await screen.findByTestId('pr-curve-panel')).textContent).toContain('HT Weighted');
     expect(screen.getByTestId('roc-curve-panel').textContent).toContain('HT Weighted');
+  });
+
+  it('qualifies standalone holdout imports without sampling-design metadata as unweighted with unknown sampling scope', async () => {
+    setProject('proj_standalone_ho', 1);
+    server.use(
+      getGetDashboardKpisApiV1DashboardKpisGetMockHandler(() =>
+        buildDashboardMetricsResponse({
+          evaluation_source: 'holdout',
+          labels_count: 40,
+          effective_sample_size: 40,
+          f1: 0.88,
+          precision: 0.9,
+          recall: 0.86,
+          f1_ci95: null,
+          ci_95: null,
+          round_history: [],
+        }),
+      ),
+    );
+    renderWithProviders(<AccuracyDashboard />);
+    const badge = await screen.findByTestId('ht-unbiased-badge');
+    expect(badge.textContent).toBe('Holdout Sample (Unweighted)');
+    const scope = (await screen.findByTestId('holdout-estimator-scope')).textContent ?? '';
+    expect(scope).toContain('unit weights');
+    expect(scope).toContain('unknown sampling scope');
   });
 });

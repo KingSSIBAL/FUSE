@@ -295,7 +295,7 @@ def compute_pairwise_truth_metrics(
 
 def _bcubed_join_and_uid_sql(
     con: duckdb.DuckDBPyConnection, c_id: str, t_id: str, c_cols: Mapping[str, str], t_cols: Mapping[str, str], q_cu: str, q_tu: str, src_canon_map: Mapping[str, str], cfg: Mapping[str, Any] | None
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
     if "source_dataset" in c_cols and "source_dataset" in t_cols:
         q_cs = su.escape_identifier(c_cols["source_dataset"])
         q_ts = su.escape_identifier(t_cols["source_dataset"])
@@ -303,7 +303,7 @@ def _bcubed_join_and_uid_sql(
         c_qual = _qualify_uid_sql(f"c.{q_cu}", f"c.{q_cs}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_both)
         t_qual = _qualify_uid_sql(f"t.{q_tu}", f"t.{q_ts}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_both)
         join_cond = f"{c_qual} = {t_qual} AND LOWER({_canon_src_sql(f'c.{q_cs}', src_canon_map)}) = LOWER({_canon_src_sql(f't.{q_ts}', src_canon_map)})"
-        return join_cond, t_qual
+        return join_cond, t_qual, c_qual
     if "source_dataset" in t_cols:
         q_ts = su.escape_identifier(t_cols["source_dataset"])
         t_src_ref = f"t.{q_ts}"
@@ -313,14 +313,10 @@ def _bcubed_join_and_uid_sql(
                 strip_t = not _has_native_src_colon_pks(con, t_id, q_tu, q_ts, src_canon_map, peer_ident=c_id, q_peer_uid=q_cu)
                 ncu = _strip_pfx_uid_sql(f"c.{q_cu}", src_canon_map, lower_pfx=True)
                 ntu = _qualify_uid_sql(f"t.{q_tu}", t_src_ref, src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_t)
-                return f"{ncu} = {ntu}", ntu
+                return f"{ncu} = {ntu}", ntu, ncu
         uid_expr = f"CASE WHEN {t_src_ref} IS NULL OR TRIM(CAST({t_src_ref} AS VARCHAR)) = '' THEN CAST(t.{q_tu} AS VARCHAR) ELSE (LOWER({_canon_src_sql(t_src_ref, src_canon_map)}) || ':' || CAST(t.{q_tu} AS VARCHAR)) END"
-        return f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)", uid_expr
-    if "source_dataset" in c_cols:
-        q_cs = su.escape_identifier(c_cols["source_dataset"])
-        c_uid = _qualify_uid_sql(f"c.{q_cu}", f"c.{q_cs}", src_canon_map, lower_pfx=True)
-        return f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)", f"COALESCE({c_uid}, CAST(t.{q_tu} AS VARCHAR))"
-    return f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)", f"CAST(t.{q_tu} AS VARCHAR)"
+        return f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)", uid_expr, f"CAST(c.{q_cu} AS VARCHAR)"
+    return f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)", f"CAST(t.{q_tu} AS VARCHAR)", f"CAST(c.{q_cu} AS VARCHAR)"
 
 
 def compute_bcubed_metrics(con: duckdb.DuckDBPyConnection, clustered_table: str, truth_table: str, truth_col: str = "cluster", cfg: Mapping[str, Any] | None = None, *, link_type: str | None = None) -> dict[str, float]:
@@ -332,21 +328,32 @@ def compute_bcubed_metrics(con: duckdb.DuckDBPyConnection, clustered_table: str,
     q_tu = su.escape_identifier(su.resolve_unique_id_col(con, truth_table, cfg=cfg))
     clean_sql = clean_truth_expr(f"t.{su.escape_identifier(t_cols.get(truth_col.lower(), t_cols.get('cluster', truth_col)))}")
     src_canon_map = _configured_source_canon_map(cfg)
-    join_cond, uid_expr = _bcubed_join_and_uid_sql(con, c_id, t_id, c_cols, t_cols, q_cu, q_tu, src_canon_map, cfg)
+    join_cond, uid_expr, c_uid_expr = _bcubed_join_and_uid_sql(con, c_id, t_id, c_cols, t_cols, q_cu, q_tu, src_canon_map, cfg)
     eff_lt = su.normalize_link_mode(link_type or (cfg.get("link_mode") if isinstance(cfg, Mapping) else None), default="")
-    if "source_dataset" in t_cols and not _is_explicit_single_dedupe(cfg) and eff_lt in ("dedupe", "dedupe_only"):
-        t_src_ref = f"t.{su.escape_identifier(t_cols['source_dataset'])}"
-        truth_cid_sql = f"CASE WHEN ({clean_sql}) IS NULL THEN '__singleton_truth__' || ({uid_expr}) ELSE LOWER({_canon_src_sql(t_src_ref, src_canon_map)}) || '::' || ({clean_sql}) END"
-    else:
-        truth_cid_sql = f"COALESCE({clean_sql}, '__singleton_truth__' || ({uid_expr}))"
-    pred_cid_sql = f"COALESCE(CAST(c.cluster_id AS VARCHAR), '__singleton_pred__' || ({uid_expr}))"
+    scope_dedupe = "source_dataset" in t_cols and not _is_explicit_single_dedupe(cfg) and eff_lt in ("dedupe", "dedupe_only")
+    src_scope_expr = f"COALESCE(LOWER({_canon_src_sql(f't.{su.escape_identifier(t_cols["source_dataset"])}', src_canon_map)}), '')" if scope_dedupe else "''"
+    pred_is_sing = f"(c.{q_cu} IS NULL OR c.cluster_id IS NULL)"
+    pred_cid_sql = f"struct_pack(is_singleton := {pred_is_sing}, cluster_id := COALESCE(CAST(c.cluster_id AS VARCHAR), ''), uid := CASE WHEN {pred_is_sing} THEN COALESCE({uid_expr}, '') ELSE '' END)"
+    truth_cid_sql = (
+        f"struct_pack(is_singleton := ({clean_sql}) IS NULL, "
+        f"src := CASE WHEN ({clean_sql}) IS NULL THEN '' ELSE {src_scope_expr} END, "
+        f"cid := COALESCE(({clean_sql}), ''), "
+        f"uid := CASE WHEN ({clean_sql}) IS NULL THEN COALESCE({uid_expr}, '') ELSE '' END)"
+    )
     q = (
         f"WITH joined AS (SELECT {uid_expr} AS uid, {pred_cid_sql} AS pred_cid, {truth_cid_sql} AS truth_cid FROM {t_id} t LEFT JOIN {c_id} c ON {join_cond}), "
+        "invalid_joined AS (SELECT COUNT(*)::BIGINT AS n FROM (SELECT uid FROM joined GROUP BY uid HAVING uid IS NULL OR COUNT(*) > 1)), "
+        f"invalid_clusters AS (SELECT COUNT(*)::BIGINT AS n FROM (SELECT {c_uid_expr} AS cuid FROM {c_id} c GROUP BY 1 HAVING cuid IS NULL OR COUNT(*) > 1)), "
         "pc AS (SELECT pred_cid, COUNT(*)::DOUBLE AS ps FROM joined GROUP BY pred_cid), tc AS (SELECT truth_cid, COUNT(*)::DOUBLE AS ts FROM joined GROUP BY truth_cid), "
         "ic AS (SELECT pred_cid, truth_cid, COUNT(*)::DOUBLE AS isz FROM joined GROUP BY pred_cid, truth_cid) "
-        "SELECT COALESCE(SUM((ic.isz * ic.isz) / pc.ps) / NULLIF(SUM(ic.isz), 0), 0.0), COALESCE(SUM((ic.isz * ic.isz) / tc.ts) / NULLIF(SUM(ic.isz), 0), 0.0) FROM ic JOIN pc ON ic.pred_cid = pc.pred_cid JOIN tc ON ic.truth_cid = tc.truth_cid"
+        "SELECT COALESCE(SUM((ic.isz * ic.isz) / pc.ps) / NULLIF(SUM(ic.isz), 0), 0.0), "
+        "COALESCE(SUM((ic.isz * ic.isz) / tc.ts) / NULLIF(SUM(ic.isz), 0), 0.0), "
+        "(SELECT n FROM invalid_joined) + (SELECT n FROM invalid_clusters) "
+        "FROM ic JOIN pc ON ic.pred_cid = pc.pred_cid JOIN tc ON ic.truth_cid = tc.truth_cid"
     )
     row = con.execute(q).fetchone()
+    if row and int(row[2] or 0) > 0:
+        raise ValueError(f"BCUBED_INVALID_UIDS: B-Cubed metrics require non-null, unique effective UIDs; found {int(row[2])} invalid UID group(s) across clustered and truth tables.")
     b3_p, b3_r = (float(row[0] or 0.0), float(row[1] or 0.0)) if row else (0.0, 0.0)
     return {"b3_precision": round(b3_p, 6), "b3_recall": round(b3_r, 6), "b3_f1": round((2.0 * b3_p * b3_r / (b3_p + b3_r)) if (b3_p + b3_r) > 0.0 else 0.0, 6)}
 

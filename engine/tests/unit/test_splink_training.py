@@ -252,11 +252,13 @@ def test_dirichlet_shrinkage_per_comparison_null_counts_and_scoped_cleanup(ephem
     )
     linker = predict.create_splink_linker(con, "df_null_m", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn"), cl.LevenshteinAtThresholds("sn", [1, 2])]}, validate_settings=False)
     sn_comp = linker._settings_obj.comparisons[1]
-    _compat.set_level_probability(sn_comp.comparison_levels[1], "m", 0.8)
-    sn_comp.comparison_levels[1]._fix_m_probability = True
+    fixed_lvl = sn_comp.comparison_levels[1]
+    _compat.set_level_probability(fixed_lvl, "m", 0.8)
+    fixed_lvl._fix_m_probability = True
     unfixed_lvl = sn_comp.comparison_levels[2]
     prior_m = _compat.safe_level_probabilities(unfixed_lvl, raw=False)[0]
     assert prior_m is not None
+    free_prior_total = sum(float(_compat.safe_level_probabilities(lv, raw=False)[0] or 0.0) for lv in sn_comp.comparison_levels if not lv.is_null_level and lv is not fixed_lvl)
 
     # Act
     training.estimate_m_from_pairwise_labels(linker, "lbl_null_m", alpha_0=20.0)
@@ -269,10 +271,94 @@ def test_dirichlet_shrinkage_per_comparison_null_counts_and_scoped_cleanup(ephem
     training.estimate_m_from_pairwise_labels(linker2, "lbl_null_m", alpha_0=20.0)
 
     # Assert
-    assert _compat.safe_level_probabilities(unfixed_lvl)[0] == pytest.approx(prior_m)
+    assert _compat.safe_level_probabilities(unfixed_lvl)[0] == pytest.approx(0.2 * prior_m / free_prior_total)
+    assert sum(float(_compat.safe_level_probabilities(lv)[0] or 0.0) for lv in sn_comp.comparison_levels if not lv.is_null_level) == pytest.approx(1.0)
     assert remaining_mu == ["__splink__m_u_counts_otherjob"]
     expected = (20.0 * prior_sn2) / 21.0
     assert _compat.safe_level_probabilities(sn2_exact)[0] == pytest.approx(expected, rel=1e-4)
+
+
+@pytest.mark.parametrize(
+    "fixed_values",
+    [(1.01, None), (-0.01, None), (0.0, None), (1.0, None), (1e-7, None), (1.0 - 1e-7, None), (float("nan"), None), (float("inf"), None), (True, None), (0.6, 0.6), (0.6, 0.2)],
+    ids=["over-one", "negative", "zero", "one", "below-eps", "above-1-minus-eps", "nan", "inf", "bool", "sum-over-one", "all-fixed-under-one"],
+)
+def test_dirichlet_shrinkage_rejects_invalid_fixed_m_probabilities(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, fixed_values: tuple[Any, Any]) -> None:
+    """Verify estimate_m_from_pairwise_labels rejects invalid, non-finite, bool, out-of-bounds, and non-unit fixed m vectors."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE OR REPLACE TABLE df_inv_fix (unique_id INT, fn VARCHAR); "
+        "INSERT INTO df_inv_fix VALUES (1, 'Alice'), (2, 'Alice'); "
+        "CREATE OR REPLACE TABLE lbl_inv_fix (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); "
+        "INSERT INTO lbl_inv_fix VALUES (1, 2, 1.0);"
+    )
+    linker = predict.create_splink_linker(con, "df_inv_fix", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False)
+    levels = [lv for lv in linker._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
+    for lv, prob in zip(levels, fixed_values, strict=True):
+        if prob is not None:
+            _compat.set_level_probability(lv, "m", prob)
+            lv._fix_m_probability = True
+    with pytest.raises(ValueError, match="Fixed m probabilities"):
+        training.estimate_m_from_pairwise_labels(linker, "lbl_inv_fix")
+
+
+def test_dirichlet_shrinkage_ieee_sum_near_boundary_projection_charts_and_save_reload(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify IEEE-754 all-fixed [0.34, 0.56, 0.1], insufficient residual rejection, bounded simplex projection, charts, and save/reload invariance."""
+    from fused_engine.training import _clamp_settings_probabilities
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE df_bndry (unique_id INT, fn VARCHAR); "
+        "INSERT INTO df_bndry VALUES (1, 'Alice'), (2, 'Alice'), (3, 'Bob'); "
+        "CREATE TABLE lbl_bndry (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); "
+        "INSERT INTO lbl_bndry VALUES (1, 2, 1.0);"
+    )
+
+    # 1. IEEE-754 sum([0.34, 0.56, 0.1]) == 1.0000000000000002 must be accepted
+    lnk_ieee = predict.create_splink_linker(con, "df_bndry", {"link_type": "dedupe_only", "comparisons": [cl.LevenshteinAtThresholds("fn", [1])]}, validate_settings=False)
+    ieee_lvs = [lv for lv in lnk_ieee._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
+    for lv, p in zip(ieee_lvs, (0.34, 0.56, 0.1), strict=True):
+        _compat.set_level_probability(lv, "m", p)
+        lv._fix_m_probability = True
+    training.estimate_m_from_pairwise_labels(lnk_ieee, "lbl_bndry")
+    assert [float(lv.m_probability or 0.0) for lv in ieee_lvs] == pytest.approx([0.34, 0.56, 0.1])
+
+    # 2. Insufficient residual mass for 2 unfixed levels (1 - 0.9999985 = 1.5e-6 < 2e-6) must raise
+    lnk_tight = predict.create_splink_linker(con, "df_bndry", {"link_type": "dedupe_only", "comparisons": [cl.LevenshteinAtThresholds("fn", [1])]}, validate_settings=False)
+    tight_lvs = [lv for lv in lnk_tight._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
+    _compat.set_level_probability(tight_lvs[0], "m", 1.0 - 1.5e-6)
+    tight_lvs[0]._fix_m_probability = True
+    with pytest.raises(ValueError, match="Fixed m probabilities"):
+        training.estimate_m_from_pairwise_labels(lnk_tight, "lbl_bndry")
+
+    # 3. Near-boundary fixed=0.999995 with free priors (0.9, 0.1) -> bounded simplex [0.999995, 4e-6, 1e-6]
+    lnk_proj = predict.create_splink_linker(con, "df_bndry", {"link_type": "dedupe_only", "comparisons": [cl.LevenshteinAtThresholds("fn", [1])]}, validate_settings=False)
+    proj_lvs = [lv for lv in lnk_proj._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
+    _compat.set_level_probability(proj_lvs[0], "m", 0.999995)
+    proj_lvs[0]._fix_m_probability = True
+    _compat.set_level_probability(proj_lvs[1], "m", 0.9)
+    _compat.set_level_probability(proj_lvs[2], "m", 0.1)
+    for lv in proj_lvs:
+        _compat.set_level_probability(lv, "u", 1.0 / 3.0)
+    training.estimate_m_from_pairwise_labels(lnk_proj, "lbl_bndry", alpha_0=20.0)
+
+    got_m = [float(lv.m_probability or 0.0) for lv in proj_lvs]
+    assert got_m == pytest.approx([0.999995, 4e-6, 1e-6], abs=1e-12)
+    assert sum(got_m) == pytest.approx(1.0, abs=1e-12)
+    assert all(p >= training.PROB_EPSILON for p in got_m)
+    assert float(proj_lvs[1]._trained_m_probabilities[-1]["probability"]) == pytest.approx(4e-6, abs=1e-12)
+    assert float(proj_lvs[2]._trained_m_probabilities[-1]["probability"]) == pytest.approx(1e-6, abs=1e-12)
+    charts = training.generate_model_charts(lnk_proj)
+    assert "match_weights_chart" in charts
+    saved = _clamp_settings_probabilities(lnk_proj.misc.save_model_to_json())
+    saved_m = [float(lv["m_probability"]) for lv in saved["comparisons"][0]["comparison_levels"] if not lv.get("is_null_level")]
+    assert saved_m == pytest.approx([0.999995, 4e-6, 1e-6], abs=1e-12)
+
+    # 4. Direct clamp_linker_probabilities preserves bounded residual simplex
+    _compat.set_level_probability(proj_lvs[1], "m", 9e-7)
+    _compat.set_level_probability(proj_lvs[2], "m", 1e-7)
+    training.clamp_linker_probabilities(lnk_proj)
+    assert [float(lv.m_probability or 0.0) for lv in proj_lvs] == pytest.approx([0.999995, 4e-6, 1e-6], abs=1e-12)
 
 
 def test_custom_unique_id_labels_aliasing_for_m_and_eval(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch) -> None:

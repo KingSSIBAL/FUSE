@@ -621,6 +621,47 @@ def test_bcubed_left_join_omitted_singletons_dedupe_scoping_and_native_colon_pks
         con.close()
 
 
+def test_bcubed_struct_keys_null_cluster_namespace_and_invalid_uids() -> None:
+    """Verify collision-safe struct_pack keys, NULL cluster_id singletons, truth-side UID namespace, and BCUBED_INVALID_UIDS errors."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE c_tsent (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO c_tsent VALUES ('1','pred'),('2','pred'); "
+            "CREATE TABLE t_tsent (unique_id VARCHAR, cluster VARCHAR); INSERT INTO t_tsent VALUES ('1','__singleton_truth__2'),('2',NULL); "
+            "CREATE TABLE c_psent (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO c_psent VALUES ('1','__singleton_pred__2'); "
+            "CREATE TABLE t_psent (unique_id VARCHAR, cluster VARCHAR); INSERT INTO t_psent VALUES ('1','e1'),('2','e1'); "
+            "CREATE TABLE c_nullc (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO c_nullc VALUES ('1',NULL),('2',NULL); "
+            "CREATE TABLE c_ns (source_dataset VARCHAR, unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO c_ns VALUES ('a','1','pred'); "
+            "CREATE TABLE t_ns (unique_id VARCHAR, cluster VARCHAR); INSERT INTO t_ns VALUES ('1',NULL),('a:1',NULL);"
+        )
+        assert runner.compute_bcubed_metrics(con, "c_tsent", "t_tsent") == {"b3_precision": 0.5, "b3_recall": 1.0, "b3_f1": 0.666667}
+        assert runner.compute_bcubed_metrics(con, "c_psent", "t_psent") == {"b3_precision": 1.0, "b3_recall": 0.5, "b3_f1": 0.666667}
+        assert runner.compute_bcubed_metrics(con, "c_nullc", "t_psent") == {"b3_precision": 1.0, "b3_recall": 0.5, "b3_f1": 0.666667}
+        assert runner.compute_bcubed_metrics(con, "c_ns", "t_ns") == {"b3_precision": 1.0, "b3_recall": 1.0, "b3_f1": 1.0}
+
+        con.execute("CREATE TABLE c_dup (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO c_dup VALUES ('1','p1'),('1','p2');")
+        with pytest.raises(ValueError, match="BCUBED_INVALID_UIDS"):
+            runner.compute_bcubed_metrics(con, "c_dup", "t_psent")
+
+        con.execute("CREATE TABLE t_dup (unique_id VARCHAR, cluster VARCHAR); INSERT INTO t_dup VALUES ('1','e1'),('1','e1'),('2','e1');")
+        with pytest.raises(ValueError, match="BCUBED_INVALID_UIDS"):
+            runner.compute_bcubed_metrics(con, "c_psent", "t_dup")
+
+        con.execute("CREATE TABLE t_nullu (unique_id VARCHAR, cluster VARCHAR); INSERT INTO t_nullu VALUES ('1','e1'),(NULL,'e2');")
+        with pytest.raises(ValueError, match="BCUBED_INVALID_UIDS"):
+            runner.compute_bcubed_metrics(con, "c_psent", "t_nullu")
+
+        con.execute("CREATE TABLE c_unmatched_bad (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO c_unmatched_bad VALUES ('1','p1'),(NULL,'p2');")
+        with pytest.raises(ValueError, match="BCUBED_INVALID_UIDS"):
+            runner.compute_bcubed_metrics(con, "c_unmatched_bad", "t_psent")
+
+        con.execute("CREATE TABLE c_unmatched_dup (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO c_unmatched_dup VALUES ('1','p1'),('999','p2'),('999','p3');")
+        with pytest.raises(ValueError, match="BCUBED_INVALID_UIDS"):
+            runner.compute_bcubed_metrics(con, "c_unmatched_dup", "t_psent")
+    finally:
+        con.close()
+
+
 def test_negative_weight_graph_metrics_outputs_hairball_density_and_detail_dedup(tmp_path: Path) -> None:
     """Verify negative-weight compute_splink_graph_metrics, hairball SQL density/weights in list_clusters/export, and get_cluster_detail edge dedup."""
     import pyarrow.parquet as pq

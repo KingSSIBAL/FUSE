@@ -795,7 +795,7 @@ describe('ReviewFocusAndHoldout accuracy dashboard holdout vs training evaluatio
     resetReviewFocusTestState();
   });
 
-  it('toggles Holdout Evaluation (Horvitz-Thompson unbiased) vs Training Pairs in AccuracyDashboard without leaking holdout pair weights', async () => {
+  it('toggles HT-weighted Holdout Evaluation vs Training Pairs in AccuracyDashboard without leaking holdout pair weights', async () => {
     const kpiModes: Array<string | null> = [];
     const curveModes: Array<string | null> = [];
     let prChartCalls = 0;
@@ -850,11 +850,17 @@ describe('ReviewFocusAndHoldout accuracy dashboard holdout vs training evaluatio
 
     const holdoutToggle = await screen.findByTestId('eval-mode-holdout-btn');
     fireEvent.click(holdoutToggle);
-    const unbiasedBadge = await screen.findByTestId('ht-unbiased-badge');
-    expect(unbiasedBadge).toBeInstanceOf(HTMLElement);
+    const htBadge = await screen.findByTestId('ht-unbiased-badge');
+    expect(htBadge).toBeInstanceOf(HTMLElement);
+    expect(htBadge.textContent).toBe('HT Weighted');
     const scoreVal = await screen.findByText('0.849');
     expect(scoreVal).toBeInstanceOf(HTMLElement);
-    expect(screen.getByTestId('ht-f1-ci95').textContent).toBe('±0.024 (95% CI)');
+    const scopeTxt = screen.getByTestId('holdout-estimator-scope').textContent ?? '';
+    expect(scopeTxt).toContain('design-unbiased');
+    expect(scopeTxt).toContain('ratio estimates');
+    expect(scopeTxt).toContain('blocker-generated eligible candidate pairs only');
+    expect(screen.getByTestId('ht-f1-ci95').textContent).toBe('±0.024 (approx. 95% CI)');
+    expect(screen.getByTestId('ht-f1-ci95').getAttribute('title')).toContain('coverage is not guaranteed to be exactly 95%');
     expect(screen.getByText('Pairwise sample (no cluster graph)')).toBeInstanceOf(HTMLElement);
     expect(screen.getByText('P: 0.880')).toBeInstanceOf(HTMLElement);
     expect(screen.getByText('R: 0.820')).toBeInstanceOf(HTMLElement);
