@@ -49,5 +49,17 @@ fi
 
 if printf '%s\n' "$STAGED" | grep -qE '^apps/desktop/src-tauri/'; then
     CARGO_BIN="$(_resolve_bin cargo.exe cargo)"
+    "$CARGO_BIN" fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
+    _stub_dist=0
+    if [ ! -d apps/desktop/dist ]; then
+        _stub_dist=1
+        mkdir -p apps/desktop/dist
+        printf '<!doctype html><title>FUSE</title>\n' > apps/desktop/dist/index.html
+        trap 'rm -rf apps/desktop/dist' EXIT INT TERM
+    fi
     "$CARGO_BIN" clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+    if [ "$_stub_dist" -eq 1 ]; then
+        rm -rf apps/desktop/dist
+        trap - EXIT INT TERM
+    fi
 fi

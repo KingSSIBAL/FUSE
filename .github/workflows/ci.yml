@@ -120,16 +120,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Install just
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
-          python-version: "3.12"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
-        with:
-          enable-cache: true
-          cache-dependency-glob: "engine/uv.lock"
+          tool: just
+          checksum: true
+          fallback: none
 
       - name: Set up pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -141,14 +137,11 @@ jobs:
           cache: "pnpm"
           cache-dependency-path: "pnpm-lock.yaml"
 
-      - name: Install Python dependencies
-        run: uv sync --directory engine --frozen
-
       - name: Install Node.js dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Run UI lint, typecheck, coverage, build, and bundle budget
-        run: uv run --frozen --directory engine just --justfile ../Justfile ui
+        run: just ui
 
   verify-rust:
     name: Verify Rust & Coverage (Windows x64)
@@ -165,17 +158,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
-        with:
-          enable-cache: true
-          cache-dependency-glob: "engine/uv.lock"
-
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
         with:
@@ -190,15 +172,12 @@ jobs:
       - name: Install Cargo QA tools
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
-          tool: cargo-deny, cargo-machete, cargo-llvm-cov
+          tool: just, cargo-deny, cargo-machete, cargo-llvm-cov
           checksum: true
           fallback: none
 
-      - name: Install Python dependencies
-        run: uv sync --directory engine --frozen
-
       - name: Run Rust static checks (fmt, deny, machete, clippy)
-        run: uv run --frozen --directory engine just --justfile ../Justfile rust-fast
+        run: just rust-fast
 
       - name: Run Rust tests and line coverage gate (single pass)
         run: |

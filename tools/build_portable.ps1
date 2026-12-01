@@ -185,21 +185,7 @@ if ($LASTEXITCODE -ne 0) { throw "generate_sbom.py failed" }
 $StagePkg = "$PythonTargetDir\Lib\site-packages\fused_engine"
 $SrcPkg = (Resolve-Path (Join-Path $ProjectRoot "engine\src\fused_engine")).Path
 if (Test-Path $StagePkg) { Remove-Item -Recurse -Force $StagePkg }
-New-Item -ItemType Directory -Path $StagePkg -Force | Out-Null
-Get-ChildItem -Path $SrcPkg -Recurse -Force | ForEach-Object {
-    $Rel = $_.FullName.Substring($SrcPkg.Length).TrimStart('\', '/')
-    if ($Rel -match '(^|[\\/])__pycache__([\\/]|$)' -or (-not $_.PSIsContainer -and $_.Extension -in @('.pyc', '.pyo'))) {
-        return
-    }
-    $Dest = Join-Path $StagePkg $Rel
-    if ($_.PSIsContainer) {
-        New-Item -ItemType Directory -Path $Dest -Force | Out-Null
-    } else {
-        $DestParent = Split-Path -Parent $Dest
-        if (-not (Test-Path $DestParent)) { New-Item -ItemType Directory -Path $DestParent -Force | Out-Null }
-        Copy-Item -Path $_.FullName -Destination $Dest -Force
-    }
-}
+Copy-Item -LiteralPath $SrcPkg -Destination $StagePkg -Recurse -Force
 Get-ChildItem -Path "$PythonTargetDir\Lib\site-packages" -Directory -Recurse -Filter "__pycache__" -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 Get-ChildItem -Path "$PythonTargetDir\Lib\site-packages" -Recurse -Include "*.pyc", "*.pyo" -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 $CompilerPy = if (Test-Path $EmbedPy) { $EmbedPy } else { $VenvPy }
@@ -614,11 +600,12 @@ stage_dir = pathlib.Path(sys.argv[1]).resolve()
 zip_path = pathlib.Path(sys.argv[2]).resolve()
 project_root = pathlib.Path(sys.argv[3]).resolve()
 sde = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
-if sde.isdigit():
+if sde.isascii() and sde.isdigit():
     epoch = int(sde)
 else:
     proc = subprocess.run(["git", "-C", str(project_root), "log", "-1", "--format=%ct"], capture_output=True, text=True, check=False)
-    epoch = int(proc.stdout.strip()) if proc.returncode == 0 and proc.stdout.strip().isdigit() else int(time.time())
+    ts = proc.stdout.strip()
+    epoch = int(ts) if proc.returncode == 0 and ts.isascii() and ts.isdigit() else int(time.time())
 dt = time.gmtime(max(epoch, 315532800))[:6]
 files = sorted((p for p in stage_dir.rglob("*") if p.is_file()), key=lambda p: p.relative_to(stage_dir).as_posix())
 with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
