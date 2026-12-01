@@ -14,7 +14,8 @@ import {
 import { renderWithMantine, renderWithProviders } from '@/test/utils';
 import { useUIStore } from '@/state/useUIStore';
 import { SltIframeBridge, SltPostMessageSchema } from './SltIframeBridge';
-import { HoldoutRoundBanner, HoldoutSampleButton, RoundSummaryCard } from './ReviewRoundControls';
+import { HoldoutRoundBanner, HoldoutSampleButton } from './HoldoutAndBridgeControls';
+import { RoundSummaryCard } from './ReviewRoundControls';
 import { validateLabelPayload, type ValidatedLabelEntry } from './labelValidator';
 
 const VALID_NONCE = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';

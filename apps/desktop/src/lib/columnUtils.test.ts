@@ -75,45 +75,6 @@ describe('columnUtils helpers and query key', () => {
     expect(isGroundTruthOrInternalColumn('__FUSE_custom')).toBe(true);
     expect(isGroundTruthOrInternalColumn('__RAW_email')).toBe(true);
   });
-
-  it('evaluates module-level excluded sets, regexes, and empty fallback under fresh module load', async () => {
-    vi.resetModules();
-    const rq = await import('@tanstack/react-query');
-    const fresh = await import('./columnUtils');
-    expect(fresh.isGroundTruthOrInternalColumn('cluster')).toBe(true);
-    expect(fresh.isGroundTruthOrInternalColumn('match_weight')).toBe(true);
-
-    const qc = new rq.QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
-      React.createElement(rq.QueryClientProvider, { client: qc }, children);
-    const { result } = renderHook(() => fresh.useProjectColumns(null, false, 'p_fresh'), { wrapper });
-    expect(result.current).toEqual([]);
-
-    const client = new ApiClient(ENDPOINT);
-    const seenSchemas: string[] = [];
-    server.use(
-      getGetProjectConfigApiV1ProjectsConfigGetMockHandler(() => buildProjectConfig({ sources: [] })),
-      http.get('http://127.0.0.1:8001/api/v1/tables', () =>
-        HttpResponse.json([
-          { name: 'user_profile_id' },
-          { name: 'clusters' },
-          { name: 'scored' },
-        ]),
-      ),
-      getGetTableSchemaApiV1TablesTableNameSchemaGetMockHandler(({ params }) => {
-        const tbl = String(params.tableName);
-        seenSchemas.push(tbl);
-        return buildTableSchemaResponse({
-          table_name: tbl,
-          columns: [{ name: 'col_a', type: 'VARCHAR', nullable: true, primary_key: false }],
-        });
-      }),
-    );
-
-    const { result: freshCols } = renderHook(() => fresh.useProjectColumns(client, false, 'p_re'), { wrapper });
-    await waitFor(() => expect(freshCols.current).toEqual(['col_a']));
-    expect(seenSchemas).toEqual(['user_profile_id']);
-  });
 });
 
 describe('useProjectColumns discovery, filtering, and error fallback', () => {

@@ -16,8 +16,6 @@ import { DiagnosticsChartsCard } from '@/features/matching/TrainingOptionsPanel'
 import { TrainingPanel } from './matching/TrainingPanel';
 import { PredictClusterSlider } from './matching/PredictClusterSlider';
 
-export { PredictClusterSlider, TrainingPanel };
-
 export function MatchingView(): React.JSX.Element {
   const matchingSubStep = useUIStore((s) => s.activeSubStep.matching);
   const setActiveSubStep = useUIStore((s) => s.setActiveSubStep);

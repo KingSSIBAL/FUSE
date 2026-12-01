@@ -10,7 +10,9 @@ import { useUIStore, type ProjectMetadata } from '@/state/useUIStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
 import { showToast } from '@/lib/toast';
-import { ColumnMappingEditor, IngestView, ProfileView, buildLoadedPairs } from './IngestView';
+import { IngestView } from './IngestView';
+import { ColumnMappingEditor, buildLoadedPairs } from './ingest/ColumnMappingEditor';
+import { ProfileView } from './ingest/ProfileView';
 
 const seedProj = (id: string, overrides: Partial<ProjectMetadata> = {}) => {
   useUIStore.getState().setSelectedProject(id, {
@@ -1530,6 +1532,7 @@ describe('ProfileView semantic type stale updates on 200 PUT', () => {
     expect(useUIStore.getState().stageStatuses.matching).toEqual({
       status: 'stale',
       reason: 'Semantic type updated for email',
+      origin: 'ingest',
     });
     expect(okSpy).toHaveBeenCalledWith('Updated semantic type for "email" to phone.');
 

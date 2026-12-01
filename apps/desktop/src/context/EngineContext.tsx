@@ -99,33 +99,56 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
   useEffect(() => { void connect(); }, [connect]);
   useEffect(() => {
     if (!isTauriMode) return;
-    let cancelled = false, unlisten: (() => void) | undefined;
-    void import('@tauri-apps/api/event').then(({ listen }) => listen<RawEndpointIPC>('engine-restarted', (ev) => {
-      if (cancelled || !mountedRef.current) return;
-      const seq = ++restartSeqRef.current;
-      const next = toEndpoint(ev.payload);
-      useJobStore.getState().handleJobEvent({ event_type: 'engine.restarted', message: 'Engine sidecar restarted after unexpected termination' });
-      useJobProgressStore.getState().resetProgress();
-      void (async () => {
-        const path = useUIStore.getState().projectMetadata?.path;
-        if (path) {
-          try { await new ApiClient(next).post('/api/v1/projects/open', { path }); }
-          catch {
-            if (cancelled || !mountedRef.current || seq !== restartSeqRef.current) return;
-            useUIStore.getState().resetUIStore();
-            useReviewStore.getState().resetReviewStore();
-          }
-        }
-        if (!cancelled && mountedRef.current && seq === restartSeqRef.current) {
-          restartedRef.current = true;
-          setEndpoint(next);
-          setError(null);
-          setStatus('online');
-          setRestartCounter((n) => n + 1);
-        }
-      })();
-    })).then((fn) => { if (cancelled) fn(); else unlisten = fn; }).catch(() => {});
-    return () => { cancelled = true; unlisten?.(); };
+    let cancelled = false;
+    const unlisteners: Array<() => void> = [];
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        Promise.all([
+          listen<RawEndpointIPC>('engine-restarted', (ev) => {
+            if (cancelled || !mountedRef.current) return;
+            const seq = ++restartSeqRef.current;
+            const next = toEndpoint(ev.payload);
+            useJobStore.getState().handleJobEvent({ event_type: 'engine.restarted', message: 'Engine sidecar restarted after unexpected termination' });
+            useJobProgressStore.getState().resetProgress();
+            void (async () => {
+              const path = useUIStore.getState().projectMetadata?.path;
+              if (path) {
+                try { await new ApiClient(next).post('/api/v1/projects/open', { path }); }
+                catch {
+                  if (cancelled || !mountedRef.current || seq !== restartSeqRef.current) return;
+                  useUIStore.getState().resetUIStore();
+                  useReviewStore.getState().resetReviewStore();
+                }
+              }
+              if (!cancelled && mountedRef.current && seq === restartSeqRef.current) {
+                restartedRef.current = true;
+                setEndpoint(next);
+                setError(null);
+                setStatus('online');
+                setRestartCounter((n) => n + 1);
+              }
+            })();
+          }),
+          listen<number>('engine-watchdog-tripped', (ev) => {
+            if (cancelled || !mountedRef.current) return;
+            restartSeqRef.current += 1;
+            const attempts = typeof ev.payload === 'number' && Number.isFinite(ev.payload) ? ev.payload : 5;
+            useJobProgressStore.getState().resetProgress();
+            setEndpoint(null);
+            setError(new Error(`Engine sidecar stopped responding after ${String(attempts)} restart attempts. Click Retry Connection to restart.`));
+            setStatus('error');
+          }),
+        ]),
+      )
+      .then((fns) => {
+        if (cancelled) fns.forEach((fn) => fn());
+        else unlisteners.push(...fns);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisteners.forEach((fn) => fn());
+    };
   }, [isTauriMode]);
 
   const client = useMemo(() => (status === 'online' && endpoint ? new ApiClient(endpoint) : null), [status, endpoint]);

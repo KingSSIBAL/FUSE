@@ -10,7 +10,9 @@ import { useJobStore } from '@/state/useJobStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { registerStaleHandler } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
-import { MatchingView, PredictClusterSlider, TrainingPanel } from './MatchingView';
+import { MatchingView } from './MatchingView';
+import { PredictClusterSlider } from './matching/PredictClusterSlider';
+import { TrainingPanel } from './matching/TrainingPanel';
 
 const resetPanelEnv = () => {
   useUIStore.getState().resetUIStore();

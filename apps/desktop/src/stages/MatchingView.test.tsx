@@ -18,6 +18,8 @@ import {
 import { registerStaleHandler } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
 import { MatchingView } from './MatchingView';
+import { PredictClusterSlider } from './matching/PredictClusterSlider';
+import { TrainingPanel } from './matching/TrainingPanel';
 
 const resetMatchingStore = () => {
   useUIStore.getState().resetUIStore();
@@ -827,7 +829,6 @@ describe('PredictClusterSlider threshold sync and cache invalidation', () => {
       ),
     );
 
-    const { PredictClusterSlider } = await import('./MatchingView');
     const { queryClient } = renderWithProviders(
       <PredictClusterSlider onRunPredict={onRunPredict} />,
     );
@@ -1070,7 +1071,6 @@ describe('PredictClusterSlider and TrainingPanel project switch isolation', () =
       }),
     );
 
-    const { PredictClusterSlider, TrainingPanel } = await import('./MatchingView');
     const onRun = vi.fn();
     renderWithProviders(
       <>
@@ -1440,7 +1440,6 @@ describe('PredictClusterSlider touchedRef threshold mid-predict updates', () => 
       ),
     );
 
-    const { PredictClusterSlider } = await import('./MatchingView');
     renderWithProviders(<PredictClusterSlider onRunPredict={onRunPredict} />);
     expect(await screen.findByText('10 pairs')).toBeInstanceOf(HTMLElement);
 
@@ -1573,7 +1572,6 @@ describe('TrainingPanel and PredictClusterSlider double-submit in flight', () =>
       ),
     );
 
-    const { PredictClusterSlider, TrainingPanel } = await import('./MatchingView');
     renderWithProviders(
       <>
         <TrainingPanel isActive onModelApplied={vi.fn()} />
@@ -1661,7 +1659,6 @@ describe('TrainingPanel models and rollback ABA race handling', () => {
       ),
     );
 
-    const { PredictClusterSlider, TrainingPanel } = await import('./MatchingView');
     const { rerender } = renderWithProviders(
       <>
         <TrainingPanel isActive onModelApplied={onApplied} />
@@ -1761,7 +1758,6 @@ describe('TrainingPanel training and predict ABA race handling', () => {
       http.get('*/api/v1/jobs/:id', () => HttpResponse.json({ status: 'done' })),
     );
 
-    const { PredictClusterSlider, TrainingPanel } = await import('./MatchingView');
     renderWithProviders(
       <>
         <TrainingPanel isActive onModelApplied={vi.fn()} />

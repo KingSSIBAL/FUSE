@@ -5,20 +5,36 @@ import { useQueryClient } from '@tanstack/react-query';
 import { waitForJob } from '@/api/client';
 import type { ModelVersionSummary as ApiModelVersionSummary } from '@/api/generated/model';
 import { useEngine } from '@/context/EngineContext';
-import { clampSeed, useUIStore } from '@/state/useUIStore';
+import { clampSeed, invalidateMatchingCaches, useUIStore } from '@/state/useUIStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { markDownstreamStale } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
 import { TrainingOptionsPanel, type TrainingOptions } from '@/features/matching/TrainingOptionsPanel';
-import {
-  buildTrainingRequestPayload,
-  clearManualThreshold,
-  DEFAULT_TRAINING_OPTIONS,
-  hasManualThresholdOverride,
-  invalidateMatchingCaches,
-  type ModelVersionSummary,
-  roundThreshold,
-} from './matchingConstants';
+
+interface ModelVersionSummary { version: number; trainingMode: string; f1Estimate?: number | undefined; isApplied: boolean; }
+
+const DEFAULT_TRAINING_OPTIONS: TrainingOptions = {
+  kind: 'em', maxIterations: 25, recordSampleProportion: null, maxPairs: null, emConvergence: null,
+  fixUProbabilities: true, estimateWithoutTermFrequencies: true, materializeTfTables: true, trainingRule: '', deterministicMatchingRules: '',
+};
+
+const roundThreshold = (v: number): number => Math.max(-60, Math.min(60, Number(v.toFixed(1)))) || 0;
+
+function buildTrainingRequestPayload(seed: number, options: TrainingOptions): Record<string, unknown> {
+  const trainingRule = options.trainingRule.trim();
+  const detRules = options.deterministicMatchingRules.split(/\r?\n/).map((r) => r.trim()).filter(Boolean);
+  return {
+    kind: options.kind, seed, max_iterations: options.maxIterations,
+    fix_u_probabilities: options.fixUProbabilities,
+    estimate_without_term_frequencies: options.estimateWithoutTermFrequencies,
+    materialize_tf_tables: options.materializeTfTables,
+    ...(options.recordSampleProportion !== null ? { record_sample_proportion: options.recordSampleProportion } : {}),
+    ...(options.maxPairs !== null ? { max_pairs: options.maxPairs } : {}),
+    ...(options.emConvergence !== null ? { em_convergence: options.emConvergence } : {}),
+    ...(trainingRule ? { training_rule: trainingRule } : {}),
+    ...(detRules.length > 0 ? { deterministic_matching_rules: detRules } : {}),
+  };
+}
 
 export interface TrainingPanelProps {
   isActive?: boolean | undefined;
@@ -127,10 +143,10 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
         setModels(mapped);
         const active = mapped.find((m) => m.isApplied);
         const curMetaTw = useUIStore.getState().projectMetadata?.decisionThreshold;
-        if (active && (syncThreshold || (!hasManualThresholdOverride() && curMetaTw === undefined))) {
+        if (active && (syncThreshold || (useUIStore.getState().manualThresholdProject === null && curMetaTw === undefined))) {
           const resolvedTw = activeTw ?? (typeof curMetaTw === 'number' && Number.isFinite(curMetaTw) ? roundThreshold(curMetaTw) : 2.4);
           useUIStore.getState().updateProjectMetadata({ decisionThreshold: resolvedTw });
-          if (syncThreshold) clearManualThreshold();
+          if (syncThreshold) useUIStore.getState().setManualThresholdProject(null);
         }
         if (active) onAppliedRef.current?.(active.version);
       })
@@ -158,7 +174,7 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
       await waitForJob(client, res.job_id, () => isStale() || jobIdRef.current !== res.job_id);
       if (isStale() || jobIdRef.current !== res.job_id) return;
       jobIdRef.current = null; runningRef.current = false; setIsTraining(false);
-      clearManualThreshold();
+      useUIStore.getState().setManualThresholdProject(null);
       markDownstreamStale('train', 'Model retrained');
       useUIStore.getState().updateProjectMetadata({ hasModel: true });
       invalidateMatchingCaches(queryClient);
@@ -191,7 +207,7 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
       const curTw = useUIStore.getState().projectMetadata?.decisionThreshold;
       const nextTw = typeof res?.threshold_weight === 'number' && Number.isFinite(res.threshold_weight) ? roundThreshold(res.threshold_weight) : (typeof curTw === 'number' && Number.isFinite(curTw) ? roundThreshold(curTw) : 2.4);
       useUIStore.getState().updateProjectMetadata({ hasModel: true, activeModelVersion: ver, isModelApplied: true, decisionThreshold: nextTw });
-      clearManualThreshold();
+      useUIStore.getState().setManualThresholdProject(null);
       setModels((prev) => prev.map((m) => ({ ...m, isApplied: m.version === ver })));
       markDownstreamStale('train', `Model version v${ver} applied`);
       invalidateMatchingCaches(queryClient);
@@ -217,7 +233,7 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
       if (typeof res?.threshold_weight === 'number' && Number.isFinite(res.threshold_weight)) {
         useUIStore.getState().updateProjectMetadata({ decisionThreshold: roundThreshold(res.threshold_weight) });
       }
-      clearManualThreshold();
+      useUIStore.getState().setManualThresholdProject(null);
       setModels((prev) => prev.map((m) => ({ ...m, isApplied: m.version === ver })));
       markDownstreamStale('train', `Model rolled back to version v${ver}`);
       invalidateMatchingCaches(queryClient);

@@ -350,8 +350,19 @@ describe('useUIStore: staleness propagation, project scoping & next-step guidanc
     markDownstreamStale('blocking', 'Blocking rules modified');
     const afterBlocking = useUIStore.getState().stageStatuses;
     expect(afterBlocking.matching.status).toBe('stale');
+    expect(afterBlocking.matching.origin).toBe('blocking');
     expect(afterBlocking.review.status).toBe('stale');
     expect(afterBlocking.outputs.status).toBe('stale');
+
+    useUIStore.getState().setManualThresholdProject('proj_1');
+    expect(useUIStore.getState().manualThresholdProject).toBe('proj_1');
+    useUIStore.getState().updateProjectMetadata({ activeModelVersion: 2 });
+    expect(useUIStore.getState().manualThresholdProject).toBeNull();
+    useUIStore.getState().setManualThresholdProject('proj_1');
+    useUIStore.getState().updateProjectMetadata({ isModelApplied: false });
+    expect(useUIStore.getState().manualThresholdProject).toBe('proj_1');
+    useUIStore.getState().updateProjectMetadata({ isModelApplied: true });
+    expect(useUIStore.getState().manualThresholdProject).toBeNull();
 
     useUIStore.getState().setStageStatus('matching', 'done');
     useUIStore.getState().setStageStatus('review', 'done');
