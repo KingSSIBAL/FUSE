@@ -28,6 +28,9 @@ const isStrykerSandbox =
   process.argv.some((arg) => arg.toLowerCase().includes('stryker')) ||
   Boolean(process.env['STRYKER_MUTATOR_RUNNER']);
 
+const parsedPort = Number(process.env.VITE_PORT);
+const devPort = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 5173;
+
 export default defineConfig({
   plugins: [react()],
   resolve: {
@@ -39,7 +42,11 @@ export default defineConfig({
     dedupe: ['react', 'react-dom'],
   },
   clearScreen: false,
-  server: { host: '127.0.0.1', port: 5173, strictPort: true },
+  server: {
+    host: '127.0.0.1',
+    port: devPort,
+    strictPort: process.env.VITE_STRICT_PORT === '1',
+  },
   envPrefix: ['VITE_', 'TAURI_'],
   build: {
     target: 'chrome105',

@@ -32,7 +32,7 @@ pytestmark = pytest.mark.contract
 _FUZZ_TOKEN = "contract-fuzz-secret-token"
 _AUTH_HEADERS: dict[str, str] = {"Authorization": f"Bearer {_FUZZ_TOKEN}"}
 _JAIL_COUNTER = itertools.count(1)
-_BUNDLED_PRESET_IDS: tuple[str, ...] = ("fake_1000", "febrl3", "febrl4", "historical_50k", "transactions_origin_destination")
+_BUNDLED_PRESET_IDS: tuple[str, ...] = ("fake_1000", "febrl3", "febrl3_link_and_dedupe", "febrl4", "historical_50k", "transactions_origin_destination")
 _HTTP_METHODS: frozenset[str] = frozenset({"get", "post", "put", "delete", "patch", "options", "head"})
 _SANDBOX_STATE: dict[str, Path] = {}
 

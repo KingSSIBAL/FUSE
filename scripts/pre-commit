@@ -2,4 +2,52 @@
 set -e
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 cd "$REPO_ROOT"
-exec uv run --frozen --directory engine just --justfile "$REPO_ROOT/Justfile" hook-fast
+
+_add_path_dir() {
+    [ -n "$1" ] || return 0
+    _dir="$1"
+    if command -v cygpath >/dev/null 2>&1; then
+        _dir="$(cygpath -u "$_dir" 2>/dev/null || printf '%s' "$_dir")"
+    fi
+    [ -d "$_dir" ] || return 0
+    case ":$PATH:" in
+        *":$_dir:"*) ;;
+        *) PATH="$_dir:$PATH" ;;
+    esac
+}
+
+_add_path_dir "$HOME/.local/bin"
+_add_path_dir "$HOME/.cargo/bin"
+[ -n "${LOCALAPPDATA:-}" ] && _add_path_dir "$LOCALAPPDATA/pnpm"
+[ -n "${APPDATA:-}" ] && _add_path_dir "$APPDATA/npm"
+export PATH
+
+_resolve_bin() {
+    for _cand in "$@"; do
+        if _found="$(command -v "$_cand" 2>/dev/null)"; then
+            printf '%s\n' "$_found"
+            return 0
+        fi
+    done
+    printf '%s\n' "$1"
+}
+
+STAGED="$(git diff --cached --name-only)"
+[ -z "$STAGED" ] && exit 0
+
+if printf '%s\n' "$STAGED" | grep -qE '^(engine|tools)/'; then
+    UV_BIN="$(_resolve_bin uv.exe uv)"
+    "$UV_BIN" run --frozen --directory engine ruff check . ../tools
+    "$UV_BIN" run --frozen --directory engine ruff format --check . ../tools
+fi
+
+if printf '%s\n' "$STAGED" | grep -v '^apps/desktop/src-tauri/' | grep -qE '^(apps/desktop/|package\.json$|pnpm-lock\.yaml$)'; then
+    PNPM_BIN="$(_resolve_bin pnpm.cmd pnpm.exe pnpm)"
+    "$PNPM_BIN" --dir apps/desktop typecheck
+    "$PNPM_BIN" --dir apps/desktop lint
+fi
+
+if printf '%s\n' "$STAGED" | grep -qE '^apps/desktop/src-tauri/'; then
+    CARGO_BIN="$(_resolve_bin cargo.exe cargo)"
+    "$CARGO_BIN" clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+fi
