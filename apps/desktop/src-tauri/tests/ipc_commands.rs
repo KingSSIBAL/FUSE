@@ -375,14 +375,7 @@ fn test_ipc_export_diagnostics_bundle_valid_zip_and_invalid_paths() -> TestResul
             "Diagnostics bundle .zip must exist on disk"
         );
 
-        let py_check = "import json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps({n:z.read(n).decode('utf-8','replace') for n in z.namelist()}))";
-        let out = Command::new(&real_py)
-            .args(["-c", py_check, &valid_zip.to_string_lossy()])
-            .env("PYTHONUTF8", "1")
-            .output()?;
-        assert!(out.status.success());
-        let entries: std::collections::BTreeMap<String, String> =
-            serde_json::from_slice(&out.stdout)?;
+        let entries = read_zip_entries_with_py(&real_py, &valid_zip)?;
         assert!(entries.contains_key("manifest.json"));
         let panic_entry = entries
             .get("rust_panic.log")
@@ -488,7 +481,11 @@ fn test_supervisor_timeout_malformed_handshake_and_webview2_env() -> TestResult 
             }
         }
 
-        // Verify native diagnostics bundle surfaces timeout errors cleanly without writing a file.
+        // Verify native diagnostics bundle degrades gracefully to an offline .zip on snapshot timeout.
+        fs::write(
+            logs_dir.join("rust_panic.log"),
+            "panic at C:\\Users\\TimeoutCanary\\lib.rs\n",
+        )?;
         let zero_ep = EngineEndpoint {
             port: 9,
             token: "tok".to_string(),
@@ -496,18 +493,24 @@ fn test_supervisor_timeout_malformed_handshake_and_webview2_env() -> TestResult 
             base_url: "http://127.0.0.1:9/api/v1".to_string(),
             version: "0.1.0".to_string(),
         };
-        match build_diagnostics_bundle_with_timeout(
-            &dir.join("valid_name.zip"),
-            &logs_dir,
-            Some(&zero_ep),
-            Duration::ZERO,
-        ) {
-            Err(SupervisorError::DiagnosticsSubprocess(msg)) => {
-                assert!(msg.contains("timed out"));
-            }
-            other => {
-                return Err(format!("Expected DiagnosticsSubprocess timeout, got {other:?}").into())
-            }
+        let timed_out_zip = dir.join("valid_name.zip");
+        assert_eq!(
+            build_diagnostics_bundle_with_timeout(
+                &timed_out_zip,
+                &logs_dir,
+                Some(&zero_ep),
+                Duration::ZERO,
+            )?,
+            timed_out_zip
+        );
+        assert!(timed_out_zip.is_file());
+        if let Some(real_py) = require_python_interpreter()? {
+            let entries = read_zip_entries_with_py(&real_py, &timed_out_zip)?;
+            let mf: serde_json::Value = serde_json::from_str(&entries["manifest.json"])?;
+            assert_eq!(mf["engine_reachable"], serde_json::Value::Bool(false));
+            assert_eq!(mf["engine_error"], "timed out");
+            assert!(!entries.contains_key("engine_diagnostics_snapshot.json"));
+            assert!(!entries["rust_panic.log"].contains("TimeoutCanary"));
         }
         Ok(())
     })();

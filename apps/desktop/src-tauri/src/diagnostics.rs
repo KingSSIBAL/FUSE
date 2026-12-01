@@ -5,20 +5,22 @@
 #![deny(clippy::unwrap_used)]
 
 use crate::format_utc_now;
-use crate::supervisor::{EngineEndpoint, SupervisorError};
+use crate::supervisor::{loopback_agent, EngineEndpoint, SupervisorError};
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use regex::Regex;
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 /// Maximum trailing bytes read per log file when assembling a diagnostics bundle.
 pub const ENGINE_LOG_TAIL_BYTES: usize = 256 * 1024;
 
+const MAX_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(3);
 const REDACTED_TOKEN: &str = "[REDACTED_TOKEN]";
 const REDACTED_WIN_PATH: &str = r"C:\Users\<REDACTED_USER>";
 const REDACTED_WIN_PATH_ESC: &str = r"C:\\Users\\<REDACTED_USER>";
@@ -36,61 +38,42 @@ const JSON_LOG_ALLOWLIST: &[&str] = &[
     "exception",
 ];
 
-fn compile_regex(pattern: &str) -> Regex {
-    Regex::new(pattern).expect("static diagnostics regex must be valid")
-}
+static FUSED_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)fused_token\s*[:=]\s*(?:\\"(?:[^"\\\r\n]|\\[^"\r\n])*(?:\\")?|"[^"\r\n]*"?|'[^'\r\n]*'?|[^\s"',;)\]}\\]*)"#,
+    )
+    .expect("valid FUSED_TOKEN_RE")
+});
+static BEARER_LITERAL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bbearer +token\b").expect("valid BEARER_LITERAL_RE"));
+static BEARER_ANY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/=]+").expect("valid BEARER_ANY_RE")
+});
+static EMAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").expect("valid EMAIL_RE")
+});
+static SSN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:SSN[-_ ]?)?\d{3}-\d{2}-\d{4}\b").expect("valid SSN_RE"));
+static WIN_USERS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)[a-z]:(?P<sep>\\\\users\\\\|[\\/]users[\\/])(?P<first>(?:<REDACTED_USER>)?[^\\/"'\t\r\n,;)\]}>: ]+|<REDACTED_USER>)(?P<extra>(?: [^\\/"'\t\r\n,;)\]}>: ]+){1,4})?"#,
+    )
+    .expect("valid WIN_USERS_RE")
+});
 
-fn fused_token_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        compile_regex(
-            r#"(?i)fused_token\s*[:=]\s*(?:\\"(?:[^"\\\r\n]|\\[^"\r\n])*(?:\\")?|"[^"\r\n]*"?|'[^'\r\n]*'?|[^\s"',;)\]}\\]*)"#,
-        )
+fn is_path_boundary_byte(byte: Option<u8>) -> bool {
+    byte.is_none_or(|b| {
+        b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'\\' | b'/' | b'"' | b'\'' | b',' | b':' | b';' | b')' | b']' | b'}' | b'>'
+            )
     })
 }
 
-fn bearer_hex_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| compile_regex(r"(?i)\bbearer +[0-9a-f]+\b"))
-}
-
-fn bearer_literal_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| compile_regex(r"(?i)\bbearer +token\b"))
-}
-
-fn bearer_any_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| compile_regex(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/=]+"))
-}
-
-fn email_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| compile_regex(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"))
-}
-
-fn ssn_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| compile_regex(r"(?i)\b(?:SSN[-_ ]?)?\d{3}-\d{2}-\d{4}\b"))
-}
-
-fn is_path_boundary_byte(byte: Option<u8>) -> bool {
-    match byte {
-        None => true,
-        Some(b) => {
-            b.is_ascii_whitespace()
-                || matches!(
-                    b,
-                    b'\\' | b'/' | b'"' | b'\'' | b',' | b':' | b';' | b')' | b']' | b'}' | b'>'
-                )
-        }
-    }
-}
-
 fn is_win_delim_byte(byte: Option<u8>) -> bool {
-    match byte {
-        None => true,
-        Some(b) => matches!(
+    byte.is_none_or(|b| {
+        matches!(
             b,
             b'\\'
                 | b'/'
@@ -106,12 +89,8 @@ fn is_win_delim_byte(byte: Option<u8>) -> bool {
                 | b'}'
                 | b'>'
                 | b':'
-        ),
-    }
-}
-
-fn is_win_user_char(byte: u8) -> bool {
-    byte != b' ' && !is_win_delim_byte(Some(byte))
+        )
+    })
 }
 
 fn is_word_byte(byte: Option<u8>) -> bool {
@@ -145,13 +124,40 @@ fn replace_ci_at_path_boundary(input: &str, needle: &str, replacement: &str) -> 
     out
 }
 
-fn replace_user_env_segment(input: &str, username: &str) -> String {
-    let Ok(re) = Regex::new(&format!(
-        r"(?i)(Users|home)([\\/]+){}",
-        regex::escape(username)
-    )) else {
-        return input.to_string();
-    };
+fn scrub_windows_users_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut last = 0;
+    let mut pos = 0;
+    while let Some(caps) = WIN_USERS_RE.captures_at(input, pos) {
+        let (Some(full), Some(sep), Some(first)) =
+            (caps.get(0), caps.name("sep"), caps.name("first"))
+        else {
+            break;
+        };
+        let next_is_drive = bytes.get(full.end()) == Some(&b':')
+            && matches!(bytes.get(full.end() + 1), Some(b'\\' | b'/'));
+        let use_extra = caps.name("extra").is_some()
+            && first.as_str() != "<REDACTED_USER>"
+            && !next_is_drive
+            && is_win_delim_byte(bytes.get(full.end()).copied());
+        let end = if use_extra { full.end() } else { first.end() };
+        out.push_str(&input[last..full.start()]);
+        if !use_extra && first.as_str() == "<REDACTED_USER>" {
+            out.push_str(&input[full.start()..end]);
+        } else if sep.as_str().starts_with(r"\\") {
+            out.push_str(REDACTED_WIN_PATH_ESC);
+        } else {
+            out.push_str(REDACTED_WIN_PATH);
+        }
+        last = end;
+        pos = end;
+    }
+    out.push_str(&input[last..]);
+    out
+}
+
+fn replace_user_env_regex(input: &str, re: &Regex) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut last = 0;
@@ -173,107 +179,163 @@ fn replace_user_env_segment(input: &str, username: &str) -> String {
     out
 }
 
-fn scan_win_username_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
-    const TAG: &[u8] = b"<REDACTED_USER>";
-    let rest = bytes.get(start..)?;
-    if rest.starts_with(TAG) {
-        let after_tag = start + TAG.len();
-        if is_win_delim_byte(bytes.get(after_tag).copied()) {
-            return Some((after_tag, true));
-        }
-        let mut end = after_tag;
-        while end < bytes.len() && is_win_user_char(bytes[end]) {
-            end += 1;
-        }
-        return Some((scan_multiword_end(bytes, start, end), false));
-    }
-    let mut first_end = start;
-    while first_end < bytes.len() && is_win_user_char(bytes[first_end]) {
-        first_end += 1;
-    }
-    if first_end == start {
-        return None;
-    }
-    Some((scan_multiword_end(bytes, start, first_end), false))
+struct ScrubContext {
+    tokens: Vec<String>,
+    userprofile_variants: Vec<(String, &'static str)>,
+    home_variants: Vec<String>,
+    user_res: Vec<Regex>,
 }
 
-fn scan_multiword_end(bytes: &[u8], _start: usize, first_end: usize) -> usize {
-    if is_win_delim_byte(bytes.get(first_end).copied()) {
-        return first_end;
-    }
-    let mut cur = first_end;
-    for _ in 0..4 {
-        if bytes.get(cur) != Some(&b' ') {
-            break;
-        }
-        let word_start = cur + 1;
-        let mut word_end = word_start;
-        while word_end < bytes.len() && is_win_user_char(bytes[word_end]) {
-            word_end += 1;
-        }
-        if word_end == word_start {
-            break;
-        }
-        cur = word_end;
-        if is_win_delim_byte(bytes.get(cur).copied()) {
-            return cur;
-        }
-    }
-    first_end
-}
-
-fn match_users_prefix(bytes: &[u8], idx: usize, escaped: bool) -> Option<usize> {
-    if !bytes.get(idx)?.is_ascii_alphabetic() || bytes.get(idx + 1) != Some(&b':') {
-        return None;
-    }
-    if escaped {
-        if bytes.get(idx + 2..idx + 4) != Some(b"\\\\") {
-            return None;
-        }
-        if !bytes.get(idx + 4..idx + 9)?.eq_ignore_ascii_case(b"users") {
-            return None;
-        }
-        if bytes.get(idx + 9..idx + 11) != Some(b"\\\\") {
-            return None;
-        }
-        Some(idx + 11)
-    } else {
-        if !matches!(bytes.get(idx + 2), Some(b'\\' | b'/')) {
-            return None;
-        }
-        if !bytes.get(idx + 3..idx + 8)?.eq_ignore_ascii_case(b"users") {
-            return None;
-        }
-        if !matches!(bytes.get(idx + 8), Some(b'\\' | b'/')) {
-            return None;
-        }
-        Some(idx + 9)
-    }
-}
-
-fn scrub_windows_users_paths(input: &str, escaped: bool, replacement: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut last = 0;
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if let Some(user_start) = match_users_prefix(bytes, idx, escaped) {
-            if let Some((end, already_redacted)) = scan_win_username_end(bytes, user_start) {
-                out.push_str(&input[last..idx]);
-                if already_redacted {
-                    out.push_str(&input[idx..end]);
-                } else {
-                    out.push_str(replacement);
-                }
-                idx = end;
-                last = end;
-                continue;
+impl ScrubContext {
+    fn from_env(token: Option<&str>) -> Self {
+        let mut tokens = Vec::new();
+        for tok in token
+            .into_iter()
+            .map(str::to_owned)
+            .chain(std::env::var("FUSED_TOKEN").ok())
+        {
+            if !tok.is_empty() && !tokens.contains(&tok) {
+                tokens.push(tok);
             }
         }
-        idx += 1;
+
+        let mut seen_paths = HashSet::new();
+        let mut userprofile_variants = Vec::new();
+        if let Ok(raw_up) = std::env::var("USERPROFILE") {
+            let up = raw_up.trim().trim_end_matches(['\\', '/']);
+            if up.len() >= 3 {
+                for (variant, repl) in [
+                    (up.replace('\\', r"\\"), REDACTED_WIN_PATH_ESC),
+                    (up.to_string(), REDACTED_WIN_PATH),
+                    (up.replace('\\', "/"), REDACTED_WIN_PATH),
+                ] {
+                    if seen_paths.insert(variant.to_ascii_lowercase()) {
+                        userprofile_variants.push((variant, repl));
+                    }
+                }
+            }
+        }
+
+        let mut home_variants = Vec::new();
+        let extra_homes = std::env::var("HOME")
+            .ok()
+            .into_iter()
+            .chain(dirs::home_dir().map(|p| p.to_string_lossy().into_owned()));
+        for hr in extra_homes {
+            let base = hr.trim().trim_end_matches(['\\', '/']);
+            if base.len() <= 3 {
+                continue;
+            }
+            let mut variants = [
+                base.replace('\\', r"\\"),
+                base.to_string(),
+                base.replace('\\', "/"),
+            ];
+            variants.sort_by_key(|v| std::cmp::Reverse(v.len()));
+            for variant in variants {
+                if variant.len() > 3 && seen_paths.insert(variant.to_ascii_lowercase()) {
+                    home_variants.push(variant);
+                }
+            }
+        }
+
+        let mut seen_users = HashSet::new();
+        let mut user_res = Vec::new();
+        for key in ["USERNAME", "USER"] {
+            if let Ok(raw) = std::env::var(key) {
+                let u = raw.trim();
+                if u.len() >= 2 && seen_users.insert(u.to_ascii_lowercase()) {
+                    if let Ok(re) =
+                        Regex::new(&format!(r"(?i)(Users|home)([\\/]+){}", regex::escape(u)))
+                    {
+                        user_res.push(re);
+                    }
+                }
+            }
+        }
+
+        Self {
+            tokens,
+            userprofile_variants,
+            home_variants,
+            user_res,
+        }
     }
-    out.push_str(&input[last..]);
-    out
+
+    fn scrub_paths(&self, mut text: String) -> String {
+        if !text.contains(['\\', '/']) {
+            return text;
+        }
+        for (variant, repl) in &self.userprofile_variants {
+            text = replace_ci_at_path_boundary(&text, variant, repl);
+        }
+        text = scrub_windows_users_paths(&text);
+        for variant in &self.home_variants {
+            text = replace_ci_at_path_boundary(&text, variant, "<REDACTED_USER_HOME>");
+        }
+        for re in &self.user_res {
+            text = replace_user_env_regex(&text, re);
+        }
+        text
+    }
+
+    fn scrub_text(&self, text: &str) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        let mut out = FUSED_TOKEN_RE
+            .replace_all(text, REDACTED_TOKEN)
+            .into_owned();
+        for tok in &self.tokens {
+            out = out.replace(tok, REDACTED_TOKEN);
+        }
+        out = self.scrub_paths(out);
+        let out = BEARER_LITERAL_RE.replace_all(&out, BEARER_TOKEN_SENTINEL);
+        let out = BEARER_ANY_RE.replace_all(&out, "Bearer [REDACTED_TOKEN]");
+        let out = EMAIL_RE.replace_all(&out, "[REDACTED_EMAIL]");
+        let out = SSN_RE.replace_all(&out, "[REDACTED_PII]");
+        let restored = out.replace(BEARER_TOKEN_SENTINEL, "Bearer token");
+        scrub_sql_string_literals(&restored)
+    }
+
+    fn scrub_json_value(&self, value: Value) -> Value {
+        match value {
+            Value::String(s) => Value::String(self.scrub_text(&s)),
+            Value::Null | Value::Bool(_) | Value::Number(_) => value,
+            Value::Array(items) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|v| self.scrub_json_value(v))
+                    .collect(),
+            ),
+            Value::Object(map) => Value::Object(
+                map.into_iter()
+                    .map(|(k, v)| (k, self.scrub_json_value(v)))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn scrub_json_log_line(&self, line: &str) -> String {
+        let trimmed = line.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(trimmed) {
+                let mut filtered = Map::new();
+                for &key in JSON_LOG_ALLOWLIST {
+                    if let Some(val) = obj.remove(key) {
+                        filtered.insert(key.to_string(), self.scrub_json_value(val));
+                    }
+                }
+                if let Ok(mut serialized) = serde_json::to_string(&Value::Object(filtered)) {
+                    if line.ends_with('\r') {
+                        serialized.push('\r');
+                    }
+                    return serialized;
+                }
+            }
+        }
+        self.scrub_text(line)
+    }
 }
 
 fn match_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
@@ -295,32 +357,33 @@ fn match_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
     (bytes.get(i) == Some(&b'$')).then_some(i + 1)
 }
 
-fn scan_escaped_single_quote(bytes: &[u8], quote_pos: usize) -> Option<usize> {
-    let mut i = quote_pos + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => {
-                i = (i + 2).min(bytes.len());
-            }
-            b'\'' => {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                } else if !is_word_byte(bytes.get(i + 1).copied()) {
-                    return Some(i + 1);
-                } else {
-                    return None;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    None
+fn line_end_from(bytes: &[u8], start: usize) -> usize {
+    bytes[start..]
+        .iter()
+        .position(|&b| matches!(b, b'\r' | b'\n'))
+        .map_or(bytes.len(), |rel| start + rel)
 }
 
-fn scan_standard_single_quote(bytes: &[u8], quote_pos: usize) -> Option<usize> {
+fn scan_single_quote(
+    bytes: &[u8],
+    quote_pos: usize,
+    allow_backslash: bool,
+    unclosed_from: &mut Option<usize>,
+) -> Option<usize> {
+    if unclosed_from.is_some_and(|pos| quote_pos >= pos) {
+        return Some(line_end_from(bytes, quote_pos + 1));
+    }
     let mut i = quote_pos + 1;
+    let mut first_nl: Option<usize> = None;
     while i < bytes.len() {
         match bytes[i] {
+            b'\r' | b'\n' => {
+                first_nl.get_or_insert(i);
+                i += 1;
+            }
+            b'\\' if allow_backslash => {
+                i = (i + 2).min(bytes.len());
+            }
             b'\\'
                 if bytes.get(i + 1) == Some(&b'\'') && is_word_byte(bytes.get(i + 2).copied()) =>
             {
@@ -338,32 +401,42 @@ fn scan_standard_single_quote(bytes: &[u8], quote_pos: usize) -> Option<usize> {
             _ => i += 1,
         }
     }
-    None
+    // Redact EOF-truncated SQL literals to end-of-line in O(N) without swallowing later log lines.
+    *unclosed_from = Some(quote_pos);
+    Some(first_nl.unwrap_or(bytes.len()))
 }
 
-fn try_consume_sql_literal(bytes: &[u8], idx: usize) -> Option<usize> {
+fn try_consume_sql_literal(
+    bytes: &[u8],
+    idx: usize,
+    unclosed_sq_from: &mut Option<usize>,
+    unclosed_dollar_from: &mut Option<usize>,
+) -> Option<usize> {
     let prev = idx.checked_sub(1).and_then(|p| bytes.get(p).copied());
     match bytes[idx] {
         b'e' | b'E' if !is_word_byte(prev) && bytes.get(idx + 1) == Some(&b'\'') => {
-            scan_escaped_single_quote(bytes, idx + 1)
+            scan_single_quote(bytes, idx + 1, true, unclosed_sq_from)
         }
         b'n' | b'N' | b'b' | b'B' | b'x' | b'X'
             if !is_word_byte(prev) && bytes.get(idx + 1) == Some(&b'\'') =>
         {
-            scan_standard_single_quote(bytes, idx + 1)
+            scan_single_quote(bytes, idx + 1, false, unclosed_sq_from)
         }
-        b'\'' if !is_word_byte(prev) => scan_standard_single_quote(bytes, idx),
+        b'\'' if !is_word_byte(prev) => scan_single_quote(bytes, idx, false, unclosed_sq_from),
         b'$' => {
             let tag_end = match_dollar_tag(bytes, idx)?;
             let tag = &bytes[idx..tag_end];
-            let mut search = tag_end;
-            while search + tag.len() <= bytes.len() {
-                if &bytes[search..search + tag.len()] == tag {
-                    return Some(search + tag.len());
-                }
-                search += 1;
+            if tag == b"$$" && unclosed_dollar_from.is_some_and(|pos| idx >= pos) {
+                return Some(line_end_from(bytes, tag_end));
             }
-            None
+            if let Some(rel) = bytes[tag_end..].windows(tag.len()).position(|w| w == tag) {
+                Some(tag_end + rel + tag.len())
+            } else {
+                if tag == b"$$" {
+                    *unclosed_dollar_from = Some(idx);
+                }
+                Some(line_end_from(bytes, tag_end))
+            }
         }
         _ => None,
     }
@@ -374,8 +447,12 @@ fn scrub_sql_string_literals(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut last = 0;
     let mut idx = 0;
+    let mut unclosed_sq_from = None;
+    let mut unclosed_dollar_from = None;
     while idx < bytes.len() {
-        if let Some(end) = try_consume_sql_literal(bytes, idx) {
+        if let Some(end) =
+            try_consume_sql_literal(bytes, idx, &mut unclosed_sq_from, &mut unclosed_dollar_from)
+        {
             out.push_str(&input[last..idx]);
             out.push_str("'?'");
             idx = end;
@@ -388,126 +465,16 @@ fn scrub_sql_string_literals(input: &str) -> String {
     out
 }
 
-fn scrub_env_home_paths(mut text: String) -> String {
-    if let Ok(raw_up) = std::env::var("USERPROFILE") {
-        let up = raw_up.trim().trim_end_matches(['\\', '/']);
-        if up.len() >= 3 {
-            let esc = up.replace('\\', r"\\");
-            let fwd = up.replace('\\', "/");
-            text = replace_ci_at_path_boundary(&text, &esc, REDACTED_WIN_PATH_ESC);
-            text = replace_ci_at_path_boundary(&text, up, REDACTED_WIN_PATH);
-            text = replace_ci_at_path_boundary(&text, &fwd, REDACTED_WIN_PATH);
-        }
-    }
-    text = scrub_windows_users_paths(&text, true, REDACTED_WIN_PATH_ESC);
-    text = scrub_windows_users_paths(&text, false, REDACTED_WIN_PATH);
-
-    let mut home_roots = Vec::new();
-    for key in ["USERPROFILE", "HOME"] {
-        if let Ok(val) = std::env::var(key) {
-            home_roots.push(val);
-        }
-    }
-    if let Some(hd) = dirs::home_dir() {
-        home_roots.push(hd.to_string_lossy().into_owned());
-    }
-    for hr in home_roots {
-        let base = hr.trim().trim_end_matches(['\\', '/']);
-        if base.len() <= 3 {
-            continue;
-        }
-        let mut variants = vec![
-            base.replace('\\', r"\\"),
-            base.to_string(),
-            base.replace('\\', "/"),
-        ];
-        variants.sort_by_key(|v| std::cmp::Reverse(v.len()));
-        variants.dedup();
-        for variant in variants {
-            if variant.len() > 3 {
-                text = replace_ci_at_path_boundary(&text, &variant, "<REDACTED_USER_HOME>");
-            }
-        }
-    }
-
-    for key in ["USERNAME", "USER"] {
-        if let Ok(raw) = std::env::var(key) {
-            let u = raw.trim();
-            if u.len() >= 2 {
-                text = replace_user_env_segment(&text, u);
-            }
-        }
-    }
-    text
-}
-
 /// Redact bearer tokens, `FUSED_TOKEN` values, OS user paths, emails, SSNs, and SQL string literals.
 #[must_use]
 pub fn scrub_sensitive_text(text: &str, token: Option<&str>) -> String {
-    if text.is_empty() {
-        return String::new();
-    }
-    let s = fused_token_re().replace_all(text, REDACTED_TOKEN);
-    let s = bearer_hex_re().replace_all(&s, REDACTED_TOKEN);
-    let mut out = s.into_owned();
-    if let Some(tok) = token.filter(|t| !t.is_empty()) {
-        out = out.replace(tok, REDACTED_TOKEN);
-    }
-    if let Ok(env_tok) = std::env::var("FUSED_TOKEN") {
-        if !env_tok.is_empty() {
-            out = out.replace(&env_tok, REDACTED_TOKEN);
-        }
-    }
-    out = scrub_env_home_paths(out);
-    let out = bearer_literal_re().replace_all(&out, BEARER_TOKEN_SENTINEL);
-    let out = bearer_any_re().replace_all(&out, "Bearer [REDACTED_TOKEN]");
-    let out = email_re().replace_all(&out, "[REDACTED_EMAIL]");
-    let out = ssn_re().replace_all(&out, "[REDACTED_PII]");
-    let restored = out.replace(BEARER_TOKEN_SENTINEL, "Bearer token");
-    scrub_sql_string_literals(&restored)
-}
-
-fn scrub_json_value(value: Value, token: Option<&str>) -> Value {
-    match value {
-        Value::String(s) => Value::String(scrub_sensitive_text(&s, token)),
-        Value::Null | Value::Bool(_) | Value::Number(_) => value,
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(|v| scrub_json_value(v, token))
-                .collect(),
-        ),
-        Value::Object(map) => {
-            let scrubbed: Map<String, Value> = map
-                .into_iter()
-                .map(|(k, v)| (k, scrub_json_value(v, token)))
-                .collect();
-            Value::Object(scrubbed)
-        }
-    }
+    ScrubContext::from_env(token).scrub_text(text)
 }
 
 /// Scrub a structured JSON log line while keeping only allow-listed metadata fields.
 #[must_use]
 pub fn scrub_json_log_line(line: &str, token: Option<&str>) -> String {
-    let trimmed = line.trim();
-    if trimmed.starts_with('{') {
-        if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(trimmed) {
-            let mut filtered = Map::new();
-            for &key in JSON_LOG_ALLOWLIST {
-                if let Some(val) = obj.remove(key) {
-                    filtered.insert(key.to_string(), scrub_json_value(val, token));
-                }
-            }
-            if let Ok(mut serialized) = serde_json::to_string(&Value::Object(filtered)) {
-                if line.ends_with('\r') {
-                    serialized.push('\r');
-                }
-                return serialized;
-            }
-        }
-    }
-    scrub_sensitive_text(line, token)
+    ScrubContext::from_env(token).scrub_json_log_line(line)
 }
 
 /// Read at most `ENGINE_LOG_TAIL_BYTES` trailing bytes from `path`, dropping any partial leading line.
@@ -521,7 +488,7 @@ pub fn read_log_tail(path: &Path) -> io::Result<String> {
     if size <= tail_u64 {
         file.seek(SeekFrom::Start(0))?;
         let mut buf = Vec::with_capacity(usize::try_from(size).unwrap_or(ENGINE_LOG_TAIL_BYTES));
-        file.read_to_end(&mut buf)?;
+        file.take(tail_u64).read_to_end(&mut buf)?;
         return Ok(String::from_utf8_lossy(&buf).into_owned());
     }
     file.seek(SeekFrom::Start(size - tail_u64 - 1))?;
@@ -612,21 +579,13 @@ pub fn is_valid_diagnostics_zip_path(output_path: &Path) -> bool {
     !is_windows_reserved_stem(trimmed) && !is_windows_reserved_stem(primary)
 }
 
-enum SnapshotOutcome {
-    Reachable(String),
-    Unreachable(String),
-    TimedOut,
-}
-
 fn is_timeout_error(err: &ureq::Error) -> bool {
     match err {
         ureq::Error::Timeout(_) => true,
-        ureq::Error::Io(io_err) => {
-            matches!(
-                io_err.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            )
-        }
+        ureq::Error::Io(io_err) => matches!(
+            io_err.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ),
         _ => false,
     }
 }
@@ -635,42 +594,40 @@ fn fetch_engine_snapshot(
     endpoint: &EngineEndpoint,
     token: Option<&str>,
     timeout: Duration,
-) -> SnapshotOutcome {
+    ctx: &ScrubContext,
+) -> Result<String, String> {
     if timeout.is_zero() {
-        return SnapshotOutcome::TimedOut;
+        return Err("timed out".to_string());
     }
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .build()
-        .new_agent();
     let url = format!(
         "http://127.0.0.1:{}/api/v1/system/diagnostics-snapshot",
         endpoint.port
     );
     let auth = format!("Bearer {}", token.unwrap_or(""));
-    let mut resp = match agent.get(&url).header("Authorization", &auth).call() {
-        Ok(r) => r,
-        Err(err) if is_timeout_error(&err) => return SnapshotOutcome::TimedOut,
-        Err(err) => {
-            return SnapshotOutcome::Unreachable(scrub_sensitive_text(&err.to_string(), token));
+    let mut resp = loopback_agent(timeout)
+        .get(&url)
+        .header("Authorization", &auth)
+        .call()
+        .map_err(|err| {
+            if is_timeout_error(&err) {
+                "timed out".to_string()
+            } else {
+                ctx.scrub_text(&err.to_string())
+            }
+        })?;
+    let raw = resp.body_mut().read_to_string().map_err(|err| {
+        if is_timeout_error(&err) {
+            "timed out".to_string()
+        } else {
+            ctx.scrub_text(&err.to_string())
         }
-    };
-    let raw = match resp.body_mut().read_to_string() {
-        Ok(body) => body,
-        Err(err) if is_timeout_error(&err) => return SnapshotOutcome::TimedOut,
-        Err(err) => {
-            return SnapshotOutcome::Unreachable(scrub_sensitive_text(&err.to_string(), token));
-        }
-    };
+    })?;
     let scrubbed = match serde_json::from_str::<Value>(&raw) {
-        Ok(parsed) => {
-            let cleaned = scrub_json_value(parsed, token);
-            serde_json::to_string_pretty(&cleaned)
-                .unwrap_or_else(|_| scrub_sensitive_text(&raw, token))
-        }
-        Err(_) => scrub_sensitive_text(&raw, token),
+        Ok(parsed) => serde_json::to_string_pretty(&ctx.scrub_json_value(parsed))
+            .unwrap_or_else(|_| ctx.scrub_text(&raw)),
+        Err(_) => ctx.scrub_text(&raw),
     };
-    SnapshotOutcome::Reachable(scrubbed)
+    Ok(scrubbed)
 }
 
 fn latest_sidecar_boot_log(logs_dir: &Path) -> Option<PathBuf> {
@@ -689,11 +646,10 @@ fn latest_sidecar_boot_log(logs_dir: &Path) -> Option<PathBuf> {
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        let replace = match &best {
-            None => true,
-            Some((best_mtime, best_name, _)) => (&mtime, &name) > (best_mtime, best_name),
-        };
-        if replace {
+        if best
+            .as_ref()
+            .is_none_or(|(bm, bn, _)| (&mtime, &name) > (bm, bn))
+        {
             best = Some((mtime, name, path));
         }
     }
@@ -703,34 +659,48 @@ fn latest_sidecar_boot_log(logs_dir: &Path) -> Option<PathBuf> {
 fn dos_datetime_from_epoch(epoch_secs: u64) -> (u16, u16) {
     let dt = time::OffsetDateTime::from_unix_timestamp(i64::try_from(epoch_secs).unwrap_or(0))
         .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
-    let yr = u16::try_from((dt.year().clamp(1980, 2107)) - 1980).unwrap_or(0);
-    let mo = u16::from(u8::from(dt.month()));
-    let dy = u16::from(dt.day());
-    let hr = u16::from(dt.hour());
-    let mn = u16::from(dt.minute());
-    let sc = u16::from(dt.second() / 2);
-    let dos_date = (yr << 9) | (mo << 5) | dy;
-    let dos_time = (hr << 11) | (mn << 5) | sc;
+    let yr = u16::try_from(dt.year().clamp(1980, 2107) - 1980).unwrap_or(0);
+    let dos_date = (yr << 9) | (u16::from(u8::from(dt.month())) << 5) | u16::from(dt.day());
+    let dos_time =
+        (u16::from(dt.hour()) << 11) | (u16::from(dt.minute()) << 5) | u16::from(dt.second() / 2);
     (dos_time, dos_date)
 }
 
-struct CentralDirEntry<'a> {
+struct ZipEntryMeta<'a> {
     name: &'a [u8],
+    name_len: u16,
     crc32: u32,
     compressed_len: u32,
     uncompressed_len: u32,
     local_header_offset: u32,
 }
 
+fn push_zip_common_header(
+    archive: &mut Vec<u8>,
+    dos_time: u16,
+    dos_date: u16,
+    meta: &ZipEntryMeta<'_>,
+) {
+    archive.extend_from_slice(&20_u16.to_le_bytes()); // version needed: 2.0
+    archive.extend_from_slice(&0x0800_u16.to_le_bytes()); // UTF-8 filename flag
+    archive.extend_from_slice(&8_u16.to_le_bytes()); // Deflate
+    archive.extend_from_slice(&dos_time.to_le_bytes());
+    archive.extend_from_slice(&dos_date.to_le_bytes());
+    archive.extend_from_slice(&meta.crc32.to_le_bytes());
+    archive.extend_from_slice(&meta.compressed_len.to_le_bytes());
+    archive.extend_from_slice(&meta.uncompressed_len.to_le_bytes());
+    archive.extend_from_slice(&meta.name_len.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes()); // extra len
+}
+
+// ponytail: classic 32-bit PKZIP (<4 GiB total, <65535 entries); upgrade to ZIP64 if support bundles ever exceed 4 GiB.
 fn write_deflate_zip(
     output_path: &Path,
     entries: &[(String, Vec<u8>)],
     epoch_secs: u64,
 ) -> io::Result<()> {
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
     }
     let (dos_time, dos_date) = dos_datetime_from_epoch(epoch_secs);
     let mut archive = Vec::new();
@@ -740,40 +710,31 @@ fn write_deflate_zip(
         let name_bytes = name.as_bytes();
         let name_len = u16::try_from(name_bytes.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ZIP entry name too long"))?;
-        let uncomp_len = u32::try_from(data.len())
+        let uncompressed_len = u32::try_from(data.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ZIP entry too large"))?;
-        let crc32 = crc32fast::hash(data);
         let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(data)?;
         let compressed = encoder.finish()?;
-        let comp_len = u32::try_from(compressed.len()).map_err(|_| {
+        let compressed_len = u32::try_from(compressed.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "ZIP compressed entry too large")
         })?;
-        let local_offset = u32::try_from(archive.len()).map_err(|_| {
+        let local_header_offset = u32::try_from(archive.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "ZIP archive offset overflow")
         })?;
+        let meta = ZipEntryMeta {
+            name: name_bytes,
+            name_len,
+            crc32: crc32fast::hash(data),
+            compressed_len,
+            uncompressed_len,
+            local_header_offset,
+        };
 
         archive.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
-        archive.extend_from_slice(&20_u16.to_le_bytes()); // version needed: 2.0
-        archive.extend_from_slice(&0x0800_u16.to_le_bytes()); // UTF-8 filename flag
-        archive.extend_from_slice(&8_u16.to_le_bytes()); // Deflate
-        archive.extend_from_slice(&dos_time.to_le_bytes());
-        archive.extend_from_slice(&dos_date.to_le_bytes());
-        archive.extend_from_slice(&crc32.to_le_bytes());
-        archive.extend_from_slice(&comp_len.to_le_bytes());
-        archive.extend_from_slice(&uncomp_len.to_le_bytes());
-        archive.extend_from_slice(&name_len.to_le_bytes());
-        archive.extend_from_slice(&0_u16.to_le_bytes()); // extra len
-        archive.extend_from_slice(name_bytes);
+        push_zip_common_header(&mut archive, dos_time, dos_date, &meta);
+        archive.extend_from_slice(meta.name);
         archive.extend_from_slice(&compressed);
-
-        cd_entries.push(CentralDirEntry {
-            name: name_bytes,
-            crc32,
-            compressed_len: comp_len,
-            uncompressed_len: uncomp_len,
-            local_header_offset: local_offset,
-        });
+        cd_entries.push(meta);
     }
 
     let cd_offset = u32::try_from(archive.len()).map_err(|_| {
@@ -782,41 +743,25 @@ fn write_deflate_zip(
             "ZIP central dir offset overflow",
         )
     })?;
-    for entry in &cd_entries {
-        let name_len = u16::try_from(entry.name.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ZIP entry name too long"))?;
+    for meta in &cd_entries {
         archive.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
         archive.extend_from_slice(&20_u16.to_le_bytes()); // version made by
-        archive.extend_from_slice(&20_u16.to_le_bytes()); // version needed
-        archive.extend_from_slice(&0x0800_u16.to_le_bytes()); // UTF-8 flag
-        archive.extend_from_slice(&8_u16.to_le_bytes()); // Deflate
-        archive.extend_from_slice(&dos_time.to_le_bytes());
-        archive.extend_from_slice(&dos_date.to_le_bytes());
-        archive.extend_from_slice(&entry.crc32.to_le_bytes());
-        archive.extend_from_slice(&entry.compressed_len.to_le_bytes());
-        archive.extend_from_slice(&entry.uncompressed_len.to_le_bytes());
-        archive.extend_from_slice(&name_len.to_le_bytes());
-        archive.extend_from_slice(&0_u16.to_le_bytes()); // extra len
-        archive.extend_from_slice(&0_u16.to_le_bytes()); // comment len
-        archive.extend_from_slice(&0_u16.to_le_bytes()); // disk number start
-        archive.extend_from_slice(&0_u16.to_le_bytes()); // internal attrs
-        archive.extend_from_slice(&0_u32.to_le_bytes()); // external attrs
-        archive.extend_from_slice(&entry.local_header_offset.to_le_bytes());
-        archive.extend_from_slice(entry.name);
+        push_zip_common_header(&mut archive, dos_time, dos_date, meta);
+        archive.extend_from_slice(&[0_u8; 10]); // comment len, disk start, internal/external attrs
+        archive.extend_from_slice(&meta.local_header_offset.to_le_bytes());
+        archive.extend_from_slice(meta.name);
     }
 
     let cd_end = u32::try_from(archive.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ZIP central dir size overflow"))?;
-    let cd_size = cd_end - cd_offset;
     let entry_count = u16::try_from(cd_entries.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ZIP too many entries"))?;
 
     archive.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
-    archive.extend_from_slice(&0_u16.to_le_bytes()); // disk number
-    archive.extend_from_slice(&0_u16.to_le_bytes()); // central dir start disk
+    archive.extend_from_slice(&[0_u8; 4]); // disk number + central dir start disk
     archive.extend_from_slice(&entry_count.to_le_bytes());
     archive.extend_from_slice(&entry_count.to_le_bytes());
-    archive.extend_from_slice(&cd_size.to_le_bytes());
+    archive.extend_from_slice(&(cd_end - cd_offset).to_le_bytes());
     archive.extend_from_slice(&cd_offset.to_le_bytes());
     archive.extend_from_slice(&0_u16.to_le_bytes()); // comment len
 
@@ -826,21 +771,20 @@ fn write_deflate_zip(
 /// Build a deflate-compressed, PII-redacted `.zip` diagnostic support bundle natively in Rust.
 ///
 /// # Errors
-/// Returns an error if `output_path` is not a valid `.zip` file path, the snapshot fetch times out,
-/// or writing the archive fails.
+/// Returns an error if `output_path` is not a valid `.zip` file path or writing the archive fails.
 pub fn build_diagnostics_bundle(
     output_path: &Path,
     logs_dir: &Path,
     endpoint: Option<&EngineEndpoint>,
 ) -> Result<PathBuf, SupervisorError> {
-    build_diagnostics_bundle_with_timeout(output_path, logs_dir, endpoint, Duration::from_secs(15))
+    build_diagnostics_bundle_with_timeout(output_path, logs_dir, endpoint, MAX_SNAPSHOT_TIMEOUT)
 }
 
-/// Build a `.zip` diagnostic support bundle natively in Rust with a configurable `timeout`.
+/// Build a `.zip` diagnostic support bundle natively in Rust with a configurable snapshot `timeout`
+/// (capped at 3 seconds; snapshot timeouts or HTTP errors degrade gracefully to an offline bundle).
 ///
 /// # Errors
-/// Returns an error if `output_path` is not a valid `.zip` file path, the loopback snapshot fetch
-/// exceeds `timeout`, or writing the archive fails.
+/// Returns an error if `output_path` is not a valid `.zip` file path or writing the archive fails.
 pub fn build_diagnostics_bundle_with_timeout(
     output_path: &Path,
     logs_dir: &Path,
@@ -854,20 +798,17 @@ pub fn build_diagnostics_bundle_with_timeout(
     }
 
     let token = endpoint.map(|e| e.token.as_str()).filter(|t| !t.is_empty());
+    let ctx = ScrubContext::from_env(token);
+    let snapshot_timeout = timeout.min(MAX_SNAPSHOT_TIMEOUT);
     let (engine_reachable, engine_error, snapshot) = match endpoint {
         None => (
             false,
             Some("Python engine endpoint not initialized".to_string()),
             None,
         ),
-        Some(ep) => match fetch_engine_snapshot(ep, token, timeout) {
-            SnapshotOutcome::Reachable(snap) => (true, None, Some(snap)),
-            SnapshotOutcome::Unreachable(err) => (false, Some(err), None),
-            SnapshotOutcome::TimedOut => {
-                return Err(SupervisorError::DiagnosticsSubprocess(format!(
-                    "Diagnostics bundle timed out after {timeout:?}"
-                )));
-            }
+        Some(ep) => match fetch_engine_snapshot(ep, token, snapshot_timeout, &ctx) {
+            Ok(snap) => (true, None, Some(snap)),
+            Err(err) => (false, Some(err), None),
         },
     };
 
@@ -909,7 +850,7 @@ pub fn build_diagnostics_bundle_with_timeout(
             continue;
         };
         if let Some(name) = log_path.file_name() {
-            let scrubbed = scrub_sensitive_text(&tail, token);
+            let scrubbed = ctx.scrub_text(&tail);
             entries.push((name.to_string_lossy().into_owned(), scrubbed.into_bytes()));
         }
     }
@@ -919,7 +860,7 @@ pub fn build_diagnostics_bundle_with_timeout(
         if let Ok(tail) = read_log_tail(&engine_log) {
             let scrubbed: String = tail
                 .split('\n')
-                .map(|line| scrub_json_log_line(line, token))
+                .map(|line| ctx.scrub_json_log_line(line))
                 .collect::<Vec<_>>()
                 .join("\n");
             entries.push(("fused_engine.log".to_string(), scrubbed.into_bytes()));

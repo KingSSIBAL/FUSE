@@ -248,6 +248,7 @@ pub fn resolve_python_path() -> PathBuf {
         {
             return b;
         }
+        #[cfg(debug_assertions)]
         if let Some(v) = exe
             .ancestors()
             .skip(1)
@@ -329,13 +330,21 @@ pub struct Supervisor {
     child: Option<Child>,
 }
 
+/// Build a `ureq::Agent` for loopback `127.0.0.1` calls with env proxy resolution disabled so
+/// `HTTP_PROXY`/`ALL_PROXY` never leaks `Bearer <FUSED_TOKEN>` off-box or breaks loopback probes.
+#[must_use]
+pub(crate) fn loopback_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .proxy(None)
+        .build()
+        .new_agent()
+}
+
 /// Probe `GET /api/v1/health` on the local sidecar port via `ureq` with a 2-second timeout.
 #[must_use]
 pub fn check_health(port: u16) -> bool {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(2)))
-        .build()
-        .new_agent()
+    loopback_agent(Duration::from_secs(2))
         .get(&format!("http://127.0.0.1:{port}/api/v1/health"))
         .call()
         .is_ok_and(|resp| resp.status().as_u16() == 200)
@@ -560,11 +569,7 @@ pub fn drain_stderr_capped(stderr_rx: &Receiver<String>, buf: &mut VecDeque<Stri
 impl Drop for Supervisor {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let agent = ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_millis(500)))
-                .build()
-                .new_agent();
-            let _ = agent
+            let _ = loopback_agent(Duration::from_millis(500))
                 .post(&format!(
                     "http://127.0.0.1:{}/api/v1/system/shutdown",
                     self.endpoint.port
