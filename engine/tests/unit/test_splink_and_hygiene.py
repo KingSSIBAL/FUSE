@@ -97,7 +97,6 @@ def test_pandas_numpy_network_and_architecture_quarantine(tmp_path: Path) -> Non
         "storage",
         "governor",
         "schemas",
-        "diagnostics",
         "cache",
         "sqlutil",
         "errors",
@@ -117,9 +116,8 @@ def test_pandas_numpy_network_and_architecture_quarantine(tmp_path: Path) -> Non
     assert "Quarantine splink.internals to splink_layer._compat BROKEN" in proc.stdout
     assert "Banned runtime packages (NFR-P6, C-05) BROKEN" in proc.stdout
 
-    assert _ruff_stdin_codes("diagnostics.py", (_SRC_ROOT / "diagnostics.py").read_text(encoding="utf-8")) == set()
+    assert _ruff_stdin_codes("logging.py", (_SRC_ROOT / "logging.py").read_text(encoding="utf-8")) == set()
     assert "F403" in _ruff_stdin_codes("other.py", 'from urllib.request import *\nurlopen("http://127.0.0.1:8000")\n')
-    assert "F403" in _ruff_stdin_codes("diagnostics.py", 'from urllib.request import *\nurlopen("http://127.0.0.1:8000")\n')
     for snippet in (
         'import urllib.request\nurllib.request.urlopen("https://example.com")\n',
         'import urllib.request\nurllib.request.urlretrieve("https://example.com", "x")\n',

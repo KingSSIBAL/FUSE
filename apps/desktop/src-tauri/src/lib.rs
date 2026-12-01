@@ -10,14 +10,13 @@ pub use diagnostics::{
     build_diagnostics_bundle, build_diagnostics_bundle_with_timeout, is_valid_diagnostics_zip_path,
     ENGINE_LOG_TAIL_BYTES,
 };
-use std::collections::VecDeque;
 use std::fmt::Display;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub use supervisor::{
     export_diagnostics_bundle, get_engine_endpoint, resolve_python_path, restart_engine, AppState,
     EngineEndpoint, Supervisor, SupervisorError,
@@ -149,58 +148,29 @@ impl Drop for WatchdogStopGuard {
     }
 }
 
-/// Policy controlling watchdog retry backoff and rapid-crash circuit breaking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WatchdogPolicy {
-    pub misses_before_restart: u8,
-    pub initial_backoff: Duration,
-    pub max_backoff: Duration,
-    pub max_restarts_in_window: usize,
-    pub crash_window: Duration,
-}
-
-impl WatchdogPolicy {
-    /// Default restart policy scaled from `poll_interval`.
-    #[must_use]
-    pub fn for_poll_interval(poll_interval: Duration) -> Self {
-        Self {
-            misses_before_restart: 3,
-            initial_backoff: poll_interval,
-            max_backoff: poll_interval.saturating_mul(16),
-            max_restarts_in_window: 5,
-            crash_window: Duration::from_mins(1),
-        }
-    }
-}
-
-/// Termination reason returned by `run_health_watchdog_with_policy`.
+/// Termination reason returned by [`run_health_watchdog`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchdogExitReason {
     Stopped,
     CircuitBreakerTripped { attempts: usize },
 }
 
-/// Compute bounded exponential backoff `min(initial * 2^attempt, max)` without overflow.
-#[must_use]
-pub fn compute_watchdog_backoff(initial: Duration, max: Duration, attempt: u32) -> Duration {
-    let factor = 1_u32.checked_shl(attempt.min(30)).unwrap_or(u32::MAX);
-    initial.saturating_mul(factor).min(max)
-}
-
-/// Poll engine health on `poll_interval`, restarting under `supervisor_lock` with bounded
-/// exponential backoff and a rapid-crash circuit breaker.
-pub fn run_health_watchdog_with_policy<S>(
+/// Poll engine health on `poll_interval`, restarting under `supervisor_lock` after 3 consecutive
+/// misses with bounded exponential backoff (`poll_interval * 2^attempt`, capped at `16x`) and
+/// tripping the circuit breaker after 5 consecutive restarts without a healthy probe.
+pub fn run_health_watchdog<S>(
     stop_rx: &Receiver<()>,
     poll_interval: Duration,
-    policy: WatchdogPolicy,
     supervisor_lock: &Mutex<S>,
     mut is_healthy: impl FnMut() -> bool,
     mut on_restart: impl FnMut(&mut S),
 ) -> WatchdogExitReason {
-    let threshold = policy.misses_before_restart.max(1);
+    const MISSES_BEFORE_RESTART: u8 = 3;
+    const MAX_CONSECUTIVE_RESTARTS: usize = 5;
+
+    let max_backoff = poll_interval.saturating_mul(16);
     let mut misses: u8 = 0;
-    let mut consecutive_restarts: u32 = 0;
-    let mut recent_restarts: VecDeque<Instant> = VecDeque::new();
+    let mut consecutive_restarts: usize = 0;
 
     while matches!(
         stop_rx.recv_timeout(poll_interval),
@@ -212,7 +182,7 @@ pub fn run_health_watchdog_with_policy<S>(
             continue;
         }
         misses = misses.saturating_add(1);
-        if misses < threshold {
+        if misses < MISSES_BEFORE_RESTART {
             continue;
         }
         misses = 0;
@@ -228,32 +198,21 @@ pub fn run_health_watchdog_with_policy<S>(
                 consecutive_restarts = 0;
                 false
             } else {
-                let now = Instant::now();
-                while recent_restarts
-                    .front()
-                    .is_some_and(|&ts| now.saturating_duration_since(ts) >= policy.crash_window)
-                {
-                    recent_restarts.pop_front();
-                }
-                if policy.max_restarts_in_window > 0
-                    && recent_restarts.len() >= policy.max_restarts_in_window
-                {
+                if consecutive_restarts >= MAX_CONSECUTIVE_RESTARTS {
                     return WatchdogExitReason::CircuitBreakerTripped {
-                        attempts: recent_restarts.len(),
+                        attempts: consecutive_restarts,
                     };
                 }
-                recent_restarts.push_back(now);
                 on_restart(&mut sup_guard);
                 true
             }
         };
 
         if restarted {
-            let backoff = compute_watchdog_backoff(
-                policy.initial_backoff,
-                policy.max_backoff,
-                consecutive_restarts,
-            );
+            let shift = u32::try_from(consecutive_restarts).unwrap_or(30).min(30);
+            let backoff = poll_interval
+                .saturating_mul(1_u32 << shift)
+                .min(max_backoff);
             consecutive_restarts = consecutive_restarts.saturating_add(1);
             if !backoff.is_zero()
                 && !matches!(
@@ -268,24 +227,6 @@ pub fn run_health_watchdog_with_policy<S>(
     WatchdogExitReason::Stopped
 }
 
-/// Poll engine health on `poll_interval`, restarting under `supervisor_lock` after 3 consecutive misses.
-pub fn run_health_watchdog<S>(
-    stop_rx: &Receiver<()>,
-    poll_interval: Duration,
-    supervisor_lock: &Mutex<S>,
-    is_healthy: impl FnMut() -> bool,
-    on_restart: impl FnMut(&mut S),
-) {
-    let _ = run_health_watchdog_with_policy(
-        stop_rx,
-        poll_interval,
-        WatchdogPolicy::for_poll_interval(poll_interval),
-        supervisor_lock,
-        is_healthy,
-        on_restart,
-    );
-}
-
 /// Spawn the background sidecar health-check and auto-restart watchdog thread.
 pub fn spawn_health_watchdog<R: tauri::Runtime>(
     app_handle: tauri::AppHandle<R>,
@@ -295,7 +236,6 @@ pub fn spawn_health_watchdog<R: tauri::Runtime>(
 ) {
     let (endpoint_lock, supervisor_lock) =
         (Arc::clone(&state.endpoint), Arc::clone(&state.supervisor));
-    let policy = WatchdogPolicy::for_poll_interval(poll_interval);
     std::thread::spawn(move || {
         let is_healthy = || {
             endpoint_lock
@@ -304,15 +244,21 @@ pub fn spawn_health_watchdog<R: tauri::Runtime>(
                 .and_then(|g| g.as_ref().map(|ep| ep.port))
                 .is_some_and(supervisor::check_health)
         };
-        let reason = run_health_watchdog_with_policy(
+        let reason = run_health_watchdog(
             &stop_rx,
             poll_interval,
-            policy,
             &supervisor_lock,
             is_healthy,
-            |sup_guard| {
-                if let Ok(ep) = AppState::restart_with_guard(sup_guard, &endpoint_lock) {
+            |sup_guard| match AppState::restart_with_guard(sup_guard, &endpoint_lock) {
+                Ok(ep) => {
                     let _ = app_handle.emit("engine-restarted", &ep);
+                }
+                Err(err) => {
+                    record_startup_error(
+                        &resolve_logs_dir(),
+                        "Engine health watchdog restart failed",
+                        &err,
+                    );
                 }
             },
         );
@@ -320,7 +266,7 @@ pub fn spawn_health_watchdog<R: tauri::Runtime>(
             record_startup_error(
                 &resolve_logs_dir(),
                 "Engine health watchdog circuit breaker tripped",
-                &format!("Halted auto-restart after {attempts} restarts within crash window"),
+                &format!("Halted auto-restart after {attempts} consecutive restarts"),
             );
             let _ = app_handle.emit("engine-watchdog-tripped", attempts);
         }
@@ -445,11 +391,13 @@ pub fn run() {
                     "Failed to initialize FUSE engine",
                     &err,
                 );
-                tauri_plugin_dialog::DialogExt::dialog(app)
-                    .message(format!("FUSE failed to start the Python engine:\n\n{err}"))
-                    .title("FUSE Startup Error")
-                    .kind(tauri_plugin_dialog::MessageDialogKind::Error)
-                    .blocking_show();
+                if std::env::var_os("CI").is_none() {
+                    tauri_plugin_dialog::DialogExt::dialog(app)
+                        .message(format!("FUSE failed to start the Python engine:\n\n{err}"))
+                        .title("FUSE Startup Error")
+                        .kind(tauri_plugin_dialog::MessageDialogKind::Error)
+                        .blocking_show();
+                }
                 return Err(Box::new(err));
             }
             Ok(())
@@ -464,7 +412,9 @@ pub fn run() {
             }
         }),
         Err(e) => {
-            record_startup_error(&resolve_logs_dir(), "Error while running application", &e);
+            if !matches!(e, tauri::Error::Setup(_)) {
+                record_startup_error(&resolve_logs_dir(), "Error while running application", &e);
+            }
             std::process::exit(1);
         }
     }

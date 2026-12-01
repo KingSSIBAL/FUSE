@@ -16,7 +16,7 @@ layers =
     jobs
     export : review : predict : cluster : normalize : ingest : profile : libraries : blocking : comparisons : training : presets
     splink_layer : storage : governor : schemas
-    diagnostics : cache : sqlutil : errors : logging
+    cache : sqlutil : errors : logging
 
 [importlinter:contract:splink_internals_quarantine]
 name = Quarantine splink.internals to splink_layer._compat

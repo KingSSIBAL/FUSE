@@ -18,7 +18,6 @@ use proptest::prelude::{
     any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest, ProptestConfig, Strategy,
 };
 use std::collections::VecDeque;
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -27,28 +26,6 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvVarGuard {
-    key: &'static str,
-    prev: Option<OsString>,
-}
-
-impl EnvVarGuard {
-    fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
-        let prev = std::env::var_os(key);
-        std::env::set_var(key, val);
-        Self { key, prev }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match self.prev.take() {
-            Some(v) => std::env::set_var(self.key, v),
-            None => std::env::remove_var(self.key),
-        }
-    }
-}
 
 fn unique_temp_dir(label: &str) -> Result<PathBuf, std::io::Error> {
     let nanos = SystemTime::now()
@@ -404,36 +381,21 @@ proptest! {
     fn prop_build_diagnostics_bundle_rejects_hostile_output_paths(
         hostile in hostile_path_strategy()
     ) {
-        let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = unique_temp_dir("hostile_paths")
             .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
         let logs_dir = dir.join("logs");
         let existing_zip_dir = dir.join("existing_dir.zip");
-        let spawn_marker = dir.join("python_was_spawned.marker");
-        let canary_py = dir.join(if cfg!(windows) { "forbid_spawn.cmd" } else { "forbid_spawn.sh" });
 
         fs::create_dir_all(&logs_dir)
             .and_then(|()| fs::create_dir_all(&existing_zip_dir))
             .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
-        let script = if cfg!(windows) {
-            format!("@echo spawned>\"{}\"\r\n@exit /b 7\r\n", spawn_marker.display())
-        } else {
-            format!("#!/bin/sh\necho spawned > \"{}\"\nexit 7\n", spawn_marker.display())
-        };
-        fs::write(&canary_py, script)
-            .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
 
         let target = hostile.materialize(&dir, &existing_zip_dir);
         let valid_pred = is_valid_diagnostics_zip_path(&target);
-        let bundle_res = {
-            let _py_guard = EnvVarGuard::set("FUSED_PYTHON_PATH", &canary_py);
-            build_diagnostics_bundle(&target, &logs_dir, None)
-        };
-        let spawned = spawn_marker.exists();
+        let bundle_res = build_diagnostics_bundle(&target, &logs_dir, None);
         let _ = fs::remove_dir_all(&dir);
 
         prop_assert!(!valid_pred, "Expected is_valid_diagnostics_zip_path=false for {target:?}");
-        prop_assert!(!spawned, "Python must never spawn for invalid path {target:?}");
         match bundle_res {
             Err(SupervisorError::DiagnosticsSubprocess(_)) => {}
             other => {

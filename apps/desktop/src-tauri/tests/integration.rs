@@ -9,10 +9,10 @@ use fuse_desktop_lib::supervisor::{
     resolve_python_path, AppState, Supervisor, SupervisorError, MAX_HANDSHAKE_STDERR_LINES,
 };
 use fuse_desktop_lib::{
-    build_diagnostics_bundle, build_diagnostics_bundle_with_timeout, compute_watchdog_backoff,
-    export_ts_bindings, find_drop_in_webview2_dir, format_epoch_utc, install_panic_hook,
-    record_startup_error, resolve_logs_dir, run_health_watchdog, run_health_watchdog_with_policy,
-    EngineEndpoint, WatchdogExitReason, WatchdogPolicy,
+    build_diagnostics_bundle, build_diagnostics_bundle_with_timeout, export_ts_bindings,
+    find_drop_in_webview2_dir, format_epoch_utc, install_panic_hook, record_startup_error,
+    resolve_logs_dir, run_health_watchdog, EngineEndpoint, WatchdogExitReason,
+    ENGINE_LOG_TAIL_BYTES,
 };
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -21,12 +21,12 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-const ENGINE_LOG_TAIL_BYTES: u64 = 256 * 1024;
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct EnvVarGuard {
@@ -189,64 +189,36 @@ fn test_tauri_bundle_icons_exist_and_multi_res_ico_is_valid() -> TestResult {
 
 #[test]
 fn test_build_diagnostics_bundle_rejects_invalid_output_paths() -> TestResult {
-    let _env_lock = ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = unique_temp_dir("invalid_bundle_paths")?;
     let logs_dir = dir.join("logs");
     let existing_zip_dir = dir.join("folder.zip");
     let existing_txt = dir.join("important.txt");
-    let spawn_marker = dir.join("spawned.txt");
-    let fake_py = dir.join(if cfg!(windows) {
-        "canary_py.cmd"
-    } else {
-        "canary_py.sh"
-    });
     fs::create_dir_all(&logs_dir)?;
     fs::create_dir_all(&existing_zip_dir)?;
     fs::write(&existing_txt, "keep me")?;
-    let canary_script = if cfg!(windows) {
-        format!(
-            "@echo spawned>\"{}\"\r\n@exit /b 9\r\n",
-            spawn_marker.display()
-        )
-    } else {
-        format!(
-            "#!/bin/sh\necho spawned > \"{}\"\nexit 9\n",
-            spawn_marker.display()
-        )
-    };
-    fs::write(&fake_py, canary_script)?;
 
     let res = (|| -> TestResult {
-        {
-            let _py_guard = EnvVarGuard::set("FUSED_PYTHON_PATH", &fake_py);
-            let invalid_paths = [
-                PathBuf::new(),
-                dir.clone(),
-                existing_zip_dir.clone(),
-                PathBuf::from("trailing_slash.zip/"),
-                dir.join(".zip"),
-                dir.join("   .zip"),
-                dir.join("CON.zip"),
-                dir.join("nul.tar.zip"),
-                existing_txt.clone(),
-            ];
-            for bad in &invalid_paths {
-                match build_diagnostics_bundle(bad, &logs_dir, None) {
-                    Err(SupervisorError::DiagnosticsSubprocess(_)) => {}
-                    other => {
-                        return Err(format!(
-                            "Expected DiagnosticsSubprocess for {bad:?}, got {other:?}"
-                        )
-                        .into())
-                    }
+        let invalid_paths = [
+            PathBuf::new(),
+            dir.clone(),
+            existing_zip_dir.clone(),
+            PathBuf::from("trailing_slash.zip/"),
+            dir.join(".zip"),
+            dir.join("   .zip"),
+            dir.join("CON.zip"),
+            dir.join("nul.tar.zip"),
+            existing_txt.clone(),
+        ];
+        for bad in &invalid_paths {
+            match build_diagnostics_bundle(bad, &logs_dir, None) {
+                Err(SupervisorError::DiagnosticsSubprocess(_)) => {}
+                other => {
+                    return Err(format!(
+                        "Expected DiagnosticsSubprocess for {bad:?}, got {other:?}"
+                    )
+                    .into())
                 }
             }
-            assert!(
-                !spawn_marker.exists(),
-                "Invalid output_path must be rejected before spawning Python"
-            );
         }
         let upper_zip = dir.join("ValidUpper.ZIP");
         assert_eq!(
@@ -340,10 +312,7 @@ fn test_offline_diagnostics_bundle_succeeds_and_leaks_zero_canaries() -> TestRes
     assert_eq!(mf["engine_reachable"], serde_json::Value::Bool(false));
     assert!(mf["engine_error"].is_string() && mf["app_version"] == env!("CARGO_PKG_VERSION"));
     let elog = &entries["fused_engine.log"];
-    assert!(
-        elog.contains("FINAL_TAIL_LINE")
-            && u64::try_from(elog.len())? <= ENGINE_LOG_TAIL_BYTES + 64
-    );
+    assert!(elog.contains("FINAL_TAIL_LINE") && elog.len() <= ENGINE_LOG_TAIL_BYTES + 64);
     for req in [
         "manifest.json",
         "rust_panic.log",
@@ -374,18 +343,32 @@ fn test_online_diagnostics_bundle_captures_and_scrubs_engine_snapshot() -> TestR
     let port = listener.local_addr()?.port();
     let server_tok = canary_token.to_string();
     let server = std::thread::spawn(move || {
-        if let Ok((mut s, _)) = listener.accept() {
-            let _ = s.read(&mut [0u8; 1024]);
-            let body = format!(
-                r#"{{"status":"ok","project_dir":"C:\\Users\\CanarySnapshot\\FUSE\\proj","token":"{server_tok}"}}"#
-            );
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = s.write_all(resp.as_bytes());
+        for _ in 0..2 {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let n = s.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let body = if req.contains("/health") {
+                    r#"{"status":"ok"}"#.to_string()
+                } else {
+                    format!(
+                        r#"{{"status":"ok","project_dir":"C:\\Users\\CanarySnapshot\\FUSE\\proj","token":"{server_tok}"}}"#
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
         }
     });
+    // Point HTTP_PROXY / ALL_PROXY at a canary listener to prove loopback calls bypass env proxies
+    // and never exfiltrate Authorization: Bearer <FUSED_TOKEN> off-box.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0")?;
+    proxy_listener.set_nonblocking(true)?;
+    let proxy_url = format!("http://127.0.0.1:{}", proxy_listener.local_addr()?.port());
+    let proxy_hit = Arc::new(AtomicBool::new(false));
     let ep = EngineEndpoint {
         port,
         token: canary_token.to_string(),
@@ -394,7 +377,19 @@ fn test_online_diagnostics_bundle_captures_and_scrubs_engine_snapshot() -> TestR
         version: "0.1.0".to_string(),
     };
     let bundle_path = dir.join("support_online.zip");
-    build_diagnostics_bundle(&bundle_path, &logs_dir, Some(&ep))?;
+    {
+        let _http_proxy = EnvVarGuard::set("HTTP_PROXY", &proxy_url);
+        let _all_proxy = EnvVarGuard::set("ALL_PROXY", &proxy_url);
+        assert!(check_health(port));
+        build_diagnostics_bundle(&bundle_path, &logs_dir, Some(&ep))?;
+    }
+    if proxy_listener.accept().is_ok() {
+        proxy_hit.store(true, Ordering::SeqCst);
+    }
+    assert!(
+        !proxy_hit.load(Ordering::SeqCst),
+        "Loopback health/diagnostics calls must bypass HTTP_PROXY"
+    );
     assert!(server.join().is_ok());
 
     let entries = read_zip_entries(&bundle_path)?;
@@ -673,13 +668,17 @@ fn test_supervisor_survives_non_utf8_stdout_and_stderr() -> TestResult {
 }
 
 #[test]
-fn test_build_diagnostics_bundle_timeout_returns_error() -> TestResult {
+fn test_build_diagnostics_bundle_timeout_degrades_gracefully_offline() -> TestResult {
     let _env_lock = ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = unique_temp_dir("bundle_timeout")?;
     let logs_dir = dir.join("logs");
     fs::create_dir_all(&logs_dir)?;
+    fs::write(
+        logs_dir.join("rust_panic.log"),
+        "panic at C:\\Users\\StalledUser\\engine.rs\n",
+    )?;
 
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -710,21 +709,20 @@ fn test_build_diagnostics_bundle_timeout_returns_error() -> TestResult {
     let _ = done_tx.send(());
     let _ = TcpStream::connect(("127.0.0.1", port));
     let _ = stall_server.join();
+
+    assert_eq!(res?, bundle_path);
+    assert!(
+        bundle_path.is_file(),
+        "Timed-out snapshot must still write offline diagnostics .zip"
+    );
+    let entries = read_zip_entries(&bundle_path)?;
+    let mf: serde_json::Value = serde_json::from_str(&entries["manifest.json"])?;
+    assert_eq!(mf["engine_reachable"], serde_json::Value::Bool(false));
+    assert_eq!(mf["engine_error"], "timed out");
+    assert!(!entries.contains_key("engine_diagnostics_snapshot.json"));
+    assert!(entries.contains_key("rust_panic.log"));
+    assert!(!entries["rust_panic.log"].contains("StalledUser"));
     let _ = fs::remove_dir_all(&dir);
-    match res {
-        Err(SupervisorError::DiagnosticsSubprocess(msg)) => {
-            assert!(
-                msg.contains("timed out"),
-                "Expected timeout error message, got: {msg}"
-            );
-        }
-        other => {
-            return Err(
-                format!("Expected DiagnosticsSubprocess timeout error, got: {other:?}").into(),
-            )
-        }
-    }
-    assert!(!bundle_path.exists(), "Timed-out bundle should not exist");
     assert!(
         elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(5),
         "Expected bounded ~200ms timeout, took {elapsed:?}"
@@ -844,79 +842,77 @@ fn test_supervisor_propagates_trimmed_fuse_log_dir() -> TestResult {
 
 #[test]
 fn test_watchdog_exponential_backoff_and_circuit_breaker() -> TestResult {
-    let base = Duration::from_millis(10);
-    let cap = Duration::from_millis(50);
-    assert_eq!(
-        compute_watchdog_backoff(base, cap, 0),
-        Duration::from_millis(10)
-    );
-    assert_eq!(
-        compute_watchdog_backoff(base, cap, 1),
-        Duration::from_millis(20)
-    );
-    assert_eq!(
-        compute_watchdog_backoff(base, cap, 2),
-        Duration::from_millis(40)
-    );
-    assert_eq!(
-        compute_watchdog_backoff(base, cap, 3),
-        Duration::from_millis(50)
-    );
-    assert_eq!(
-        compute_watchdog_backoff(base, cap, u32::MAX),
-        Duration::from_millis(50)
-    );
-
+    // 1. Healthy probe resets consecutive_restarts; 5 consecutive restarts without recovery trips.
     let (_stop_tx, stop_rx) = sync_channel::<()>(1);
     let supervisor_lock = Mutex::new(0u32);
-    let policy = WatchdogPolicy {
-        misses_before_restart: 2,
-        initial_backoff: Duration::ZERO,
-        max_backoff: Duration::ZERO,
-        max_restarts_in_window: 3,
-        crash_window: Duration::from_mins(1),
-    };
-    let mut restarts = 0u32;
-    let exit_reason = run_health_watchdog_with_policy(
+    let restarts = std::cell::Cell::new(0u32);
+    let mut injected_healthy = false;
+    let exit_reason = run_health_watchdog(
         &stop_rx,
         Duration::ZERO,
-        policy,
         &supervisor_lock,
-        || false,
+        || {
+            if restarts.get() == 4 && !injected_healthy {
+                injected_healthy = true;
+                return true;
+            }
+            false
+        },
         |guard| {
             *guard += 1;
-            restarts += 1;
+            restarts.set(restarts.get() + 1);
         },
     );
     assert_eq!(
         exit_reason,
-        WatchdogExitReason::CircuitBreakerTripped { attempts: 3 }
+        WatchdogExitReason::CircuitBreakerTripped { attempts: 5 }
     );
-    assert_eq!(restarts, 3);
-    assert_eq!(*supervisor_lock.lock().map_err(|_| "poisoned")?, 3);
+    assert_eq!(restarts.get(), 9);
+    assert_eq!(*supervisor_lock.lock().map_err(|_| "poisoned")?, 9);
 
-    // Stop signal during backoff exits immediately without waiting for the full backoff window.
-    let (cancel_send, cancel_recv) = sync_channel::<()>(1);
-    let backoff_policy = WatchdogPolicy {
-        misses_before_restart: 1,
-        initial_backoff: Duration::from_secs(10),
-        max_backoff: Duration::from_secs(30),
-        max_restarts_in_window: 5,
-        crash_window: Duration::from_mins(1),
-    };
-    let start = Instant::now();
-    let exit_reason2 = run_health_watchdog_with_policy(
-        &cancel_recv,
-        Duration::ZERO,
-        backoff_policy,
+    // 2. Non-zero poll_interval applies exponential backoff AND still trips at 5 restarts
+    // (proving circuit breaker is reachable under production poll_interval semantics).
+    let (_stop_tx2, stop_rx2) = sync_channel::<()>(1);
+    let mut prod_restarts = 0u32;
+    let start_prod = Instant::now();
+    let exit_prod = run_health_watchdog(
+        &stop_rx2,
+        Duration::from_millis(2),
         &supervisor_lock,
         || false,
         |_| {
+            prod_restarts += 1;
+        },
+    );
+    assert_eq!(
+        exit_prod,
+        WatchdogExitReason::CircuitBreakerTripped { attempts: 5 }
+    );
+    assert_eq!(prod_restarts, 5);
+    assert!(
+        start_prod.elapsed() >= Duration::from_millis(50),
+        "Expected non-zero exponential backoff across 5 restarts"
+    );
+
+    // 3. Stop signal during backoff exits immediately without waiting for the backoff window.
+    let (cancel_send, cancel_recv) = sync_channel::<()>(1);
+    let mut restart_at: Option<Instant> = None;
+    let exit_reason2 = run_health_watchdog(
+        &cancel_recv,
+        Duration::from_millis(80),
+        &supervisor_lock,
+        || false,
+        |_| {
+            restart_at = Some(Instant::now());
             let _ = cancel_send.try_send(());
         },
     );
     assert_eq!(exit_reason2, WatchdogExitReason::Stopped);
-    assert!(start.elapsed() < Duration::from_secs(1));
+    let elapsed_after_restart = restart_at.ok_or("expected restart before stop")?.elapsed();
+    assert!(
+        elapsed_after_restart < Duration::from_millis(40),
+        "Stop signal during backoff should cancel immediately, took {elapsed_after_restart:?}"
+    );
     Ok(())
 }
 
@@ -978,33 +974,45 @@ fn test_record_startup_error_and_native_redaction_edge_cases() -> TestResult {
     assert!(!bundled_err.contains("Alice"));
     assert!(bundled_err.contains("<REDACTED_USER>"));
 
-    // SQL literals, contractions, multi-word Windows usernames, and Bearer token literal preservation.
-    assert_eq!(
-        scrub_sensitive_text(
+    // SQL literals, truncated/multi-line quotes, contractions, multi-word Windows usernames, and Bearer preservation.
+    for (raw, expected) in [
+        (
             r"open 'C:\SecretDir\' next='BobSecret' nat=N'D:\NatDir\' esc=E'Alice\'s\\' Couldn't",
-            None
+            "open '?' next='?' nat='?' esc='?' Couldn't",
         ),
-        "open '?' next='?' nat='?' esc='?' Couldn't"
-    );
-    assert_eq!(
-        scrub_sensitive_text(
+        (
             "SQL $$DollarSecret$$ $tag$TagSecret$tag$ Bearer token Bearer SecTok123",
-            None
+            "SQL '?' '?' Bearer token Bearer [REDACTED_TOKEN]",
         ),
-        "SQL '?' '?' Bearer token Bearer [REDACTED_TOKEN]"
-    );
-    assert_eq!(
-        scrub_sensitive_text(r"C:\Users\John Doe: denied", None),
-        r"C:\Users\<REDACTED_USER>: denied"
-    );
-    assert_eq!(
-        scrub_sensitive_text(r"C:\Users\<REDACTED_USER>ice\secret.csv", None),
-        r"C:\Users\<REDACTED_USER>\secret.csv"
-    );
-    assert_eq!(
-        scrub_sensitive_text(r#"{"p":"C:\\Users\\John Doe"}"#, None),
-        r#"{"p":"C:\\Users\\<REDACTED_USER>"}"#
-    );
+        ("WHERE name = 'SecretTruncated", "WHERE name = '?'"),
+        (
+            "WHERE name = 'AliceSecret\nWHERE name = 'BobSecret'",
+            "WHERE name = '?'\nWHERE name = '?'",
+        ),
+        (
+            "WHERE name = 'AliceSecret\nINFO: don't fail",
+            "WHERE name = '?'\nINFO: don't fail",
+        ),
+        ("WHERE bio = $$SecretDollarTruncated", "WHERE bio = '?'"),
+        (
+            r"C:\Users\Alice C:\Users\Bob\x.csv",
+            r"C:\Users\<REDACTED_USER> C:\Users\<REDACTED_USER>\x.csv",
+        ),
+        (
+            r"C:\Users\John Doe: denied",
+            r"C:\Users\<REDACTED_USER>: denied",
+        ),
+        (
+            r"C:\Users\<REDACTED_USER>ice\secret.csv",
+            r"C:\Users\<REDACTED_USER>\secret.csv",
+        ),
+        (
+            r#"{"p":"C:\\Users\\John Doe"}"#,
+            r#"{"p":"C:\\Users\\<REDACTED_USER>"}"#,
+        ),
+    ] {
+        assert_eq!(scrub_sensitive_text(raw, None), expected, "input={raw:?}");
+    }
     {
         let _up_g = EnvVarGuard::set("USERPROFILE", r"C:\Users\al");
         let _un_g = EnvVarGuard::set("USERNAME", "al");

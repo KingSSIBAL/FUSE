@@ -31,6 +31,9 @@ _SQL_TOK_RE = re.compile(
 )
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _PATH_BOUND = r"""(?=[\\/"'\s,:;)\]}>]|$)"""
+_LOG_ALLOWLIST = ("timestamp", "level", "logger", "job_id", "request_id", "step", "message", "event", "exception")
+_WIN_USERS_RE = re.compile(r'(?i)[a-z]:(?:\\\\|[\\/])users(?:\\\\|[\\/])[^\\/"\'\t\r\n,;)\]}>: ]+')
+_SQL_LIT_RE = re.compile(r"(?i)\be'(?:\\[\s\S]|''|[^'\\])*'\B|(?:\b[nbx]|\B)'(?:''|\\'(?!\B)|[^'])*'\B|\$([A-Za-z_][A-Za-z0-9_]*|)\$[\s\S]*?\$\1\$")
 
 
 def resolve_logs_dir() -> Path:
@@ -216,6 +219,32 @@ def redact_sql_literals(sql: str) -> str:
     if not sql:
         return sql
     return scrub_pii_paths_and_tokens(_SQL_TOK_RE.sub(_mask_sql_tok, sql).strip())
+
+
+def _scrub_diag_str(text: str, tok: str | None) -> str:
+    s = text.replace(tok, "[REDACTED_TOKEN]") if tok else text
+    s = _WIN_USERS_RE.sub(lambda m: r"C:\\Users\\<REDACTED_USER>" if r"\\" in m[0] else r"C:\Users\<REDACTED_USER>", s)
+    return _SQL_LIT_RE.sub("'?'", scrub_pii_paths_and_tokens(s))
+
+
+def _scrub_diag_val(v: Any, tok: str | None) -> Any:
+    if isinstance(v, str):
+        return _scrub_diag_str(v, tok)
+    if v is None or isinstance(v, (int, float, bool)):
+        return v
+    if isinstance(v, dict):
+        return {str(k): _scrub_diag_val(x, tok) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_scrub_diag_val(x, tok) for x in v]
+    return _scrub_diag_str(str(v), tok)
+
+
+def _jl(ln: str, tok: str | None = None) -> str:
+    with suppress(Exception):
+        if ln.strip().startswith("{") and isinstance(o := json.loads(ln.strip()), dict):
+            d = {k: _scrub_diag_val(o[k], tok) for k in _LOG_ALLOWLIST if k in o}
+            return json.dumps(d, separators=(",", ":")) + ("\r" if ln.endswith("\r") else "")
+    return _scrub_diag_str(ln, tok)
 
 
 @contextmanager
