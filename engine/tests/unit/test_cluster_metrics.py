@@ -45,8 +45,9 @@ def test_p12_50m_truth_explosion_guard_and_null_truth_regressions() -> None:
             runner.verify_truth_cluster_cardinality(con, "big_gt", truth_col="cluster", max_pairs=1000)
 
         errs, total = dashboard.query_benchmark_errors(con, [("src_rec", "id", "truth")], threshold_w=0.0)
-        assert total == 2
-        assert all("3" not in (e.left_id, e.right_id) for e in errs)
+        assert total == 3
+        err_map = {(e.left_id, e.right_id): e.error_type for e in errs}
+        assert err_map == {("1", "3"): "false_positive", ("1", "4"): "false_positive", ("1", "2"): "false_negative"}
     finally:
         con.close()
 

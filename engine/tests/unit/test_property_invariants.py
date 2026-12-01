@@ -294,7 +294,11 @@ def test_golden_sqlglot_ast_builtin_comparison_templates_and_sentinel_hoisting()
         assert null_lvl["is_null_level"] is True
         null_ast = sqlglot.parse_one(str(null_lvl["sql_condition"]), read="duckdb")
         eq_nodes = list(null_ast.find_all(exp.EQ))
-        assert any(isinstance(eq.expression, exp.Neg) and eq.expression.this.name == "100" for eq in eq_nodes)
+        if ctype == "JaccardAtThresholds":
+            assert not any(isinstance(eq.expression, exp.Neg) and eq.expression.this.name == "100" for eq in eq_nodes)
+            assert any(isinstance(eq.expression, exp.Literal) and eq.expression.this == "0" for eq in eq_nodes)
+        else:
+            assert any(isinstance(eq.expression, exp.Neg) and eq.expression.this.name == "100" for eq in eq_nodes)
         ident_map = {ident.this: bool(ident.args.get("quoted")) for ident in null_ast.find_all(exp.Identifier)}
         assert ident_map.get("weird col_l") is True
         assert ident_map.get("weird col_r") is True
@@ -427,7 +431,11 @@ def test_sentinel_hoisted_comparisons_emit_suffix_null_level_without_lr_aliases(
     levels: list[dict[str, Any]] = comp_dict["comparison_levels"]
     null_level = levels[0]
     assert null_level.get("is_null_level") is True
-    assert "-100" in null_level["sql_condition"]
+    if ctype == "jaccard":
+        assert "-100" not in null_level["sql_condition"]
+        assert "length(" in null_level["sql_condition"].lower()
+    else:
+        assert "-100" in null_level["sql_condition"]
     assert f'"{col_name}_l"' in null_level["sql_condition"]
     assert f'"{col_name}_r"' in null_level["sql_condition"]
     for lvl in levels:

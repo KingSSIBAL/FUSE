@@ -434,8 +434,15 @@ def _canon_error_pair(u_l: Any, u_r: Any, s_l: Any, s_r: Any, mw: Any, *, is_fn:
     )
 
 
-def _truth_table_src_info(con: Any, tbl: str, u_col: str, t_col: str) -> tuple[str, str, str, list[str], bool]:
-    verify_truth_cluster_cardinality(con, tbl, truth_col=t_col)
+def _cfg_truth_link_type(con: Any, cfg: Mapping[str, Any] | None, *, fallback_tables: int = 0) -> str | None:
+    if not cfg or not cfg.get("link_mode"):
+        return None
+    n_tbls = len(resolve_input_tables(con, dict(cfg))) or len(cfg.get("sources") or ()) or fallback_tables or 2
+    return resolve_link_type(dict(cfg), max(1, n_tbls))
+
+
+def _truth_table_src_info(con: Any, tbl: str, u_col: str, t_col: str, *, link_type: str | None = None) -> tuple[str, str, str, list[str], bool]:
+    verify_truth_cluster_cardinality(con, tbl, truth_col=t_col, link_type=link_type)
     t_cols = {c.lower(): c for c in describe_cols(con, tbl)}
     src_lit = tbl.replace("'", "''")
     tbl_src_sql = f"regexp_replace(LOWER('{src_lit}'), '^(src_|norm_)', '')"
@@ -460,7 +467,8 @@ def _build_benchmark_errors_sql(con: Any, tbl_list: list[tuple[str, str, str]], 
     sp_col_list = describe_cols(con, scored_table)
     has_sources = {"source_dataset_l", "source_dataset_r"} <= {c.lower() for c in sp_col_list}
     cfg_srcs = [s for s in ((cfg or {}).get("sources") or ()) if isinstance(s, Mapping)] if cfg else []
-    infos = [_truth_table_src_info(con, tbl, u_col, t_col) for tbl, u_col, t_col in tbl_list]
+    eff_lt = _cfg_truth_link_type(con, cfg, fallback_tables=len(tbl_list))
+    infos = [_truth_table_src_info(con, tbl, u_col, t_col, link_type=eff_lt) for tbl, u_col, t_col in tbl_list]
     truth_srcs = [s for _, _, _, srcs, _ in infos for s in srcs]
     is_multi = len(tbl_list) > 1 or len(cfg_srcs) > 1 or any(ms for *_, ms in infos)
     scope_dedupe = is_multi and _is_dedupe_only_cfg(cfg, len(cfg_srcs))
@@ -874,7 +882,7 @@ def compute_holdout_evaluation(
 
 
 def _apply_ground_truth_kpis(con: Any, cfg: dict[str, Any], metrics: dict[str, Any], truth_tbl: str, truth_col: str, clusters_tbl: str | None, scored_tbl: str | None, threshold_w: float, has_saved_tw: bool) -> dict[str, Any]:
-    verify_truth_cluster_cardinality(con, truth_tbl, truth_col=truth_col)
+    verify_truth_cluster_cardinality(con, truth_tbl, truth_col=truth_col, link_type=_cfg_truth_link_type(con, cfg))
     if clusters_tbl:
         metrics.update(compute_bcubed_metrics(con=con, clustered_table=clusters_tbl, truth_table=truth_tbl, truth_col=truth_col, cfg=cfg))
     if scored_tbl:
