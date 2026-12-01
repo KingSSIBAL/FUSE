@@ -11,14 +11,28 @@ from fused_engine.schemas import ComparisonConfig, ComparisonLevel, ComparisonTe
 from fused_engine.splink_layer.settings import normalize_custom_level_sql
 from fused_engine.sqlutil import unquote_identifier
 
-_SENTINEL_CALL_RE = re.compile(r'\b(jaro_winkler_similarity|jaro_similarity|damerau_levenshtein|levenshtein|jaccard)\s*\(\s*"((?:[^"]|"")+)_l"\s*,\s*"\2_r"\s*\)', re.IGNORECASE)
+_SENTINEL_CALL_RE = re.compile(
+    r'\b(jaro_winkler_similarity|jaro_similarity|damerau_levenshtein|levenshtein|jaccard)\s*\(\s*(CAST\(\s*"((?:[^"]|"")+)_l"\s+AS\s+VARCHAR\s*\)|"((?:[^"]|"")+)_l")\s*,\s*(CAST\(\s*"(?:\3|\4)_r"\s+AS\s+VARCHAR\s*\)|"(?:\3|\4)_r")\s*\)',
+    re.IGNORECASE,
+)
+_JACCARD_SENTINEL_RE = re.compile(r'\bjaccard\s*\(\s*(CAST\(\s*"((?:[^"]|"")+)_l"\s+AS\s+VARCHAR\s*\)|"((?:[^"]|"")+)_l")\s*,\s*(CAST\(\s*"(?:\2|\3)_r"\s+AS\s+VARCHAR\s*\)|"(?:\2|\3)_r")\s*\)\s*=\s*-100(?:\s+OR\s+)?', re.IGNORECASE)
+
+
+def _sentinel_pred_for_match(match: re.Match[str]) -> str:
+    fn = match.group(1).lower()
+    sc = match.group(3) or match.group(4)
+    al = match.group(2)
+    ar = match.group(5)
+    if fn == "jaccard":
+        return f'"{sc}_l" IS NULL OR "{sc}_r" IS NULL OR length({al}) = 0 OR length({ar}) = 0'
+    return f'{fn}("{sc}_l", "{sc}_r") = -100'
 
 
 def _extract_sentinel_predicates(sql_conditions: list[str]) -> list[str]:
     seen: list[str] = []
     for cond in sql_conditions:
         for match in _SENTINEL_CALL_RE.finditer(cond):
-            pred = f'{match.group(1).lower()}("{match.group(2)}_l", "{match.group(2)}_r") = -100'
+            pred = _sentinel_pred_for_match(match)
             if pred not in seen:
                 seen.append(pred)
     return seen
@@ -51,12 +65,15 @@ def hoist_sentinel_null_level(comp_dict: dict[str, Any]) -> ComparisonConfig:
     norm_sqls = [normalize_custom_level_sql(str(lv.get("sql_condition") or "")) for lv in raw_levels]
     middle_sqls = [sql for lv, sql in zip(raw_levels, norm_sqls, strict=True) if not lv.get("is_null_level") and sql != "ELSE"]
     sentinels = _extract_sentinel_predicates(middle_sqls)
-    if sentinels and raw_levels and raw_levels[0].get("is_null_level"):
-        base_null = norm_sqls[0]
+    if raw_levels and raw_levels[0].get("is_null_level"):
+        base_null = _JACCARD_SENTINEL_RE.sub("", norm_sqls[0]).strip()
         missing = [s for s in sentinels if s.lower() not in base_null.lower()]
         if missing:
             wrapped_base = f"({base_null})" if " and " in base_null.lower() else base_null
-            norm_sqls[0] = " OR ".join([*missing, wrapped_base])
+            keep_base = bool(wrapped_base) and not any(wrapped_base.lower() in m.lower() for m in missing)
+            norm_sqls[0] = " OR ".join([*missing, wrapped_base] if keep_base else missing)
+        elif base_null != norm_sqls[0]:
+            norm_sqls[0] = base_null
     levels = [_build_level_model(lv, sql) for lv, sql in zip(raw_levels, norm_sqls, strict=True)]
     return ComparisonConfig(output_column_name=str(comp_dict.get("output_column_name") or ""), comparison_description=str(comp_dict.get("comparison_description") or ""), comparison_levels=levels)
 

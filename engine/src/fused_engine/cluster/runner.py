@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 TRUTH_PAIR_CAP, HAIRBALL_NODE_LIMIT, HAIRBALL_EDGE_LIMIT = 50_000_000, 500, 5000
-PLACEHOLDER_TRUTH_VALUES: tuple[str, ...] = ("", "null", "none", "unknown", "na", "n/a", "nan", "-", "--", "0", "-1", "999999", "999999999", "missing", "unassigned")
+PLACEHOLDER_TRUTH_VALUES: tuple[str, ...] = ("", "null", "none", "unknown", "na", "n/a", "nan", "-", "--", "-1", "999999", "999999999", "missing", "unassigned")
 
 
 @dataclass
@@ -151,20 +151,64 @@ def clean_truth_expr(col_ident: str) -> str:
     return f"CASE WHEN {col_ident} IS NULL OR LOWER(TRIM(CAST({col_ident} AS VARCHAR))) IN ({ph}) THEN NULL ELSE TRIM(CAST({col_ident} AS VARCHAR)) END"
 
 
-def verify_truth_cluster_cardinality(con: duckdb.DuckDBPyConnection, table_name: str, truth_col: str = "__fuse_truth_cluster", max_pairs: int = TRUTH_PAIR_CAP) -> int:
+def _truth_cardinality_query_sql(t_ident: str, resolved: str, cols: Mapping[str, str], *, is_link_only: bool) -> str | None:
+    clean_cid = clean_truth_expr(su.escape_identifier(resolved))
+    if not is_link_only:
+        return (
+            f"WITH cc AS (SELECT {clean_cid} AS cid, COUNT(*)::HUGEINT AS n_c FROM {t_ident} GROUP BY cid) SELECT COALESCE(SUM((n_c * (n_c - 1)) // 2), 0)::HUGEINT, COALESCE(MAX(n_c), 0)::HUGEINT FROM cc WHERE cid IS NOT NULL AND n_c >= 2"
+        )
+    if "source_dataset" not in cols:
+        return None
+    q_src = su.escape_identifier(cols["source_dataset"])
+    c_src = f"LOWER({_canon_src_sql(q_src)})"
+    return (
+        f"WITH cs AS (SELECT {clean_cid} AS cid, {c_src} AS s, COUNT(*)::HUGEINT AS n_cs FROM {t_ident} WHERE {q_src} IS NOT NULL GROUP BY 1, 2), "
+        "cc AS (SELECT cid, SUM(n_cs)::HUGEINT AS n_c, ((SUM(n_cs)::HUGEINT * SUM(n_cs)::HUGEINT - SUM(n_cs * n_cs)::HUGEINT) // 2) AS p_c FROM cs WHERE cid IS NOT NULL GROUP BY cid) "
+        "SELECT COALESCE(SUM(p_c), 0)::HUGEINT, COALESCE(MAX(n_c), 0)::HUGEINT FROM cc WHERE n_c >= 2"
+    )
+
+
+def verify_truth_cluster_cardinality(con: duckdb.DuckDBPyConnection, table_name: str, truth_col: str = "__fuse_truth_cluster", max_pairs: int = TRUTH_PAIR_CAP, *, link_type: str | None = None) -> int:
     t_ident = su.escape_identifier(table_name.strip('"'))
     cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {t_ident}").fetchall()}
     resolved = cols.get("__fuse_truth_cluster", cols.get("cluster", truth_col)) if truth_col == "__fuse_truth_cluster" else cols.get(truth_col.lower(), truth_col)
     if resolved not in cols.values():
         raise ValueError(f"Truth column '{truth_col}' not found in table '{table_name}'")
-    q = f"WITH cc AS (SELECT {clean_truth_expr(su.escape_identifier(resolved))} AS cid, COUNT(*)::BIGINT AS n_c FROM {t_ident} GROUP BY cid) SELECT COALESCE(SUM((n_c * (n_c - 1)) / 2), 0)::BIGINT, COALESCE(MAX(n_c), 0)::BIGINT FROM cc WHERE cid IS NOT NULL AND n_c >= 2"
+    is_lo = su.normalize_link_mode(link_type, default="") in ("link", "link_only")
+    q = _truth_cardinality_query_sql(t_ident, resolved, cols, is_link_only=is_lo)
+    if q is None:
+        return 0
     row = con.execute(q).fetchone()
-    total_pairs, max_size = (int(row[0] or 0), int(row[1] or 0)) if row else (0, 0)
+    total_pairs = int(row[0] or 0) if row else 0
+    max_size = int(row[1] or 0) if row else 0
     if total_pairs > max_pairs:
         raise ValueError(
             f"TRUTH_CLUSTER_EXPLOSION: Ground-truth column '{resolved}' generates {total_pairs:,} positive pairs (max cluster size {max_size:,}), exceeding the {max_pairs:,} safety cap. Sanitize placeholder values or choose a true entity ID column."
         )
     return total_pairs
+
+
+def _has_native_src_colon_pks(con: duckdb.DuckDBPyConnection, tbl_ident: str, q_uid: str, q_src: str, src_canon_map: Mapping[str, str] | None = None, *, peer_ident: str | None = None, q_peer_uid: str | None = None) -> bool:
+    u_str = f"CAST({q_uid} AS VARCHAR)"
+    c_src = f"LOWER({_canon_src_sql(q_src, src_canon_map)})"
+    pfx_sql = f"split_part({u_str}, ':', 1)"
+    c_pfx = f"LOWER({_canon_src_sql(pfx_sql, src_canon_map)})"
+    rest = f"substr({u_str}, strpos({u_str}, ':') + 1)"
+    row = con.execute(
+        f"WITH _p AS (SELECT {u_str} AS u, {c_src} AS s, (strpos({u_str}, ':') > 0 AND {c_pfx} = {c_src}) AS has_sp, {rest} AS r FROM {tbl_ident} WHERE {q_uid} IS NOT NULL AND {q_src} IS NOT NULL) "
+        "SELECT EXISTS (SELECT 1 FROM _p a JOIN _p b ON a.s = b.s AND a.has_sp AND NOT b.has_sp AND a.r = b.u)"
+    ).fetchone()
+    if row and row[0]:
+        return True
+    if peer_ident and q_peer_uid:
+        pu = f"CAST({q_peer_uid} AS VARCHAR)"
+        p1 = f"split_part({pu}, ':', 1)"
+        pr = f"substr({pu}, strpos({pu}, ':') + 1)"
+        p2 = f"split_part({pr}, ':', 1)"
+        prow = con.execute(f"SELECT 1 FROM {peer_ident} WHERE strpos({pu}, ':') > 0 AND strpos({pr}, ':') > 0 AND LOWER({_canon_src_sql(p1, src_canon_map)}) = LOWER({_canon_src_sql(p2, src_canon_map)}) LIMIT 1").fetchone()
+        if prow is not None:
+            return True
+    return False
 
 
 def _preferred_pair_uid(cfg: Mapping[str, Any] | None) -> str | None:
@@ -177,21 +221,24 @@ def _preferred_pair_uid(cfg: Mapping[str, Any] | None) -> str | None:
     return top.strip() if isinstance(top, str) and top.strip() else None
 
 
-def _pairwise_norm_scored_sql(scored_table: str, s_cols: Sequence[str], sl: str, sr: str, src_l: str, src_r: str, t_srcs_sql: str, src_canon_map: Mapping[str, str] | None) -> str:
+def _pairwise_norm_scored_sql(scored_table: str, s_cols: Sequence[str], sl: str, sr: str, src_l: str, src_r: str, t_srcs_sql: str, src_canon_map: Mapping[str, str] | None, *, strip_same_src_pfx: bool = True) -> str:
     q_sl, q_sr = su.escape_identifier(src_l), su.escape_identifier(src_r)
     q_ul, q_ur = su.escape_identifier(sl), su.escape_identifier(sr)
     repl = {
         src_l.lower(): f"LOWER({_canon_src_sql(q_sl, src_canon_map)}) AS {q_sl}",
         src_r.lower(): f"LOWER({_canon_src_sql(q_sr, src_canon_map)}) AS {q_sr}",
-        sl.lower(): f"{_qualify_uid_sql(q_ul, q_sl, src_canon_map, lower_pfx=True)} AS {q_ul}",
-        sr.lower(): f"{_qualify_uid_sql(q_ur, q_sr, src_canon_map, lower_pfx=True)} AS {q_ur}",
+        sl.lower(): f"{_qualify_uid_sql(q_ul, q_sl, src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_same_src_pfx)} AS {q_ul}",
+        sr.lower(): f"{_qualify_uid_sql(q_ur, q_sr, src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_same_src_pfx)} AS {q_ur}",
     }
     cols_sql = ", ".join(repl.get(c.lower(), su.escape_identifier(c)) for c in s_cols)
     return f"SELECT {cols_sql} FROM {su.escape_identifier(scored_table)} WHERE LOWER({_canon_src_sql(q_sl, src_canon_map)}) IN ({t_srcs_sql}) AND LOWER({_canon_src_sql(q_sr, src_canon_map)}) IN ({t_srcs_sql})"
 
 
 def compute_pairwise_truth_space(con: duckdb.DuckDBPyConnection, scored_table: str, truth_table: str, truth_col: str = "cluster", link_type: str | None = None, cfg: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
-    verify_truth_cluster_cardinality(con, truth_table, truth_col)
+    eff_lt = link_type
+    if eff_lt is None and isinstance(cfg, Mapping) and cfg.get("link_mode"):
+        eff_lt = su.resolve_link_type(dict(cfg), max(1, len(su.resolve_input_tables(con, cfg)) or len(cfg.get("sources") or ()) or 2))
+    verify_truth_cluster_cardinality(con, truth_table, truth_col, link_type=eff_lt)
     t_cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {su.escape_identifier(truth_table)}").fetchall()}
     s_cols = [str(r[0]) for r in con.execute(f"DESCRIBE {su.escape_identifier(scored_table)}").fetchall()]
     pref_uid = _preferred_pair_uid(cfg)
@@ -204,19 +251,19 @@ def compute_pairwise_truth_space(con: duckdb.DuckDBPyConnection, scored_table: s
     tmp_tv: str | None = None
     tmp_sv: str | None = None
     target_scored, target_truth, target_uid = scored_table, truth_table, t_uid
-    eff_lt = link_type
-    if eff_lt is None and isinstance(cfg, Mapping) and cfg.get("link_mode"):
-        eff_lt = su.resolve_link_type(dict(cfg), max(1, len(su.resolve_input_tables(con, cfg)) or len(cfg.get("sources") or ()) or 2))
     src_canon_map = _configured_source_canon_map(cfg)
     single_dedupe = _is_explicit_single_dedupe(cfg)
     use_src_norm = "source_dataset" in t_cols and {"source_dataset_l", "source_dataset_r"} <= set(s_lmap) and not single_dedupe
     need_remap = bool(s_base and s_base.lower() not in t_cols and f"{t_uid.lower()}_l" not in s_lmap and s_base.lower() != r_col.lower())
+    strip_pfx = True
+    if use_src_norm:
+        strip_pfx = not _has_native_src_colon_pks(con, su.escape_identifier(truth_table), su.escape_identifier(t_uid), su.escape_identifier(t_cols["source_dataset"]), src_canon_map)
     try:
         if use_src_norm:
             tmp_sv = f"_fused_truth_sc_{uuid.uuid4().hex[:8]}"
             q_tsrc = su.escape_identifier(t_cols["source_dataset"])
             t_srcs_sql = f"SELECT DISTINCT LOWER({_canon_src_sql(q_tsrc, src_canon_map)}) FROM {su.escape_identifier(truth_table)} WHERE {q_tsrc} IS NOT NULL"
-            sc_sql = _pairwise_norm_scored_sql(scored_table, s_cols, sl, sr, s_lmap["source_dataset_l"], s_lmap["source_dataset_r"], t_srcs_sql, src_canon_map)
+            sc_sql = _pairwise_norm_scored_sql(scored_table, s_cols, sl, sr, s_lmap["source_dataset_l"], s_lmap["source_dataset_r"], t_srcs_sql, src_canon_map, strip_same_src_pfx=strip_pfx)
             con.execute(f"CREATE OR REPLACE TEMP VIEW {su.escape_identifier(tmp_sv)} AS {sc_sql}")
             target_scored = tmp_sv
         if need_remap or use_src_norm:
@@ -226,7 +273,7 @@ def compute_pairwise_truth_space(con: duckdb.DuckDBPyConnection, scored_table: s
             if use_src_norm:
                 q_tsrc = su.escape_identifier(t_cols["source_dataset"])
                 src_sel = f"LOWER({_canon_src_sql(q_tsrc, src_canon_map)}) AS {q_tsrc}, "
-                u_sel = f"{_qualify_uid_sql(q_tu, q_tsrc, src_canon_map, lower_pfx=True)} AS {su.escape_identifier(target_uid)}"
+                u_sel = f"{_qualify_uid_sql(q_tu, q_tsrc, src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_pfx)} AS {su.escape_identifier(target_uid)}"
             else:
                 src_sel = f"{su.escape_identifier(t_cols['source_dataset'])}, " if "source_dataset" in t_cols else ""
                 u_sel = f"{q_tu} AS {su.escape_identifier(target_uid)}"
@@ -246,42 +293,56 @@ def compute_pairwise_truth_metrics(
     return extract_truth_space_metrics_at_threshold(recs, threshold_weight=threshold_weight)
 
 
-def compute_bcubed_metrics(con: duckdb.DuckDBPyConnection, clustered_table: str, truth_table: str, truth_col: str = "cluster", cfg: Mapping[str, Any] | None = None) -> dict[str, float]:
-    c_id, t_id = su.escape_identifier(clustered_table), su.escape_identifier(truth_table)
+def _bcubed_join_and_uid_sql(
+    con: duckdb.DuckDBPyConnection, c_id: str, t_id: str, c_cols: Mapping[str, str], t_cols: Mapping[str, str], q_cu: str, q_tu: str, src_canon_map: Mapping[str, str], cfg: Mapping[str, Any] | None
+) -> tuple[str, str]:
+    if "source_dataset" in c_cols and "source_dataset" in t_cols:
+        q_cs = su.escape_identifier(c_cols["source_dataset"])
+        q_ts = su.escape_identifier(t_cols["source_dataset"])
+        strip_t = not _has_native_src_colon_pks(con, t_id, q_tu, q_ts, src_canon_map)
+        strip_c = not _has_native_src_colon_pks(con, c_id, q_cu, q_cs, src_canon_map)
+        c_qual = _qualify_uid_sql(f"c.{q_cu}", f"c.{q_cs}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_c)
+        t_qual = _qualify_uid_sql(f"t.{q_tu}", f"t.{q_ts}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_t)
+        join_cond = f"{c_qual} = {t_qual} AND LOWER({_canon_src_sql(f'c.{q_cs}', src_canon_map)}) = LOWER({_canon_src_sql(f't.{q_ts}', src_canon_map)})"
+        return join_cond, t_qual
+    if "source_dataset" in t_cols:
+        q_ts = su.escape_identifier(t_cols["source_dataset"])
+        t_src_ref = f"t.{q_ts}"
+        if not _is_explicit_single_dedupe(cfg):
+            t_srcs = f"SELECT DISTINCT LOWER({_canon_src_sql(q_ts, src_canon_map)}) AS s FROM {t_id} WHERE {q_ts} IS NOT NULL"
+            if _clusters_fully_source_prefixed(con, c_id, q_cu, t_srcs, cfg=cfg):
+                strip_t = not _has_native_src_colon_pks(con, t_id, q_tu, q_ts, src_canon_map, peer_ident=c_id, q_peer_uid=q_cu)
+                ncu = _strip_pfx_uid_sql(f"c.{q_cu}", src_canon_map, lower_pfx=True)
+                ntu = _qualify_uid_sql(f"t.{q_tu}", t_src_ref, src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_t)
+                return f"{ncu} = {ntu}", ntu
+        uid_expr = f"CASE WHEN {t_src_ref} IS NULL OR TRIM(CAST({t_src_ref} AS VARCHAR)) = '' THEN CAST(t.{q_tu} AS VARCHAR) ELSE (LOWER({_canon_src_sql(t_src_ref, src_canon_map)}) || ':' || CAST(t.{q_tu} AS VARCHAR)) END"
+        return f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)", uid_expr
+    if "source_dataset" in c_cols:
+        q_cs = su.escape_identifier(c_cols["source_dataset"])
+        c_uid = _qualify_uid_sql(f"c.{q_cu}", f"c.{q_cs}", src_canon_map, lower_pfx=True)
+        return f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)", f"COALESCE({c_uid}, CAST(t.{q_tu} AS VARCHAR))"
+    return f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)", f"CAST(t.{q_tu} AS VARCHAR)"
+
+
+def compute_bcubed_metrics(con: duckdb.DuckDBPyConnection, clustered_table: str, truth_table: str, truth_col: str = "cluster", cfg: Mapping[str, Any] | None = None, *, link_type: str | None = None) -> dict[str, float]:
+    c_id = su.escape_identifier(clustered_table)
+    t_id = su.escape_identifier(truth_table)
     c_cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {c_id}").fetchall()}
     t_cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {t_id}").fetchall()}
-    q_cu, q_tu = su.escape_identifier(c_cols.get("unique_id", c_cols.get("id", "unique_id"))), su.escape_identifier(su.resolve_unique_id_col(con, truth_table, cfg=cfg))
+    q_cu = su.escape_identifier(c_cols.get("unique_id", c_cols.get("id", "unique_id")))
+    q_tu = su.escape_identifier(su.resolve_unique_id_col(con, truth_table, cfg=cfg))
     clean_sql = clean_truth_expr(f"t.{su.escape_identifier(t_cols.get(truth_col.lower(), t_cols.get('cluster', truth_col)))}")
     src_canon_map = _configured_source_canon_map(cfg)
-    join_cond = f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)"
-    use_pfx = False
-    if "source_dataset" in c_cols and "source_dataset" in t_cols:
-        q_cs, q_ts = su.escape_identifier(c_cols["source_dataset"]), su.escape_identifier(t_cols["source_dataset"])
-        c_qual = _qualify_uid_sql(f"c.{q_cu}", f"c.{q_cs}", src_canon_map, lower_pfx=True)
-        t_qual = _qualify_uid_sql(f"t.{q_tu}", f"t.{q_ts}", src_canon_map, lower_pfx=True)
-        join_cond = f"{c_qual} = {t_qual} AND LOWER({_canon_src_sql(f'c.{q_cs}', src_canon_map)}) = LOWER({_canon_src_sql(f't.{q_ts}', src_canon_map)})"
-        use_pfx = True
-    elif "source_dataset" in t_cols and not _is_explicit_single_dedupe(cfg):
-        q_ts = su.escape_identifier(t_cols["source_dataset"])
-        t_srcs = f"SELECT DISTINCT LOWER({_canon_src_sql(q_ts, src_canon_map)}) AS s FROM {t_id} WHERE {q_ts} IS NOT NULL"
-        if _clusters_fully_source_prefixed(con, c_id, q_cu, t_srcs, cfg=cfg):
-            ncu = _strip_pfx_uid_sql(f"c.{q_cu}", src_canon_map, lower_pfx=True)
-            ntu = _qualify_uid_sql(f"t.{q_tu}", f"t.{q_ts}", src_canon_map, lower_pfx=True)
-            join_cond = f"{ncu} = {ntu}"
-            use_pfx = True
-    if "source_dataset" in c_cols:
-        uid_expr = _qualify_uid_sql(f"c.{q_cu}", f"c.{su.escape_identifier(c_cols['source_dataset'])}", src_canon_map, lower_pfx=True)
-    elif "source_dataset" in t_cols:
+    join_cond, uid_expr = _bcubed_join_and_uid_sql(con, c_id, t_id, c_cols, t_cols, q_cu, q_tu, src_canon_map, cfg)
+    eff_lt = su.normalize_link_mode(link_type or (cfg.get("link_mode") if isinstance(cfg, Mapping) else None), default="")
+    if "source_dataset" in t_cols and not _is_explicit_single_dedupe(cfg) and eff_lt in ("dedupe", "dedupe_only"):
         t_src_ref = f"t.{su.escape_identifier(t_cols['source_dataset'])}"
-        uid_expr = (
-            _qualify_uid_sql(f"c.{q_cu}", t_src_ref, src_canon_map, lower_pfx=True)
-            if use_pfx
-            else f"CASE WHEN {t_src_ref} IS NULL OR TRIM(CAST({t_src_ref} AS VARCHAR)) = '' THEN CAST(c.{q_cu} AS VARCHAR) ELSE (LOWER({_canon_src_sql(t_src_ref, src_canon_map)}) || ':' || CAST(c.{q_cu} AS VARCHAR)) END"
-        )
+        truth_cid_sql = f"CASE WHEN ({clean_sql}) IS NULL THEN '__singleton_truth__' || ({uid_expr}) ELSE LOWER({_canon_src_sql(t_src_ref, src_canon_map)}) || '::' || ({clean_sql}) END"
     else:
-        uid_expr = f"CAST(c.{q_cu} AS VARCHAR)"
+        truth_cid_sql = f"COALESCE({clean_sql}, '__singleton_truth__' || ({uid_expr}))"
+    pred_cid_sql = f"COALESCE(CAST(c.cluster_id AS VARCHAR), '__singleton_pred__' || ({uid_expr}))"
     q = (
-        f"WITH joined AS (SELECT {uid_expr} AS uid, CAST(c.cluster_id AS VARCHAR) AS pred_cid, COALESCE({clean_sql}, '__singleton_truth__' || ({uid_expr})) AS truth_cid FROM {c_id} c JOIN {t_id} t ON {join_cond}), "
+        f"WITH joined AS (SELECT {uid_expr} AS uid, {pred_cid_sql} AS pred_cid, {truth_cid_sql} AS truth_cid FROM {t_id} t LEFT JOIN {c_id} c ON {join_cond}), "
         "pc AS (SELECT pred_cid, COUNT(*)::DOUBLE AS ps FROM joined GROUP BY pred_cid), tc AS (SELECT truth_cid, COUNT(*)::DOUBLE AS ts FROM joined GROUP BY truth_cid), "
         "ic AS (SELECT pred_cid, truth_cid, COUNT(*)::DOUBLE AS isz FROM joined GROUP BY pred_cid, truth_cid) "
         "SELECT COALESCE(SUM((ic.isz * ic.isz) / pc.ps) / NULLIF(SUM(ic.isz), 0), 0.0), COALESCE(SUM((ic.isz * ic.isz) / tc.ts) / NULLIF(SUM(ic.isz), 0), 0.0) FROM ic JOIN pc ON ic.pred_cid = pc.pred_cid JOIN tc ON ic.truth_cid = tc.truth_cid"
@@ -387,8 +448,9 @@ def _resolve_edge_source(con: duckdb.DuckDBPyConnection, scored_dir: Path | Sequ
     return (su.project_select_sql(con, "scored_pairs", is_table=True), []) if su.table_exists(con, "scored_pairs") else (None, [])
 
 
-def _format_suspicious_item(cid: Any, s: int, dens: float, is_hb: bool, c_br: list[tuple[Any, Any]], hb_limit: int) -> dict[str, Any]:
-    checks = ((is_hb, f"Oversized hairball (> {hb_limit} nodes)"), (bool(c_br) and s >= 3, "Critical bridge edge detected"), (dens < 0.5 and s >= 3, "Low internal density"), (s > 20, "Large cluster size"))
+def _format_suspicious_item(cid: Any, s: int, dens: float, is_hb: bool, c_br: list[tuple[Any, Any]], hb_limit: int, hb_edge_limit: int | None = None) -> dict[str, Any]:
+    ed_lim = hb_edge_limit if hb_edge_limit is not None else max(HAIRBALL_EDGE_LIMIT, hb_limit * 10)
+    checks = ((is_hb, f"Oversized hairball (> {hb_limit} nodes or > {ed_lim} edges)"), (bool(c_br) and s >= 3, "Critical bridge edge detected"), (dens < 0.5 and s >= 3, "Low internal density"), (s > 20, "Large cluster size"))
     return {"cluster_id": cid, "size": s, "density": round(dens, 4), "reason": "; ".join(r for cond, r in checks if cond), "bridge_edges": c_br, "is_oversized_hairball": is_hb}
 
 
@@ -676,8 +738,9 @@ def cluster_predictions(
     q_el = su.escape_identifier(su.resolve_pair_id_col(edge_cols, "l", preferred_uid=pref_uid, default="unique_id_l") or "unique_id_l")
     q_er = su.escape_identifier(su.resolve_pair_id_col(edge_cols, "r", preferred_uid=pref_uid, default="unique_id_r") or "unique_id_r")
     ul, ur = (_qualify_uid_sql(q_el, "source_dataset_l", eff_canon), _qualify_uid_sql(q_er, "source_dataset_r", eff_canon)) if (has_ms and edge_has_src) else (q_el, q_er)
+    sbl_cross = f" AND LOWER({_canon_src_sql('source_dataset_l', eff_canon)}) != LOWER({_canon_src_sql('source_dataset_r', eff_canon)})" if (use_sbl and has_ms and edge_has_src) else ""
     con.execute(
-        f"CREATE OR REPLACE TEMP TABLE _fused_clustering_edges AS WITH se AS ({edge_sql}) SELECT {ul} AS unique_id_l, {ur} AS unique_id_r, COALESCE(match_weight, 0.0) AS match_weight FROM se WHERE COALESCE(match_weight, 0.0) >= {float(threshold_match_weight)}"
+        f"CREATE OR REPLACE TEMP TABLE _fused_clustering_edges AS WITH se AS ({edge_sql}) SELECT {ul} AS unique_id_l, {ur} AS unique_id_r, COALESCE(match_weight, 0.0) AS match_weight FROM se WHERE COALESCE(match_weight, 0.0) >= {float(threshold_match_weight)}{sbl_cross}"
     )
     if ctx is not None:
         ctx.check_cancelled()

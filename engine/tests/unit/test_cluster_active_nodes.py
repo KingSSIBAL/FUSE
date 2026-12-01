@@ -472,3 +472,33 @@ def test_sbl_seed_sensitive_random_and_highest_weight_vs_lowest_id() -> None:
         assert next(u for u, c in run_map.items() if c == run_map[1] and u != 1) == partners_by_seed[7]
     finally:
         con.close()
+
+
+def test_multisource_sbl_ignores_within_source_edges_and_preserves_3source_links() -> None:
+    """Verify multi-source 1:1 single_best_links ignores intra-source edges instead of falling back to 2-source mode."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('1'), ('2'); "
+            "CREATE TABLE src_b (unique_id VARCHAR); INSERT INTO src_b VALUES ('1'); "
+            "CREATE TABLE src_c (unique_id VARCHAR); INSERT INTO src_c VALUES ('1'); "
+            "CREATE TABLE sc_lad (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sc_lad VALUES ('a', '1', 'a', '2', 9.0), ('a', '1', 'b', '1', 8.0), ('b', '1', 'c', '1', 8.0);"
+        )
+        sm = runner.cluster_predictions(con, scored_table="sc_lad", threshold_match_weight=0.0, output_table="cl_lad_sbl", single_best_links=True, input_tables=["src_a", "src_b", "src_c"])
+        cmap = dict(con.execute("SELECT unique_id, cluster_id FROM cl_lad_sbl").fetchall())
+        assert sm.total_records == 4
+        assert cmap["a:1"] == cmap["b:1"] == cmap["c:1"]
+        assert cmap["a:2"] != cmap["a:1"]
+
+        con.execute(
+            "CREATE TABLE pfx_nodes (unique_id VARCHAR); INSERT INTO pfx_nodes VALUES ('a:1'), ('a:2'), ('b:1'), ('c:1'); "
+            "CREATE TABLE pfx_edges (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO pfx_edges VALUES ('a:1', 'a:2', 9.0), ('a:1', 'b:1', 8.0), ('b:1', 'c:1', 8.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "pfx_nodes", "pfx_edges", "cl_pfx_sbl")
+        pmap = dict(con.execute("SELECT unique_id, cluster_id FROM cl_pfx_sbl").fetchall())
+        assert pmap["a:1"] == pmap["b:1"] == pmap["c:1"]
+        assert pmap["a:2"] != pmap["a:1"]
+    finally:
+        con.close()

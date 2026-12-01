@@ -9,7 +9,7 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import duckdb
 import orjson
@@ -17,6 +17,9 @@ from pydantic import Field
 
 from fused_engine import sqlutil as su
 from fused_engine.schemas import FrequencyItem, FuseBaseModel, HistogramBucket, JunkStats
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 _PC = "column_name dtype total_count null_count null_percentage distinct_count min_value max_value avg_string_length top_frequencies_json histogram_buckets_json junk_stats_json suggested_semantic_type confidence profiled_at"
 PROFILE_COLUMNS: tuple[str, ...] = tuple(_PC.split())
@@ -278,9 +281,10 @@ def _resolve_placeholders(placeholders: set[str] | frozenset[str] | None) -> tup
     return active_ph, ph_sql
 
 
-def _col_agg_exprs(ce: str, ph_sql: str, total_rows: int | None) -> str:
+def _col_agg_exprs(ce: str, ph_sql: str, total_rows: int | None, dtype: str = "VARCHAR") -> str:
     df = f"approx_count_distinct({ce})" if total_rows is not None and total_rows > 500_000 else f"count(DISTINCT {ce})"
-    return f"count(*) - count({ce}), {df}, cast(min({ce}) as varchar), cast(max({ce}) as varchar), round(avg(length(cast({ce} as varchar))), 4), {_junk_filter_sql(ce, ph_sql)}"
+    nan_flt = f" FILTER (WHERE NOT isnan({ce}))" if is_float_type(dtype) else ""
+    return f"count(*) - count({ce}), {df}, cast(min({ce}){nan_flt} as varchar), cast(max({ce}){nan_flt} as varchar), round(avg(length(cast({ce} as varchar))), 4), {_junk_filter_sql(ce, ph_sql)}"
 
 
 def _build_junk_stats(cur: duckdb.DuckDBPyConnection, col_esc: str, tbl_esc: str, tot: int, jrow: tuple[Any, ...], active_ph: set[str], ph_sql: str, *, sample_rows: int | None = None) -> JunkStats:
@@ -309,7 +313,11 @@ def _build_junk_stats(cur: duckdb.DuckDBPyConnection, col_esc: str, tbl_esc: str
 def _materialize_col_metrics_and_junk(
     cur: duckdb.DuckDBPyConnection, col: str, dtype: str, tot: int, vals: tuple[Any, ...], bd_te: str, active_ph: set[str], ph_sql: str, bd_sample_rows: int | None = None
 ) -> tuple[ColumnMetricsResult, JunkStats]:
-    nulls, dist, min_v, max_v, avg_l = int(vals[0] or 0), int(vals[1] or 0), vals[2], vals[3], vals[4]
+    nulls = int(vals[0] or 0)
+    dist = min(max(0, tot - nulls), int(vals[1] or 0))
+    min_v = vals[2]
+    max_v = vals[3]
+    avg_l = vals[4]
     npct = round(nulls * 100.0 / tot, 4) if tot > 0 else 0.0
     m = ColumnMetricsResult(col, dtype, tot, nulls, npct, dist, None if min_v is None else str(min_v), None if max_v is None else str(max_v), None if avg_l is None else float(avg_l))
     return m, _build_junk_stats(cur, su.escape_identifier(col), bd_te, tot, vals[5:13], active_ph, ph_sql, sample_rows=bd_sample_rows)
@@ -331,7 +339,7 @@ def profile_column_metrics_and_junk(
     bd_te = _table_ref(breakdown_table) if breakdown_table is not None else te
     df = f"approx_count_distinct({ce})" if total_rows is not None and total_rows > 500_000 else f"count(DISTINCT {ce})"
     jf = _junk_filter_sql(ce, ph_sql)
-    mids = (_col_agg_exprs(ce, ph_sql, total_rows), f"count(*) - count({ce}), {df}, NULL, NULL, NULL, {jf}", f"count(*) - count({ce}), {df}, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0")
+    mids = (_col_agg_exprs(ce, ph_sql, total_rows, dtype), f"count(*) - count({ce}), {df}, NULL, NULL, NULL, {jf}", f"count(*) - count({ce}), {df}, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0")
     if not (rows := next((rs for mid in mids if (rs := _try_rows(cur, f"SELECT count(*), {mid} FROM {te}"))), [])):
         return ColumnMetricsResult(column_name, dtype, 0, 0, 0.0, 0, None, None, None), JunkStats()
     row = rows[0]
@@ -345,7 +353,7 @@ def _batch_profile_metrics_and_junk(
         return {}
     active_ph, ph_sql = _resolve_placeholders(None)
     prof_te, bd_te = _table_ref(prof_tbl), _table_ref(bd_tbl)
-    exprs = ", ".join(_col_agg_exprs(su.escape_identifier(c), ph_sql, total_rows) for c, _ in cols_and_dtypes)
+    exprs = ", ".join(_col_agg_exprs(su.escape_identifier(c), ph_sql, total_rows, dt) for c, dt in cols_and_dtypes)
     if not (rows := _try_rows(cur, f"SELECT count(*), {exprs} FROM {prof_te}")):
         return {}
     row, tot, out = rows[0], int(rows[0][0]), dict[str, tuple[ColumnMetricsResult, JunkStats]]()
@@ -542,54 +550,109 @@ def _prepare_profile_tables(cur: duckdb.DuckDBPyConnection, view_name: str, sour
     return (smp_tbl, smp_tbl, smp_rows, smp_tbl, None) if sample_cap is not None else (smp_tbl, view_name, total_rows, smp_tbl, smp_rows)
 
 
-def run_profile_job(ctx: Any) -> None:  # noqa: C901, PLR0915  # ponytail: split when next touched
-    if not su.SAFE_IDENTIFIER_REGEX.match(source_name := ctx.params.get("source_name") or "default"):
+def _resolve_profile_targets(cur: duckdb.DuckDBPyConnection, view_name: str, req_cols: Any) -> tuple[dict[str, str], list[str]]:
+    if not su.table_exists(cur, view_name):
+        raise ValueError(f"Source table or view '{view_name}' does not exist in DuckDB.")
+    schema = {str(c[0]): str(c[1]) for c in cur.execute(f"DESCRIBE {su.escape_identifier(view_name)}").fetchall() if str(c[0]) != "__row"}
+    if not req_cols:
+        return schema, list(schema)
+    targets = [c for c in req_cols if c in schema]
+    if not targets:
+        raise ValueError(f"Requested columns {req_cols} not found in '{view_name}'")
+    return schema, targets
+
+
+def _profile_single_column(
+    ctx: Any,
+    cur: duckdb.DuckDBPyConnection,
+    source_name: str,
+    col: str,
+    dt: str,
+    prof_tbl: str,
+    prof_rows: int,
+    fh_tbl: str,
+    fh_smp_rows: int | None,
+    batched: Mapping[str, tuple[ColumnMetricsResult, JunkStats]],
+    seed: int,
+    chk_out: str,
+    total_rows: int,
+) -> int:
+    c_t0 = time.monotonic()
+    m, jk = batched[col] if col in batched else profile_column_metrics_and_junk(cur, prof_tbl, col, dt, prof_rows, breakdown_table=fh_tbl, breakdown_sample_rows=fh_smp_rows)
+    eff_rows = m.total_count
+    ctx.check_cancelled()
+    freqs = compute_top_frequencies(cur, fh_tbl, col, 10, eff_rows, seed=seed, sample_rows=fh_smp_rows)
+    ctx.check_cancelled()
+    hist = compute_histogram_buckets(cur, fh_tbl, col, dt, 10, eff_rows, seed=seed, sample_rows=fh_smp_rows)
+    ctx.check_cancelled()
+    sg_cur = None if m.null_count >= m.total_count else cur
+    sg = suggest_semantic_type(col, dt, total_count=m.total_count, distinct_count=m.distinct_count, avg_length=m.avg_string_length, top_frequencies=freqs, junk_stats=jk, cur=sg_cur, source_name=source_name, seed=seed)
+    save_column_profile(
+        cur, source_name, ColumnProfile(col, dt, m.total_count, m.null_count, m.null_percentage, m.distinct_count, m.min_value, m.max_value, m.avg_string_length, freqs, hist, jk, sg.suggested_type, sg.confidence, datetime.now(UTC))
+    )
+    ctx.record_checkpoint("column", col, chk_out, total_rows, int((time.monotonic() - c_t0) * 1000), "done")
+    return eff_rows
+
+
+def _run_profile_columns_loop(
+    ctx: Any, cur: duckdb.DuckDBPyConnection, source_name: str, schema: Mapping[str, str], targets: list[str], prof_tbl: str, prof_rows: int, fh_tbl: str, fh_smp_rows: int | None, seed: int, chk_out: str, total_rows: int, units_total: int
+) -> None:
+    session_t0 = time.monotonic()
+    pending = [(c, schema[c]) for c in targets if not (ctx.is_checkpoint_done("column", c) and get_column_profile_cache(cur, source_name, c) is not None)]
+    batched = _batch_profile_metrics_and_junk(cur, prof_tbl, pending, prof_rows, fh_tbl, fh_smp_rows, ctx=ctx)
+    session_done = 0
+    for idx, col in enumerate(targets, 1):
+        ctx.check_cancelled()
+        done = 1 + idx
+        if ctx.is_checkpoint_done("column", col) and get_column_profile_cache(cur, source_name, col) is not None:
+            ctx.report_progress(units_done=done, units_total=units_total, rows_out=total_rows)
+            continue
+        prof_rows = _profile_single_column(ctx, cur, source_name, col, schema[col], prof_tbl, prof_rows, fh_tbl, fh_smp_rows, batched, seed, chk_out, total_rows)
+        session_done += 1
+        elapsed = max(time.monotonic() - session_t0, 0.001)
+        eta_s = int((units_total - done) / (session_done / elapsed))
+        ctx.report_progress(units_done=done, units_total=units_total, eta_s=eta_s, rows_out=total_rows)
+
+
+def _parse_profile_sample_cap(raw_ss: Any) -> int | None:
+    if isinstance(raw_ss, int) and not isinstance(raw_ss, bool) and raw_ss > 0:
+        return int(raw_ss)
+    return None
+
+
+def _cleanup_profile_cursor(cur: duckdb.DuckDBPyConnection, smp_tbl: str | None) -> None:
+    if smp_tbl:
+        with contextlib.suppress(Exception):
+            cur.execute(f"DROP TABLE IF EXISTS {su.escape_identifier(smp_tbl)}")
+    with contextlib.suppress(Exception):
+        cur.close()
+
+
+def run_profile_job(ctx: Any) -> None:
+    source_name = ctx.params.get("source_name") or "default"
+    if not su.SAFE_IDENTIFIER_REGEX.match(source_name):
         raise ValueError(f"Invalid source identifier: '{source_name}'")
-    req_cols, t0, cur, view_name = ctx.params.get("columns"), time.monotonic(), ctx.get_duckdb_cursor(), f"src_{source_name}"
-    raw_ss = ctx.params.get("sample_size")
-    sample_cap = int(raw_ss) if isinstance(raw_ss, int) and not isinstance(raw_ss, bool) and raw_ss > 0 else None
-    seed = su.resolve_project_seed(ctx.store.read_config() if callable(getattr(ctx.store, "read_config", None)) else None)
+    t0 = time.monotonic()
+    cur = ctx.get_duckdb_cursor()
+    view_name = f"src_{source_name}"
+    sample_cap = _parse_profile_sample_cap(ctx.params.get("sample_size"))
+    read_cfg = getattr(ctx.store, "read_config", None)
+    seed = su.resolve_project_seed(read_cfg() if callable(read_cfg) else None)
     smp_tbl: str | None = None
     try:
         ctx.check_cancelled()
-        if not su.table_exists(cur, view_name):
-            raise ValueError(f"Source table or view '{view_name}' does not exist in DuckDB.")
-        schema = {str(c[0]): str(c[1]) for c in cur.execute(f"DESCRIBE {su.escape_identifier(view_name)}").fetchall() if str(c[0]) != "__row"}
-        if req_cols and not (targets := [c for c in req_cols if c in schema]):
-            raise ValueError(f"Requested columns {req_cols} not found in '{view_name}'")
-        targets = [c for c in req_cols if c in schema] if req_cols else list(schema)
+        schema, targets = _resolve_profile_targets(cur, view_name, ctx.params.get("columns"))
         total_rows = su.count_table_rows(cur, view_name, ctx.store, source_name)
         if callable(set_cnt := getattr(ctx.store, "set_table_count", None)):
             with contextlib.suppress(Exception):
                 set_cnt(source_name, total_rows)
         smp_tbl, prof_tbl, prof_rows, fh_tbl, fh_smp_rows = _prepare_profile_tables(cur, view_name, source_name, targets, total_rows, sample_cap, seed)
         ensure_profile_table(cur, source_name)
-        chk_out, units_total = (str(ctx.store.duckdb_path) if not ctx.store.in_memory else view_name), len(targets) + 2
+        chk_out = str(ctx.store.duckdb_path) if not ctx.store.in_memory else view_name
+        units_total = len(targets) + 2
         ctx.record_checkpoint("init", source_name, chk_out, total_rows, int((time.monotonic() - t0) * 1000), "done")
         ctx.report_progress(units_done=1, units_total=units_total, rows_out=total_rows)
-        pending = [(c, schema[c]) for c in targets if not (ctx.is_checkpoint_done("column", c) and get_column_profile_cache(cur, source_name, c) is not None)]
-        batched = _batch_profile_metrics_and_junk(cur, prof_tbl, pending, prof_rows, fh_tbl, fh_smp_rows, ctx=ctx)
-        for idx, col in enumerate(targets, 1):
-            ctx.check_cancelled()
-            if ctx.is_checkpoint_done("column", col) and get_column_profile_cache(cur, source_name, col) is not None:
-                ctx.report_progress(units_done=1 + idx, units_total=units_total, rows_out=total_rows)
-                continue
-            c_t0, dt = time.monotonic(), schema[col]
-            m, jk = batched[col] if col in batched else profile_column_metrics_and_junk(cur, prof_tbl, col, dt, prof_rows, breakdown_table=fh_tbl, breakdown_sample_rows=fh_smp_rows)
-            prof_rows = m.total_count
-            ctx.check_cancelled()
-            freqs = compute_top_frequencies(cur, fh_tbl, col, 10, prof_rows, seed=seed, sample_rows=fh_smp_rows)
-            ctx.check_cancelled()
-            hist = compute_histogram_buckets(cur, fh_tbl, col, dt, 10, prof_rows, seed=seed, sample_rows=fh_smp_rows)
-            ctx.check_cancelled()
-            sg_cur = None if m.null_count >= m.total_count else cur
-            sg = suggest_semantic_type(col, dt, total_count=m.total_count, distinct_count=m.distinct_count, avg_length=m.avg_string_length, top_frequencies=freqs, junk_stats=jk, cur=sg_cur, source_name=source_name, seed=seed)
-            save_column_profile(
-                cur, source_name, ColumnProfile(col, dt, m.total_count, m.null_count, m.null_percentage, m.distinct_count, m.min_value, m.max_value, m.avg_string_length, freqs, hist, jk, sg.suggested_type, sg.confidence, datetime.now(UTC))
-            )
-            ctx.record_checkpoint("column", col, chk_out, total_rows, int((time.monotonic() - c_t0) * 1000), "done")
-            done, elapsed = 1 + idx, max(time.monotonic() - t0, 0.001)
-            ctx.report_progress(units_done=done, units_total=units_total, eta_s=int((units_total - done) / (done / elapsed)), rows_out=total_rows)
+        _run_profile_columns_loop(ctx, cur, source_name, schema, targets, prof_tbl, prof_rows, fh_tbl, fh_smp_rows, seed, chk_out, total_rows, units_total)
         ctx.check_cancelled()
         if not ctx.store.in_memory:
             ptbl = f"profile_{source_name}"
@@ -597,8 +660,4 @@ def run_profile_job(ctx: Any) -> None:  # noqa: C901, PLR0915  # ponytail: split
         ctx.record_checkpoint("cache", source_name, chk_out, total_rows, int((time.monotonic() - t0) * 1000), "done")
         ctx.report_progress(units_done=units_total, units_total=units_total, eta_s=0, rows_out=total_rows)
     finally:
-        if smp_tbl:
-            with contextlib.suppress(Exception):
-                cur.execute(f"DROP TABLE IF EXISTS {su.escape_identifier(smp_tbl)}")
-        with contextlib.suppress(Exception):
-            cur.close()
+        _cleanup_profile_cursor(cur, smp_tbl)

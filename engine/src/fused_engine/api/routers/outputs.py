@@ -594,7 +594,7 @@ def _create_weighted_clusters_export_view(con: Any, store: ProjectStore, tbl: st
     cl_cols = describe_cols(con, tbl)
     if {"min_weight", "max_weight", "mean_weight"} <= {c.lower() for c in cl_cols}:
         return None
-    _, threshold, scored_src, cfg, hb_cutoff = _resolve_clusters_context(con, store, raw_mv)
+    _, threshold, scored_src, cfg, _ = _resolve_clusters_context(con, store, raw_mv)
     q_tbl = escape_identifier(tbl)
     c_uid_col = _resolve_clusters_uid_col(con, tbl, cfg)
     use_comp = _is_multisource_clusters(con, tbl, cfg, scored_src=scored_src)
@@ -609,7 +609,7 @@ def _create_weighted_clusters_export_view(con: Any, store: ProjectStore, tbl: st
         return view_name
     m_uid = _clusters_uid_sql({c.lower() for c in cl_cols}, alias="c", is_ms=use_comp, source_canon_map=src_canon_map, lower_pfx=True, uid_col=c_uid_col)
     sizes_cte = f"cluster_sizes AS (SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size FROM {q_tbl} GROUP BY cluster_id)"
-    members_cte = f"members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cluster_id, {m_uid} AS uid FROM {q_tbl} c JOIN cluster_sizes cs ON CAST(c.cluster_id AS VARCHAR) = cs.cluster_id WHERE cs.size > 1 AND cs.size <= {hb_cutoff})"
+    members_cte = f"members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cluster_id, {m_uid} AS uid FROM {q_tbl} c JOIN cluster_sizes cs ON CAST(c.cluster_id AS VARCHAR) = cs.cluster_id WHERE cs.size > 1)"
     weights_cte = _intra_cluster_weights_cte_sql(sp_info, repr(float(threshold)))
     con.execute(
         f"CREATE OR REPLACE VIEW {q_view} AS WITH {sizes_cte}, {members_cte}, {weights_cte} "
@@ -677,11 +677,12 @@ def list_clusters(limit: Annotated[int, Query(ge=1, le=5000)] = 500, model_versi
                 return [ClusterSummaryItem.model_validate(r) for r in raw_unscored]
             m_uid = _clusters_uid_sql({c.lower() for c in describe_cols(con, tbl)}, alias="c", is_ms=use_comp, source_canon_map=src_canon_map, lower_pfx=True, uid_col=c_uid_col)
             weights_cte = _intra_cluster_weights_cte_sql(sp_info, "?")
+            hb_edge_cutoff = max(5000, hb_cutoff * 10)
             sql = (
-                f"WITH top_clusters AS (SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, (COUNT(*) > {hb_cutoff}) AS is_oversized_hairball, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label FROM {q_tbl} GROUP BY cluster_id ORDER BY size DESC, cluster_id LIMIT {int(limit)}), "
-                f"members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cluster_id, {m_uid} AS uid FROM {q_tbl} c JOIN top_clusters tc ON CAST(c.cluster_id AS VARCHAR) = tc.cluster_id WHERE tc.size > 1 AND NOT tc.is_oversized_hairball), "
+                f"WITH top_clusters AS (SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label FROM {q_tbl} GROUP BY cluster_id ORDER BY size DESC, cluster_id LIMIT {int(limit)}), "
+                f"members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cluster_id, {m_uid} AS uid FROM {q_tbl} c JOIN top_clusters tc ON CAST(c.cluster_id AS VARCHAR) = tc.cluster_id WHERE tc.size > 1), "
                 f"{weights_cte} "
-                f"SELECT tc.cluster_id, tc.size, CASE WHEN tc.size <= 1 THEN 1.0::DOUBLE ELSE LEAST(1.0::DOUBLE, (2.0 * COALESCE(ec.edge_cnt, 0.0)) / (tc.size::DOUBLE * (tc.size - 1)::DOUBLE)) END AS density, tc.is_oversized_hairball, tc.canonical_label, ec.min_weight, ec.max_weight, ec.mean_weight FROM top_clusters tc LEFT JOIN edge_counts ec ON tc.cluster_id = ec.cluster_id ORDER BY tc.size DESC, tc.cluster_id"
+                f"SELECT tc.cluster_id, tc.size, CASE WHEN tc.size <= 1 THEN 1.0::DOUBLE ELSE LEAST(1.0::DOUBLE, (2.0 * COALESCE(ec.edge_cnt, 0.0)) / (tc.size::DOUBLE * (tc.size - 1)::DOUBLE)) END AS density, (tc.size > {hb_cutoff} OR COALESCE(ec.edge_cnt, 0) > {hb_edge_cutoff}) AS is_oversized_hairball, tc.canonical_label, ec.min_weight, ec.max_weight, ec.mean_weight FROM top_clusters tc LEFT JOIN edge_counts ec ON tc.cluster_id = ec.cluster_id ORDER BY tc.size DESC, tc.cluster_id"
             )
             return [ClusterSummaryItem.model_validate(r) for r in con.execute(sql, [threshold]).to_arrow_table().to_pylist()]
     except HTTPException:
@@ -796,9 +797,12 @@ def _query_cluster_edges_and_stats(
     s_proj = ", ".join(f"s.{escape_identifier(c)}" for c in p_cols)
     e_proj = ", ".join(escape_identifier(c) for c in p_cols)
     mw_col = next((c for c in p_cols if c.lower() == "match_weight"), None)
+    mw_ord = f"COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0) DESC, " if mw_col is not None else ""
     cte_sql = (
         f"WITH uid_set AS (SELECT DISTINCT {m_uid} AS uid FROM {q_tbl} c WHERE CAST(c.cluster_id AS VARCHAR) = ?), "
-        f"cluster_edges AS (SELECT DISTINCT {s_proj} FROM {sp_ref} s JOIN uid_set u1 ON {sp_l} = u1.uid JOIN uid_set u2 ON {sp_r} = u2.uid WHERE COALESCE(s.match_weight, 0.0) >= ? AND {sp_l} != {sp_r}) "
+        f"cluster_edges AS (SELECT {s_proj} FROM {sp_ref} s JOIN uid_set u1 ON {sp_l} = u1.uid JOIN uid_set u2 ON {sp_r} = u2.uid "
+        f"WHERE COALESCE(s.match_weight, 0.0) >= ? AND {sp_l} != {sp_r} "
+        f"QUALIFY ROW_NUMBER() OVER (PARTITION BY LEAST({sp_l}, {sp_r}), GREATEST({sp_l}, {sp_r}) ORDER BY {mw_ord}{sp_l} ASC, {sp_r} ASC) = 1) "
     )
     if mw_col is not None:
         q_mw = escape_identifier(mw_col)

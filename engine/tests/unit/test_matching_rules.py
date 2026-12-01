@@ -10,7 +10,7 @@ import pytest
 from fused_engine.api.routers.blocking import estimate_suggestion_pairs
 from fused_engine.api.routers.comparisons import get_comparison_palette, get_comparisons_settings_json
 from fused_engine.api.routers.ingest import refresh_mapped_source_views
-from fused_engine.comparisons import list_builtin_templates
+from fused_engine.comparisons import hoist_sentinel_null_level, list_builtin_templates
 from fused_engine.ingest import _invalidate_source_caches
 from fused_engine.presets import _PRESET_CONFIGS
 from fused_engine.schemas import ComparisonConfig, ComparisonTemplate
@@ -464,3 +464,34 @@ async def test_custom_preset_non_empty_guard_tf_invalidation_and_sampled_suggest
         est_link = estimate_suggestion_pairs(con, ["sug_big", "sug_big_r"], ["k"], "link_only", [{"k": "k"}, {"k": "k"}], seed=7)
     assert est_link > 0
     assert est_link % 400 == 0
+
+
+def test_jaccard_empty_string_null_hoisting_and_symmetric_preset_amount(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify hoist_sentinel_null_level guards empty strings on jaccard without jaccard=-100 and presets.py amount is symmetric."""
+    jac_cfg = hoist_sentinel_null_level(
+        {
+            "output_column_name": "addr",
+            "comparison_levels": [
+                {"sql_condition": '"addr_l" IS NULL OR "addr_r" IS NULL', "is_null_level": True, "label_for_charts": "Null"},
+                {"sql_condition": '"addr_l" = "addr_r"', "label_for_charts": "Exact"},
+                {"sql_condition": 'jaccard("addr_l", "addr_r") >= 0.8', "label_for_charts": "Jaccard >= 0.8"},
+                {"sql_condition": "ELSE", "label_for_charts": "Else"},
+            ],
+        }
+    )
+    null_sql = jac_cfg.comparison_levels[0].sql_condition
+    assert "jaccard(" not in null_sql.lower()
+    assert 'length("addr_l") = 0' in null_sql
+    assert 'length("addr_r") = 0' in null_sql
+
+    ephemeral_duckdb_con.execute("CREATE TABLE jac_emp (unique_id INT, addr VARCHAR); INSERT INTO jac_emp VALUES (1, ''), (2, ''), (3, 'Main St');")
+    sd = compile_settings_dict({"link_type": "dedupe_only", "comparisons": [jac_cfg.model_dump()], "blocking_rules": ["l.unique_id < r.unique_id"]})
+    rows = create_splink_linker(ephemeral_duckdb_con, "jac_emp", sd).inference.predict().as_duckdbpyrelation().fetchall()
+    assert len(rows) == 3
+
+    amt_cmp = next(c for c in _PRESET_CONFIGS["transactions_origin_destination"]["comparisons"] if c["output_column_name"] == "amount")
+    lvl_12 = next(lv["sql_condition"] for lv in amt_cmp["comparison_levels"] if "0.12" in lv["sql_condition"])
+    fwd = ephemeral_duckdb_con.execute(f"SELECT {lvl_12} FROM (SELECT 100.0 AS amount_l, 88.5 AS amount_r)").fetchone()
+    rev = ephemeral_duckdb_con.execute(f"SELECT {lvl_12} FROM (SELECT 88.5 AS amount_l, 100.0 AS amount_r)").fetchone()
+    assert fwd == (True,)
+    assert rev == (True,)

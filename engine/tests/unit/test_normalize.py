@@ -537,3 +537,11 @@ def test_dedupe_only_incremental_delta_normalization_and_union_by_name(temp_proj
     assert rows_both == [(1, "ALICE"), (2, "BOB")]
     assert tbls_mixed == {"main": "_fuse_dedupe_all"}
     assert rows_mixed == [(1, "ALICE"), (2, None)]
+
+
+def test_sample_distinct_ratios_uses_full_relation_cardinality(norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore) -> None:
+    """Verify unprofiled >10k-row tables compute approx_count_distinct(col) / COUNT(*) over the full relation instead of 10k sample size."""
+    norm_con.execute("CREATE TABLE src_medcard AS SELECT range + 1 AS __row, concat('v_', range % 5000) AS code FROM range(100000)")
+    m_code = _macro("m_code", "CleanCode", "code", "code_clean", ["date_iso"])
+    sql_med, _ = _prepare_source_norm(norm_con, "medcard", [m_code], SynonymStore(temp_project_store))
+    assert 'CREATE OR REPLACE TEMP TABLE "__dict_' in sql_med

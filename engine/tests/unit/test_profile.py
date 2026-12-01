@@ -252,3 +252,49 @@ def test_run_profile_job_batches_metrics_and_samples_placeholder_breakdown() -> 
         assert cp_fb is not None
         assert cp_fb.junk_stats is not None
         assert cp_fb.junk_stats.placeholder_count == 72_000
+
+
+def test_profile_hll_clamp_float_nan_guard_and_resumed_session_eta(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Verify HLL distinct_count clamps to total-nulls, float min/max ignores NaN, and resumed ETA uses session-only column rate."""
+    mem_db.execute("CREATE TABLE thll AS SELECT i FROM range(600000) t(i); CREATE TABLE tnan (v DOUBLE); INSERT INTO tnan VALUES (1.0), (2.0), (CAST('NaN' AS DOUBLE));")
+    m_hll, _ = profile_column_metrics_and_junk(mem_db, "thll", "i", dtype="BIGINT", total_rows=600_000)
+    assert m_hll.distinct_count == 600_000
+
+    m_nan, _ = profile_column_metrics_and_junk(mem_db, "tnan", "v", dtype="DOUBLE", total_rows=3)
+    assert m_nan.min_value == "1.0"
+    assert m_nan.max_value == "2.0"
+
+    with ProjectStore(":memory:", in_memory=True) as pst:
+        pst.initialize_layout("ProfResumeEta")
+        pcon = pst.get_duckdb_connection()
+        cols_ddl = ", ".join(f"'v' AS c{k}" for k in range(1, 11))
+        pcon.execute(f"CREATE VIEW src_res_eta AS SELECT {cols_ddl}")
+        ensure_profile_table(pcon, "res_eta")
+        with pst.get_sqlite_session() as s:
+            s.add(Job(id="j_res_eta", kind="profile", status="running"))
+            s.commit()
+        ctx = JobContext("j_res_eta", "profile", {"source_name": "res_eta"}, pst, threading.Event())
+        for k in range(1, 9):
+            col_k = f"c{k}"
+            save_column_profile(pcon, "res_eta", ColumnProfile(col_k, "VARCHAR", 1, 0, 0.0, 1, "v", "v", 1.0, [], [], JunkStats(), None, None, datetime.now(UTC)))
+            ctx.record_checkpoint("column", col_k, "src_res_eta", 1, 1, "done")
+
+        etas: list[int] = []
+        orig_report = ctx.report_progress
+
+        def _capture_progress(*args: object, **kwargs: object) -> None:
+            eta_val = kwargs.get("eta_s")
+            if isinstance(eta_val, int):
+                etas.append(eta_val)
+            orig_report(*args, **kwargs)  # type: ignore[arg-type]
+
+        clock = [100.0]
+
+        def _fake_mono() -> float:
+            clock[0] += 2.0
+            return clock[0]
+
+        with patch.object(ctx, "report_progress", side_effect=_capture_progress), patch("fused_engine.profile.time.monotonic", side_effect=_fake_mono):
+            run_profile_job(ctx)
+
+        assert etas[0] >= 10

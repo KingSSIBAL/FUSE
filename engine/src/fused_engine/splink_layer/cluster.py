@@ -92,19 +92,18 @@ def _resolve_sbl_sources(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str,
             return srcs, "TRIM(CAST(source_dataset AS VARCHAR))"
         return [], ""
     bad_colon = con.execute(
-        f"SELECT 1 FROM {nt_q} WHERE strpos(CAST({n_uid} AS VARCHAR), ':') <= 1 "
+        f"SELECT 1 FROM {nt_q} WHERE {n_uid} IS NOT NULL AND strpos(CAST({n_uid} AS VARCHAR), ':') <= 1 "
         f"UNION ALL SELECT 1 FROM {et_q} WHERE {e_ul} != {e_ur} AND ("
-        f"strpos(CAST({e_ul} AS VARCHAR), ':') <= 1 OR strpos(CAST({e_ur} AS VARCHAR), ':') <= 1 "
-        f"OR split_part(CAST({e_ul} AS VARCHAR), ':', 1) = split_part(CAST({e_ur} AS VARCHAR), ':', 1)"
+        f"strpos(CAST({e_ul} AS VARCHAR), ':') <= 1 OR strpos(CAST({e_ur} AS VARCHAR), ':') <= 1"
         f") LIMIT 1"
     ).fetchone()
     if bad_colon is not None:
         return [], ""
     pq = (
         f"SELECT DISTINCT p FROM ("
-        f"SELECT split_part(CAST({n_uid} AS VARCHAR), ':', 1) AS p FROM {nt_q} "
-        f"UNION SELECT split_part(CAST({e_ul} AS VARCHAR), ':', 1) AS p FROM {et_q} "
-        f"UNION SELECT split_part(CAST({e_ur} AS VARCHAR), ':', 1) AS p FROM {et_q}"
+        f"SELECT split_part(CAST({n_uid} AS VARCHAR), ':', 1) AS p FROM {nt_q} WHERE {n_uid} IS NOT NULL "
+        f"UNION SELECT split_part(CAST({e_ul} AS VARCHAR), ':', 1) AS p FROM {et_q} WHERE {e_ul} IS NOT NULL "
+        f"UNION SELECT split_part(CAST({e_ur} AS VARCHAR), ':', 1) AS p FROM {et_q} WHERE {e_ur} IS NOT NULL"
         f") WHERE p IS NOT NULL AND p != ''"
     )
     psrcs = sorted(str(r[0]) for r in con.execute(pq).fetchall())
@@ -133,7 +132,8 @@ def _prepare_sbl_tables(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str, 
             "CREATE OR REPLACE TEMP TABLE _fused_sbl_edges AS "
             "SELECT e.u AS unique_id_l, e.v AS unique_id_r, nl.source_dataset AS source_dataset_l, "
             f"nr.source_dataset AS source_dataset_r, {mp} AS match_probability "
-            "FROM _fused_sbl_valid e JOIN _fused_sbl_nodes nl ON e.u = nl.unique_id JOIN _fused_sbl_nodes nr ON e.v = nr.unique_id;"
+            "FROM _fused_sbl_valid e JOIN _fused_sbl_nodes nl ON e.u = nl.unique_id JOIN _fused_sbl_nodes nr ON e.v = nr.unique_id "
+            "WHERE nl.source_dataset != nr.source_dataset;"
         )
         return
     con.execute(valid_sql)
@@ -190,6 +190,10 @@ def cluster_single_best_links_standalone(con: _Con, nodes_table: str, edges_tabl
     rt = ""
     try:
         _prepare_sbl_tables(con, nt_q, et_q, n_uid, e_ul, e_ur, ties, ec, seed=int(seed), src_sql=src_sql)
+        ec_cnt = con.execute("SELECT COUNT(*) FROM _fused_sbl_edges").fetchone()
+        if not ec_cnt or int(ec_cnt[0]) == 0:
+            con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({n_uid} AS VARCHAR) AS cluster_id, {_cols_sql(con, nt_q)} FROM {nt_q}")
+            return
         ns = api.register(raw.table("_fused_sbl_nodes"), table_name=f"__splink__input_table_0_{tok}")
         es = api.register(raw.table("_fused_sbl_edges"), table_name=f"__splink__input_table_1_{tok}")
         a = ("unique_id", "source_dataset", "unique_id_l", "unique_id_r", sbl_srcs, ties, api, None)
@@ -375,7 +379,7 @@ def compute_splink_graph_metrics(con: _Con, clusters_table: str, edges_table: st
             try:
                 dp = cast("_c.SplinkDataFrame", cast("Any", lnk)._table_to_splink_dataframe(es, es))
                 dc = cast("_c.SplinkDataFrame", cast("Any", lnk)._table_to_splink_dataframe(cs, cs))
-                gm = lnk.clustering.compute_graph_metrics(dp, dc, threshold_match_probability=0.5)
+                gm = lnk.clustering.compute_graph_metrics(dp, dc, threshold_match_probability=0.0)
                 _read_splink_gm_outputs(con, gm, include_node_centrality, cent, dens, bridges)
             finally:
                 if gm is not None:
