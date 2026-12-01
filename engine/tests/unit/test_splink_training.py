@@ -795,3 +795,177 @@ def test_prior_estimation_multisource_edge_denominators_and_3source_largest_bloc
     assert blocks_3 == [("Paris", 2)]
     assert lnk._settings_obj._probability_two_random_records_match != pytest.approx(1.0 - 1e-9)
     assert lvl._m_probability is True
+
+
+@given(
+    weights=st.lists(st.floats(min_value=1e-3, max_value=1e3, allow_nan=False, allow_infinity=False), min_size=1, max_size=50),
+    scale=st.floats(min_value=0.05, max_value=50.0, allow_nan=False, allow_infinity=False),
+    raw_prop=st.floats(min_value=1e-9, max_value=1e6, allow_nan=False, allow_infinity=False),
+)
+@hyp_settings(max_examples=40, deadline=None)
+def test_kish_neff_and_ipw_weight_properties(weights: list[float], scale: float, raw_prop: float) -> None:
+    """Verify Kish n_eff scale-invariance & Cauchy-Schwarz bounds and IPW winsorization/monotonicity invariants."""
+    # Act
+    neff = training.compute_kish_neff(weights)
+    neff_scaled = training.compute_kish_neff([w * scale for w in weights])
+    neff_equal = training.compute_kish_neff([scale] * len(weights))
+    w_clamped = training.compute_ipw_weight(propensity=raw_prop)
+
+    # Assert
+    assert 1.0 - 1e-9 <= neff <= len(weights) + 1e-9
+    assert neff_scaled == pytest.approx(neff, rel=1e-9, abs=1e-9)
+    assert neff_equal == pytest.approx(float(len(weights)), rel=1e-9, abs=1e-9)
+    assert training.IPW_WEIGHT_MIN <= w_clamped <= training.IPW_WEIGHT_MAX
+    assert training.compute_kish_neff([]) == 0.0
+    assert training.compute_kish_neff([0.0, -1.0, float("nan"), float("inf")]) == 0.0
+    assert training.compute_ipw_weight(None, None) == pytest.approx(1.0)
+    assert training.compute_ipw_weight("random", -6.0) > training.compute_ipw_weight("uncertain", -6.0) > training.compute_ipw_weight("suspicious", -6.0)
+    assert training.compute_ipw_weight("random", -6.0) > training.compute_ipw_weight("random", -2.0) > training.compute_ipw_weight("random", 2.0) > training.compute_ipw_weight("random", 6.0)
+
+
+@given(
+    p0=st.floats(min_value=1e-4, max_value=0.95, allow_nan=False, allow_infinity=False),
+    p1=st.floats(min_value=1e-4, max_value=0.95, allow_nan=False, allow_infinity=False),
+    p2=st.floats(min_value=1e-4, max_value=0.95, allow_nan=False, allow_infinity=False),
+    alpha_0_u=st.floats(min_value=20.0, max_value=500.0, allow_nan=False, allow_infinity=False),
+    n_obs=st.integers(min_value=20, max_value=60),
+    n_exact=st.integers(min_value=0, max_value=20),
+)
+@hyp_settings(max_examples=30, deadline=None)
+def test_ipw_u_shrinkage_simplex_and_clamping_property(p0: float, p1: float, p2: float, alpha_0_u: float, n_obs: int, n_exact: int) -> None:
+    """Verify _shrink_comparison_u preserves [1e-6, 1-1e-6] bounds and simplex normalization when n_eff >= gate."""
+    # Arrange
+    lv0 = MagicMock(_fix_u_probability=False, comparison_vector_value=2, is_null_level=False, _comparison_level_dict={}, _u_probability=p0)
+    lv1 = MagicMock(_fix_u_probability=False, comparison_vector_value=1, is_null_level=False, _comparison_level_dict={}, _u_probability=p1)
+    lv2 = MagicMock(_fix_u_probability=False, comparison_vector_value=0, is_null_level=False, _comparison_level_dict={}, _u_probability=p2)
+    comp = MagicMock(output_column_name="fn")
+    k_exact = min(n_exact, n_obs)
+    obs = [(2, 1.0)] * k_exact + [(0, 1.0)] * (n_obs - k_exact)
+
+    # Act
+    n_eff, updated = training._shrink_comparison_u(comp, [lv0, lv1, lv2], [p0, p1, p2], obs, alpha_0_u=alpha_0_u, min_n_eff=20.0)
+    out = [float(lv._u_probability) for lv in (lv0, lv1, lv2)]
+
+    # Assert
+    assert updated is True
+    assert n_eff == pytest.approx(float(n_obs))
+    assert sum(out) == pytest.approx(1.0, abs=1e-9)
+    assert all(training.PROB_EPSILON <= u <= 1.0 - training.PROB_EPSILON for u in out)
+
+
+def _seed_u_learning_records(con: duckdb.DuckDBPyConnection) -> None:
+    con.execute("CREATE TABLE df_u_ipw (unique_id INT, fn VARCHAR, sn VARCHAR);")
+    rows = [(i, "Alice" if i <= 30 else f"Name{i}", "Smith" if i % 2 == 0 else f"Sur{i}") for i in range(1, 61)]
+    con.executemany("INSERT INTO df_u_ipw VALUES (?, ?, ?)", rows)
+
+
+def _make_u_linker(con: duckdb.DuckDBPyConnection) -> Any:
+    cfg = {
+        "link_type": "dedupe_only",
+        "probability_two_random_records_match": 0.05,
+        "comparisons": [
+            {
+                "output_column_name": "fn",
+                "comparison_levels": [
+                    {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+                    {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.9, "u_probability": 0.2},
+                    {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.8},
+                ],
+            },
+            {
+                "output_column_name": "sn",
+                "comparison_levels": [
+                    {"sql_condition": '"sn_l" IS NULL OR "sn_r" IS NULL', "is_null_level": True},
+                    {"sql_condition": '"sn_l" = "sn_r"', "m_probability": 0.9, "u_probability": 0.1},
+                    {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+                ],
+            },
+        ],
+    }
+    return predict.create_splink_linker(con, "df_u_ipw", cfg, validate_settings=False)
+
+
+def test_estimate_u_from_pairwise_labels_noop_gates_and_extreme_weights(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify zero 0.0 labels, sparse (<20) negatives, and extreme-weight low-n_eff samples leave baseline u_0 unchanged."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    _seed_u_learning_records(con)
+    con.execute(
+        "CREATE TABLE lbl_u_pos (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); "
+        "INSERT INTO lbl_u_pos VALUES (1, 2, 1.0), (2, 3, 1.0); "
+        "CREATE TABLE lbl_u_empty (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); "
+        "CREATE TABLE lbl_u_noscore (unique_id_l INT, unique_id_r INT); INSERT INTO lbl_u_noscore VALUES (1, 2); "
+        "CREATE TABLE lbl_u_sparse (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE, queue_source VARCHAR); "
+        "CREATE TABLE lbl_u_extreme (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE, sampling_propensity DOUBLE);"
+    )
+    con.executemany("INSERT INTO lbl_u_sparse VALUES (?, ?, 0.0, 'random')", [(1, i) for i in range(2, 20)])
+    # 1 extreme low-propensity row (winsorized w=10.0) + 24 high-propensity rows (winsorized w=0.05) -> n_eff ≈ 1.25 < 20.0
+    extreme_rows = [(1, 2, 0.0, 1e-6)] + [(1, i, 0.0, 100.0) for i in range(3, 27)]
+    con.executemany("INSERT INTO lbl_u_extreme VALUES (?, ?, ?, ?)", extreme_rows)
+
+    lnk = _make_u_linker(con)
+    u0 = [float(lv.u_probability or 0.0) for c in lnk._settings_obj.comparisons for lv in c.comparison_levels if not lv.is_null_level]
+
+    # Act
+    for tbl in ("lbl_u_pos", "lbl_u_empty", "lbl_u_noscore", "lbl_u_sparse"):
+        assert training.estimate_u_from_pairwise_labels(lnk, tbl) == {}
+    ext_summary = training.estimate_u_from_pairwise_labels(lnk, "lbl_u_extreme")
+    u_after = [float(lv.u_probability or 0.0) for c in lnk._settings_obj.comparisons for lv in c.comparison_levels if not lv.is_null_level]
+
+    # Assert
+    assert u_after == u0
+    assert ext_summary["fn"]["updated"] is False
+    assert float(ext_summary["fn"]["n_eff"]) < 2.0
+    with pytest.raises(ValueError, match="alpha_0_u"):
+        training.estimate_u_from_pairwise_labels(lnk, "lbl_u_pos", alpha_0_u=10.0)
+    with pytest.raises(ValueError, match="min_n_eff"):
+        training.estimate_u_from_pairwise_labels(lnk, "lbl_u_pos", min_n_eff=0.0)
+    with pytest.raises(ValueError, match="Weight bounds"):
+        training.estimate_u_from_pairwise_labels(lnk, "lbl_u_pos", w_min=2.0, w_max=1.0)
+
+
+def test_estimate_u_from_pairwise_labels_ipw_bias_correction_fixed_u_and_rollback(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify IPW de-biases active-learning 0.0 labels, respects _fix_u_probability, rolls back on error, and leaves m untouched."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    _seed_u_learning_records(con)
+    # 25 random non-matching fn pairs (i=31..55 paired with 56: all disagree on fn) + 15 uncertain hard-negative fn-agreeing pairs (1..15 paired with 16)
+    con.execute("CREATE TABLE lbl_u_bias (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE, queue_source VARCHAR);")
+    bias_rows = [(i, 56, 0.0, "random") for i in range(31, 56)] + [(i, 16, 0.0, "uncertain") for i in range(1, 16)]
+    con.executemany("INSERT INTO lbl_u_bias VALUES (?, ?, ?, ?)", bias_rows)
+
+    lnk_ipw = _make_u_linker(con)
+    lnk_unif = _make_u_linker(con)
+    con.execute("CREATE TABLE lbl_u_unif AS SELECT unique_id_l, unique_id_r, clerical_match_score FROM lbl_u_bias")
+    # Fix sn u probabilities on lnk_ipw to verify _fix_u_probability preservation
+    sn_lvs = [lv for lv in lnk_ipw._settings_obj.comparisons[1].comparison_levels if not lv.is_null_level]
+    sn_lvs[0]._fix_u_probability = True
+    sn_lvs[1]._fix_u_probability = True
+
+    # Act
+    summary = training.estimate_u_from_pairwise_labels(lnk_ipw, "lbl_u_bias", alpha_0_u=50.0, min_n_eff=20.0)
+    training.estimate_u_from_pairwise_labels(lnk_unif, "lbl_u_unif", alpha_0_u=50.0, min_n_eff=20.0)
+    fn_ipw = [float(lv.u_probability or 0.0) for lv in lnk_ipw._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
+    fn_unif = [float(lv.u_probability or 0.0) for lv in lnk_unif._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
+    fn_m = [float(lv.m_probability or 0.0) for lv in lnk_ipw._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
+
+    # Exception rollback check
+    lnk_err = _make_u_linker(con)
+    monkeypatch.setattr(training, "_run_unfloored_labels_pipeline", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("u pipe fail")))
+    with pytest.raises(RuntimeError, match="u pipe fail"):
+        training.estimate_u_from_pairwise_labels(lnk_err, "lbl_u_bias")
+    monkeypatch.undo()
+    err_u = [float(lv.u_probability or 0.0) for lv in lnk_err._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
+    leaked = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '_fuse_neg_lbls_%'").fetchall()]
+
+    # Assert: IPW downweights uncertain fn-agreeing hard negatives so u(exact) moves strictly lower than unweighted and below prior 0.2
+    assert summary["fn"]["updated"] is True
+    assert float(summary["fn"]["n_eff"]) >= 20.0
+    assert fn_ipw[0] < fn_unif[0]
+    assert fn_ipw[0] < 0.2
+    assert sum(fn_ipw) == pytest.approx(1.0, abs=1e-9)
+    assert all(training.PROB_EPSILON <= p <= 1.0 - training.PROB_EPSILON for p in fn_ipw)
+    assert fn_m == pytest.approx([0.9, 0.1])
+    assert [float(lv.u_probability or 0.0) for lv in sn_lvs] == pytest.approx([0.1, 0.9])
+    assert err_u == pytest.approx([0.2, 0.8])
+    assert leaked == []

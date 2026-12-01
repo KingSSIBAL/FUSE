@@ -48,12 +48,12 @@ def _exact(col: str) -> dict[str, Any]:
     return cast("dict[str, Any]", cast("Any", cl.ExactMatch(col).get_comparison("duckdb")).as_dict())
 
 
-def _run_job(st: ProjectStore, jid: str, kind: str, p: dict[str, Any], fn: Callable[[JobContext], None] = tr_mod.run_training_job) -> JobContext:
+def _run_job(st: ProjectStore, jid: str, kind: str, p: dict[str, Any], fn: Callable[[JobContext], None] | None = None) -> JobContext:
     with st.get_sqlite_session() as s:
         s.add(Job(id=jid, kind=kind, status="running", params_json=p))
         s.commit()
     ctx = JobContext(job_id=jid, kind=kind, params=p, store=st, cancel_flag=threading.Event())
-    fn(ctx)
+    (fn or tr_mod.run_training_job)(ctx)
     return ctx
 
 
@@ -693,3 +693,843 @@ def test_unsupervised_empty_metrics_param_diffs_shorthand_tf_em_probe_and_clamp_
     assert clamped.get("probability_two_random_records_match") != pytest.approx(1.0 - 1e-9)
     assert clamped["comparisons"][0]["comparison_levels"][0].get("m_probability") != pytest.approx(1.0 - 1e-6)
     assert clamped["comparisons"][0]["comparison_levels"][0].get("u_probability") != pytest.approx(1.0 - 1e-6)
+
+
+def test_holdout_benchmark_job_discovery_seen_pair_tokens_and_quarantine(t_store: ProjectStore) -> None:
+    """Verify run_holdout_benchmark_job, discover_holdout_pair_files, seen-pair token parsing, and holdout quarantine 409."""
+    from fused_engine.errors import FuseProblemError
+    from fused_engine.storage.models import ReviewRound
+
+    # Arrange
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_ho (unique_id VARCHAR, fn VARCHAR, sn VARCHAR);")
+    rows = [(f"u{i}", f"F{i % 4}", f"S{i % 3}") for i in range(1, 21)]
+    con.executemany("INSERT INTO src_ho VALUES (?, ?, ?)", rows)
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "ho"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")], "seed": 42})
+    with t_store.get_sqlite_session() as s:
+        s.add_all([LabelSet(id="ls_ho", name="Holdout", kind="holdout"), LabelSet(id="ls_hu", name="Human", kind="human")])
+        s.commit()
+
+    # Act: auto-trains EM v1 + scores + creates first holdout round
+    _run_job(t_store, "j_ho_bench", "holdout_benchmark", {"label_set_id": "ls_ho", "n_per_band": 5, "seed": 42}, tr_mod.run_holdout_benchmark_job)
+    with t_store.get_sqlite_session() as s:
+        mv = s.scalar(select(ModelVersion))
+        first_rr = s.scalar(select(ReviewRound).where(ReviewRound.label_set_id == "ls_ho"))
+        assert mv is not None
+        assert first_rr is not None
+        first_rr_id = first_rr.id
+        s.add(Label(id="lh1", label_set_id="ls_hu", uid_l="u1", src_l="ho", uid_r="u4", src_r="ho", clerical_match_score=1.0, reviewer="r", queue_source="uncertain"))
+        s.add(ReviewRound(id="rr_hu_toks", label_set_id="ls_hu", model_in_version=mv.version, status="completed", record_ids_json=["ho:::u2:::ho:::u5", "ho:u3:ho:u6", "u7:u8", "ho:a:b:ho:c:d", "ho:bad", "x:y:z:w"]))
+        s.commit()
+
+    # Second run aborts stale in_progress holdout round and exercises seen-pair token parsing
+    _run_job(t_store, "j_ho_bench2", "holdout_benchmark", {"label_set_id": "ls_ho", "n_per_band": 5, "seed": 43}, tr_mod.run_holdout_benchmark_job)
+    with t_store.get_sqlite_session() as s:
+        mv = s.scalar(select(ModelVersion))
+        stale = s.get(ReviewRound, first_rr_id)
+        rounds = s.scalars(select(ReviewRound).where(ReviewRound.label_set_id == "ls_ho", ReviewRound.status == "in_progress")).all()
+        assert mv is not None
+        assert stale is not None
+        assert stale.status == "aborted"
+        assert len(rounds) == 1
+        active_rr = rounds[0]
+        assert active_rr.metrics_delta_json is not None
+        assert active_rr.metrics_delta_json["kind"] == "holdout_4band"
+        assert (t_store.project_dir / "review" / f"round_{active_rr.id}_candidates.parquet").is_file()
+        bhash, bfiles, sfiles = tr_mod.discover_holdout_pair_files(con, t_store, mv, t_store.read_config())
+        assert bhash
+        assert bfiles
+        assert sfiles
+        assert tr_mod.discover_holdout_pair_files(con, t_store, None, t_store.read_config()) == ("", [], [])
+
+        # Quarantine checks: holdout label_set and holdout_4band round_id must raise 409
+        with pytest.raises(FuseProblemError) as e_ls:
+            tr_mod.validate_training_params({"kind": "retrain_round", "label_set_id": "ls_ho"}, t_store)
+        assert (e_ls.value.status_code, e_ls.value.code) == (409, "HOLDOUT_RETRAIN_FORBIDDEN")
+        with pytest.raises(FuseProblemError) as e_rr:
+            tr_mod.validate_training_params({"round_id": active_rr.id}, t_store)
+        assert (e_rr.value.status_code, e_rr.value.code) == (409, "HOLDOUT_RETRAIN_FORBIDDEN")
+
+    # Empty holdout pool raises 422 EMPTY_HOLDOUT_POOL
+    con.execute("CREATE TEMP TABLE empty_blk (unique_id_l VARCHAR, unique_id_r VARCHAR); CREATE TEMP TABLE empty_sc (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);")
+    with pytest.raises(FuseProblemError) as e_pool:
+        tr_mod.persist_holdout_sample_round(con, t_store, label_set_id="ls_ho", model_version="v1", blocked_src="empty_blk", scored_src="empty_sc")
+    assert (e_pool.value.status_code, e_pool.value.code) == (422, "EMPTY_HOLDOUT_POOL")
+
+
+def test_training_prior_stage_validation_tf_overrides_and_param_diff_edges(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify kind='prior' training, deterministic/training rule validation, TF override edges, sanitize_float, and parameter diff edges."""
+    # Arrange
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_pr (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_pr VALUES (1,'Alice','Smith'),(2,'Alice','Smith'),(3,'Bob','Jones'),(4,'Bob','Brown');")
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "pr"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+
+    # Act: prior-only training with deterministic rules, explicit threshold_weight=2.4 calibrated flag, tolerance/max_iterations
+    _run_job(t_store, "j_prior_only", "train_prior", {"kind": "prior", "deterministic_matching_rules": "l.fn = r.fn AND l.sn = r.sn", "threshold_weight": 2.4, "max_iterations": 5, "tolerance": 1e-4, "materialize_tf_tables": False})
+    with t_store.get_sqlite_session() as s:
+        mv = s.get(ModelVersion, "v1")
+        assert mv is not None
+        assert mv.kind == "prior"
+        assert mv.settings_json.get("__fuse_threshold_calibrated") is True
+        assert 1e-9 <= float(mv.settings_json["probability_two_random_records_match"]) <= 1.0 - 1e-9
+
+    # Validation error branches
+    for bad, pat in (({"training_rule": 123}, "training_rule must be"), ({"deterministic_matching_rules": 123}, "deterministic_matching_rules must be")):
+        with pytest.raises(ValueError, match=pat):
+            tr_mod.validate_training_params(bad, t_store)
+    assert tr_mod.sanitize_float("bad") == 0.0
+    assert tr_mod.sanitize_float(float("nan")) == 0.0
+    assert tr_mod.sanitize_float(float("inf")) == 0.0
+
+    # TF overrides with full comparison_levels + non-mapping passthrough + _strip_unfixed_m_probs
+    ov_cmps = tr_mod._apply_tf_column_overrides([_exact("sn"), "raw_entry"], ["sn"])
+    assert any(lv.get("tf_adjustment") is True for lv in ov_cmps[0]["comparison_levels"])
+    assert ov_cmps[1] == "raw_entry"
+    fixed_c = _exact("sn")
+    fixed_c["comparison_levels"][1]["m_probability"] = 0.9
+    fixed_c["comparison_levels"][1]["fix_m_probability"] = True
+    fixed_c["comparison_levels"][2]["m_probability"] = 0.1
+    stripped = tr_mod._strip_unfixed_m_probs([fixed_c])
+    assert stripped[0]["comparison_levels"][1]["m_probability"] == pytest.approx(0.9)
+    assert "m_probability" not in stripped[0]["comparison_levels"][2]
+    assert tr_mod._strip_unfixed_m_probs("not_a_list") == []
+
+    # Parameter diff edge cases (None settings, null-only levels, non-positive probs, bool/nan)
+    assert tr_mod.compute_model_parameter_diffs(None, None) == {}
+    edge_l = {"probability_two_random_records_match": True, "comparisons": ["skip", {"output_column_name": "x", "comparison_levels": [{"is_null_level": True}, {"sql_condition": "ELSE", "m_probability": 0.0, "u_probability": -1.0}]}]}
+    edge_r = {"probability_two_random_records_match": float("nan"), "comparisons": [{"output_column_name": "x", "comparison_levels": [{"is_null_level": True}, {"sql_condition": "ELSE", "m_probability": 0.5, "u_probability": 0.5}]}]}
+    diff_edge = tr_mod.compute_model_parameter_diffs(edge_l, edge_r)
+    assert len(diff_edge["comparisons"][0]["levels"]) == 1
+    assert diff_edge["comparisons"][0]["levels"][0]["weight_left"] is None
+    assert diff_edge["comparisons"][0]["levels"][0]["weight_right"] == pytest.approx(0.0)
+
+    # Error branches: missing comparisons, missing rules, missing tables
+    t_store.write_config({**t_store.read_config(), "comparisons": []})
+    with pytest.raises(ValueError, match="Comparisons are required"):
+        _run_job(t_store, "j_no_cmp", "train_em", {"kind": "em"})
+    t_store.write_config({**t_store.read_config(), "comparisons": [_exact("sn")], "blocking": []})
+    with pytest.raises(ValueError, match="rules_to_train is required"):
+        _run_job(t_store, "j_no_rule", "train_em", {"kind": "em"})
+    monkeypatch.setattr(su, "resolve_input_tables", lambda *_a, **_kw: {})
+    with pytest.raises(ValueError, match="Input tables are required"):
+        _run_job(t_store, "j_no_tbl", "train_em", {"kind": "em"})
+
+
+def test_holdout_token_parsing_exact_matrix() -> None:
+    """Verify exact boundaries of _fallback_colon_token, _match_source_prefixed_token, and _parse_round_pair_token."""
+    assert tr_mod._fallback_colon_token(["a", "x", "y", "a", "z", "w"], "def") == ("a", "x:y", "a", "z:w")
+    assert tr_mod._fallback_colon_token(["", "x", "a", "b", "c"], "def") is None
+    assert tr_mod._fallback_colon_token(["a", "", "a", "z", "w"], "def") is None
+    assert tr_mod._fallback_colon_token(["a", "x", "y", "a", ""], "def") is None
+    assert tr_mod._fallback_colon_token(["a", "b", "c", "d", "e"], "def") is None
+    assert tr_mod._fallback_colon_token(["s1", "u1", "s2", "u2"], "def") == ("s1", "u1", "s2", "u2")
+    assert tr_mod._fallback_colon_token(["", "u1", "", "u2"], "def") == ("def", "u1", "def", "u2")
+    assert tr_mod._fallback_colon_token(["s1", "", "s2", "u2"], "def") is None
+    assert tr_mod._fallback_colon_token(["s1", "u1", "s2", ""], "def") is None
+    assert tr_mod._fallback_colon_token(["u1", "u2"], "def") == ("def", "u1", "def", "u2")
+    assert tr_mod._fallback_colon_token(["", "u2"], "def") is None
+    assert tr_mod._fallback_colon_token(["u1", ""], "def") is None
+    assert tr_mod._fallback_colon_token(["a", "b", "c"], "def") is None
+
+    assert tr_mod._parse_round_pair_token("s1:::u1:::s2", "d0") is None
+    assert tr_mod._parse_round_pair_token(":::u1::::::u2", "d0") == ("d0", "u1", "d0", "u2")
+    assert tr_mod._parse_round_pair_token(":::u1:::s2:::u2", "d0") == ("d0", "u1", "s2", "u2")
+    assert tr_mod._parse_round_pair_token("s1:::u1::::::u2", "d0") == ("s1", "u1", "d0", "u2")
+    assert tr_mod._parse_round_pair_token("s1::::::s2:::u2", "d0") is None
+    assert tr_mod._parse_round_pair_token("crm:id:1:erp:id:2", "d0", ["crm", "erp"]) == ("crm", "id:1", "erp", "id:2")
+    assert tr_mod._parse_round_pair_token("CRM:u1:ERP:u2", "d0", ["crm", "erp"]) == ("CRM", "u1", "ERP", "u2")
+    assert tr_mod._parse_round_pair_token("crm:only_one", "d0", ["crm"]) is None
+    assert tr_mod._parse_round_pair_token("crm:a:b", "d0", ["crm"]) is None
+    assert tr_mod._match_source_prefixed_token("crm::erp:u2", ["crm", "erp"]) is None
+
+
+def test_holdout_uid_resolution_seen_pairs_and_missing_model(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _resolve_holdout_uid_and_source, _collect_non_holdout_seen_pairs mirroring, discover_holdout_pair_files, and missing-model 409."""
+    from fused_engine.errors import FuseProblemError
+    from fused_engine.storage.models import ReviewRound
+
+    mv_uid = ModelVersion(version="v_uid", kind="em", settings_json={"unique_id_column_name": "mv_pk"})
+    assert tr_mod._resolve_holdout_uid_and_source({"sources": [{"name": "crm", "unique_id_col": "s_pk"}]}, {"crm": "src_crm"}, mv_uid) == ("mv_pk", "crm")
+    assert tr_mod._resolve_holdout_uid_and_source({"unique_id_column_name": "cfg_pk", "sources": [{"name": " "}]}, {"crm": "src_crm"}, None) == ("cfg_pk", "default")
+    assert tr_mod._resolve_holdout_uid_and_source({"sources": [{"name": "a", "unique_id_col": "pk"}, {"name": "b", "unique_id_col": "pk"}], "link_mode": "link_only"}, {"a": "src_a", "b": "src_b"}, None) == ("pk", "default")
+    assert tr_mod._resolve_holdout_uid_and_source({"sources": [{"name": "a", "unique_id_col": "pk1"}, {"name": "b", "unique_id_col": "pk2"}], "link_mode": "link_only"}, {"a": "src_a", "b": "src_b"}, None) == (None, "default")
+    assert tr_mod._resolve_holdout_uid_and_source({}, {"solo": "src_solo"}, None) == (None, "solo")
+
+    with t_store.get_sqlite_session() as s:
+        s.add_all([ModelVersion(version="v1", kind="em", blocking_hash="initial", applied=True, settings_json={}), LabelSet(id="ls_h1", name="H", kind="human"), LabelSet(id="ls_ho1", name="HO", kind="holdout")])
+        s.flush()
+        s.add_all(
+            [
+                Label(id="s1", label_set_id="ls_h1", uid_l="1", src_l="default", uid_r="2", src_r="default", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                Label(id="s2", label_set_id="ls_h1", uid_l="3", src_l="crm", uid_r="4", src_r="crm", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                Label(id="s3", label_set_id="ls_h1", uid_l="5", src_l="default", uid_r="6", src_r="crm", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                Label(id="s4", label_set_id="ls_ho1", uid_l="9", src_l="crm", uid_r="10", src_r="crm", clerical_match_score=1.0, reviewer="r", queue_source="holdout"),
+                ReviewRound(id="rr_ab", label_set_id="ls_h1", model_in_version="v1", status="aborted", record_ids_json=["crm:::7:::crm:::8"]),
+            ]
+        )
+        s.commit()
+    seen = tr_mod._collect_non_holdout_seen_pairs(t_store, "crm")
+    assert {("default", "1", "default", "2"), ("crm", "1", "crm", "2"), ("default", "3", "default", "4"), ("crm", "3", "crm", "4"), ("default", "5", "crm", "6")} <= set(seen)
+    assert {("crm", "5", "crm", "6"), ("crm", "9", "crm", "10"), ("crm", "7", "crm", "8")}.isdisjoint(seen)
+
+    con = t_store.get_duckdb_connection()
+    with t_store.get_sqlite_session() as s:
+        mv_init = s.get(ModelVersion, "v1")
+    assert tr_mod.discover_holdout_pair_files(con, t_store, mv_init, {"blocking": []}) == ("", [], [])
+    monkeypatch.setattr(tr_mod, "run_training_job", lambda _ctx: None)
+    monkeypatch.setattr(t_store, "get_active_or_latest_model", lambda *_a, **_kw: None)
+    with pytest.raises(FuseProblemError) as exc_nm:
+        _run_job(t_store, "j_ho_nomv", "holdout_benchmark", {"label_set_id": "ls_ho1"}, tr_mod.run_holdout_benchmark_job)
+    assert (exc_nm.value.status_code, exc_nm.value.code) == (409, "MODEL_NOT_FOUND")
+
+
+def test_clamping_em_sampling_comp_cols_and_tf_helpers_exact(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify exact boundaries of clamping, _resolve_em_proportion, _resolve_em_rule_max_pairs, _comp_cols, _extract_settings_tf_columns, and _apply_tf_column_overrides."""
+    from types import SimpleNamespace
+
+    # _clamp_settings_probabilities & _clamp_level_probs exact bounds
+    raw_s: dict[str, Any] = {
+        "probability_two_random_records_match": 0.0,
+        "comparisons": [
+            "skip_me",
+            {
+                "comparison_levels": [
+                    {"is_null_level": True, "m_probability": 0.0, "u_probability": 1.0},
+                    {"m_probability": 0.0, "u_probability": 1.0},
+                    {"m_probability": 1.0, "u_probability": 0.0},
+                    {"m_probability": None, "u_probability": 0.5},
+                    {"m_probability": float("nan"), "u_probability": False},
+                ]
+            },
+        ],
+    }
+    clamped = tr_mod._clamp_settings_probabilities(raw_s)
+    assert clamped["probability_two_random_records_match"] == pytest.approx(1e-9, abs=0.0)
+    assert tr_mod._clamp_settings_probabilities({"probability_two_random_records_match": 2.0})["probability_two_random_records_match"] == pytest.approx(1.0 - 1e-9, abs=0.0)
+    assert tr_mod._clamp_settings_probabilities({"probability_two_random_records_match": None})["probability_two_random_records_match"] is None
+    lvs = clamped["comparisons"][1]["comparison_levels"]
+    assert (lvs[0]["m_probability"], lvs[0]["u_probability"]) == (0.0, 1.0)
+    assert (lvs[1]["m_probability"], lvs[1]["u_probability"]) == (pytest.approx(1e-6, abs=0.0), pytest.approx(1.0 - 1e-6, abs=0.0))
+    assert (lvs[2]["m_probability"], lvs[2]["u_probability"]) == (pytest.approx(1.0 - 1e-6, abs=0.0), pytest.approx(1e-6, abs=0.0))
+    assert (lvs[3]["m_probability"], lvs[3]["u_probability"]) == (None, pytest.approx(0.5))
+    assert "m_probability" not in lvs[4]
+    assert "u_probability" not in lvs[4]
+
+    # _resolve_em_proportion boundaries
+    assert tr_mod._resolve_em_proportion(500_000, {}) == pytest.approx(1.0)
+    assert tr_mod._resolve_em_proportion(500_001, {}) == pytest.approx(500_000.0 / 500_001.0)
+    assert tr_mod._resolve_em_proportion(1_000_000, {"record_sample_proportion": 0.25}) == pytest.approx(0.25)
+    assert tr_mod._resolve_em_proportion(100, {"record_sample_proportion": 0.05}) == pytest.approx(0.1)
+    assert tr_mod._resolve_em_proportion(100, {"record_sample_proportion": 0.1}) == pytest.approx(0.1)
+    assert tr_mod._resolve_em_proportion(0, {"record_sample_proportion": 0.5}) == pytest.approx(0.5)
+
+    # _resolve_em_rule_max_pairs boundaries
+    assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", 777, 0.5) == 777
+    assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", None, 1.0) is None
+    assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", None, 0.0) is None
+    monkeypatch.setattr(splink_training, "probe_em_rule_pair_count", lambda *_a: None)
+    assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", None, 0.5) is None
+    monkeypatch.setattr(splink_training, "probe_em_rule_pair_count", lambda *_a: 0.0)
+    assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", None, 0.5) is None
+    monkeypatch.setattr(splink_training, "probe_em_rule_pair_count", lambda *_a: 1000.0)
+    assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", None, 0.5) == 250
+    monkeypatch.setattr(splink_training, "probe_em_rule_pair_count", lambda *_a: 1.0)
+    assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", None, 0.1) == 1
+
+    # _comp_cols & _ensure_em_comparison_coverage
+    assert tr_mod._comp_cols(cl.ExactMatch("first_name")) == ["first_name"]
+    assert tr_mod._comp_cols(SimpleNamespace(as_dict=lambda: {"output_column_name": "city"})) == ["city"]
+    assert tr_mod._comp_cols(SimpleNamespace(col_name="zip_code")) == ["zip_code"]
+    assert tr_mod._comp_cols(SimpleNamespace()) == []
+    assert tr_mod._comp_cols({"comparison_levels": [{"sql_condition": "ELSE"}, {"sql_condition": 'l."sn" = r."sn"'}]}) == ["sn"]
+    assert tr_mod._comp_cols({"comparison_levels": [{"sql_condition": '"my""col_l" = "my""col_r"'}]}) == ['my"col']
+    assert tr_mod._ensure_em_comparison_coverage(["l.a = r.a"], [{"output_column_name": "a"}]) == ["l.a = r.a"]
+    syn = tr_mod._ensure_em_comparison_coverage(["l.a = r.a"], [{"output_column_name": "a"}, {"output_column_name": "b"}, {"output_column_name": "c"}])
+    assert 'l."b" = r."b" AND l."c" = r."c"' in syn
+
+    # _extract_settings_tf_columns & _apply_tf_column_overrides & _materialize_tf_tables
+    tf_s = {"comparisons": ["bad", {"output_column_name": "fn", "comparison_levels": [{"tf_adjustment_column": "fn_tf"}, {"tf_adjustment": True}]}, {"column_name": "city", "term_frequency_adjustments": True}]}
+    assert tr_mod._extract_settings_tf_columns(tf_s) == ["fn_tf", "fn", "city"]
+    ov = tr_mod._apply_tf_column_overrides([_exact("fn"), _exact("sn")], ["fn"])
+    assert ov[0]["comparison_levels"][0].get("tf_adjustment") is None
+    assert ov[0]["comparison_levels"][1]["tf_adjustment"] is True
+    assert ov[0]["comparison_levels"][2].get("tf_adjustment") is None
+    assert all("tf_adjustment" not in lv for lv in ov[1]["comparison_levels"])
+    assert tr_mod._apply_tf_column_overrides([_exact("fn")], []) == [_exact("fn")]
+    assert tr_mod._materialize_tf_tables(None, t_store, SimpleNamespace(_db_api=None), {}, {}, {}) == []
+
+
+def test_parameter_diff_helpers_and_atomic_json_exact(tmp_path: Path) -> None:
+    """Verify exact behavior of parameter diff helpers, _resolve_initial_threshold, and write_json_atomic."""
+    assert tr_mod._finite_prob(0.1234567896, digits=6) == pytest.approx(0.123457)
+    assert tr_mod._finite_prob(True) is None
+    assert tr_mod._raw_bayes_weight(0.8, 0.2) == pytest.approx(2.0)
+    assert tr_mod._raw_bayes_weight(0.0, 0.2) is None
+    assert tr_mod._raw_bayes_weight(0.8, 0.0) is None
+    assert tr_mod._bayes_weight(0.8, 0.2) == pytest.approx(2.0)
+    assert tr_mod._bayes_weight(None, 0.2) is None
+    assert tr_mod._level_key_and_label({"sql_condition": "  a =   b  ", "label_for_charts": "  Exact  "}, 2) == ("a = b", "Exact")
+    assert tr_mod._level_key_and_label({}, 2) == ("Level 3", "Level 3")
+    same_lv = {"sql_condition": '"x_l" = "x_r"', "m_probability": 0.8, "u_probability": 0.2}
+    d_same = tr_mod._diff_level_pair(same_lv, same_lv, "fb")
+    assert d_same is not None
+    assert (d_same["changed"], d_same["m_delta"], d_same["u_delta"], d_same["weight_delta"]) == (False, 0.0, 0.0, 0.0)
+    d_null_val = tr_mod._diff_level_pair({"is_null_level": True, "m_probability": 0.5, "u_probability": 0.5}, {"is_null_level": True}, "Null")
+    assert d_null_val is not None
+    assert d_null_val["m_right"] is None
+    assert d_null_val["m_delta"] is None
+    assert tr_mod._diff_level_pair({"is_null_level": True}, {"is_null_level": True}, "Null") is None
+    d_one = tr_mod.compute_model_parameter_diffs(None, {"probability_two_random_records_match": 0.05})
+    assert d_one == {"probability_two_random_records_match": {"left": None, "right": 0.05, "delta": None}}
+
+    assert tr_mod._resolve_initial_threshold({}, 0) == pytest.approx(2.4)
+    assert tr_mod._resolve_initial_threshold({}, 5) == pytest.approx(0.0)
+    assert tr_mod._resolve_initial_threshold({"threshold_weight": 1.2}, 0) == pytest.approx(1.2)
+    jpath = tmp_path / "sub" / "out.json"
+    tr_mod.write_json_atomic(jpath, {"a": 1}, indent=None)
+    assert jpath.read_text(encoding="utf-8") == '{"a": 1}'
+
+
+def test_prior_stage_prepare_inputs_and_u_only_training_exact(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _run_prior_stage kind='u' vs 'em', _prepare_training_linker_inputs clamping, and _capture_em_session_entry."""
+    from types import SimpleNamespace
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_pu (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_pu VALUES (1,'Alice','Smith'),(2,'Alice','Smith'),(3,'Bob','Jones');")
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "pu"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")], "deterministic_matching_rules": ["l.fn = r.fn"]})
+
+    prior_calls: list[dict[str, Any]] = []
+
+    def _spy_prior(**kw: Any) -> float:
+        prior_calls.append(kw)
+        return 0.02
+
+    monkeypatch.setattr(splink_training, "estimate_probability_two_random_records_match", _spy_prior)
+    _run_job(t_store, "j_u_only", "train_u", {"kind": "u", "max_pairs": 500, "applied": False})
+    assert prior_calls == []
+    with t_store.get_sqlite_session() as s:
+        mv_u = s.get(ModelVersion, "v1")
+        assert mv_u is not None
+        assert (mv_u.kind, mv_u.applied) == ("u", False)
+
+    _run_job(t_store, "j_em_pr", "train_em", {"kind": "em", "threshold_weight": 1.7})
+    assert len(prior_calls) == 1
+    assert prior_calls[0]["deterministic_matching_rules"] == ["l.fn = r.fn"]
+    with t_store.get_sqlite_session() as s:
+        mv_em = s.get(ModelVersion, "v2")
+        assert mv_em is not None
+        assert mv_em.threshold_weight == pytest.approx(1.7)
+        assert mv_em.settings_json["probability_two_random_records_match"] == pytest.approx(0.02)
+        assert "__fuse_threshold_calibrated" not in mv_em.settings_json
+
+    s_lo, *_ = tr_mod._prepare_training_linker_inputs(con, t_store.read_config(), {"pu": "src_pu"}, {"pu": "src_pu"}, [], {"em_convergence": 1e-3, "max_iterations": 7}, "em", "dedupe_only", "unique_id", 0.0, {})
+    assert s_lo["probability_two_random_records_match"] == pytest.approx(1e-9, abs=0.0)
+    assert (s_lo["max_iterations"], s_lo["em_convergence"]) == (7, pytest.approx(1e-3))
+    s_hi, *_ = tr_mod._prepare_training_linker_inputs(con, t_store.read_config(), {"pu": "src_pu"}, {"pu": "src_pu"}, [], {}, "em", "dedupe_only", "unique_id", 2.0, {})
+    assert s_hi["probability_two_random_records_match"] == pytest.approx(1.0 - 1e-9, abs=0.0)
+    assert tr_mod._capture_em_session_entry(None, 0, "r") is None
+    assert tr_mod._capture_em_session_entry(SimpleNamespace(), 0, "r") is None
+    entry_ok = tr_mod._capture_em_session_entry(SimpleNamespace(m_u_values_interactive_history_chart=lambda: {"mark": "bar"}), 1, "l.fn = r.fn")
+    assert entry_ok == {"session_index": 1, "blocking_rule": "l.fn = r.fn", "m_u_values_interactive_history_chart": {"mark": "bar"}}
+
+
+def test_run_training_job_u_bounds_chunking_prior_tf_skip_and_progress(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify run_training_job u max_pairs/num_chunks bounds, prior TF skip, _run_prior_stage ckpt/recall, and _prepare_training_linker_inputs UID widen."""
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_trb (unique_id INT, alt_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_trb VALUES (1,10,'Alice','Smith'),(2,20,'Alice','Smith'),(3,30,'Bob','Jones');")
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "trb"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")], "deterministic_recall": 0.6})
+
+    tf_calls: list[Any] = []
+    u_calls: list[dict[str, Any]] = []
+    em_calls: list[dict[str, Any]] = []
+
+    def _spy_tf(*_a: Any, **_kw: Any) -> list[str]:
+        tf_calls.append(1)
+        return []
+
+    monkeypatch.setattr(tr_mod, "_materialize_tf_tables", _spy_tf)
+    monkeypatch.setattr(tr_mod, "estimate_u_using_random_sampling", lambda _lnk, **kw: u_calls.append(kw))
+    monkeypatch.setattr(tr_mod, "estimate_parameters_using_expectation_maximisation", lambda _lnk, **kw: em_calls.append(kw))
+    monkeypatch.setattr(splink_training, "clamp_linker_probabilities", lambda _lnk: None)
+
+    # kind='prior': skips TF, u_estimation, and em_training
+    _run_job(t_store, "j_trb_pr", "train_prior", {"kind": "prior"})
+    assert (tf_calls, u_calls, em_calls) == ([], [], [])
+
+    # kind='u': clamps max_pairs to 50M, uses num_chunks=10 when total_rows > 500_000 else 1, skips EM
+    monkeypatch.setattr(su, "count_table_rows", lambda *_a: 500_001)
+    _run_job(t_store, "j_trb_u_big", "train_u", {"kind": "u", "max_pairs": 99_000_000})
+    assert (len(tf_calls), len(em_calls)) == (1, 0)
+    assert (u_calls[-1]["max_pairs"], u_calls[-1]["num_chunks"]) == (50_000_000, 10)
+
+    # kind='em': ignores params['max_pairs'] for u_estimation (uses 5_000_000), uses num_chunks=1 at 500_000, reports exact progress steps
+    monkeypatch.setattr(su, "count_table_rows", lambda *_a: 500_000)
+    prog: list[tuple[int, int]] = []
+    with t_store.get_sqlite_session() as s:
+        s.add(Job(id="j_trb_em", kind="train_em", status="running", params_json={"kind": "em", "max_pairs": 1234}))
+        s.commit()
+    ctx = JobContext("j_trb_em", "train_em", {"kind": "em", "max_pairs": 1234}, t_store, threading.Event())
+    monkeypatch.setattr(ctx, "report_progress", lambda a, b: prog.append((int(a), int(b))))
+    tr_mod.run_training_job(ctx)
+    assert (u_calls[-1]["max_pairs"], u_calls[-1]["num_chunks"]) == (5_000_000, 1)
+    assert prog == [(10, 100), (30, 100), (60, 100), (85, 100), (95, 100), (100, 100)]
+
+    # _prepare_training_linker_inputs widens when saved UID differs, skips when same case-insensitively
+    from fused_engine.splink_layer.slt_scoring import prepare_widened_multisource_views as orig_widen
+
+    widen_calls: list[str] = []
+
+    def _spy_widen(*args: Any, **kw: Any) -> dict[str, str]:
+        widen_calls.append(str(kw.get("uid_col")))
+        return orig_widen(*args, **kw)
+
+    monkeypatch.setattr(tr_mod, "prepare_widened_multisource_views", _spy_widen)
+    tr_mod._prepare_training_linker_inputs(
+        con, t_store.read_config(), {"trb": "src_trb"}, {"trb": "src_trb"}, [], {}, "em", "dedupe_only", "unique_id", None, {"settings_dict": {"unique_id_column_name": "UNIQUE_ID", "comparisons": [_exact("fn")]}}
+    )
+    assert widen_calls == []
+    tr_mod._prepare_training_linker_inputs(
+        con, t_store.read_config(), {"trb": "src_trb"}, {"trb": "src_trb"}, [], {}, "em", "dedupe_only", "unique_id", None, {"settings_dict": {"unique_id_column_name": "alt_id", "comparisons": [_exact("fn")]}}
+    )
+    assert widen_calls == ["alt_id"]
+
+    # _run_prior_stage ckpt written only when det_rules or kind='prior' + recall precedence + write_json_atomic default indent
+    ckpt_no = tmp_path / "no_pr.json"
+    with t_store.get_sqlite_session() as s:
+        s.add(Job(id="j_pr_no", kind="train_em", status="running", params_json={}))
+        s.commit()
+    tr_mod._run_prior_stage(JobContext("j_pr_no", "train_em", {}, t_store, threading.Event()), con, {"trb": "src_trb"}, {"deterministic_recall": 0.6}, {}, "em", "dedupe_only", "unique_id", 42, {}, ckpt_no)
+    assert not ckpt_no.exists()
+    jdef = tmp_path / "ind.json"
+    tr_mod.write_json_atomic(jdef, {"k": "café"})
+    jdef_txt = jdef.read_text(encoding="utf-8")
+    assert "\n" in jdef_txt
+    assert "café" in jdef_txt
+
+
+def test_em_prop_max_pairs_tf_override_comp_cols_and_diff_precision(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify exact precision/boundaries for _resolve_em_proportion, _resolve_em_rule_max_pairs, _apply_tf_column_overrides, _comp_cols, _diff_level_pair, and save_model_version."""
+    # _resolve_em_proportion & _resolve_em_rule_max_pairs precision boundaries
+    assert tr_mod._resolve_em_proportion(100, {"record_sample_proportion": 0.09}) == pytest.approx(0.1)
+    assert tr_mod._resolve_em_proportion(50, {"record_sample_proportion": 0.5}) == pytest.approx(0.5)
+    assert tr_mod._resolve_em_proportion(5, {}) == pytest.approx(1.0)
+    monkeypatch.setattr(splink_training, "probe_em_rule_pair_count", lambda *_a: 160.0)
+    assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", None, 0.25) == 10
+    assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", None, 1.5) is None
+    assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", None, -0.5) is None
+    monkeypatch.setattr(splink_training, "probe_em_rule_pair_count", lambda *_a: -5.0)
+    assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", None, 0.25) is None
+
+    # _apply_tf_column_overrides: non-mapping before target, break after first non-null non-ELSE level, col_name & column fallbacks
+    two_lvl = {"col_name": "fn", "comparison_levels": [{"is_null_level": True}, {"sql_condition": '"fn_l" = "fn_r"'}, {"sql_condition": 'lev("fn_l", "fn_r") <= 1'}, {"sql_condition": "ELSE"}]}
+    ov2 = tr_mod._apply_tf_column_overrides(["skip", two_lvl, {"column": "city"}], ["fn", "city"])
+    assert ov2[1]["comparison_levels"][1]["tf_adjustment"] is True
+    assert "tf_adjustment" not in ov2[1]["comparison_levels"][2]
+    assert ov2[2]["term_frequency_adjustments"] is True
+
+    # _comp_cols key precedence & _ensure_em_comparison_coverage quoted-col + >=2 others
+    assert tr_mod._comp_cols({"column_name": "c1", "col_name": "c2"}) == ["c1"]
+    assert tr_mod._comp_cols({"col_name": "c2", "column": "c3"}) == ["c2"]
+    assert tr_mod._comp_cols({"column": "c3", "output_column_name": "c4"}) == ["c3"]
+    assert tr_mod._ensure_em_comparison_coverage(["l.a = r.a"], [{"output_column_name": "a"}, {"output_column_name": "b"}, {"output_column_name": "c"}, {"output_column_name": "d"}])[-1] == 'l."b" = r."b" AND l."c" = r."c"'
+    assert tr_mod._ensure_em_comparison_coverage(['l."x""y" = r."x""y"'], [{"output_column_name": 'x"y'}, {"output_column_name": "b"}, {"output_column_name": "c"}])[-1] == 'l."b" = r."b" AND l."c" = r."c"'
+
+    # _diff_level_pair & compute_model_parameter_diffs 9-digit rounding + all changed directions
+    l_lv = {"label_for_charts": "L", "sql_condition": '"a_l"="a_r"', "m_probability": 0.1234567894, "u_probability": 0.2345678916}
+    r_lv = {"m_probability": 0.2234567896, "u_probability": 0.1345678914}
+    d_lr = tr_mod._diff_level_pair(l_lv, r_lv, "FB")
+    assert d_lr is not None
+    assert (d_lr["label"], d_lr["sql_condition"], d_lr["changed"]) == ("L", '"a_l"="a_r"', True)
+    assert (d_lr["m_left"], d_lr["m_right"], d_lr["m_delta"]) == (0.123456789, 0.22345679, 0.1)
+    assert (d_lr["u_left"], d_lr["u_right"], d_lr["u_delta"]) == (0.234567892, 0.134567891, -0.1)
+    d_only_l = tr_mod._diff_level_pair(l_lv, {}, "FB")
+    d_only_r = tr_mod._diff_level_pair({}, r_lv, "FB")
+    assert d_only_l is not None
+    assert d_only_l["changed"] is True
+    assert d_only_r is not None
+    assert (d_only_r["changed"], d_only_r["label"], d_only_r["sql_condition"]) == (True, "FB", "")
+    d_m_down = tr_mod._diff_level_pair({"m_probability": 0.8, "u_probability": 0.2}, {"m_probability": 0.7, "u_probability": 0.2}, "FB")
+    d_u_up = tr_mod._diff_level_pair({"m_probability": 0.8, "u_probability": 0.2}, {"m_probability": 0.8, "u_probability": 0.3}, "FB")
+    assert d_m_down is not None
+    assert d_m_down["changed"] is True
+    assert d_u_up is not None
+    assert d_u_up["changed"] is True
+    pdiff = tr_mod.compute_model_parameter_diffs({"probability_two_random_records_match": 0.1234567894}, {"probability_two_random_records_match": 0.2234567896})
+    assert pdiff["probability_two_random_records_match"] == {"left": 0.123456789, "right": 0.22345679, "delta": 0.1}
+
+    # save_model_version calibrated flag boundaries (label_count=1 vs 0, exact 1e-9 tolerance)
+    with t_store.get_sqlite_session() as s:
+        mv_lc1 = tr_mod.save_model_version(s, t_store, {}, {"threshold_weight": 2.4, "label_count": 1})
+        mv_lc0 = tr_mod.save_model_version(s, t_store, {}, {"threshold_weight": 2.4 + 5e-10, "label_count": 0})
+        mv_out = tr_mod.save_model_version(s, t_store, {}, {"threshold_weight": 2.4 + 2e-9, "label_count": 0})
+        assert "__fuse_threshold_calibrated" not in mv_lc1.settings_json
+        assert mv_lc0.settings_json.get("__fuse_threshold_calibrated") is True
+        assert "__fuse_threshold_calibrated" not in mv_out.settings_json
+
+
+def test_holdout_benchmark_defaults_seen_pair_mirroring_and_token_edges(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify run_holdout_benchmark_job default cutpoints/n_per_band/score_floor, persist_holdout_sample_round defaults, and _collect_non_holdout_seen_pairs ordering."""
+    from fused_engine.storage.models import ReviewRound
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_hm (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_hm VALUES ('1','A'),('2','A');")
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "hm"}], "blocking": ["l.fn = r.fn"], "comparisons": [_exact("fn")]})
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [ModelVersion(version="v1", kind="em", blocking_hash="bh_hm", applied=True, settings_json={"comparisons": [_exact("fn")]}), LabelSet(id="ls_ho_m", name="HO", kind="holdout"), LabelSet(id="ls_hu_m", name="HU", kind="human")]
+        )
+        s.flush()
+        s.add_all([ReviewRound(id="rr_hu_ip", label_set_id="ls_hu_m", model_in_version="v1", status="in_progress"), ReviewRound(id="rr_ho_done", label_set_id="ls_ho_m", model_in_version="v1", status="completed")])
+        s.add_all(
+            [
+                Label(id="m1", label_set_id="ls_hu_m", uid_l="1", src_l="default", uid_r="2", src_r="default", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                Label(id="m2", label_set_id="ls_hu_m", uid_l="3", src_l="zzz", uid_r="4", src_r="zzz", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+            ]
+        )
+        s.commit()
+
+    # Mirroring for default_src > "default" ("zzz") and default_src == "default"
+    seen_z = set(tr_mod._collect_non_holdout_seen_pairs(t_store, "zzz"))
+    assert {("default", "1", "default", "2"), ("zzz", "1", "zzz", "2"), ("zzz", "3", "zzz", "4"), ("default", "3", "default", "4")} <= seen_z
+    seen_d = set(tr_mod._collect_non_holdout_seen_pairs(t_store, "default"))
+    assert {("default", "1", "default", "2"), ("zzz", "3", "zzz", "4")} <= seen_d
+
+    # _fallback_colon_token & _parse_round_pair_token remaining boundaries (len==5, len==1, >4 ::: segments)
+    assert tr_mod._fallback_colon_token(["a", "b", "a", "c", "d"], "def") == ("a", "b", "a", "c:d")
+    assert tr_mod._fallback_colon_token(["solo"], "def") is None
+    assert tr_mod._parse_round_pair_token("s1:::u1:::s2:::u2:::extra", "d0") == ("s1", "u1", "s2", "u2:::extra")
+    assert tr_mod._parse_round_pair_token("src_crm:u1:crm:u2", "d0", ["crm", "src_crm"]) == ("src_crm", "u1", "crm", "u2")
+
+    # Spy on run_predict_job & persist_holdout_sample_round inside run_holdout_benchmark_job
+    pred_params: list[dict[str, Any]] = []
+    persist_kw: list[dict[str, Any]] = []
+    monkeypatch.setattr(tr_mod, "run_predict_job", lambda c: pred_params.append(dict(c.params)))
+    monkeypatch.setattr(tr_mod, "persist_holdout_sample_round", lambda _c, _s, **kw: persist_kw.append(kw))
+    monkeypatch.setattr(tr_mod, "discover_holdout_pair_files", lambda *_a: ("bh_hm", [tmp_path / "b.parquet"], []))
+    _run_job(t_store, "j_ho_def", "holdout_benchmark", {"label_set_id": "ls_ho_m"}, tr_mod.run_holdout_benchmark_job)
+    assert pred_params[-1]["score_floor"] == pytest.approx(-4.0)
+    assert (persist_kw[-1]["cutpoints"], persist_kw[-1]["n_per_band"]) == ([-4.0, 0.0, 4.0], 250)
+    _run_job(t_store, "j_ho_c6", "holdout_benchmark", {"label_set_id": "ls_ho_m", "cutpoints": [-6.0, 0.0, 4.0], "n_per_band": 10}, tr_mod.run_holdout_benchmark_job)
+    assert pred_params[-1]["score_floor"] == pytest.approx(-6.0)
+    # When both bfiles and sfiles exist, run_predict_job is skipped
+    monkeypatch.setattr(tr_mod, "discover_holdout_pair_files", lambda *_a: ("bh_hm", [tmp_path / "b.parquet"], [tmp_path / "s.parquet"]))
+    n_before = len(pred_params)
+    _run_job(t_store, "j_ho_skip", "holdout_benchmark", {"label_set_id": "ls_ho_m"}, tr_mod.run_holdout_benchmark_job)
+    assert len(pred_params) == n_before
+
+
+def test_p4_em_prop_and_comp_cols_exact() -> None:
+    """Kill boundary mutants in _resolve_em_proportion and _comp_cols."""
+    assert tr_mod._resolve_em_proportion(500_000, {}) == pytest.approx(1.0)
+    assert tr_mod._resolve_em_proportion(1_000_000, {}) == pytest.approx(0.5)
+    assert tr_mod._resolve_em_proportion(11, {"record_sample_proportion": 0.95}) == pytest.approx(0.95)
+    assert tr_mod._resolve_em_proportion(100, {"record_sample_proportion": 0.05}) == pytest.approx(0.1)
+    assert tr_mod._resolve_em_proportion(100, {"record_sample_proportion": 1.0}) == pytest.approx(1.0)
+    assert tr_mod._resolve_em_proportion(0, {"record_sample_proportion": 0.5}) == pytest.approx(0.5)
+    assert tr_mod._resolve_em_proportion(-1, {"record_sample_proportion": 0.5}) == pytest.approx(0.5)
+    assert tr_mod._comp_cols({"comparison_levels": [{"sql_condition": '"a""b_l" = "a""b_r"'}, {"sql_condition": "fn_l = fn_r"}, {"sql_condition": "ELSE"}, {"sql_condition": ""}]}) == ['a"b', "fn"]
+    assert tr_mod._comp_cols({"comparison_levels": [{"sql_condition": 'INVALID ((("q""c_l" === ??'}, {"sql_condition": "INVALID (((raw_l === ??"}]}) == ['q"c', "raw"]
+    tf_hi = tr_mod._apply_tf_column_overrides([{"col_name": "zzz", "comparison_levels": [{"sql_condition": "else"}, {"sql_condition": "zzz_l = zzz_r"}]}], ["zzz"])
+    assert "tf_adjustment" not in tf_hi[0]["comparison_levels"][0]
+    assert tf_hi[0]["comparison_levels"][1]["tf_adjustment"] is True
+
+
+def test_p4_training_u_bounds_prior_and_artifacts(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill boundary mutants in run_training_job, _run_em_sessions, _run_prior_stage, write_json_atomic, _commit_applied, and _write_model_artifacts."""
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_p4 (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_p4 VALUES (1,'Ada','Lovelace'),(2,'Ada','Lovelace'),(3,'Bob','Lee');")
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "p4"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+
+    tf_calls: list[int] = []
+    u_calls: list[dict[str, Any]] = []
+    em_calls: list[dict[str, Any]] = []
+
+    def _spy_tf(*_a: Any, **_kw: Any) -> list[str]:
+        tf_calls.append(1)
+        return []
+
+    monkeypatch.setattr(tr_mod, "_materialize_tf_tables", _spy_tf)
+    monkeypatch.setattr(tr_mod, "estimate_u_using_random_sampling", lambda _lnk, **kw: u_calls.append(kw))
+    monkeypatch.setattr(tr_mod, "estimate_parameters_using_expectation_maximisation", lambda _lnk, **kw: em_calls.append(kw))
+    monkeypatch.setattr(splink_training, "clamp_linker_probabilities", lambda _lnk: None)
+
+    _run_job(t_store, "j_p4_neg", "train_u", {"kind": "u", "max_pairs": 1})
+    assert (u_calls[-1]["max_pairs"], u_calls[-1]["num_chunks"]) == (1, 1)
+    _run_job(t_store, "j_p4_def", "train_u", {"kind": "u", "num_chunks": 4})
+    assert (u_calls[-1]["max_pairs"], u_calls[-1]["num_chunks"]) == (5_000_000, 4)
+    monkeypatch.setattr(su, "count_table_rows", lambda *_a: 500_001)
+    _run_job(t_store, "j_p4_em1", "train_em", {"kind": "em"})
+    assert len(tf_calls) == 3
+    assert em_calls[-1]["max_pairs"] == 1_000_000
+    monkeypatch.setattr(su, "count_table_rows", lambda *_a: 500_000)
+    _run_job(t_store, "j_p4_em2", "train_em", {"kind": "em"})
+    assert em_calls[-1]["max_pairs"] is None
+
+    # _run_prior_stage writes ckpt when kind='prior' even with empty det_rules + write_json_atomic indent=2
+    ckpt_pr = tmp_path / "pr_only.json"
+    monkeypatch.setattr(splink_training, "estimate_probability_two_random_records_match", lambda **_kw: 0.03)
+    with t_store.get_sqlite_session() as s:
+        s.add(Job(id="j_p4_pr", kind="train_prior", status="running", params_json={}))
+        s.commit()
+    tr_mod._run_prior_stage(JobContext("j_p4_pr", "train_prior", {}, t_store, threading.Event()), con, {"p4": "src_p4"}, {}, {}, "prior", "dedupe_only", "unique_id", 42, {}, ckpt_pr)
+    assert ckpt_pr.exists()
+    assert ckpt_pr.read_text(encoding="utf-8") == '{"prior_prob": 0.03}'
+    tr_mod.write_json_atomic(tmp_path / "ind2.json", {"x": 1})
+    assert '\n  "x": 1\n' in (tmp_path / "ind2.json").read_text(encoding="utf-8")
+
+    # _commit_applied with 3 models activating middle one + _write_model_artifacts skips missing dir
+    with t_store.get_sqlite_session() as s:
+        m1, m2, m3 = s.get(ModelVersion, "v1"), s.get(ModelVersion, "v2"), s.get(ModelVersion, "v3")
+        assert m1 is not None
+        assert m2 is not None
+        assert m3 is not None
+        tr_mod._activate_target(s, t_store, m2)
+        s.refresh(m1)
+        s.refresh(m2)
+        s.refresh(m3)
+        assert (m1.applied, m2.applied, m3.applied) == (False, True, False)
+    missing_dir = tmp_path / "does_not_exist"
+    tr_mod._write_model_artifacts(type("S", (), {"project_dir": missing_dir, "in_memory": False})(), m2, {}, "5.0.0")
+    assert not missing_dir.exists()
+
+
+def test_p4_param_diffs_and_holdout_uid_token_exact() -> None:
+    """Kill boundary mutants in _diff_level_pair, compute_model_parameter_diffs, _resolve_holdout_uid_and_source, and _fallback_colon_token."""
+    d_eq = tr_mod._diff_level_pair(
+        {"sql_condition": '"x_l" = "x_r"', "m_probability": float("0.8123456"), "u_probability": float("0.2123456")}, {"sql_condition": '"x_l" = "x_r"', "m_probability": float("0.8123456"), "u_probability": float("0.2123456")}, "fb"
+    )
+    assert d_eq is not None
+    assert d_eq["changed"] is False
+    d_m_up = tr_mod._diff_level_pair({"m_probability": 0.7, "u_probability": 0.2}, {"m_probability": 0.8, "u_probability": 0.2}, "fb")
+    d_u_dn = tr_mod._diff_level_pair({"m_probability": 0.8, "u_probability": 0.3}, {"m_probability": 0.8, "u_probability": 0.2}, "fb")
+    d_null_u = tr_mod._diff_level_pair({"is_null_level": True}, {"is_null_level": True, "u_probability": 0.4}, "Null")
+    assert d_m_up is not None
+    assert d_m_up["changed"] is True
+    assert d_u_dn is not None
+    assert d_u_dn["changed"] is True
+    assert d_null_u is not None
+    assert d_null_u["u_right"] == pytest.approx(0.4)
+    cdiff = tr_mod.compute_model_parameter_diffs(
+        {
+            "comparisons": [
+                {"column_name": "c1", "comparison_levels": [{"sql_condition": "a=b", "m_probability": 0.8, "u_probability": 0.1}]},
+                {"col_name": "c2", "comparison_levels": [{"sql_condition": "x=y", "m_probability": 0.5, "u_probability": 0.2}]},
+            ]
+        },
+        {
+            "comparisons": [
+                {"column": "c1", "comparison_levels": [{"sql_condition": "a=b", "m_probability": 0.9, "u_probability": 0.1}]},
+                {"column": "c2", "comparison_levels": [{"sql_condition": "x=y", "m_probability": 0.5, "u_probability": 0.2}]},
+            ]
+        },
+    )
+    assert [c["column"] for c in cdiff["comparisons"]] == ["c1", "c2"]
+
+    assert tr_mod._resolve_holdout_uid_and_source({"sources": [{"name": "s1", "unique_id_col": "u1"}], "link_mode": "dedupe_only"}, {}, None) == ("u1", "s1")
+    assert tr_mod._resolve_holdout_uid_and_source({"sources": [{"name": "s1", "unique_id_col": "u1"}, {"name": "s2", "unique_id_col": "u2"}], "link_mode": "link_only"}, {}, None) == (None, "default")
+    assert tr_mod._resolve_holdout_uid_and_source({"sources": [], "link_mode": "link_and_dedupe"}, {}, None) == (None, "default")
+    assert tr_mod._fallback_colon_token(["", "b", "", "c", "d"], "def") is None
+    assert tr_mod._fallback_colon_token(["a", "b", "c", "a", "d"], "def") == ("a", "b:c", "a", "d")
+    assert tr_mod._fallback_colon_token(["a", "b", "c", "d"], "def") == ("a", "b", "c", "d")
+    assert tr_mod._fallback_colon_token(["a", "b", "c", "a"], "def") == ("a", "b", "c", "a")
+
+
+def test_p4_holdout_persist_and_seen_pairs_exact(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill boundary mutants in _collect_non_holdout_seen_pairs, persist_holdout_sample_round, and run_holdout_benchmark_job."""
+    from fused_engine.storage.models import ReviewRound
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_p4h (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_p4h VALUES ('1','A'),('2','A');")
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "p4h"}], "blocking": ["l.fn = r.fn"], "comparisons": [_exact("fn")]})
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [ModelVersion(version="v1", kind="em", blocking_hash="bh_p4h", applied=True, settings_json={"comparisons": [_exact("fn")]}), LabelSet(id="ls_ho_p4", name="HO", kind="holdout"), LabelSet(id="ls_hu_p4", name="HU", kind="human")]
+        )
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(id="rr_hu_act", label_set_id="ls_hu_p4", model_in_version="v1", status="in_progress", record_ids_json=["default:::10:::default:::20"]),
+                ReviewRound(id="rr_hu_ab", label_set_id="ls_hu_p4", model_in_version="v1", status="aborted", record_ids_json=["default:::90:::default:::91"]),
+                ReviewRound(id="rr_ho_stale", label_set_id="ls_ho_p4", model_in_version="v1", status="in_progress"),
+                ReviewRound(id="rr_ho_done", label_set_id="ls_ho_p4", model_in_version="v1", status="completed"),
+            ]
+        )
+        s.add_all(
+            [
+                Label(id="p4l1", label_set_id="ls_hu_p4", uid_l="1", src_l="default", uid_r="2", src_r="default", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                Label(id="p4l2", label_set_id="ls_hu_p4", uid_l="3", src_l="mmm", uid_r="4", src_r="mmm", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                Label(id="p4l3", label_set_id="ls_hu_p4", uid_l="5", src_l="aaa", uid_r="6", src_r="default", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                Label(id="p4l4", label_set_id="ls_hu_p4", uid_l="7", src_l="default", uid_r="8", src_r="zzz", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                Label(id="p4l5", label_set_id="ls_hu_p4", uid_l="9", src_l="aaa", uid_r="10", src_r="mmm", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                Label(id="p4l6", label_set_id="ls_hu_p4", uid_l="11", src_l="mmm", uid_r="12", src_r="zzz", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                Label(id="p4l7", label_set_id="ls_hu_p4", uid_l="13", src_l="zzz", uid_r="14", src_r="mmm", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                Label(id="p4l8", label_set_id="ls_hu_p4", uid_l="15", src_l="mmm", uid_r="16", src_r="aaa", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+            ]
+        )
+        s.commit()
+
+    assert set(tr_mod._collect_non_holdout_seen_pairs(t_store, "mmm")) == {
+        ("default", "1", "default", "2"),
+        ("mmm", "1", "mmm", "2"),
+        ("mmm", "3", "mmm", "4"),
+        ("default", "3", "default", "4"),
+        ("aaa", "5", "default", "6"),
+        ("default", "7", "zzz", "8"),
+        ("aaa", "9", "mmm", "10"),
+        ("mmm", "11", "zzz", "12"),
+        ("zzz", "13", "mmm", "14"),
+        ("mmm", "15", "aaa", "16"),
+        ("default", "10", "default", "20"),
+        ("mmm", "10", "mmm", "20"),
+    }
+
+    sample_kw: list[dict[str, Any]] = []
+    disc_calls: list[int] = []
+
+    def _spy_sample(_c: Any, _b: Any, _s: Any, **kw: Any) -> dict[str, Any]:
+        sample_kw.append(kw)
+        return {"record_ids": ["p4h:::1:::p4h:::2"], "pairs": [], "cutpoints": list(kw["cutpoints"]), "N_h": {}, "n_sampled": {}, "pair_band": {}}
+
+    def _spy_disc(*_a: Any) -> tuple[str, list[Path], list[Path]]:
+        disc_calls.append(1)
+        return ("bh_disc", [tmp_path / "b.parquet"], [])
+
+    monkeypatch.setattr(tr_mod, "sample_holdout_bands", _spy_sample)
+    monkeypatch.setattr(tr_mod, "discover_holdout_pair_files", _spy_disc)
+    monkeypatch.setattr(tr_mod, "materialize_holdout_candidates", lambda *_a, **_kw: None)
+    rr_new, _ = tr_mod.persist_holdout_sample_round(con, t_store, label_set_id="ls_ho_p4", model_version="v1", blocked_src="b", scored_src="s")
+    assert (list(sample_kw[-1]["cutpoints"]), sample_kw[-1]["n_per_band"], sample_kw[-1]["seed"]) == ([-4.0, 0.0, 4.0], 250, 42)
+    assert rr_new.metrics_delta_json is not None
+    assert (len(disc_calls), rr_new.metrics_delta_json["blocking_hash"]) == (1, "bh_disc")
+    with t_store.get_sqlite_session() as s:
+        r_stale = s.get(ReviewRound, "rr_ho_stale")
+        r_done = s.get(ReviewRound, "rr_ho_done")
+        r_hu = s.get(ReviewRound, "rr_hu_act")
+        assert (r_stale and r_stale.status, r_done and r_done.status, r_hu and r_hu.status) == ("aborted", "completed", "in_progress")
+
+    pred_p: list[dict[str, Any]] = []
+    prog: list[tuple[int, int]] = []
+    monkeypatch.setattr(tr_mod, "run_predict_job", lambda c: pred_p.append(dict(c.params)))
+    with t_store.get_sqlite_session() as s:
+        s.add(Job(id="j_ho_pos", kind="holdout_benchmark", status="running", params_json={"label_set_id": "ls_ho_p4", "cutpoints": [1.0, 2.0, 3.0]}))
+        s.commit()
+    ctx_ho = JobContext("j_ho_pos", "holdout_benchmark", {"label_set_id": "ls_ho_p4", "cutpoints": [1.0, 2.0, 3.0]}, t_store, threading.Event())
+    monkeypatch.setattr(ctx_ho, "report_progress", lambda a, b: prog.append((int(a), int(b))))
+    tr_mod.run_holdout_benchmark_job(ctx_ho)
+    assert pred_p[-1]["score_floor"] == pytest.approx(-4.0)
+    assert (100, 100) in prog
+
+
+def test_p6_training_misc_guards_em_sessions_tf_and_prior_exact(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill final surviving mutants in save_model_version, _insert_model_version, _write_model_artifacts, _done, _cleanup_linker_cursor, _finish_job, _resolve_rules, _run_em_sessions, _collect_tf_columns, _materialize_tf_tables, and _run_prior_stage."""
+    from types import SimpleNamespace
+
+    with t_store.get_sqlite_session() as s:
+        mv_mod = tr_mod.save_model_version(s, t_store, {}, {"threshold_weight": 4.8, "label_count": 0})
+        mv_neg = tr_mod.save_model_version(s, t_store, {}, {"threshold_weight": 2.4, "label_count": -1})
+        assert "__fuse_threshold_calibrated" not in mv_mod.settings_json
+        assert "__fuse_threshold_calibrated" not in mv_neg.settings_json
+        assert mv_mod.seed == 42
+
+    art_dir = tmp_path / "art_ok"
+    art_dir.mkdir()
+    tr_mod._write_model_artifacts(cast("Any", SimpleNamespace(project_dir=art_dir)), mv_mod, {"k": 1}, "5.0.0")
+    assert (art_dir / "models" / mv_mod.version / "settings.json").is_file()
+    tr_mod._write_model_artifacts(cast("Any", SimpleNamespace(project_dir=None)), mv_mod, {"k": 1}, "5.0.0")
+
+    ck_calls: list[dict[str, Any]] = []
+    ctx_d = JobContext("j_p6_d", "train_em", {}, t_store, threading.Event())
+    monkeypatch.setattr(ctx_d, "record_checkpoint", lambda **kw: ck_calls.append(kw))
+    tr_mod._done(ctx_d, "s1")
+    assert (ck_calls[-1]["row_count"], ck_calls[-1]["duration_ms"]) == (0, 0)
+
+    baks: list[int] = []
+    stages: list[bool] = []
+    monkeypatch.setattr(t_store, "backup_sqlite", lambda: baks.append(1))
+    monkeypatch.setattr(t_store, "mark_stage_done", lambda _s, **kw: stages.append(bool(kw.get("invalidate_downstream"))))
+    tr_mod._finish_job(ctx_d, t_store)
+    assert (baks, stages) == ([], [True])
+
+    dropped: list[Any] = []
+    monkeypatch.setattr(tr_mod, "drop_created_tables", lambda _c, lnk: dropped.append(lnk))
+    dummy_con = SimpleNamespace(close=lambda: None)
+    tr_mod._cleanup_linker_cursor(dummy_con, None)
+    assert dropped == []
+    fake_lnk = SimpleNamespace(_db_api=object())
+    tr_mod._cleanup_linker_cursor(dummy_con, fake_lnk)
+    assert dropped == [fake_lnk]
+
+    assert tr_mod._ensure_em_comparison_coverage(["l.a = r.a"], [{"output_column_name": "a"}], ["l.b = r.b"]) == ["l.a = r.a"]
+    assert tr_mod._ensure_em_comparison_coverage([], [{"output_column_name": "a"}, {"output_column_name": "b"}]) == []
+    assert tr_mod._collect_tf_columns(SimpleNamespace(), {}, {"tf_adjustment_columns": ["bad col!", "valid_col", "VALID_COL", ""]}) == ["valid_col"]
+    tf_mat: list[int] = []
+    monkeypatch.setattr(tr_mod, "materialize_tf_tables", lambda *_a, **_kw: tf_mat.append(1))
+    assert tr_mod._materialize_tf_tables(None, t_store, fake_lnk, {"a": "t"}, {"comparisons": []}, {"materialize_tf_tables": False}) == []
+    assert tf_mat == []
+
+
+def test_p6_em_sessions_rules_prior_diffs_and_holdout_exact(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill final surviving mutants in _run_em_sessions, _resolve_rules, _run_prior_stage, _diff_level_pair, _diff_comparison_levels, discover_holdout_pair_files, and _parse_round_pair_token."""
+    from types import SimpleNamespace
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_p6 (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_p6 VALUES (1,'Ada','Lee'),(2,'Ada','Lee');")
+    _, br1, _ = tr_mod._resolve_rules(con, {"p6": "src_p6"}, {"blocking_rules_to_generate_predictions": ["l.fn = r.fn"], "training_rules": ["l.sn = r.sn"]}, {"blocking": []}, "em", [])
+    _, br2, _ = tr_mod._resolve_rules(con, {"p6": "src_p6"}, {}, {"blocking": ["l.fn = r.fn"], "training_rules": ["l.sn = r.sn"]}, "em", [])
+    assert (br1, br2) == (["l.fn = r.fn"], ["l.fn = r.fn"])
+
+    def _flaky_em(_lnk: Any, *, training_rule: str, **_kw: Any) -> Any:
+        if training_rule == "fail":
+            raise RuntimeError("boom")
+        return SimpleNamespace()
+
+    monkeypatch.setattr(tr_mod, "estimate_parameters_using_expectation_maximisation", _flaky_em)
+    monkeypatch.setattr(splink_training, "clamp_linker_probabilities", lambda _lnk: None)
+    ctx_em = JobContext("j_p6_em", "train_em", {}, t_store, threading.Event())
+    tr_mod._run_em_sessions(ctx_em, SimpleNamespace(), ["ok", "fail"], 1, 10, {})
+    tr_mod._run_em_sessions(ctx_em, SimpleNamespace(), ["fail", "ok"], 0, 10, {})
+
+    pr_calls: list[int] = []
+
+    def _spy_pr(**_kw: Any) -> float:
+        pr_calls.append(1)
+        return 0.05
+
+    monkeypatch.setattr(splink_training, "estimate_probability_two_random_records_match", _spy_pr)
+    with t_store.get_sqlite_session() as s:
+        s.add_all([Job(id="j_p6_pe", kind="train_em", status="running", params_json={}), Job(id="j_p6_pu", kind="train_u", status="running", params_json={})])
+        s.commit()
+    ck_u = tmp_path / "u_pr.json"
+    tr_mod._run_prior_stage(JobContext("j_p6_pe", "train_em", {}, t_store, threading.Event()), con, {"p6": "src_p6"}, {}, {}, "em", "dedupe_only", "unique_id", 42, {}, tmp_path / "em_pr.json")
+    tr_mod._run_prior_stage(JobContext("j_p6_pu", "train_u", {}, t_store, threading.Event()), con, {"p6": "src_p6"}, {}, {}, "u", "dedupe_only", "unique_id", 42, {}, ck_u)
+    assert pr_calls == []
+    assert not ck_u.exists()
+
+    dl1 = tr_mod._diff_level_pair({"m_probability": None, "u_probability": None}, {}, "fb")
+    dl2 = tr_mod._diff_level_pair({}, {"m_probability": None, "u_probability": None}, "fb")
+    assert dl1 is not None
+    assert dl1["changed"] is True
+    assert dl2 is not None
+    assert dl2["changed"] is True
+    l_comp = [
+        {
+            "output_column_name": "fn",
+            "comparison_levels": [{"sql_condition": "a = b", "label_for_charts": "Same", "m_probability": 0.9, "u_probability": 0.1}, {"sql_condition": "c = d", "label_for_charts": "Same", "m_probability": 0.5, "u_probability": 0.2}],
+        }
+    ]
+    r_comp = [
+        {
+            "output_column_name": "fn",
+            "comparison_levels": [{"sql_condition": "a = b", "label_for_charts": "Same", "m_probability": 0.8, "u_probability": 0.1}, {"sql_condition": "c = d", "label_for_charts": "Same", "m_probability": 0.5, "u_probability": 0.2}],
+        }
+    ]
+    cd = tr_mod.compute_model_parameter_diffs({"comparisons": l_comp}, {"comparisons": r_comp})
+    assert [(lv["sql_condition"], lv["label"], lv["changed"]) for lv in cd["comparisons"][0]["levels"]] == [("a = b", "Same", True), ("c = d", "Same", False)]
+
+    mv_h = ModelVersion(version="v1", kind="em", blocking_hash="bh_mv", settings_json={})
+    assert tr_mod.discover_holdout_pair_files(con, t_store, mv_h, {"active_blocking_hash": "bh_cfg"})[0] == "bh_cfg"
+    assert tr_mod.discover_holdout_pair_files(con, t_store, mv_h, {})[0] == "bh_mv"
+    assert tr_mod.discover_holdout_pair_files(con, t_store, mv_h, {"sources": [{"name": "p6"}], "blocking": []})[0] == "bh_mv"
+    assert tr_mod._parse_round_pair_token("s1:u1:u2", "d0", ["s1"]) is None
+    assert tr_mod._parse_round_pair_token("other:u1", "d0", ["s1"]) == ("d0", "other", "d0", "u1")
+    assert tr_mod._parse_round_pair_token("s1:u1:s2:u2", "d0", ["s1"]) == ("s1", "u1", "s2", "u2")
