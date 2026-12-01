@@ -464,7 +464,7 @@ describe('ReviewRoundControls holdout band sizing & Orval-typed MSW handlers', (
     expect(onAborted).toHaveBeenCalledTimes(1);
 
     expect(screen.getByText('4 × 50')).toBeInstanceOf(HTMLElement);
-    expect(screen.getByText('±0.024 (95% CI)')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('±0.024 (approx. 95% CI, delta method)')).toBeInstanceOf(HTMLElement);
     expect(await axe(container)).toHaveNoViolations();
   });
 });

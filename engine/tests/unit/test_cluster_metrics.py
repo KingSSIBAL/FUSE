@@ -12,6 +12,7 @@ import pytest
 
 from fused_engine import sqlutil
 from fused_engine.api.routers import dashboard
+from fused_engine.api.routers.outputs import execute_clusters_export_job, get_cluster_detail, list_clusters
 from fused_engine.cluster import runner
 from fused_engine.jobs.context import JobContext
 from fused_engine.splink_layer import _compat as _c
@@ -44,8 +45,9 @@ def test_p12_50m_truth_explosion_guard_and_null_truth_regressions() -> None:
             runner.verify_truth_cluster_cardinality(con, "big_gt", truth_col="cluster", max_pairs=1000)
 
         errs, total = dashboard.query_benchmark_errors(con, [("src_rec", "id", "truth")], threshold_w=0.0)
-        assert total == 2
-        assert all("3" not in (e.left_id, e.right_id) for e in errs)
+        assert total == 3
+        err_map = {(e.left_id, e.right_id): e.error_type for e in errs}
+        assert err_map == {("1", "3"): "false_positive", ("1", "4"): "false_positive", ("1", "2"): "false_negative"}
     finally:
         con.close()
 
@@ -540,3 +542,175 @@ def test_truth_space_single_dedupe_delta_union_and_shared_multisource_truth_col(
             assert pw_ms["f1"] == 1.0
         finally:
             con_ms.close()
+
+
+def test_cluster_zero_truth_not_placeholder_and_link_only_cardinality() -> None:
+    """Verify cluster=0 is preserved as a valid entity ID and link_only truth cardinality counts cross-source pairs only."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE gt_zero (unique_id INT, cluster INT); "
+            "INSERT INTO gt_zero VALUES (0, 0), (1, 0), (2, 0), (3, 0), (4, 1), (5, 1); "
+            "CREATE TABLE cl_zero AS SELECT CAST(cluster AS VARCHAR) AS cluster_id, unique_id FROM gt_zero; "
+            "CREATE TABLE sc_zero AS SELECT a.unique_id AS unique_id_l, b.unique_id AS unique_id_r, 10.0::DOUBLE AS match_weight "
+            "FROM gt_zero a JOIN gt_zero b ON a.unique_id < b.unique_id AND a.cluster = b.cluster;"
+        )
+        assert runner.verify_truth_cluster_cardinality(con, "gt_zero", "cluster") == 7
+        b3 = runner.compute_bcubed_metrics(con, "cl_zero", "gt_zero", "cluster")
+        pw = runner.compute_pairwise_truth_metrics(con, "sc_zero", "gt_zero", "cluster", threshold_weight=0.0)
+        assert (b3["b3_precision"], b3["b3_recall"], b3["b3_f1"]) == (1.0, 1.0, 1.0)
+        assert (pw["precision"], pw["recall"], pw["f1"], pw["pr_auc"]) == (1.0, 1.0, 1.0, 1.0)
+
+        con.execute(
+            "CREATE TABLE lo_truth AS "
+            "SELECT 'src_A' AS source_dataset, (c * 1000 + i)::VARCHAR AS unique_id, c AS cluster FROM range(100) t1(c), range(350) t2(i) "
+            "UNION ALL SELECT 'norm_B', ('b_' || c::VARCHAR), c FROM range(100) t3(c); "
+            "CREATE TABLE lo_single AS SELECT i::VARCHAR AS unique_id, 0 AS cluster FROM range(500) t(i); "
+            "CREATE TABLE lo_sc (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO lo_sc VALUES ('A', '0', 'B', 'b_0', 8.0);"
+        )
+        with pytest.raises(ValueError, match="TRUTH_CLUSTER_EXPLOSION"):
+            runner.verify_truth_cluster_cardinality(con, "lo_truth", "cluster", max_pairs=1_000_000)
+        assert runner.verify_truth_cluster_cardinality(con, "lo_truth", "cluster", max_pairs=1_000_000, link_type="link_only") == 35_000
+        assert runner.verify_truth_cluster_cardinality(con, "lo_single", "cluster", max_pairs=10, link_type="link_only") == 0
+        recs = runner.compute_pairwise_truth_space(con, "lo_sc", "lo_truth", "cluster", link_type="link_only")
+        assert recs[0]["p"] == 35_000
+    finally:
+        con.close()
+
+
+def test_bcubed_left_join_omitted_singletons_dedupe_scoping_and_native_colon_pks() -> None:
+    """Verify compute_bcubed_metrics handles omitted truth singletons, multi-source dedupe_only truth scoping, and native <src>: PKs."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE tr_omit (unique_id INT, cluster VARCHAR); "
+            "INSERT INTO tr_omit VALUES (1, 'e1'), (2, 'e1'), (3, 'e2'), (4, 'e2'); "
+            "CREATE TABLE cl_omit (unique_id INT, cluster_id VARCHAR); "
+            "INSERT INTO cl_omit VALUES (1, 'c1'), (2, 'c1'); "
+            "CREATE TABLE tr_ms_ded (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO tr_ms_ded VALUES ('src_a', '1', 'e1'), ('src_b', '10', 'e1'); "
+            "CREATE TABLE cl_ms_ded (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_ms_ded VALUES ('a:1', 'c1'), ('b:10', 'c2'); "
+            "CREATE TABLE tr_nat (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO tr_nat VALUES ('acct', 'acct:10', 'e1'), ('acct', '10', 'e2'), ('other', '1', 'e1'); "
+            "CREATE TABLE cl_nat_pfx (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_nat_pfx VALUES ('acct:acct:10', 'c1'), ('other:1', 'c1'), ('acct:10', 'c2'); "
+            "CREATE TABLE cl_nat_sd (source_dataset VARCHAR, unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_nat_sd VALUES ('acct', 'acct:10', 'c1'), ('other', '1', 'c1'), ('acct', '10', 'c2'); "
+            "CREATE TABLE cl_nat_sd_omit (source_dataset VARCHAR, unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_nat_sd_omit VALUES ('acct', 'acct:10', 'c1'), ('other', '1', 'c1'); "
+            "CREATE TABLE sc_nat (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sc_nat VALUES ('acct', 'acct:10', 'other', '1', 8.0);"
+        )
+        bm_omit = runner.compute_bcubed_metrics(con, "cl_omit", "tr_omit", "cluster")
+        assert bm_omit["b3_precision"] == 1.0
+        assert bm_omit["b3_recall"] == pytest.approx(0.75)
+        assert bm_omit["b3_f1"] == pytest.approx(6.0 / 7.0, abs=1e-5)
+
+        ded_ms_cfg = {"link_mode": "dedupe_only", "sources": [{"name": "a"}, {"name": "b"}]}
+        bm_ded = runner.compute_bcubed_metrics(con, "cl_ms_ded", "tr_ms_ded", "cluster", cfg=ded_ms_cfg)
+        assert (bm_ded["b3_precision"], bm_ded["b3_recall"], bm_ded["b3_f1"]) == (1.0, 1.0, 1.0)
+
+        for cl_tbl in ("cl_nat_pfx", "cl_nat_sd", "cl_nat_sd_omit"):
+            bm_nat = runner.compute_bcubed_metrics(con, cl_tbl, "tr_nat", "cluster")
+            assert (bm_nat["b3_precision"], bm_nat["b3_recall"], bm_nat["b3_f1"]) == (1.0, 1.0, 1.0)
+        pw_nat = runner.compute_pairwise_truth_metrics(con, "sc_nat", "tr_nat", "cluster", threshold_weight=0.0, link_type="link_and_dedupe")
+        assert (pw_nat["precision"], pw_nat["recall"], pw_nat["f1"]) == (1.0, 1.0, 1.0)
+    finally:
+        con.close()
+
+
+def test_bcubed_struct_keys_null_cluster_namespace_and_invalid_uids() -> None:
+    """Verify collision-safe struct_pack keys, NULL cluster_id singletons, truth-side UID namespace, and BCUBED_INVALID_UIDS errors."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE c_tsent (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO c_tsent VALUES ('1','pred'),('2','pred'); "
+            "CREATE TABLE t_tsent (unique_id VARCHAR, cluster VARCHAR); INSERT INTO t_tsent VALUES ('1','__singleton_truth__2'),('2',NULL); "
+            "CREATE TABLE c_psent (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO c_psent VALUES ('1','__singleton_pred__2'); "
+            "CREATE TABLE t_psent (unique_id VARCHAR, cluster VARCHAR); INSERT INTO t_psent VALUES ('1','e1'),('2','e1'); "
+            "CREATE TABLE c_nullc (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO c_nullc VALUES ('1',NULL),('2',NULL); "
+            "CREATE TABLE c_ns (source_dataset VARCHAR, unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO c_ns VALUES ('a','1','pred'); "
+            "CREATE TABLE t_ns (unique_id VARCHAR, cluster VARCHAR); INSERT INTO t_ns VALUES ('1',NULL),('a:1',NULL);"
+        )
+        assert runner.compute_bcubed_metrics(con, "c_tsent", "t_tsent") == {"b3_precision": 0.5, "b3_recall": 1.0, "b3_f1": 0.666667}
+        assert runner.compute_bcubed_metrics(con, "c_psent", "t_psent") == {"b3_precision": 1.0, "b3_recall": 0.5, "b3_f1": 0.666667}
+        assert runner.compute_bcubed_metrics(con, "c_nullc", "t_psent") == {"b3_precision": 1.0, "b3_recall": 0.5, "b3_f1": 0.666667}
+        assert runner.compute_bcubed_metrics(con, "c_ns", "t_ns") == {"b3_precision": 1.0, "b3_recall": 1.0, "b3_f1": 1.0}
+
+        con.execute("CREATE TABLE c_dup (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO c_dup VALUES ('1','p1'),('1','p2');")
+        with pytest.raises(ValueError, match="BCUBED_INVALID_UIDS"):
+            runner.compute_bcubed_metrics(con, "c_dup", "t_psent")
+
+        con.execute("CREATE TABLE t_dup (unique_id VARCHAR, cluster VARCHAR); INSERT INTO t_dup VALUES ('1','e1'),('1','e1'),('2','e1');")
+        with pytest.raises(ValueError, match="BCUBED_INVALID_UIDS"):
+            runner.compute_bcubed_metrics(con, "c_psent", "t_dup")
+
+        con.execute("CREATE TABLE t_nullu (unique_id VARCHAR, cluster VARCHAR); INSERT INTO t_nullu VALUES ('1','e1'),(NULL,'e2');")
+        with pytest.raises(ValueError, match="BCUBED_INVALID_UIDS"):
+            runner.compute_bcubed_metrics(con, "c_psent", "t_nullu")
+
+        con.execute("CREATE TABLE c_unmatched_bad (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO c_unmatched_bad VALUES ('1','p1'),(NULL,'p2');")
+        with pytest.raises(ValueError, match="BCUBED_INVALID_UIDS"):
+            runner.compute_bcubed_metrics(con, "c_unmatched_bad", "t_psent")
+
+        con.execute("CREATE TABLE c_unmatched_dup (unique_id VARCHAR, cluster_id VARCHAR); INSERT INTO c_unmatched_dup VALUES ('1','p1'),('999','p2'),('999','p3');")
+        with pytest.raises(ValueError, match="BCUBED_INVALID_UIDS"):
+            runner.compute_bcubed_metrics(con, "c_unmatched_dup", "t_psent")
+    finally:
+        con.close()
+
+
+def test_negative_weight_graph_metrics_outputs_hairball_density_and_detail_dedup(tmp_path: Path) -> None:
+    """Verify negative-weight compute_splink_graph_metrics, hairball SQL density/weights in list_clusters/export, and get_cluster_detail edge dedup."""
+    import pyarrow.parquet as pq
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE neg_cl (cluster_id VARCHAR, unique_id INT); INSERT INTO neg_cl VALUES ('c1', 1), ('c1', 2), ('c1', 3); "
+            "CREATE TABLE neg_ed (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO neg_ed VALUES (1, 2, -1.5), (2, 3, -1.5);"
+        )
+        _cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(con, "neg_cl", "neg_ed")
+        assert set(bridges) == {(1, 2), (2, 3)}
+        assert dens["c1"] == pytest.approx(2.0 / 3.0, abs=1e-4)
+    finally:
+        con.close()
+
+    with ProjectStore(tmp_path / "out_hb_dedup") as st:
+        st.initialize_layout("OutHbDedup")
+        with st.uow() as s:
+            s.add(ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={"link_type": "dedupe_only"}))
+        pcon = st.get_duckdb_connection()
+        pcon.execute(
+            "CREATE TABLE clusters_v1 AS "
+            "SELECT 'hb_star' AS cluster_id, i::INT AS unique_id FROM range(1, 502) t(i) "
+            "UNION ALL SELECT 'hb_dense', (1000 + i)::INT FROM range(1, 106) d(i) "
+            "UNION ALL SELECT 'c_dup', (2000 + i)::INT FROM range(1, 4) u(i); "
+            "CREATE VIEW clusters AS SELECT * FROM clusters_v1; "
+            "CREATE TABLE scored_v1 AS "
+            "SELECT 1::INT AS unique_id_l, i::INT AS unique_id_r, '0' AS match_key, 7.5::DOUBLE AS match_weight FROM range(2, 502) t(i) "
+            "UNION ALL SELECT (1000 + a.i)::INT, (1000 + b.i)::INT, '0', 5.0::DOUBLE FROM range(1, 106) a(i) JOIN range(1, 106) b(i) ON a.i < b.i "
+            "UNION ALL SELECT * FROM (VALUES (2001, 2002, '0', 4.0::DOUBLE), (2001, 2002, '1', 8.0::DOUBLE), (2002, 2001, '2', 8.0::DOUBLE), (2002, 2003, '0', 6.0::DOUBLE));"
+        )
+        by_cid = {c.cluster_id: c for c in list_clusters(limit=100, model_version="v1", store=st)}
+        assert by_cid["hb_star"].is_oversized_hairball is True
+        assert by_cid["hb_star"].density == pytest.approx(2.0 / 501.0, abs=1e-6)
+        assert (by_cid["hb_star"].min_weight, by_cid["hb_star"].max_weight, by_cid["hb_star"].mean_weight) == (7.5, 7.5, 7.5)
+        assert by_cid["hb_dense"].is_oversized_hairball is True
+        assert by_cid["hb_dense"].density == pytest.approx(1.0)
+        assert (by_cid["c_dup"].min_weight, by_cid["c_dup"].max_weight, by_cid["c_dup"].mean_weight) == (6.0, 8.0, 7.0)
+
+        det = get_cluster_detail(cluster_id="c_dup", model_version="v1", store=st)
+        assert det.total_edges == 2
+        assert len(det.edges) == 2
+        assert (det.min_weight, det.max_weight, det.mean_weight) == (6.0, 8.0, 7.0)
+
+        with st.uow() as s:
+            s.add(Job(id="j_hb_exp", kind="export", status="running"))
+        exp_ctx = JobContext("j_hb_exp", "export", {"export_type": "clusters", "format": "parquet", "model_version": "v1", "destination_path": str(tmp_path / "hb_export.parquet")}, st, threading.Event())
+        exp_pq = execute_clusters_export_job(exp_ctx)
+        exp_rows = [r for r in pq.read_table(exp_pq).to_pylist() if r["cluster_id"] == "hb_star"]
+        assert len(exp_rows) == 501
+        assert exp_rows[0]["mean_weight"] == 7.5

@@ -375,7 +375,7 @@ async def test_outputs_clusters_model_version_hairball_gate_incremental_stream_a
     r_v1 = await client.get("/api/v1/outputs/clusters", params={"model_version": "v1"})
     by_v1 = {c["cluster_id"]: c for c in r_v1.json()}
     assert by_v1["hb_v1"]["is_oversized_hairball"] is True
-    assert by_v1["hb_v1"]["density"] == pytest.approx(0.0)
+    assert by_v1["hb_v1"]["density"] == pytest.approx(2.0 / (505 * 504))
     assert by_v1["sm_v1"]["density"] == pytest.approx(1.0)
     det_v1 = (await client.get("/api/v1/outputs/clusters/sm_v1", params={"model_version": "v1"})).json()
     assert len(det_v1["edges"]) == 1

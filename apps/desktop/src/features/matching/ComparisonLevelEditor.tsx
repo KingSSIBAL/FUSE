@@ -39,6 +39,12 @@ export function isNonStringColumnType(columnType?: string): boolean {
   return Boolean(clean) && !clean.includes('[') && NON_STRING_TYPE_RE.test(clean);
 }
 
+const PROB_MIN = 1e-6;
+const PROB_MAX = 1 - 1e-6;
+const isValidProb = (p: unknown): p is number => typeof p === 'number' && Number.isFinite(p) && p > 0 && p < 1;
+const clampProb = (p: number): number => Math.max(PROB_MIN, Math.min(PROB_MAX, p));
+const calcBayesWeight = (m: number, u: number): number => (isValidProb(m) && isValidProb(u) ? Math.log2(clampProb(m) / clampProb(u)) : 0);
+
 function mkLevel(label: string, sqlCondition: string, opts?: { isSentinelHoisted?: boolean; isTerminalElse?: boolean; tfAdjustment?: boolean }): ComparisonLevelItem {
   return {
     id: `lvl_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, label, sqlCondition, mProbability: 0, uProbability: 0, matchWeight: 0,
@@ -46,11 +52,16 @@ function mkLevel(label: string, sqlCondition: string, opts?: { isSentinelHoisted
   };
 }
 
-function buildSentinelNullSql(col: string, funcName?: string, castToVarchar = false): string {
+function buildSentinelNullSql(col: string, funcName?: string, castToVarchar = false, partnerCol?: string): string {
   const c = col.replace(/"/g, '""');
+  if (partnerCol && partnerCol !== col) {
+    const o = partnerCol.replace(/"/g, '""');
+    return `("${c}_l" IS NULL OR "${c}_r" IS NULL) OR ("${o}_l" IS NULL OR "${o}_r" IS NULL)`;
+  }
   if (!funcName) return `"${c}_l" IS NULL OR "${c}_r" IS NULL`;
   const l = castToVarchar ? `CAST("${c}_l" AS VARCHAR)` : `"${c}_l"`;
   const r = castToVarchar ? `CAST("${c}_r" AS VARCHAR)` : `"${c}_r"`;
+  if (funcName.toLowerCase() === 'jaccard') return `"${c}_l" IS NULL OR "${c}_r" IS NULL OR length(${l}) = 0 OR length(${r}) = 0`;
   return `${funcName}(${l}, ${r}) = -100 OR "${c}_l" IS NULL OR "${c}_r" IS NULL`;
 }
 
@@ -82,7 +93,10 @@ export function buildPresetComparisonLevels(preset: ComparisonPresetType, col: s
     const fn = preset === 'levenshtein' ? 'levenshtein' : 'damerau_levenshtein';
     return [mkLevel('Null', buildSentinelNullSql(c, fn, cast), { isSentinelHoisted: true }), exact, mkLevel(`${fn} <= 1`, `${fn}(${cl}, ${cr}) <= 1`), mkLevel(`${fn} <= 2`, `${fn}(${cl}, ${cr}) <= 2`), elseLvl];
   }
-  if (preset === 'dob') return [nullPlain, mkLevel('Exact match', `"${c}_l" = "${c}_r"`), buildQuickComparisonLevel('date_diff', c, undefined, columnType), mkLevel('Within 365 days', `abs(date_diff('day', TRY_CAST("${c}_l" AS DATE), TRY_CAST("${c}_r" AS DATE))) <= 365`), elseLvl];
+  if (preset === 'dob') {
+    const dobNull = cast ? nullPlain : mkLevel('Null', `TRY_CAST("${c}_l" AS DATE) IS NULL OR TRY_CAST("${c}_r" AS DATE) IS NULL`, { isSentinelHoisted: true });
+    return [dobNull, mkLevel('Exact match', `"${c}_l" = "${c}_r"`), buildQuickComparisonLevel('date_diff', c, undefined, columnType), mkLevel('Within 365 days', `abs(date_diff('day', TRY_CAST("${c}_l" AS DATE), TRY_CAST("${c}_r" AS DATE))) <= 365`), elseLvl];
+  }
   if (preset === 'array_intersect') return [mkLevel('Null', `"${c}_l" IS NULL OR "${c}_r" IS NULL OR len("${c}_l") = 0 OR len("${c}_r") = 0`, { isSentinelHoisted: true }), mkLevel('Overlap >= 1', `len(array_intersect("${c}_l", "${c}_r")) >= 1`), elseLvl];
   if (preset === 'forename_surname') return [mkLevel('Null', `("${c}_l" IS NULL OR "${c}_r" IS NULL) AND ("${o}_l" IS NULL OR "${o}_r" IS NULL)`, { isSentinelHoisted: true }), mkLevel(`Exact ${c} + ${o}`, `("${c}_l" = "${c}_r") AND ("${o}_l" = "${o}_r")`), buildQuickComparisonLevel('columns_reversed', c, o, columnType), exact, elseLvl];
   const jwNull = mkLevel('Null', buildSentinelNullSql(c, 'jaro_winkler_similarity', cast), { isSentinelHoisted: true });
@@ -98,17 +112,18 @@ export function inferPresetForColumn(col: string): ComparisonPresetType {
 }
 
 export function mapRawLevel(lvl: Record<string, unknown>, idx: number): ComparisonLevelItem {
-  const sql = asStr(lvl.sql_condition, 'ELSE'), m = typeof lvl.m_probability === 'number' ? lvl.m_probability : 0, u = typeof lvl.u_probability === 'number' ? lvl.u_probability : 0;
+  const sql = asStr(lvl.sql_condition, 'ELSE'), rawM = lvl.m_probability, rawU = lvl.u_probability;
+  const m = isValidProb(rawM) ? clampProb(rawM) : 0, u = isValidProb(rawU) ? clampProb(rawU) : 0;
   const tfCol = asStr(lvl.tf_adjustment_column ?? lvl.tfAdjustmentColumn, '') || undefined;
   return {
     id: asStr(lvl.id, `lvl_${idx}_${Math.random().toString(36).slice(2, 6)}`), label: asStr(lvl.label_for_charts ?? lvl.label, `Level ${idx + 1}`),
-    sqlCondition: sql, mProbability: m, uProbability: u, matchWeight: typeof lvl.match_weight === 'number' ? lvl.match_weight : m > 0 && u > 0 ? Math.log2(m / u) : 0,
+    sqlCondition: sql, mProbability: m, uProbability: u, matchWeight: typeof lvl.match_weight === 'number' && Number.isFinite(lvl.match_weight) ? lvl.match_weight : calcBayesWeight(m, u),
     isSentinelHoisted: Boolean(lvl.is_null_level), isTerminalElse: sql.trim().toUpperCase() === 'ELSE',
     tfAdjustment: Boolean(tfCol) || Boolean(lvl.tf_adjustment ?? lvl.tfAdjustment),
     tfAdjustmentColumn: tfCol,
     disableTfExactMatchDetection: Boolean(lvl.disable_tf_exact_match_detection ?? lvl.disableTfExactMatchDetection),
-    fixMProbability: Boolean(lvl.fix_m_probability),
-    fixUProbability: Boolean(lvl.fix_u_probability),
+    fixMProbability: isValidProb(rawM) && Boolean(lvl.fix_m_probability),
+    fixUProbability: isValidProb(rawU) && Boolean(lvl.fix_u_probability),
     tfAdjustmentWeight: typeof lvl.tf_adjustment_weight === 'number' && Number.isFinite(lvl.tf_adjustment_weight) ? lvl.tf_adjustment_weight : undefined,
     tfMinimumUValue: typeof lvl.tf_minimum_u_value === 'number' && Number.isFinite(lvl.tf_minimum_u_value) ? lvl.tf_minimum_u_value : undefined,
   };
@@ -151,8 +166,11 @@ export function buildLibraryComparisonLevel(levelName: string, col: string, othe
   if (key === 'absolutedatedifferencelevel') return buildQuickComparisonLevel('date_diff', col, otherCol, columnType);
   if (key === 'absolutetimedifferencelevel') return mkLevel('Within 60 seconds', `abs(date_diff('second', TRY_CAST("${c}_l" AS TIMESTAMP), TRY_CAST("${c}_r" AS TIMESTAMP))) <= 60`);
   if (key === 'absolutedifferencelevel' || key === 'distancefunctionlevel') return mkLevel('Abs diff <= 5', `abs(TRY_CAST("${c}_l" AS DOUBLE) - TRY_CAST("${c}_r" AS DOUBLE)) <= 5`);
-  if (key === 'percentagedifferencelevel') return mkLevel('Pct diff <= 5%', `abs(TRY_CAST("${c}_l" AS DOUBLE) - TRY_CAST("${c}_r" AS DOUBLE)) / NULLIF(GREATEST(abs(TRY_CAST("${c}_l" AS DOUBLE)), abs(TRY_CAST("${c}_r" AS DOUBLE))), 0) <= 0.05`);
-  if (key === 'distanceinkmlevel') return mkLevel('Distance <= 10 km', `2 * 6371 * asin(sqrt(pow(sin(radians((TRY_CAST("${c}_r" AS DOUBLE) - TRY_CAST("${c}_l" AS DOUBLE)) / 2)), 2) + cos(radians(TRY_CAST("${c}_l" AS DOUBLE))) * cos(radians(TRY_CAST("${c}_r" AS DOUBLE))) * pow(sin(radians((TRY_CAST("${o}_r" AS DOUBLE) - TRY_CAST("${o}_l" AS DOUBLE)) / 2)), 2))) <= 10`);
+  if (key === 'percentagedifferencelevel') return mkLevel('Pct diff <= 5%', `("${c}_l" = "${c}_r") OR abs(TRY_CAST("${c}_l" AS DOUBLE) - TRY_CAST("${c}_r" AS DOUBLE)) / NULLIF(GREATEST(abs(TRY_CAST("${c}_l" AS DOUBLE)), abs(TRY_CAST("${c}_r" AS DOUBLE))), 0) <= 0.05`);
+  if (key === 'distanceinkmlevel') {
+    if (!otherCol || !otherCol.trim() || otherCol === col) throw new Error('DistanceInKMLevel requires a distinct partner column.');
+    return mkLevel('Distance <= 10 km', `2 * 6371 * asin(LEAST(1.0, sqrt(pow(sin(radians((TRY_CAST("${c}_r" AS DOUBLE) - TRY_CAST("${c}_l" AS DOUBLE)) / 2)), 2) + cos(radians(TRY_CAST("${c}_l" AS DOUBLE))) * cos(radians(TRY_CAST("${c}_r" AS DOUBLE))) * pow(sin(radians((TRY_CAST("${o}_r" AS DOUBLE) - TRY_CAST("${o}_l" AS DOUBLE)) / 2)), 2)))) <= 10`);
+  }
   return mkLevel(levelName, `"${c}_l" = "${c}_r"`);
 }
 
@@ -164,6 +182,7 @@ export function isExactComparisonLevel(col: string, sqlCondition: string): boole
 
 function hasFuzzySentinel(sql: string, fn?: string): boolean {
   if (!fn) return false;
+  if (fn.toLowerCase() === 'jaccard') return !/\bjaccard\s*\([^)]*\)\s*=\s*-100\b/i.test(sql) && /\blength\s*\(/i.test(sql);
   const re = new RegExp(`\\b${fn}\\s*\\(`, 'gi');
   for (let m = re.exec(sql); m; m = re.exec(sql)) {
     let depth = 1, i = m.index + m[0].length, quote = '';
@@ -179,10 +198,28 @@ function hasFuzzySentinel(sql: string, fn?: string): boolean {
   return false;
 }
 
+function extractHaversinePartnerCol(col: string, levels: ComparisonLevelItem[]): string | undefined {
+  const normCol = col.toLowerCase();
+  for (const l of levels) {
+    if (l.isSentinelHoisted || l.isTerminalElse || !/\basin\s*\(/i.test(l.sqlCondition)) continue;
+    const re = /"((?:""|[^"])+)_[lr]"/gi;
+    for (let m = re.exec(l.sqlCondition); m; m = re.exec(l.sqlCondition)) {
+      const cand = (m[1] ?? '').replace(/""/g, '"');
+      if (cand && cand.toLowerCase() !== normCol) return cand;
+    }
+  }
+  return undefined;
+}
+
 export function ensureValidLevelEnvelope(col: string, levels: ComparisonLevelItem[], columnType?: string): ComparisonLevelItem[] {
   if (levels.length === 0) return levels;
   const isElse = (l: ComparisonLevelItem) => l.isTerminalElse || l.sqlCondition.trim().toUpperCase() === 'ELSE';
-  let list = levels.map((l) => ({ ...l, sqlCondition: isElse(l) ? 'ELSE' : normalizeLevelSql(l.sqlCondition) }));
+  let list: ComparisonLevelItem[] = levels.map((l) => ({
+    ...l,
+    sqlCondition: isElse(l) ? 'ELSE' : normalizeLevelSql(l.sqlCondition),
+    fixMProbability: !l.isSentinelHoisted && isValidProb(l.mProbability) && Boolean(l.fixMProbability),
+    fixUProbability: !l.isSentinelHoisted && isValidProb(l.uProbability) && Boolean(l.fixUProbability),
+  }));
   const nullIdx = list.findIndex((l) => l.isSentinelHoisted);
   if (nullIdx > 0) { const [n] = list.splice(nullIdx, 1); if (n) list.unshift(n); }
   else if (nullIdx === -1) { list.unshift(mkLevel('Null', buildSentinelNullSql(col), { isSentinelHoisted: true })); }
@@ -196,13 +233,17 @@ export function ensureValidLevelEnvelope(col: string, levels: ComparisonLevelIte
   const fuzzyMatch = list.filter((l) => !l.isSentinelHoisted && !isElse(l)).map((l) => l.sqlCondition.match(fuzzyRe)).find(Boolean);
   const fuzzyFn = fuzzyMatch?.[1]?.toLowerCase();
   const useCast = isNonStringColumnType(columnType) || Boolean(fuzzyMatch?.[2]);
-  const expectedNullSql = buildSentinelNullSql(col, fuzzyFn, useCast);
+  const haversinePartner = extractHaversinePartnerCol(col, list);
+  const expectedNullSql = buildSentinelNullSql(col, fuzzyFn, useCast, haversinePartner);
   const plainNullRe = new RegExp(`^\\(*\\s*"?${esc}_[lr]"?\\s+IS\\s+NULL\\s+OR\\s+"?${esc}_[lr]"?\\s+IS\\s+NULL\\s*\\)*$`, 'i');
+  const jaccardNullRe = new RegExp(`^\\(*\\s*"?${esc}_[lr]"?\\s+IS\\s+NULL\\s+OR\\s+"?${esc}_[lr]"?\\s+IS\\s+NULL\\s+OR\\s+length\\s*\\([^)]+\\)\\s*=\\s*0\\s+OR\\s+length\\s*\\([^)]+\\)\\s*=\\s*0\\s*\\)*$`, 'i');
+  const distNullRe = new RegExp(`^\\(\\s*"?${esc}_[lr]"?\\s+IS\\s+NULL\\s+OR\\s+"?${esc}_[lr]"?\\s+IS\\s+NULL\\s*\\)\\s+OR\\s+\\(\\s*"?(?:""|[^"])+_[lr]"?\\s+IS\\s+NULL\\s+OR\\s+"?(?:""|[^"])+_[lr]"?\\s+IS\\s+NULL\\s*\\)$`, 'i');
   const castInNullRe = new RegExp(`CAST\\s*\\(\\s*"?${esc}_[lr]"?\\s+AS\\s+(?:VARCHAR|TEXT)\\s*\\)`, 'i');
   const first = list[0];
-  const canRewriteNull = Boolean(first?.isSentinelHoisted) && Boolean(first && (first.sqlCondition.includes('-100') || plainNullRe.test(first.sqlCondition.trim())));
-  const needsSentinelUpdate = (f: ComparisonLevelItem) => !hasFuzzySentinel(f.sqlCondition, fuzzyFn) || (useCast && Boolean(fuzzyFn) && !castInNullRe.test(f.sqlCondition));
-  if (first && canRewriteNull && (fuzzyFn || first.sqlCondition.includes('-100')) && needsSentinelUpdate(first) && first.sqlCondition !== expectedNullSql) {
+  const isRewritableNull = Boolean(first && (first.sqlCondition.includes('-100') || plainNullRe.test(first.sqlCondition.trim()) || jaccardNullRe.test(first.sqlCondition.trim()) || distNullRe.test(first.sqlCondition.trim())));
+  const canRewriteNull = Boolean(first?.isSentinelHoisted) && isRewritableNull;
+  const needsSentinelUpdate = (f: ComparisonLevelItem) => Boolean(haversinePartner) || !hasFuzzySentinel(f.sqlCondition, fuzzyFn) || (useCast && Boolean(fuzzyFn) && !castInNullRe.test(f.sqlCondition)) || (!fuzzyFn && !haversinePartner && f.sqlCondition !== expectedNullSql);
+  if (first && canRewriteNull && (fuzzyFn || haversinePartner || first.sqlCondition.includes('-100') || jaccardNullRe.test(first.sqlCondition.trim()) || distNullRe.test(first.sqlCondition.trim())) && needsSentinelUpdate(first) && first.sqlCondition !== expectedNullSql) {
     list[0] = { ...first, sqlCondition: expectedNullSql };
   }
   const elseLevels = list.filter(isElse);
@@ -250,10 +291,10 @@ export function computeUpdatedComparisons(
       tf_adjustment_weight: l.tfAdjustment && typeof l.tfAdjustmentWeight === 'number' && Number.isFinite(l.tfAdjustmentWeight) ? l.tfAdjustmentWeight : null,
       tf_minimum_u_value: l.tfAdjustment && typeof l.tfMinimumUValue === 'number' && Number.isFinite(l.tfMinimumUValue) ? l.tfMinimumUValue : null,
       disable_tf_exact_match_detection: Boolean(l.disableTfExactMatchDetection),
-      m_probability: l.mProbability > 0 && l.mProbability < 1 ? l.mProbability : null,
-      u_probability: l.uProbability > 0 && l.uProbability < 1 ? l.uProbability : null,
-      fix_m_probability: !l.isSentinelHoisted && Boolean(l.fixMProbability),
-      fix_u_probability: !l.isSentinelHoisted && Boolean(l.fixUProbability),
+      m_probability: isValidProb(l.mProbability) ? clampProb(l.mProbability) : null,
+      u_probability: isValidProb(l.uProbability) ? clampProb(l.uProbability) : null,
+      fix_m_probability: !l.isSentinelHoisted && isValidProb(l.mProbability) && Boolean(l.fixMProbability),
+      fix_u_probability: !l.isSentinelHoisted && isValidProb(l.uProbability) && Boolean(l.fixUProbability),
     })),
   };
   return compList.length === 0 ? [nextComp] : compList.some(match) ? compList.map((c) => (match(c) ? { ...c, ...nextComp } : c)) : [...compList, nextComp];
@@ -298,17 +339,20 @@ export function ComparisonLevelEditor({ selectedCol, partnerCol, columnType, pre
     const key = `${level.id}:${kind}`;
     setProbDrafts((prev) => ({ ...prev, [key]: val }));
     if (val === '') {
-      updateLevel(level.id, kind === 'm' ? { mProbability: 0, matchWeight: 0 } : { uProbability: 0, matchWeight: 0 });
+      updateLevel(level.id, kind === 'm' ? { mProbability: 0, matchWeight: 0, fixMProbability: false } : { uProbability: 0, matchWeight: 0, fixUProbability: false });
     } else if (typeof val === 'number' && Number.isFinite(val) && val > 0 && val < 1) {
+      const clamped = clampProb(val);
       const other = kind === 'm' ? level.uProbability : level.mProbability;
-      const mw = other > 0 ? Math.log2(kind === 'm' ? val / other : other / val) : 0;
-      updateLevel(level.id, kind === 'm' ? { mProbability: val, matchWeight: mw } : { uProbability: val, matchWeight: mw });
+      const mw = calcBayesWeight(kind === 'm' ? clamped : other, kind === 'u' ? clamped : other);
+      updateLevel(level.id, kind === 'm' ? { mProbability: clamped, matchWeight: mw } : { uProbability: clamped, matchWeight: mw });
     }
   };
 
   const clearProbDraft = (key: string) => {
     setProbDrafts((prev) => (key in prev ? Object.fromEntries(Object.entries(prev).filter(([k]) => k !== key)) : prev));
   };
+  const hasDistinctPartner = Boolean(partnerCol && partnerCol.trim() && partnerCol !== selectedCol);
+  const libNeedsPartner = effectiveLibLevel ? effectiveLibLevel.trim().toLowerCase().replace(/[_\s-]+/g, '') === 'distanceinkmlevel' : false;
 
   return (
     <Card withBorder radius="md" padding="md">
@@ -328,7 +372,7 @@ export function ComparisonLevelEditor({ selectedCol, partnerCol, columnType, pre
           {libraryOptions.length > 0 ? (
             <>
               <Select size="xs" w={220} searchable aria-label="Splink level library" data-testid="level-library-select" data={libraryOptions} value={effectiveLibLevel} onChange={setSelectedLibLevel} />
-              <Button size="xs" variant="default" data-testid="add-library-level-btn" disabled={!effectiveLibLevel} onClick={() => { if (effectiveLibLevel) insertBeforeElse(buildLibraryComparisonLevel(effectiveLibLevel, selectedCol, partnerCol, columnType)); }}>+ Library Level</Button>
+              <Button size="xs" variant="default" data-testid="add-library-level-btn" disabled={!effectiveLibLevel || (libNeedsPartner && !hasDistinctPartner)} onClick={() => { if (effectiveLibLevel && (!libNeedsPartner || hasDistinctPartner)) insertBeforeElse(buildLibraryComparisonLevel(effectiveLibLevel, selectedCol, partnerCol, columnType)); }}>+ Library Level</Button>
             </>
           ) : null}
           <TextInput size="xs" placeholder='Custom SQL, e.g. "first_name_l" = "first_name_r"' aria-label="Custom comparison SQL input" value={customSql} onChange={(e) => { setCustomSql(e.currentTarget.value); }} style={{ flex: 1, minWidth: 200 }} />
@@ -381,21 +425,21 @@ export function ComparisonLevelEditor({ selectedCol, partnerCol, columnType, pre
                     {!level.isSentinelHoisted ? (
                       <Group gap="sm" mt={6} pl={32} align="flex-end" wrap="wrap">
                         <NumberInput
-                          size="xs" w={88} label="m" placeholder="auto" min={0} max={1} step={0.01} decimalScale={4}
+                          size="xs" w={100} label="m" placeholder="auto" min={0.000001} max={0.999999} step={0.01} decimalScale={6} clampBehavior="none"
                           aria-label="m probability"
-                          value={probDrafts[`${level.id}:m`] ?? (level.mProbability > 0 && level.mProbability < 1 ? level.mProbability : '')}
+                          value={probDrafts[`${level.id}:m`] ?? (isValidProb(level.mProbability) ? level.mProbability : '')}
                           onChange={(val) => { handleProbChange(level, 'm', val); }}
                           onBlur={() => { clearProbDraft(`${level.id}:m`); }}
                         />
-                        <Switch size="xs" label="Fix m" checked={Boolean(level.fixMProbability)} aria-label={`Fix m probability on level ${c.index + 1}`} onChange={(e) => { updateLevel(level.id, { fixMProbability: e.currentTarget.checked }); }} />
+                        <Switch size="xs" label="Fix m" disabled={!isValidProb(level.mProbability)} checked={isValidProb(level.mProbability) && Boolean(level.fixMProbability)} aria-label={`Fix m probability on level ${c.index + 1}`} onChange={(e) => { updateLevel(level.id, { fixMProbability: e.currentTarget.checked }); }} />
                         <NumberInput
-                          size="xs" w={88} label="u" placeholder="auto" min={0} max={1} step={0.01} decimalScale={4}
+                          size="xs" w={100} label="u" placeholder="auto" min={0.000001} max={0.999999} step={0.01} decimalScale={6} clampBehavior="none"
                           aria-label="u probability"
-                          value={probDrafts[`${level.id}:u`] ?? (level.uProbability > 0 && level.uProbability < 1 ? level.uProbability : '')}
+                          value={probDrafts[`${level.id}:u`] ?? (isValidProb(level.uProbability) ? level.uProbability : '')}
                           onChange={(val) => { handleProbChange(level, 'u', val); }}
                           onBlur={() => { clearProbDraft(`${level.id}:u`); }}
                         />
-                        <Switch size="xs" label="Fix u" checked={Boolean(level.fixUProbability)} aria-label={`Fix u probability on level ${c.index + 1}`} onChange={(e) => { updateLevel(level.id, { fixUProbability: e.currentTarget.checked }); }} />
+                        <Switch size="xs" label="Fix u" disabled={!isValidProb(level.uProbability)} checked={isValidProb(level.uProbability) && Boolean(level.fixUProbability)} aria-label={`Fix u probability on level ${c.index + 1}`} onChange={(e) => { updateLevel(level.id, { fixUProbability: e.currentTarget.checked }); }} />
                         {level.tfAdjustment ? (
                           <>
                             <NumberInput size="xs" w={100} label="TF weight" placeholder="1.0" min={0} max={1} step={0.1} decimalScale={2} aria-label={`TF adjustment weight on level ${c.index + 1}`} value={level.tfAdjustmentWeight ?? ''} onChange={(val) => { updateLevel(level.id, { tfAdjustmentWeight: typeof val === 'number' && Number.isFinite(val) ? val : undefined }); }} />

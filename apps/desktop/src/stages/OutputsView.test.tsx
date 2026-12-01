@@ -553,8 +553,8 @@ describe('OutputsView Clusters & Graph and ClusterExplorer', () => {
       http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ total_records: 6 })),
       http.get('*/api/v1/outputs/clusters', () =>
         HttpResponse.json([
-          { cluster_id: 'CL_W1', size: 4, density: 0.85, is_oversized_hairball: false, min_weight: 2.5, max_weight: 9.5, mean_weight: 6.0 },
-          { cluster_id: 'CL_W2', size: 2, density: 1.0, is_oversized_hairball: false, min_weight: 4.0, max_weight: 4.0, mean_weight: 4.0 },
+          { cluster_id: 'CL_W1', size: 20, density: 1.0, is_oversized_hairball: false, min_weight: 2.5, max_weight: 9.5, mean_weight: 2.5 },
+          { cluster_id: 'CL_W2', size: 2, density: 1.0, is_oversized_hairball: false, min_weight: 20.0, max_weight: 20.0, mean_weight: 20.0 },
         ]),
       ),
     );
@@ -563,17 +563,17 @@ describe('OutputsView Clusters & Graph and ClusterExplorer', () => {
 
     const tbl = await screen.findByTestId('cluster-weight-summary-table');
     expect(tbl.textContent).toContain('CL_W1');
-    expect(tbl.textContent).toContain('6.0');
+    expect(tbl.textContent).toContain('2.5');
     expect(tbl.textContent).toContain('CL_W2');
-    expect(tbl.textContent).toContain('4.0');
+    expect(tbl.textContent).toContain('20.0');
 
     const cards = screen.getByTestId('cluster-weight-summary-cards');
     expect(cards.textContent).toContain('Min Match Weight');
     expect(cards.textContent).toContain('2.5');
     expect(cards.textContent).toContain('Mean Match Weight');
-    expect(cards.textContent).toContain('5.0');
+    expect(cards.textContent).toContain('2.6');
     expect(cards.textContent).toContain('Max Match Weight');
-    expect(cards.textContent).toContain('9.5');
+    expect(cards.textContent).toContain('20.0');
   });
 
   it('ClusterExplorer detail modal unions columns across all records when row 0 is narrower', async () => {

@@ -533,12 +533,20 @@ def _format_round_pair_id(src_l: Any, uid_l: Any, src_r: Any, uid_r: Any) -> str
     return f"{u_l}:{u_r}"
 
 
+def _canon_batch_src(val: Any) -> str:
+    s = re.sub(r"^(?:norm_|src_|input_)+", "", str(val or "default").strip(), flags=re.IGNORECASE).lower()
+    return s or "default"
+
+
 def dedup_and_format_batch(batch: list[dict[str, Any]], sample_size: int) -> tuple[list[dict[str, Any]], list[str]]:
-    dedup, seen_canon = list[dict[str, Any]](), set[tuple[tuple[str, str], tuple[str, str]]]()
+    dedup: list[dict[str, Any]] = []
+    seen_canon: set[tuple[tuple[str, str], tuple[str, str]]] = set()
     for r in batch:
-        s_a, u_a, b_id = str(r.get("source_dataset") or "default"), str(r["unique_id"]), r.get("best_candidate_id")
+        u_a = str(r["unique_id"])
+        b_id = r.get("best_candidate_id")
         if b_id is not None:
-            k_a, k_b = (s_a, u_a), (str(r.get("best_candidate_src") or "default"), str(b_id))
+            k_a = (_canon_batch_src(r.get("source_dataset")), u_a)
+            k_b = (_canon_batch_src(r.get("best_candidate_src")), str(b_id))
             canon = (k_a, k_b) if k_a <= k_b else (k_b, k_a)
             if canon in seen_canon:
                 continue
@@ -647,7 +655,7 @@ def _run_active_cte_sample(
     batch = sample_review_batch_cte(
         con,
         pool_src,
-        batch_size=req.sample_size * 2,
+        batch_size=req.sample_size,
         threshold_weight=threshold_w,
         seed=round_seed,
         seen_uids=sorted(seen_uids) or None,
@@ -657,6 +665,7 @@ def _run_active_cte_sample(
         mix_random=req.mix_random,
         mix_suspicious=req.mix_suspicious,
         preferred_uid=pref_uid,
+        dedup_pairs=True,
     )
     dedup, sample_ids = dedup_and_format_batch(batch, req.sample_size)
     if not seen_uids or len(dedup) >= req.sample_size:
@@ -665,7 +674,7 @@ def _run_active_cte_sample(
     extra = sample_review_batch_cte(
         con,
         pool_src,
-        batch_size=(req.sample_size - len(dedup)) * 2,
+        batch_size=req.sample_size - len(dedup),
         threshold_weight=threshold_w,
         seed=round_seed,
         seen_uids=None,
@@ -675,8 +684,17 @@ def _run_active_cte_sample(
         mix_random=req.mix_random,
         mix_suspicious=req.mix_suspicious,
         preferred_uid=pref_uid,
+        dedup_pairs=True,
     )
     return dedup_and_format_batch([*dedup, *extra], req.sample_size) if extra else (dedup, sample_ids)
+
+
+def _round_candidates_min_weight(threshold_w: float, dedup: list[dict[str, Any]]) -> float:
+    floor = min(-4.0, threshold_w - 6.0)
+    for r in dedup:
+        if isinstance(mw := r.get("match_weight"), (int, float)) and math.isfinite(float(mw)):
+            floor = min(floor, float(mw) - 1e-6)
+    return floor
 
 
 def _sample_round_ids(
@@ -719,7 +737,8 @@ def _sample_round_ids(
         if dedup:
             if not store.in_memory and cand_src:
                 anchors = [f"{r['source_dataset']}:{r['unique_id']}" if r.get("source_dataset") and r["source_dataset"] != "default" else str(r["unique_id"]) for r in dedup]
-                materialize_round_candidates(con, cand_src, anchors, store.project_dir / "review" / f"round_{rr_id}_candidates.parquet", min_weight=min(-4.0, threshold_w - 6.0), preferred_uid=pref_uid)
+                cand_min_w = _round_candidates_min_weight(threshold_w, dedup)
+                materialize_round_candidates(con, cand_src, anchors, store.project_dir / "review" / f"round_{rr_id}_candidates.parquet", min_weight=cand_min_w, preferred_uid=pref_uid)
             return sample_ids
         if isinstance(pool_src, list) and not seen_uids and not seen_pairs:
             return _fallback_raw_parquet_pairs(con, pool_src, pref_uid, req.sample_size)
@@ -1205,30 +1224,19 @@ def _scored_candidates_with_sources(con: Any, rec_id: str, *, preferred_uid: str
     return _batch_scored_candidates_with_sources(con, [(rec_id, known_sources)], preferred_uid=preferred_uid).get(rec_id, [])
 
 
-def _load_truth_lookup(  # noqa: C901  # ponytail: split when next touched
-    con: Any,
-    cfg: dict[str, Any],
-    session: Any,
-    record_ids: list[str],
-    input_tables: dict[str, str],
-    *,
-    known_pairs: set[tuple[str | None, str, str | None, str]] | None = None,
-    anchor_candidates_out: dict[str, list[tuple[str | None, str, str | None, str]]] | None = None,
-) -> tuple[dict[str, tuple[str, str | None]], dict[tuple[str, str], tuple[str, str | None]], set[str]]:
+def _resolve_verified_truth_tables(con: Any, cfg: dict[str, Any], session: Any, input_tables: dict[str, str]) -> list[tuple[str, str, str, str]]:
     meta_row = session.get(Meta, 1)
     meta_draft = meta_row.draft_config_json if meta_row is not None and isinstance(meta_row.draft_config_json, dict) else {}
     global_truth = str(cfg["truth_col"]) if cfg.get("truth_col") else (str(meta_draft["truth_col"]) if meta_draft.get("truth_col") else None)
     src_truth = {str(s["name"]): str(s["truth_col"]) for s in (cfg.get("sources") or []) if isinstance(s, dict) and s.get("name") and s.get("truth_col")}
-    pref_uid = preferred_uid_from_cfg(cfg)
-    known_sources = _known_sources_from_cfg(cfg, input_tables)
-    single_source = _is_single_source_cfg(cfg, input_tables)
+    eff_lt = resolve_link_type(cfg, max(1, len(input_tables) or len(cfg.get("sources") or ()) or 2)) if cfg.get("link_mode") else None
     truth_tables: list[tuple[str, str, str, str]] = []
     for src_name, tbl_name in input_tables.items():
         if not (found := _find_truth_column(con, tbl_name, configured_truth_col=src_truth.get(src_name, global_truth), cfg=cfg, source_name=src_name)):
             continue
         uid_col, truth_col = found
         try:
-            verify_truth_cluster_cardinality(con, tbl_name, truth_col=truth_col)
+            verify_truth_cluster_cardinality(con, tbl_name, truth_col=truth_col, link_type=eff_lt)
         except ValueError as exc:
             if "TRUTH_CLUSTER_EXPLOSION" in str(exc):
                 raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "TRUTH_CLUSTER_EXPLOSION", str(exc), "Sanitize placeholder values or choose a higher-cardinality ground-truth entity column.") from exc
@@ -1241,36 +1249,54 @@ def _load_truth_lookup(  # noqa: C901  # ponytail: split when next touched
             "No ground-truth cluster column found in project sources for simulation auto-labeling.",
             "Configure a ground truth cluster column in the dataset schema or project configuration.",
         )
+    return truth_tables
 
+
+def _fetch_truth_rows_for_uids(
+    con: Any, truth_tables: list[tuple[str, str, str, str]], uids: set[str], truth_by_uid: dict[str, tuple[str, str | None]], truth_by_src_uid: dict[tuple[str, str], tuple[str, str | None]], raw_uids: set[str]
+) -> None:
+    if not uids:
+        return
+    uid_list = list(uids)
+    for src_name, tbl_name, uid_col, truth_col in truth_tables:
+        q_uid = escape_identifier(uid_col)
+        q_truth = clean_truth_expr(escape_identifier(truth_col))
+        rows = con.execute(f"SELECT CAST({q_uid} AS VARCHAR), {q_truth} FROM {escape_identifier(tbl_name)} WHERE CAST({q_uid} AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[]))", [uid_list]).fetchall()
+        cs = canonical_source_name(src_name)
+        for uid_val, cid_val in rows:
+            entry = (src_name, str(cid_val) if cid_val is not None else None)
+            u_s = str(uid_val)
+            raw_uids.add(u_s)
+            truth_by_uid[u_s] = truth_by_uid[f"{src_name}:{u_s}"] = entry
+            if cs != src_name:
+                truth_by_uid[f"{cs}:{u_s}"] = entry
+            truth_by_src_uid[(src_name, u_s)] = entry
+            for s_key in (cs, f"src_{cs}", f"norm_{cs}"):
+                truth_by_src_uid.setdefault((s_key, u_s), entry)
+
+
+def _load_truth_lookup(
+    con: Any,
+    cfg: dict[str, Any],
+    session: Any,
+    record_ids: list[str],
+    input_tables: dict[str, str],
+    *,
+    known_pairs: set[tuple[str | None, str, str | None, str]] | None = None,
+    anchor_candidates_out: dict[str, list[tuple[str | None, str, str | None, str]]] | None = None,
+) -> tuple[dict[str, tuple[str, str | None]], dict[tuple[str, str], tuple[str, str | None]], set[str]]:
+    truth_tables = _resolve_verified_truth_tables(con, cfg, session, input_tables)
+    pref_uid = preferred_uid_from_cfg(cfg)
+    known_sources = _known_sources_from_cfg(cfg, input_tables)
+    single_source = _is_single_source_cfg(cfg, input_tables)
     truth_by_uid, truth_by_src_uid, raw_uids = dict[str, tuple[str, str | None]](), dict[tuple[str, str], tuple[str, str | None]](), set[str]()
-
-    def _fetch_truth_for_uids(uids: set[str]) -> None:
-        if not uids:
-            return
-        uid_list = list(uids)
-        for src_name, tbl_name, uid_col, truth_col in truth_tables:
-            for uid_val, cid_val in con.execute(
-                f"SELECT CAST({escape_identifier(uid_col)} AS VARCHAR), {clean_truth_expr(escape_identifier(truth_col))} "
-                f"FROM {escape_identifier(tbl_name)} WHERE CAST({escape_identifier(uid_col)} AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[]))",
-                [uid_list],
-            ).fetchall():
-                entry = (src_name, str(cid_val) if cid_val is not None else None)
-                u_s = str(uid_val)
-                cs = canonical_source_name(src_name)
-                raw_uids.add(u_s)
-                truth_by_uid[u_s] = truth_by_uid[f"{src_name}:{u_s}"] = entry
-                if cs != src_name:
-                    truth_by_uid[f"{cs}:{u_s}"] = entry
-                truth_by_src_uid[(src_name, u_s)] = entry
-                for s_key in (cs, f"src_{cs}", f"norm_{cs}"):
-                    truth_by_src_uid.setdefault((s_key, u_s), entry)
 
     initial_uids: set[str] = set()
     for rec_id in record_ids:
         initial_uids.update(_candidate_uid_fragments(rec_id, known_sources))
         if known_pairs and (kp := split_pair_id(rec_id, known_sources=known_sources, known_pairs=known_pairs, single_source=single_source)):
             initial_uids.update((kp[1], kp[3]))
-    _fetch_truth_for_uids(initial_uids)
+    _fetch_truth_rows_for_uids(con, truth_tables, initial_uids, truth_by_uid, truth_by_src_uid, raw_uids)
 
     anchor_reqs = [
         (rec_id, () if rec_id in raw_uids else known_sources)
@@ -1282,7 +1308,7 @@ def _load_truth_lookup(  # noqa: C901  # ponytail: split when next touched
         if anchor_candidates_out is not None:
             anchor_candidates_out.update(cand_map)
         extra_uids = {u for rows in cand_map.values() for _, u_l, _, u_r in rows for u in (u_l, u_r)} - initial_uids
-        _fetch_truth_for_uids(extra_uids)
+        _fetch_truth_rows_for_uids(con, truth_tables, extra_uids, truth_by_uid, truth_by_src_uid, raw_uids)
     return truth_by_uid, truth_by_src_uid, raw_uids
 
 

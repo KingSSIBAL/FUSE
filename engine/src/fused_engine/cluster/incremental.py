@@ -81,12 +81,16 @@ def _normalize_uid_col_sql(col_expr: str, source_canon_map: Mapping[str, str] | 
     return f"CASE WHEN strpos({u_str}, ':') > 0 AND ({has_tbl_pfx} OR {in_map}) THEN ({out_pfx} || ':' || {rest}) ELSE {u_str} END"
 
 
-def _qualify_uid_sql(col_expr: str, src_expr: str, source_canon_map: Mapping[str, str] | None = None, *, lower_pfx: bool = False, is_ms: bool = True) -> str:
-    u_str, c_src = f"CAST({col_expr} AS VARCHAR)", _canon_src_sql(src_expr, source_canon_map)
+def _qualify_uid_sql(col_expr: str, src_expr: str, source_canon_map: Mapping[str, str] | None = None, *, lower_pfx: bool = False, is_ms: bool = True, strip_same_src_pfx: bool = True) -> str:
+    u_str = f"CAST({col_expr} AS VARCHAR)"
+    c_src = _canon_src_sql(src_expr, source_canon_map)
     out_src = f"LOWER({c_src})" if lower_pfx else c_src
-    pfx, rest = f"split_part({u_str}, ':', 1)", f"substr({u_str}, strpos({u_str}, ':') + 1)"
-    c_pfx = _canon_src_sql(pfx, source_canon_map)
     null_case = _normalize_uid_col_sql(col_expr, source_canon_map, lower_pfx=lower_pfx, is_ms=is_ms)
+    if not strip_same_src_pfx:
+        return f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {null_case} ELSE ({out_src} || ':' || {u_str}) END"
+    pfx = f"split_part({u_str}, ':', 1)"
+    rest = f"substr({u_str}, strpos({u_str}, ':') + 1)"
+    c_pfx = _canon_src_sql(pfx, source_canon_map)
     return f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {null_case} WHEN strpos({u_str}, ':') > 0 AND LOWER({c_pfx}) = LOWER({c_src}) THEN ({out_src} || ':' || {rest}) ELSE ({out_src} || ':' || {u_str}) END"
 
 
@@ -288,17 +292,16 @@ def _fetch_touched_cluster_nodes_and_edges(
     return node_to_cid, intra_edges
 
 
-def _claim_multi_cids(comp_to_nodes: Mapping[str, list[str]], node_to_orig_cid: Mapping[str, str]) -> tuple[dict[str, str], set[str]]:
+def _claim_multi_cids(comp_to_nodes: Mapping[str, list[str]], node_to_orig_cid: Mapping[str, str], singleton_ids: AbstractSet[str]) -> tuple[dict[str, str], set[str]]:
     comp_to_cid: dict[str, str] = {}
     claimed_orig: set[str] = set()
-    for comp, members in comp_to_nodes.items():
-        if len(members) <= 1:
-            continue
-        ex = [node_to_orig_cid[m] for m in members if m in node_to_orig_cid]
-        if ex:
-            cid = min(ex)
-            comp_to_cid[comp] = cid
-            claimed_orig.add(cid)
+    multi_items = [(comp, members) for comp, members in comp_to_nodes.items() if len(members) > 1]
+    ordered = sorted(multi_items, key=lambda kv: (not any(m == node_to_orig_cid.get(m) for m in kv[1]), min(kv[1]), kv[0]))
+    for comp, members in ordered:
+        ex = [cid for m in members if (cid := node_to_orig_cid.get(m)) is not None and cid not in claimed_orig and cid not in singleton_ids]
+        cid = min(ex) if ex else min(members)
+        comp_to_cid[comp] = cid
+        claimed_orig.add(cid)
     return comp_to_cid, claimed_orig
 
 
@@ -314,14 +317,9 @@ def _claim_singleton_cid(comp: str, members: list[str], node_to_orig_cid: Mappin
 
 
 def _map_components_to_cids(comp_to_nodes: Mapping[str, list[str]], node_to_orig_cid: Mapping[str, str]) -> dict[str, str]:
-    comp_to_cid, claimed_orig = _claim_multi_cids(comp_to_nodes, node_to_orig_cid)
-    singleton_ids: set[str] = set()
-    rem: list[tuple[str, list[str]]] = []
-    for comp, members in comp_to_nodes.items():
-        if len(members) == 1:
-            singleton_ids.add(members[0])
-        if comp not in comp_to_cid:
-            rem.append((comp, members))
+    singleton_ids = {members[0] for members in comp_to_nodes.values() if len(members) == 1}
+    comp_to_cid, claimed_orig = _claim_multi_cids(comp_to_nodes, node_to_orig_cid, singleton_ids)
+    rem = [(comp, members) for comp, members in comp_to_nodes.items() if comp not in comp_to_cid]
     for comp, members in sorted(rem, key=lambda kv: (kv[1][0] != node_to_orig_cid.get(kv[1][0]), kv[1][0])):
         comp_to_cid[comp] = _claim_singleton_cid(comp, members, node_to_orig_cid, claimed_orig, singleton_ids)
     return comp_to_cid
@@ -373,7 +371,7 @@ def _assign_subgraph_sbl(
 ) -> list[dict[str, Any]]:
     cross_edges = [(u, v, w) for u, v, w in weighted_edges if _is_cross_source_pair(u, v)]
     if not cross_edges:
-        return [{"unique_id": uid, "cluster_id": uid, "status": "singleton"} for uid, _ in subgraph_records]
+        return _finalize_subgraph_assignments([(str(n), str(n)) for n in all_nodes], subgraph_records, node_to_orig_cid, new_node_ids)
     _register_arrow_temp_table(con, "_fused_inc_sg_nodes", {"unique_id": [str(n) for n in all_nodes]}, pa.schema([("unique_id", pa.string())]))
     _register_arrow_temp_table(
         con,
@@ -416,32 +414,43 @@ def _collect_subgraph_pending(
     return touched_cids, new_ids, pending
 
 
-def _lookup_intra_edge_weights(
-    con: duckdb.DuckDBPyConnection, existing_edges_table: str, intra_edges: list[tuple[str, str]], eff_uid_cols: Sequence[str], src_canon_map: Mapping[str, str], *, is_ms: bool, default_w: float
+def _collect_real_intra_cluster_edges(
+    ex_by_uid: Mapping[str, list[dict[str, Any]]], cmp_to_node: Mapping[str, str], node_to_orig_cid: Mapping[str, str], src_canon_map: Mapping[str, str], *, is_ms: bool, threshold_weight: float
 ) -> list[tuple[str, str, float]]:
-    if not intra_edges:
-        return []
-    nodes = list(dict.fromkeys(n for pair in intra_edges for n in pair))
     use_cmp = is_ms or bool(src_canon_map)
-    query_cmp = [(_lower_pfx(n, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else n) for n in nodes]
-    cmp_to_raw = dict(zip(query_cmp, nodes, strict=True))
-    ex_by_uid: dict[str, list[dict[str, Any]]] = {}
-    _lookup_existing_scored_edges(con, existing_edges_table, query_cmp, cmp_to_raw, eff_uid_cols, src_canon_map, is_ms=is_ms, edges_by_uid=ex_by_uid)
-    pair_w: dict[tuple[str, str], float] = {}
-    for u, links in ex_by_uid.items():
-        u_k = _lower_pfx(u, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else u
+    best: dict[tuple[str, str], tuple[str, str, float]] = {}
+    for u_raw, links in ex_by_uid.items():
+        u_k = _lower_pfx(u_raw, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else u_raw
+        u_node = cmp_to_node.get(u_k)
+        if u_node is None:
+            continue
         for lnk in links:
-            v = str(lnk.get("target_uid") or "")
-            v_k = _lower_pfx(v, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else v
+            v_raw = str(lnk.get("target_uid") or "")
+            v_k = _lower_pfx(v_raw, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else v_raw
+            v_node = cmp_to_node.get(v_k)
+            mw = float(raw_w) if (raw_w := lnk.get("match_weight")) is not None else (float(threshold_weight) + 1e-6)
+            if v_node is None or u_node == v_node or node_to_orig_cid.get(u_node) != node_to_orig_cid.get(v_node) or mw < float(threshold_weight):
+                continue
             key = (u_k, v_k) if u_k <= v_k else (v_k, u_k)
-            pair_w[key] = float(raw_w) if (raw_w := lnk.get("match_weight")) is not None else default_w
-    out: list[tuple[str, str, float]] = []
-    for u, v in intra_edges:
-        u_k = _lower_pfx(u, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else u
-        v_k = _lower_pfx(v, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else v
-        key = (u_k, v_k) if u_k <= v_k else (v_k, u_k)
-        out.append((u, v, pair_w.get(key, default_w)))
-    return out
+            if key not in best or mw > best[key][2]:
+                best[key] = (u_node, v_node, mw) if u_k <= v_k else (v_node, u_node, mw)
+    return list(best.values())
+
+
+def _lookup_intra_edge_weights(
+    con: duckdb.DuckDBPyConnection, existing_edges_table: str, intra_edges: list[tuple[str, str]], node_to_orig_cid: Mapping[str, str], eff_uid_cols: Sequence[str], src_canon_map: Mapping[str, str], *, is_ms: bool, threshold_weight: float
+) -> list[tuple[str, str, float]]:
+    fallback_w = float(threshold_weight) + 1e-6
+    if not intra_edges or not node_to_orig_cid:
+        return []
+    if not (_table_exists(con, existing_edges_table) or _table_exists(con, "_fused_inc_edges_overlay")):
+        return [(u, v, fallback_w) for u, v in intra_edges]
+    nodes = list(node_to_orig_cid.keys())
+    use_cmp = is_ms or bool(src_canon_map)
+    cmp_to_node = {(_lower_pfx(n, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else n): n for n in nodes}
+    ex_by_uid: dict[str, list[dict[str, Any]]] = {}
+    _lookup_existing_scored_edges(con, existing_edges_table, list(cmp_to_node), cmp_to_node, eff_uid_cols, src_canon_map, is_ms=is_ms, edges_by_uid=ex_by_uid)
+    return _collect_real_intra_cluster_edges(ex_by_uid, cmp_to_node, node_to_orig_cid, src_canon_map, is_ms=is_ms, threshold_weight=threshold_weight)
 
 
 def _recluster_induced_subgraph(
@@ -475,7 +484,7 @@ def _recluster_induced_subgraph(
         return [{"unique_id": uid, "cluster_id": uid, "status": "singleton"} for uid, _ in subgraph_records], touched_cids
     all_nodes = list(new_ids | extra_nodes | set(node_to_orig_cid.keys()))
     if is_link_only:
-        intra_w = _lookup_intra_edge_weights(con, existing_edges_table, intra_edges, eff_uid_cols, dict(source_canon_map or {}), is_ms=is_ms, default_w=max(float(threshold_weight), 0.0) + 1e-6)
+        intra_w = _lookup_intra_edge_weights(con, existing_edges_table, intra_edges, node_to_orig_cid, eff_uid_cols, dict(source_canon_map or {}), is_ms=is_ms, threshold_weight=float(threshold_weight))
         ties = str((cfg or {}).get("ties_method") or "lowest_id")
         return _assign_subgraph_sbl(con, all_nodes, incoming_weighted + intra_w, subgraph_records, node_to_orig_cid, new_ids, seed=su.resolve_project_seed(cfg), ties_method=ties), touched_cids
     return _assign_subgraph_components(con, all_nodes, all_edges, subgraph_records, node_to_orig_cid, new_ids), touched_cids
@@ -1954,7 +1963,7 @@ def _build_bridge_item(
         "match_weights": weights,
         "cluster_id_a": matched[0],
         "cluster_id_b": matched[1],
-        "bridge_weight": max(float(lnk.get("match_weight", 0.0)) for lnk in qual),
+        "bridge_weight": max((float(lnk.get("match_weight", 0.0)) for lnk in qual), default=max(weights.values(), default=0.0)),
         "status": "pending",
         "model_version": model_version,
     }
@@ -1971,6 +1980,58 @@ def _qualifying_record_links(uid: str, cand_links: Sequence[dict[str, Any]], src
     return out
 
 
+def _build_batch_adj(staged: Sequence[tuple[dict[str, Any], str, list[dict[str, Any]], dict[str, float]]], src_canon_map: Mapping[str, str], *, is_ms: bool) -> list[set[int]]:
+    use_cmp = is_ms or bool(src_canon_map)
+    uid_to_idxs: dict[str, list[int]] = {}
+    for idx, (_, uid, _, _) in enumerate(staged):
+        if uid:
+            u_k = _lower_pfx(uid, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else uid
+            uid_to_idxs.setdefault(u_k, []).append(idx)
+    adj: list[set[int]] = [set() for _ in staged]
+    for idx, (_, _, qual, _) in enumerate(staged):
+        for lnk in qual:
+            if (t_norm := _resolved_target_uid(lnk, is_ms, src_canon_map)) is None:
+                continue
+            t_k = _lower_pfx(t_norm, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else t_norm
+            for nbr in uid_to_idxs.get(t_k, ()):
+                if nbr != idx:
+                    adj[idx].add(nbr)
+                    adj[nbr].add(idx)
+    return adj
+
+
+def _collect_batch_component(start: int, adj: Sequence[set[int]], staged: Sequence[tuple[dict[str, Any], str, list[dict[str, Any]], dict[str, float]]], seen: set[int]) -> tuple[list[int], dict[str, float]]:
+    stack = [start]
+    seen.add(start)
+    comp: list[int] = []
+    merged_w: dict[str, float] = {}
+    while stack:
+        cur = stack.pop()
+        comp.append(cur)
+        for cid, w in staged[cur][3].items():
+            merged_w[cid] = max(merged_w[cid], w) if cid in merged_w else w
+        for nbr in adj[cur]:
+            if nbr not in seen:
+                seen.add(nbr)
+                stack.append(nbr)
+    return comp, merged_w
+
+
+def _find_batch_bridge_components(staged: Sequence[tuple[dict[str, Any], str, list[dict[str, Any]], dict[str, float]]], src_canon_map: Mapping[str, str], *, is_ms: bool) -> dict[int, dict[str, float]]:
+    adj = _build_batch_adj(staged, src_canon_map, is_ms=is_ms)
+    seen: set[int] = set()
+    bridge_by_idx: dict[int, dict[str, float]] = {}
+    for start in range(len(staged)):
+        if start in seen:
+            continue
+        comp, merged_w = _collect_batch_component(start, adj, staged, seen)
+        if len(merged_w) >= 2:
+            ordered_w = dict(sorted(merged_w.items()))
+            for k in comp:
+                bridge_by_idx[k] = ordered_w
+    return bridge_by_idx
+
+
 def _partition_incremental_records(
     recs: Sequence[dict[str, Any]],
     edges_by_uid: Mapping[str, list[dict[str, Any]]],
@@ -1985,24 +2046,30 @@ def _partition_incremental_records(
     model_version: str,
     pending_bridge_uids: AbstractSet[str] = frozenset(),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str], list[tuple[str, list[dict[str, Any]]]]]:
-    assigned, bridges, touched_cids, sg_records = list[dict[str, Any]](), list[dict[str, Any]](), set[str](), list[tuple[str, list[dict[str, Any]]]]()
+    assigned: list[dict[str, Any]] = []
+    bridges: list[dict[str, Any]] = []
+    touched_cids: set[str] = set()
+    sg_records: list[tuple[str, list[dict[str, Any]]]] = []
     ex_ci = {_lower_pfx(k, is_ms=is_ms, source_canon_map=src_canon_map): v for k, v in existing_cl.items()} if (is_ms or src_canon_map) else existing_cl
-    staged: list[tuple[dict[str, Any], str, list[dict[str, Any]], list[str], dict[str, float]]] = []
+    staged: list[tuple[dict[str, Any], str, list[dict[str, Any]], dict[str, float]]] = []
     bridge_uids: set[str] = set(pending_bridge_uids)
     for rec in recs:
         uid = str(u) if (u := _extract_uid(rec, uid_cols, source_uid_map=src_uid_map, source_canon_map=src_canon_map)) is not None else ""
-        qual = _qualifying_record_links(uid, rec.get("candidate_links") or edges_by_uid.get(uid, []), src_canon_map, is_ms=is_ms, is_link_only=is_link_only, threshold_weight=threshold_weight)
+        raw_qual = _qualifying_record_links(uid, rec.get("candidate_links") or edges_by_uid.get(uid, []), src_canon_map, is_ms=is_ms, is_link_only=is_link_only, threshold_weight=threshold_weight)
+        qual = [lnk for lnk in raw_qual if not _is_bridge_target_link(lnk, bridge_uids, src_canon_map, is_ms=is_ms)] if bridge_uids else raw_qual
         matched_weights = _matched_cluster_weights_for_links(qual, existing_cl, ex_ci, src_canon_map, is_ms=is_ms)
-        matched = list(matched_weights)
-        staged.append((rec, uid, qual, matched, matched_weights))
-        if not is_link_only and len(matched) >= 2:
-            bridge_uids.add(uid)
-            if is_ms or src_canon_map:
-                bridge_uids.add(_lower_pfx(uid, is_ms=is_ms, source_canon_map=src_canon_map))
-    for rec, uid, qual, matched, matched_weights in staged:
-        if not is_link_only and len(matched) >= 2:
+        staged.append((rec, uid, qual, matched_weights))
+    bridge_comp_w = {} if is_link_only else _find_batch_bridge_components(staged, src_canon_map, is_ms=is_ms)
+    for idx in bridge_comp_w:
+        uid = staged[idx][1]
+        bridge_uids.add(uid)
+        if is_ms or src_canon_map:
+            bridge_uids.add(_lower_pfx(uid, is_ms=is_ms, source_canon_map=src_canon_map))
+    for idx, (rec, uid, qual, _) in enumerate(staged):
+        if (comp_mw := bridge_comp_w.get(idx)) is not None:
+            matched = list(comp_mw)
             touched_cids.update(matched)
-            bridges.append(_build_bridge_item(uid, rec, qual, matched, src_canon_map, model_version, match_weights=matched_weights, is_ms=is_ms))
+            bridges.append(_build_bridge_item(uid, rec, qual, matched, src_canon_map, model_version, match_weights=comp_mw, is_ms=is_ms))
             assigned.append({"unique_id": uid, "cluster_id": uid, "status": "bridge_pending"})
             continue
         kept = [lnk for lnk in qual if not _is_bridge_target_link(lnk, bridge_uids, src_canon_map, is_ms=is_ms)] if bridge_uids else qual

@@ -702,3 +702,96 @@ describe('AccuracyDashboard DSH-04 Error Analysis tab, DSH-07 Report Export & Cl
     expect(await axe(container)).toHaveNoViolations();
   });
 });
+
+describe('ClusterExplorer & AccuracyDashboard math and parity fixes (#18-UI, #20, #37)', () => {
+  beforeEach(resetDashboardEnv);
+
+  it('trusts backend is_oversized_hairball boolean, reads density_summary.mean_density, and shows bounded CI & auto HT badges', async () => {
+    const user = userEvent.setup();
+    setProject('proj_parity', 2);
+    server.use(
+      getListClustersApiV1OutputsClustersGetMockHandler(() => [
+        buildClusterItem({ cluster_id: 'CL_EDGE_HB', size: 105, density: 0.99, is_oversized_hairball: true }),
+        buildClusterItem({ cluster_id: 'CL_CUSTOM_OK', size: 620, density: 0.5, is_oversized_hairball: false }),
+      ]),
+      getGetDashboardKpisApiV1DashboardKpisGetMockHandler(() =>
+        buildDashboardMetricsResponse({
+          f1: 0.96,
+          f1_ci95: 0.085,
+          ci_95: { lower: 0.875, upper: 1.0, half_width: 0.085 },
+          evaluation_source: 'holdout',
+          labels_count: 200,
+        }),
+      ),
+      getGetDashboardCurvesApiV1DashboardCurvesGetMockHandler(() =>
+        buildDashboardCurvesResponse({
+          precision_recall: [{ x: 0.8, y: 0.95, threshold: 1.0 }],
+          roc: [{ x: 0.05, y: 0.8, threshold: 1.0 }],
+        }),
+      ),
+      getGetChartSpecApiV1ChartsKindGetMockHandler(() =>
+        buildChartResponse({ spec: { mark: 'bar', data: { values: [{ splink_score_bin_low: -4, splink_score_bin_high: -2, count_rows: 10 }] }, encoding: { x: { field: 'splink_score_bin_low', type: 'quantitative' }, y: { field: 'count_rows', type: 'quantitative' } } } }),
+      ),
+      getListModelsApiV1TrainingModelsGetMockHandler(() =>
+        buildPagedModelsResponse([
+          buildModelVersionSummary({ version: 'v1', applied: true, threshold_weight: 2.4 }),
+          buildModelVersionSummary({ version: 'v2', applied: false, threshold_weight: -1.5 }),
+        ]),
+      ),
+    );
+
+    const explorer = renderWithProviders(
+      <ClusterExplorer
+        clusterMetrics={{
+          total_clusters: 1000,
+          singletons: 900,
+          density_summary: { mean_density: 0.967, min_density: 0.5, max_density: 1.0 },
+        }}
+      />,
+    );
+    expect(await screen.findByText('0.967')).toBeInstanceOf(HTMLElement);
+    expect(await screen.findByText('CL_EDGE_HB')).toBeInstanceOf(HTMLElement);
+    expect(screen.getAllByTestId('hairball-warning-badge')).toHaveLength(1);
+    explorer.unmount();
+
+    renderWithProviders(<AccuracyDashboard />);
+    const htBadge = await screen.findByTestId('ht-unbiased-badge');
+    expect(htBadge).toBeInstanceOf(HTMLElement);
+    expect(htBadge.textContent).toBe('HT Weighted');
+    expect((await screen.findByTestId('ht-f1-ci95')).textContent).toBe('[0.875, 1.000] (approx. 95% CI)');
+    expect((await screen.findByTestId('holdout-estimator-scope')).textContent).toContain('ratio estimates');
+    expect(await screen.findByText('Current Threshold: -1.5')).toBeInstanceOf(HTMLElement);
+
+    await user.click(screen.getByRole('tab', { name: 'PR & ROC Curves' }));
+    expect((await screen.findByTestId('pr-curve-panel')).textContent).toContain('HT Weighted');
+    expect(screen.getByTestId('roc-curve-panel').textContent).toContain('HT Weighted');
+  });
+
+  it('qualifies standalone holdout imports without sampling-design metadata as unweighted with unknown sampling scope', async () => {
+    setProject('proj_standalone_ho', 1);
+    server.use(
+      getGetDashboardKpisApiV1DashboardKpisGetMockHandler(() =>
+        buildDashboardMetricsResponse({
+          evaluation_source: 'holdout',
+          labels_count: 40,
+          effective_sample_size: 40,
+          f1: 0.88,
+          precision: 0.9,
+          recall: 0.86,
+          f1_ci95: null,
+          ci_95: null,
+          round_history: [
+            { round_id: 'r_aborted', round_number: 1, label_set_id: 'ls_1', is_holdout: true, status: 'aborted', model_in_version: 'v1', labeled_count: 10, started_at: '2026-01-01T00:00:00Z' },
+            { round_id: 'r_empty', round_number: 2, label_set_id: 'ls_2', is_holdout: true, status: 'in_progress', model_in_version: 'v1', labeled_count: 0, started_at: '2026-01-02T00:00:00Z' },
+          ],
+        }),
+      ),
+    );
+    renderWithProviders(<AccuracyDashboard />);
+    const badge = await screen.findByTestId('ht-unbiased-badge');
+    expect(badge.textContent).toBe('Holdout Sample (Unweighted)');
+    const scope = (await screen.findByTestId('holdout-estimator-scope')).textContent ?? '';
+    expect(scope).toContain('unit weights');
+    expect(scope).toContain('unknown sampling scope');
+  });
+});

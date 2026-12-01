@@ -59,6 +59,7 @@ from fused_engine.sqlutil import (
     canonical_source_name,
     describe_cols,
     escape_identifier,
+    normalize_link_mode,
     project_select_sql,
     resolve_active_clusters_table,
     resolve_input_tables,
@@ -433,33 +434,74 @@ def _canon_error_pair(u_l: Any, u_r: Any, s_l: Any, s_r: Any, mw: Any, *, is_fn:
     )
 
 
-def query_benchmark_errors(con: Any, truth_tables: Sequence[tuple[str, str, str]] | None = None, threshold_w: float = 0.0, *, scored_table: str = "scored_pairs", cfg: Mapping[str, Any] | None = None) -> tuple[list[BenchmarkErrorPair], int]:
-    if not truth_tables:
-        return [], 0
-    tbl_list = list(truth_tables)
+def _cfg_truth_link_type(con: Any, cfg: Mapping[str, Any] | None, *, fallback_tables: int = 0) -> str | None:
+    if not cfg or not cfg.get("link_mode"):
+        return None
+    n_tbls = len(resolve_input_tables(con, dict(cfg))) or len(cfg.get("sources") or ()) or fallback_tables or 2
+    return resolve_link_type(dict(cfg), max(1, n_tbls))
+
+
+def _truth_table_src_info(con: Any, tbl: str, u_col: str, t_col: str, *, link_type: str | None = None) -> tuple[str, str, str, list[str], bool]:
+    verify_truth_cluster_cardinality(con, tbl, truth_col=t_col, link_type=link_type)
+    t_cols = {c.lower(): c for c in describe_cols(con, tbl)}
+    src_lit = tbl.replace("'", "''")
+    tbl_src_sql = f"regexp_replace(LOWER('{src_lit}'), '^(src_|norm_)', '')"
+    if "source_dataset" not in t_cols:
+        return tbl_src_sql, u_col, t_col, [canonical_source_name(tbl.lower())], False
+    q_sd = escape_identifier(t_cols["source_dataset"])
+    sd_clean = f"NULLIF(regexp_replace(LOWER(TRIM(CAST({q_sd} AS VARCHAR))), '^(src_|norm_)', ''), '')"
+    src_expr = f"COALESCE({sd_clean}, {tbl_src_sql})"
+    distinct_srcs = [str(r[0]) for r in con.execute(f"SELECT DISTINCT {src_expr} FROM {escape_identifier(tbl)}").fetchall() if r[0]]
+    return src_expr, u_col, t_col, (distinct_srcs or [canonical_source_name(tbl.lower())]), len(distinct_srcs) > 1
+
+
+def _is_dedupe_only_cfg(cfg: Mapping[str, Any] | None, cfg_srcs_len: int) -> bool:
+    if not cfg:
+        return False
+    if normalize_link_mode(cfg.get("link_mode"), default="") in ("dedupe", "dedupe_only"):
+        return True
+    return cfg_srcs_len > 1 and resolve_link_type(dict(cfg), cfg_srcs_len) == "dedupe_only"
+
+
+def _build_benchmark_errors_sql(con: Any, tbl_list: list[tuple[str, str, str]], scored_table: str, cfg: Mapping[str, Any] | None) -> str:
     sp_col_list = describe_cols(con, scored_table)
-    sp_desc = [c.lower() for c in sp_col_list]
-    has_sources = "source_dataset_l" in sp_desc and "source_dataset_r" in sp_desc
+    has_sources = {"source_dataset_l", "source_dataset_r"} <= {c.lower() for c in sp_col_list}
     cfg_srcs = [s for s in ((cfg or {}).get("sources") or ()) if isinstance(s, Mapping)] if cfg else []
-    cfg_multisource = len(cfg_srcs) > 1 and resolve_link_type(dict(cfg or {}), len(cfg_srcs)) != "dedupe_only"
-    truth_srcs = [canonical_source_name(t.lower()) for t, _, _ in tbl_list]
-    use_src_join = has_sources and (len(tbl_list) > 1 or cfg_multisource or _scored_needs_source_join(con, scored_table, truth_srcs))
-    pref_uid = tbl_list[0][1] if len({u for _, u, _ in tbl_list}) == 1 else None
-    uid_l_col = resolve_pair_id_col(sp_col_list, "l", preferred_uid=pref_uid, default="unique_id_l") or "unique_id_l"
-    uid_r_col = resolve_pair_id_col(sp_col_list, "r", preferred_uid=pref_uid, default="unique_id_r") or "unique_id_r"
-    q_uid_l, q_uid_r = f"s.{escape_identifier(uid_l_col)}", f"s.{escape_identifier(uid_r_col)}"
+    eff_lt = _cfg_truth_link_type(con, cfg, fallback_tables=len(tbl_list))
+    infos = [_truth_table_src_info(con, tbl, u_col, t_col, link_type=eff_lt) for tbl, u_col, t_col in tbl_list]
+    truth_srcs = [s for _, _, _, srcs, _ in infos for s in srcs]
+    is_multi = len(tbl_list) > 1 or len(cfg_srcs) > 1 or any(ms for *_, ms in infos)
+    scope_dedupe = is_multi and _is_dedupe_only_cfg(cfg, len(cfg_srcs))
+    use_src_join = has_sources and (is_multi or _scored_needs_source_join(con, scored_table, truth_srcs))
+    u_set = {u for _, u, _ in tbl_list}
+    pref_uid = next(iter(u_set)) if len(u_set) == 1 else None
+    q_uid_l = f"s.{escape_identifier(resolve_pair_id_col(sp_col_list, 'l', preferred_uid=pref_uid, default='unique_id_l') or 'unique_id_l')}"
+    q_uid_r = f"s.{escape_identifier(resolve_pair_id_col(sp_col_list, 'r', preferred_uid=pref_uid, default='unique_id_r') or 'unique_id_r')}"
     union_parts: list[str] = []
-    for tbl, u_col, t_col in tbl_list:
-        verify_truth_cluster_cardinality(con, tbl, truth_col=t_col)
-        src_lit = tbl.replace("'", "''")
-        union_parts.append(
-            f"SELECT regexp_replace(LOWER('{src_lit}'), '^(src_|norm_)', '') AS src_key, CAST({escape_identifier(u_col)} AS VARCHAR) AS uid, {clean_truth_expr(escape_identifier(t_col))} AS truth_cid FROM {escape_identifier(tbl)} WHERE {escape_identifier(t_col)} IS NOT NULL"
-        )
+    for (tbl, _, _), (src_expr, u_col, t_col, _, _) in zip(tbl_list, infos, strict=True):
+        clean_c = clean_truth_expr(escape_identifier(t_col))
+        cid_sql = f"CASE WHEN ({clean_c}) IS NULL THEN NULL ELSE ({src_expr}) || '::' || ({clean_c}) END" if scope_dedupe else clean_c
+        union_parts.append(f"SELECT {src_expr} AS src_key, CAST({escape_identifier(u_col)} AS VARCHAR) AS uid, {cid_sql} AS raw_cid FROM {escape_identifier(tbl)} WHERE {escape_identifier(u_col)} IS NOT NULL")
     part_cols = "src_key, uid" if use_src_join else "uid"
     join_l = f"CAST({q_uid_l} AS VARCHAR) = tl.uid AND regexp_replace(LOWER(CAST(s.source_dataset_l AS VARCHAR)), '^(src_|norm_)', '') = tl.src_key" if use_src_join else f"CAST({q_uid_l} AS VARCHAR) = tl.uid"
     join_r = f"CAST({q_uid_r} AS VARCHAR) = tr.uid AND regexp_replace(LOWER(CAST(s.source_dataset_r AS VARCHAR)), '^(src_|norm_)', '') = tr.src_key" if use_src_join else f"CAST({q_uid_r} AS VARCHAR) = tr.uid"
-    src_l_expr, src_r_expr = ("CAST(s.source_dataset_l AS VARCHAR)", "CAST(s.source_dataset_r AS VARCHAR)") if has_sources else ("''", "''")
-    sql = f"WITH raw_truth AS ({' UNION ALL '.join(union_parts)}), truth_nodes AS (SELECT src_key, uid, truth_cid FROM raw_truth QUALIFY ROW_NUMBER() OVER (PARTITION BY {part_cols} ORDER BY truth_cid) = 1) SELECT CAST({q_uid_l} AS VARCHAR), CAST({q_uid_r} AS VARCHAR), COALESCE(s.match_weight, 0.0)::DOUBLE, (tl.truth_cid IS NOT NULL AND tl.truth_cid = tr.truth_cid) AS is_tm, {src_l_expr}, {src_r_expr}, COUNT(*) OVER () FROM {escape_identifier(scored_table)} s INNER JOIN truth_nodes tl ON {join_l} INNER JOIN truth_nodes tr ON {join_r} WHERE (s.match_weight >= ? AND tl.truth_cid IS NOT NULL AND tr.truth_cid IS NOT NULL AND tl.truth_cid != tr.truth_cid) OR (s.match_weight < ? AND tl.truth_cid IS NOT NULL AND tr.truth_cid IS NOT NULL AND tl.truth_cid = tr.truth_cid) ORDER BY ABS(COALESCE(s.match_weight, 0.0) - ?) ASC LIMIT 100"
+    not_self = "NOT (tl.src_key = tr.src_key AND tl.uid = tr.uid)" if use_src_join else "tl.uid != tr.uid"
+    src_cols = "CAST(s.source_dataset_l AS VARCHAR), CAST(s.source_dataset_r AS VARCHAR)" if has_sources else "'', ''"
+    return (
+        f"WITH raw_truth AS ({' UNION ALL '.join(union_parts)}), "
+        f"dedup_truth AS (SELECT src_key, uid, raw_cid FROM raw_truth QUALIFY ROW_NUMBER() OVER (PARTITION BY {part_cols} ORDER BY raw_cid) = 1), "
+        f"truth_nodes AS (SELECT src_key, uid, COALESCE(raw_cid, '__singleton_truth__' || src_key || ':' || uid) AS truth_cid FROM dedup_truth) "
+        f"SELECT CAST({q_uid_l} AS VARCHAR), CAST({q_uid_r} AS VARCHAR), COALESCE(s.match_weight, 0.0)::DOUBLE, (tl.truth_cid = tr.truth_cid) AS is_tm, {src_cols}, COUNT(*) OVER () "
+        f"FROM {escape_identifier(scored_table)} s INNER JOIN truth_nodes tl ON {join_l} INNER JOIN truth_nodes tr ON {join_r} "
+        f"WHERE {not_self} AND ((s.match_weight >= ? AND tl.truth_cid != tr.truth_cid) OR (s.match_weight < ? AND tl.truth_cid = tr.truth_cid)) "
+        f"ORDER BY ABS(COALESCE(s.match_weight, 0.0) - ?) ASC LIMIT 100"
+    )
+
+
+def query_benchmark_errors(con: Any, truth_tables: Sequence[tuple[str, str, str]] | None = None, threshold_w: float = 0.0, *, scored_table: str = "scored_pairs", cfg: Mapping[str, Any] | None = None) -> tuple[list[BenchmarkErrorPair], int]:
+    if not truth_tables:
+        return [], 0
+    sql = _build_benchmark_errors_sql(con, list(truth_tables), scored_table, cfg)
     rows = con.execute(sql, [threshold_w, threshold_w, threshold_w]).fetchall()
     error_pairs = [_canon_error_pair(u_l, u_r, s_l, s_r, mw, is_fn=bool(is_tm)) for u_l, u_r, mw, is_tm, s_l, s_r, _ in rows]
     return error_pairs, (int(rows[0][6]) if rows else 0)
@@ -481,18 +523,33 @@ def _collect_cluster_kpis(con: Any, input_tables: dict[str, str], mv_version: st
     return total_records, clusters_count, dup_rate, dist
 
 
+def _resolve_single_holdout_src(con: Any, cfg: Mapping[str, Any]) -> str | None:
+    input_tables = resolve_input_tables(con, dict(cfg))
+    if len(input_tables) == 1:
+        return canonical_source_name(next(iter(input_tables)).lower())
+    srcs = [s for s in (cfg.get("sources") or ()) if isinstance(s, Mapping) and s.get("name")]
+    return canonical_source_name(str(srcs[0]["name"]).lower()) if len(srcs) == 1 else None
+
+
+def _store_single_holdout_src(store: ProjectStore) -> str | None:
+    with contextlib.suppress(Exception), contextlib.closing(store.get_duckdb_cursor()) as con:
+        return _resolve_single_holdout_src(con, store.read_config())
+    return None
+
+
 def _side_band_candidates(raw_src: str, raw_uid: str, single_src: str | None) -> tuple[list[str], list[str]]:
     s_low = raw_src.strip().lower()
     cs = canonical_source_name(s_low) or "default"
-    extra = [single_src, f"src_{single_src}", f"norm_{single_src}"] if single_src else []
+    ss = (single_src or "").strip().lower()
+    extra = [ss, f"src_{ss}", f"norm_{ss}"] if ss else []
     srcs = [x for x in dict.fromkeys([cs, "default", *extra, s_low, f"src_{cs}", f"norm_{cs}"]) if x]
     u = raw_uid.strip()
-    uids = [u]
+    uids = [u, u.lower()]
     if ":" in u:
         pfx, bare = u.split(":", 1)
         p_low = pfx.strip().lower()
         if p_low in srcs or canonical_source_name(p_low) in srcs:
-            uids.append(bare)
+            uids.extend((bare, bare.lower()))
     return srcs, list(dict.fromkeys(uids))
 
 
@@ -679,17 +736,24 @@ def _has_valid_ht_strata(pops: Mapping[int, float], counts: Mapping[int, list[in
     return not any(n_pop > 0.0 and (counts.get(b, [0])[0] == 0 or (n_pop > counts[b][0] and counts[b][0] < 2)) for b, n_pop in pops.items())
 
 
-def compute_ht_f1_ci95(scored_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float) -> float | None:
-    pops = {i: float(v) for i, v in enumerate(band_populations)}
-    counts = _tally_ht_band_outcomes(scored_rows, threshold_w)
-    if not _has_valid_ht_strata(pops, counts):
-        return None
-    tp_hat = sum((max(pops[b], float(c[0])) / c[0]) * c[1] for b, c in counts.items())
-    err_hat = sum((max(pops[b], float(c[0])) / c[0]) * c[2] for b, c in counts.items())
-    denom = 2.0 * tp_hat + err_hat
-    if denom <= 0.0:
-        return 0.0 if all(pops[b] <= c[0] for b, c in counts.items()) else None
-    g_tp, g_err = (2.0 * err_hat) / (denom * denom), (-2.0 * tp_hat) / (denom * denom)
+def _ht_weighted_totals(pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> tuple[float, float, bool]:
+    tp_hat = 0.0
+    err_hat = 0.0
+    incomplete = False
+    for b, (n_h, a_h, m_h) in counts.items():
+        n_pop = pops.get(b, 0.0)
+        if n_pop > n_h:
+            incomplete = True
+        w = max(n_pop, float(n_h)) / n_h
+        tp_hat += w * a_h
+        err_hat += w * m_h
+    return tp_hat, err_hat, incomplete
+
+
+def _ht_linearized_f1_variance(pops: Mapping[int, float], counts: Mapping[int, list[int]], tp_hat: float, err_hat: float, denom: float) -> float:
+    denom_sq = denom * denom
+    g_tp = (2.0 * err_hat) / denom_sq
+    g_err = (-2.0 * tp_hat) / denom_sq
     var_f1 = 0.0
     for b, (n_h, a_h, m_h) in counts.items():
         n_pop = max(pops[b], float(n_h))
@@ -697,6 +761,21 @@ def compute_ht_f1_ci95(scored_rows: Sequence[Mapping[str, Any]], band_population
             mean_z = (a_h * g_tp + m_h * g_err) / n_h
             s2_z = max(0.0, a_h * g_tp * g_tp + m_h * g_err * g_err - n_h * mean_z * mean_z) / (n_h - 1)
             var_f1 += (n_pop * n_pop) * (1.0 - (n_h / n_pop)) * (s2_z / n_h)
+    return var_f1
+
+
+def compute_ht_f1_ci95(scored_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float) -> float | None:
+    pops = {i: float(v) for i, v in enumerate(band_populations)}
+    counts = _tally_ht_band_outcomes(scored_rows, threshold_w)
+    if not _has_valid_ht_strata(pops, counts):
+        return None
+    tp_hat, err_hat, incomplete = _ht_weighted_totals(pops, counts)
+    if (tp_hat <= 0.0 or err_hat <= 0.0) and incomplete:
+        return None
+    denom = 2.0 * tp_hat + err_hat
+    if denom <= 0.0:
+        return 0.0
+    var_f1 = _ht_linearized_f1_variance(pops, counts, tp_hat, err_hat, denom)
     return round(min(1.0, 1.959964 * math.sqrt(max(0.0, var_f1))), 4)
 
 
@@ -803,7 +882,7 @@ def compute_holdout_evaluation(
 
 
 def _apply_ground_truth_kpis(con: Any, cfg: dict[str, Any], metrics: dict[str, Any], truth_tbl: str, truth_col: str, clusters_tbl: str | None, scored_tbl: str | None, threshold_w: float, has_saved_tw: bool) -> dict[str, Any]:
-    verify_truth_cluster_cardinality(con, truth_tbl, truth_col=truth_col)
+    verify_truth_cluster_cardinality(con, truth_tbl, truth_col=truth_col, link_type=_cfg_truth_link_type(con, cfg))
     if clusters_tbl:
         metrics.update(compute_bcubed_metrics(con=con, clustered_table=clusters_tbl, truth_table=truth_tbl, truth_col=truth_col, cfg=cfg))
     if scored_tbl:
@@ -878,7 +957,7 @@ def _score_clerical_labels_unfloored(con: Any, store: ProjectStore, session: Any
 def _evaluate_clerical_kpis(
     con: Any, store: ProjectStore, session: Any, mv: ModelVersion | None, cfg: Mapping[str, Any], mv_version: str | None, label_set_id: str | None, threshold_w: float, full_scored_src: str | None
 ) -> dict[str, float] | None:
-    if full_scored_src is None and (unfl := _score_clerical_labels_unfloored(con, store, session, mv, cfg, label_set_id, require_positive=True)) is not None:
+    if (unfl := _score_clerical_labels_unfloored(con, store, session, mv, cfg, label_set_id, require_positive=True)) is not None:
         return extract_truth_space_metrics_at_threshold(_truth_space_from_scored_rows(con, unfl), threshold_weight=threshold_w)
     lbl_src = full_scored_src or find_scored_source(store, mv_version, fallback_any=mv_version is None, include_pool=True)
     if not lbl_src:
@@ -955,15 +1034,63 @@ def _build_ci95(f1_val: float, f1_ci: float | None) -> ConfidenceInterval95 | No
     return ConfidenceInterval95(lower=round(max(0.0, f1_val - f1_ci), 4), upper=round(min(1.0, f1_val + f1_ci), 4), half_width=round(f1_ci, 4))
 
 
-def _model_f1_lookup(session: Any) -> dict[str, float]:
-    out: dict[str, float] = {}
-    for m in session.scalars(select(ModelVersion)).all():
-        raw_f1 = (m.metrics_json or {}).get("f1") if isinstance(m.metrics_json, Mapping) else None
-        if isinstance(raw_f1, (int, float)) and math.isfinite(float(raw_f1)):
-            val = _safe_float(raw_f1)
-            for v in _model_version_variants(str(m.version)):
-                out.setdefault(v, val)
+_UNSUPERVISED_KINDS = frozenset({"em", "u", "prior"})
+_COMPARE_METRIC_KEYS: tuple[str, ...] = ("f1", "precision", "recall", "f0_5", "f2", "b3_f1", "pr_auc", "mcc")
+
+
+def _finite_metric(raw: Any, *, min_val: float = 0.0, max_val: float = 1.0) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    return max(min_val, min(max_val, val)) if math.isfinite(val) else None
+
+
+def _present_metric_values(m: Mapping[str, Any]) -> list[float]:
+    out: list[float] = []
+    for k in _COMPARE_METRIC_KEYS:
+        val = _finite_metric(m.get(k), min_val=-1.0 if k == "mcc" else 0.0)
+        if val is not None:
+            out.append(val)
     return out
+
+
+def _is_uncalibrated_unsupervised(mv: ModelVersion) -> bool:
+    if str(mv.kind or "").strip().lower() not in _UNSUPERVISED_KINDS:
+        return False
+    if mv.label_set_id or int(mv.label_count or 0) > 0:
+        return False
+    m = mv.metrics_json or {}
+    if "optimal_threshold_weight" in m or "curves" in m or _finite_metric(m.get("baseline_f1")) is not None:
+        return False
+    vals = _present_metric_values(m)
+    return not vals or all(v == 0.0 for v in vals)
+
+
+def _evaluated_metric(mv: ModelVersion | None, key: str) -> float | None:
+    if mv is None or _is_uncalibrated_unsupervised(mv):
+        return None
+    m = mv.metrics_json or {}
+    return _finite_metric(m.get(key), min_val=-1.0 if key == "mcc" else 0.0)
+
+
+def _model_version_lookup(session: Any) -> dict[str, ModelVersion]:
+    out: dict[str, ModelVersion] = {}
+    for m in session.scalars(select(ModelVersion)).all():
+        for v in _model_version_variants(str(m.version)):
+            out.setdefault(v, m)
+    return out
+
+
+def _round_f1_and_delta(in_mv: ModelVersion | None, out_mv: ModelVersion | None, has_out_ver: bool) -> tuple[float | None, float | None]:
+    in_f1 = _evaluated_metric(in_mv, "f1")
+    if not has_out_ver:
+        return in_f1, None
+    out_f1 = _evaluated_metric(out_mv, "f1")
+    if out_f1 is None:
+        return None, None
+    base_f1 = _finite_metric((out_mv.metrics_json or {}).get("baseline_f1")) if out_mv is not None else None
+    ref_f1 = base_f1 if base_f1 is not None else in_f1
+    return out_f1, (round(out_f1 - ref_f1, 4) if ref_f1 is not None else None)
 
 
 def _build_round_history(session: Any) -> list[ReviewRoundHistoryItem]:
@@ -972,14 +1099,13 @@ def _build_round_history(session: Any) -> list[ReviewRoundHistoryItem]:
         return []
     ls_kinds = {str(s.id): str(s.kind) for s in session.scalars(select(LabelSet)).all()}
     lbl_counts = {str(rid): int(cnt) for rid, cnt in session.execute(select(Label.round_id, func.count(Label.id)).where(Label.round_id.is_not(None), Label.clerical_match_score.is_not(None)).group_by(Label.round_id)).all() if rid}
-    m_f1 = _model_f1_lookup(session)
+    mv_map = _model_version_lookup(session)
     items: list[ReviewRoundHistoryItem] = []
     for idx, rr in enumerate(rounds, start=1):
         kind = ls_kinds.get(rr.label_set_id)
         is_ho = kind == "holdout" or bool(isinstance(rr.metrics_delta_json, Mapping) and rr.metrics_delta_json.get("kind") == "holdout_4band")
-        in_f1 = m_f1.get(rr.model_in_version)
-        out_f1 = m_f1.get(rr.model_out_version) if rr.model_out_version else in_f1
-        delta_f1 = round(out_f1 - in_f1, 4) if (out_f1 is not None and in_f1 is not None and rr.model_out_version) else None
+        out_ver = str(rr.model_out_version) if rr.model_out_version else None
+        out_f1, delta_f1 = _round_f1_and_delta(mv_map.get(str(rr.model_in_version)), mv_map.get(out_ver) if out_ver else None, out_ver is not None)
         items.append(
             ReviewRoundHistoryItem(
                 round_id=str(rr.id),
@@ -989,7 +1115,7 @@ def _build_round_history(session: Any) -> list[ReviewRoundHistoryItem]:
                 is_holdout=is_ho,
                 status=str(rr.status or "in_progress"),
                 model_in_version=str(rr.model_in_version),
-                model_out_version=str(rr.model_out_version) if rr.model_out_version else None,
+                model_out_version=out_ver,
                 labeled_count=lbl_counts.get(str(rr.id), 0),
                 pool_pair_flips=rr.pool_pair_flips,
                 pool_flip_rate=rr.pool_flip_rate,
@@ -1009,6 +1135,14 @@ def _resolve_opt_threshold(metrics: Mapping[str, Any], threshold_w: float, has_s
         return None, None
     prob_val = 1.0 / (1.0 + math.pow(2.0, -max(-60.0, min(60.0, opt_tw))))
     return round(opt_tw, 4), round(_safe_float(prob_val), 6)
+
+
+def _raise_known_truth_error(exc: ValueError) -> None:
+    msg = str(exc)
+    if "TRUTH_CLUSTER_EXPLOSION" in msg:
+        raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "TRUTH_CLUSTER_EXPLOSION", msg, "Sanitize placeholder values or choose a higher-cardinality ground-truth entity column.") from exc
+    if "BCUBED_INVALID_UIDS" in msg:
+        raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "BCUBED_INVALID_UIDS", msg, "Ensure unique_id values are non-null and unique across clustered and ground-truth tables.") from exc
 
 
 def _query_kpis_duckdb(
@@ -1034,8 +1168,7 @@ def _query_kpis_duckdb(
     except (FuseProblemError, HTTPException):
         raise
     except ValueError as e:
-        if "TRUTH_CLUSTER_EXPLOSION" in str(e):
-            raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "TRUTH_CLUSTER_EXPLOSION", str(e), "Sanitize placeholder values or choose a higher-cardinality ground-truth entity column.") from e
+        _raise_known_truth_error(e)
         logger.debug("Failed computing cluster/ground-truth metrics for dashboard: %s", e)
     except Exception as e:
         logger.debug("Failed computing cluster/ground-truth metrics for dashboard: %s", e)
@@ -1061,7 +1194,7 @@ def get_dashboard_kpis(
         f1_val = _safe_float(metrics.get("f1", 0.0))
         raw_ci = metrics.get("f1_ci95")
         f1_ci = _safe_float(raw_ci) if isinstance(raw_ci, (int, float)) and math.isfinite(float(raw_ci)) else None
-        eff_n = _compute_kish_effective_n(holdout_ctx) if eval_source == "holdout" else (float(label_count) if label_count > 0 else None)
+        eff_n = _compute_kish_effective_n(holdout_ctx, _store_single_holdout_src(store)) if eval_source == "holdout" else (float(label_count) if label_count > 0 else None)
         ls_obj = session.get(LabelSet, mv.label_set_id) if (mv and mv.label_set_id) else None
         ls_kind = "holdout" if eval_source == "holdout" else (str(ls_obj.kind) if ls_obj is not None else None)
         opt_tw, opt_prob = _resolve_opt_threshold(metrics, threshold_w, has_saved_tw)
@@ -1175,15 +1308,14 @@ def _curves_from_clerical_sql(con: Any, session: Any, scored_src: str, label_set
 
 
 def _training_label_curves(store: ProjectStore, session: Any, mv: ModelVersion | None, mv_version: str | None, label_set_id: str | None) -> DashboardCurvesResponse | None:
-    full_src = find_scored_source(store, mv_version, fallback_any=mv_version is None, include_pool=False)
     try:
         with contextlib.closing(store.get_duckdb_cursor()) as con:
             cfg = store.read_config()
-            if full_src is None and (unfl := _score_clerical_labels_unfloored(con, store, session, mv, cfg, label_set_id)) is not None:
+            if (unfl := _score_clerical_labels_unfloored(con, store, session, mv, cfg, label_set_id)) is not None:
                 if not any(bool(r.get("found_by_blocking_rules")) for r in unfl):
                     return None
                 return _nonempty_curves(_truth_space_from_scored_rows(con, unfl))
-            scored_src = full_src or find_scored_source(store, mv_version, fallback_any=mv_version is None, include_pool=True)
+            scored_src = find_scored_source(store, mv_version, fallback_any=mv_version is None, include_pool=False) or find_scored_source(store, mv_version, fallback_any=mv_version is None, include_pool=True)
             return _curves_from_clerical_sql(con, session, scored_src, label_set_id, cfg) if scored_src else None
     except Exception as e:
         logger.debug("Failed computing clerical label curves: %s", e)
@@ -1276,6 +1408,27 @@ def get_cluster_metrics(model_version: str | None = Query(None), store: ProjectS
     )
 
 
+def _paired_f1_override(left: ModelVersion, right: ModelVersion) -> tuple[float | None, float | None]:
+    if right.parent_version and str(right.parent_version) in set(_model_version_variants(str(left.version))):
+        base_r = _finite_metric((right.metrics_json or {}).get("baseline_f1"))
+        if base_r is not None:
+            return base_r, _evaluated_metric(right, "f1")
+    if left.parent_version and str(left.parent_version) in set(_model_version_variants(str(right.version))):
+        base_l = _finite_metric((left.metrics_json or {}).get("baseline_f1"))
+        if base_l is not None:
+            return _evaluated_metric(left, "f1"), base_l
+    return _evaluated_metric(left, "f1"), _evaluated_metric(right, "f1")
+
+
+def _compute_model_metric_deltas(left: ModelVersion, right: ModelVersion) -> dict[str, float]:
+    deltas: dict[str, float] = {}
+    for k in _COMPARE_METRIC_KEYS:
+        l_val, r_val = _paired_f1_override(left, right) if k == "f1" else (_evaluated_metric(left, k), _evaluated_metric(right, k))
+        if l_val is not None and r_val is not None:
+            deltas[k] = round(r_val - l_val, 4)
+    return deltas
+
+
 @router.get("/compare-models", response_model=ModelComparisonResponse)
 def compare_models(left_version: str = Query(...), right_version: str = Query(...), store: ProjectStore = Depends(get_current_store)) -> ModelComparisonResponse:
     with store.get_sqlite_session() as session:
@@ -1283,9 +1436,7 @@ def compare_models(left_version: str = Query(...), right_version: str = Query(..
         right = lookup_model_version(session, right_version)
         if left is None or right is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Model version not found")
-        l_m, r_m = left.metrics_json or {}, right.metrics_json or {}
-        metric_keys = [k for k in ("f1", "precision", "recall", "f0_5", "f2", "b3_f1", "pr_auc", "mcc") if k in ("f1", "precision", "recall") or k in l_m or k in r_m]
-        deltas: dict[str, float] = {k: round(_safe_float(r_m.get(k), min_val=-1.0 if k == "mcc" else 0.0) - _safe_float(l_m.get(k), min_val=-1.0 if k == "mcc" else 0.0), 4) for k in metric_keys}
+        deltas = _compute_model_metric_deltas(left, right)
         return ModelComparisonResponse(left_version=left.version, right_version=right.version, metric_deltas=deltas, parameter_diffs=compute_model_parameter_diffs(left.settings_json, right.settings_json))
 
 
@@ -1304,11 +1455,10 @@ def _scored_rows_from_sql_source(con: Any, session: Any, scored_src: str | None,
 
 
 def _query_clerical_label_errors(con: Any, store: ProjectStore, session: Any, mv: ModelVersion | None, mv_ver: str | None, threshold_w: float, cfg: Mapping[str, Any]) -> tuple[list[BenchmarkErrorPair], int]:
-    full_src = find_scored_source(store, mv_ver, fallback_any=mv_ver is None, include_pool=False)
     mv_lsid = mv.label_set_id if mv else None
-    scored_rows = _score_clerical_labels_unfloored(con, store, session, mv, cfg, mv_lsid) if full_src is None else None
+    scored_rows = _score_clerical_labels_unfloored(con, store, session, mv, cfg, mv_lsid)
     if scored_rows is None:
-        scored_src = full_src or find_scored_source(store, mv_ver, fallback_any=mv_ver is None, include_pool=True)
+        scored_src = find_scored_source(store, mv_ver, fallback_any=mv_ver is None, include_pool=False) or find_scored_source(store, mv_ver, fallback_any=mv_ver is None, include_pool=True)
         scored_rows = _scored_rows_from_sql_source(con, session, scored_src, mv_lsid, cfg)
     err_rows = _extract_error_rows_from_scored(scored_rows, threshold_w)
     return _format_holdout_error_pairs(err_rows, threshold_w) if err_rows else ([], 0)
@@ -1320,7 +1470,7 @@ def _collect_dashboard_errors(con: Any, store: ProjectStore, session: Any, mv: M
         return _holdout_errors(con, store, mv, cfg, holdout_ctx, threshold_w)
     if mode != "training":
         with mount_scored_table(con, store, mv_ver) as (scored_tbl, _):
-            if scored_tbl and (truth_tables := resolve_all_truth_tables(con, store)):
+            if scored_tbl and (truth_tables := resolve_all_truth_tables(con, store, cfg=cfg)):
                 return query_benchmark_errors(con, truth_tables=truth_tables, threshold_w=threshold_w, scored_table=scored_tbl, cfg=cfg)
     if mode == "auto" and (ho_errs := _holdout_errors(con, store, mv, cfg, holdout_ctx, threshold_w)) != ([], 0):
         return ho_errs
@@ -1368,7 +1518,7 @@ def _build_holdout_summary(store: ProjectStore, mv: ModelVersion | None, cfg: Ma
             round_id=holdout_ctx.round_id,
             label_set_id=holdout_ctx.label_set_id,
             sample_size=len(holdout_ctx.rows),
-            effective_sample_size=_compute_kish_effective_n(holdout_ctx),
+            effective_sample_size=_compute_kish_effective_n(holdout_ctx, _resolve_single_holdout_src(con, cfg)),
             precision=_safe_float(ho_m.get("precision", 0.0)),
             recall=_safe_float(ho_m.get("recall", 0.0)),
             f1=f1_v,

@@ -45,9 +45,17 @@ describe('lib/format numeric and byte formatters (DESIGN_BRIEF.md §4)', () => {
     expect(formatWeight(Number.NaN)).toBe('—');
   });
 
-  it('formats m/u and match probabilities to 3 decimal places via formatProb', () => {
+  it('formats m/u and match probabilities to 3 decimal places via formatProb without false certainty on open (0, 1)', () => {
     expect(formatProb(0.8412)).toBe('0.841');
     expect(formatProb(0.8)).toBe('0.800');
+    expect(formatProb(0)).toBe('0.000');
+    expect(formatProb(1)).toBe('1.000');
+    expect(formatProb(0.001)).toBe('0.001');
+    expect(formatProb(0.999)).toBe('0.999');
+    expect(formatProb(0.0004)).toBe('<0.001');
+    expect(formatProb(1e-6)).toBe('<0.001');
+    expect(formatProb(0.9996)).toBe('>0.999');
+    expect(formatProb(0.999999)).toBe('>0.999');
     expect(formatProb(0.12, true)).toBe('+0.120');
     expect(formatProb(-0.03, true)).toBe('-0.030');
     expect(formatProb(0, true)).toBe('0.000');
@@ -55,5 +63,13 @@ describe('lib/format numeric and byte formatters (DESIGN_BRIEF.md §4)', () => {
     expect(formatProb(null)).toBe('—');
     expect(formatProb(undefined, false, 'N/A')).toBe('N/A');
     expect(formatProb(Number.NEGATIVE_INFINITY)).toBe('—');
+
+    fc.assert(
+      fc.property(fc.double({ min: 1e-9, max: 0.999999999, noNaN: true }), (p) => {
+        const out = formatProb(p);
+        expect(out).not.toBe('0.000');
+        expect(out).not.toBe('1.000');
+      }),
+    );
   });
 });

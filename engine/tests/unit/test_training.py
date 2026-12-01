@@ -642,3 +642,54 @@ def test_finish_job_invalidates_downstream_only_when_applied(t_store: ProjectSto
     assert state_app["dashboard"]["status"] == "stale"
     assert state_app["outputs"]["status"] == "stale"
     assert state_app["export"]["status"] == "stale"
+
+
+def test_unsupervised_empty_metrics_param_diffs_shorthand_tf_em_probe_and_clamp_guards(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify unsupervised metrics={} (#4-partA), unrounded parameter diffs (#12), shorthand TF override (#23), p_hat probe (#28), and NaN/bool clamp (#39)."""
+    # Arrange
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE prb_src AS SELECT i AS unique_id, 'same' AS fn, ('s' || (i % 5)) AS sn FROM range(1, 101) t(i);")
+    shorthand_cmps = [{"comparison_type": "ExactMatch", "column_name": "fn"}, {"comparison_type": "ExactMatch", "column_name": "sn"}]
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "prb_src"}], "link_mode": "dedupe_only", "blocking": ["l.fn = r.fn"], "comparisons": shorthand_cmps})
+
+    em_calls: list[dict[str, Any]] = []
+    orig_em = tr_mod.estimate_parameters_using_expectation_maximisation
+
+    def _spy_em(linker: Any, **kw: Any) -> Any:
+        em_calls.append(dict(kw))
+        return orig_em(linker, **kw)
+
+    monkeypatch.setattr(tr_mod, "estimate_parameters_using_expectation_maximisation", _spy_em)
+
+    left_s = {"comparisons": [{"output_column_name": "fn", "comparison_levels": [{"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.95, "u_probability": 1.0e-6}]}]}
+    right_s = {"probability_two_random_records_match": 0.01, "comparisons": [{"output_column_name": "fn", "comparison_levels": [{"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.95, "u_probability": 1.49e-6}]}]}
+    nan_settings: dict[str, Any] = {"probability_two_random_records_match": float("nan"), "comparisons": [{"comparison_levels": [{"sql_condition": "ELSE", "m_probability": True, "u_probability": float("inf")}]}]}
+
+    # Act
+    _run_job(t_store, "j_prb_em", "train_em", {"kind": "em", "record_sample_proportion": 0.2, "tf_adjustment_columns": ["fn"]})
+    diffs = tr_mod.compute_model_parameter_diffs(left_s, right_s)
+    clamped = tr_mod._clamp_settings_probabilities(nan_settings)
+
+    # Assert
+    with t_store.get_sqlite_session() as s:
+        mv1 = s.get(ModelVersion, "v1")
+        assert mv1 is not None
+        assert mv1.metrics_json == {}
+        fn_lvls = mv1.settings_json["comparisons"][0]["comparison_levels"]
+        assert any(lv.get("tf_adjustment_column") == "fn" for lv in fn_lvls)
+
+    assert len(em_calls) >= 1
+    assert em_calls[0]["max_pairs"] is not None
+    assert 1 <= int(em_calls[0]["max_pairs"]) < 4950
+
+    assert diffs["probability_two_random_records_match"] == {"left": 0.0001, "right": 0.01, "delta": pytest.approx(0.0099)}
+    lv_diff = diffs["comparisons"][0]["levels"][0]
+    assert lv_diff["weight_left"] == pytest.approx(19.8576)
+    assert lv_diff["weight_right"] == pytest.approx(19.2823)
+    assert lv_diff["weight_delta"] == pytest.approx(-0.5753)
+    assert lv_diff["u_delta"] == pytest.approx(4.9e-7)
+    assert lv_diff["changed"] is True
+
+    assert clamped.get("probability_two_random_records_match") != pytest.approx(1.0 - 1e-9)
+    assert clamped["comparisons"][0]["comparison_levels"][0].get("m_probability") != pytest.approx(1.0 - 1e-6)
+    assert clamped["comparisons"][0]["comparison_levels"][0].get("u_probability") != pytest.approx(1.0 - 1e-6)

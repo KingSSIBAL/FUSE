@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -175,6 +175,9 @@ def _write_model_artifacts(project_store: ProjectStore, row: ModelVersion, stamp
 def save_model_version(session: Session | None, project_store: ProjectStore, settings_dict: dict[str, Any], metadata: dict[str, Any] | None = None, *, session_charts: dict[str, Any] | None = None) -> ModelVersion:
     meta, s_ver = metadata or {}, splink_version()
     stamped = {**settings_dict, "__fuse_splink_version": s_ver}
+    raw_tw = meta.get("threshold_weight")
+    if raw_tw is not None and int(meta.get("label_count") or 0) == 0 and abs(float(raw_tw) - DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT) <= 1e-9:
+        stamped["__fuse_threshold_calibrated"] = True
     if session is not None:
 
         @retriable_uow()
@@ -216,15 +219,31 @@ def _as_dict(linker: Any) -> dict[str, Any]:
     return dict(cast("Any", linker._settings_obj).as_dict())
 
 
+def _is_finite_num(val: Any) -> TypeGuard[int | float]:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
+
+
+def _clamp_level_probs(lvl: dict[str, Any]) -> None:
+    for k in ("m_probability", "u_probability"):
+        if (val := lvl.get(k)) is None:
+            continue
+        if _is_finite_num(val):
+            lvl[k] = max(1e-6, min(1.0 - 1e-6, float(val)))
+        else:
+            lvl.pop(k, None)
+
+
 def _clamp_settings_probabilities(settings: dict[str, Any]) -> dict[str, Any]:
-    if isinstance(pr := settings.get("probability_two_random_records_match"), (int, float)):
-        settings["probability_two_random_records_match"] = max(1e-9, min(1.0 - 1e-9, float(pr)))
+    if "probability_two_random_records_match" in settings:
+        pr = settings.get("probability_two_random_records_match")
+        if _is_finite_num(pr):
+            settings["probability_two_random_records_match"] = max(1e-9, min(1.0 - 1e-9, float(pr)))
+        elif pr is not None:
+            settings.pop("probability_two_random_records_match", None)
     if isinstance(comps := settings.get("comparisons"), list):
         for comp in (c for c in comps if isinstance(c, dict)):
             for lvl in (lv for lv in comp.get("comparison_levels", []) if isinstance(lv, dict) and not lv.get("is_null_level")):
-                for k in ("m_probability", "u_probability"):
-                    if isinstance(val := lvl.get(k), (int, float)):
-                        lvl[k] = max(1e-6, min(1.0 - 1e-6, float(val)))
+                _clamp_level_probs(lvl)
     return settings
 
 
@@ -468,6 +487,15 @@ def _resolve_em_proportion(total_rows: int, params: Mapping[str, Any]) -> float:
     return em_prop
 
 
+def _resolve_em_rule_max_pairs(linker: Any, rule: str, base_max: int | None, em_prop: float) -> int | None:
+    if base_max is not None or not (0.0 < em_prop < 1.0):
+        return base_max
+    p_hat = _st.probe_em_rule_pair_count(linker, rule, em_prop)
+    if p_hat is None or p_hat <= 0.0:
+        return None
+    return max(1, round(p_hat * (em_prop**2)))
+
+
 def _run_em_sessions(ctx: JobContext, linker: Any, rules: list[str], init_cnt: int, total_rows: int, params: dict[str, Any]) -> dict[str, Any]:
     em_max: int | None = params.get("max_pairs") or (1_000_000 if total_rows > 500_000 else None)
     em_prop = _resolve_em_proportion(total_rows, params)
@@ -476,8 +504,9 @@ def _run_em_sessions(ctx: JobContext, linker: Any, rules: list[str], init_cnt: i
     ok, last_err, session_entries = 0, None, list[dict[str, Any]]()
     for idx, rule in enumerate(rules):
         ctx.check_cancelled()
+        rule_max = _resolve_em_rule_max_pairs(linker, rule, em_max, em_prop)
         try:
-            sess = estimate_parameters_using_expectation_maximisation(linker, training_rule=rule, fix_u_probabilities=fix_u, estimate_without_term_frequencies=est_no_tf, max_pairs=em_max, record_sample_proportion=em_prop)
+            sess = estimate_parameters_using_expectation_maximisation(linker, training_rule=rule, fix_u_probabilities=fix_u, estimate_without_term_frequencies=est_no_tf, max_pairs=rule_max, record_sample_proportion=em_prop)
             _st.clamp_linker_probabilities(linker)
             ok += 1
             if (entry := _capture_em_session_entry(sess, idx, rule)) is not None:
@@ -562,14 +591,17 @@ def _apply_tf_column_overrides(comparisons: Sequence[Any], tf_override_cols: Seq
             out.append(comp)
             continue
         cc = dict(comp)
-        comp_col = str(cc.get("output_column_name") or cc.get("column_name") or "").strip()
-        if comp_col.lower() in wanted and isinstance(lvs := cc.get("comparison_levels"), list):
-            new_lvs = [dict(lv) if isinstance(lv, Mapping) else lv for lv in lvs]
-            for lv in new_lvs:
-                if isinstance(lv, dict) and not lv.get("is_null_level") and str(lv.get("sql_condition") or "").strip().upper() != "ELSE":
-                    lv.setdefault("tf_adjustment", True)
-                    break
-            cc["comparison_levels"] = new_lvs
+        comp_col = str(cc.get("output_column_name") or cc.get("column_name") or cc.get("col_name") or cc.get("column") or "").strip()
+        if comp_col.lower() in wanted:
+            if isinstance(lvs := cc.get("comparison_levels"), list):
+                new_lvs = [dict(lv) if isinstance(lv, Mapping) else lv for lv in lvs]
+                for lv in new_lvs:
+                    if isinstance(lv, dict) and not lv.get("is_null_level") and str(lv.get("sql_condition") or "").strip().upper() != "ELSE":
+                        lv.setdefault("tf_adjustment", True)
+                        break
+                cc["comparison_levels"] = new_lvs
+            else:
+                cc.setdefault("term_frequency_adjustments", True)
         out.append(cc)
     return out
 
@@ -634,7 +666,7 @@ def _save_trained_model(
             "blocking_hash": _model_blocking_hash(con, input_tables, blocking_rules or settings_dict.get("blocking_rules_to_generate_predictions") or []),
             "label_set_id": params.get("label_set_id"),
             "description": f"Trained model ({kind}, seed={seed})",
-            "metrics": {"f1": 0.0, "precision": 0.0, "recall": 0.0},
+            "metrics": {},
             "applied": bool(params.get("applied", True)),
         }
         if params.get("threshold_weight") is not None:
@@ -810,17 +842,33 @@ def _query_native_colon_uids(con: Any, target_tbl: str, col_name: str, colon_can
     return {str(r[0]) for r in rows if r[0] is not None}
 
 
-def _probe_source_uid_meta(con: Any, k: str, tbl: str, uid_low: str, cfg_src_uids: set[str], eff_cfg: Mapping[str, Any], aligned_tables: Mapping[str, str] | None, colon_cands: list[str]) -> tuple[bool, set[str]]:
+def _is_calibrated_threshold(mv: ModelVersion | None) -> bool:
+    if mv is None or mv.threshold_weight is None:
+        return False
+    if abs(float(mv.threshold_weight) - DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT) > 1e-9:
+        return True
+    return mv.kind == "labels" or int(mv.label_count or 0) > 0 or bool((mv.settings_json or {}).get("__fuse_threshold_calibrated"))
+
+
+def _resolve_parent_threshold_anchor(store: ProjectStore, parent_ver: str | None) -> float | None:
+    if not parent_ver:
+        return None
+    with store.get_sqlite_session() as session:
+        mv = _get_model_version(session, parent_ver)
+        return float(mv.threshold_weight) if _is_calibrated_threshold(mv) and mv is not None else None
+
+
+def _probe_source_uid_meta(con: Any, k: str, tbl: str, uid_low: str, cfg_src_uids: set[str], eff_cfg: Mapping[str, Any], aligned_tables: Mapping[str, str] | None, colon_cands: list[str]) -> tuple[str, set[str]]:
     target_tbl = str((aligned_tables or {}).get(k) or tbl)
     desc = con.execute(f"DESCRIBE {su.escape_identifier(target_tbl)}").fetchall()
     col_types = {str(r[0]).lower(): str(r[1]).upper() for r in desc}
     col_names = {str(r[0]).lower(): str(r[0]) for r in desc}
     use_uid = uid_low in col_types and ((aligned_tables is not None and k in aligned_tables) or uid_low not in cfg_src_uids)
     active_uid = uid_low if use_uid else su.resolve_unique_id_col(con, str(tbl), cfg=eff_cfg, source_name=k).lower()
-    is_int = col_types.get(active_uid, "") in _INT_TYPES
+    uid_type = col_types.get(active_uid, "")
     q_tbl = target_tbl if active_uid in col_names else str(tbl)
     q_col = col_names.get(active_uid, active_uid)
-    return is_int, _query_native_colon_uids(con, q_tbl, q_col, colon_cands)
+    return uid_type, _query_native_colon_uids(con, q_tbl, q_col, colon_cands)
 
 
 def _orient_label_pair(ul_v: str, sl_v: str, ur_v: str, sr_v: str) -> tuple[str, str, str, str]:
@@ -869,18 +917,20 @@ def _normalize_label_side(raw_u: Any, raw_s: Any, src_map: Mapping[str, str], sr
     return u, ms
 
 
-def _scan_sources_for_labels(con: Any, input_tables: Mapping[str, str], uid_low: str, cfg_src_uids: set[str], eff_cfg: Mapping[str, Any], aligned_tables: Mapping[str, str] | None, colon_cands: list[str]) -> tuple[int, dict[str, set[str]]]:
-    int_cnt = 0
+def _scan_sources_for_labels(
+    con: Any, input_tables: Mapping[str, str], uid_low: str, cfg_src_uids: set[str], eff_cfg: Mapping[str, Any], aligned_tables: Mapping[str, str] | None, colon_cands: list[str]
+) -> tuple[list[str], dict[str, set[str]]]:
+    uid_types: list[str] = []
     native_colon_uids: dict[str, set[str]] = {}
     for k, tbl in input_tables.items():
         try:
-            is_int, src_colons = _probe_source_uid_meta(con, k, tbl, uid_low, cfg_src_uids, eff_cfg, aligned_tables, colon_cands)
-            int_cnt += int(is_int)
+            uid_type, src_colons = _probe_source_uid_meta(con, k, tbl, uid_low, cfg_src_uids, eff_cfg, aligned_tables, colon_cands)
+            uid_types.append(uid_type)
             native_colon_uids[k] = src_colons
         except Exception as exc:
             if _is_cancelled_error(exc, con):
                 raise
-    return int_cnt, native_colon_uids
+    return uid_types, native_colon_uids
 
 
 def _register_labels_table(con: Any, input_tables: dict[str, str], cfg: dict[str, Any], active_settings: dict[str, Any] | None, lsid: str, pylist: list[dict[str, Any]], *, aligned_tables: Mapping[str, str] | None = None) -> str:
@@ -893,7 +943,7 @@ def _register_labels_table(con: Any, input_tables: dict[str, str], cfg: dict[str
     aliases_by_k: dict[str, list[str]] = {}
     for al, target_k in src_map.items():
         aliases_by_k.setdefault(target_k, []).append(al)
-    int_cnt, native_colon_uids = _scan_sources_for_labels(con, input_tables, uid_col.lower(), cfg_src_uids, eff_cfg, aligned_tables, _collect_colon_uid_candidates(pylist))
+    uid_types, native_colon_uids = _scan_sources_for_labels(con, input_tables, uid_col.lower(), cfg_src_uids, eff_cfg, aligned_tables, _collect_colon_uid_candidates(pylist))
     norm_rows = _dedup_canonical_label_rows(pylist, lambda ru, rs: _normalize_label_side(ru, rs, src_map, src_map_lower, aliases_by_k, native_colon_uids))
     slug = re.sub(r"[^a-zA-Z0-9_]", "_", lsid)
     labels_tbl = f"_labels_{slug}"
@@ -901,9 +951,9 @@ def _register_labels_table(con: Any, input_tables: dict[str, str], cfg: dict[str
     schema = pa.schema([("unique_id_l", pa.string()), ("source_dataset_l", pa.string()), ("unique_id_r", pa.string()), ("source_dataset_r", pa.string()), ("clerical_match_score", pa.float64())])
     con.register(raw_tbl, pa.Table.from_pylist(norm_rows, schema=schema))
     try:
-        all_int = bool(input_tables and int_cnt == len(input_tables))
-        ul = "TRY_CAST(unique_id_l AS BIGINT)" if all_int else "unique_id_l"
-        ur = "TRY_CAST(unique_id_r AS BIGINT)" if all_int else "unique_id_r"
+        int_sql_type = _st.resolve_int_uid_sql_type(uid_types) if (input_tables and len(uid_types) == len(input_tables)) else None
+        ul = f"TRY_CAST(unique_id_l AS {int_sql_type})" if int_sql_type is not None else "unique_id_l"
+        ur = f"TRY_CAST(unique_id_r AS {int_sql_type})" if int_sql_type is not None else "unique_id_r"
         q_ul = su.escape_identifier(f"{uid_col}_l")
         q_ur = su.escape_identifier(f"{uid_col}_r")
         con.execute(f"CREATE OR REPLACE TABLE {su.escape_identifier(labels_tbl)} AS SELECT {ul} AS {q_ul}, source_dataset_l, {ur} AS {q_ur}, source_dataset_r, clerical_match_score FROM {su.escape_identifier(raw_tbl)}")
@@ -922,7 +972,15 @@ def _prev_pool_link_type(prev: Path, in_mv_lt: Any) -> tuple[str | None, bool]:
     return (su.normalize_link_mode(in_mv_lt), False) if in_mv_lt else (None, False)
 
 
-def _rescore_round_pool(con: Any, linker: Any, prev: Path, nxt: Path, round_id: str, lt: str | None, has_sidecar: bool, thr_w: float, *, prev_thr: float | None = None, seed: int = 42) -> tuple[int, float]:
+def _parquet_has_rows(path: Path) -> bool:
+    if not (path.is_file() and su.is_valid_parquet(path)):
+        return False
+    with contextlib.suppress(Exception):
+        return int(pq.read_metadata(path).num_rows) > 0
+    return False
+
+
+def _write_rescored_pool(con: Any, linker: Any, prev: Path, nxt: Path, round_id: str, lt: str | None, has_sidecar: bool, seed: int) -> bool:
     try:
         score_pool_pairs(linker, prev, nxt, threshold_match_weight=None, overwrite=True)
         out_ok = nxt.is_file() and su.is_valid_parquet(nxt)
@@ -930,18 +988,24 @@ def _rescore_round_pool(con: Any, linker: Any, prev: Path, nxt: Path, round_id: 
         if _is_cancelled_error(err, con):
             raise
         logger.warning("Failed rescoring review pool %s -> %s for round %s: %s", prev, nxt, round_id, err)
-        return 0, 0.0
-    if not out_ok:
-        return 0, 0.0
-    if has_sidecar and lt is not None:
+        return False
+    if out_ok and has_sidecar and lt is not None:
         write_pool_link_type(nxt, lt, seed=seed)
+    return out_ok
+
+
+def _rescore_round_pool(con: Any, linker: Any, prev: Path, nxt: Path, round_id: str, lt: str | None, has_sidecar: bool, thr_w: float, *, prev_thr: float | None = None, seed: int = 42) -> tuple[int | None, float | None]:
+    if not _write_rescored_pool(con, linker, prev, nxt, round_id, lt, has_sidecar, seed):
+        return None, None
+    if not (_parquet_has_rows(prev) and _parquet_has_rows(nxt)):
+        return None, None
     try:
         return compute_pool_flip_rate(con, prev, nxt, threshold_weight=thr_w, prev_threshold_weight=prev_thr)
     except Exception as err:
         if _is_cancelled_error(err, con):
             raise
         logger.warning("Failed computing pool flip rate for round %s: %s", round_id, err)
-        return 0, 0.0
+        return None, None
 
 
 def _load_round_in_meta(store: ProjectStore, round_id: str) -> tuple[str | None, str, Any, float | None] | None:
@@ -961,19 +1025,21 @@ def _find_round_prev_pool(pool_dir: Path, in_ver: str) -> Path | None:
     return next((p for p in cands if p.is_file() and su.is_valid_parquet(p)), None)
 
 
-def _rescore_round_if_eligible(con: Any, store: ProjectStore, linker: Any, round_id: str, in_meta: tuple[str | None, str, Any, float | None], version: str, thr_w: float, prev_thr: float | None, seed: int | None) -> tuple[int, float]:
+def _rescore_round_if_eligible(
+    con: Any, store: ProjectStore, linker: Any, round_id: str, in_meta: tuple[str | None, str, Any, float | None], version: str, thr_w: float, prev_thr: float | None, seed: int | None
+) -> tuple[int | None, float | None]:
     in_ver, in_bhash, in_mv_lt, in_thr = in_meta
     if store.in_memory or not store.pairs_dir.exists() or linker is None or not in_ver:
-        return 0, 0.0
+        return None, None
     cfg = store.read_config() if hasattr(store, "read_config") else {}
     bhash = str(cfg.get("active_blocking_hash") or in_bhash or "")
     if not bhash or (prev := _find_round_prev_pool(store.pairs_dir / bhash / "pool", in_ver)) is None:
-        return 0, 0.0
+        return None, None
     raw_lt = getattr(getattr(linker, "_settings_obj", None), "_link_type", None)
     lt = su.normalize_link_mode(raw_lt) if raw_lt else None
     prev_lt, has_sidecar = _prev_pool_link_type(prev, in_mv_lt)
     if prev_lt is not None and lt is not None and prev_lt != lt:
-        return 0, 0.0
+        return None, None
     c_out = canonical_model_version_id(version)
     nxt = prev.parent / f"{'review_pool_' if prev.name.startswith('review_pool_') else ''}{c_out}.parquet"
     eff_prev_thr = prev_thr if prev_thr is not None else in_thr
@@ -981,7 +1047,7 @@ def _rescore_round_if_eligible(con: Any, store: ProjectStore, linker: Any, round
     return _rescore_round_pool(con, linker, prev, nxt, round_id, lt, has_sidecar, thr_w, prev_thr=eff_prev_thr, seed=eff_seed)
 
 
-def _persist_completed_round(store: ProjectStore, round_id: str, version: str, flips: int, flip_rate: float) -> None:
+def _persist_completed_round(store: ProjectStore, round_id: str, version: str, flips: int | None, flip_rate: float | None) -> None:
     @retriable_uow()
     def _write_round() -> None:
         cm = store.uow if hasattr(store, "uow") else store.get_sqlite_session
@@ -1055,10 +1121,12 @@ def _build_retrain_settings(
 
 
 def _rec_at_threshold(recs: Sequence[Mapping[str, Any]], thr_w: float) -> Mapping[str, Any]:
-    above = [r for r in recs if sanitize_float(r.get("truth_threshold", thr_w)) >= thr_w - 1e-9]
+    above = [r for r in recs if sanitize_float(r.get("truth_threshold", thr_w)) >= thr_w - 1e-6]
     if above:
         return min(above, key=lambda r: sanitize_float(r.get("truth_threshold", thr_w)))
-    return max(recs, key=lambda r: sanitize_float(r.get("truth_threshold", thr_w)))
+    p = sanitize_float(recs[0].get("p", 0.0)) if recs else 0.0
+    n = sanitize_float(recs[0].get("n", 0.0)) if recs else 0.0
+    return {"truth_threshold": thr_w, "f1": 0.0, "precision": 0.0, "recall": 0.0, "f0_5": 0.0, "f2": 0.0, "phi": 0.0, "accuracy": n / (p + n) if (p + n) > 0.0 else 0.0}
 
 
 def _drop_linker_only(con: Any, linker: Any) -> None:
@@ -1118,28 +1186,47 @@ def _retrain_estimate_m_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcn
     _done(ctx, "estimate_m", lcnt, ckpt=(ckpt_file, saved))
 
 
-def _select_retrain_threshold_metrics(recs: Sequence[Mapping[str, Any]], pos_cnt: int, neg_cnt: int, parent_thr: float, thr_w: float, saved: dict[str, Any]) -> tuple[dict[str, float], float]:
-    best = max(recs, key=lambda r: (sanitize_float(r.get("f1", 0.0)), sanitize_float(r.get("accuracy", 0.0))))
+def _clamp_shrunk_threshold(recs: Sequence[Mapping[str, Any]], raw_thr: float, candidate: float) -> float:
+    pos_rows = [r for r in recs if sanitize_float(r.get("tp", 0.0)) > 0.0] or [r for r in recs if sanitize_float(r.get("f1", 0.0)) > 0.0]
+    max_pos = max((sanitize_float(r.get("truth_threshold", raw_thr)) for r in pos_rows), default=raw_thr)
+    sep_rows = [r for r in recs if sanitize_float(r.get("tn", 0.0)) > 0.0]
+    min_sep = min(raw_thr, min(sanitize_float(r.get("truth_threshold", raw_thr)) for r in sep_rows)) if sep_rows else min(raw_thr, max_pos)
+    hi = math.floor((max_pos + 1e-6) * 10.0) / 10.0
+    lo = math.ceil((min_sep - 1e-6) * 10.0) / 10.0
+    return max(lo, min(hi, candidate)) if lo <= hi else min(hi, round(raw_thr, 1))
+
+
+def _select_retrain_threshold_metrics(recs: Sequence[Mapping[str, Any]], pos_cnt: int, neg_cnt: int, parent_thr: float, thr_w: float, saved: dict[str, Any], *, anchor_thr: float | None = None) -> tuple[dict[str, float], float]:
+    best = max(recs, key=lambda r: (sanitize_float(r.get("f1", 0.0)), sanitize_float(r.get("accuracy", 0.0)), sanitize_float(r.get("truth_threshold", parent_thr))))
     has_enough = pos_cnt >= 2 and neg_cnt >= 2
     if has_enough and sanitize_float(best.get("f1", 0.0)) > 0.0:
         raw_thr = sanitize_float(best.get("truth_threshold", parent_thr))
-        w_shr = min(1.0, (pos_cnt + neg_cnt) / 50.0)
-        thr_w = round(parent_thr + w_shr * (raw_thr - parent_thr), 1)
+        if anchor_thr is not None:
+            w_shr = min(1.0, (pos_cnt + neg_cnt) / 50.0)
+            cand = round(anchor_thr + w_shr * (raw_thr - anchor_thr), 1)
+        else:
+            cand = round(raw_thr, 1)
+        thr_w = _clamp_shrunk_threshold(recs, raw_thr, cand)
     chosen = _rec_at_threshold(recs, thr_w)
-    metrics = {k: sanitize_float(chosen.get(k, 0.0)) for k in ("f1", "precision", "recall", "accuracy")}
-    if isinstance(bf1 := saved.get("baseline_f1"), (int, float)):
+    raw_mcc = chosen.get("mcc") if chosen.get("mcc") is not None else chosen.get("phi", 0.0)
+    metrics = {k: sanitize_float(chosen.get(k, 0.0)) for k in ("f1", "precision", "recall", "accuracy", "f0_5", "f2")}
+    metrics["mcc"] = sanitize_float(raw_mcc)
+    metrics["pr_auc"] = _st.compute_pr_auc([dict(r) for r in recs if r.get("truth_threshold") is not None])
+    if _is_finite_num(bf1 := saved.get("baseline_f1")):
         metrics["baseline_f1"] = sanitize_float(bf1)
     return metrics, thr_w
 
 
-def _retrain_evaluate_thresholds_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcnt: int, pos_cnt: int, neg_cnt: int, parent_thr: float, saved: dict[str, Any], ckpt_file: Path) -> tuple[dict[str, float], float]:
+def _retrain_evaluate_thresholds_stage(
+    ctx: JobContext, linker: Any, labels_tbl: str, lcnt: int, pos_cnt: int, neg_cnt: int, parent_thr: float, saved: dict[str, Any], ckpt_file: Path, *, anchor_thr: float | None = None
+) -> tuple[dict[str, float], float]:
     metrics: dict[str, float] = saved.get("metrics_dict", {"f1": 0.0, "precision": 0.0, "recall": 0.0})
     thr_w = round(float(saved.get("threshold_weight", parent_thr)), 1)
     if not _begin(ctx, "evaluate_thresholds", 85):
         return metrics, thr_w
     recs = _st.evaluate_thresholds_from_labels(linker, labels_table_name=labels_tbl, match_weight_round_to_nearest=0.1)
     if recs:
-        metrics, thr_w = _select_retrain_threshold_metrics(recs, pos_cnt, neg_cnt, parent_thr, thr_w, saved)
+        metrics, thr_w = _select_retrain_threshold_metrics(recs, pos_cnt, neg_cnt, parent_thr, thr_w, saved, anchor_thr=anchor_thr)
         saved.update(metrics_dict=metrics, threshold_weight=thr_w)
         _done(ctx, "evaluate_thresholds", lcnt, ckpt=(ckpt_file, saved))
     else:
@@ -1207,7 +1294,8 @@ def run_retrain_round_job(ctx: JobContext) -> None:
         raise ValueError("label_set_id is required for retrain_round job.")
     rid = str(params["round_id"]) if params.get("round_id") is not None else None
     pylist, parent_settings, parent_ver, parent_thr = _load_retrain_state(store, str(lsid), round_id=rid)
-    prior_settings, prior_thr = _resolve_retrain_prior(store, parent_ver)
+    prior_settings, _prior_thr = _resolve_retrain_prior(store, parent_ver)
+    anchor_thr = _resolve_parent_threshold_anchor(store, parent_ver)
     con: Any = None
     linker: Any = None
     labels_tbl: str | None = None
@@ -1225,8 +1313,8 @@ def run_retrain_round_job(ctx: JobContext) -> None:
         def _bf1() -> float | None:
             return _compute_parent_baseline_f1(con, store, aligned_tables, cfg, input_tables, params, linker, labels_tbl, parent_settings, prior_settings, parent_thr)
 
-        _retrain_estimate_m_stage(ctx, linker, labels_tbl, lcnt, pos_cnt > 0, parent_ver, prior_thr, saved, ckpt_file, baseline_fn=_bf1)
-        metrics, thr_w = _retrain_evaluate_thresholds_stage(ctx, linker, labels_tbl, lcnt, pos_cnt, neg_cnt, prior_thr, saved, ckpt_file)
+        _retrain_estimate_m_stage(ctx, linker, labels_tbl, lcnt, pos_cnt > 0, parent_ver, parent_thr, saved, ckpt_file, baseline_fn=_bf1)
+        metrics, thr_w = _retrain_evaluate_thresholds_stage(ctx, linker, labels_tbl, lcnt, pos_cnt, neg_cnt, parent_thr, saved, ckpt_file, anchor_thr=anchor_thr)
         applied = bool(params["applied"]) if "applied" in params else not bool(rid)
         _retrain_save_model_stage(ctx, con, store, linker, input_tables, aligned_tables, cfg, settings_dict, lsid, lcnt, seed, parent_ver, thr_w, metrics, saved, ckpt_file, applied=applied)
         out_ver = str(saved.get("model_version") or parent_ver or "")
@@ -1440,17 +1528,27 @@ def run_holdout_benchmark_job(ctx: JobContext) -> None:
             con.close()
 
 
-def _finite_prob(val: Any, digits: int = 6) -> float | None:
+def _raw_finite_prob(val: Any) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
     f = float(val)
-    return round(f, digits) if math.isfinite(f) else None
+    return f if math.isfinite(f) else None
+
+
+def _finite_prob(val: Any, digits: int = 9) -> float | None:
+    f = _raw_finite_prob(val)
+    return round(f, digits) if f is not None else None
+
+
+def _raw_bayes_weight(m_prob: float | None, u_prob: float | None) -> float | None:
+    if m_prob is None or u_prob is None or m_prob <= 0.0 or u_prob <= 0.0:
+        return None
+    return math.log2(m_prob / u_prob)
 
 
 def _bayes_weight(m_prob: float | None, u_prob: float | None) -> float | None:
-    if m_prob is None or u_prob is None or m_prob <= 0.0 or u_prob <= 0.0:
-        return None
-    return round(math.log2(m_prob / u_prob), 4)
+    w = _raw_bayes_weight(m_prob, u_prob)
+    return round(w, 4) if w is not None else None
 
 
 def _level_key_and_label(lvl: Mapping[str, Any], idx: int) -> tuple[str, str]:
@@ -1460,24 +1558,24 @@ def _level_key_and_label(lvl: Mapping[str, Any], idx: int) -> tuple[str, str]:
 
 
 def _diff_level_pair(l_lvl: Mapping[str, Any], r_lvl: Mapping[str, Any], fallback_label: str) -> dict[str, Any] | None:
-    m_left, m_right = _finite_prob(l_lvl.get("m_probability")), _finite_prob(r_lvl.get("m_probability"))
-    u_left, u_right = _finite_prob(l_lvl.get("u_probability")), _finite_prob(r_lvl.get("u_probability"))
-    if (l_lvl.get("is_null_level") or r_lvl.get("is_null_level")) and m_left is None and m_right is None and u_left is None and u_right is None:
+    m_l_raw, m_r_raw = _raw_finite_prob(l_lvl.get("m_probability")), _raw_finite_prob(r_lvl.get("m_probability"))
+    u_l_raw, u_r_raw = _raw_finite_prob(l_lvl.get("u_probability")), _raw_finite_prob(r_lvl.get("u_probability"))
+    if (l_lvl.get("is_null_level") or r_lvl.get("is_null_level")) and m_l_raw is None and m_r_raw is None and u_l_raw is None and u_r_raw is None:
         return None
-    w_left, w_right = _bayes_weight(m_left, u_left), _bayes_weight(m_right, u_right)
+    w_l_raw, w_r_raw = _raw_bayes_weight(m_l_raw, u_l_raw), _raw_bayes_weight(m_r_raw, u_r_raw)
     return {
         "label": str(r_lvl.get("label_for_charts") or l_lvl.get("label_for_charts") or fallback_label),
         "sql_condition": str(r_lvl.get("sql_condition") or l_lvl.get("sql_condition") or ""),
-        "m_left": m_left,
-        "m_right": m_right,
-        "m_delta": round(m_right - m_left, 6) if m_left is not None and m_right is not None else None,
-        "u_left": u_left,
-        "u_right": u_right,
-        "u_delta": round(u_right - u_left, 6) if u_left is not None and u_right is not None else None,
-        "weight_left": w_left,
-        "weight_right": w_right,
-        "weight_delta": round(w_right - w_left, 4) if w_left is not None and w_right is not None else None,
-        "changed": bool(l_lvl) != bool(r_lvl) or m_left != m_right or u_left != u_right,
+        "m_left": round(m_l_raw, 9) if m_l_raw is not None else None,
+        "m_right": round(m_r_raw, 9) if m_r_raw is not None else None,
+        "m_delta": round(m_r_raw - m_l_raw, 9) if m_l_raw is not None and m_r_raw is not None else None,
+        "u_left": round(u_l_raw, 9) if u_l_raw is not None else None,
+        "u_right": round(u_r_raw, 9) if u_r_raw is not None else None,
+        "u_delta": round(u_r_raw - u_l_raw, 9) if u_l_raw is not None and u_r_raw is not None else None,
+        "weight_left": round(w_l_raw, 4) if w_l_raw is not None else None,
+        "weight_right": round(w_r_raw, 4) if w_r_raw is not None else None,
+        "weight_delta": round(w_r_raw - w_l_raw, 4) if w_l_raw is not None and w_r_raw is not None else None,
+        "changed": bool(l_lvl) != bool(r_lvl) or m_l_raw != m_r_raw or u_l_raw != u_r_raw,
     }
 
 
@@ -1507,13 +1605,26 @@ def _diff_comparison_levels(l_lvls: list[dict[str, Any]], r_lvls: list[dict[str,
     return diffs
 
 
+def _effective_prior_raw(settings: Mapping[str, Any] | None) -> float | None:
+    if not settings:
+        return None
+    raw = settings.get("probability_two_random_records_match")
+    if raw is None:
+        return 0.0001
+    return _raw_finite_prob(raw)
+
+
 def compute_model_parameter_diffs(left_settings: Mapping[str, Any] | None, right_settings: Mapping[str, Any] | None) -> dict[str, Any]:
     """Compare prior and per-comparison m/u probabilities between two model settings payloads."""
     out: dict[str, Any] = {}
-    l_prior = _finite_prob((left_settings or {}).get("probability_two_random_records_match"), digits=9)
-    r_prior = _finite_prob((right_settings or {}).get("probability_two_random_records_match"), digits=9)
-    if l_prior is not None or r_prior is not None:
-        out["probability_two_random_records_match"] = {"left": l_prior, "right": r_prior, "delta": round(r_prior - l_prior, 9) if l_prior is not None and r_prior is not None else None}
+    l_p_raw = _effective_prior_raw(left_settings)
+    r_p_raw = _effective_prior_raw(right_settings)
+    if l_p_raw is not None or r_p_raw is not None:
+        out["probability_two_random_records_match"] = {
+            "left": round(l_p_raw, 9) if l_p_raw is not None else None,
+            "right": round(r_p_raw, 9) if r_p_raw is not None else None,
+            "delta": round(r_p_raw - l_p_raw, 9) if l_p_raw is not None and r_p_raw is not None else None,
+        }
     l_comps, r_comps = _index_comparisons(left_settings), _index_comparisons(right_settings)
     comp_diffs = [{"column": col, "levels": lv_diffs} for col in dict.fromkeys([*l_comps, *r_comps]) if (lv_diffs := _diff_comparison_levels(l_comps.get(col, []), r_comps.get(col, [])))]
     if comp_diffs:

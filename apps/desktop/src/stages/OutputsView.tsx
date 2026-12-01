@@ -282,9 +282,17 @@ function ExportProgressBanner({ totalRows }: { totalRows: number }): React.JSX.E
 interface ClusterWeightSummaryRow {
   cluster_id: string;
   size: number;
+  density?: number | null | undefined;
+  edge_count?: number | null | undefined;
   min_weight?: number | null | undefined;
   max_weight?: number | null | undefined;
   mean_weight?: number | null | undefined;
+}
+
+function resolveClusterEdgeCount(r: ClusterWeightSummaryRow): number {
+  if (typeof r.edge_count === 'number' && Number.isFinite(r.edge_count) && r.edge_count > 0) return r.edge_count;
+  if (r.size >= 2 && typeof r.density === 'number' && Number.isFinite(r.density) && r.density > 0) return Math.max(1, Math.round((r.density * r.size * (r.size - 1)) / 2));
+  return Math.max(1, r.size - 1);
 }
 
 function ClusterWeightSummaryPanel({ rows }: { rows: ClusterWeightSummaryRow[] }): React.JSX.Element {
@@ -294,11 +302,18 @@ function ClusterWeightSummaryPanel({ rows }: { rows: ClusterWeightSummaryRow[] }
   );
   const { minW, meanW, maxW } = useMemo(() => {
     const mins = weighted.map((r) => r.min_weight).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
-    const means = weighted.map((r) => r.mean_weight).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
     const maxs = weighted.map((r) => r.max_weight).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    let wSum = 0, eSum = 0;
+    for (const r of weighted) {
+      if (typeof r.mean_weight === 'number' && Number.isFinite(r.mean_weight)) {
+        const ec = resolveClusterEdgeCount(r);
+        wSum += r.mean_weight * ec;
+        eSum += ec;
+      }
+    }
     return {
       minW: mins.length > 0 ? Math.min(...mins) : null,
-      meanW: means.length > 0 ? means.reduce((a, b) => a + b, 0) / means.length : null,
+      meanW: eSum > 0 ? wSum / eSum : null,
       maxW: maxs.length > 0 ? Math.max(...maxs) : null,
     };
   }, [weighted]);

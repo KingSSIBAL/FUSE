@@ -41,10 +41,10 @@ function buildTrainingRequestPayload(seed: number, options: TrainingOptions): Re
 }
 
 interface ModelVersionSummary { version: number; trainingMode: string; f1Estimate?: number | undefined; isApplied: boolean; }
-const SLIDER_MARKS = [-10, 0, 10, 20, 30].map((v) => ({ value: v, label: v > 0 ? `+${v}` : String(v) }));
-const roundThreshold = (v: number): number => Math.max(-10, Math.min(30, Number(v.toFixed(1))));
-const formatModelVer = (raw: string | number | null | undefined): string =>
-  `v${raw !== null && raw !== undefined ? String(raw).replace(/^v/i, '') || '1' : '1'}`;
+const SLIDER_MARKS = [-20, 0, 20, 40].map((v) => ({ value: v, label: v > 0 ? `+${v}` : String(v) }));
+const roundThreshold = (v: number): number => Math.max(-60, Math.min(60, Number(v.toFixed(1)))) || 0;
+const formatCutoffProb = (th: number): string => { const p = 1 / (1 + 2 ** -th); return p > 0.999 ? '>99.9%' : p < 0.001 ? '<0.1%' : `~${(p * 100).toFixed(1)}%`; };
+const formatModelVer = (raw: string | number | null | undefined): string => `v${raw !== null && raw !== undefined ? String(raw).replace(/^v/i, '') || '1' : '1'}`;
 
 const DEFAULT_PREFLIGHT: PreflightFeasibilityInfo = { isFeasible: true, warning: null, estimatedDiskBytes: 0, diskAvailableBytes: 0 };
 const NO_PROJECT = '__none__';
@@ -528,9 +528,9 @@ export function PredictClusterSlider({ isActive = true, onRunPredict }: { isActi
             <Text size="xs" fw={600}><GlossaryTerm term="match_weight">Match weight</GlossaryTerm> cutoff threshold</Text>
             <Switch size="xs" label="Auto threshold" aria-label="Auto threshold" checked={autoThreshold} onChange={(e) => { setAutoThreshold(e.currentTarget.checked); }} />
           </Group>
-          <Group gap="xs"><Badge variant="light" ff="monospace" className="tabular-nums">~{(100 / (1 + 2 ** -threshold)).toFixed(1)}% prob</Badge><NumberInput size="xs" w={95} min={-10} max={30} step={0.1} decimalScale={1} disabled={autoThreshold} aria-label="Match weight cutoff threshold" value={threshold} onChange={(v) => { if (typeof v === 'number' && Number.isFinite(v)) updateThreshold(v); }} /></Group>
+          <Group gap="xs"><Badge variant="light" ff="monospace" className="tabular-nums">{formatCutoffProb(threshold)} prob</Badge><NumberInput size="xs" w={95} min={-60} max={60} step={0.1} decimalScale={1} disabled={autoThreshold} aria-label="Match weight cutoff threshold" value={threshold} onChange={(v) => { if (typeof v === 'number' && Number.isFinite(v)) updateThreshold(v); }} /></Group>
         </Group>
-        <Slider min={-10} max={30} step={0.1} disabled={autoThreshold} value={threshold} onChange={updateThreshold} aria-label="Match weight slider" thumbLabel="Match weight slider" marks={SLIDER_MARKS} mb="md" />
+        <Slider min={threshold < -20 ? Math.max(-60, Math.floor(threshold)) : -20} max={threshold > 40 ? Math.min(60, Math.ceil(threshold)) : 40} step={0.1} disabled={autoThreshold} value={threshold} onChange={updateThreshold} aria-label="Match weight slider" thumbLabel="Match weight slider" marks={SLIDER_MARKS} mb="md" />
         <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="xs">
           <Card withBorder padding="xs"><Text size="xs" c="dimmed">{estimates.isScored ? 'Candidate pairs above cutoff' : 'Blocked candidate pairs (pre-score)'}</Text><Text fw={700} ff="monospace" className="tabular-nums">{estimates.pairs.toLocaleString()} pairs</Text></Card>
           <Card withBorder padding="xs"><Text size="xs" c="dimmed">Multi-record clusters</Text><Text fw={700} ff="monospace" className="tabular-nums">{estimates.isScored ? `${estimates.clusters.toLocaleString()} clusters` : 'Run Predict first'}</Text></Card>

@@ -242,4 +242,44 @@ describe('ModelDiffAndErrorsPanel blind holdout quarantine', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.queryByLabelText('Filter error pairs by type')).toBeNull();
   });
+
+  it('formats tiny m/u/prior (<1e-3) with scientific/6-decimal precision, normalizes -0, and aligns deltaBadgeColor (#38)', async () => {
+    server.use(
+      getListModelsApiV1TrainingModelsGetMockHandler(() =>
+        buildPagedModelsResponse([
+          buildModelVersionSummary({ version: 'v2', applied: true }),
+          buildModelVersionSummary({ version: 'v1', applied: false }),
+        ]),
+      ),
+      getCompareModelsApiV1DashboardCompareModelsGetMockHandler(() =>
+        buildModelComparisonResponse({
+          left_version: 'v1',
+          right_version: 'v2',
+          metric_deltas: { f1: -0.0001 },
+          parameter_diffs: {
+            probability_two_random_records_match: { left: 1e-7, right: 3e-7, delta: -0 },
+            comparisons: [
+              {
+                column: 'ssn',
+                levels: [
+                  { label: 'Exact SSN', m_left: 0.99, m_right: 0.99, m_delta: 0, u_left: 0.0004, u_right: 1e-6, u_delta: -0.000399, weight_delta: 8.64, changed: true },
+                ],
+              },
+            ],
+          },
+        }),
+      ),
+      getGetDashboardErrorsApiV1DashboardErrorsGetMockHandler(() => buildBenchmarkErrorsResponse([])),
+    );
+
+    renderWithProviders(<ModelDiffAndErrorsPanel />);
+    expect(await screen.findByText('Exact SSN')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('0.000400 → 1.00e-6')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('-0.000399')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText(/Prior λ: 1\.00e-7 → 3\.00e-7 \(0\.000000\)/)).toBeInstanceOf(HTMLElement);
+    expect(document.body.textContent ?? '').not.toContain('-0.000000');
+
+    const f1Badge = screen.getByText('F1: 0.000').closest('.mantine-Badge-root');
+    expect(f1Badge?.getAttribute('style') ?? f1Badge?.className ?? '').not.toContain('orange');
+  });
 });

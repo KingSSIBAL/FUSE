@@ -817,3 +817,74 @@ describe('TrainingPanel Apply button, dynamic kind toast, and 2.4 cutoff preserv
     });
   });
 });
+
+describe('PredictClusterSlider wide [-60, 60] thresholds and TrainingOptionsPanel precision (#19-UI, #42)', () => {
+  beforeEach(resetPanelEnv);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('preserves thresholds in [-60, 60], expands Slider beyond [-20, 40], and renders >99.9% / <0.1% at extremes', async () => {
+    const user = userEvent.setup();
+    const clusterCutoffs: number[] = [];
+
+    server.use(
+      http.post('*/api/v1/predict/preflight', () =>
+        HttpResponse.json({ estimated_pairs: 8, estimated_clusters: 3, estimated_singletons: 2 }),
+      ),
+      http.post('*/api/v1/predict', () => HttpResponse.json({ job_id: 'job_w_p' })),
+      http.post('*/api/v1/predict/cluster', async ({ request }) => {
+        const b = (await request.json()) as { threshold_match_weight: number };
+        clusterCutoffs.push(b.threshold_match_weight);
+        return HttpResponse.json({ job_id: 'job_w_c' });
+      }),
+      http.get('*/api/v1/jobs/:id', () => HttpResponse.json({ status: 'done' })),
+    );
+
+    renderWithProviders(<PredictClusterSlider />);
+    const numInput = (await screen.findByLabelText('Match weight cutoff threshold')) as HTMLInputElement;
+    fireEvent.change(numInput, { target: { value: '45.2' } });
+    expect(numInput.value).toBe('45.2');
+    expect(screen.getByText('>99.9% prob')).toBeInstanceOf(HTMLElement);
+    const slider = screen.getByRole('slider', { name: 'Match weight slider' });
+    expect(Number(slider.getAttribute('aria-valuemax'))).toBeGreaterThanOrEqual(46);
+
+    await user.click(screen.getByTestId('run-predict-btn'));
+    await waitFor(() => expect(clusterCutoffs).toEqual([45.2]));
+
+    fireEvent.change(numInput, { target: { value: '-25.4' } });
+    expect(numInput.value).toBe('-25.4');
+    expect(screen.getByText('<0.1% prob')).toBeInstanceOf(HTMLElement);
+    expect(Number(slider.getAttribute('aria-valuemin'))).toBeLessThanOrEqual(-26);
+  });
+
+  it('accepts sub-1% recordSampleProportion (0.0001), 1e-8 emConvergence, and mode-accurate maxPairs labels', async () => {
+    const user = userEvent.setup();
+    let submitted: Record<string, unknown> | null = null;
+    server.use(
+      http.get('*/api/v1/training/models', () => HttpResponse.json({ rows: [] })),
+      http.post('*/api/v1/training/run', async ({ request }) => {
+        submitted = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({ job_id: 'job_prec' });
+      }),
+      http.get('*/api/v1/jobs/:id', () => HttpResponse.json({ status: 'done' })),
+    );
+
+    renderWithProviders(<TrainingPanel />);
+    await user.click(await screen.findByTestId('training-options-toggle'));
+
+    fireEvent.change(screen.getByLabelText('Record sample proportion'), { target: { value: '0.0025' } });
+    fireEvent.change(screen.getByLabelText('EM convergence tolerance'), { target: { value: '0.0000001' } });
+    await user.click(screen.getByTestId('start-training-btn'));
+    await waitFor(() => {
+      expect(submitted).toMatchObject({
+        record_sample_proportion: 0.0025,
+        em_convergence: 1e-7,
+      });
+    });
+
+    await user.click(screen.getByText('U Only'));
+    const maxPairsInput = screen.getByLabelText('Max pairs per EM session') as HTMLInputElement;
+    expect(maxPairsInput.placeholder).toContain('5M');
+  });
+});

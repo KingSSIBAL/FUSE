@@ -123,7 +123,7 @@ def test_runner_hairball_cutoff_autotune_cancel_and_uow(tmp_path: Path, monkeypa
         gm = runner.compute_cluster_graph_metrics(ac, "clusters_h", "scored_pairs", hairball_node_cutoff=4)
         assert len(gm.suspicious_clusters) >= 1
         assert gm.suspicious_clusters[0]["is_oversized_hairball"] is True
-        assert "Oversized hairball (> 4 nodes)" in gm.suspicious_clusters[0]["reason"]
+        assert "Oversized hairball (> 4 nodes or > 5000 edges)" in gm.suspicious_clusters[0]["reason"]
 
         ev = threading.Event()
         ctx_c = JobContext("j_tune_cancel", "cluster", {}, st, ev)

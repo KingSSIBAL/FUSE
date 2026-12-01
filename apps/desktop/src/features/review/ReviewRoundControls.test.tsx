@@ -266,5 +266,17 @@ describe('RoundSummaryCard 2-consecutive-round stabilization gate', () => {
       />,
     );
     expect(screen.queryByText('Stop guidance: model has stabilized')).toBeNull();
+
+    rerender(
+      <RoundSummaryCard
+        isHoldout={true}
+        summary={{ ...baseSummary, roundNumber: 2, currentF1: 0.96, f1Ci95: 0.085 }}
+        onNextRound={() => {}}
+        onApplyModel={() => {}}
+        onFinishReview={() => {}}
+      />,
+    );
+    expect(screen.getByText('[0.875, 1.000] (approx. 95% CI, delta method)')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('Estimated HT F1')).toBeInstanceOf(HTMLElement);
   });
 });

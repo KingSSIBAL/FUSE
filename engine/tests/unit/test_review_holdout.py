@@ -159,6 +159,23 @@ def test_holdout_bands_partition_and_round_robin_invariants() -> None:
     _check()
 
 
+def test_sample_holdout_bands_deduplicates_multi_rule_blocked_pairs_in_band0() -> None:
+    """Verify _band0_rel_sql deduplicates duplicate and reversed canonical pairs in blocked_src so N_h[0] is exact."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE b_dup (unique_id_l VARCHAR, unique_id_r VARCHAR); "
+            "INSERT INTO b_dup VALUES ('1','2'),('1','2'),('2','1'),('1','3'),('3','1'),('2','3'),('2','3'); "
+            "CREATE TABLE s_dup (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO s_dup VALUES ('1','2',2.0);"
+        )
+        res = sample_holdout_bands(con, "b_dup", "s_dup", cutpoints=(-4.0, 0.0, 4.0), n_per_band=10, seed=42)
+        assert res["N_h"] == [2, 0, 1, 0]
+        assert len(res["record_ids"]) == 3
+    finally:
+        con.close()
+
+
 async def _seed_and_run_holdout_benchmark(client: AsyncClient, store: ProjectStore) -> tuple[str, str, str, list[str]]:
     con = store.get_duckdb_connection()
     con.execute(
