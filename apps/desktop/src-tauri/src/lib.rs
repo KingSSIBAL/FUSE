@@ -3,23 +3,26 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
 
+pub mod diagnostics;
 pub mod supervisor;
 
+pub use diagnostics::{
+    build_diagnostics_bundle, build_diagnostics_bundle_with_timeout, is_valid_diagnostics_zip_path,
+    ENGINE_LOG_TAIL_BYTES,
+};
+use std::collections::VecDeque;
+use std::fmt::Display;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub use supervisor::{
     export_diagnostics_bundle, get_engine_endpoint, resolve_python_path, restart_engine, AppState,
     EngineEndpoint, Supervisor, SupervisorError,
 };
 use tauri::{Emitter, Manager};
-use wait_timeout::ChildExt;
 
 /// Resolve the FUSE logs directory (`FUSE_LOG_DIR` -> `%APPDATA%\FUSE\logs` -> `%TEMP%\FUSE\logs`).
 #[must_use]
@@ -37,8 +40,13 @@ pub fn resolve_logs_dir() -> PathBuf {
 /// Format current wall-clock time as `(epoch_seconds, "YYYY-MM-DDTHH:MM:SS.mmmZ")`.
 #[must_use]
 pub fn format_utc_now() -> (u64, String) {
-    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    (dur.as_secs(), format_epoch_utc(dur.as_secs(), dur.subsec_millis()))
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    (
+        dur.as_secs(),
+        format_epoch_utc(dur.as_secs(), dur.subsec_millis()),
+    )
 }
 
 /// Format `(epoch_seconds, subsec_millis)` as `"YYYY-MM-DDTHH:MM:SS.mmmZ"`.
@@ -46,8 +54,29 @@ pub fn format_utc_now() -> (u64, String) {
 pub fn format_epoch_utc(secs: u64, millis: u32) -> String {
     let dt = time::OffsetDateTime::from_unix_timestamp(i64::try_from(secs).unwrap_or(0))
         .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
-    let (yr, mo, dy, hr, mn, sc) = (dt.year(), u8::from(dt.month()), dt.day(), dt.hour(), dt.minute(), dt.second());
+    let (yr, mo, dy, hr, mn, sc) = (
+        dt.year(),
+        u8::from(dt.month()),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+    );
     format!("{yr:04}-{mo:02}-{dy:02}T{hr:02}:{mn:02}:{sc:02}.{millis:03}Z")
+}
+
+/// Persist a timestamped startup or watchdog failure to `<logs_dir>/startup_error.log` and stderr.
+pub fn record_startup_error(logs_dir: &Path, context: &str, err: &dyn Display) {
+    let (epoch, iso) = format_utc_now();
+    eprintln!("[tauri] {context}: {err}");
+    let _ = fs::create_dir_all(logs_dir);
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(logs_dir.join("startup_error.log"))
+    {
+        let _ = writeln!(f, "[{iso} epoch={epoch}] {context}: {err}");
+    }
 }
 
 /// Install a process-wide panic hook appending crash metadata to `<logs_dir>/rust_panic.log`.
@@ -56,7 +85,9 @@ pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(move |info| {
         let ((epoch, iso), cur) = (format_utc_now(), std::thread::current());
         let th = cur.name().unwrap_or("<unnamed>");
-        let loc = info.location().map_or_else(|| "<unknown>".to_string(), ToString::to_string);
+        let loc = info
+            .location()
+            .map_or_else(|| "<unknown>".to_string(), ToString::to_string);
         let msg = info
             .payload()
             .downcast_ref::<&str>()
@@ -64,181 +95,18 @@ pub fn install_panic_hook() {
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "<non-string panic payload>".to_string());
         let logs_dir = resolve_logs_dir();
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(logs_dir.join("rust_panic.log")) {
-            let _ = writeln!(f, "[{iso} epoch={epoch}] thread={th} location={loc} panic={msg}");
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(logs_dir.join("rust_panic.log"))
+        {
+            let _ = writeln!(
+                f,
+                "[{iso} epoch={epoch}] thread={th} location={loc} panic={msg}"
+            );
         }
         prev(info);
     }));
-}
-
-fn python_diag_cmd(token: Option<&str>) -> Command {
-    let mut cmd = Command::new(resolve_python_path());
-    cmd.args(["-m", "fused_engine.diagnostics"])
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONNOUSERSITE", "1");
-    #[cfg(debug_assertions)]
-    {
-        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../engine/src");
-        if src.exists() {
-            cmd.env("PYTHONPATH", src);
-        }
-    }
-    if let Some(tok) = token.filter(|t| !t.is_empty()) {
-        cmd.env("FUSED_DIAG_TOKEN", tok);
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
-    cmd
-}
-
-fn run_diag_cmd(mut cmd: Command, timeout: Duration) -> Result<Option<Output>, SupervisorError> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    let mut job = Some(supervisor::create_kill_on_close_job()?);
-    let mut child = cmd.spawn()?;
-    #[cfg(windows)]
-    if let Some(j) = job.as_ref() {
-        if let Err(e) = supervisor::assign_process_to_job(j, &child) {
-            drop(job.take());
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e);
-        }
-    }
-    let (sout, serr) = (child.stdout.take(), child.stderr.take());
-    let (status, stdout, stderr) = std::thread::scope(|s| {
-        let out_h = s.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = sout {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let err_h = s.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = serr {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let status = if let Ok(Some(st)) = child.wait_timeout(timeout) {
-            Some(st)
-        } else {
-            #[cfg(windows)]
-            drop(job.take());
-            let _ = child.kill();
-            let _ = child.wait();
-            None
-        };
-        (status, out_h.join().unwrap_or_default(), err_h.join().unwrap_or_default())
-    });
-    Ok(status.map(|st| Output { status: st, stdout, stderr }))
-}
-
-fn is_windows_reserved_stem(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "CONIN$"
-            | "CONOUT$"
-            | "COM0"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT0"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
-}
-
-/// Check whether `output_path` is a safe, non-directory, non-reserved `.zip` file path.
-#[must_use]
-pub fn is_valid_diagnostics_zip_path(output_path: &Path) -> bool {
-    if output_path.is_dir() || output_path.as_os_str().to_string_lossy().ends_with(['/', '\\']) {
-        return false;
-    }
-    let (Some(raw_name), Some(raw_stem), Some(ext)) = (
-        output_path.file_name(),
-        output_path.file_stem(),
-        output_path.extension(),
-    ) else {
-        return false;
-    };
-    if !ext.eq_ignore_ascii_case("zip") {
-        return false;
-    }
-    let file_name = raw_name.to_string_lossy();
-    if file_name
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
-    {
-        return false;
-    }
-    let stem = raw_stem.to_string_lossy();
-    let trimmed = stem.trim_matches(|c: char| c.is_whitespace() || c == '.');
-    if trimmed.is_empty() {
-        return false;
-    }
-    let primary = trimmed.split('.').next().unwrap_or("").trim();
-    !is_windows_reserved_stem(trimmed) && !is_windows_reserved_stem(primary)
-}
-
-/// Build a deflate-compressed, PII-redacted `.zip` diagnostic support bundle via Python delegator.
-///
-/// # Errors
-/// Returns an error if `output_path` is not a valid `.zip` file path or the Python diagnostics delegator fails.
-pub fn build_diagnostics_bundle(
-    output_path: &Path,
-    logs_dir: &Path,
-    endpoint: Option<&EngineEndpoint>,
-) -> Result<PathBuf, SupervisorError> {
-    build_diagnostics_bundle_with_timeout(output_path, logs_dir, endpoint, Duration::from_secs(15))
-}
-
-/// Build a `.zip` diagnostic support bundle via Python delegator with a configurable `timeout`.
-///
-/// # Errors
-/// Returns an error if `output_path` is not a valid `.zip` file path, the delegator times out, or it fails.
-pub fn build_diagnostics_bundle_with_timeout(
-    output_path: &Path,
-    logs_dir: &Path,
-    endpoint: Option<&EngineEndpoint>,
-    timeout: Duration,
-) -> Result<PathBuf, SupervisorError> {
-    if !is_valid_diagnostics_zip_path(output_path) {
-        return Err(SupervisorError::DiagnosticsSubprocess(
-            "Output path must be a file with a .zip extension".to_string(),
-        ));
-    }
-    let tok = endpoint.map(|e| e.token.as_str()).filter(|t| !t.is_empty());
-    let port = endpoint.map_or_else(String::new, |e| e.port.to_string());
-    let (op, ld) = (output_path.to_string_lossy(), logs_dir.to_string_lossy());
-    let mut cmd = python_diag_cmd(tok);
-    cmd.args(["bundle", &op, &ld, &port, env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH]);
-    let Some(out) = run_diag_cmd(cmd, timeout)? else {
-        return Err(SupervisorError::DiagnosticsSubprocess(format!("Diagnostics bundle timed out after {timeout:?}")));
-    };
-    if !out.status.success() {
-        return Err(SupervisorError::DiagnosticsSubprocess(String::from_utf8_lossy(&out.stderr).into_owned()));
-    }
-    Ok(output_path.to_path_buf())
 }
 
 /// Register all desktop shell IPC commands on any `tauri::Builder<R>`.
@@ -267,7 +135,9 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
 ///
 /// Returns an error string if TypeScript generation or writing to `output` fails.
 pub fn export_ts_bindings(output: &Path) -> Result<(), String> {
-    specta_builder().export(specta_typescript::Typescript::default(), output).map_err(|e| e.to_string())
+    specta_builder()
+        .export(specta_typescript::Typescript::default(), output)
+        .map_err(|e| e.to_string())
 }
 
 /// RAII guard signaling the health watchdog thread to stop when dropped.
@@ -279,33 +149,141 @@ impl Drop for WatchdogStopGuard {
     }
 }
 
+/// Policy controlling watchdog retry backoff and rapid-crash circuit breaking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchdogPolicy {
+    pub misses_before_restart: u8,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub max_restarts_in_window: usize,
+    pub crash_window: Duration,
+}
+
+impl WatchdogPolicy {
+    /// Default restart policy scaled from `poll_interval`.
+    #[must_use]
+    pub fn for_poll_interval(poll_interval: Duration) -> Self {
+        Self {
+            misses_before_restart: 3,
+            initial_backoff: poll_interval,
+            max_backoff: poll_interval.saturating_mul(16),
+            max_restarts_in_window: 5,
+            crash_window: Duration::from_mins(1),
+        }
+    }
+}
+
+/// Termination reason returned by `run_health_watchdog_with_policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchdogExitReason {
+    Stopped,
+    CircuitBreakerTripped { attempts: usize },
+}
+
+/// Compute bounded exponential backoff `min(initial * 2^attempt, max)` without overflow.
+#[must_use]
+pub fn compute_watchdog_backoff(initial: Duration, max: Duration, attempt: u32) -> Duration {
+    let factor = 1_u32.checked_shl(attempt.min(30)).unwrap_or(u32::MAX);
+    initial.saturating_mul(factor).min(max)
+}
+
+/// Poll engine health on `poll_interval`, restarting under `supervisor_lock` with bounded
+/// exponential backoff and a rapid-crash circuit breaker.
+pub fn run_health_watchdog_with_policy<S>(
+    stop_rx: &Receiver<()>,
+    poll_interval: Duration,
+    policy: WatchdogPolicy,
+    supervisor_lock: &Mutex<S>,
+    mut is_healthy: impl FnMut() -> bool,
+    mut on_restart: impl FnMut(&mut S),
+) -> WatchdogExitReason {
+    let threshold = policy.misses_before_restart.max(1);
+    let mut misses: u8 = 0;
+    let mut consecutive_restarts: u32 = 0;
+    let mut recent_restarts: VecDeque<Instant> = VecDeque::new();
+
+    while matches!(
+        stop_rx.recv_timeout(poll_interval),
+        Err(RecvTimeoutError::Timeout)
+    ) {
+        if is_healthy() {
+            misses = 0;
+            consecutive_restarts = 0;
+            continue;
+        }
+        misses = misses.saturating_add(1);
+        if misses < threshold {
+            continue;
+        }
+        misses = 0;
+
+        let restarted = {
+            let Ok(mut sup_guard) = supervisor_lock.lock() else {
+                continue;
+            };
+            if matches!(stop_rx.try_recv(), Ok(()) | Err(TryRecvError::Disconnected)) {
+                return WatchdogExitReason::Stopped;
+            }
+            if is_healthy() {
+                consecutive_restarts = 0;
+                false
+            } else {
+                let now = Instant::now();
+                while recent_restarts
+                    .front()
+                    .is_some_and(|&ts| now.saturating_duration_since(ts) >= policy.crash_window)
+                {
+                    recent_restarts.pop_front();
+                }
+                if policy.max_restarts_in_window > 0
+                    && recent_restarts.len() >= policy.max_restarts_in_window
+                {
+                    return WatchdogExitReason::CircuitBreakerTripped {
+                        attempts: recent_restarts.len(),
+                    };
+                }
+                recent_restarts.push_back(now);
+                on_restart(&mut sup_guard);
+                true
+            }
+        };
+
+        if restarted {
+            let backoff = compute_watchdog_backoff(
+                policy.initial_backoff,
+                policy.max_backoff,
+                consecutive_restarts,
+            );
+            consecutive_restarts = consecutive_restarts.saturating_add(1);
+            if !backoff.is_zero()
+                && !matches!(
+                    stop_rx.recv_timeout(backoff),
+                    Err(RecvTimeoutError::Timeout)
+                )
+            {
+                return WatchdogExitReason::Stopped;
+            }
+        }
+    }
+    WatchdogExitReason::Stopped
+}
+
 /// Poll engine health on `poll_interval`, restarting under `supervisor_lock` after 3 consecutive misses.
 pub fn run_health_watchdog<S>(
     stop_rx: &Receiver<()>,
     poll_interval: Duration,
     supervisor_lock: &Mutex<S>,
-    mut is_healthy: impl FnMut() -> bool,
-    mut on_restart: impl FnMut(&mut S),
+    is_healthy: impl FnMut() -> bool,
+    on_restart: impl FnMut(&mut S),
 ) {
-    let mut misses: u8 = 0;
-    while matches!(stop_rx.recv_timeout(poll_interval), Err(RecvTimeoutError::Timeout)) {
-        if is_healthy() {
-            misses = 0;
-            continue;
-        }
-        misses = misses.saturating_add(1);
-        if misses >= 3 {
-            misses = 0;
-            if let Ok(mut sup_guard) = supervisor_lock.lock() {
-                if matches!(stop_rx.try_recv(), Ok(()) | Err(TryRecvError::Disconnected)) {
-                    break;
-                }
-                if !is_healthy() {
-                    on_restart(&mut sup_guard);
-                }
-            }
-        }
-    }
+    let _ = run_health_watchdog_with_policy(
+        stop_rx,
+        poll_interval,
+        WatchdogPolicy::for_poll_interval(poll_interval),
+        supervisor_lock,
+        is_healthy,
+        on_restart,
+    );
 }
 
 /// Spawn the background sidecar health-check and auto-restart watchdog thread.
@@ -315,7 +293,9 @@ pub fn spawn_health_watchdog<R: tauri::Runtime>(
     stop_rx: Receiver<()>,
     poll_interval: Duration,
 ) {
-    let (endpoint_lock, supervisor_lock) = (Arc::clone(&state.endpoint), Arc::clone(&state.supervisor));
+    let (endpoint_lock, supervisor_lock) =
+        (Arc::clone(&state.endpoint), Arc::clone(&state.supervisor));
+    let policy = WatchdogPolicy::for_poll_interval(poll_interval);
     std::thread::spawn(move || {
         let is_healthy = || {
             endpoint_lock
@@ -324,11 +304,26 @@ pub fn spawn_health_watchdog<R: tauri::Runtime>(
                 .and_then(|g| g.as_ref().map(|ep| ep.port))
                 .is_some_and(supervisor::check_health)
         };
-        run_health_watchdog(&stop_rx, poll_interval, &supervisor_lock, is_healthy, |sup_guard| {
-            if let Ok(ep) = AppState::restart_with_guard(sup_guard, &endpoint_lock) {
-                let _ = app_handle.emit("engine-restarted", &ep);
-            }
-        });
+        let reason = run_health_watchdog_with_policy(
+            &stop_rx,
+            poll_interval,
+            policy,
+            &supervisor_lock,
+            is_healthy,
+            |sup_guard| {
+                if let Ok(ep) = AppState::restart_with_guard(sup_guard, &endpoint_lock) {
+                    let _ = app_handle.emit("engine-restarted", &ep);
+                }
+            },
+        );
+        if let WatchdogExitReason::CircuitBreakerTripped { attempts } = reason {
+            record_startup_error(
+                &resolve_logs_dir(),
+                "Engine health watchdog circuit breaker tripped",
+                &format!("Halted auto-restart after {attempts} restarts within crash window"),
+            );
+            let _ = app_handle.emit("engine-watchdog-tripped", attempts);
+        }
     });
 }
 
@@ -369,13 +364,34 @@ pub fn shutdown_shell_runtime(watchdog_tx: &SyncSender<()>, state: &AppState) {
     }
 }
 
+/// Locate an optional drop-in `WebView2/` runtime strictly inside the executable's own directory,
+/// falling back to the explicit `FUSE_WEBVIEW2_DIR` environment variable.
+#[must_use]
+pub fn find_drop_in_webview2_dir(exe_path: Option<&Path>) -> Option<PathBuf> {
+    exe_path
+        .and_then(Path::parent)
+        .map(|dir| dir.join("WebView2"))
+        .filter(|candidate| candidate.join("msedgewebview2.exe").is_file())
+        .or_else(|| {
+            std::env::var("FUSE_WEBVIEW2_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.join("msedgewebview2.exe").is_file())
+        })
+}
+
 /// Configure `WebView2` user-data and browser-argument environment variables while respecting caller overrides.
 pub fn configure_webview2_env() {
     let webview_dir = std::env::var("WEBVIEW2_USER_DATA_FOLDER")
         .ok()
         .filter(|v| !v.trim().is_empty())
         .map_or_else(
-            || dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("FUSE/WebView2Data"),
+            || {
+                dirs::config_dir()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("FUSE/WebView2Data")
+            },
             PathBuf::from,
         );
     let _ = fs::create_dir_all(&webview_dir);
@@ -391,16 +407,8 @@ pub fn configure_webview2_env() {
         None => hardened_args.to_string(),
     };
     std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged_args);
-    let fixed = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.ancestors().skip(1).map(|p| p.join("WebView2")).find(|c| c.join("msedgewebview2.exe").exists()))
-        .or_else(|| {
-            std::env::var("FUSE_WEBVIEW2_DIR")
-                .ok()
-                .map(PathBuf::from)
-                .filter(|p| p.join("msedgewebview2.exe").exists())
-        });
-    if let Some(dir) = fixed {
+    let current_exe = std::env::current_exe().ok();
+    if let Some(dir) = find_drop_in_webview2_dir(current_exe.as_deref()) {
         std::env::set_var("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", dir);
     }
 }
@@ -417,14 +425,33 @@ pub fn run() {
     let mut rx_opt = Some(watchdog_rx);
 
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| focus_main_window(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            focus_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(AppState::default())
         .setup(move |app| {
             let app_state = app.state::<AppState>();
-            initialize_shell_runtime(app.handle().clone(), &app_state, rx_opt.take(), Duration::from_secs(5))?;
+            if let Err(err) = initialize_shell_runtime(
+                app.handle().clone(),
+                &app_state,
+                rx_opt.take(),
+                Duration::from_secs(5),
+            ) {
+                record_startup_error(
+                    &resolve_logs_dir(),
+                    "Failed to initialize FUSE engine",
+                    &err,
+                );
+                tauri_plugin_dialog::DialogExt::dialog(app)
+                    .message(format!("FUSE failed to start the Python engine:\n\n{err}"))
+                    .title("FUSE Startup Error")
+                    .kind(tauri_plugin_dialog::MessageDialogKind::Error)
+                    .blocking_show();
+                return Err(Box::new(err));
+            }
             Ok(())
         })
         .invoke_handler(specta_builder().invoke_handler())
@@ -436,6 +463,9 @@ pub fn run() {
                 shutdown_shell_runtime(&watchdog_tx, &app_handle.state::<AppState>());
             }
         }),
-        Err(e) => eprintln!("[tauri] Error while running application: {e}"),
+        Err(e) => {
+            record_startup_error(&resolve_logs_dir(), "Error while running application", &e);
+            std::process::exit(1);
+        }
     }
 }
