@@ -12,11 +12,11 @@ import shutil
 import tempfile
 import threading
 import time
-import xml.etree.ElementTree as ET
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
+from xml.parsers import expat
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -127,6 +127,34 @@ def detect_file_format(path: Path) -> SourceFormat:
 
 
 _MAX_WORKBOOK_XML_BYTES = 16 * 1024 * 1024
+_XLSX_NS_SHEET = "http://schemas.openxmlformats.org/spreadsheetml/2006/main sheet"
+
+
+def _parse_workbook_sheets_xml(raw_xml: bytes, file_name: str) -> list[str]:
+    ns_sheets: list[str] = []
+    plain_sheets: list[str] = []
+
+    def _forbid_dtd(*_args: object) -> NoReturn:
+        raise CorruptedFileError(f"XLSX workbook metadata contains forbidden DTD or entity declaration in '{file_name}'")
+
+    def _on_start(name: str, attrs: dict[str, str]) -> None:
+        sheet_name = attrs.get("name")
+        if sheet_name is None or attrs.get("state") in ("hidden", "veryHidden"):
+            return
+        if name == _XLSX_NS_SHEET:
+            ns_sheets.append(sheet_name)
+        elif name == "sheet":
+            plain_sheets.append(sheet_name)
+
+    parser = expat.ParserCreate(namespace_separator=" ")
+    parser.StartDoctypeDeclHandler = _forbid_dtd
+    parser.EntityDeclHandler = _forbid_dtd
+    parser.UnparsedEntityDeclHandler = _forbid_dtd
+    parser.NotationDeclHandler = _forbid_dtd
+    parser.ExternalEntityRefHandler = _forbid_dtd
+    parser.StartElementHandler = _on_start
+    parser.Parse(raw_xml, True)
+    return ns_sheets or plain_sheets
 
 
 def get_xlsx_sheets(path: Path) -> list[str]:
@@ -135,9 +163,10 @@ def get_xlsx_sheets(path: Path) -> list[str]:
             if z.getinfo("xl/workbook.xml").file_size > _MAX_WORKBOOK_XML_BYTES:
                 raise CorruptedFileError(f"XLSX workbook metadata exceeds 16 MiB limit in '{path.name}'")
             with z.open("xl/workbook.xml") as f:
-                root = ET.parse(f).getroot()  # noqa: S314
-                nodes = root.findall(".//{http://schemas.openxmlformats.org/spreadsheetml/2006/main}sheet") or root.findall(".//sheet")
-                return [s.attrib["name"] for s in nodes if "name" in s.attrib and s.attrib.get("state") not in ("hidden", "veryHidden")]
+                raw_xml = f.read(_MAX_WORKBOOK_XML_BYTES + 1)
+            if len(raw_xml) > _MAX_WORKBOOK_XML_BYTES:
+                raise CorruptedFileError(f"XLSX workbook metadata exceeds 16 MiB limit in '{path.name}'")
+            return _parse_workbook_sheets_xml(raw_xml, path.name)
     except CorruptedFileError:
         raise
     except Exception as e:
@@ -683,7 +712,7 @@ class IngestPipeline:
                 _step_done(job_ctx, "synthesize_view", source_name, view_name, total_rows, t0, 2)
                 self._catalog_source(source_name, src_path, target_pq, resolved_uid, total_rows, raw_cols, schema, truth_col=resolved_tc)
                 _invalidate_source_caches(self.store, cur, source_name)
-                _step_done(job_ctx, "register", source_name, str(self.store.yaml_path) if not self.store.in_memory else str(target_pq), total_rows, t0, 3)
+                _step_done(job_ctx, "register", source_name, str(self.store.sqlite_path) if not self.store.in_memory else str(target_pq), total_rows, t0, 3)
                 return IngestSourceResult(source_name, target_pq, view_name, total_rows, len(columns), columns, schema, resolved_uid, int((time.monotonic() - t0) * 1000))
             except Exception:
                 _rollback_ingest(self.store, source_name, target_pq, backup_pq, existed=existed, replaced=replaced)

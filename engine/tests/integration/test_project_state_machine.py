@@ -19,7 +19,6 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import tenacity
-import yaml
 from hypothesis import settings as hyp_settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
@@ -495,17 +494,17 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
 
     @invariant()
     def inv_b_yaml_matches_sqlite_state(self) -> None:
-        assert self.store.yaml_path.is_file()
-        disk_cfg = yaml.safe_load(self.store.yaml_path.read_text(encoding="utf-8"))
+        assert not self.store.yaml_path.exists()
+        read_cfg = self.store.read_config()
         with self.store.get_sqlite_session() as sess:
             meta = sess.get(Meta, 1)
             assert meta is not None
-            assert disk_cfg == meta.draft_config_json
+            assert read_cfg == meta.draft_config_json
             applied_mvs = list(sess.scalars(select(ModelVersion).where(ModelVersion.applied.is_(True))).all())
             if self.active_model_ver is not None:
                 assert len(applied_mvs) == 1
                 assert applied_mvs[0].version == self.active_model_ver
-                assert disk_cfg.get("active_model_version") == self.active_model_ver
+                assert read_cfg.get("active_model_version") == self.active_model_ver
 
     @invariant()
     def inv_c_labels_current_canonical_and_positive_filter(self) -> None:

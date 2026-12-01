@@ -42,10 +42,10 @@ def test_a08_reopen_view_hydration_f03_atomic_parquet_and_g03_yaml(tmp_path: Pat
         s1.update_table_count("clusters", 99)
         s1.update_table_count("scored_pairs", 88)
         s1.write_config({**s1.read_config(), "name": "HydratedProj", "active_blocking_hash": "aaaa"})
-        assert (proj_dir / "project.yaml").is_file()
-        assert "HydratedProj" in (proj_dir / "project.yaml").read_text(encoding="utf-8")
+        assert not (proj_dir / "project.yaml").exists()
 
     with ProjectStore.open_project(proj_dir) as s2:
+        assert s2.read_config()["name"] == "HydratedProj"
         con = s2.get_duckdb_connection()
         assert not (s2.cache_dir / "orphan.part.parquet").exists()
         assert con.execute("SELECT __row, unique_id, fn FROM src_cust").fetchone() == (1, 1, "Alice")
@@ -95,12 +95,13 @@ def test_bundled_duckdb_extension_missing_and_abi_guards(tmp_path: Path, monkeyp
 
 
 def test_reopen_yaml_sync_and_prelock_mkdir(tmp_path: Path) -> None:
-    """Verify disk project.yaml edits sync to Meta.draft_config_json on reopen, and initialize_layout acquires lock before creating subdirs."""
+    """Verify SQLite meta.draft_config_json is never clobbered by project.yaml, legacy project.yaml migrates once when empty, and initialize_layout locks before mkdir."""
     proj_dir = tmp_path / "yaml_sync_proj"
     with ProjectStore.open_project(proj_dir, project_name="Initial Name") as s1:
         cfg = s1.read_config()
         assert cfg["name"] == "Initial Name"
         assert "calibration" in cfg
+        assert not (proj_dir / "project.yaml").exists()
 
     edited = {k: v for k, v in cfg.items() if k != "calibration"}
     edited["name"] = "Disk Edited Name"
@@ -108,15 +109,32 @@ def test_reopen_yaml_sync_and_prelock_mkdir(tmp_path: Path) -> None:
     (proj_dir / "project.yaml").write_text(yaml.safe_dump(edited, sort_keys=False), encoding="utf-8")
 
     with ProjectStore.open_project(proj_dir) as s2:
-        assert s2.read_config()["name"] == "Disk Edited Name"
-        assert s2.read_config()["description"] == "Edited offline"
+        assert s2.read_config()["name"] == "Initial Name"
+        assert s2.read_config()["description"] == ""
         assert "calibration" in s2.read_config()
         with s2.get_sqlite_session() as sess:
             meta = sess.get(mdl.Meta, 1)
             assert meta is not None
-            assert meta.draft_config_json["name"] == "Disk Edited Name"
-            assert meta.draft_config_json["description"] == "Edited offline"
-            assert "calibration" in meta.draft_config_json
+            assert meta.draft_config_json["name"] == "Initial Name"
+            meta.draft_config_json = {}
+            sess.add(meta)
+
+    with ProjectStore.open_project(proj_dir) as s3:
+        assert s3.read_config()["name"] == "Disk Edited Name"
+        assert s3.read_config()["description"] == "Edited offline"
+        assert "calibration" in s3.read_config()
+
+    (proj_dir / "project.yaml").write_text(yaml.safe_dump({**edited, "name": "Ignored Second Edit"}, sort_keys=False), encoding="utf-8")
+    with ProjectStore.open_project(proj_dir) as s4:
+        assert s4.read_config()["name"] == "Disk Edited Name"
+
+    legacy_new = tmp_path / "legacy_yaml_only"
+    legacy_new.mkdir()
+    (legacy_new / "project.yaml").write_text(yaml.safe_dump({"name": "Legacy Migrated", "link_mode": "link_only"}, sort_keys=False), encoding="utf-8")
+    with ProjectStore.open_project(legacy_new) as s_leg:
+        assert s_leg.read_config()["name"] == "Legacy Migrated"
+        assert s_leg.read_config()["link_mode"] == "link_only"
+        assert "calibration" in s_leg.read_config()
 
     locked_dir = tmp_path / "locked_before_init"
     locked_dir.mkdir()
@@ -209,13 +227,17 @@ def test_hydrate_views_preserves_active_tmp_parquet_and_phonetic_udfs_offline(tm
         flags = dict(raw_con.execute("SELECT name, value FROM duckdb_settings() WHERE name IN ('autoinstall_known_extensions', 'autoload_known_extensions')").fetchall())
         assert flags == {"autoinstall_known_extensions": "false", "autoload_known_extensions": "false"}
         assert not any("LOAD splink_udfs" in s for s in executed)
-        assert raw_con.execute("SELECT double_metaphone('Smith'), soundex('Smith')").fetchone() == (["SM0", "XMT"], "S530")
-        assert find_calls == 1
-
-        store_mod.register_phonetic_udfs(raw_con)
         assert find_calls == 1
     finally:
         raw_con.close()
+
+    monkeypatch.undo()
+    bundled_con = duckdb.connect(":memory:")
+    try:
+        store_mod.register_phonetic_udfs(bundled_con)
+        assert bundled_con.execute("SELECT double_metaphone('Smith'), soundex('Smith')").fetchone() == (["SM0", "XMT"], "S530")
+    finally:
+        bundled_con.close()
 
 
 @pytest.mark.parametrize(("disk_ver", "active_ver"), [("v0001", "v1"), ("v1", "v0001")])
