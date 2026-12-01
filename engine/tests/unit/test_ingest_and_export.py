@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import threading
 import zipfile
+from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import duckdb
@@ -15,7 +17,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from fused_engine import sqlutil as su
-from fused_engine.export import EXCEL_MAX_DATA_ROWS, export_to_csv, export_to_excel, export_to_parquet, resolve_export_destination, sanitize_sheet_name, write_guild_lineage_json
+from fused_engine.export import EXCEL_MAX_DATA_ROWS, export_to_csv, export_to_excel, export_to_parquet, resolve_export_destination, run_export_job, sanitize_sheet_name, write_guild_lineage_json
 from fused_engine.ingest import (
     OLE2_MAGIC,
     CorruptedFileError,
@@ -39,11 +41,11 @@ from fused_engine.jobs.context import JobCancelledException, JobContext
 from fused_engine.presets import _BUNDLED_DATASETS, _PRESET_CONFIGS
 from fused_engine.profile import ColumnProfile, ensure_profile_table, get_column_profile_cache, save_column_profile
 from fused_engine.schemas import JunkStats
-from fused_engine.storage.models import Job
+from fused_engine.storage.models import Job, Label, LabelSet, ModelVersion, Synonym
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
 
@@ -190,6 +192,300 @@ def test_owasp_formula_sanitization_excel_row_cap_and_path_traversal(tmp_path: P
 
     lin = write_guild_lineage_json(tmp_path / "lin.xlsx")
     assert json.loads(lin.read_text(encoding="utf-8"))["standard"] == "GUILD"
+
+
+def test_export_destination_sheet_name_and_error_guards(tmp_path: Path) -> None:
+    """Verify resolve_export_destination, sanitize_sheet_name edge cases, and _run_export input validation."""
+    assert sanitize_sheet_name("") == "Sheet"
+    assert sanitize_sheet_name("'abc'") == "abc"
+    assert sanitize_sheet_name(("b" * 30) + "'c") == "b" * 30
+
+    for bad_dest in ("", "   ", ".", "..", "bad<file>.csv", "a*b.csv", "CON", "con.csv", "NUL.xlsx", "LPT1"):
+        with pytest.raises(ValueError, match=r"Destination path|Invalid export filename|Reserved Windows device"):
+            resolve_export_destination(bad_dest, None)
+
+    in_mem_store = SimpleNamespace(project_dir=tmp_path / "proj", in_memory=True)
+    default_mem_store = SimpleNamespace(project_dir=tmp_path / "proj_def")
+    outside = tmp_path / "anywhere" / "nested" / "out.csv"
+    assert resolve_export_destination(outside, in_mem_store) == outside.resolve()  # type: ignore[arg-type]
+    assert resolve_export_destination(outside, default_mem_store) == (tmp_path / "proj_def" / "exports" / "out.csv").resolve()  # type: ignore[arg-type]
+    assert outside.parent.is_dir()
+
+    with ProjectStore(tmp_path / "proj_rel") as st:
+        assert resolve_export_destination("plain.csv", st) == (tmp_path / "proj_rel" / "exports" / "plain.csv").resolve()
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE sc (id INT, f VARCHAR); INSERT INTO sc VALUES (1, '=A1')")
+        with pytest.raises(ValueError, match="Either store or con"):
+            export_to_csv(tmp_path / "no_conn.csv")
+        with pytest.raises(ValueError, match="Invalid table name"):
+            export_to_csv(tmp_path / "bad_tbl.csv", con=con, table_name="bad-name")
+        with pytest.raises(su.ReadOnlySQLViolationError):
+            export_to_csv(tmp_path / "bad_where.csv", con=con, table_name="sc", where_clause="1=1; DROP TABLE sc")
+    finally:
+        con.close()
+
+
+def test_export_formats_columns_raw_sanitization_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify column subsetting, raw_columns, where filtering, empty clusters schema, non-string columns, and .part cleanup."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE sc (id INT, f VARCHAR, raw_txt VARCHAR, arr VARCHAR[]); INSERT INTO sc VALUES (1, '=SUM(A1)', '=RAW', ['=1']), (2, '+cmd', '@raw', ['=2']), (3, '=SKIP', 's', ['=3'])")
+        pipe_csv = tmp_path / "pipe.csv"
+        export_to_csv(pipe_csv, con=con, table_name="sc", delimiter="|", columns=["ID", "f", "raw_txt", "arr"], raw_columns=["raw_txt"], where_clause="id <= 2")
+        txt = pipe_csv.read_text(encoding="utf-8")
+        assert "'=SUM(A1)|=RAW|['=1']" in txt
+        assert "'+cmd|@raw|['=2']" in txt
+        assert "=SKIP" not in txt
+
+        unsan_csv = tmp_path / "unsan.csv"
+        export_to_csv(unsan_csv, con=con, table_name="sc", sanitize_formulas=False, where_clause="id = 1")
+        assert "\n1,=SUM(A1),=RAW," in unsan_csv.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+        q_xlsx = export_to_excel(tmp_path / "quote_sheet.xlsx", con=con, table_name="sc", sheet_name="O'Brien", where_clause="id = 1", skip_excel_count_check=True)
+        with zipfile.ZipFile(q_xlsx, "r") as zf:
+            assert "O&apos;Brien" in zf.read("xl/workbook.xml").decode("utf-8")
+
+        pq_snappy = export_to_parquet(tmp_path / "snappy.parquet", con=con, table_name="sc", compression="SNAPPY", row_group_size=2)
+        assert pq.read_metadata(pq_snappy).num_rows == 3
+        assert con.execute(f"SELECT f FROM read_parquet('{pq_snappy.as_posix()}') ORDER BY id LIMIT 1").fetchone() == ("=SUM(A1)",)
+
+        con.execute("CREATE VIEW big_v AS SELECT 1 AS id FROM range(1048576)")
+        big_pq = export_to_parquet(tmp_path / "big_v.parquet", con=con, table_name="big_v")
+        assert pq.read_metadata(big_pq).num_rows == 1_048_576
+
+        empty_custom = tmp_path / "empty_clusters.csv"
+        export_to_csv(empty_custom, con=con, table_name="".join(["clu", "sters"]), columns=["cid", "uid"])
+        assert empty_custom.read_text(encoding="utf-8").splitlines() == ["cid,uid"]
+
+        empty_default = tmp_path / "empty_default.csv"
+        export_to_csv(empty_default, con=con, table_name="clusters")
+        assert empty_default.read_text(encoding="utf-8").splitlines() == ["cluster_id,unique_id"]
+
+        for missing_tbl in ("audit", "zzz"):
+            with pytest.raises(duckdb.CatalogException):
+                export_to_csv(tmp_path / f"{missing_tbl}.csv", con=con, table_name=missing_tbl)
+
+        con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c9', 'u9')")
+        real_clusters = tmp_path / "real_clusters.csv"
+        export_to_csv(real_clusters, con=con, table_name="clusters")
+        assert "c9,u9" in real_clusters.read_text(encoding="utf-8")
+
+        default_san_xlsx = export_to_excel(tmp_path / "default_san.xlsx", con=con, table_name="sc", where_clause="id = 1")
+        with zipfile.ZipFile(default_san_xlsx, "r") as zf:
+            xml_san = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            assert "&apos;=SUM(A1)" in xml_san or "'=SUM(A1)" in xml_san
+
+        monkeypatch.setattr(su, "replace_atomic", lambda *_a: (_ for _ in ()).throw(OSError("disk full")))
+        fail_csv = tmp_path / "fail_part.csv"
+        with pytest.raises(OSError, match="disk full"):
+            export_to_csv(fail_csv, con=con, table_name="sc")
+        assert not (tmp_path / "fail_part.csv.part").exists()
+    finally:
+        con.close()
+
+
+def _seed_export_project(st: ProjectStore) -> None:
+    st.initialize_layout("Export Job")
+    st.write_config(
+        {
+            **st.read_config(),
+            "name": "GuildProj",
+            "link_mode": "link_only",
+            "active_model_version": "v0001",
+            "libraries": [{"category": "city", "term": "nyc", "canonical": "new york", "scope": "global"}, {"category": "title", "term": "dr", "canonical": "doctor_cfg", "scope": "project"}],
+        }
+    )
+    with st.get_sqlite_session() as sess:
+        sess.add(Synonym(id="syn1", category="title", term="dr", canonical="doctor_proj", variants_json=["doc"], scope="project"))
+        sess.add(Synonym(id="syn2", category="title", term="mr", canonical="mister", variants_json=None, scope="project"))
+        sess.add(Synonym(id="syn_glob", category="city", term="la", canonical="los angeles", variants_json=None, scope="global"))
+        sess.add_all([ModelVersion(version="v0001", kind="em", seed=11, applied=True), ModelVersion(version="v0002", kind="em", seed=99, applied=False)])
+        sess.add(LabelSet(id="ls1", name="default", kind="clerical"))
+        sess.flush()
+        sess.add_all(
+            [
+                Label(id="lb1", label_set_id="ls1", uid_l="1", src_l="a", uid_r="2", src_r="b", clerical_match_score=1.0, reviewer="u", queue_source="band", scores_visible=True, note="=match"),
+                Label(id="lb2", label_set_id="ls1", uid_l="3", src_l="a", uid_r="4", src_r="b", clerical_match_score=None, reviewer="u", queue_source="band", scores_visible=False, note=None),
+            ]
+        )
+        sess.add_all([Job(id="j_lbl", kind="export", status="running", params_json={"keep": 1}), Job(id="j_prs", kind="export", status="running", params_json={})])
+        sess.commit()
+
+    con = st.get_duckdb_connection()
+    con.execute("CREATE TABLE a_tbl (id INT, val VARCHAR); INSERT INTO a_tbl VALUES (1, '=A')")
+    con.execute("CREATE TABLE zzz_tbl (z VARCHAR); INSERT INTO zzz_tbl VALUES ('z1')")
+    con.execute("CREATE TABLE clusters_v0002 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v0002 VALUES ('c1', '=u1')")
+    con.execute("CREATE TABLE scored_v0002 (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_v0002 VALUES ('1', '2', 4.5)")
+
+
+def test_export_lineage_and_labels_tsv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify GUILD lineage snapshots, SQLite label export to TSV, store-only cursor handling, and lineage tmp cleanup."""
+    with ProjectStore(tmp_path / "p_exp_lbl") as st:
+        _seed_export_project(st)
+
+        lin_p = write_guild_lineage_json(tmp_path / "guild.csv", store=st, metadata={"custom_tag": "ok"}, model_version="v0002")
+        lin_raw = lin_p.read_text(encoding="utf-8")
+        assert lin_raw.splitlines()[1].startswith('  "schema_version"')
+        lin = json.loads(lin_raw)
+        assert (lin["project_name"], lin["link_mode"], lin["active_model_version"], lin["seed"], lin["custom_tag"]) == ("GuildProj", "link_only", "v0002", 99, "ok")
+        assert {(e["category"], e["term"]): (e["canonical"], e.get("variants")) for e in lin["libraries_snapshot"]} == {("title", "dr"): ("doctor_proj", ["doc"]), ("title", "mr"): ("mister", []), ("city", "nyc"): ("new york", None)}
+
+        lin_default = json.loads(write_guild_lineage_json(tmp_path / "guild_def.csv", store=st).read_text(encoding="utf-8"))
+        assert (lin_default["active_model_version"], lin_default["seed"]) == ("v0001", 11)
+
+        with pytest.raises(TypeError):
+            write_guild_lineage_json(tmp_path / "bad_meta.csv", store=st, metadata={"bad": object()})
+
+        ctx_lbl = JobContext("j_lbl", "export", {"destination_path": "lbls.tsv", "export_type": "".join(["lab", "els"]), "format": "tsv"}, st, threading.Event())
+        progress_mock = MagicMock()
+        monkeypatch.setattr(ctx_lbl, "report_progress", progress_mock)
+        lbl_out = run_export_job(ctx_lbl)
+        lbl_txt = lbl_out.read_text(encoding="utf-8")
+        assert "1\t" in lbl_txt
+        assert "'=match" in lbl_txt
+        assert lbl_out.with_name("lbls.tsv.lineage.json").is_file()
+        assert st.get_stage_state()["export"]["status"] == "done"
+        assert [c.args for c in progress_mock.call_args_list] == [(0, 100), (30, 100), (100, 100)]
+        assert [r[0] for r in st.get_duckdb_connection().execute("SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '_fuse_export_labels_')").fetchall()] == []
+        with st.get_sqlite_session() as sess:
+            job_row = sess.get(Job, "j_lbl")
+            assert job_row is not None
+            assert job_row.params_json == {"keep": 1, "resolved_path": str(lbl_out)}
+
+        monkeypatch.setattr(su, "replace_atomic", lambda *_a: (_ for _ in ()).throw(OSError("lin fail")))
+        with pytest.raises(OSError, match="lin fail"):
+            write_guild_lineage_json(tmp_path / "fail_lin.csv", store=st)
+        assert not (tmp_path / "fail_lin.csv.lineage.json.tmp").exists()
+
+
+def test_run_export_job_versioned_targets_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify run_export_job versioned pairs/clusters resolution, XLSX/Parquet/CSV dispatch, and error paths."""
+    with ProjectStore(tmp_path / "p_exp_ver") as st:
+        _seed_export_project(st)
+
+        prs_out = run_export_job(JobContext("j_prs", "export", {"destination_path": "pairs.parquet", "export_type": "".join(["pai", "rs"]), "model_version": "v0002", "format": "parquet"}, st, threading.Event()))
+        assert pq.read_metadata(prs_out).num_rows == 1
+
+        cls_out = run_export_job(JobContext("", "export", {"destination_path": "cls.xlsx", "export_type": "clusters", "model_version": "v0002", "format": "xlsx", "_excel_count_checked": True}, st, threading.Event()))
+        with zipfile.ZipFile(cls_out, "r") as zf:
+            xml_cls = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            assert "&apos;=u1" in xml_cls or "'=u1" in xml_cls
+
+        ex_out = run_export_job(JobContext("", "export", {"destination_path": "cls2.xlsx", "export_type": "excel", "model_version": "v0002", "format": "parquet"}, st, threading.Event()))
+        assert zipfile.is_zipfile(ex_out)
+
+        a_out = run_export_job(JobContext("", "export", {"destination_path": "a.csv", "export_type": "a_tbl", "format": "csv"}, st, threading.Event()))
+        assert "1,'=A" in a_out.read_text(encoding="utf-8")
+
+        zzz_out = run_export_job(JobContext("", "export", {"destination_path": "zzz.csv", "export_type": "zzz_tbl", "format": "csv"}, st, threading.Event()))
+        assert "z1" in zzz_out.read_text(encoding="utf-8")
+
+        monkeypatch.setattr("fused_engine.export.ensure_excel_extension", lambda *_a: (_ for _ in ()).throw(AssertionError("unexpected excel ext")))
+        mid_out = run_export_job(JobContext("", "export", {"destination_path": "mid.csv", "export_type": "other_tbl", "table_name": "clusters_v0002", "format": "csv"}, st, threading.Event()))
+        assert "c1,'=u1" in mid_out.read_text(encoding="utf-8")
+        assert "\t" not in mid_out.read_text(encoding="utf-8")
+
+        st.get_duckdb_connection().execute("CREATE VIEW big_v AS SELECT 1 AS id FROM range(1048576)")
+        with pytest.raises(ValueError, match="EXCEL_ROW_LIMIT_EXCEEDED"):
+            run_export_job(JobContext("", "export", {"destination_path": "big_cls.xlsx", "table_name": "big_v", "format": "xlsx"}, st, threading.Event()))
+
+        with pytest.raises(ValueError, match="No scored table found"):
+            run_export_job(JobContext("", "export", {"destination_path": "bad_mv.parquet", "export_type": "pairs", "model_version": "v9999", "format": "parquet"}, st, threading.Event()))
+        for bad_fmt in ("json", "xml"):
+            with pytest.raises(ValueError, match="Unsupported export format"):
+                run_export_job(JobContext("", "export", {"destination_path": f"bad.{bad_fmt}", "export_type": "clusters", "model_version": "v0002", "format": bad_fmt}, st, threading.Event()))
+
+        ctx_no_job = JobContext("", "export", {"destination_path": "no_job.parquet", "export_type": "pairs", "model_version": "v0002", "format": "parquet"}, st, threading.Event())
+        monkeypatch.setattr(ctx_no_job, "report_progress", lambda *_a: None)
+        monkeypatch.setattr(st, "get_sqlite_session", lambda: (_ for _ in ()).throw(AssertionError("should not open session")))
+        run_export_job(ctx_no_job)
+
+
+def test_export_mutant_boundaries_cursor_close_and_prevalidated_dest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify store cursor lifecycle, prevalidated_dest nested parent mkdir, exact Excel row cap, and string-seed guard."""
+    with ProjectStore(tmp_path / "p_exp_bnd") as st:
+        _seed_export_project(st)
+
+        real_cur = st.get_duckdb_cursor()
+        spy_cur = MagicMock(wraps=real_cur)
+        monkeypatch.setattr(st, "get_duckdb_cursor", lambda: spy_cur)
+        nested_outside = tmp_path / "outside_root" / "deep" / "dir" / "pre.csv"
+        out = export_to_csv(nested_outside, store=st, table_name="clusters_v0002", prevalidated_dest=True)
+        assert out == nested_outside.resolve()
+        assert out.is_file()
+        spy_cur.close.assert_called_once()
+
+        monkeypatch.setattr(st, "get_active_or_latest_model", lambda *_a: SimpleNamespace(seed="999", version="v0003"))
+        lin_str_seed = json.loads(write_guild_lineage_json(tmp_path / "str_seed.csv", store=st, model_version="v0003").read_text(encoding="utf-8"))
+        assert (lin_str_seed["active_model_version"], lin_str_seed["seed"]) == ("v0003", 42)
+
+        with duckdb.connect(":memory:") as mem_con:
+            mem_con.execute("CREATE TABLE one_row (id INT); INSERT INTO one_row VALUES (1)")
+            orig_exec = mem_con.execute
+
+            class _ExactMaxCursor:
+                def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                    if sql.startswith("SELECT COUNT(*)"):
+                        return SimpleNamespace(fetchone=lambda: (EXCEL_MAX_DATA_ROWS,))
+                    return orig_exec(sql, *args, **kwargs)
+
+            exact_xlsx = export_to_excel(tmp_path / "exact_max.xlsx", con=_ExactMaxCursor(), table_name="one_row")
+            assert exact_xlsx.is_file()
+
+
+@contextmanager
+def _flaky_commit_session(orig_sess_cm: Any, lock_state: dict[str, bool]) -> Iterator[Any]:
+    from sqlalchemy.exc import OperationalError
+
+    with orig_sess_cm() as sess:
+        if not lock_state["tripped"]:
+            orig_commit = sess.commit
+
+            def _commit_once() -> None:
+                if not lock_state["tripped"]:
+                    lock_state["tripped"] = True
+                    raise OperationalError("COMMIT", {}, Exception("database is locked"))
+                orig_commit()
+
+            sess.commit = _commit_once
+        yield sess
+
+
+def test_export_retry_temp_cleanup_and_parquet_opts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify temp label cleanup, default Parquet ROW_GROUP_SIZE, and @with_db_retry on SQLite lock contention."""
+    with ProjectStore(tmp_path / "p_exp_retry") as st:
+        _seed_export_project(st)
+
+        dropped_names: list[str | None] = []
+        orig_drop = su.drop_rel
+
+        def _spy_drop(cur: Any, name: str | None) -> None:
+            dropped_names.append(name)
+            orig_drop(cur, name)
+
+        monkeypatch.setattr(su, "drop_rel", _spy_drop)
+        open_con = st.get_duckdb_connection()
+        lbl_direct = export_to_csv(tmp_path / "lbl_direct.csv", con=open_con, store=st, table_name="".join(["lab", "els"]))
+        assert "1," in lbl_direct.read_text(encoding="utf-8")
+        assert len(dropped_names) == 1
+        assert dropped_names[0] is not None
+        assert len(dropped_names[0].removeprefix("_fuse_export_labels_")) == 8
+        assert [r[0] for r in open_con.execute("SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '_fuse_export_labels_')").fetchall()] == []
+
+        spy_pq_con = MagicMock(wraps=open_con)
+        export_to_parquet(tmp_path / "default_rgs.parquet", con=spy_pq_con, table_name="clusters_v0002")
+        assert any("ROW_GROUP_SIZE 122880" in str(c.args[0]) for c in spy_pq_con.execute.call_args_list if c.args)
+
+        orig_sess_cm = st.get_sqlite_session
+        lock_state = {"tripped": False}
+        monkeypatch.setattr("fused_engine.storage.database.time.sleep", lambda _s: None)
+        monkeypatch.setattr(st, "get_sqlite_session", lambda: _flaky_commit_session(orig_sess_cm, lock_state))
+        ctx_retry = JobContext("j_prs", "export", {"destination_path": "retry.parquet", "export_type": "pairs", "model_version": "v0002", "format": "parquet"}, st, threading.Event())
+        monkeypatch.setattr(ctx_retry, "report_progress", lambda *_a: None)
+        assert run_export_job(ctx_retry).is_file()
+        assert lock_state["tripped"] is True
 
 
 def test_utf16be_preview_and_ingest(tmp_path: Path) -> None:
