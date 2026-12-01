@@ -70,8 +70,11 @@ export async function fetchJobsSnapshot(
     ...(signal ? { signal } : {}),
   });
   if (!jr.ok) return null;
-  const d: unknown = await jr.json(), rec = typeof d === 'object' && d !== null ? (d as Record<string, unknown>) : null;
-  const rows = Array.isArray(d) ? d : (rec?.['rows'] ?? rec?.['items'] ?? rec?.['jobs']);
+  const d: unknown = await jr.json();
+  if (Array.isArray(d)) return d as HydratedJobSnapshot[];
+  if (typeof d !== 'object' || d === null) return null;
+  const rec = d as Record<string, unknown>;
+  const rows = rec['rows'] ?? rec['items'] ?? rec['jobs'];
   return Array.isArray(rows) ? (rows as HydratedJobSnapshot[]) : null;
 }
 
@@ -110,7 +113,6 @@ export function connectSSE(
       }
     },
     onmessage(msg) {
-      if (msg.id) headers['Last-Event-ID'] = msg.id;
       const ev = parseSSEMessage(msg);
       if (ev) cfg.onEvent(ev);
     },
