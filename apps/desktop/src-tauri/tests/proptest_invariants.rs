@@ -1,11 +1,14 @@
 //! Property-based invariants (`proptest`, 256 cases/property) for FUSE Rust shell:
 //! 1. `parse_handshake_line` panic-freedom, prefix gating, lossless roundtrip, and bounds errors.
-//! 2. Diagnostics & boot-log PII/token scrubbing (`0` canary leaks) + `ENGINE_LOG_TAIL_BYTES` bounds.
+//! 2. Native Rust diagnostics & boot-log PII/token scrubbing (`0` canary leaks) + `ENGINE_LOG_TAIL_BYTES` bounds.
 //! 3. `build_diagnostics_bundle` hostile output path rejection (empty, dirs, non-`.zip`, reserved/whitespace stems).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
 
+use fuse_desktop_lib::diagnostics::{
+    read_log_tail, scrub_json_log_line, scrub_sensitive_text, ENGINE_LOG_TAIL_BYTES,
+};
 use fuse_desktop_lib::supervisor::{
     drain_stderr_capped, parse_handshake_line, resolve_python_path, SupervisorError,
     MAX_HANDSHAKE_STDERR_LINES,
@@ -14,18 +17,15 @@ use fuse_desktop_lib::{build_diagnostics_bundle, is_valid_diagnostics_zip_path, 
 use proptest::prelude::{
     any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest, ProptestConfig, Strategy,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const ENGINE_LOG_TAIL_BYTES: usize = 256 * 1024;
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct EnvVarGuard {
@@ -61,108 +61,6 @@ fn unique_temp_dir(label: &str) -> Result<PathBuf, std::io::Error> {
     ));
     fs::create_dir_all(&dir)?;
     Ok(dir)
-}
-
-#[derive(Serialize)]
-struct DiagWorkerReq<'a> {
-    log_path: &'a str,
-    raw_text: &'a str,
-    json_line: &'a str,
-    token: &'a str,
-}
-
-#[derive(Deserialize)]
-struct DiagWorkerResp {
-    scrubbed_text: String,
-    scrubbed_json: String,
-    scrubbed_tail: String,
-    tail_const: usize,
-}
-
-struct PythonDiagWorker {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl PythonDiagWorker {
-    fn spawn() -> Result<Option<Self>, String> {
-        let python = resolve_python_path();
-        let probe_ok = Command::new(&python)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !probe_ok {
-            if std::env::var("CI").as_deref() == Ok("true") {
-                return Err("Python interpreter missing in CI".to_string());
-            }
-            return Ok(None);
-        }
-
-        let script = [
-            "import json, pathlib, sys",
-            "from fused_engine.diagnostics import _TAIL, _jl, _read_tail, scrub_sensitive_text",
-            "for line in sys.stdin:",
-            "    req = json.loads(line)",
-            "    tok = req['token']",
-            "    p = pathlib.Path(req['log_path'])",
-            "    resp = {",
-            "        'scrubbed_text': scrub_sensitive_text(req['raw_text'], tok),",
-            "        'scrubbed_json': _jl(req['json_line'], tok),",
-            "        'scrubbed_tail': scrub_sensitive_text(_read_tail(p), tok),",
-            "        'tail_const': int(_TAIL),",
-            "    }",
-            "    sys.stdout.write(json.dumps(resp) + '\\n')",
-            "    sys.stdout.flush()",
-        ]
-        .join("\n");
-
-        let mut cmd = Command::new(&python);
-        cmd.args(["-u", "-c", &script])
-            .env("PYTHONUTF8", "1")
-            .env("PYTHONNOUSERSITE", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        let engine_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../engine/src");
-        if engine_src.exists() {
-            cmd.env("PYTHONPATH", engine_src);
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn python worker: {e}"))?;
-        let stdin = child.stdin.take().ok_or_else(|| "Missing worker stdin".to_string())?;
-        let stdout = child.stdout.take().ok_or_else(|| "Missing worker stdout".to_string())?;
-        Ok(Some(Self {
-            child,
-            stdin,
-            stdout: BufReader::new(stdout),
-        }))
-    }
-
-    fn eval(&mut self, req: &DiagWorkerReq<'_>) -> Result<DiagWorkerResp, String> {
-        let encoded = serde_json::to_string(req).map_err(|e| e.to_string())?;
-        writeln!(self.stdin, "{encoded}").map_err(|e| e.to_string())?;
-        self.stdin.flush().map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        let n = self.stdout.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("Python diagnostics worker closed stdout unexpectedly".to_string());
-        }
-        serde_json::from_str(&line).map_err(|e| format!("Invalid worker JSON '{line}': {e}"))
-    }
-}
-
-impl Drop for PythonDiagWorker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn diag_worker_lock() -> &'static Mutex<Option<PythonDiagWorker>> {
-    static WORKER: std::sync::OnceLock<Mutex<Option<PythonDiagWorker>>> = std::sync::OnceLock::new();
-    WORKER.get_or_init(|| Mutex::new(None))
 }
 
 #[derive(Debug, Clone)]
@@ -265,16 +163,13 @@ fn hostile_path_strategy() -> impl Strategy<Value = HostilePathKind> {
         "[A-Za-z0-9_-]{1,16}".prop_map(HostilePathKind::NoExtension),
         ("[ .\\t]{0,6}", zip_casing.clone())
             .prop_map(|(ws_dots, zext)| HostilePathKind::WhitespaceOrDotStem(ws_dots, zext)),
-        (
-            reserved_names,
-            prop::option::of("[a-z]{1,4}"),
-            zip_casing,
-        )
-            .prop_map(|(reserved, sub_ext, zip_ext)| HostilePathKind::ReservedStem {
+        (reserved_names, prop::option::of("[a-z]{1,4}"), zip_casing).prop_map(
+            |(reserved, sub_ext, zip_ext)| HostilePathKind::ReservedStem {
                 reserved,
                 sub_ext,
                 zip_ext,
-            }),
+            }
+        ),
         (
             "[A-Za-z0-9_]{1,10}",
             prop::sample::select(vec!['<', '>', ':', '"', '|', '?', '*', '\x07']),
@@ -425,22 +320,7 @@ proptest! {
             prop_assert!(!item.contains(&case.hex_token));
         }
 
-        // 2. Python diagnostics PII/token redaction + ENGINE_LOG_TAIL_BYTES arbitrary byte bounds.
-        let mut guard = diag_worker_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_none() {
-            let spawned = PythonDiagWorker::spawn()
-                .map_err(proptest::test_runner::TestCaseError::fail)?;
-            if spawned.is_none() {
-                return Ok(());
-            }
-            *guard = spawned;
-        }
-        let Some(worker) = guard.as_mut() else {
-            return Ok(());
-        };
-
+        // 2. Native Rust diagnostics PII/token redaction + ENGINE_LOG_TAIL_BYTES arbitrary byte bounds.
         let raw_text = format!(
             "{} tok={} FUSED_TOKEN={} Authorization: Bearer {} p1={} p2={} mail={} ssn={} SSN-{} {}",
             case.noise_prefix,
@@ -482,21 +362,19 @@ proptest! {
         fs::write(&log_file, &payload_bytes)
             .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
 
-        let log_path_str = log_file.to_string_lossy();
-        let eval_res = worker.eval(&DiagWorkerReq {
-            log_path: &log_path_str,
-            raw_text: &raw_text,
-            json_line: &json_line,
-            token: &case.hex_token,
-        });
+        let tail_res = read_log_tail(&log_file);
         let _ = fs::remove_dir_all(&tmp_dir);
-        let resp = eval_res.map_err(proptest::test_runner::TestCaseError::fail)?;
+        let raw_tail = tail_res.map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
 
-        prop_assert_eq!(resp.tail_const, ENGINE_LOG_TAIL_BYTES);
+        let scrubbed_text = scrub_sensitive_text(&raw_text, Some(&case.hex_token));
+        let scrubbed_json = scrub_json_log_line(&json_line, Some(&case.hex_token));
+        let scrubbed_tail = scrub_sensitive_text(&raw_tail, Some(&case.hex_token));
+
+        prop_assert_eq!(ENGINE_LOG_TAIL_BYTES, 256 * 1024);
         for (surface, scrubbed) in [
-            ("scrubbed_text", &resp.scrubbed_text),
-            ("scrubbed_json", &resp.scrubbed_json),
-            ("scrubbed_tail", &resp.scrubbed_tail),
+            ("scrubbed_text", &scrubbed_text),
+            ("scrubbed_json", &scrubbed_json),
+            ("scrubbed_tail", &scrubbed_tail),
         ] {
             for canary in [
                 case.hex_token.as_str(),
@@ -513,13 +391,13 @@ proptest! {
                 );
             }
         }
-        prop_assert!(resp.scrubbed_tail.contains("TAIL_MARKER"));
+        prop_assert!(scrubbed_tail.contains("TAIL_MARKER"));
         if case.force_oversize {
-            prop_assert!(!resp.scrubbed_tail.contains("EARLY_OVERSIZE_CANARY_SENTINEL_001"));
+            prop_assert!(!scrubbed_tail.contains("EARLY_OVERSIZE_CANARY_SENTINEL_001"));
         }
         // Decoded tail reads at most ENGINE_LOG_TAIL_BYTES raw bytes; allowing small bounded
         // growth only from short-pattern -> "[REDACTED_*]" placeholder expansion.
-        prop_assert!(resp.scrubbed_tail.chars().count() <= ENGINE_LOG_TAIL_BYTES + 256);
+        prop_assert!(scrubbed_tail.chars().count() <= ENGINE_LOG_TAIL_BYTES + 256);
     }
 
     #[test]
@@ -568,8 +446,11 @@ proptest! {
 }
 
 #[test]
-fn test_diagnostics_bundle_subprocess_redacts_canaries_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+fn test_diagnostics_bundle_native_redacts_canaries_end_to_end(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let python = resolve_python_path();
     if !Command::new(&python)
         .arg("--version")
@@ -623,10 +504,18 @@ fn test_diagnostics_bundle_subprocess_redacts_canaries_end_to_end() -> Result<()
         .output()?;
     assert!(out.status.success());
     let entries: std::collections::BTreeMap<String, String> = serde_json::from_slice(&out.stdout)?;
-    let elog = entries.get("fused_engine.log").ok_or("missing fused_engine.log")?;
+    let elog = entries
+        .get("fused_engine.log")
+        .ok_or("missing fused_engine.log")?;
     assert!(elog.contains("TAIL_KEEP_99"));
     assert!(!elog.contains("HEAD_DROP_99"));
-    for canary in [tok, "AliceSecret", "SecTok9876543210", "alice.secret@corp-canary.io", "123-45-6789"] {
+    for canary in [
+        tok,
+        "AliceSecret",
+        "SecTok9876543210",
+        "alice.secret@corp-canary.io",
+        "123-45-6789",
+    ] {
         assert!(!elog.contains(canary), "Leaked {canary}");
     }
     assert!(elog.len() <= ENGINE_LOG_TAIL_BYTES + 128);

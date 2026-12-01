@@ -1,0 +1,15 @@
+# cargo-mutants configuration for the FUSE Rust desktop shell.
+# Loaded automatically from the Cargo workspace root when running `just mutate-rust`.
+
+exclude_globs = [
+    "apps/desktop/src-tauri/src/main.rs",
+    "apps/desktop/src-tauri/build.rs",
+]
+
+exclude_re = [
+    "fn run\\(",
+    "fn focus_main_window\\(",
+]
+
+timeout_multiplier = 3.0
+minimum_test_timeout = 30

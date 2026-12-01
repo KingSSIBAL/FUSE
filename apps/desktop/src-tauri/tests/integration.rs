@@ -1,15 +1,18 @@
 //! Consolidated integration tests for FUSE Rust shell: Job Object, sidecar handshake,
 //! crash/restart lifecycle, PII redaction, `.zip` diagnostics bundles, and `Specta` bindings.
 
+use fuse_desktop_lib::diagnostics::{scrub_json_log_line, scrub_sensitive_text};
+#[cfg(windows)]
+use fuse_desktop_lib::supervisor::{assign_process_to_job, create_kill_on_close_job};
 use fuse_desktop_lib::supervisor::{
     check_health, drain_stderr_capped, generate_secret_token, parse_handshake_line,
     resolve_python_path, AppState, Supervisor, SupervisorError, MAX_HANDSHAKE_STDERR_LINES,
 };
-#[cfg(windows)]
-use fuse_desktop_lib::supervisor::{assign_process_to_job, create_kill_on_close_job};
 use fuse_desktop_lib::{
-    build_diagnostics_bundle, build_diagnostics_bundle_with_timeout, export_ts_bindings,
-    format_epoch_utc, install_panic_hook, resolve_logs_dir, run_health_watchdog, EngineEndpoint,
+    build_diagnostics_bundle, build_diagnostics_bundle_with_timeout, compute_watchdog_backoff,
+    export_ts_bindings, find_drop_in_webview2_dir, format_epoch_utc, install_panic_hook,
+    record_startup_error, resolve_logs_dir, run_health_watchdog, run_health_watchdog_with_policy,
+    EngineEndpoint, WatchdogExitReason, WatchdogPolicy,
 };
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -49,8 +52,14 @@ impl Drop for EnvVarGuard {
 }
 
 fn unique_temp_dir(label: &str) -> Result<PathBuf, std::io::Error> {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let dir = std::env::temp_dir().join(format!("fuse_diag_test_{label}_{}_{nanos}", std::process::id()));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "fuse_diag_test_{label}_{}_{nanos}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -76,7 +85,9 @@ fn require_python_interpreter() -> Result<Option<PathBuf>, Box<dyn std::error::E
     Ok(None)
 }
 
-fn read_zip_entries(zip_path: &Path) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
+fn read_zip_entries(
+    zip_path: &Path,
+) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
     let py = "import json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps({n:z.read(n).decode('utf-8','replace') for n in z.namelist()}))";
     let out = Command::new(resolve_python_path())
         .args(["-c", py, &zip_path.to_string_lossy()])
@@ -91,7 +102,12 @@ fn test_export_ts_bindings_exists_and_is_deterministic() -> TestResult {
     let bp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src/bindings.ts");
     assert!(bp.is_file(), "bindings.ts must exist on disk");
     let on_disk = fs::read_to_string(&bp)?;
-    for sym in ["EngineEndpoint", "getEngineEndpoint", "restartEngine", "exportDiagnosticsBundle"] {
+    for sym in [
+        "EngineEndpoint",
+        "getEngineEndpoint",
+        "restartEngine",
+        "exportDiagnosticsBundle",
+    ] {
         assert!(on_disk.contains(sym));
     }
     let tmp1 = std::env::temp_dir().join(format!("fuse_specta_1_{}.ts", std::process::id()));
@@ -100,20 +116,30 @@ fn test_export_ts_bindings_exists_and_is_deterministic() -> TestResult {
     export_ts_bindings(&tmp2)?;
     let (first, second) = (fs::read_to_string(&tmp1)?, fs::read_to_string(&tmp2)?);
     let _ = (fs::remove_file(&tmp1), fs::remove_file(&tmp2));
-    assert_eq!(on_disk, first, "src/bindings.ts drifted from specta_builder()");
-    assert_eq!(first, second, "tauri-specta bindings export must be deterministic");
+    assert_eq!(
+        on_disk, first,
+        "src/bindings.ts drifted from specta_builder()"
+    );
+    assert_eq!(
+        first, second,
+        "tauri-specta bindings export must be deterministic"
+    );
     Ok(())
 }
 
 #[test]
 fn test_format_epoch_utc_known_timestamp() {
-    assert_eq!(format_epoch_utc(1_793_476_020, 250), "2026-10-31T19:47:00.250Z");
+    assert_eq!(
+        format_epoch_utc(1_793_476_020, 250),
+        "2026-10-31T19:47:00.250Z"
+    );
 }
 
 #[test]
 fn test_tauri_bundle_icons_exist_and_multi_res_ico_is_valid() -> TestResult {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let conf: serde_json::Value = serde_json::from_str(&fs::read_to_string(manifest_dir.join("tauri.conf.json"))?)?;
+    let conf: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(manifest_dir.join("tauri.conf.json"))?)?;
     let icons = conf["bundle"]["icon"]
         .as_array()
         .ok_or("tauri.conf.json bundle.icon array must be configured")?;
@@ -125,42 +151,70 @@ fn test_tauri_bundle_icons_exist_and_multi_res_ico_is_valid() -> TestResult {
         "icons/icon.png",
         "icons/icon.ico",
     ] {
-        assert!(configured.contains(required), "Missing {required} in bundle.icon");
+        assert!(
+            configured.contains(required),
+            "Missing {required} in bundle.icon"
+        );
         let icon_path = manifest_dir.join(required);
-        assert!(icon_path.is_file(), "Icon file missing on disk: {}", icon_path.display());
+        assert!(
+            icon_path.is_file(),
+            "Icon file missing on disk: {}",
+            icon_path.display()
+        );
     }
     let ico_bytes = fs::read(manifest_dir.join("icons/icon.ico"))?;
-    assert!(ico_bytes.len() > 4286, "icon.ico must not be the 4286-byte placeholder stub");
+    assert!(
+        ico_bytes.len() > 4286,
+        "icon.ico must not be the 4286-byte placeholder stub"
+    );
     assert_eq!(&ico_bytes[0..4], &[0, 0, 1, 0], "Invalid ICO magic header");
     let count = usize::from(u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]));
-    assert!(count >= 5, "Expected >= 5 multi-DPI ICO frames, got {count}");
+    assert!(
+        count >= 5,
+        "Expected >= 5 multi-DPI ICO frames, got {count}"
+    );
     let mut widths = HashSet::new();
     for idx in 0..count {
         let base = 6 + idx * 16;
         widths.insert(ico_bytes[base]);
     }
     for expected_w in [16_u8, 24, 32, 48, 0] {
-        assert!(widths.contains(&expected_w), "Missing ICO frame width code {expected_w}");
+        assert!(
+            widths.contains(&expected_w),
+            "Missing ICO frame width code {expected_w}"
+        );
     }
     Ok(())
 }
 
 #[test]
 fn test_build_diagnostics_bundle_rejects_invalid_output_paths() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = unique_temp_dir("invalid_bundle_paths")?;
     let logs_dir = dir.join("logs");
     let existing_zip_dir = dir.join("folder.zip");
     let existing_txt = dir.join("important.txt");
     let spawn_marker = dir.join("spawned.txt");
-    let fake_py = dir.join(if cfg!(windows) { "canary_py.cmd" } else { "canary_py.sh" });
+    let fake_py = dir.join(if cfg!(windows) {
+        "canary_py.cmd"
+    } else {
+        "canary_py.sh"
+    });
     fs::create_dir_all(&logs_dir)?;
     fs::create_dir_all(&existing_zip_dir)?;
     fs::write(&existing_txt, "keep me")?;
     let canary_script = if cfg!(windows) {
-        format!("@echo spawned>\"{}\"\r\n@exit /b 9\r\n", spawn_marker.display())
+        format!(
+            "@echo spawned>\"{}\"\r\n@exit /b 9\r\n",
+            spawn_marker.display()
+        )
     } else {
-        format!("#!/bin/sh\necho spawned > \"{}\"\nexit 9\n", spawn_marker.display())
+        format!(
+            "#!/bin/sh\necho spawned > \"{}\"\nexit 9\n",
+            spawn_marker.display()
+        )
     };
     fs::write(&fake_py, canary_script)?;
 
@@ -181,13 +235,24 @@ fn test_build_diagnostics_bundle_rejects_invalid_output_paths() -> TestResult {
             for bad in &invalid_paths {
                 match build_diagnostics_bundle(bad, &logs_dir, None) {
                     Err(SupervisorError::DiagnosticsSubprocess(_)) => {}
-                    other => return Err(format!("Expected DiagnosticsSubprocess for {bad:?}, got {other:?}").into()),
+                    other => {
+                        return Err(format!(
+                            "Expected DiagnosticsSubprocess for {bad:?}, got {other:?}"
+                        )
+                        .into())
+                    }
                 }
             }
-            assert!(!spawn_marker.exists(), "Invalid output_path must be rejected before spawning Python");
+            assert!(
+                !spawn_marker.exists(),
+                "Invalid output_path must be rejected before spawning Python"
+            );
         }
         let upper_zip = dir.join("ValidUpper.ZIP");
-        assert_eq!(build_diagnostics_bundle(&upper_zip, &logs_dir, None)?, upper_zip);
+        assert_eq!(
+            build_diagnostics_bundle(&upper_zip, &logs_dir, None)?,
+            upper_zip
+        );
         assert!(upper_zip.is_file());
         Ok(())
     })();
@@ -198,16 +263,29 @@ fn test_build_diagnostics_bundle_rejects_invalid_output_paths() -> TestResult {
 
 #[test]
 fn test_offline_diagnostics_bundle_succeeds_and_leaks_zero_canaries() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = unique_temp_dir("offline")?;
     let logs_dir = dir.join("logs");
     fs::create_dir_all(&logs_dir)?;
     let canary_token = "deadbeefcafebabe0123456789abcdefdeadbeefcafebabe0123456789abcdef";
-    fs::write(logs_dir.join("rust_panic.log"), format!("thread=main panic at C:\\Users\\CanaryPanic\\src\\lib.rs:42 token={canary_token}\n"))?;
-    fs::write(logs_dir.join("sidecar_boot.log.2026-10-30"), "OLD_BOOT_LOG_SHOULD_NOT_BE_INCLUDED\n")?;
+    fs::write(
+        logs_dir.join("rust_panic.log"),
+        format!(
+            "thread=main panic at C:\\Users\\CanaryPanic\\src\\lib.rs:42 token={canary_token}\n"
+        ),
+    )?;
+    fs::write(
+        logs_dir.join("sidecar_boot.log.2026-10-30"),
+        "OLD_BOOT_LOG_SHOULD_NOT_BE_INCLUDED\n",
+    )?;
     let pad = "b".repeat(300 * 1024);
     fs::write(logs_dir.join("sidecar_boot.log.2026-10-31"), format!("EARLY_BOOT_SENTINEL\n{pad}\nFUSED_TOKEN={canary_token} booting from C:/Users/CanaryBoot/FUSE customer='SecretBootName' ssn=999-88-7777\n"))?;
-    fs::write(logs_dir.join("native_crash.log"), "SIGSEGV in C:\\Users\\CanaryNative\\duckdb.dll Authorization: Bearer feedface12345678\n")?;
+    fs::write(
+        logs_dir.join("native_crash.log"),
+        "SIGSEGV in C:\\Users\\CanaryNative\\duckdb.dll Authorization: Bearer feedface12345678\n",
+    )?;
     let big_log = format!(
         "EARLY_TRUNCATED_SENTINEL_LINE\n{}\n{{\"timestamp\":\"2026-10-31T00:00:00.000Z\",\"level\":\"error\",\"message\":\"row 'SecretJsonCustomer' mail=leak@acme.org\",\"unapproved_ctx\":\"LeakedCtxValue\"}}\nFINAL_TAIL_LINE user=C:\\Users\\CanaryEngine\\proj auth={canary_token}\n",
         "x".repeat(300 * 1024)
@@ -241,9 +319,19 @@ fn test_offline_diagnostics_bundle_succeeds_and_leaks_zero_canaries() -> TestRes
     let entries = read_zip_entries(&bundle_path)?;
     for (name, body) in &entries {
         for c in [
-            canary_token, "feedface12345678", "CanaryPanic", "CanaryBoot", "CanaryNative",
-            "CanaryEngine", "SecretBootName", "999-88-7777", "SecretJsonCustomer", "leak@acme.org",
-            "LeakedCtxValue", "EARLY_TRUNCATED_SENTINEL_LINE", "EARLY_BOOT_SENTINEL",
+            canary_token,
+            "feedface12345678",
+            "CanaryPanic",
+            "CanaryBoot",
+            "CanaryNative",
+            "CanaryEngine",
+            "SecretBootName",
+            "999-88-7777",
+            "SecretJsonCustomer",
+            "leak@acme.org",
+            "LeakedCtxValue",
+            "EARLY_TRUNCATED_SENTINEL_LINE",
+            "EARLY_BOOT_SENTINEL",
         ] {
             assert!(!body.contains(c), "Canary {c} leaked in {name}");
         }
@@ -252,18 +340,32 @@ fn test_offline_diagnostics_bundle_succeeds_and_leaks_zero_canaries() -> TestRes
     assert_eq!(mf["engine_reachable"], serde_json::Value::Bool(false));
     assert!(mf["engine_error"].is_string() && mf["app_version"] == env!("CARGO_PKG_VERSION"));
     let elog = &entries["fused_engine.log"];
-    assert!(elog.contains("FINAL_TAIL_LINE") && u64::try_from(elog.len())? <= ENGINE_LOG_TAIL_BYTES + 64);
-    for req in ["manifest.json", "rust_panic.log", "sidecar_boot.log.2026-10-31", "native_crash.log", "fused_engine.log"] {
+    assert!(
+        elog.contains("FINAL_TAIL_LINE")
+            && u64::try_from(elog.len())? <= ENGINE_LOG_TAIL_BYTES + 64
+    );
+    for req in [
+        "manifest.json",
+        "rust_panic.log",
+        "sidecar_boot.log.2026-10-31",
+        "native_crash.log",
+        "fused_engine.log",
+    ] {
         assert!(entries.contains_key(req), "missing {req}");
     }
-    assert!(!entries.contains_key("sidecar_boot.log.2026-10-30") && !entries.contains_key("engine_diagnostics_snapshot.json"));
+    assert!(
+        !entries.contains_key("sidecar_boot.log.2026-10-30")
+            && !entries.contains_key("engine_diagnostics_snapshot.json")
+    );
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 #[test]
 fn test_online_diagnostics_bundle_captures_and_scrubs_engine_snapshot() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = unique_temp_dir("online")?;
     let logs_dir = dir.join("logs");
     fs::create_dir_all(&logs_dir)?;
@@ -274,7 +376,9 @@ fn test_online_diagnostics_bundle_captures_and_scrubs_engine_snapshot() -> TestR
     let server = std::thread::spawn(move || {
         if let Ok((mut s, _)) = listener.accept() {
             let _ = s.read(&mut [0u8; 1024]);
-            let body = format!(r#"{{"status":"ok","project_dir":"C:\\Users\\CanarySnapshot\\FUSE\\proj","token":"{server_tok}"}}"#);
+            let body = format!(
+                r#"{{"status":"ok","project_dir":"C:\\Users\\CanarySnapshot\\FUSE\\proj","token":"{server_tok}"}}"#
+            );
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -295,25 +399,36 @@ fn test_online_diagnostics_bundle_captures_and_scrubs_engine_snapshot() -> TestR
 
     let entries = read_zip_entries(&bundle_path)?;
     let mf: serde_json::Value = serde_json::from_str(&entries["manifest.json"])?;
-    assert!(mf["engine_reachable"] == serde_json::Value::Bool(true) && mf["engine_error"].is_null());
+    assert!(
+        mf["engine_reachable"] == serde_json::Value::Bool(true) && mf["engine_error"].is_null()
+    );
     let snap = &entries["engine_diagnostics_snapshot.json"];
     assert!(!snap.contains(canary_token) && !snap.contains("CanarySnapshot"));
     let sj: serde_json::Value = serde_json::from_str(snap)?;
-    assert!(sj["token"] == "[REDACTED_TOKEN]" && sj["project_dir"] == r"C:\Users\<REDACTED_USER>\FUSE\proj");
+    assert!(
+        sj["token"] == "[REDACTED_TOKEN]"
+            && sj["project_dir"] == r"C:\Users\<REDACTED_USER>\FUSE\proj"
+    );
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 #[test]
 fn test_panic_hook_appends_rust_panic_log() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = unique_temp_dir("panic_hook")?;
     let log_guard = EnvVarGuard::set("FUSE_LOG_DIR", &dir);
     assert_eq!(resolve_logs_dir(), dir);
     install_panic_hook();
     assert!(std::panic::catch_unwind(|| panic!("canary_panic_payload_42")).is_err());
     let log = fs::read_to_string(dir.join("rust_panic.log"))?;
-    assert!(log.contains("canary_panic_payload_42") && log.contains("epoch=") && log.contains("location="));
+    assert!(
+        log.contains("canary_panic_payload_42")
+            && log.contains("epoch=")
+            && log.contains("location=")
+    );
     drop(log_guard);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
@@ -332,13 +447,20 @@ fn test_generate_secret_token_and_uniqueness() {
 
 #[test]
 fn test_parse_handshake_valid_and_hostile_inputs() -> TestResult {
-    let p1 = parse_handshake_line(r#"FUSED_READY {"port": 51234, "pid": 9876, "version": "0.1.0"}"#)
-        .ok_or("Expected Some")??;
-    assert_eq!((p1.port, p1.pid, p1.version.as_str()), (51234, 9876, "0.1.0"));
+    let p1 =
+        parse_handshake_line(r#"FUSED_READY {"port": 51234, "pid": 9876, "version": "0.1.0"}"#)
+            .ok_or("Expected Some")??;
+    assert_eq!(
+        (p1.port, p1.pid, p1.version.as_str()),
+        (51234, 9876, "0.1.0")
+    );
 
     let p2 = parse_handshake_line(r#"FUSED_READY {"port": 8000, "pid": 1234}"#)
         .ok_or("Expected Some")??;
-    assert_eq!((p2.port, p2.pid, p2.version.as_str()), (8000, 1234, "0.1.0"));
+    assert_eq!(
+        (p2.port, p2.pid, p2.version.as_str()),
+        (8000, 1234, "0.1.0")
+    );
 
     for input in [
         "", "   ", "\t\r\n", "FUSED_READY", "FUSED_READY ", "FUSED_READY {}",
@@ -391,21 +513,34 @@ fn test_job_object_lifecycle_and_kill_on_drop() -> TestResult {
 
     let job_multi = create_kill_on_close_job()?;
     let start = Instant::now();
-    let mut c1 = Command::new("ping").args(["-n", "10", "127.0.0.1"]).spawn()?;
-    let mut c2 = Command::new("ping").args(["-n", "10", "127.0.0.1"]).spawn()?;
+    let mut c1 = Command::new("ping")
+        .args(["-n", "10", "127.0.0.1"])
+        .spawn()?;
+    let mut c2 = Command::new("ping")
+        .args(["-n", "10", "127.0.0.1"])
+        .spawn()?;
     assign_process_to_job(&job_multi, &c1)?;
     assign_process_to_job(&job_multi, &c2)?;
     drop(job_multi);
     let _ = (c1.wait()?, c2.wait()?);
-    assert!(start.elapsed().as_secs() < 3, "Job Object did not kill processes swiftly on drop");
+    assert!(
+        start.elapsed().as_secs() < 3,
+        "Job Object did not kill processes swiftly on drop"
+    );
     Ok(())
 }
 
 #[test]
 fn test_supervisor_premature_exit_surfaces_stderr() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = unique_temp_dir("premature_exit")?;
-    let fake_py = dir.join(if cfg!(windows) { "fake_python.cmd" } else { "fake_python.sh" });
+    let fake_py = dir.join(if cfg!(windows) {
+        "fake_python.cmd"
+    } else {
+        "fake_python.sh"
+    });
     let script = if cfg!(windows) {
         "@echo boom 1>&2\r\n@exit /b 2\r\n"
     } else {
@@ -421,7 +556,10 @@ fn test_supervisor_premature_exit_surfaces_stderr() -> TestResult {
     match res {
         Err(SupervisorError::PrematureExit { status, stderr }) => {
             assert!(!status.success());
-            assert!(stderr.contains("boom"), "expected 'boom' in stderr, got: {stderr:?}");
+            assert!(
+                stderr.contains("boom"),
+                "expected 'boom' in stderr, got: {stderr:?}"
+            );
         }
         Ok(_) => return Err("Expected Supervisor::start() to fail with PrematureExit".into()),
         Err(other) => return Err(format!("Expected PrematureExit, got: {other}").into()),
@@ -431,7 +569,9 @@ fn test_supervisor_premature_exit_surfaces_stderr() -> TestResult {
 
 #[test]
 fn test_supervisor_start_restart_and_drain_resilience() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(_python) = require_python_interpreter()? else {
         return Ok(());
     };
@@ -453,7 +593,9 @@ fn test_supervisor_start_restart_and_drain_resilience() -> TestResult {
 
 #[test]
 fn test_supervisor_survives_non_utf8_stdout_and_stderr() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(real_py) = require_python_interpreter()? else {
         return Ok(());
     };
@@ -476,11 +618,23 @@ fn test_supervisor_survives_non_utf8_stdout_and_stderr() -> TestResult {
     ]
     .join("\n");
     fs::write(&py_script, py_code)?;
-    let fake_py = dir.join(if cfg!(windows) { "non_utf8_py.cmd" } else { "non_utf8_py.sh" });
-    let wrapper = if cfg!(windows) {
-        format!("@echo off\r\n\"{}\" \"{}\"\r\n", real_py.display(), py_script.display())
+    let fake_py = dir.join(if cfg!(windows) {
+        "non_utf8_py.cmd"
     } else {
-        format!("#!/bin/sh\nexec \"{}\" \"{}\"\n", real_py.display(), py_script.display())
+        "non_utf8_py.sh"
+    });
+    let wrapper = if cfg!(windows) {
+        format!(
+            "@echo off\r\n\"{}\" \"{}\"\r\n",
+            real_py.display(),
+            py_script.display()
+        )
+    } else {
+        format!(
+            "#!/bin/sh\nexec \"{}\" \"{}\"\n",
+            real_py.display(),
+            py_script.display()
+        )
     };
     fs::write(&fake_py, wrapper)?;
 
@@ -502,7 +656,11 @@ fn test_supervisor_survives_non_utf8_stdout_and_stderr() -> TestResult {
 
         let boot_log = fs::read_dir(&logs_dir)?
             .filter_map(Result::ok)
-            .find(|e| e.file_name().to_string_lossy().starts_with("sidecar_boot.log"))
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("sidecar_boot.log")
+            })
             .ok_or("missing sidecar_boot.log")?;
         let log_body = fs::read_to_string(boot_log.path())?;
         assert!(log_body.contains("pre-stderr-[REDACTED_TOKEN]-\u{FFFD}\u{FFFD}"));
@@ -516,30 +674,55 @@ fn test_supervisor_survives_non_utf8_stdout_and_stderr() -> TestResult {
 
 #[test]
 fn test_build_diagnostics_bundle_timeout_returns_error() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = unique_temp_dir("bundle_timeout")?;
     let logs_dir = dir.join("logs");
     fs::create_dir_all(&logs_dir)?;
-    let fake_py = dir.join(if cfg!(windows) { "hanging_py.cmd" } else { "hanging_py.sh" });
-    let script = if cfg!(windows) {
-        "@ping -n 30 127.0.0.1 >nul\r\n"
-    } else {
-        "#!/bin/sh\nsleep 30\n"
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let (done_tx, done_rx) = channel::<()>();
+    let stall_server = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            drop(stream);
+        }
+    });
+
+    let ep = EngineEndpoint {
+        port,
+        token: "deadbeef".to_string(),
+        pid: 1234,
+        base_url: format!("http://127.0.0.1:{port}/api/v1"),
+        version: "0.1.0".to_string(),
     };
-    fs::write(&fake_py, script)?;
     let bundle_path = dir.join("out/timed_out.zip");
     let start = Instant::now();
-    let res = {
-        let _py_guard = EnvVarGuard::set("FUSED_PYTHON_PATH", &fake_py);
-        build_diagnostics_bundle_with_timeout(&bundle_path, &logs_dir, None, Duration::from_millis(200))
-    };
+    let res = build_diagnostics_bundle_with_timeout(
+        &bundle_path,
+        &logs_dir,
+        Some(&ep),
+        Duration::from_millis(200),
+    );
     let elapsed = start.elapsed();
+    let _ = done_tx.send(());
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = stall_server.join();
     let _ = fs::remove_dir_all(&dir);
     match res {
         Err(SupervisorError::DiagnosticsSubprocess(msg)) => {
-            assert!(msg.contains("timed out"), "Expected timeout error message, got: {msg}");
+            assert!(
+                msg.contains("timed out"),
+                "Expected timeout error message, got: {msg}"
+            );
         }
-        other => return Err(format!("Expected DiagnosticsSubprocess timeout error, got: {other:?}").into()),
+        other => {
+            return Err(
+                format!("Expected DiagnosticsSubprocess timeout error, got: {other:?}").into(),
+            )
+        }
     }
     assert!(!bundle_path.exists(), "Timed-out bundle should not exist");
     assert!(
@@ -609,11 +792,17 @@ fn test_health_watchdog_recovery_and_stop_signal() -> TestResult {
 
 #[test]
 fn test_supervisor_propagates_trimmed_fuse_log_dir() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = unique_temp_dir("log_dir_prop")?;
     let out_file = dir.join("captured_log_dir.txt");
     let custom_data_dir = dir.join("custom_data");
-    let fake_py = dir.join(if cfg!(windows) { "capture_env.cmd" } else { "capture_env.sh" });
+    let fake_py = dir.join(if cfg!(windows) {
+        "capture_env.cmd"
+    } else {
+        "capture_env.sh"
+    });
     let script = if cfg!(windows) {
         format!(
             "@echo off\r\necho(%FUSE_LOG_DIR%>\"{}\"\r\necho(%FUSED_DATA_DIR%>>\"{}\"\r\necho boom 1>&2\r\nexit /b 2\r\n",
@@ -642,7 +831,277 @@ fn test_supervisor_propagates_trimmed_fuse_log_dir() -> TestResult {
     let captured = fs::read_to_string(&out_file)?;
     let mut lines = captured.lines().map(str::trim);
     let _ = fs::remove_dir_all(&dir);
-    assert_eq!(lines.next(), Some(expected_logs_dir.to_string_lossy().as_ref()));
-    assert_eq!(lines.next(), Some(custom_data_dir.to_string_lossy().as_ref()));
+    assert_eq!(
+        lines.next(),
+        Some(expected_logs_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        lines.next(),
+        Some(custom_data_dir.to_string_lossy().as_ref())
+    );
+    Ok(())
+}
+
+#[test]
+fn test_watchdog_exponential_backoff_and_circuit_breaker() -> TestResult {
+    let base = Duration::from_millis(10);
+    let cap = Duration::from_millis(50);
+    assert_eq!(
+        compute_watchdog_backoff(base, cap, 0),
+        Duration::from_millis(10)
+    );
+    assert_eq!(
+        compute_watchdog_backoff(base, cap, 1),
+        Duration::from_millis(20)
+    );
+    assert_eq!(
+        compute_watchdog_backoff(base, cap, 2),
+        Duration::from_millis(40)
+    );
+    assert_eq!(
+        compute_watchdog_backoff(base, cap, 3),
+        Duration::from_millis(50)
+    );
+    assert_eq!(
+        compute_watchdog_backoff(base, cap, u32::MAX),
+        Duration::from_millis(50)
+    );
+
+    let (_stop_tx, stop_rx) = sync_channel::<()>(1);
+    let supervisor_lock = Mutex::new(0u32);
+    let policy = WatchdogPolicy {
+        misses_before_restart: 2,
+        initial_backoff: Duration::ZERO,
+        max_backoff: Duration::ZERO,
+        max_restarts_in_window: 3,
+        crash_window: Duration::from_mins(1),
+    };
+    let mut restarts = 0u32;
+    let exit_reason = run_health_watchdog_with_policy(
+        &stop_rx,
+        Duration::ZERO,
+        policy,
+        &supervisor_lock,
+        || false,
+        |guard| {
+            *guard += 1;
+            restarts += 1;
+        },
+    );
+    assert_eq!(
+        exit_reason,
+        WatchdogExitReason::CircuitBreakerTripped { attempts: 3 }
+    );
+    assert_eq!(restarts, 3);
+    assert_eq!(*supervisor_lock.lock().map_err(|_| "poisoned")?, 3);
+
+    // Stop signal during backoff exits immediately without waiting for the full backoff window.
+    let (cancel_send, cancel_recv) = sync_channel::<()>(1);
+    let backoff_policy = WatchdogPolicy {
+        misses_before_restart: 1,
+        initial_backoff: Duration::from_secs(10),
+        max_backoff: Duration::from_secs(30),
+        max_restarts_in_window: 5,
+        crash_window: Duration::from_mins(1),
+    };
+    let start = Instant::now();
+    let exit_reason2 = run_health_watchdog_with_policy(
+        &cancel_recv,
+        Duration::ZERO,
+        backoff_policy,
+        &supervisor_lock,
+        || false,
+        |_| {
+            let _ = cancel_send.try_send(());
+        },
+    );
+    assert_eq!(exit_reason2, WatchdogExitReason::Stopped);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    Ok(())
+}
+
+#[test]
+fn test_find_drop_in_webview2_dir_bounds_search_to_exe_directory() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = unique_temp_dir("wv2_bounded")?;
+    let parent_wv2 = dir.join("WebView2");
+    let exe_dir = dir.join("nested").join("app");
+    let exe_path = exe_dir.join("FUSE.exe");
+    fs::create_dir_all(&parent_wv2)?;
+    fs::create_dir_all(&exe_dir)?;
+    fs::write(parent_wv2.join("msedgewebview2.exe"), b"MZ")?;
+    fs::write(&exe_path, b"MZ")?;
+
+    let res = (|| -> TestResult {
+        let _unset_env = EnvVarGuard::set("FUSE_WEBVIEW2_DIR", "");
+        // Parent ancestor WebView2/ must NEVER be picked up.
+        assert_eq!(find_drop_in_webview2_dir(Some(&exe_path)), None);
+
+        // Executable's own directory WebView2/ IS picked up.
+        let local_wv2 = exe_dir.join("WebView2");
+        fs::create_dir_all(&local_wv2)?;
+        fs::write(local_wv2.join("msedgewebview2.exe"), b"MZ")?;
+        assert_eq!(find_drop_in_webview2_dir(Some(&exe_path)), Some(local_wv2));
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+#[test]
+fn test_record_startup_error_and_native_redaction_edge_cases() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = unique_temp_dir("startup_err_and_scrub")?;
+    let logs_dir = dir.join("logs");
+    fs::create_dir_all(&logs_dir)?;
+
+    record_startup_error(
+        &logs_dir,
+        "Failed to initialize FUSE engine",
+        &r"boot failed at C:\Users\CanaryStartup\FUSE with E'Alice\'s Secret'",
+    );
+    let startup_log = fs::read_to_string(logs_dir.join("startup_error.log"))?;
+    assert!(startup_log.contains("Failed to initialize FUSE engine"));
+    assert!(startup_log.contains("epoch="));
+
+    let zip_path = dir.join("startup_bundle.zip");
+    build_diagnostics_bundle(&zip_path, &logs_dir, None)?;
+    let entries = read_zip_entries(&zip_path)?;
+    let bundled_err = entries
+        .get("startup_error.log")
+        .ok_or("missing startup_error.log in diagnostics bundle")?;
+    assert!(!bundled_err.contains("CanaryStartup"));
+    assert!(!bundled_err.contains("Alice"));
+    assert!(bundled_err.contains("<REDACTED_USER>"));
+
+    // SQL literals, contractions, multi-word Windows usernames, and Bearer token literal preservation.
+    assert_eq!(
+        scrub_sensitive_text(
+            r"open 'C:\SecretDir\' next='BobSecret' nat=N'D:\NatDir\' esc=E'Alice\'s\\' Couldn't",
+            None
+        ),
+        "open '?' next='?' nat='?' esc='?' Couldn't"
+    );
+    assert_eq!(
+        scrub_sensitive_text(
+            "SQL $$DollarSecret$$ $tag$TagSecret$tag$ Bearer token Bearer SecTok123",
+            None
+        ),
+        "SQL '?' '?' Bearer token Bearer [REDACTED_TOKEN]"
+    );
+    assert_eq!(
+        scrub_sensitive_text(r"C:\Users\John Doe: denied", None),
+        r"C:\Users\<REDACTED_USER>: denied"
+    );
+    assert_eq!(
+        scrub_sensitive_text(r"C:\Users\<REDACTED_USER>ice\secret.csv", None),
+        r"C:\Users\<REDACTED_USER>\secret.csv"
+    );
+    assert_eq!(
+        scrub_sensitive_text(r#"{"p":"C:\\Users\\John Doe"}"#, None),
+        r#"{"p":"C:\\Users\\<REDACTED_USER>"}"#
+    );
+    {
+        let _up_g = EnvVarGuard::set("USERPROFILE", r"C:\Users\al");
+        let _un_g = EnvVarGuard::set("USERNAME", "al");
+        let _hm_g = EnvVarGuard::set("HOME", "/home/al_home");
+        assert_eq!(
+            scrub_sensitive_text(
+                r"C:\Users\al_admin\secret.csv /Users/al: denied /home/al_home/x",
+                None
+            ),
+            r"C:\Users\<REDACTED_USER>\secret.csv /Users/<REDACTED_USER>: denied <REDACTED_USER_HOME>/x"
+        );
+        assert_eq!(
+            scrub_sensitive_text("/Users/alice/secret.csv", None),
+            "/Users/alice/secret.csv"
+        );
+        assert_eq!(scrub_sensitive_text("", None), "");
+    }
+    {
+        let _utf8_home = EnvVarGuard::set("HOME", "é/home");
+        assert_eq!(scrub_sensitive_text("é/home_extra", None), "é/home_extra");
+        assert_eq!(
+            scrub_sensitive_text("é/home/file", None),
+            "<REDACTED_USER_HOME>/file"
+        );
+    }
+    let scrubbed_json = scrub_json_log_line(
+        r#"{"timestamp":"2026-11-14T00:00:00Z","message":"ok","secret_extra":"drop_me"}"#,
+        None,
+    );
+    assert!(!scrubbed_json.contains("secret_extra"));
+    assert!(!scrubbed_json.contains("drop_me"));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn test_diagnostics_bundle_plain_text_and_http_error_snapshots() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = unique_temp_dir("snap_variants")?;
+    let logs_dir = dir.join("logs");
+    fs::create_dir_all(&logs_dir)?;
+
+    let ok_listener = TcpListener::bind("127.0.0.1:0")?;
+    let ok_port = ok_listener.local_addr()?.port();
+    let ok_srv = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = ok_listener.accept() {
+            let _ = s.read(&mut [0u8; 1024]);
+            let body = "plain text C:/Users/PlainCanary/file.csv";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    let ep_plain = EngineEndpoint {
+        port: ok_port,
+        token: "tok123".to_string(),
+        pid: 1,
+        base_url: format!("http://127.0.0.1:{ok_port}/api/v1"),
+        version: "0.1.0".to_string(),
+    };
+    let plain_zip = dir.join("plain_snap.zip");
+    build_diagnostics_bundle(&plain_zip, &logs_dir, Some(&ep_plain))?;
+    let _ = ok_srv.join();
+    let plain_entries = read_zip_entries(&plain_zip)?;
+    assert!(!plain_entries["engine_diagnostics_snapshot.json"].contains("PlainCanary"));
+
+    let err_listener = TcpListener::bind("127.0.0.1:0")?;
+    let err_port = err_listener.local_addr()?.port();
+    let err_srv = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = err_listener.accept() {
+            let _ = s.read(&mut [0u8; 1024]);
+            let _ = s.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom",
+            );
+        }
+    });
+    let ep_err = EngineEndpoint {
+        port: err_port,
+        token: "tok500".to_string(),
+        pid: 2,
+        base_url: format!("http://127.0.0.1:{err_port}/api/v1"),
+        version: "0.1.0".to_string(),
+    };
+    let err_zip = dir.join("err_snap.zip");
+    build_diagnostics_bundle(&err_zip, &logs_dir, Some(&ep_err))?;
+    let _ = err_srv.join();
+    let err_entries = read_zip_entries(&err_zip)?;
+    let err_mf: serde_json::Value = serde_json::from_str(&err_entries["manifest.json"])?;
+    assert_eq!(err_mf["engine_reachable"], serde_json::Value::Bool(false));
+    assert!(err_mf["engine_error"].is_string());
+    assert!(!err_entries.contains_key("engine_diagnostics_snapshot.json"));
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
