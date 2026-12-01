@@ -64,6 +64,20 @@ jobs:
           checksum: true
           fallback: none
 
+      - name: Provision WebDriver prerequisites
+        run: |
+          if (-not (Get-Command msedgedriver -ErrorAction SilentlyContinue)) {
+            $edgeDriverDir = @($env:EDGEWEBDRIVER, "C:\SeleniumWebDrivers\EdgeDriver") |
+              Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path (Join-Path $_ "msedgedriver.exe") -PathType Leaf) } |
+              Select-Object -First 1
+            if (-not $edgeDriverDir) {
+              throw "msedgedriver.exe not found on PATH or in EDGEWEBDRIVER"
+            }
+            $edgeDriverDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          cargo install tauri-driver --locked --version 2.1.0
+          if ($LASTEXITCODE -ne 0) { throw "cargo install tauri-driver failed" }
+
       - name: Install Python dependencies
         run: uv sync --directory engine --frozen
 
@@ -79,7 +93,7 @@ jobs:
       - name: Build portable Windows x64 distribution
         env:
           FUSE_STRICT_COLD_START: "1"
-        run: pwsh -NoLogo -NoProfile -File tools/build_portable.ps1
+        run: pwsh -NoLogo -NoProfile -File tools/build_portable.ps1 -RunTauriDriver
 
       - name: Verify portable distribution artifacts
         run: |
