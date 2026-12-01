@@ -312,7 +312,7 @@ def _closed_project_summary(proj_dir: Path) -> ProjectDetailSummary | None:
         return None
     draft_cfg, stage_raw, counts_raw = dict[str, Any](), dict[str, Any](), dict[str, Any]()
     labels_cnt, has_model, active_ver, is_applied, created_at, updated_at = 0, False, None, False, None, None
-    with contextlib.suppress(Exception), contextlib.closing(sqlite3.connect(f"file:{sqlite_path.as_posix()}?mode=ro", uri=True, timeout=1.0)) as con:
+    with contextlib.suppress(Exception), contextlib.closing(sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as con:
         if mrow := con.execute("SELECT draft_config_json, stage_state_json, table_counts_json, created_at, updated_at FROM meta WHERE id = 1").fetchone():
             draft_cfg, stage_raw, counts_raw = _parse_json_dict(mrow[0]), _parse_json_dict(mrow[1]), _parse_json_dict(mrow[2])
             created_at, updated_at = _fmt_iso(mrow[3]), _fmt_iso(mrow[4])

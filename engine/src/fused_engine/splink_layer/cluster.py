@@ -272,7 +272,7 @@ def cluster_active_nodes_standalone(con: _Con, active_nodes_table: str | None = 
         _c.drop_created_tables(con, api)
 
 
-def _filter_hairball_subtables(con: _Con, clusters_table: str, edges_table: str, hairball_node_cutoff: int = 500) -> tuple[str, str, dict[Any, float], list[str]]:
+def _filter_hairball_subtables(con: _Con, clusters_table: str, edges_table: str, hairball_node_cutoff: int = 500, *, include_cluster_density: bool = True) -> tuple[str, str, dict[Any, float], list[str]]:
     hb_limit = max(1, int(hairball_node_cutoff))
     hb_edge_limit = max(5000, hb_limit * 10)
     ct_q, et_q = escape_identifier(clusters_table), escape_identifier(edges_table)
@@ -280,48 +280,52 @@ def _filter_hairball_subtables(con: _Con, clusters_table: str, edges_table: str,
     node_col = "node_id" if "node_id" in c_cols else "unique_id"
     node_id_q = escape_identifier(node_col)
     e_cols = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {et_q}").fetchall()}
-    hs = "source_dataset_l" in e_cols and "source_dataset_r" in e_cols
-    el_col = "node_id_l" if "node_id_l" in e_cols else "unique_id_l"
-    er_col = "node_id_r" if "node_id_r" in e_cols else "unique_id_r"
-    use_src = hs and "source_dataset" in c_cols
+    use_src = "source_dataset_l" in e_cols and "source_dataset_r" in e_cols and "source_dataset" in c_cols
+    el_col, er_col = ("node_id_l" if "node_id_l" in e_cols else "unique_id_l"), ("node_id_r" if "node_id_r" in e_cols else "unique_id_r")
+    n_expr = qualify_uid_sql(node_id_q, "source_dataset") if use_src else node_id_q
     e_ul = qualify_uid_sql(f"e.{el_col}", "e.source_dataset_l") if use_src else f"CAST(e.{el_col} AS VARCHAR)"
     e_ur = qualify_uid_sql(f"e.{er_col}", "e.source_dataset_r") if use_src else f"CAST(e.{er_col} AS VARCHAR)"
     cl_u = qualify_uid_sql(f"cl.{node_col}", "cl.source_dataset") if use_src else f"CAST(cl.{node_col} AS VARCHAR)"
     cr_u = qualify_uid_sql(f"cr.{node_col}", "cr.source_dataset") if use_src else f"CAST(cr.{node_col} AS VARCHAR)"
     jl, jr = f"{cl_u} = {e_ul}", f"{cr_u} = {e_ur}"
-    hb_cids: list[str] = []
-    hb_dens: dict[Any, float] = {}
+    ec_expr = f"COUNT(DISTINCT CASE WHEN {e_ul} <= {e_ur} THEN {e_ul} || '|' || {e_ur} ELSE {e_ur} || '|' || {e_ul} END)::DOUBLE" if include_cluster_density else "0.0::DOUBLE"
+    hb_cids, hb_dens, has_sng = list[str](), dict[Any, float](), False
     try:
         q_hb = (
-            f"WITH hn AS (SELECT cluster_id AS rc, CAST(cluster_id AS VARCHAR) AS cid, "
-            f"COUNT(DISTINCT {qualify_uid_sql(node_id_q, 'source_dataset') if use_src else node_id_q})::DOUBLE AS vc FROM {ct_q} GROUP BY cluster_id), "
-            f"he AS (SELECT CAST(cl.cluster_id AS VARCHAR) AS cid, COUNT(*)::BIGINT AS raw_ec, "
-            f"COUNT(DISTINCT CASE WHEN {e_ul} <= {e_ur} THEN {e_ul} || '|' || {e_ur} "
-            f"ELSE {e_ur} || '|' || {e_ul} END)::DOUBLE AS ec "
-            f"FROM {et_q} e JOIN {ct_q} cl ON {jl} JOIN {ct_q} cr ON {jr} "
-            f"WHERE cl.cluster_id = cr.cluster_id AND {e_ul} != {e_ur} GROUP BY cl.cluster_id) "
-            "SELECT n.rc, n.cid, n.vc, COALESCE(e.ec, 0.0) FROM hn n LEFT JOIN he e ON n.cid = e.cid "
-            f"WHERE n.vc > {hb_limit} OR COALESCE(e.raw_ec, 0) > {hb_edge_limit}"
+            f"WITH hn AS (SELECT cluster_id AS rc, CAST(cluster_id AS VARCHAR) AS cid, COUNT(DISTINCT {n_expr})::DOUBLE AS vc FROM {ct_q} GROUP BY cluster_id), "
+            f"he AS (SELECT CAST(cl.cluster_id AS VARCHAR) AS cid, COUNT(*)::BIGINT AS raw_ec, {ec_expr} AS ec "
+            f"FROM {et_q} e JOIN {ct_q} cl ON {jl} JOIN {ct_q} cr ON {jr} WHERE cl.cluster_id = cr.cluster_id AND {e_ul} != {e_ur} GROUP BY cl.cluster_id) "
+            f"SELECT n.rc, n.cid, n.vc, COALESCE(e.ec, 0.0), FALSE AS is_sng FROM hn n LEFT JOIN he e ON n.cid = e.cid WHERE n.vc > {hb_limit} OR COALESCE(e.raw_ec, 0) > {hb_edge_limit} "
+            "UNION ALL SELECT NULL, NULL, 1.0::DOUBLE, 0.0::DOUBLE, TRUE WHERE EXISTS (SELECT 1 FROM hn WHERE vc <= 1)"
         )
-        for rc, cid, v, e in _iter_rows(con, q_hb):
+        for rc, cid, v, e, is_sng in _iter_rows(con, q_hb):
+            if is_sng:
+                has_sng = True
+                continue
             hb_cids.append(str(cid))
-            mx = float(v) * (float(v) - 1.0) / 2.0
-            hb_dens[rc] = hb_dens[str(cid)] = round(min(1.0, max(0.0, float(e) / mx)) if mx > 0 else 1.0, 4)
+            if include_cluster_density:
+                mx = float(v) * (float(v) - 1.0) / 2.0
+                hb_dens[rc] = hb_dens[str(cid)] = round(min(1.0, max(0.0, float(e) / mx)) if mx > 0 else 1.0, 4)
     except Exception as exc:
         logger.warning("Failed filtering hairball subtables: %s", exc)
-    if not hb_cids:
+    if not hb_cids and not has_sng:
         return clusters_table, edges_table, {}, []
     tok = uuid.uuid4().hex[:8]
-    hb_t, cs, es = f"_fused_gm_hb_{tok}", f"_fused_gm_sub_clust_{tok}", f"_fused_gm_sub_edges_{tok}"
-    con.execute(f'CREATE OR REPLACE TEMP TABLE "{hb_t}" AS SELECT UNNEST(?::VARCHAR[]) AS cluster_id', [hb_cids])
-    cs_c, cs_e = _cols_sql(con, ct_q), _cols_sql(con, et_q, "e")
-    con.execute(
-        f'CREATE OR REPLACE TEMP TABLE "{cs}" AS SELECT {cs_c} FROM {ct_q} '
-        f'WHERE CAST(cluster_id AS VARCHAR) NOT IN (SELECT cluster_id FROM "{hb_t}" WHERE cluster_id IS NOT NULL); '
-        f'CREATE OR REPLACE TEMP TABLE "{es}" AS SELECT {cs_e} FROM {et_q} e '
-        f'JOIN "{cs}" cl ON {jl} JOIN "{cs}" cr ON {jr} WHERE cl.cluster_id = cr.cluster_id;'
-    )
-    return cs, es, hb_dens, [hb_t, cs, es]
+    cs, es, drops = f"_fused_gm_sub_clust_{tok}", f"_fused_gm_sub_edges_{tok}", list[str]()
+    hb_where = ""
+    if hb_cids:
+        hb_t = f"_fused_gm_hb_{tok}"
+        con.execute(f'CREATE OR REPLACE TEMP TABLE "{hb_t}" AS SELECT UNNEST(?::VARCHAR[]) AS cluster_id', [hb_cids])
+        drops.append(hb_t)
+        hb_where = f'CAST(c.cluster_id AS VARCHAR) NOT IN (SELECT cluster_id FROM "{hb_t}" WHERE cluster_id IS NOT NULL)'
+    cs_c, cs_e = _cols_sql(con, ct_q, "c"), _cols_sql(con, et_q, "e")
+    if has_sng:
+        c_sql = f"WITH mc AS (SELECT cluster_id FROM {ct_q} GROUP BY cluster_id HAVING COUNT(DISTINCT {n_expr}) > 1) SELECT {cs_c} FROM {ct_q} c JOIN mc ON c.cluster_id = mc.cluster_id" + (f" WHERE {hb_where}" if hb_where else "")
+    else:
+        c_sql = f"SELECT {cs_c} FROM {ct_q} c WHERE {hb_where}"
+    con.execute(f'CREATE OR REPLACE TEMP TABLE "{cs}" AS {c_sql}; CREATE OR REPLACE TEMP TABLE "{es}" AS SELECT {cs_e} FROM {et_q} e JOIN "{cs}" cl ON {jl} JOIN "{cs}" cr ON {jr} WHERE cl.cluster_id = cr.cluster_id;')
+    drops.extend([cs, es])
+    return cs, es, hb_dens, drops
 
 
 def _adapt_gm_subtables(con: _Con, cs: str, es: str, drop_tbls: list[str]) -> tuple[str, str]:
@@ -361,43 +365,18 @@ def _adapt_gm_subtables(con: _Con, cs: str, es: str, drop_tbls: list[str]) -> tu
     return cs, es
 
 
-def _filter_singleton_clusters(con: _Con, cs: str, es: str, drop_tbls: list[str]) -> tuple[str, str]:
-    cs_q = escape_identifier(cs)
-    if con.execute(f"SELECT 1 FROM {cs_q} GROUP BY cluster_id HAVING COUNT(DISTINCT unique_id) <= 1 LIMIT 1").fetchone() is None:
-        return cs, es
-    tok = uuid.uuid4().hex[:8]
-    cs_m, es_m = f"_fused_gm_multi_c_{tok}", f"_fused_gm_multi_e_{tok}"
-    es_q = escape_identifier(es)
-    c_cols, e_cols = _cols_sql(con, cs_q, "c"), _cols_sql(con, es_q, "e")
-    con.execute(
-        f'CREATE OR REPLACE TEMP VIEW "{cs_m}" AS '
-        f"WITH mc AS (SELECT cluster_id FROM {cs_q} GROUP BY cluster_id HAVING COUNT(DISTINCT unique_id) > 1) "
-        f"SELECT {c_cols} FROM {cs_q} c JOIN mc ON c.cluster_id = mc.cluster_id; "
-        f'CREATE OR REPLACE TEMP VIEW "{es_m}" AS '
-        f'WITH mu AS (SELECT DISTINCT CAST(unique_id AS VARCHAR) AS uid, cluster_id FROM "{cs_m}") '
-        f"SELECT {e_cols} FROM {es_q} e "
-        "JOIN mu cl ON CAST(e.unique_id_l AS VARCHAR) = cl.uid "
-        "JOIN mu cr ON CAST(e.unique_id_r AS VARCHAR) = cr.uid "
-        "WHERE cl.cluster_id = cr.cluster_id"
-    )
-    drop_tbls.extend([es_m, cs_m])
-    return cs_m, es_m
-
-
 def _read_splink_gm_outputs(con: _Con, gm: Any, include_node_centrality: bool, cent: dict[Any, float], dens: dict[Any, float], bridges: list[tuple[Any, Any]], *, include_cluster_density: bool = True) -> None:
-    cl_q = escape_identifier(gm.clusters.physical_name)
     if include_cluster_density:
+        cl_q = escape_identifier(gm.clusters.physical_name)
         q_cl = f"SELECT cluster_id, CASE WHEN density IS NULL THEN 1.0 ELSE LEAST(1.0, GREATEST(0.0, CAST(density AS DOUBLE))) END FROM {cl_q} WHERE COALESCE(n_nodes, 0) > 1"
         for cid, rd in _iter_rows(con, q_cl):
             dens[cid] = float(rd)
     if include_node_centrality:
         nd_q = escape_identifier(gm.nodes.physical_name)
-        q_nd = f"SELECT n.composite_unique_id, n.node_centrality FROM {nd_q} n JOIN {cl_q} c ON n.cluster_id = c.cluster_id WHERE COALESCE(c.n_nodes, 0) > 1"
-        for cuid, ncv in _iter_rows(con, q_nd):
+        for cuid, ncv in _iter_rows(con, f"SELECT composite_unique_id, node_centrality FROM {nd_q}"):
             cent[cuid] = round(float(ncv or 0.0), 4)
     ed_q = escape_identifier(gm.edges.physical_name)
-    q_ed = f"SELECT composite_unique_id_l, composite_unique_id_r FROM {ed_q} WHERE is_bridge"
-    for u, v in _iter_rows(con, q_ed):
+    for u, v in _iter_rows(con, f"SELECT composite_unique_id_l, composite_unique_id_r FROM {ed_q} WHERE is_bridge"):
         bridges.append((u, v) if str(u) <= str(v) else (v, u))
 
 
@@ -425,14 +404,12 @@ def _run_splink_gm(con: _Con, cs: str, es: str, *, include_node_centrality: bool
 def compute_splink_graph_metrics(
     con: _Con, clusters_table: str, edges_table: str, *, include_node_centrality: bool = True, include_cluster_density: bool = True, hairball_node_cutoff: int = 500
 ) -> tuple[dict[Any, float], list[tuple[Any, Any]], dict[Any, float]]:
-    cs, es, hb_dens, drop_tbls = _filter_hairball_subtables(con, clusters_table, edges_table, hairball_node_cutoff=hairball_node_cutoff)
-    cent, dens, bridges = dict[Any, float](), (dict(hb_dens) if include_cluster_density else dict[Any, float]()), list[tuple[Any, Any]]()
+    cs, es, hb_dens, drop_tbls = _filter_hairball_subtables(con, clusters_table, edges_table, hairball_node_cutoff=hairball_node_cutoff, include_cluster_density=include_cluster_density)
+    cent, dens, bridges = dict[Any, float](), dict(hb_dens), list[tuple[Any, Any]]()
     try:
         if _has_rows(con, cs) and _has_rows(con, es):
             cs, es = _adapt_gm_subtables(con, cs, es, drop_tbls)
-            cs, es = _filter_singleton_clusters(con, cs, es, drop_tbls)
-            if _has_rows(con, cs) and _has_rows(con, es):
-                _run_splink_gm(con, cs, es, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
+            _run_splink_gm(con, cs, es, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
     finally:
         _drop_tbls(con, *drop_tbls)
     return cent, sorted(bridges, key=lambda b: (str(b[0]), str(b[1]))), dens

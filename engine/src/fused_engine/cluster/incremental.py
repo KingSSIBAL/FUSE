@@ -595,10 +595,10 @@ def _compile_src_stem_macros(con: duckdb.DuckDBPyConnection, store: ProjectStore
     if not eff_macros:
         return False
     from fused_engine.libraries import SynonymStore
-    from fused_engine.normalize import MacroCompiler
+    from fused_engine.normalize import materialize_table_macros
 
     syn = SynonymStore(store) if (store is not None and hasattr(store, "project_dir")) else None
-    con.execute(MacroCompiler.compile_table_materialization_sql(src_stem, eff_macros, list(rcols), syn, target_table=target_tbl))
+    materialize_table_macros(con, src_stem, eff_macros, list(rcols), syn, target_table=target_tbl)
     return True
 
 
@@ -1732,7 +1732,7 @@ def rollback_incremental_staging(con: duckdb.DuckDBPyConnection, store: ProjectS
 def _model_version_variants(version: str) -> list[str]:
     v = str(version).strip()
     cands = [v, canonical_model_version_id(v)]
-    if m := re.match(r"^v?(\d+)$", v, re.IGNORECASE):
+    if m := re.match(r"^v?(\d+)$", v, re.IGNORECASE | re.ASCII):
         n = int(m.group(1))
         cands.extend([f"v{n}", f"v{n:04d}", str(n), f"{n:04d}"])
     return list(dict.fromkeys(cands))

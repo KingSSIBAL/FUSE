@@ -454,3 +454,16 @@ def test_synonym_chr1_preservation_seed_lock_retry_and_given_names_alias(temp_pr
     assert seed_attempts == 2
     assert seeded_map.get("corp") == "Corporation"
     assert seeded_map.get("corp.") == "Corporation"
+
+
+def test_synonym_replace_full_uax15_nfkc_compat_chars_via_preview(temp_project_store: ProjectStore) -> None:
+    """Verify full UAX #15 NFKC compatibility chars (™, №, Ⅱ, ², ①) match stored synonyms in preview_macro_transformations."""
+    from fused_engine.normalize import preview_macro_transformations
+    from fused_engine.schemas import MacroDefinition, MacroStep
+
+    st = SynonymStore(temp_project_store)
+    for term, canon in (("tm", "Trademark"), ("no", "Number"), ("ii", "Second"), ("2", "Two"), ("1", "One")):
+        st.create_synonym("nfkc_compat", term, canon, scope="project")
+    m = MacroDefinition(id="m_nfkc_syn", name="CompatSyn", input_column="v", output_column="vo", steps=[MacroStep(type="synonym_replace", params={"category": "nfkc_compat"})])
+    res = preview_macro_transformations(m, ["Acme \u2122", "\u2116 5", "Henry \u2161", "item \u00b2", "rank \u2460", None], synonym_store=st)
+    assert res.output_values == ["Acme Trademark", "Number 5", "Henry Second", "item Two", "rank One", None]

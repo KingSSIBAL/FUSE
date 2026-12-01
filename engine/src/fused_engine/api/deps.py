@@ -138,12 +138,17 @@ def _latest_ver_dir_files(files_with_base: list[tuple[Path, Path]], ver_key: Cal
     return by_dir[best_dir]
 
 
+def _version_tags(model_version: str) -> list[str]:
+    from fused_engine.cluster.runner import _model_version_variants
+
+    return list(dict.fromkeys(v if v.startswith("v") else f"v{v}" for v in _model_version_variants(model_version)))
+
+
 def find_scored_parquets(store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True) -> list[Path]:
     pdir = store.project_dir / "pairs"
     if store.in_memory or not pdir.is_dir():
         return []
     from fused_engine.sqlutil import is_valid_parquet
-    from fused_engine.storage.models import canonical_model_version_id
     from fused_engine.storage.store import _scored_bases, _ver_key
 
     ah = store.read_config().get("active_blocking_hash")
@@ -152,10 +157,8 @@ def find_scored_parquets(store: ProjectStore, model_version: str | None = None, 
         return []
     if not model_version:
         return _latest_ver_dir_files(found_pairs, _ver_key)
-    v_tag = model_version if model_version.startswith("v") else f"v{model_version}"
-    tags = {v_tag, canonical_model_version_id(model_version)}
-    if (digits := model_version.removeprefix("v")).isascii() and digits.isdigit():
-        tags.update({f"v{int(digits):04d}", f"scored_v{int(digits):04d}", f"v{int(digits)}", f"scored_v{int(digits)}"})
+    forms = _version_tags(model_version)
+    tags = set(forms) | {f"scored_{f}" for f in forms}
     scoped = [(b, f) for b, f in found_pairs if any(t in f.relative_to(b).parts or f.stem == t or f.stem.endswith(f"_{t}") for t in tags)]
     return _latest_ver_dir_files(scoped, _ver_key) if scoped else (_latest_ver_dir_files(found_pairs, _ver_key) if fallback_any else [])
 
@@ -165,7 +168,6 @@ def find_pool_parquets(store: ProjectStore, model_version: str | None = None, *,
     if store.in_memory or not pdir.is_dir():
         return []
     from fused_engine.sqlutil import is_valid_parquet
-    from fused_engine.storage.models import canonical_model_version_id
     from fused_engine.storage.store import _ver_key
 
     ah = str(store.read_config().get("active_blocking_hash") or "")
@@ -175,10 +177,7 @@ def find_pool_parquets(store: ProjectStore, model_version: str | None = None, *,
         return []
     if not model_version:
         return [max(found, key=lambda f: (_ver_key(f), str(f)))]
-    v_tag = model_version if model_version.startswith("v") else f"v{model_version}"
-    forms = {v_tag, canonical_model_version_id(model_version)}
-    if (digits := model_version.removeprefix("v")).isascii() and digits.isdigit():
-        forms.update({f"v{int(digits):04d}", f"v{int(digits)}"})
+    forms = set(_version_tags(model_version))
     stems = forms | {f"review_pool_{v}" for v in forms} | {f"pool_{v}" for v in forms}
     scoped = [f for f in found if f.stem in stems or any(p in forms for p in f.parent.parts)]
     return scoped if scoped else ([max(found, key=lambda f: (_ver_key(f), str(f)))] if fallback_any else [])
@@ -192,13 +191,9 @@ def _parquet_relation_sql(files: Sequence[Path]) -> str:
 
 def _find_versioned_scored_table(con: Any, model_version: str) -> str | None:
     from fused_engine.sqlutil import escape_identifier, table_exists
-    from fused_engine.storage.models import canonical_model_version_id
 
-    v_tag = model_version if model_version.startswith("v") else f"v{model_version}"
-    candidates = [f"scored_{v_tag}", f"scored_{canonical_model_version_id(model_version)}"]
-    if (digits := model_version.removeprefix("v")).isascii() and digits.isdigit():
-        candidates.extend([f"v{int(digits):04d}", f"scored_v{int(digits):04d}", f"v{int(digits)}", f"scored_v{int(digits)}"])
-    for cand in dict.fromkeys(candidates):
+    forms = _version_tags(model_version)
+    for cand in dict.fromkeys([*(f"scored_{f}" for f in forms), *forms]):
         if table_exists(con, cand):
             return escape_identifier(cand)
     return None
