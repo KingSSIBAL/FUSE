@@ -1022,6 +1022,14 @@ fn test_record_startup_error_and_native_redaction_edge_cases() -> TestResult {
         );
         assert_eq!(scrub_sensitive_text("", None), "");
     }
+    {
+        let _utf8_home = EnvVarGuard::set("HOME", "é/home");
+        assert_eq!(scrub_sensitive_text("é/home_extra", None), "é/home_extra");
+        assert_eq!(
+            scrub_sensitive_text("é/home/file", None),
+            "<REDACTED_USER_HOME>/file"
+        );
+    }
     let scrubbed_json = scrub_json_log_line(
         r#"{"timestamp":"2026-11-14T00:00:00Z","message":"ok","secret_extra":"drop_me"}"#,
         None,

@@ -136,8 +136,9 @@ fn replace_ci_at_path_boundary(input: &str, needle: &str, replacement: &str) -> 
             out.push_str(replacement);
             pos = end;
         } else {
-            out.push_str(&input[pos..=start]);
-            pos = start + 1;
+            let step = input[start..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&input[pos..start + step]);
+            pos = start + step;
         }
     }
     out.push_str(&input[pos..]);
