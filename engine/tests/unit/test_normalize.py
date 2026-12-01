@@ -116,6 +116,38 @@ def test_pyarrow_distinct_values_nfkc_phone_and_phonetic_fallback_without_numpy(
         bare_con.close()
 
 
+def test_pyarrow_sibling_custom_sql_before_after_and_chained_downstream(temp_project_store: ProjectStore) -> None:
+    """Verify sibling custom_sql before phone_e164 and chained downstream PyArrow/distinct macros never emit removed fuse_phone_e164 SQL."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE TABLE src_sib_pa AS SELECT 1 AS __row, '555-123-4567' AS phone, 'US' AS country UNION ALL SELECT 2, '020 7946 0921', 'GB'")
+
+    m_before = MacroDefinition(
+        id="m_sib_before",
+        name="PrefixThenE164",
+        input_column="phone",
+        output_column="phone_intl",
+        steps=[MacroStep(type="custom_sql", params={"sql_expression": "CASE WHEN country = 'US' THEN '+1 ' || {col} ELSE '+44 ' || {col} END"}), MacroStep(type="phone_e164", params={"country": ""})],
+    )
+    m_after = MacroDefinition(
+        id="m_sib_after",
+        name="E164ThenTag",
+        input_column="phone",
+        output_column="phone_tagged",
+        steps=[MacroStep(type="phone_e164", params={"country": "US"}), MacroStep(type="custom_sql", params={"sql_expression": "COALESCE({col}, 'NONE') || '-' || country"})],
+    )
+    m_down_nfkc = _macro("m_down_nfkc", "DownNfkc", "phone_tagged", "phone_tagged_nf", ["nfkc"])
+    m_down_dm = _macro("m_down_dm", "DownDM", "phone_tagged", "phone_tagged_dm", ["double_metaphone"])
+    m_p1 = MacroDefinition(id="m_p1", name="P1", input_column="phone", output_column="p_us", steps=[MacroStep(type="phone_e164", params={"country": "US"})])
+    m_p2 = MacroDefinition(id="m_p2", name="P2", input_column="p_us", output_column="p_us_cc", steps=[MacroStep(type="custom_sql", params={"sql_expression": "COALESCE({col}, 'NONE') || ' ' || country"})])
+    m_p3 = _macro("m_p3", "P3", "p_us_cc", "p_us_sorted", ["token_sort"])
+    m_p4 = _macro("m_p4", "P4", "p_us_cc", "p_us_nf", ["nfkc"])
+
+    assert materialize_source_norm(temp_project_store, con, "sib_pa", [m_before, m_after, m_down_nfkc, m_down_dm, m_p1, m_p2, m_p3, m_p4]) == 2
+    rows = con.execute("SELECT phone_intl, phone_tagged, phone_tagged_nf, p_us_sorted, p_us_nf FROM norm_sib_pa ORDER BY __row").fetchall()
+    assert rows == [("+15551234567", "+15551234567-US", "+15551234567-US", "+15551234567 US", "+15551234567 US"), ("+442079460921", "NONE-GB", "NONE-GB", "GB NONE", "NONE GB")]
+    assert con.execute("SELECT phone_tagged_dm FROM norm_sib_pa WHERE __row = 2").fetchone() == (["NNKP"],)
+
+
 def test_distinct_values_evaluation_sql_injection_and_phonetics(norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore) -> None:
     """Verify P-07 @distinct_values hash-join evaluation, SQL injection defense, phonetics, and normalize runner."""
     for bad_sql in ("1=1; DROP TABLE users", "col); DROP TABLE users; --", "id IN (SELECT id FROM read_parquet('x.parquet'))"):

@@ -398,20 +398,63 @@ def _materialize_dict_arrow(cur: Any, dt: str, dict_tbl: pa.Table) -> None:
             cur.unregister(reg)
 
 
-def _split_sibling_custom_sql(m: MacroDefinition) -> tuple[MacroDefinition, list[Any]]:
-    enabled = [s for s in (m.steps or ()) if getattr(s, "enabled", True)]
-    for i, st in enumerate(enabled):
-        if normalize_step_type(st.type) == "custom_sql" and not _only_raw_val_col(MacroDefinition(id=m.id, name=m.name, input_column=m.input_column, output_column=m.output_column, steps=[st])):
-            prefix = MacroDefinition(id=m.id, name=m.name, input_column=m.input_column, output_column=f"{m.output_column}__pa", steps=enabled[:i])
-            return prefix, enabled[i:]
-    return m, []
+def _is_sibling_custom_sql(st: Any) -> bool:
+    if normalize_step_type(st.type) != "custom_sql":
+        return False
+    probe = MacroDefinition(id="_sib", name="_sib", input_column="_c", output_column="_c", steps=[st])
+    return not _only_raw_val_col(probe)
 
 
-def _compile_suffix_steps(expr: str, steps: list[Any], syn: Any) -> str:
+def _distinct_source_sql(ic: str, me: str, st: str, sa: str, rv: str, jns: Sequence[str], d_by: Mapping[str, tuple[str, str]]) -> str:
+    if ic in d_by:
+        return f"SELECT DISTINCT {d_by[ic][1]} AS {rv} FROM {d_by[ic][0]}"
+    js = f"\n{'\n'.join(jns)}" if jns else ""
+    return f"SELECT DISTINCT {me} AS {rv} FROM {st} AS {sa}{js}"
+
+
+def _split_macro_segments(m: MacroDefinition) -> list[tuple[bool, list[Any]]]:
+    segs: list[tuple[bool, list[Any]]] = []
+    buf: list[Any] = []
+    for st in (s for s in (m.steps or ()) if getattr(s, "enabled", True)):
+        if _is_sibling_custom_sql(st):
+            if buf:
+                segs.append((False, buf))
+                buf = []
+            segs.append((True, [st]))
+        else:
+            buf.append(st)
+    if buf:
+        segs.append((False, buf))
+    return segs
+
+
+def _compile_steps_cast(expr: str, steps: list[Any], syn: Any) -> str:
     cur, arr = expr, False
     for st in steps:
         cur, arr = MacroCompiler._compile_step(st.type, cur, st.params, syn)
     return f"CAST({cur} AS {'VARCHAR[]' if arr else 'VARCHAR'})"
+
+
+def _apply_pyarrow_macro(cur: Any, idx: int, m: MacroDefinition, me: str, st: str, sa: str, syn: Any, pa_ops: frozenset[str], jns: list[str], drops: list[str], d_by: Mapping[str, tuple[str, str]]) -> tuple[str, tuple[str, str] | None]:
+    ei = escape_identifier
+    rv, nv = ei("__raw_val"), ei("__norm_val")
+    cur_expr, cur_d_by = me, d_by.get(m.input_column)
+    for seg_i, (is_sib, steps) in enumerate(_split_macro_segments(m)):
+        if is_sib:
+            cur_expr, cur_d_by = _compile_steps_cast(cur_expr, steps, syn), None
+            continue
+        sub_m = MacroDefinition(id=m.id, name=m.name, input_column=m.input_column, output_column=f"{m.output_column}__s{seg_i}", steps=steps)
+        if _macro_needs_pyarrow(sub_m, pa_ops):
+            dt = ei(f"__dict_{idx}_{seg_i}_{abs(hash(m.id)) % 100000}")
+            sq_q = f"SELECT DISTINCT {cur_d_by[1]} AS {rv} FROM {cur_d_by[0]}" if cur_d_by is not None else _distinct_source_sql("", cur_expr, st, sa, rv, jns, {})
+            _materialize_dict_arrow(cur, dt, _eval_macro_distinct_pyarrow(cur, sub_m, cur.execute(sq_q).to_arrow_table(), syn, pa_ops))
+            jns.append(f"LEFT JOIN {dt} ON ({cur_expr}) IS NOT DISTINCT FROM {dt}.{rv}")
+            drops.append(f"DROP TABLE IF EXISTS {dt};")
+            cur_expr, cur_d_by = f"{dt}.{nv}", (dt, nv)
+        else:
+            cur_expr = _compile_steps_cast(cur_expr, steps, syn)
+            cur_d_by = (cur_d_by[0], _compile_steps_cast(cur_d_by[1], steps, syn)) if cur_d_by is not None else None
+    return cur_expr, cur_d_by
 
 
 def _materialize_table_pyarrow(cur: Any, source_name: str, macros: Sequence[MacroDefinition], raw_columns: Sequence[str], syn: Any = None, rts: Mapping[str, float] | None = None, *, target_table: str | None = None) -> None:
@@ -424,31 +467,24 @@ def _materialize_table_pyarrow(cur: Any, source_name: str, macros: Sequence[Macr
     ovw, st, nt = {m.output_column for m in ord_m} & set(raw_columns), ei(f"src_{source_name}"), ei(target_table or f"norm_{source_name}")
     sa, rv, nv = map(ei, ("src", "__raw_val", "__norm_val"))
     jns, drops, drv = list[str](), list[str](), dict[str, str]()
-    c_src, c_main, d_by = dict[str, str](), dict[str, str](), dict[str, tuple[str, str]]()
+    c_main, d_by = dict[str, str](), dict[str, tuple[str, str]]()
     try:
         for idx, m in enumerate(ord_m):
             ic, oc = m.input_column, m.output_column
-            ice, oce = ei(ic), ei(oc)
-            se, me = c_src.get(ic, ice), c_main.get(ic, f"{sa}.{ice}")
-            inl, rt, ce = MacroCompiler.compile(m, se, syn), (rts or {}).get(ic), MacroCompiler.compile(m, rv, syn)
+            me, oce = c_main.get(ic, f"{sa}.{ei(ic)}"), ei(oc)
+            rt, ce = (rts or {}).get(ic), MacroCompiler.compile(m, rv, syn)
             if _macro_needs_pyarrow(m, pa_ops):
-                dt = ei(f"__dict_{idx}_{abs(hash(m.id)) % 100000}")
-                sq_q = f"SELECT DISTINCT {d_by[ic][1]} AS {rv} FROM {d_by[ic][0]}" if ic in d_by else f"SELECT DISTINCT {se} AS {rv} FROM {st}"
-                pa_macro, suffix = (m, []) if _only_raw_val_col(m) else _split_sibling_custom_sql(m)
-                _materialize_dict_arrow(cur, dt, _eval_macro_distinct_pyarrow(cur, pa_macro, cur.execute(sq_q).to_arrow_table(), syn, pa_ops))
-                jns.append(f"LEFT JOIN {dt} ON {me} IS NOT DISTINCT FROM {dt}.{rv}")
-                drops.append(f"DROP TABLE IF EXISTS {dt};")
-                ome = _compile_suffix_steps(f"{dt}.{nv}", suffix, syn) if suffix else f"{dt}.{nv}"
-                if suffix:
-                    d_by.pop(oc, None)
+                ome, next_d_by = _apply_pyarrow_macro(cur, idx, m, me, st, sa, syn, pa_ops, jns, drops, d_by)
+                if next_d_by is not None:
+                    d_by[oc] = next_d_by
                 else:
-                    d_by[oc] = (dt, nv)
+                    d_by.pop(oc, None)
             elif _can_pushdown_distinct(m, ce, rt):
                 dt = ei(f"__dict_{idx}_{abs(hash(m.id)) % 100000}")
-                sq = f"(SELECT DISTINCT {d_by[ic][1]} AS {rv} FROM {d_by[ic][0]}) AS __dr" if ic in d_by else f"(SELECT DISTINCT {se} AS {rv} FROM {st}) AS __dr"
+                sq = f"({_distinct_source_sql(ic, me, st, sa, rv, jns, d_by)}) AS __dr"
                 val_expr = ce if _has_custom_sql_step(m) else f"CASE WHEN {rv} IS NULL THEN NULL ELSE {ce} END"
                 cur.execute(f"CREATE OR REPLACE TEMP TABLE {dt} AS SELECT DISTINCT {rv}, {val_expr} AS {nv} FROM {sq};")
-                jns.append(f"LEFT JOIN {dt} ON {me} IS NOT DISTINCT FROM {dt}.{rv}")
+                jns.append(f"LEFT JOIN {dt} ON ({me}) IS NOT DISTINCT FROM {dt}.{rv}")
                 drops.append(f"DROP TABLE IF EXISTS {dt};")
                 ome, d_by[oc] = f"{dt}.{nv}", (dt, nv)
             else:
@@ -457,7 +493,7 @@ def _materialize_table_pyarrow(cur: Any, source_name: str, macros: Sequence[Macr
                 else:
                     d_by.pop(oc, None)
                 ome = MacroCompiler.compile(m, me, syn)
-            drv[oce], c_src[oc], c_main[oc] = f"    {ome} AS {oce}", inl, ome
+            drv[oce], c_main[oc] = f"    {ome} AS {oce}", ome
         rw = ei("__row")
         rc = f"    {sa}.{rw}" if "__row" in raw_columns else f"    row_number() OVER () AS {rw}"
         raw_p = (f"    {sa}.{ei(c)}" for c in raw_columns if c not in {*ovw, "__row"})
