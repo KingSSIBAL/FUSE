@@ -15,7 +15,13 @@ _SENTINEL_CALL_RE = re.compile(
     r'\b(jaro_winkler_similarity|jaro_similarity|damerau_levenshtein|levenshtein|jaccard)\s*\(\s*(CAST\(\s*"((?:[^"]|"")+)_l"\s+AS\s+VARCHAR\s*\)|"((?:[^"]|"")+)_l")\s*,\s*(CAST\(\s*"(?:\3|\4)_r"\s+AS\s+VARCHAR\s*\)|"(?:\3|\4)_r")\s*\)',
     re.IGNORECASE,
 )
-_JACCARD_SENTINEL_RE = re.compile(r'\bjaccard\s*\(\s*(CAST\(\s*"((?:[^"]|"")+)_l"\s+AS\s+VARCHAR\s*\)|"((?:[^"]|"")+)_l")\s*,\s*(CAST\(\s*"(?:\2|\3)_r"\s+AS\s+VARCHAR\s*\)|"(?:\2|\3)_r")\s*\)\s*=\s*-100(?:\s+OR\s+)?', re.IGNORECASE)
+_JACCARD_SENTINEL_RE = re.compile(r'\bjaccard\s*\(\s*(CAST\(\s*"((?:[^"]|"")+)_l"\s+AS\s+VARCHAR\s*\)|"((?:[^"]|"")+)_l")\s*,\s*(CAST\(\s*"(?:\2|\3)_r"\s+AS\s+VARCHAR\s*\)|"(?:\2|\3)_r")\s*\)\s*=\s*-100', re.IGNORECASE)
+
+
+def _strip_jaccard_sentinel(sql: str) -> str:
+    cleaned = _JACCARD_SENTINEL_RE.sub("", sql)
+    cleaned = re.sub(r"(?:\s*\bOR\b\s*){2,}", " OR ", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"^\s*\bOR\b\s*|\s*\bOR\b\s*$", "", cleaned, flags=re.IGNORECASE).strip()
 
 
 def _sentinel_pred_for_match(match: re.Match[str]) -> str:
@@ -25,7 +31,7 @@ def _sentinel_pred_for_match(match: re.Match[str]) -> str:
     ar = match.group(5)
     if fn == "jaccard":
         return f'"{sc}_l" IS NULL OR "{sc}_r" IS NULL OR length({al}) = 0 OR length({ar}) = 0'
-    return f'{fn}("{sc}_l", "{sc}_r") = -100'
+    return f"{fn}({al}, {ar}) = -100"
 
 
 def _extract_sentinel_predicates(sql_conditions: list[str]) -> list[str]:
@@ -66,7 +72,7 @@ def hoist_sentinel_null_level(comp_dict: dict[str, Any]) -> ComparisonConfig:
     middle_sqls = [sql for lv, sql in zip(raw_levels, norm_sqls, strict=True) if not lv.get("is_null_level") and sql != "ELSE"]
     sentinels = _extract_sentinel_predicates(middle_sqls)
     if raw_levels and raw_levels[0].get("is_null_level"):
-        base_null = _JACCARD_SENTINEL_RE.sub("", norm_sqls[0]).strip()
+        base_null = _strip_jaccard_sentinel(norm_sqls[0])
         missing = [s for s in sentinels if s.lower() not in base_null.lower()]
         if missing:
             wrapped_base = f"({base_null})" if " and " in base_null.lower() else base_null

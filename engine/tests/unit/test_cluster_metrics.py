@@ -597,6 +597,8 @@ def test_bcubed_left_join_omitted_singletons_dedupe_scoping_and_native_colon_pks
             "INSERT INTO cl_nat_pfx VALUES ('acct:acct:10', 'c1'), ('other:1', 'c1'), ('acct:10', 'c2'); "
             "CREATE TABLE cl_nat_sd (source_dataset VARCHAR, unique_id VARCHAR, cluster_id VARCHAR); "
             "INSERT INTO cl_nat_sd VALUES ('acct', 'acct:10', 'c1'), ('other', '1', 'c1'), ('acct', '10', 'c2'); "
+            "CREATE TABLE cl_nat_sd_omit (source_dataset VARCHAR, unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO cl_nat_sd_omit VALUES ('acct', 'acct:10', 'c1'), ('other', '1', 'c1'); "
             "CREATE TABLE sc_nat (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
             "INSERT INTO sc_nat VALUES ('acct', 'acct:10', 'other', '1', 8.0);"
         )
@@ -609,7 +611,7 @@ def test_bcubed_left_join_omitted_singletons_dedupe_scoping_and_native_colon_pks
         bm_ded = runner.compute_bcubed_metrics(con, "cl_ms_ded", "tr_ms_ded", "cluster", cfg=ded_ms_cfg)
         assert (bm_ded["b3_precision"], bm_ded["b3_recall"], bm_ded["b3_f1"]) == (1.0, 1.0, 1.0)
 
-        for cl_tbl in ("cl_nat_pfx", "cl_nat_sd"):
+        for cl_tbl in ("cl_nat_pfx", "cl_nat_sd", "cl_nat_sd_omit"):
             bm_nat = runner.compute_bcubed_metrics(con, cl_tbl, "tr_nat", "cluster")
             assert (bm_nat["b3_precision"], bm_nat["b3_recall"], bm_nat["b3_f1"]) == (1.0, 1.0, 1.0)
         pw_nat = runner.compute_pairwise_truth_metrics(con, "sc_nat", "tr_nat", "cluster", threshold_weight=0.0, link_type="link_and_dedupe")

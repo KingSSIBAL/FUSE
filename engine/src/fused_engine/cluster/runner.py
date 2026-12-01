@@ -299,10 +299,9 @@ def _bcubed_join_and_uid_sql(
     if "source_dataset" in c_cols and "source_dataset" in t_cols:
         q_cs = su.escape_identifier(c_cols["source_dataset"])
         q_ts = su.escape_identifier(t_cols["source_dataset"])
-        strip_t = not _has_native_src_colon_pks(con, t_id, q_tu, q_ts, src_canon_map)
-        strip_c = not _has_native_src_colon_pks(con, c_id, q_cu, q_cs, src_canon_map)
-        c_qual = _qualify_uid_sql(f"c.{q_cu}", f"c.{q_cs}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_c)
-        t_qual = _qualify_uid_sql(f"t.{q_tu}", f"t.{q_ts}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_t)
+        strip_both = not (_has_native_src_colon_pks(con, t_id, q_tu, q_ts, src_canon_map) or _has_native_src_colon_pks(con, c_id, q_cu, q_cs, src_canon_map))
+        c_qual = _qualify_uid_sql(f"c.{q_cu}", f"c.{q_cs}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_both)
+        t_qual = _qualify_uid_sql(f"t.{q_tu}", f"t.{q_ts}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_both)
         join_cond = f"{c_qual} = {t_qual} AND LOWER({_canon_src_sql(f'c.{q_cs}', src_canon_map)}) = LOWER({_canon_src_sql(f't.{q_ts}', src_canon_map)})"
         return join_cond, t_qual
     if "source_dataset" in t_cols:

@@ -495,3 +495,37 @@ def test_jaccard_empty_string_null_hoisting_and_symmetric_preset_amount(ephemera
     rev = ephemeral_duckdb_con.execute(f"SELECT {lvl_12} FROM (SELECT 88.5 AS amount_l, 100.0 AS amount_r)").fetchone()
     assert fwd == (True,)
     assert rev == (True,)
+
+    cast_jw_cfg = hoist_sentinel_null_level(
+        {
+            "output_column_name": "zip",
+            "comparison_levels": [
+                {"sql_condition": '"zip_l" IS NULL OR "zip_r" IS NULL', "is_null_level": True, "label_for_charts": "Null"},
+                {"sql_condition": 'jaro_winkler_similarity(CAST("zip_l" AS VARCHAR), CAST("zip_r" AS VARCHAR)) >= 0.9', "label_for_charts": "JW >= 0.9"},
+                {"sql_condition": "ELSE", "label_for_charts": "Else"},
+            ],
+        }
+    )
+    assert 'jaro_winkler_similarity(CAST("zip_l" AS VARCHAR), CAST("zip_r" AS VARCHAR)) = -100' in cast_jw_cfg.comparison_levels[0].sql_condition
+    ephemeral_duckdb_con.execute("CREATE TABLE int_zip (unique_id INT, zip INT); INSERT INTO int_zip VALUES (1, 10001), (2, 10002);")
+    sd_zip = compile_settings_dict({"link_type": "dedupe_only", "comparisons": [cast_jw_cfg.model_dump()], "blocking_rules": ["l.unique_id < r.unique_id"]})
+    assert len(create_splink_linker(ephemeral_duckdb_con, "int_zip", sd_zip).inference.predict().as_duckdbpyrelation().fetchall()) == 1
+
+    for raw_null in (
+        'jaccard("addr_l", "addr_r") = -100 OR "addr_l" IS NULL OR "addr_r" IS NULL',
+        '"addr_l" IS NULL OR jaccard("addr_l", "addr_r") = -100 OR "addr_r" IS NULL',
+        '"addr_l" IS NULL OR "addr_r" IS NULL OR jaccard("addr_l", "addr_r") = -100',
+    ):
+        stripped = hoist_sentinel_null_level(
+            {
+                "output_column_name": "addr",
+                "comparison_levels": [
+                    {"sql_condition": raw_null, "is_null_level": True, "label_for_charts": "Null"},
+                    {"sql_condition": '"addr_l" = "addr_r"', "label_for_charts": "Exact"},
+                    {"sql_condition": "ELSE", "label_for_charts": "Else"},
+                ],
+            }
+        )
+        assert stripped.comparison_levels[0].sql_condition == '"addr_l" IS NULL OR "addr_r" IS NULL'
+        sd_st = compile_settings_dict({"link_type": "dedupe_only", "comparisons": [stripped.model_dump()], "blocking_rules": ["l.unique_id < r.unique_id"]})
+        assert len(create_splink_linker(ephemeral_duckdb_con, "jac_emp", sd_st).inference.predict().as_duckdbpyrelation().fetchall()) == 3
