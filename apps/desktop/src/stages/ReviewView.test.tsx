@@ -937,4 +937,54 @@ describe('ReviewView cross-source colon UIDs and 2-round stabilization gate', ()
     const convBtn = await screen.findByTestId('apply-model-convergence-btn');
     expect(convBtn).toBeInstanceOf(HTMLButtonElement);
   });
+
+  it('measures cumulative threshold_weight_drift from applied pool-base model and preserves >30 threshold on apply (#19-UI, #36)', async () => {
+    const clusterBodies: Array<{ threshold_match_weight: number }> = [];
+    server.use(
+      http.get('*/api/v1/review/rounds', () =>
+        HttpResponse.json([
+          {
+            id: 'r_cum',
+            round_number: 2,
+            label_set_id: 'set_1',
+            status: 'completed',
+            current_index: 2,
+            record_ids: ['default:1:default:2'],
+            model_in_version: 'v2',
+            model_out_version: 'v3',
+            pool_pair_flips: 10,
+            pool_flip_rate: 0.02,
+          },
+        ]),
+      ),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.95, labels_count: 4 })),
+      http.get('*/api/v1/training/models', () =>
+        HttpResponse.json({
+          rows: [
+            { version: 'v1', applied: true, threshold_weight: 1.5, metrics: { f1: 0.82 } },
+            { version: 'v2', parent_version: 'v1', applied: false, threshold_weight: 3.4, metrics: { f1: 0.90 } },
+            { version: 'v3', parent_version: 'v2', applied: false, threshold_weight: 5.0, metrics: { f1: 0.95 } },
+          ],
+        }),
+      ),
+      http.get('*/api/v1/review/tool-ticket', () => HttpResponse.json({ ticket_id: 'tkt_cum', nonce: 'abc', url: '/api/v1/review/tool/tkt_cum', expires_in_s: 60 })),
+      http.post('*/api/v1/training/models/v3/apply', () => HttpResponse.json({ status: 'ok', threshold_weight: 35.4 })),
+      http.post('*/api/v1/predict', () => HttpResponse.json({ job_id: 'job_p_cum' })),
+      http.post('*/api/v1/predict/cluster', async ({ request }) => {
+        clusterBodies.push((await request.json()) as { threshold_match_weight: number });
+        return HttpResponse.json({ job_id: 'job_c_cum' });
+      }),
+      http.get('*/api/v1/jobs/:id', () => HttpResponse.json({ status: 'done' })),
+    );
+
+    renderWithProviders(<ReviewView />);
+    expect(await screen.findByText('Notice: Threshold Drift > 3.0 Points')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('+3.5')).toBeInstanceOf(HTMLElement);
+
+    fireEvent.click(screen.getByTestId('apply-model-btn'));
+    await waitFor(() => {
+      expect(clusterBodies).toContainEqual(expect.objectContaining({ threshold_match_weight: 35.4 }));
+      expect(useUIStore.getState().projectMetadata?.decisionThreshold).toBe(35.4);
+    });
+  });
 });

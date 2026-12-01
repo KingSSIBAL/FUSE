@@ -475,7 +475,7 @@ export function RoundSummaryCard({
   summary, onRetrain, isRetraining = false, isStartingNext = false, isApplying = false, isAlreadyApplied = false, hasFreshClusters = false,
   isHoldout = false, roundId, onImportAnnotations, onNextRound, onApplyModel, onViewClusters, onFinishReview,
 }: {
-  summary: { roundNumber: number; modelVersion: string; labelsAdded: number; totalLabels: number; poolPairFlips: number; poolFlipRate: number | null; prevPoolFlipRate?: number | null | undefined; thresholdWeightDrift: number; currentF1: number; f1Ci95?: number | null | undefined; nPerBand?: number | undefined; deltaF1?: number | undefined; isRetrained?: boolean | undefined };
+  summary: { roundNumber: number; modelVersion: string; labelsAdded: number; totalLabels: number; poolPairFlips: number; poolFlipRate: number | null; prevPoolFlipRate?: number | null | undefined; thresholdWeightDrift: number; currentF1: number; f1Ci95?: number | null | undefined; ci95?: { lower: number; upper: number } | null | undefined; nPerBand?: number | undefined; deltaF1?: number | undefined; isRetrained?: boolean | undefined };
   onRetrain?: (() => void) | undefined; isRetraining?: boolean | undefined; isStartingNext?: boolean | undefined; isApplying?: boolean | undefined; isAlreadyApplied?: boolean | undefined; hasFreshClusters?: boolean | undefined;
   isHoldout?: boolean | undefined; roundId?: string | null | undefined; onImportAnnotations?: (() => void) | undefined;
   onNextRound: () => void; onApplyModel: () => void; onViewClusters?: (() => void) | undefined; onFinishReview: () => void;
@@ -483,7 +483,8 @@ export function RoundSummaryCard({
   const r = summary.poolFlipRate, okR = !isHoldout && r != null && Number.isFinite(r), isStab = !isHoldout && summary.isRetrained !== false && isLowFlipRate(r) && isLowFlipRate(summary.prevPoolFlipRate);
   const d = summary.thresholdWeightDrift, okD = !isHoldout && Number.isFinite(d), highDrift = okD && Math.abs(d) > 3.0;
   const f1Txt = Number.isFinite(summary.currentF1) && summary.currentF1 >= 0 ? summary.currentF1.toFixed(3) : '—';
-  const ciSub = isHoldout && typeof summary.f1Ci95 === 'number' && Number.isFinite(summary.f1Ci95) && f1Txt !== '—' ? `±${summary.f1Ci95.toFixed(3)} (95% CI)` : undefined;
+  const hw = summary.f1Ci95, hasCi = isHoldout && typeof hw === 'number' && Number.isFinite(hw) && f1Txt !== '—';
+  const ciSub = !hasCi || hw == null ? undefined : (summary.currentF1 - hw < 0 || summary.currentF1 + hw > 1 ? `[${Math.max(0, summary.ci95 ? summary.ci95.lower : summary.currentF1 - hw).toFixed(3)}, ${Math.min(1, summary.ci95 ? summary.ci95.upper : summary.currentF1 + hw).toFixed(3)}] (95% CI)` : `±${hw.toFixed(3)} (95% CI)`);
   const bandN = typeof summary.nPerBand === 'number' && summary.nPerBand > 0 ? summary.nPerBand : 250;
   const df1 = !isHoldout && typeof summary.deltaF1 === 'number' && Number.isFinite(summary.deltaF1) ? summary.deltaF1 : undefined;
   const flipsTxt = isHoldout || summary.isRetrained === false || !Number.isFinite(summary.poolPairFlips) ? '—' : summary.poolPairFlips.toLocaleString('en-US');

@@ -124,23 +124,23 @@ export function TrainingOptionsPanel({
                 label="Record Sample Proportion"
                 aria-label="Record sample proportion"
                 placeholder="Auto (500k cap)"
-                min={0.01}
+                min={0.0001}
                 max={1}
                 step={0.05}
-                decimalScale={2}
+                decimalScale={4}
                 disabled={disabled}
                 value={value.recordSampleProportion ?? ''}
-                onChange={(v) => onChange({ ...value, recordSampleProportion: parseOptionalNumber(v, 0.01, 1) })}
+                onChange={(v) => onChange({ ...value, recordSampleProportion: parseOptionalNumber(v, 0.0001, 1) })}
               />
               <NumberInput
                 size="xs"
-                label="Max Pairs per EM Session"
+                label={value.kind === 'u' ? 'Max Random Pairs (U)' : value.kind === 'prior' ? 'Max Pairs (Unused in Prior)' : 'Max Pairs per EM Session'}
                 aria-label="Max pairs per EM session"
-                placeholder="Auto (1M if >500k)"
+                placeholder={value.kind === 'u' ? 'Auto (5M cap)' : value.kind === 'prior' ? 'Unused in Prior mode' : 'Auto (1M if >500k)'}
                 min={1000}
                 step={50000}
                 allowDecimal={false}
-                disabled={disabled}
+                disabled={disabled || value.kind === 'prior'}
                 value={value.maxPairs ?? ''}
                 onChange={(v) => {
                   const parsed = parseOptionalNumber(v, 1000);
@@ -152,13 +152,13 @@ export function TrainingOptionsPanel({
                 label="EM Convergence Tolerance"
                 aria-label="EM convergence tolerance"
                 placeholder="Auto (1e-4)"
-                min={0.000001}
+                min={1e-8}
                 max={0.1}
                 step={0.0001}
-                decimalScale={6}
+                decimalScale={8}
                 disabled={disabled}
                 value={value.emConvergence ?? ''}
-                onChange={(v) => onChange({ ...value, emConvergence: parseOptionalNumber(v, 0.000001, 0.1) })}
+                onChange={(v) => onChange({ ...value, emConvergence: parseOptionalNumber(v, 1e-8, 0.1) })}
               />
             </SimpleGrid>
 

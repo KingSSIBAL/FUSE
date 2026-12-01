@@ -702,3 +702,65 @@ describe('AccuracyDashboard DSH-04 Error Analysis tab, DSH-07 Report Export & Cl
     expect(await axe(container)).toHaveNoViolations();
   });
 });
+
+describe('ClusterExplorer & AccuracyDashboard math and parity fixes (#18-UI, #20, #37)', () => {
+  beforeEach(resetDashboardEnv);
+
+  it('trusts backend is_oversized_hairball boolean, reads density_summary.mean_density, and shows bounded CI & auto HT badges', async () => {
+    const user = userEvent.setup();
+    setProject('proj_parity', 2);
+    server.use(
+      getListClustersApiV1OutputsClustersGetMockHandler(() => [
+        buildClusterItem({ cluster_id: 'CL_EDGE_HB', size: 105, density: 0.99, is_oversized_hairball: true }),
+        buildClusterItem({ cluster_id: 'CL_CUSTOM_OK', size: 620, density: 0.5, is_oversized_hairball: false }),
+      ]),
+      getGetDashboardKpisApiV1DashboardKpisGetMockHandler(() =>
+        buildDashboardMetricsResponse({
+          f1: 0.96,
+          f1_ci95: 0.085,
+          ci_95: { lower: 0.875, upper: 1.0, half_width: 0.085 },
+          evaluation_source: 'holdout',
+          labels_count: 200,
+        }),
+      ),
+      getGetDashboardCurvesApiV1DashboardCurvesGetMockHandler(() =>
+        buildDashboardCurvesResponse({
+          precision_recall: [{ x: 0.8, y: 0.95, threshold: 1.0 }],
+          roc: [{ x: 0.05, y: 0.8, threshold: 1.0 }],
+        }),
+      ),
+      getGetChartSpecApiV1ChartsKindGetMockHandler(() =>
+        buildChartResponse({ spec: { mark: 'bar', data: { values: [{ splink_score_bin_low: -4, splink_score_bin_high: -2, count_rows: 10 }] }, encoding: { x: { field: 'splink_score_bin_low', type: 'quantitative' }, y: { field: 'count_rows', type: 'quantitative' } } } }),
+      ),
+      getListModelsApiV1TrainingModelsGetMockHandler(() =>
+        buildPagedModelsResponse([
+          buildModelVersionSummary({ version: 'v1', applied: true, threshold_weight: 2.4 }),
+          buildModelVersionSummary({ version: 'v2', applied: false, threshold_weight: -1.5 }),
+        ]),
+      ),
+    );
+
+    const explorer = renderWithProviders(
+      <ClusterExplorer
+        clusterMetrics={{
+          total_clusters: 1000,
+          singletons: 900,
+          density_summary: { mean_density: 0.967, min_density: 0.5, max_density: 1.0 },
+        }}
+      />,
+    );
+    expect(await screen.findByText('0.967')).toBeInstanceOf(HTMLElement);
+    expect(await screen.findByText('CL_EDGE_HB')).toBeInstanceOf(HTMLElement);
+    expect(screen.getAllByTestId('hairball-warning-badge')).toHaveLength(1);
+    explorer.unmount();
+
+    renderWithProviders(<AccuracyDashboard />);
+    expect(await screen.findByTestId('ht-unbiased-badge')).toBeInstanceOf(HTMLElement);
+    expect((await screen.findByTestId('ht-f1-ci95')).textContent).toBe('[0.875, 1.000] (95% CI)');
+    expect(await screen.findByText('Current Threshold: -1.5')).toBeInstanceOf(HTMLElement);
+
+    await user.click(screen.getByRole('tab', { name: 'PR & ROC Curves' }));
+    expect((await screen.findByTestId('pr-curve-panel')).textContent).toContain('HT Weighted');
+    expect(screen.getByTestId('roc-curve-panel').textContent).toContain('HT Weighted');
+  });
+});
