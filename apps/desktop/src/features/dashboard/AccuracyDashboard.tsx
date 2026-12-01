@@ -26,6 +26,11 @@ type EvalDatasetMode = 'auto' | 'holdout' | 'training';
 
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 const fmt = (ok: boolean, v: number | undefined): string => (ok ? formatProb(v) : '—');
+const normModelKey = (v: unknown): string => (typeof v === 'string' || typeof v === 'number' ? String(v).trim().replace(/^v?0*/i, '') || '0' : '');
+function formatF1Ci95(f1: number, hw: number, ci95: { lower: number; upper: number } | null): string {
+  if (f1 - hw < 0 || f1 + hw > 1) return `[${Math.max(0, ci95 ? ci95.lower : f1 - hw).toFixed(3)}, ${Math.min(1, ci95 ? ci95.upper : f1 + hw).toFixed(3)}] (95% CI)`;
+  return `±${formatProb(hw)} (95% CI)`;
+}
 
 function buildCurveSpec(points: Array<{ x: number; y: number; threshold?: number | null }>, xTitle: string, yTitle: string, color: string, clampXDomain = true): VisualizationSpec {
   return {
@@ -83,15 +88,18 @@ export function ScoreDistributionChart({ threshold, height = 240 }: { threshold?
     queryFn: async () => {
       if (!client) return null;
       try {
-        const res = await client.get<{ rows?: Array<{ applied?: boolean; threshold_weight?: number | null }> } | Array<{ applied?: boolean; threshold_weight?: number | null }>>('/api/v1/training/models');
-        const list = Array.isArray(res) ? res : (res?.rows ?? []), tw = (list.find((m) => m.applied) ?? list[0])?.threshold_weight;
+        const res = await client.get<{ rows?: Array<{ version?: string | number | null; applied?: boolean; threshold_weight?: number | null }> } | Array<{ version?: string | number | null; applied?: boolean; threshold_weight?: number | null }>>('/api/v1/training/models');
+        const list = Array.isArray(res) ? res : (res?.rows ?? []);
+        const target = (modelKey ? list.find((m) => normModelKey(m.version) === normModelKey(modelKey)) : undefined) ?? list.find((m) => m.applied) ?? list[0];
+        const tw = target?.threshold_weight;
         return typeof tw === 'number' && Number.isFinite(tw) ? tw : null;
       } catch { return null; }
     },
     enabled: Boolean(client) && threshold === undefined && storedThreshold === undefined, retry: false,
   });
 
-  const eff = threshold ?? storedThreshold ?? modelThreshold ?? 2.4;
+  const rawEff = threshold ?? storedThreshold ?? modelThreshold;
+  const eff = typeof rawEff === 'number' && Number.isFinite(rawEff) ? rawEff : undefined;
   const histogramSpec = useMemo(
     () => (chartRes?.spec && hasVegaSpecData(chartRes.spec) ? enhanceHistogramSpec(chartRes.spec, eff) : null),
     [chartRes?.spec, eff],
@@ -112,11 +120,13 @@ export function ScoreDistributionChart({ threshold, height = 240 }: { threshold?
 }
 
 export function AccuracyCurvesViewer({
-  evalMode = 'auto', height = 240,
+  evalMode = 'auto', isHtWeighted = false, height = 240,
 }: {
   evalMode?: EvalDatasetMode | undefined;
+  isHtWeighted?: boolean | undefined;
   height?: number | undefined;
 }): React.JSX.Element {
+  const showHt = isHtWeighted || evalMode === 'holdout';
   const { client } = useEngine(), selectedProject = useUIStore((s) => s.selectedProject);
   const activeVer = useUIStore((s) => s.projectMetadata?.activeModelVersion);
   const modelKey = activeVer != null ? String(activeVer) : undefined;
@@ -155,16 +165,16 @@ export function AccuracyCurvesViewer({
   return (
     <SimpleGrid cols={{ base: 1, md: curvesBundle?.threshold ? 3 : 2 }} spacing="sm" data-testid="pr-roc-curves-grid">
       <div className="space-y-1" data-testid="pr-curve-panel">
-        <div className="flex items-center justify-between text-xs px-1"><span className="text-muted-foreground font-semibold">Precision-Recall Curve</span>{evalMode === 'holdout' && <span className="font-mono text-primary">HT Weighted</span>}</div>
+        <div className="flex items-center justify-between text-xs px-1"><span className="text-muted-foreground font-semibold">Precision-Recall Curve</span>{showHt && <span className="font-mono text-primary">HT Weighted</span>}</div>
         <VegaChart spec={curvesBundle?.pr ?? null} isLoading={isFetching} height={height} className="w-full" />
       </div>
       <div className="space-y-1" data-testid="roc-curve-panel">
-        <div className="flex items-center justify-between text-xs px-1"><span className="text-muted-foreground font-semibold">ROC Curve</span>{evalMode === 'holdout' && <span className="font-mono text-primary">HT Weighted</span>}</div>
+        <div className="flex items-center justify-between text-xs px-1"><span className="text-muted-foreground font-semibold">ROC Curve</span>{showHt && <span className="font-mono text-primary">HT Weighted</span>}</div>
         <VegaChart spec={curvesBundle?.roc ?? null} isLoading={isFetching} height={height} className="w-full" />
       </div>
       {curvesBundle?.threshold && (
         <div className="space-y-1" data-testid="threshold-curve-panel">
-          <div className="flex items-center justify-between text-xs px-1"><span className="text-muted-foreground font-semibold">Threshold Selection (F1 vs Weight)</span>{evalMode === 'holdout' && <span className="font-mono text-primary">HT Weighted</span>}</div>
+          <div className="flex items-center justify-between text-xs px-1"><span className="text-muted-foreground font-semibold">Threshold Selection (F1 vs Weight)</span>{showHt && <span className="font-mono text-primary">HT Weighted</span>}</div>
           <VegaChart spec={curvesBundle.threshold} isLoading={isFetching} height={height} className="w-full" />
         </div>
       )}
@@ -214,6 +224,8 @@ function useAccuracyKPIs(client: ApiClient | null, evalMode: EvalDatasetMode) {
     return {
       pairwisePrecision: num(res.precision), pairwiseRecall: num(res.recall), pairwiseF1: num(res.f1), pairwiseF05: num(res.f0_5), pairwiseF2: num(res.f2),
       f1Ci95: typeof res.f1_ci95 === 'number' && Number.isFinite(res.f1_ci95) ? res.f1_ci95 : null,
+      ci95: res.ci_95 && typeof res.ci_95.lower === 'number' && typeof res.ci_95.upper === 'number' ? { lower: res.ci_95.lower, upper: res.ci_95.upper } : null,
+      evaluationSource: typeof res.evaluation_source === 'string' ? res.evaluation_source : null,
       mcc: num(res.mcc), prAuc: num(res.pr_auc), b3Precision: num(res.b3_precision), b3Recall: num(res.b3_recall), b3F1: num(res.b3_f1),
       totalClusters: num(res.clusters_count), totalSingletons: num(dist['1']), labelsCount: num(res.labels_count),
       truthCol: typeof res.truth_col === 'string' ? res.truth_col : '', sourceName: typeof res.source_name === 'string' ? res.source_name : 'default',
@@ -482,6 +494,7 @@ export function AccuracyDashboard({
   const queueSource = useReviewStore((s) => s.queueSource);
   const revPair = queueSource !== 'holdout' && candidatePairs.length > 0 ? (candidatePairs[activePairIndex] ?? candidatePairs[0]) : null;
   const pair = propPair ?? (revPair ? { uid_l: revPair.uid_l, uid_r: revPair.uid_r, src_l: revPair.src_l, src_r: revPair.src_r, matchWeight: revPair.matchWeight } : null);
+  const isHtWeighted = evalMode === 'holdout' || metrics?.evaluationSource === 'holdout';
   const hasEval = Boolean(metrics && (metrics.labelsCount > 0 || (evalMode !== 'holdout' && Boolean(metrics.truthCol))));
   const isPairwiseOnly = evalMode !== 'auto' || (hasEval && !metrics?.truthCol && !(metrics && metrics.b3F1 > 0));
   const hasB3 = hasEval && !isPairwiseOnly;
@@ -502,7 +515,7 @@ export function AccuracyDashboard({
                 <Button size="compact-xs" color="grape" variant={evalMode === 'holdout' ? 'light' : 'subtle'} aria-pressed={evalMode === 'holdout'} data-testid="eval-mode-holdout-btn" onClick={() => { setEvalMode('holdout'); setChartTab('curves'); }}>Holdout Evaluation (Horvitz-Thompson unbiased)</Button>
                 <Button size="compact-xs" variant={evalMode === 'training' ? 'light' : 'subtle'} aria-pressed={evalMode === 'training'} data-testid="eval-mode-training-btn" onClick={() => setEvalMode('training')}>Training Pairs</Button>
               </Group>
-              {evalMode === 'holdout' && <Badge size="xs" color="grape" variant="light" data-testid="ht-unbiased-badge">Horvitz-Thompson Weighted</Badge>}
+              {isHtWeighted && <Badge size="xs" color="grape" variant="light" data-testid="ht-unbiased-badge">Horvitz-Thompson Weighted</Badge>}
             </Group>
             <Group gap="xs" wrap="wrap">
               <NativeSelect size="xs" aria-label="Evaluation report format" data-testid="eval-report-format-select" data={[{ value: 'html', label: 'HTML (.html)' }, { value: 'md', label: 'Markdown (.md)' }]} value={reportFormat} onChange={(e) => setReportFormat(e.currentTarget.value === 'md' ? 'md' : 'html')} />
@@ -525,7 +538,7 @@ export function AccuracyDashboard({
       <SimpleGrid cols={{ base: 2, lg: 4 }} spacing="sm" role="region" aria-label="Accuracy KPIs">
         <Paper withBorder p="sm" aria-label={`Pairwise F${fBeta} score: ${fmt(hasEval, activeF)}`}>
           <Group justify="space-between"><Text size="xs" c="dimmed" fw={600} tt="uppercase">Pairwise F{fBeta} Score</Text><Group gap={2} role="group" aria-label="F-beta weight selector">{(['0.5', '1', '2'] as const).map((b) => <Button key={b} size="compact-xs" variant={fBeta === b ? 'light' : 'subtle'} aria-pressed={fBeta === b} onClick={() => setFBeta(b)}>F{b}</Button>)}</Group></Group>
-          <Group gap="xs" align="baseline"><Text size="xl" fw={700} ff="monospace" className="tabular-nums">{fmt(hasEval, activeF)}</Text>{hasEval && fBeta === '1' && metrics?.f1Ci95 != null && <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums" data-testid="ht-f1-ci95">±{formatProb(metrics.f1Ci95)} (95% CI)</Text>}</Group>
+          <Group gap="xs" align="baseline"><Text size="xl" fw={700} ff="monospace" className="tabular-nums">{fmt(hasEval, activeF)}</Text>{hasEval && fBeta === '1' && metrics?.f1Ci95 != null && <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums" data-testid="ht-f1-ci95">{formatF1Ci95(activeF, metrics.f1Ci95, metrics.ci95)}</Text>}</Group>
           <Group justify="space-between"><Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">P: {fmt(hasEval, metrics?.pairwisePrecision)}</Text><Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">R: {fmt(hasEval, metrics?.pairwiseRecall)}</Text></Group>
         </Paper>
         <Paper withBorder p="sm" aria-label={`Extended B-Cubed F1: ${fmt(hasB3, metrics?.b3F1)}`}>
@@ -552,7 +565,7 @@ export function AccuracyDashboard({
             <Text size="xs" c="dimmed"><GlossaryTerm term="match_weight">Match weight</GlossaryTerm> evaluation</Text>
           </Group>
           <Tabs.Panel value="distribution"><ScoreDistributionChart threshold={decisionThreshold ?? storedThreshold} height={250} /></Tabs.Panel>
-          <Tabs.Panel value="curves"><AccuracyCurvesViewer evalMode={evalMode} height={250} /></Tabs.Panel>
+          <Tabs.Panel value="curves"><AccuracyCurvesViewer evalMode={evalMode} isHtWeighted={isHtWeighted} height={250} /></Tabs.Panel>
           <Tabs.Panel value="waterfall"><WaterfallChartViewer height={250} {...(pair ? { uid_l: pair.uid_l, uid_r: pair.uid_r, ...(pair.src_l ? { src_l: pair.src_l } : {}), ...(pair.src_r ? { src_r: pair.src_r } : {}), ...(pair.matchWeight !== undefined ? { finalWeight: pair.matchWeight } : {}) } : {})} /></Tabs.Panel>
           <Tabs.Panel value="errors" pt="xs"><ModelDiffAndErrorsPanel defaultEvalMode={evalMode} /></Tabs.Panel>
         </Tabs>

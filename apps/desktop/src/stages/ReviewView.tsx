@@ -19,8 +19,8 @@ import type { ValidatedLabelEntry } from '@/features/review/labelValidator';
 import { AccuracyDashboard, PairwiseLabelImportModal, WaterfallChartViewer } from '@/features/dashboard/AccuracyDashboard';
 
 type ReviewRoundItem = ReviewRoundSchema & { round_number?: number | undefined; current_f1?: number | undefined };
-interface ActiveRoundData { id: string; round_number?: number | undefined; is_holdout?: boolean | undefined; n_per_band?: number | undefined; f1_ci95?: number | null | undefined; status?: string | undefined; current_index?: number | undefined; labeled_count?: number | null | undefined; model_in_version?: string | null | undefined; model_out_version?: string | null | undefined; pool_pair_flips?: number | null | undefined; pool_flip_rate?: number | null | undefined; current_f1?: number | undefined; delta_f1?: number | undefined; threshold_weight_drift?: number | undefined; }
-interface ModelSummaryItem { version?: string | number | undefined; parent_version?: string | null | undefined; threshold_weight?: number | null | undefined; metrics?: Record<string, unknown> | null | undefined; metrics_json?: Record<string, unknown> | null | undefined; f1?: number | null | undefined; }
+interface ActiveRoundData { id: string; round_number?: number | undefined; is_holdout?: boolean | undefined; n_per_band?: number | undefined; f1_ci95?: number | null | undefined; ci_95?: { lower: number; upper: number } | null | undefined; status?: string | undefined; current_index?: number | undefined; labeled_count?: number | null | undefined; model_in_version?: string | null | undefined; model_out_version?: string | null | undefined; pool_pair_flips?: number | null | undefined; pool_flip_rate?: number | null | undefined; current_f1?: number | undefined; delta_f1?: number | undefined; threshold_weight_drift?: number | undefined; }
+interface ModelSummaryItem { version?: string | number | undefined; parent_version?: string | null | undefined; applied?: boolean | null | undefined; threshold_weight?: number | null | undefined; metrics?: Record<string, unknown> | null | undefined; metrics_json?: Record<string, unknown> | null | undefined; f1?: number | null | undefined; }
 type ModelsPayload = ModelSummaryItem[] | { rows?: ModelSummaryItem[] | undefined; items?: ModelSummaryItem[] | undefined };
 const toId = (v: unknown): string => (typeof v === 'string' || typeof v === 'number' ? String(v) : '');
 const normalizeModelVer = (raw: string | number): string => { const s = String(raw).trim(), m = /^v?0*(\d+)$/i.exec(s); return m?.[1] ?? s.replace(/^v/i, '').toLowerCase(); };
@@ -141,7 +141,7 @@ function useReviewRoundLoader(client: ApiClient | null, resumedIdxRef: React.Mut
         setActiveRoundData((prev) => ({
           id: active.id, is_holdout: activeHoldout, ...(nPerBand !== undefined ? { n_per_band: nPerBand } : {}), round_number: typeof active.round_number === 'number' ? active.round_number : rounds.filter((r) => (r.started_at ?? '') <= (active.started_at ?? '')).length, status: active.status, current_index: active.current_index, labeled_count: rawLabeled,
           model_in_version: modelInVer, model_out_version: modelOutVer, pool_pair_flips: active.pool_pair_flips ?? null, pool_flip_rate: active.pool_flip_rate ?? null,
-          current_f1: typeof active.current_f1 === 'number' ? active.current_f1 : (prev && prev.id === active.id && (prev.current_f1 ?? -1) > 0 ? prev.current_f1 : -1), f1_ci95: prev && prev.id === active.id ? prev.f1_ci95 : null, threshold_weight_drift: 0,
+          current_f1: typeof active.current_f1 === 'number' ? active.current_f1 : (prev && prev.id === active.id && (prev.current_f1 ?? -1) > 0 ? prev.current_f1 : -1), f1_ci95: prev && prev.id === active.id ? prev.f1_ci95 : null, ci_95: prev && prev.id === active.id ? prev.ci_95 : null, threshold_weight_drift: 0,
         }));
         const kParams = activeHoldout ? { ...(targetModelVer ? { model_version: targetModelVer } : {}), evaluation_mode: 'holdout', holdout_round_id: active.id } : (targetModelVer ? { model_version: targetModelVer } : undefined);
         const kKey = activeHoldout ? ([...queryKeys.dashboard.kpis(targetModelVer), currentProjectId, 'holdout', active.id] as const) : ([...queryKeys.dashboard.kpis(targetModelVer), currentProjectId] as const);
@@ -151,8 +151,8 @@ function useReviewRoundLoader(client: ApiClient | null, resumedIdxRef: React.Mut
           if (isStale() || !k) return;
           if ('truth_col' in k) setTruthCol(typeof k.truth_col === 'string' && k.truth_col ? k.truth_col : null);
           if (typeof k.f1 === 'number' && Number.isFinite(k.f1)) {
-            const kF1 = k.f1, kCi = typeof k.f1_ci95 === 'number' && Number.isFinite(k.f1_ci95) ? k.f1_ci95 : null;
-            setActiveRoundData((p) => (p && p.id === active.id && (kF1 > 0 || (p.current_f1 ?? -1) < 0) ? { ...p, current_f1: kF1, f1_ci95: kCi } : p));
+            const kF1 = k.f1, kCi = typeof k.f1_ci95 === 'number' && Number.isFinite(k.f1_ci95) ? k.f1_ci95 : null, kCi95 = k.ci_95 && typeof k.ci_95.lower === 'number' && typeof k.ci_95.upper === 'number' ? { lower: k.ci_95.lower, upper: k.ci_95.upper } : null;
+            setActiveRoundData((p) => (p && p.id === active.id && (kF1 > 0 || (p.current_f1 ?? -1) < 0) ? { ...p, current_f1: kF1, f1_ci95: kCi, ci_95: kCi95 } : p));
           }
         });
         if (modelOutVer && !activeHoldout) {
@@ -164,8 +164,9 @@ function useReviewRoundLoader(client: ApiClient | null, resumedIdxRef: React.Mut
               const outM = list.find((m) => m.version != null && normalizeModelVer(m.version) === normalizeModelVer(modelOutVer));
               const effInVer = modelInVer ?? (typeof outM?.parent_version === 'string' && outM.parent_version ? outM.parent_version : null);
               const inM = effInVer ? list.find((m) => m.version != null && normalizeModelVer(m.version) === normalizeModelVer(effInVer)) : undefined;
-              const drift = typeof outM?.threshold_weight === 'number' && Number.isFinite(outM.threshold_weight) && typeof inM?.threshold_weight === 'number' && Number.isFinite(inM.threshold_weight)
-                ? outM.threshold_weight - inM.threshold_weight : undefined;
+              const appliedM = list.find((m) => Boolean(m.applied) && m.version != null && normalizeModelVer(m.version) !== normalizeModelVer(modelOutVer));
+              const baseTw = (typeof appliedM?.threshold_weight === 'number' && Number.isFinite(appliedM.threshold_weight) ? appliedM.threshold_weight : undefined) ?? (typeof inM?.threshold_weight === 'number' && Number.isFinite(inM.threshold_weight) ? inM.threshold_weight : undefined);
+              const drift = typeof outM?.threshold_weight === 'number' && Number.isFinite(outM.threshold_weight) && baseTw !== undefined ? outM.threshold_weight - baseTw : undefined;
               let outF1 = extractModelF1(outM);
               const rawBaseF1 = (outM?.metrics ?? outM?.metrics_json)?.['baseline_f1'];
               const inF1 = (typeof rawBaseF1 === 'number' && Number.isFinite(rawBaseF1) ? rawBaseF1 : undefined) ?? extractModelF1(inM);
@@ -439,7 +440,7 @@ export function ReviewView(): React.JSX.Element {
       const res = client ? await client.post<{ threshold_weight?: number | null }>(`/api/v1/training/models/v${ver}/apply`) : null;
       if (isStale()) return;
       const rawTw = res?.threshold_weight ?? useUIStore.getState().projectMetadata?.decisionThreshold;
-      const cleanTw = typeof rawTw === 'number' && Number.isFinite(rawTw) ? Math.max(-10, Math.min(30, Number(rawTw.toFixed(1)))) : undefined;
+      const cleanTw = typeof rawTw === 'number' && Number.isFinite(rawTw) ? (Math.max(-60, Math.min(60, Number(rawTw.toFixed(1)))) || 0) : undefined;
       useUIStore.getState().updateProjectMetadata({ activeModelVersion: Number(ver) || 1, isModelApplied: true, ...(cleanTw !== undefined ? { decisionThreshold: cleanTw } : {}) });
       markDownstreamStale('review', `Model v${ver} applied from clerical review`);
       if (client) {
@@ -521,7 +522,7 @@ export function ReviewView(): React.JSX.Element {
   );
   const summaryLabels = Math.max(labelledCount, activeRoundData?.labeled_count ?? 0);
   const summaryEl = (onNext: () => void) => (
-    <RoundSummaryCard summary={{ roundNumber: activeRoundData?.round_number ?? 1, modelVersion: cleanVer, labelsAdded: summaryLabels, totalLabels: summaryLabels, poolPairFlips: activeRoundData?.pool_pair_flips ?? 0, poolFlipRate: activeRoundData?.pool_flip_rate ?? null, prevPoolFlipRate: prevCompletedFlipRate, thresholdWeightDrift: activeRoundData?.threshold_weight_drift ?? 0, currentF1: activeRoundData?.current_f1 ?? -1, f1Ci95: activeRoundData?.f1_ci95 ?? null, ...(activeRoundData?.n_per_band !== undefined ? { nPerBand: activeRoundData.n_per_band } : {}), isRetrained: Boolean(activeRoundData?.model_out_version), ...(activeRoundData?.delta_f1 !== undefined ? { deltaF1: activeRoundData.delta_f1 } : {}) }} isHoldout={isHoldout} roundId={targetRoundId} onImportAnnotations={openHoldoutImport} onRetrain={!isHoldout && targetRoundId ? () => retrain.mutate(targetRoundId) : undefined} isRetraining={retrain.isPending || retrain.isPolling || isRetrainJob} isStartingNext={isStartingRound} isApplying={isApplying} isAlreadyApplied={isOutApplied} hasFreshClusters={hasFreshClusters} onNextRound={onNext} onApplyModel={() => { void handleApplyModel(); }} onViewClusters={() => { setFocusMode(false); useUIStore.getState().setActiveStage('outputs', 'clusters'); }} onFinishReview={() => { setFocusMode(false); setDashDefaultMode(isHoldout ? 'holdout' : 'auto'); setActiveSubStep('review', 'dashboard'); }} />
+    <RoundSummaryCard summary={{ roundNumber: activeRoundData?.round_number ?? 1, modelVersion: cleanVer, labelsAdded: summaryLabels, totalLabels: summaryLabels, poolPairFlips: activeRoundData?.pool_pair_flips ?? 0, poolFlipRate: activeRoundData?.pool_flip_rate ?? null, prevPoolFlipRate: prevCompletedFlipRate, thresholdWeightDrift: activeRoundData?.threshold_weight_drift ?? 0, currentF1: activeRoundData?.current_f1 ?? -1, f1Ci95: activeRoundData?.f1_ci95 ?? null, ci95: activeRoundData?.ci_95 ?? null, ...(activeRoundData?.n_per_band !== undefined ? { nPerBand: activeRoundData.n_per_band } : {}), isRetrained: Boolean(activeRoundData?.model_out_version), ...(activeRoundData?.delta_f1 !== undefined ? { deltaF1: activeRoundData.delta_f1 } : {}) }} isHoldout={isHoldout} roundId={targetRoundId} onImportAnnotations={openHoldoutImport} onRetrain={!isHoldout && targetRoundId ? () => retrain.mutate(targetRoundId) : undefined} isRetraining={retrain.isPending || retrain.isPolling || isRetrainJob} isStartingNext={isStartingRound} isApplying={isApplying} isAlreadyApplied={isOutApplied} hasFreshClusters={hasFreshClusters} onNextRound={onNext} onApplyModel={() => { void handleApplyModel(); }} onViewClusters={() => { setFocusMode(false); useUIStore.getState().setActiveStage('outputs', 'clusters'); }} onFinishReview={() => { setFocusMode(false); setDashDefaultMode(isHoldout ? 'holdout' : 'auto'); setActiveSubStep('review', 'dashboard'); }} />
   );
   const isRoundComplete = Boolean(activeRoundData) && (isFinished || activeRoundData?.status === 'finished' || activeRoundData?.status === 'ready_to_retrain' || activeRoundData?.status === 'completed' || activeRoundData?.status === 'retrained');
   const handleColumnsDiscovered = useCallback((a: string[], v: string[]) => { setAllCols(a); setVisCols((p) => (p !== null ? p.filter((c) => a.includes(c)) : v)); }, []);

@@ -12,6 +12,7 @@ import { useJobStore, selectRunningCount, selectQueuedCount, selectFilteredJobs 
 import {
   useReviewStore,
   isHoldoutRound,
+  resolveRoundStabilization,
   generatePairKey,
   formatTicketRecordId,
   isSamePair,
@@ -918,5 +919,26 @@ describe('derivePairsFromRecordIds cross-source colon UID parsing', () => {
       { src_l: 'src_crm', uid_l: 'acct:9', src_r: 'norm_erp', uid_r: 'inv:42' },
       { src_l: 'SALES_A', uid_l: 'ord:1', src_r: 'sales_b', uid_r: 'ord:2' },
     ]);
+  });
+
+  it('filters resolveRoundStabilization to retrained rounds with measured flip rates (#7-UI)', () => {
+    const withUnretrainedGap = [
+      { id: 'r3', round_number: 3, status: 'completed', model_out_version: 'v3', pool_flip_rate: 0.003, started_at: '2026-01-03T00:00:00Z' },
+      { id: 'r2_unretrained', round_number: 2, status: 'completed', model_out_version: null, pool_flip_rate: null, started_at: '2026-01-02T00:00:00Z' },
+      { id: 'r1', round_number: 1, status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.004, started_at: '2026-01-01T00:00:00Z' },
+    ];
+    expect(resolveRoundStabilization(withUnretrainedGap, 'r3', 0.003)).toEqual({
+      prevPoolFlipRate: 0.004,
+      convergedFlipRate: 0.003,
+    });
+
+    const missingModelOut = [
+      { id: 'r2', round_number: 2, status: 'completed', model_out_version: null, pool_flip_rate: 0.0, started_at: '2026-01-02T00:00:00Z' },
+      { id: 'r1', round_number: 1, status: 'completed', model_out_version: null, pool_flip_rate: 0.0, started_at: '2026-01-01T00:00:00Z' },
+    ];
+    expect(resolveRoundStabilization(missingModelOut, 'r2', 0.0)).toEqual({
+      prevPoolFlipRate: null,
+      convergedFlipRate: null,
+    });
   });
 });
