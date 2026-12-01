@@ -1,0 +1,173 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ActionIcon, Badge, Button, Card, Group, NativeSelect, Progress, Stack, Table, Text, TextInput, Title } from '@mantine/core';
+import { Activity, AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, ChevronDown, ChevronRight, Search } from 'lucide-react';
+import { useEngine } from '@/context/EngineContext';
+import { ApiError, type ProfileResponseSchema } from '@/api/client';
+import { useUIStore } from '@/state/useUIStore';
+import { useJobProgressStore } from '@/state/useJobProgressStore';
+import { CompletenessChartCard, LazyColumnProfileChart, SampleRecordsCard } from '@/features/ingest/ExploratoryCharts';
+import { markDownstreamStale } from '@/lib/columnUtils';
+import { showToast } from '@/lib/toast';
+import {
+  asStr, mapRawColumn, PROFILE_HEADERS, SEMANTIC_TYPES, type ColumnProfileData, type SortField,
+} from './ingestTypes';
+
+export function ProfileView(): React.JSX.Element {
+  const { client } = useEngine();
+  const selectedProject = useUIStore((s) => s.selectedProject);
+  const doneAt = useJobProgressStore((s) => (s.status === 'done' ? s.lastUpdated : 0));
+  const [liveProfiles, setLiveProfiles] = useState<ColumnProfileData[]>([]);
+  const [profileInProgressMsg, setProfileInProgressMsg] = useState<string | null>(null);
+  const [isProfiling, setIsProfiling] = useState(false);
+  const [search, setSearch] = useState('');
+  const [samplePageIndex, setSamplePageIndex] = useState(0);
+  const [sortField, setSortField] = useState<SortField>('columnName');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const [sourcesState, setSourcesState] = useState<{ project: string | null; names: string[]; loaded: boolean }>(() => ({ project: selectedProject, names: [], loaded: false }));
+  const [selectedSource, setSelectedSource] = useState('');
+  const projectMatched = sourcesState.project === selectedProject;
+  const availableSources = projectMatched ? sourcesState.names : [];
+  const sourcesLoaded = projectMatched && sourcesState.loaded;
+  const activeSource = selectedSource && availableSources.includes(selectedSource) ? selectedSource : (availableSources[0] ?? '');
+
+  const prevProjectRef = useRef(selectedProject), projEpochRef = useRef(0), activeSourceRef = useRef(activeSource);
+  activeSourceRef.current = activeSource;
+  useEffect(() => {
+    if (prevProjectRef.current === selectedProject) return;
+    prevProjectRef.current = selectedProject; projEpochRef.current += 1;
+    setSourcesState({ project: selectedProject, names: [], loaded: false });
+    setSelectedSource(''); setLiveProfiles([]); setProfileInProgressMsg(null); setSamplePageIndex(0);
+  }, [selectedProject]);
+
+  useEffect(() => {
+    if (!client) return;
+    let a = true;
+    void client.get<{ sources?: Array<{ name: string }> }>('/api/v1/projects/config').then((cfg) => {
+      const names = (cfg?.sources ?? []).map((s) => s.name).filter(Boolean);
+      if (a) setSourcesState({ project: selectedProject, names, loaded: true });
+    }).catch(() => { if (a) setSourcesState((p) => ({ project: selectedProject, names: p.project === selectedProject ? p.names : [], loaded: true })); });
+    return () => { a = false; };
+  }, [client, doneAt, selectedProject]);
+
+  useEffect(() => {
+    if (!client || !activeSource) return;
+    let a = true;
+    void (async () => {
+      try {
+        const res = await client.get<ProfileResponseSchema>('/api/v1/profile', { source_name: activeSource });
+        if (!a || !res) return;
+        const resolved = asStr(res.source, activeSource);
+        const mapped = Array.isArray(res.columns) ? res.columns.map((c, i) => mapRawColumn(c as unknown as Record<string, unknown>, i, resolved)) : [];
+        setProfileInProgressMsg(null);
+        setLiveProfiles(mapped);
+        if (mapped.length > 0) useUIStore.getState().updateProjectMetadata({ isProfiled: true });
+      } catch (err: unknown) {
+        if (!a) return;
+        if (err instanceof ApiError && err.status === 404 && err.problem?.code === 'PROFILE_IN_PROGRESS') {
+          setLiveProfiles([]);
+          setProfileInProgressMsg(err.problem.detail || `Profiling for '${activeSource}' is currently in progress.`);
+        } else if ((err instanceof ApiError && err.status === 404) || (err instanceof Error && /404|not found|not profiled/i.test(err.message))) {
+          setProfileInProgressMsg(null);
+          setLiveProfiles([]);
+        } else {
+          setProfileInProgressMsg(null);
+          showToast.error(`Failed to load profile summary: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    })();
+    return () => { a = false; };
+  }, [client, activeSource, doneAt, selectedProject]);
+
+  const handleSemanticChange = async (col: string, next: string) => {
+    if (!activeSource) return;
+    const reqSource = activeSource, ep = projEpochRef.current, reqProj = useUIStore.getState().selectedProject;
+    const sameProj = () => ep === projEpochRef.current && useUIStore.getState().selectedProject === reqProj;
+    const sameSource = () => sameProj() && activeSourceRef.current === reqSource;
+    const prevType = liveProfiles.find((p) => p.columnName === col)?.semanticType;
+    setLiveProfiles((prev) => prev.map((p) => (p.columnName === col ? { ...p, semanticType: next } : p)));
+    if (!client) return;
+    try {
+      await client.put('/api/v1/profile/semantic-types', { source_name: reqSource, semantic_types: { [col]: next } });
+      if (!sameProj()) return;
+      markDownstreamStale('ingest', `Semantic type updated for ${col}`);
+      showToast.success(`Updated semantic type for "${col}" to ${next}.`);
+    } catch (err: unknown) {
+      if (sameSource()) setLiveProfiles((prev) => prev.map((p) => (p.columnName === col ? { ...p, semanticType: prevType } : p)));
+      if (sameProj()) showToast.error(`Failed to update semantic type: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const displayed = useMemo(() => (projectMatched ? liveProfiles : []), [projectMatched, liveProfiles]);
+  const sorted = useMemo(() => {
+    const q = search.toLowerCase(), dir = sortDir === 'asc' ? 1 : -1;
+    return displayed.filter((p) => p.columnName.toLowerCase().includes(q) || Boolean(p.semanticType?.toLowerCase().includes(q))).sort((a, b) => {
+      if (sortField === 'columnName') return a.columnName.localeCompare(b.columnName) * dir;
+      if (sortField === 'inferredType') return a.inferredType.localeCompare(b.inferredType) * dir;
+      if (sortField === 'semanticType') return (a.semanticType ?? 'unknown').localeCompare(b.semanticType ?? 'unknown') * dir;
+      return (sortField === 'completeness' ? (100 - a.nullPercentage) - (100 - b.nullPercentage) : a.distinctRatio - b.distinctRatio) * dir;
+    });
+  }, [displayed, search, sortField, sortDir]);
+
+  const displayedColumns = useMemo(() => displayed.map((p) => p.columnName), [displayed]);
+  const avgComp = displayed.reduce((acc, p) => acc + (100 - (Number.isFinite(p.nullPercentage) ? p.nullPercentage : 0)), 0) / (displayed.length || 1);
+  const sourceTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const handleSourceTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    const len = availableSources.length;
+    if (len === 0) return;
+    const nextIdx = e.key === 'ArrowRight' ? (idx + 1) % len : e.key === 'ArrowLeft' ? (idx - 1 + len) % len : e.key === 'Home' ? 0 : e.key === 'End' ? len - 1 : -1;
+    const nextSrc = nextIdx >= 0 ? availableSources[nextIdx] : undefined;
+    if (!nextSrc) return;
+    e.preventDefault();
+    setSelectedSource(nextSrc);
+    setSamplePageIndex(0);
+    sourceTabRefs.current[nextIdx]?.focus();
+  };
+
+  return (
+    <Stack gap="sm">
+      <Card withBorder padding="sm" radius="md">
+        <Group justify="space-between">
+          <Group gap="sm"><Activity className="w-5 h-5 text-primary" aria-hidden="true" /><div><Title order={2} fz={18} lh="28px" fw={600}>Column Quality Profile</Title><Text size="xs" c="dimmed">Completeness, format patterns, and value distributions across source columns</Text></div></Group>
+          <Group gap="md" className="text-right"><div><Text size="xs" c="dimmed" fw={600}>Columns profiled</Text><Text size="sm" fw={700} className="font-mono tabular-nums">{displayed.length}</Text></div><div><Text size="xs" c="dimmed" fw={600}>Avg completeness</Text><Text size="sm" fw={700} c="teal" className="font-mono tabular-nums">{avgComp.toFixed(1)}%</Text></div></Group>
+        </Group>
+      </Card>
+      {availableSources.length > 1 && <div className="flex flex-wrap items-center gap-2 p-2 rounded-lg bg-card border border-border"><span className="text-xs font-semibold text-muted-foreground px-1">Source:</span><div role="tablist" aria-label="Source dataset selector" className="flex flex-wrap items-center gap-1.5">{availableSources.map((src, idx) => <button key={src} ref={(el) => { sourceTabRefs.current[idx] = el; }} type="button" role="tab" aria-selected={activeSource === src} aria-controls="source-profile-tabpanel" id={`source-tab-${src}`} tabIndex={activeSource === src ? 0 : -1} onClick={() => { setSelectedSource(src); setSamplePageIndex(0); }} onKeyDown={(e) => handleSourceTabKeyDown(e, idx)} className={`px-3 py-1 min-h-[28px] min-w-[28px] rounded text-xs font-mono focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${activeSource === src ? 'bg-primary-tint border border-primary text-primary font-semibold' : 'bg-card border border-border text-muted-foreground'}`}>{src}</button>)}</div></div>}
+      <div id={availableSources.length > 1 ? 'source-profile-tabpanel' : undefined} role={availableSources.length > 1 ? 'tabpanel' : undefined} aria-labelledby={availableSources.length > 1 ? `source-tab-${activeSource}` : undefined} className="space-y-3">
+        <TextInput value={search} onChange={(e) => setSearch(e.currentTarget.value)} placeholder="Search column names or types..." aria-label="Search columns" leftSection={<Search className="w-4 h-4" />} size="xs" className="max-w-sm" />
+        {displayed.length > 0 && <CompletenessChartCard activeSource={activeSource} availableSources={availableSources} />}
+        {displayed.length > 0 ? (
+          <Card withBorder padding={0} radius="md" className="overflow-x-auto"><Table highlightOnHover verticalSpacing="xs">
+            <Table.Thead><Table.Tr><Table.Th className="w-8"><span className="sr-only">Expand row</span></Table.Th>{PROFILE_HEADERS.map((h) => (
+              <Table.Th key={h.field} aria-sort={sortField !== h.field ? 'none' : sortDir === 'asc' ? 'ascending' : 'descending'} className={h.right ? 'text-right' : ''}>
+                <button type="button" onClick={() => { if (sortField === h.field) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc')); else { setSortField(h.field); setSortDir(h.field === 'completeness' || h.field === 'distinctRatio' ? 'desc' : 'asc'); } }} className="inline-flex items-center gap-1 min-h-[28px] min-w-[28px] px-1 rounded text-xs font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"><span>{h.label}</span>{sortField !== h.field ? <ArrowUpDown className="w-3 h-3" /> : sortDir === 'asc' ? <ArrowUp className="w-3 h-3 text-primary" /> : <ArrowDown className="w-3 h-3 text-primary" />}</button>
+              </Table.Th>
+            ))}<Table.Th className="text-xs font-semibold">Top Value</Table.Th></Table.Tr></Table.Thead>
+            <Table.Tbody>{sorted.length > 0 ? sorted.map((p) => {
+              const key = `${p.sourceDataset}_${p.columnName}`, isExp = expanded.has(key), comp = Math.max(0, 100 - p.nullPercentage), top = p.topValues[0], sem = p.semanticType || 'unknown';
+              const opts = SEMANTIC_TYPES.includes(sem as (typeof SEMANTIC_TYPES)[number]) ? [...SEMANTIC_TYPES] : [sem, ...SEMANTIC_TYPES];
+              return (
+                <React.Fragment key={key}>
+                  <Table.Tr>
+                    <Table.Td><ActionIcon variant="subtle" size="sm" aria-expanded={isExp} aria-label={`Toggle details for ${p.columnName}`} onClick={() => setExpanded((prev) => { const n = new Set(prev); if (n.has(key)) n.delete(key); else n.add(key); return n; })}>{isExp ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}</ActionIcon></Table.Td>
+                    <Table.Td className="font-mono text-xs font-semibold">{p.columnName}</Table.Td><Table.Td><Badge variant="outline" size="xs">{p.inferredType}</Badge></Table.Td>
+                    <Table.Td><NativeSelect size="xs" aria-label={`Semantic type for ${p.columnName}`} value={sem} data={opts} onChange={(e) => void handleSemanticChange(p.columnName, e.currentTarget.value)} /></Table.Td>
+                    <Table.Td><Group gap="xs" wrap="nowrap"><Progress aria-label={`Completeness for ${p.columnName}: ${comp.toFixed(1)}%`} value={comp} size="sm" color={comp > 90 ? 'teal' : comp > 70 ? 'orange' : 'red'} className="flex-1 min-w-[70px]" /><span className="font-mono text-xs tabular-nums">{comp.toFixed(1)}%</span></Group></Table.Td>
+                    <Table.Td className="text-right font-mono text-xs tabular-nums">{p.distinctCount.toLocaleString()} ({(p.distinctRatio * 100).toFixed(1)}%)</Table.Td>
+                    <Table.Td className="font-mono text-xs truncate max-w-[180px]">{top ? `${top.value || '<empty>'} (${(p.totalCount > 0 ? (top.count / p.totalCount) * 100 : 0).toFixed(1)}%)` : '—'}</Table.Td>
+                  </Table.Tr>
+                  {isExp && <Table.Tr><Table.Td colSpan={7} className="bg-muted/30 text-xs font-mono"><Stack gap="xs"><Group gap="md" wrap="wrap"><span>Total: <strong>{p.totalCount.toLocaleString()}</strong></span><span>Nulls: <strong>{p.nullCount.toLocaleString()}</strong></span>{p.avgLength !== undefined && <span>Avg Len: <strong>{p.avgLength.toFixed(1)}</strong></span>}{(p.minValue !== undefined || p.maxValue !== undefined) && <span>Bounds: <strong>[{p.minValue ?? '—'}..{p.maxValue ?? '—'}]</strong></span>}{((p.patterns?.length ?? 0) > 0 || p.formatMaskPattern) && <span>Patterns: <strong>{p.patterns?.length ? p.patterns.join(', ') : p.formatMaskPattern}</strong></span>}{(p.placeholderCount ?? 0) > 0 && <span className="inline-flex items-center gap-1 text-stale"><AlertTriangle className="w-3.5 h-3.5" />Junk: {p.placeholderCount}</span>}{(p.mixedScriptCount ?? 0) > 0 && <span className="inline-flex items-center gap-1 text-stale"><AlertTriangle className="w-3.5 h-3.5" />Confusables: {p.mixedScriptCount}</span>}</Group><LazyColumnProfileChart sourceName={activeSource} columnName={p.columnName} /></Stack></Table.Td></Table.Tr>}
+                </React.Fragment>
+              );
+            }) : <Table.Tr><Table.Td colSpan={7} className="text-center text-xs text-muted-foreground py-6">No columns match filter</Table.Td></Table.Tr>}</Table.Tbody>
+          </Table></Card>
+        ) : sourcesLoaded && profileInProgressMsg ? (
+          <Card withBorder padding="xl" role="status" data-testid="profile-in-progress-state" className="text-center"><Activity className="w-5 h-5 mx-auto text-primary mb-2" /><Text size="sm" fw={600} mb={4}>Profiling in Progress</Text><Text size="xs" c="dimmed">{profileInProgressMsg}</Text></Card>
+        ) : sourcesLoaded ? (
+          <Card withBorder padding="xl" className="text-center"><Text size="xs" c="dimmed" mb="sm">No column profiles available. Ingest source tables to view column quality metrics.</Text><Button size="xs" data-testid="run-profile-btn" loading={isProfiling} disabled={!client || !activeSource || availableSources.length === 0} onClick={() => { if (!client || !activeSource) return; setIsProfiling(true); void client.post<{ job_id?: string }>('/api/v1/profile', { source_name: activeSource }).then((res) => { showToast.info('Column profiling started.'); if (res?.job_id) { useJobProgressStore.getState().updateProgress({ jobId: res.job_id, progress: 0, status: 'queued' }); } }).catch((err: unknown) => showToast.error(err instanceof Error ? err.message : String(err))).finally(() => setIsProfiling(false)); }}>Run Profile</Button></Card>
+        ) : null}
+        <SampleRecordsCard activeSource={activeSource} projectMatched={projectMatched} displayedColumns={displayedColumns} samplePageIndex={samplePageIndex} onPageChange={setSamplePageIndex} doneAt={doneAt} />
+      </div>
+    </Stack>
+  );
+}
