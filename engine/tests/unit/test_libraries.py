@@ -20,7 +20,7 @@ from fused_engine.libraries import SynonymStore, compile_synonym_replace_sql
 from fused_engine.sqlutil import register_sql_macros
 from fused_engine.storage.database import create_session_factory, create_sqlite_engine, init_db
 from fused_engine.storage.models import Synonym, _uuid7_str
-from fused_engine.storage.store import ProjectStore, register_nfkc_udf
+from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -29,7 +29,6 @@ if TYPE_CHECKING:
 @pytest.fixture
 def lib_con() -> Generator[duckdb.DuckDBPyConnection, None, None]:
     con = duckdb.connect(":memory:")
-    register_nfkc_udf(con)
     register_sql_macros(con)
     try:
         yield con
@@ -61,7 +60,6 @@ def test_synonym_store_overlay_import_csv_and_re2_replacer(temp_project_store: P
     assert st.get_canonical_mapping("company_suffixes").get("corp_x") == "Corporation X"
 
     con = duckdb.connect(":memory:")
-    register_nfkc_udf(con)
     try:
         mp = {"corp.": "Corporation", "corp": "Corporation", "inc.": "Incorporated", "llc": "Limited Liability Company"}
         expr = compile_synonym_replace_sql("raw_val", mp)
@@ -311,6 +309,7 @@ def test_synonym_global_store_cache_dispose_and_noncsv_guard(tmp_path: Path, mon
 
         monkeypatch.setattr(engines[0], "dispose", _spy_dispose)
 
+        st_mem.yaml_path.write_text("name: sentinel\n", encoding="utf-8")
         yaml_before = st_mem.yaml_path.read_text(encoding="utf-8")
         for bad_dest in (st_mem.yaml_path, "notes.txt", "no_ext"):
             with pytest.raises(FuseProblemError) as exc_info:

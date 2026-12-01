@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import logging
 import os
 import shutil
+import sqlite3
 import tempfile
 import threading
-import unicodedata
 import uuid
 from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import asdict
@@ -298,21 +299,6 @@ def _format_phone_e164(raw: str | None, region: str | None = None) -> str | None
     return None
 
 
-def _ensure_udf(con: Any, name: str, fn: Any, arg_types: list[str], null_handling: str) -> None:
-    with suppress(Exception):
-        if con.execute("SELECT 1 FROM duckdb_functions() WHERE function_name = ? LIMIT 1;", [name]).fetchone() is None:
-            con.create_function(name, fn, arg_types, "VARCHAR", null_handling=null_handling)
-
-
-def register_phone_udf(con: Any) -> None:
-    _ensure_udf(con, "fuse_phone_e164", _format_phone_e164, ["VARCHAR", "VARCHAR"], "special")
-
-
-def register_nfkc_udf(con: Any) -> None:
-    _ensure_udf(con, "fuse_nfkc", lambda s: None if s is None else unicodedata.normalize("NFKC", str(s)), ["VARCHAR"], "default")
-    register_phone_udf(con)
-
-
 def double_metaphone(val: Any) -> list[str] | None:
     s = "" if val is None else (val if isinstance(val, str) else str(val)).strip()
     p, a = _dm(s) if s else ("", "")
@@ -338,18 +324,11 @@ def _ok(con: duckdb.DuckDBPyConnection, q: str) -> bool:
 def register_phonetic_udfs(con: duckdb.DuckDBPyConnection) -> None:
     with suppress(Exception):
         con.execute("PRAGMA autoinstall_known_extensions=false; PRAGMA autoload_known_extensions=false;")
-    q = "SELECT double_metaphone('Smith');"
-    if not _ok(con, q):
+    if not _ok(con, "SELECT double_metaphone('Smith');"):
         d = _find_bundled_extension_dir()
         f = d / "splink_udfs.duckdb_extension" if d else None
-        if not (f and f.is_file() and _ok(con, f"LOAD {sql_str(f.as_posix())};") and _ok(con, q)):
-            with suppress(Exception):
-                vt = duckdb.sqltypes.VARCHAR
-                con.create_function("double_metaphone", double_metaphone, [vt], duckdb.list_type(vt))
-    if not _ok(con, "SELECT soundex('Smith');"):
-        with suppress(Exception):
-            con.create_function("soundex", soundex, ["VARCHAR"], "VARCHAR")
-    register_nfkc_udf(con)
+        if f and f.is_file():
+            _ok(con, f"LOAD {sql_str(f.as_posix())};")
 
 
 def _ver_key(path: Path) -> tuple[int, int, str]:
@@ -531,39 +510,68 @@ def _read_yaml_dict(yaml_path: Path) -> dict[str, Any] | None:
     return None
 
 
-def _seed_or_load_meta(store: Any, project_name: str) -> dict[str, Any]:  # noqa: C901  # ponytail: split when next touched
+def _read_sqlite_config_ro(sqlite_path: Path) -> dict[str, Any] | None:
+    if not sqlite_path.is_file():
+        return None
+    with suppress(Exception), closing(sqlite3.connect(f"file:{sqlite_path.as_posix()}?mode=ro", uri=True, timeout=1.0)) as con:
+        if row := con.execute("SELECT draft_config_json FROM meta WHERE id = 1").fetchone():
+            raw = row[0]
+            parsed = raw if isinstance(raw, dict) else (json.loads(raw) if isinstance(raw, str) and raw.strip() else None)
+            if isinstance(parsed, dict) and parsed:
+                return parsed
+    return None
+
+
+def _load_initial_governor(sqlite_path: Path, yaml_path: Path, *, in_memory: bool) -> MemoryGovernor:
+    mem_lim: int | None = None
+    threads: int | None = None
+    if not in_memory:
+        cfg = _read_sqlite_config_ro(sqlite_path) or _read_yaml_dict(yaml_path) or {}
+        with suppress(Exception):
+            if cfg.get("governor_memory_limit_mb") is not None:
+                mem_lim = int(cfg["governor_memory_limit_mb"]) * 1024**2
+            threads = cfg.get("governor_threads")
+    return MemoryGovernor(override_mem_limit=mem_lim, override_threads=threads)
+
+
+def _ensure_calibration(store: Any, cfg: dict[str, Any]) -> bool:
+    if "calibration" in cfg:
+        return False
+    with suppress(Exception):
+        cfg["calibration"] = asdict(store.governor.calibrate_hardware())
+        return True
+    return False
+
+
+def _load_existing_meta(store: Any, meta: Meta) -> tuple[dict[str, Any], bool]:
+    cfg = dict(meta.draft_config_json or {})
+    cfg_dirty = False
+    if not cfg and not store.in_memory and (disk := _read_yaml_dict(store.yaml_path)):
+        cfg, cfg_dirty = dict(disk), True
+    if _ensure_calibration(store, cfg):
+        cfg_dirty = True
+    if cfg_dirty:
+        meta.draft_config_json = cfg
+    stage_dirty = not meta.stage_state_json
+    if stage_dirty:
+        meta.stage_state_json = default_stage_state()
+    return cfg, cfg_dirty or stage_dirty
+
+
+def _seed_or_load_meta(store: Any, project_name: str) -> dict[str, Any]:
     def_cfg: dict[str, Any] = {"name": project_name, "description": "", "link_mode": "dedupe", "sources": [], "macros": [], "blocking": [], "comparisons": []}
     with store.get_sqlite_session() as s:
         if not (meta := s.get(Meta, 1)):
-            cfg = (None if store.in_memory else _read_yaml_dict(store.yaml_path)) or def_cfg
-            if "calibration" not in cfg:
-                with suppress(Exception):
-                    cfg = {**cfg, "calibration": asdict(store.governor.calibrate_hardware())}
-                    if not store.in_memory and store.yaml_path.exists():
-                        atomic_write_yaml(store.yaml_path, cfg)
+            cfg = dict((None if store.in_memory else _read_yaml_dict(store.yaml_path)) or def_cfg)
+            _ensure_calibration(store, cfg)
             s.add(_new_meta(cfg))
             s.add(AuditLog(actor="system", action="project_created", target=project_name))
+            store._config_cache = copy.deepcopy(cfg)
             return cfg
-        cfg, dirty, yaml_dirty = dict(meta.draft_config_json or {}), False, False
-        if not store.in_memory and (disk := _read_yaml_dict(store.yaml_path)) is not None:
-            merged = dict(disk)
-            if "calibration" not in merged and "calibration" in cfg:
-                merged["calibration"] = cfg["calibration"]
-                yaml_dirty = True
-            if merged != cfg:
-                cfg = merged
-                meta.draft_config_json, dirty = cfg, True
-        if "calibration" not in cfg:
-            with suppress(Exception):
-                cfg["calibration"] = asdict(store.governor.calibrate_hardware())
-                meta.draft_config_json, dirty, yaml_dirty = cfg, True, True
-        if not meta.stage_state_json:
-            meta.stage_state_json, dirty = default_stage_state(), True
+        cfg, dirty = _load_existing_meta(store, meta)
         if dirty:
             s.add(meta)
-        if yaml_dirty and not store.in_memory and store.yaml_path.exists():
-            with suppress(Exception):
-                atomic_write_yaml(store.yaml_path, cfg)
+        store._config_cache = copy.deepcopy(cfg)
         return cfg
 
 
@@ -594,23 +602,12 @@ class ProjectStore:
         self.sources_dir, self.cache_dir, self.temp_dir = sub("sources"), sub("cache"), sub("temp")
         self.pairs_dir, self.models_dir = sub("pairs"), sub("models")
         self.libraries_dir, self.exports_dir, self.logs_dir = (sub("libraries"), sub("exports"), sub("logs"))
-        if governor is not None:
-            self.governor = governor
-        else:
-            mem_lim: int | None = None
-            threads: int | None = None
-            if not self.in_memory and self.yaml_path.exists():
-                with suppress(Exception), self.yaml_path.open(encoding="utf-8") as f:
-                    cfg = yaml.safe_load(f) or {}
-                    if cfg.get("governor_memory_limit_mb") is not None:
-                        mem_lim = int(cfg["governor_memory_limit_mb"]) * 1024**2
-                    threads = cfg.get("governor_threads")
-            self.governor = MemoryGovernor(override_mem_limit=mem_lim, override_threads=threads)
+        self.governor = governor if governor is not None else _load_initial_governor(self.sqlite_path, self.yaml_path, in_memory=self.in_memory)
         self._sqlite_engine: Engine | None = None
         self._session_factory: sessionmaker[Session] | None = None
         self._duckdb_con: duckdb.DuckDBPyConnection | None = None
         self._table_counts_cache: dict[str, int] = {}
-        self._config_cache: tuple[int, int, dict[str, Any]] | None = None
+        self._config_cache: dict[str, Any] | None = None
 
     def __enter__(self) -> ProjectStore:
         return self
@@ -648,9 +645,7 @@ class ProjectStore:
                 if not self._spills_cleaned:
                     self.clean_orphan_spills()
             run_migrations(self.get_sqlite_engine(), None if self.in_memory else self.sqlite_path)
-            cfg = _seed_or_load_meta(self, project_name)
-            if not self.in_memory and not self.yaml_path.exists():
-                self.write_config(cfg)
+            _seed_or_load_meta(self, project_name)
         except Exception:
             if not had_lock:
                 release_project_lock(self)
@@ -740,7 +735,6 @@ class ProjectStore:
                         register_phonetic_udfs(con)
                     except Exception as exc:
                         logger.warning("Failed to register phonetic UDFs: %s", exc)
-                        register_nfkc_udf(con)
                     with suppress(Exception):
                         register_sql_macros(con)
                 except Exception:
@@ -873,41 +867,34 @@ class ProjectStore:
         return self.invalidate_downstream_stages("ingest", reason=reason or DEFAULT_STALE_REASONS["normalize"])
 
     def read_config(self) -> dict[str, Any]:
-        with self._lock:
-            if not self.in_memory:
-                try:
-                    st = self.yaml_path.stat()
-                except OSError:
-                    self._config_cache = None
-                else:
-                    if self._config_cache is not None and self._config_cache[0] == st.st_mtime_ns and self._config_cache[1] == st.st_size:
-                        return copy.deepcopy(self._config_cache[2])
-                    if (loaded := _read_yaml_dict(self.yaml_path)) is not None:
-                        self._config_cache = (st.st_mtime_ns, st.st_size, copy.deepcopy(loaded))
-                        return loaded
-                    self._config_cache = None
+        @with_db_retry()
+        def _load() -> dict[str, Any]:
             with self.get_sqlite_session() as s:
-                return copy.deepcopy(dict(m.draft_config_json)) if (m := s.get(Meta, 1)) and isinstance(m.draft_config_json, dict) else {}
+                return dict(m.draft_config_json) if (m := s.get(Meta, 1)) and isinstance(m.draft_config_json, dict) else {}
+
+        with self._lock:
+            if self._config_cache is not None:
+                return copy.deepcopy(self._config_cache)
+            loaded = _load()
+            self._config_cache = copy.deepcopy(loaded)
+            return loaded
 
     def write_config(self, config: dict[str, Any]) -> None:
+        payload = copy.deepcopy(config)
+
         @with_db_retry()
         def _save() -> None:
             with self.get_sqlite_session() as s:
                 if meta := s.get(Meta, 1):
-                    meta.draft_config_json, meta.updated_at = config, _utc_now()
+                    meta.draft_config_json, meta.updated_at = payload, _utc_now()
                     s.add(meta)
                 else:
-                    s.add(_new_meta(config))
+                    s.add(_new_meta(payload))
 
         with self._lock:
             self._config_cache = None
-            if not self.in_memory:
-                atomic_write_yaml(self.yaml_path, config)
             _save()
-            if not self.in_memory:
-                with suppress(OSError):
-                    st = self.yaml_path.stat()
-                    self._config_cache = (st.st_mtime_ns, st.st_size, copy.deepcopy(config))
+            self._config_cache = copy.deepcopy(payload)
 
     def close(self) -> None:
         with self._lock:

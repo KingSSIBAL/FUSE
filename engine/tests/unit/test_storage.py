@@ -203,19 +203,18 @@ def test_c04_sqlite_retry_uow_and_g05_staleness_dag(msg: str, is_op: bool, expec
 
 
 def test_read_config_mtime_ns_cache_and_invalidation(tmp_path: Path) -> None:
-    """Verify ProjectStore.read_config caches (st_mtime_ns, st_size), returns copies, and detects writes & external edits."""
-    with ProjectStore.open_project(tmp_path / "cfg_cache_proj") as cst, patch.object(store_mod, "_read_yaml_dict", wraps=store_mod._read_yaml_dict) as spy_yaml:
+    """Verify ProjectStore.read_config uses SQLite meta.draft_config_json as canonical authority, returns deep copies, and ignores stale project.yaml."""
+    with ProjectStore.open_project(tmp_path / "cfg_cache_proj") as cst:
+        assert not cst.yaml_path.exists()
         c1 = cst.read_config()
         c1["name"] = "MutatedCopy"
         c2 = cst.read_config()
         assert c2["name"] != "MutatedCopy"
-        assert spy_yaml.call_count <= 1
         cst.write_config({**c2, "name": "SavedName"})
         assert cst.read_config()["name"] == "SavedName"
-        calls_before_ext = spy_yaml.call_count
+        assert not cst.yaml_path.exists()
         cst.yaml_path.write_text("name: ManualDiskEdit\ndescription: edited_externally\nlink_mode: link_only\n", encoding="utf-8")
-        assert cst.read_config()["name"] == "ManualDiskEdit"
-        assert spy_yaml.call_count == calls_before_ext + 1
+        assert cst.read_config()["name"] == "SavedName"
 
 
 def test_f01_lockfile_s09_wal_pragmas_and_backup(tmp_path: Path) -> None:
@@ -444,16 +443,17 @@ def test_get_duckdb_connection_closes_connection_on_init_failure(fail_target: st
 
 
 def test_write_config_yaml_failure_preserves_sqlite_and_read_config_locks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify write_config writes YAML before committing SQLite and read_config synchronizes via store lock."""
+    """Verify write_config persists exclusively to SQLite, read_config synchronizes via store lock, and reopen loads governor overrides from SQLite."""
     proj_dir = tmp_path / "cfg_atomic"
     with ProjectStore.open_project(proj_dir, project_name="Stable") as st:
-        with patch.object(store_mod, "replace_atomic", side_effect=OSError("yaml_swap_boom")), pytest.raises(OSError, match="yaml_swap_boom"):
-            st.write_config({**st.read_config(), "name": "Diverged"})
+        st.write_config({**st.read_config(), "governor_memory_limit_mb": 1024, "governor_threads": 3})
+        assert not st.yaml_path.exists()
 
         with st.get_sqlite_session() as sess:
             meta = sess.get(mdl.Meta, 1)
             assert meta is not None
             assert meta.draft_config_json["name"] == "Stable"
+            assert meta.draft_config_json["governor_memory_limit_mb"] == 1024
 
         real_lock = st._lock
 
@@ -473,6 +473,11 @@ def test_write_config_yaml_failure_preserves_sqlite_and_read_config_locks(tmp_pa
         monkeypatch.setattr(st, "_lock", spy)
         assert st.read_config()["name"] == "Stable"
         assert spy.enters >= 1
+
+    with ProjectStore.open_project(proj_dir) as reopened:
+        assert not reopened.yaml_path.exists()
+        assert reopened.governor.override_mem_limit == 1024 * 1024 * 1024
+        assert reopened.governor.override_threads == 3
 
 
 def test_initialize_layout_failure_releases_lock_and_mapped_sources_and_temp_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

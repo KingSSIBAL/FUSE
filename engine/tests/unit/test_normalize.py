@@ -19,6 +19,7 @@ from fused_engine.normalize import (
     _norm_one,
     _prepare_source_norm,
     double_metaphone,
+    materialize_source_norm,
     persist_normalized_table,
     preview_macro_transformations,
     register_phonetic_udfs,
@@ -31,18 +32,17 @@ from fused_engine.profile import profile_column_metrics_and_junk
 from fused_engine.schemas import MacroDefinition, MacroStep
 from fused_engine.sqlutil import ReadOnlySQLViolationError, register_sql_macros
 from fused_engine.storage.models import Job
-from fused_engine.storage.store import ProjectStore, register_nfkc_udf, register_phone_udf
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+
+    from fused_engine.storage.store import ProjectStore
 
 
 @pytest.fixture
 def norm_con() -> Generator[duckdb.DuckDBPyConnection, None, None]:
     con = duckdb.connect(":memory:")
     register_phonetic_udfs(con)
-    register_nfkc_udf(con)
-    register_phone_udf(con)
     register_sql_macros(con)
     try:
         yield con
@@ -84,13 +84,36 @@ def test_nfkc_iso_dates_e164_phones_rfc5321_emails_and_uts39(norm_con: duckdb.Du
         ("", "GB", None),
     )
     for raw_phone, cc, exp_phone in phone_cases:
-        sql, _ = MacroCompiler._compile_step("phone_e164", repr(raw_phone), {"country": cc})
-        assert norm_con.execute(f"SELECT {sql}").fetchone() == (exp_phone,)
+        pm = MacroDefinition(id=f"m_ph_{cc}", name="Phone", input_column="ph", output_column="ph_out", steps=[MacroStep(type="phone_e164", params={"country": cc})])
+        assert preview_macro_transformations(pm, [raw_phone], con=norm_con).output_values == [exp_phone]
 
     norm_con.execute("CREATE TABLE tuts (v VARCHAR); INSERT INTO tuts VALUES ('\u0420aypal'),('Micr\u03bfsoft'),('Apple'),('\u041c\u043e\u0441\u043a\u0432\u0430'),('\ufeffbom'),('Latin\u0500Mix');")
     _, junk = profile_column_metrics_and_junk(norm_con, "tuts", "v")
     assert junk.mixed_script_count == 3
     assert junk.control_char_count == 1
+
+
+def test_pyarrow_distinct_values_nfkc_phone_and_phonetic_fallback_without_numpy(temp_project_store: ProjectStore) -> None:
+    """Verify PyArrow @distinct_values evaluates NFKC, E.164 phones, double_metaphone, and soundex with zero numpy UDFs (even without splink_udfs)."""
+    bare_con = duckdb.connect(":memory:")
+    try:
+        bare_con.execute(
+            "CREATE TABLE src_pa AS SELECT 1 AS __row, '\ufb01le \u00b2\u2460' AS txt, '020 7946 0921 ext 42' AS ph, 'Smith' AS sn "
+            "UNION ALL SELECT 2, ' \u00a0hello\u200b \ufeffworld  ', '123', 'Schmidt' "
+            "UNION ALL SELECT 3, NULL, NULL, NULL"
+        )
+        macros = [
+            _macro("m_nf", "NFKC", "txt", "txt_nf", ["nfkc"]),
+            MacroDefinition(id="m_ph", name="Phone", input_column="ph", output_column="ph_e164", steps=[MacroStep(type="trim"), MacroStep(type="phone_e164", params={"country": "GB"})]),
+            _macro("m_dm", "DM", "sn", "sn_dm", ["double_metaphone"]),
+            MacroDefinition(id="m_dmp", name="DMPrim", input_column="sn", output_column="sn_dmp", steps=[MacroStep(type="double_metaphone", params={"return_mode": "primary"}), MacroStep(type="lower")]),
+            _macro("m_sx", "SX", "sn", "sn_sx", ["soundex"]),
+        ]
+        assert materialize_source_norm(temp_project_store, bare_con, "pa", macros) == 3
+        rows = bare_con.execute("SELECT txt_nf, ph_e164, sn_dm, sn_dmp, sn_sx FROM norm_pa ORDER BY __row").fetchall()
+        assert rows == [("file 21", "+442079460921", ["SM0", "XMT"], "sm0", "S530"), ("hello world", None, ["XMT", "SMT"], "xmt", "S530"), (None, None, None, None, None)]
+    finally:
+        bare_con.close()
 
 
 def test_distinct_values_evaluation_sql_injection_and_phonetics(norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore) -> None:

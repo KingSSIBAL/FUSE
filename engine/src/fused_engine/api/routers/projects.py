@@ -310,7 +310,6 @@ def _closed_project_summary(proj_dir: Path) -> ProjectDetailSummary | None:
     sqlite_path = proj_dir / "project.sqlite"
     if not sqlite_path.is_file():
         return None
-    disk_cfg = _read_yaml_dict(proj_dir / "project.yaml")
     draft_cfg, stage_raw, counts_raw = dict[str, Any](), dict[str, Any](), dict[str, Any]()
     labels_cnt, has_model, active_ver, is_applied, created_at, updated_at = 0, False, None, False, None, None
     with contextlib.suppress(Exception), contextlib.closing(sqlite3.connect(f"file:{sqlite_path.as_posix()}?mode=ro", uri=True, timeout=1.0)) as con:
@@ -330,7 +329,7 @@ def _closed_project_summary(proj_dir: Path) -> ProjectDetailSummary | None:
     if updated_at is None:
         with contextlib.suppress(OSError):
             updated_at = datetime.fromtimestamp(sqlite_path.stat().st_mtime, tz=UTC).isoformat()
-    cfg = disk_cfg if disk_cfg is not None else draft_cfg
+    cfg = draft_cfg if draft_cfg else (_read_yaml_dict(proj_dir / "project.yaml") or {})
     cfg_sources = [s for s in (cfg.get("sources") or []) if isinstance(s, dict)]
     stage_state = StalenessGraph.ensure_initialized(stage_raw)
     row_cnt = _sum_source_rows(cfg_sources, counts_raw, proj_dir)

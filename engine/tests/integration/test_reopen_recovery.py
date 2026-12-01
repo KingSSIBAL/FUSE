@@ -100,10 +100,10 @@ def test_reopen_parquet_hydration_lock_contention_yaml_and_spills(tmp_path: Path
             sess.add(m.AuditLog(actor="curator", action="save_cfg", target="project.yaml", details_json={"ok": True}))
             sess.commit()
 
-    (proj_dir / "project.yaml").unlink()
+    assert not (proj_dir / "project.yaml").exists()
+    (proj_dir / "project.yaml").write_text("name: StaleYamlOverride\n", encoding="utf-8")
     with ProjectStore.open_project(proj_dir) as s2:
         assert s2.read_config()["name"] == "HydratedProj"
-        assert (proj_dir / "project.yaml").is_file()
         con2 = s2.get_duckdb_connection()
         views = {r[0] for r in con2.execute("SELECT view_name FROM duckdb_views() WHERE NOT internal").fetchall()}
         assert {"norm_people", "clusters_v1"}.issubset(views)

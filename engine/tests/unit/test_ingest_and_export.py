@@ -28,6 +28,7 @@ from fused_engine.ingest import (
     detect_file_format,
     ensure_excel_extension,
     get_source_preview,
+    get_xlsx_sheets,
     inspect_source,
     register_source_view,
     run_ingest_job,
@@ -591,3 +592,60 @@ def test_transcode_utf16be_max_bytes_and_register_view_limit_zero(tmp_path: Path
         executed_sql = [str(c.args[0]) for c in spy_con.execute.call_args_list]
         assert f'SELECT 1 FROM "{view_name}" LIMIT 0' in executed_sql
         assert not any("count(" in sql.lower() for sql in executed_sql)
+
+
+def _make_xlsx_with_workbook_xml(path: Path, workbook_xml: bytes, *, compress: int = zipfile.ZIP_DEFLATED) -> None:
+    with zipfile.ZipFile(path, "w", compression=compress) as zf:
+        zf.writestr("xl/workbook.xml", workbook_xml)
+
+
+def test_get_xlsx_sheets_rejects_dtd_billion_laughs_and_spoofed_oversized_zip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify get_xlsx_sheets parses visible sheets via expat, rejects DTD/entity expansion, and bounds decompressed reads even on spoofed zip headers."""
+    import fused_engine.ingest as ingest_mod
+
+    valid_ns = tmp_path / "valid_ns.xlsx"
+    _make_xlsx_with_workbook_xml(
+        valid_ns,
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets>'
+        b'<sheet name="Hidden" sheetId="1" state="hidden"/>'
+        b'<sheet name="VeryHidden" sheetId="2" state="veryHidden"/>'
+        b'<sheet name="VisibleA" sheetId="3"/>'
+        b"</sheets></workbook>",
+    )
+    assert get_xlsx_sheets(valid_ns) == ["VisibleA"]
+
+    valid_plain = tmp_path / "valid_plain.xlsx"
+    _make_xlsx_with_workbook_xml(valid_plain, b'<workbook><sheets><sheet name="PlainSheet" sheetId="1"/></sheets></workbook>')
+    assert get_xlsx_sheets(valid_plain) == ["PlainSheet"]
+
+    billion_laughs = tmp_path / "billion_laughs.xlsx"
+    _make_xlsx_with_workbook_xml(billion_laughs, b'<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;&lol;&lol;">]><workbook><sheets><sheet name="&lol2;"/></sheets></workbook>')
+    with pytest.raises(CorruptedFileError, match="forbidden DTD or entity"):
+        get_xlsx_sheets(billion_laughs)
+
+    xxe_dtd = tmp_path / "xxe_dtd.xlsx"
+    _make_xlsx_with_workbook_xml(xxe_dtd, b'<?xml version="1.0"?><!DOCTYPE foo SYSTEM "http://127.0.0.1/evil.dtd"><workbook><sheets><sheet name="S1"/></sheets></workbook>')
+    with pytest.raises(CorruptedFileError, match="forbidden DTD or entity"):
+        get_xlsx_sheets(xxe_dtd)
+
+    spoofed = tmp_path / "spoofed_size.xlsx"
+    oversized_body = b'<workbook><sheets><sheet name="S1"/></sheets><!--' + (b"A" * 2048) + b"--></workbook>"
+    _make_xlsx_with_workbook_xml(spoofed, oversized_body)
+    orig_getinfo = zipfile.ZipFile.getinfo
+    header_check_seen = False
+
+    def _spoofed_getinfo(self: zipfile.ZipFile, name: str) -> zipfile.ZipInfo:
+        nonlocal header_check_seen
+        info = orig_getinfo(self, name)
+        if name == "xl/workbook.xml" and not header_check_seen:
+            header_check_seen = True
+            fake = zipfile.ZipInfo(info.filename)
+            fake.file_size = 16
+            return fake
+        return info
+
+    monkeypatch.setattr(ingest_mod, "_MAX_WORKBOOK_XML_BYTES", 512)
+    monkeypatch.setattr(zipfile.ZipFile, "getinfo", _spoofed_getinfo)
+    with pytest.raises(CorruptedFileError, match="exceeds 16 MiB limit"):
+        get_xlsx_sheets(spoofed)
