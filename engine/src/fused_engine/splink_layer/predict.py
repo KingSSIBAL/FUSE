@@ -146,18 +146,77 @@ def _pool_settings_cols(linker: Linker) -> tuple[str, str]:
     return uc, sc
 
 
+def canon_src_sql(src_expr: str) -> str:
+    if src_expr.strip() == "'default'":
+        return "'default'"
+    trimmed = f"LOWER(TRIM(COALESCE(CAST({src_expr} AS VARCHAR), '')))"
+    stripped = f"regexp_replace({trimmed}, '^(?:norm_|src_|input_)+', '')"
+    return f"COALESCE(NULLIF({stripped}, ''), 'default')"
+
+
+def canonical_pair_id_sql(sl_expr: str, ul_expr: str, sr_expr: str, ur_expr: str) -> str:
+    c_sl = canon_src_sql(sl_expr)
+    c_sr = canon_src_sql(sr_expr)
+    u_l = f"CAST({ul_expr} AS VARCHAR)"
+    u_r = f"CAST({ur_expr} AS VARCHAR)"
+    cond = f"({c_sl} < {c_sr} OR ({c_sl} = {c_sr} AND {u_l} <= {u_r}))"
+    o_sl = f"CASE WHEN {cond} THEN {c_sl} ELSE {c_sr} END"
+    o_ul = f"CASE WHEN {cond} THEN {u_l} ELSE {u_r} END"
+    o_sr = f"CASE WHEN {cond} THEN {c_sr} ELSE {c_sl} END"
+    o_ur = f"CASE WHEN {cond} THEN {u_r} ELSE {u_l} END"
+    return f"hash({o_sl}, {o_ul}, {o_sr}, {o_ur})::UBIGINT"
+
+
+def _first_col(cands: Sequence[str], avail: set[str], default: str | None = None) -> str | None:
+    for c in cands:
+        if c in avail:
+            return c
+    return default
+
+
 def _jk_expr(cols: Sequence[str], side: str, multi: bool, uc: str = "unique_id", sc: str = "source_dataset") -> str:
     cset = set(cols)
-    sd = next((c for c in (f"{sc}_{side}", f"source_dataset_{side}") if c in cset), None)
-    uid = next((c for c in (f"{uc}_{side}", f"unique_id_{side}") if c in cset), None)
+    sd = _first_col((f"{sc}_{side}", f"source_dataset_{side}"), cset)
+    uid = _first_col((f"{uc}_{side}", f"unique_id_{side}"), cset)
     jk = f"join_key_{side}"
     if multi and sd is not None and uid is not None:
         return f"concat(CAST({escape_identifier(sd)} AS VARCHAR), '-__-', CAST({escape_identifier(uid)} AS VARCHAR)) AS {jk}"
+    if uid is not None and (not multi or jk not in cset):
+        return f"{escape_identifier(uid)} AS {jk}"
     if jk in cset:
         return escape_identifier(jk)
-    if uid is not None:
-        return f"{escape_identifier(uid)} AS {jk}"
     raise ValueError(f"pool_pairs_table schema must contain '{jk}' or '{uc}_{side}' column")
+
+
+def _default_single_src_sql(rel: duckdb.DuckDBPyRelation, cols: Sequence[str], sc_cfg: str) -> str:
+    in_sl = _first_col((f"{sc_cfg}_l", "source_dataset_l"), set(cols))
+    if in_sl is None:
+        return "'default'"
+    with contextlib.suppress(Exception):
+        row = rel.project(escape_identifier(in_sl)).limit(1).fetchone()
+        if row and row[0] is not None and str(row[0]).strip():
+            return sql_str(str(row[0]))
+    return "'default'"
+
+
+def _src_col_expr(src_col: str | None, fallback_src_sql: str) -> str:
+    if src_col is None:
+        return fallback_src_sql
+    return f"COALESCE(CAST({escape_identifier(src_col)} AS VARCHAR), {fallback_src_sql})"
+
+
+def _build_scored_pool_select(sc: list[str], uc: str, sc_cfg: str, fallback_src_sql: str) -> tuple[str, str, str]:
+    sc_set = set(sc)
+    ul = escape_identifier(_first_col((f"{uc}_l", "unique_id_l", "join_key_l"), sc_set, "join_key_l") or "join_key_l")
+    ur = escape_identifier(_first_col((f"{uc}_r", "unique_id_r", "join_key_r"), sc_set, "join_key_r") or "join_key_r")
+    sl_e = _src_col_expr(_first_col((f"{sc_cfg}_l", "source_dataset_l"), sc_set), fallback_src_sql)
+    sr_e = _src_col_expr(_first_col((f"{sc_cfg}_r", "source_dataset_r"), sc_set), fallback_src_sql)
+    items = [escape_identifier(c) for c in sc if c != "pair_id"]
+    for name, expr in (("unique_id_l", ul), ("unique_id_r", ur), ("source_dataset_l", sl_e), ("source_dataset_r", sr_e)):
+        if name not in sc_set:
+            items.append(f"{expr} AS {escape_identifier(name)}")
+    pid = f"{canonical_pair_id_sql(sl_e, ul, sr_e, ur)} AS pair_id"
+    return ", ".join([*items, pid]), ul, ur
 
 
 def score_pool_pairs(linker: Linker, pool_pairs_table: Any, output_path: _P, **kw: Any) -> Path:
@@ -166,7 +225,9 @@ def score_pool_pairs(linker: Linker, pool_pairs_table: Any, output_path: _P, **k
         raise ValueError("Linker db_api does not have an active DuckDB connection")
     uc, sc_cfg = _pool_settings_cols(linker)
     rel = _pool_rel(con, pool_pairs_table)
-    cols, multi = rel.columns, len(getattr(linker, "_input_tables_dict", None) or {}) > 1
+    cols = rel.columns
+    multi = len(getattr(linker, "_input_tables_dict", None) or {}) > 1
+    fb_src = "'default'" if multi else _default_single_src_sql(rel, cols, sc_cfg)
     mk = "COALESCE(CAST(match_key AS VARCHAR), '0')" if "match_key" in cols else "'0'"
     proj = f"{mk} AS match_key, {_jk_expr(cols, 'l', multi, uc, sc_cfg)}, {_jk_expr(cols, 'r', multi, uc, sc_cfg)}"
     adapted = rel.project(proj)
@@ -180,22 +241,8 @@ def score_pool_pairs(linker: Linker, pool_pairs_table: Any, output_path: _P, **k
             tmw = kw.get("threshold_match_weight")
             scored = linker.inference.predict(threshold_match_weight=tmw, warning_mode="never")
         sc = list(con.table(scored.physical_name).columns)
-        ul = escape_identifier(next((c for c in (f"{uc}_l", "unique_id_l", "join_key_l") if c in sc), "join_key_l"))
-        ur = escape_identifier(next((c for c in (f"{uc}_r", "unique_id_r", "join_key_r") if c in sc), "join_key_r"))
-        sl_col = next((c for c in (f"{sc_cfg}_l", "source_dataset_l") if c in sc), None)
-        sr_col = next((c for c in (f"{sc_cfg}_r", "source_dataset_r") if c in sc), None)
-        sl_e = f"COALESCE(CAST({escape_identifier(sl_col)} AS VARCHAR), 'default')" if sl_col else "'default'"
-        sr_e = f"COALESCE(CAST({escape_identifier(sr_col)} AS VARCHAR), 'default')" if sr_col else "'default'"
-        items = [escape_identifier(c) for c in sc if c != "pair_id"]
-        for u_name, u_expr in (("unique_id_l", ul), ("unique_id_r", ur)):
-            if u_name not in sc:
-                items.append(f"{u_expr} AS {escape_identifier(u_name)}")
-        for s, src_c in (("source_dataset_l", sl_col), ("source_dataset_r", sr_col)):
-            if s not in sc:
-                val_e = f"COALESCE(CAST({escape_identifier(src_c)} AS VARCHAR), 'default')" if src_c else "'default'"
-                items.append(f"{val_e} AS {escape_identifier(s)}")
-        pid = f"hash({sl_e}, CAST({ul} AS VARCHAR), {sr_e}, CAST({ur} AS VARCHAR))::UBIGINT AS pair_id"
-        sel, pt = ", ".join([*items, pid]), escape_identifier(scored.physical_name)
+        sel, ul, ur = _build_scored_pool_select(sc, uc, sc_cfg, fb_src)
+        pt = escape_identifier(scored.physical_name)
         copy_parquet_atomic(con, f"SELECT {sel} FROM {pt} ORDER BY {ul}, {ur}", tgt)
     finally:
         _c.drop_sdfs(scored)
@@ -245,8 +292,9 @@ def compute_pool_flip_rate(con: _Con, pool_prev_path: _P, pool_curr_path: _P, th
     cs = sql_str(cp.as_posix())
     q = (
         'SELECT COUNT(*), COALESCE(SUM(CASE WHEN (p."match_weight" >= '
-        f'{ptw} AND c."match_weight" < {ctw}) OR (p."match_weight" < {ptw} AND c."match_weight" >= {ctw}) '
-        f"THEN 1 ELSE 0 END), 0) FROM read_parquet({ps}) p JOIN read_parquet({cs}) c ON {jc}"
+        f'{ptw} AND (c."match_weight" IS NULL OR c."match_weight" < {ctw})) '
+        f'OR (p."match_weight" < {ptw} AND c."match_weight" IS NOT NULL AND c."match_weight" >= {ctw}) '
+        f"THEN 1 ELSE 0 END), 0) FROM read_parquet({ps}) p LEFT JOIN read_parquet({cs}) c ON {jc}"
     )
     if not (row := con.execute(q).fetchone()) or not row[0]:
         return 0, 0.0

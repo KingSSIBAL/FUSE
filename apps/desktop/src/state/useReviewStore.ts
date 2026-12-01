@@ -48,6 +48,7 @@ export interface StabilizableRound {
   status?: string | null | undefined;
   started_at?: string | null | undefined;
   round_number?: number | undefined;
+  model_out_version?: string | number | null | undefined;
   pool_flip_rate?: number | null | undefined;
   is_holdout?: boolean | null | undefined;
   label_set_kind?: unknown;
@@ -64,7 +65,7 @@ export function resolveRoundStabilization(
 ): { prevPoolFlipRate: number | null; convergedFlipRate: number | null } {
   if (isHoldout) return { prevPoolFlipRate: null, convergedFlipRate: null };
   const completed = rounds
-    .filter((r) => !isHoldoutRound(r) && (r.status === 'completed' || r.status === 'finished' || r.status === 'retrained'))
+    .filter((r) => !isHoldoutRound(r) && (r.status === 'completed' || r.status === 'finished' || r.status === 'retrained') && Boolean(r.model_out_version) && r.pool_flip_rate != null && Number.isFinite(r.pool_flip_rate))
     .map((r, idx) => ({ r, idx }))
     .sort((a, b) => {
       if (typeof a.r.round_number === 'number' && typeof b.r.round_number === 'number' && a.r.round_number !== b.r.round_number) return a.r.round_number - b.r.round_number;

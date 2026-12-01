@@ -79,7 +79,7 @@ class MemoryGovernor:
         return max(1, int(th)) if th is not None else (1 if a < 2**30 else os.cpu_count() or 1)
 
     def format_bytes_for_duckdb(self, byte_count: int) -> str:
-        return f"{byte_count / 2**30:.2f}GB" if byte_count >= 2**30 else f"{byte_count >> 20}MB"
+        return f"{byte_count / 2**30:.2f}GiB" if byte_count >= 2**30 else f"{byte_count >> 20}MiB"
 
     def get_disk_free_bytes(self, p: str) -> int:
         a = next((x for x in [Path(p).resolve(), *Path(p).resolve().parents] if x.exists()), p)

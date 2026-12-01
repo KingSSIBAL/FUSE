@@ -1,0 +1,329 @@
+"""Unit and property tests for Dashboard router accuracy metrics, HT holdout bounds, paired deltas, and benchmark errors."""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING, Any
+
+import duckdb
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from fused_engine.api.routers.dashboard import compare_models, compute_ht_f1_ci95, get_dashboard_curves, get_dashboard_errors, get_dashboard_kpis, get_evaluation_report, query_benchmark_errors
+from fused_engine.cluster.runner import compute_pairwise_truth_metrics
+from fused_engine.errors import FuseProblemError
+from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound
+
+if TYPE_CHECKING:
+    from fused_engine.storage.store import ProjectStore
+
+
+def test_round_history_and_compare_models_paired_baseline_f1_and_uncalibrated_em(temp_project_store: ProjectStore) -> None:
+    """Verify #4-partB: paired baseline_f1 delta_f1 and None/omitted deltas against uncalibrated unsupervised models."""
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(LabelSet(id="ls_al", name="ActiveLearning", kind="human"))
+        sess.flush()
+        sess.add_all(
+            [
+                ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, settings_json={}, metrics_json={"f1": 0.0, "precision": 0.0, "recall": 0.0}, applied=False),
+                ModelVersion(version="v1_empty", kind="em", blocking_hash="0" * 16, settings_json={}, metrics_json={}, applied=False),
+                ModelVersion(
+                    version="v2",
+                    kind="retrain_round",
+                    parent_version="v1",
+                    label_set_id="ls_al",
+                    label_count=10,
+                    blocking_hash="0" * 16,
+                    settings_json={},
+                    metrics_json={"f1": 0.88, "precision": 0.90, "recall": 0.86, "baseline_f1": 0.92},
+                    applied=False,
+                ),
+                ModelVersion(
+                    version="v3",
+                    kind="retrain_round",
+                    parent_version="v2",
+                    label_set_id="ls_al",
+                    label_count=20,
+                    blocking_hash="0" * 16,
+                    settings_json={},
+                    metrics_json={"f1": 0.85, "precision": 0.85, "recall": 0.85, "baseline_f1": 0.80},
+                    applied=True,
+                ),
+                ModelVersion(
+                    version="v4_nobase", kind="labels", parent_version="v1_empty", label_set_id="ls_al", label_count=10, blocking_hash="0" * 16, settings_json={}, metrics_json={"f1": 0.75, "precision": 0.80, "recall": 0.71}, applied=False
+                ),
+                ModelVersion(
+                    version="v5_nobase_em0", kind="labels", parent_version="v1", label_set_id="ls_al", label_count=10, blocking_hash="0" * 16, settings_json={}, metrics_json={"f1": 0.75, "precision": 0.80, "recall": 0.71}, applied=False
+                ),
+            ]
+        )
+        sess.flush()
+        sess.add_all(
+            [
+                ReviewRound(id="rr_1", label_set_id="ls_al", model_in_version="v1", model_out_version="v2", status="completed"),
+                ReviewRound(id="rr_2", label_set_id="ls_al", model_in_version="v2", model_out_version="v3", status="completed"),
+                ReviewRound(id="rr_3", label_set_id="ls_al", model_in_version="v1_empty", model_out_version="v4_nobase", status="completed"),
+                ReviewRound(id="rr_4", label_set_id="ls_al", model_in_version="v1", model_out_version="v5_nobase_em0", status="completed"),
+            ]
+        )
+        sess.commit()
+
+    kpis = get_dashboard_kpis(model_version="v3", store=temp_project_store)
+    by_rid = {item.round_id: item for item in kpis.round_history}
+    assert by_rid["rr_1"].delta_f1 == pytest.approx(-0.04)
+    assert by_rid["rr_2"].delta_f1 == pytest.approx(0.05)
+    assert by_rid["rr_3"].delta_f1 is None
+    assert by_rid["rr_4"].delta_f1 is None
+
+    cmp_12 = compare_models(left_version="v1", right_version="v2", store=temp_project_store)
+    assert cmp_12.metric_deltas == {"f1": pytest.approx(-0.04)}
+
+    cmp_23 = compare_models(left_version="v2", right_version="v3", store=temp_project_store)
+    assert cmp_23.metric_deltas["f1"] == pytest.approx(0.05)
+
+    cmp_empty = compare_models(left_version="v1_empty", right_version="v4_nobase", store=temp_project_store)
+    assert cmp_empty.metric_deltas == {}
+
+    cmp_em0 = compare_models(left_version="v1", right_version="v5_nobase_em0", store=temp_project_store)
+    assert cmp_em0.metric_deltas == {}
+
+
+def test_holdout_uppercase_uids_preserve_sampling_band_and_single_src_kish_n(temp_project_store: ProjectStore) -> None:
+    """Verify #8: uppercase holdout UIDs resolve their sampling stratum 0..3 and single_src is passed to Kish n_eff."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_ho (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_ho VALUES ('CUST_001', 'Ada'), ('CUST_002', 'Ada'), ('CUST_003', 'Bob'), ('CUST_004', 'Cara'), ('CUST_005', 'Dan'), ('CUST_006', 'Dan'), ('CUST_007', 'Dan');"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "name": "Uppercase Holdout", "link_mode": "dedupe_only", "sources": [{"name": "ho", "unique_id_col": "unique_id"}]})
+    comp = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.99, "u_probability": 0.01},
+            {"sql_condition": "ELSE", "m_probability": 0.01, "u_probability": 0.99},
+        ],
+    }
+    mv_settings = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.5, "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"'], "comparisons": [comp]}
+    pb = {"ho:::cust_001:::ho:::cust_002": 0, "ho:::cust_003:::ho:::cust_004": 0, "ho:::cust_005:::ho:::cust_006": 3, "ho:::cust_005:::ho:::cust_007": 3}
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version="v2", kind="retrain_round", blocking_hash="0" * 16, threshold_weight=0.0, applied=True, settings_json=mv_settings))
+        sess.add(LabelSet(id="ls_ho_up", name="HoldoutUpper", kind="holdout"))
+        sess.flush()
+        sess.add(
+            ReviewRound(
+                id="rr_ho_up",
+                label_set_id="ls_ho_up",
+                model_in_version="v2",
+                status="completed",
+                record_ids_json=list(pb.keys()),
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [1000, 0, 0, 10], "pair_band": pb},
+            )
+        )
+        sess.flush()
+        sess.add_all(
+            [
+                Label(label_set_id="ls_ho_up", round_id="rr_ho_up", uid_l="CUST_001", src_l="default", uid_r="CUST_002", src_r="default", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_ho_up", round_id="rr_ho_up", uid_l="CUST_003", src_l="default", uid_r="CUST_004", src_r="default", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_ho_up", round_id="rr_ho_up", uid_l="ho:CUST_005", src_l="default", uid_r="ho:CUST_006", src_r="default", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_ho_up", round_id="rr_ho_up", uid_l="CUST_005", src_l="default", uid_r="CUST_007", src_r="default", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+            ]
+        )
+        sess.commit()
+
+    expected_f1 = 1010.0 / 1015.0
+    kpis = get_dashboard_kpis(store=temp_project_store, evaluation_mode="holdout")
+    assert kpis.evaluation_source == "holdout"
+    assert kpis.f1 == pytest.approx(expected_f1, abs=1e-4)
+    assert kpis.effective_sample_size == pytest.approx(2.04)
+
+    rep = get_evaluation_report(store=temp_project_store, evaluation_mode="holdout")
+    assert rep.holdout_metrics is not None
+    assert rep.holdout_metrics.f1 == pytest.approx(expected_f1, abs=1e-4)
+    assert rep.holdout_metrics.effective_sample_size == pytest.approx(2.04)
+
+
+def test_clerical_kpis_curves_and_errors_prefer_unfloored_linker_over_floored_scored_pairs(temp_project_store: ProjectStore) -> None:
+    """Verify #24: blocked clerical labels with match_weight < -4.0 use unfloored Linker instead of -999.0 floored scored_pairs."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_cler (unique_id VARCHAR, dept VARCHAR, fn VARCHAR, city VARCHAR); "
+        "INSERT INTO src_cler VALUES "
+        "('1', 'eng', 'Ada', 'London'), "
+        "('2', 'eng', 'Alicia', 'London'), "
+        "('3', 'eng', 'Bob', 'Paris'), "
+        "('4', 'eng', 'Cara', 'Rome'), "
+        "('5', 'eng', 'Dan', 'Berlin'), "
+        "('6', 'eng', 'Dan', 'Berlin'); "
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('5', '6', 6.0);"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "cler", "unique_id_col": "unique_id"}]})
+    fn_comp = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.9, "u_probability": 0.05},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.95},
+        ],
+    }
+    city_comp = {
+        "output_column_name": "city",
+        "comparison_levels": [
+            {"sql_condition": '"city_l" IS NULL OR "city_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"city_l" = "city_r"', "m_probability": 0.8, "u_probability": 0.2},
+            {"sql_condition": "ELSE", "m_probability": 0.2, "u_probability": 0.8},
+        ],
+    }
+    mv_settings = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.05, "blocking_rules_to_generate_predictions": ['l."dept" = r."dept"'], "comparisons": [fn_comp, city_comp]}
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(LabelSet(id="ls_flr", name="ClericalFloor", kind="human"))
+        sess.flush()
+        sess.add(ModelVersion(version="v1", kind="labels", blocking_hash="0" * 16, threshold_weight=-6.0, label_set_id="ls_flr", applied=True, settings_json=mv_settings))
+        sess.add_all(
+            [
+                Label(id="lf_1", label_set_id="ls_flr", uid_l="1", src_l="cler", uid_r="2", src_r="cler", clerical_match_score=1.0, reviewer="u", queue_source="manual"),
+                Label(id="lf_2", label_set_id="ls_flr", uid_l="3", src_l="cler", uid_r="4", src_r="cler", clerical_match_score=0.0, reviewer="u", queue_source="manual"),
+                Label(id="lf_3", label_set_id="ls_flr", uid_l="5", src_l="cler", uid_r="6", src_r="cler", clerical_match_score=1.0, reviewer="u", queue_source="manual"),
+            ]
+        )
+        sess.commit()
+
+    # Pair ('1','2') is blocked by dept='eng' and scores ~ -5.50 (< -4.0 floor, >= -6.0 threshold); pair ('3','4') scores ~ -9.50 (< -6.0).
+    kpis = get_dashboard_kpis(store=temp_project_store, evaluation_mode="training")
+    assert kpis.evaluation_source == "clerical_labels"
+    assert kpis.recall == pytest.approx(1.0)
+    assert kpis.precision == pytest.approx(1.0)
+    assert kpis.f1 == pytest.approx(1.0)
+
+    curves = get_dashboard_curves(store=temp_project_store, evaluation_mode="training")
+    assert any(pt.x == pytest.approx(1.0) and pt.y == pytest.approx(1.0) for pt in curves.precision_recall)
+
+    errs_at_neg6 = get_dashboard_errors(store=temp_project_store, evaluation_mode="training")
+    assert errs_at_neg6.total_errors == 0
+
+    with temp_project_store.get_sqlite_session() as sess:
+        mv = sess.get(ModelVersion, "v1")
+        assert mv is not None
+        mv.threshold_weight = 0.0
+        sess.commit()
+
+    errs_at_zero = get_dashboard_errors(store=temp_project_store, evaluation_mode="training")
+    assert errs_at_zero.total_errors == 1
+    assert errs_at_zero.errors[0].error_type == "false_negative"
+    assert -20.0 < errs_at_zero.errors[0].match_weight < -4.0
+
+
+def test_query_benchmark_errors_null_placeholder_singletons_and_dedupe_only_scoping() -> None:
+    """Verify #25-partB: NULL/placeholder truth rows act as singletons (retaining FPs) and dedupe_only scopes truth_cid per source."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE src_rec (unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO src_rec VALUES ('1', 'c1'), ('2', 'c1'), ('3', NULL), ('4', 'unknown'), ('5', NULL); "
+            "CREATE TABLE scored_single (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO scored_single VALUES ('1', '3', 5.0), ('3', '4', 4.5), ('3', '5', -2.0), ('1', '2', -2.0), ('3', '3', 9.0);"
+        )
+        errs_s, total_s = query_benchmark_errors(con, [("src_rec", "unique_id", "cluster")], threshold_w=0.0, scored_table="scored_single")
+        pw_m = compute_pairwise_truth_metrics(con, scored_table="scored_single", truth_table="src_rec", truth_col="cluster", threshold_weight=0.0)
+        assert total_s == 3
+        assert {(e.left_id, e.right_id, e.error_type) for e in errs_s} == {("1", "3", "false_positive"), ("3", "4", "false_positive"), ("1", "2", "false_negative")}
+        assert pw_m["precision"] == pytest.approx(0.0)
+
+        con.execute(
+            "CREATE TABLE src_a (unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO src_a VALUES ('1', 'c1'), ('2', 'c1'); "
+            "CREATE TABLE src_b (unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO src_b VALUES ('1', 'c1'), ('2', 'c2'); "
+            "CREATE TABLE combined_gt (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO combined_gt VALUES ('src_a', '1', 'c1'), ('src_a', '2', 'c1'), ('src_b', '1', 'c1'), ('src_b', '2', 'c2'); "
+            "CREATE TABLE scored_ms (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO scored_ms VALUES ('src_a', '1', 'src_a', '2', -2.0), ('src_a', '1', 'src_b', '1', -2.0), ('src_a', '2', 'src_b', '1', 5.0);"
+        )
+        dedupe_cfg: dict[str, Any] = {"link_mode": "dedupe_only", "sources": [{"name": "a"}, {"name": "b"}]}
+        errs_ms, total_ms = query_benchmark_errors(con, [("src_a", "unique_id", "cluster"), ("src_b", "unique_id", "cluster")], threshold_w=0.0, scored_table="scored_ms", cfg=dedupe_cfg)
+        assert total_ms == 2
+        assert {(e.src_l, e.left_id, e.src_r, e.right_id, e.error_type) for e in errs_ms} == {("src_a", "1", "src_a", "2", "false_negative"), ("src_a", "2", "src_b", "1", "false_positive")}
+
+        errs_comb, total_comb = query_benchmark_errors(con, [("combined_gt", "unique_id", "cluster")], threshold_w=0.0, scored_table="scored_ms", cfg=dedupe_cfg)
+        assert total_comb == 2
+        assert {(e.src_l, e.left_id, e.src_r, e.right_id, e.error_type) for e in errs_comb} == {("src_a", "1", "src_a", "2", "false_negative"), ("src_a", "2", "src_b", "1", "false_positive")}
+    finally:
+        con.close()
+
+
+def test_compute_ht_f1_ci95_degenerate_boundary_returns_none_when_incomplete_population() -> None:
+    """Verify #27-partB: compute_ht_f1_ci95 returns None (not 0.0) when tp_hat==0 or err_hat==0 on incomplete strata."""
+    perfect_sample = [
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": -5.0, "found_by_blocking_rules": True},
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True},
+        {"band_id": 3, "clerical_match_score": 1.0, "match_weight": 5.0, "found_by_blocking_rules": True},
+        {"band_id": 3, "clerical_match_score": 1.0, "match_weight": 6.0, "found_by_blocking_rules": True},
+    ]
+    assert compute_ht_f1_ci95(perfect_sample, [50000.0, 0.0, 0.0, 500.0], 0.0) is None
+    assert compute_ht_f1_ci95(perfect_sample, [2.0, 0.0, 0.0, 2.0], 0.0) == 0.0
+
+    zero_tp_sample = [
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": -5.0, "found_by_blocking_rules": True},
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": -6.0, "found_by_blocking_rules": True},
+        {"band_id": 3, "clerical_match_score": 0.0, "match_weight": 5.0, "found_by_blocking_rules": True},
+        {"band_id": 3, "clerical_match_score": 0.0, "match_weight": 6.0, "found_by_blocking_rules": True},
+    ]
+    assert compute_ht_f1_ci95(zero_tp_sample, [50000.0, 0.0, 0.0, 500.0], 0.0) is None
+    assert compute_ht_f1_ci95(zero_tp_sample, [2.0, 0.0, 0.0, 2.0], 0.0) == 0.0
+
+
+@st.composite
+def _ht_sample_strategy(draw: st.DrawFn) -> tuple[list[dict[str, Any]], list[float]]:
+    pops: list[float] = []
+    rows: list[dict[str, Any]] = []
+    for b in range(4):
+        active = draw(st.booleans())
+        if not active:
+            pops.append(0.0)
+            continue
+        n_h = draw(st.integers(min_value=2, max_value=6))
+        extra = draw(st.integers(min_value=0, max_value=500))
+        pops.append(float(n_h + extra))
+        for _ in range(n_h):
+            rows.append({"band_id": b, "clerical_match_score": draw(st.sampled_from([0.0, 1.0])), "match_weight": draw(st.sampled_from([-5.0, 5.0])), "found_by_blocking_rules": draw(st.booleans())})
+    return rows, pops
+
+
+@given(data=_ht_sample_strategy())
+@settings(max_examples=80, deadline=None)
+def test_property_compute_ht_f1_ci95_bounds_and_boundary_invariants(data: tuple[list[dict[str, Any]], list[float]]) -> None:
+    """Property: compute_ht_f1_ci95 is always None or finite in [0, 1], and never 0.0 on degenerate incomplete strata."""
+    rows, pops = data
+    ci = compute_ht_f1_ci95(rows, pops, 0.0)
+    if ci is None:
+        return
+    assert math.isfinite(ci)
+    assert 0.0 <= ci <= 1.0
+    incomplete = any(pops[b] > sum(1 for r in rows if r["band_id"] == b) for b in range(len(pops)) if pops[b] > 0.0)
+    has_tp = any(r["clerical_match_score"] >= 0.5 and r["found_by_blocking_rules"] and r["match_weight"] >= 0.0 for r in rows)
+    has_err = any((r["clerical_match_score"] >= 0.5) != (r["found_by_blocking_rules"] and r["match_weight"] >= 0.0) for r in rows)
+    if incomplete and (not has_tp or not has_err):
+        assert ci > 0.0
+
+
+def test_dashboard_kpis_surfaces_bcubed_invalid_uids_as_422(temp_project_store: ProjectStore) -> None:
+    """Verify dashboard KPIs surface BCUBED_INVALID_UIDS as an explicit RFC 9457 422 problem rather than swallowing it."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_baduid (unique_id VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_baduid VALUES ('1', 'e1'), ('2', 'e1'); "
+        "CREATE TABLE clusters_v1 (unique_id VARCHAR, cluster_id VARCHAR); "
+        "INSERT INTO clusters_v1 VALUES ('1', 'c1'), ('1', 'c2'); "
+        "CREATE VIEW clusters AS SELECT * FROM clusters_v1;"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "baduid", "truth_col": "cluster"}], "link_mode": "dedupe_only"})
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, settings_json={"link_type": "dedupe_only"}, applied=True, threshold_weight=0.0))
+        sess.commit()
+
+    with pytest.raises(FuseProblemError) as exc_info:
+        get_dashboard_kpis(store=temp_project_store)
+
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.code == "BCUBED_INVALID_UIDS"

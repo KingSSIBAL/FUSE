@@ -15,10 +15,12 @@ export interface ClusterMetrics {
   total_clusters?: number | undefined; singletons?: number | undefined; total_records?: number | undefined;
   f1?: number | undefined; b3_f1?: number | undefined; truth_col?: string | null | undefined;
   suspicious_clusters?: Array<Record<string, unknown>> | undefined;
+  density_summary?: { mean_density?: number | null | undefined; min_density?: number | null | undefined; max_density?: number | null | undefined } | null | undefined;
 }
 export interface ClusterSummaryRow extends Record<string, unknown> {
-  cluster_id: string; size: number; density: number; is_oversized_hairball: boolean;
+  cluster_id: string; size: number; density: number; is_oversized_hairball?: boolean | undefined;
 }
+const isHairballCluster = (flag: unknown, size: number): boolean => (typeof flag === 'boolean' ? flag : size > 500);
 interface SuspiciousClusterView {
   clusterId: string;
   size: number;
@@ -72,7 +74,7 @@ const parseSuspiciousClusters = (rawList: Array<Record<string, unknown>> | undef
         bridgeEdges.push([String(pair[0]), String(pair[1])]);
       }
     }
-    out.push({ clusterId, size, density, reason, bridgeEdges, isOversizedHairball: Boolean(item.is_oversized_hairball) || size > 500 });
+    out.push({ clusterId, size, density, reason, bridgeEdges, isOversizedHairball: isHairballCluster(item.is_oversized_hairball, size) });
   }
   return out;
 };
@@ -100,7 +102,7 @@ export function ClusterExplorer({
 
   const clusterList = useMemo(() => (Array.isArray(clusterListData) ? clusterListData : []), [clusterListData]);
   const error = clErr && !(clErr instanceof ApiError && (clErr.status === 404 || clErr.status === 409)) ? (clErr instanceof Error ? clErr.message : 'Failed to load clusters') : null;
-  const oversizedCount = useMemo(() => clusterList.filter((c) => c.is_oversized_hairball || (c.size ?? 0) > 500).length, [clusterList]);
+  const oversizedCount = useMemo(() => clusterList.filter((c) => isHairballCluster(c.is_oversized_hairball, c.size ?? 0)).length, [clusterList]);
   const filtered = useMemo(() => clusterList.filter((c) => (typeof c.density === 'number' && Number.isFinite(c.density) ? c.density : 0) >= density), [clusterList, density]);
   const suspiciousList = useMemo(() => parseSuspiciousClusters(clusterMetrics?.suspicious_clusters), [clusterMetrics?.suspicious_clusters]);
   const suspiciousById = useMemo(() => new Map(suspiciousList.map((s) => [s.clusterId, s])), [suspiciousList]);
@@ -109,7 +111,8 @@ export function ClusterExplorer({
   const total = clusterMetrics?.total_clusters ?? clusterList.length, singletons = clusterMetrics?.singletons ?? 0;
   const isTruncated = clusterList.length > 0 && total > clusterList.length;
   const ratio = total > 0 ? `${((singletons / total) * 100).toFixed(1)}%` : '0.0%';
-  const mean = clusterList.length > 0 ? formatProb(clusterList.reduce((a, c) => a + (typeof c.density === 'number' && Number.isFinite(c.density) ? c.density : 0), 0) / clusterList.length) : '0.000';
+  const summaryMean = clusterMetrics?.density_summary?.mean_density;
+  const mean = typeof summaryMean === 'number' && Number.isFinite(summaryMean) ? formatProb(summaryMean) : (clusterList.length > 0 ? formatProb(clusterList.reduce((a, c) => a + (typeof c.density === 'number' && Number.isFinite(c.density) ? c.density : 0), 0) / clusterList.length) : '0.000');
 
   const columns = useMemo<ColumnDef<ClusterSummaryRow>[]>(() => [
     { accessorKey: 'cluster_id', header: 'Cluster ID' },
@@ -119,7 +122,7 @@ export function ClusterExplorer({
       accessorKey: 'is_oversized_hairball',
       header: 'Hairball gate (> 500)',
       cell: (i) => {
-        const isHairball = Boolean(i.getValue()) || (i.row.original.size ?? 0) > 500;
+        const isHairball = isHairballCluster(i.getValue(), i.row.original.size ?? 0);
         const bridges = suspiciousById.get(i.row.original.cluster_id)?.bridgeEdges.length ?? 0;
         return (
           <Group gap={4}>

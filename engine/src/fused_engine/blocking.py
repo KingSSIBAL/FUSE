@@ -272,14 +272,23 @@ def _resolve_cfg_map(cfg: Any, store: Any) -> Mapping[str, Any] | None:
     return cfg if isinstance(cfg, Mapping) else None
 
 
-def compute_total_possible_pairs(con: Any, input_tables: Any, link_type: str = "dedupe_only", store: Any = None) -> int:
-    tbls, lt = _tables(con, input_tables), su.normalize_link_mode(link_type)
-    targets = tbls if lt not in ("dedupe", "dedupe_only") and len(tbls) > 1 else [tbls[0]]
-    cnts = [su.count_table_rows(con, t, store) for t in targets]
+def total_pairs_from_counts(cnts: Sequence[int], link_type: str = "dedupe_only") -> int:
     tot = sum(cnts)
+    lt = su.normalize_link_mode(link_type)
     if lt in ("link", "link_only"):
         return max(0, (tot * tot - sum(c * c for c in cnts)) // 2) if len(cnts) >= 2 else 0
     return max(0, tot * (tot - 1) // 2)
+
+
+def compute_total_possible_pairs(con: Any, input_tables: Any, link_type: str = "dedupe_only", store: Any = None) -> int:
+    tbls = _tables(con, input_tables)
+    lt = su.normalize_link_mode(link_type)
+    targets = tbls if lt not in ("dedupe", "dedupe_only") and len(tbls) > 1 else [tbls[0]]
+    return total_pairs_from_counts([su.count_table_rows(con, t, store) for t in targets], lt)
+
+
+def _clamp_est(val: int, cap: int | None) -> int:
+    return min(val, cap) if cap is not None else val
 
 
 def _prepare_count_ctx(con: Any, input_tables: Any, rules: Any, kw: Mapping[str, Any]) -> dict[str, Any]:
@@ -295,11 +304,12 @@ def _prepare_count_ctx(con: Any, input_tables: Any, rules: Any, kw: Mapping[str,
     all_targets = tbls if lt not in ("dedupe", "dedupe_only") and len(tbls) > 1 else [tbls[0]]
     cnts = [su.count_table_rows(con, t, store) for t in all_targets]
     tot = sum(cnts)
+    max_pairs = total_pairs_from_counts(cnts, lt)
     non_empty = [t for t, c in zip(all_targets, cnts, strict=True) if c > 0]
     targets = non_empty or all_targets
     if len(norm) > 1 and (kp := set(filter_rules_for_tables(con, targets, [x[2] for x in norm]))):
         norm = [x for x in norm if x[2] in kp] or norm
-    return {"norm": norm, "all_targets": all_targets, "targets": targets, "tot": tot, "non_empty": non_empty, "lt": lt, "prop": prop, "seed": seed, "store": store}
+    return {"norm": norm, "all_targets": all_targets, "targets": targets, "tot": tot, "max_pairs": max_pairs, "non_empty": non_empty, "lt": lt, "prop": prop, "seed": seed, "store": store}
 
 
 def _count_kwargs(ctx: Mapping[str, Any], con: Any, raw_cfg: Any, raw_uid: Any) -> dict[str, Any]:
@@ -312,20 +322,39 @@ def _count_kwargs(ctx: Mapping[str, Any], con: Any, raw_cfg: Any, raw_uid: Any) 
 
 def _run_count_queries(con: Any, ctx: Mapping[str, Any], norm: list[tuple[str, str, str, Any, str]], hs: list[str], hit: dict[int, int], pfx: str, ckw: Mapping[str, Any]) -> tuple[list[ComparisonCountResult], list[dict[str, Any]]]:
     fn = count_splink_comparisons_from_blocking_rules
+    cap = int(ctx["max_pairs"]) if float(ckw["record_sample_proportion"]) < 1.0 else None
     crecs = fn(con, ctx["targets"], [sr for _, _, _, sr, _ in norm], **ckw)
     res: list[ComparisonCountResult] = []
     wr: list[BlockingCache] = []
     for i, (rid, rsql, _esql, srule, fp) in enumerate(norm):
         rec = crecs[i] if i < len(crecs) else {}
-        cum = max(0, int(rec.get("cumulative_comparison_count") or 0))
+        cum = _clamp_est(max(0, int(rec.get("cumulative_comparison_count") or 0)), cap)
         if i not in hit:
             d0 = rec if i == 0 else (fn(con, ctx["targets"], [srule], **ckw) or [{}])[0]
             k = "marginal_comparison_count" if i == 0 else "cumulative_comparison_count"
-            hit[i] = max(0, int(d0.get(k, cum if i == 0 else 0) or 0))
+            hit[i] = _clamp_est(max(0, int(d0.get(k, cum if i == 0 else 0) or 0)), cap)
             wr.append(BlockingCache(rule_hash=hs[i], input_fingerprint=f"{pfx}|{fp}", est_pairs=hit[i]))
-        res.append(ComparisonCountResult(rid, rsql, hit[i], cum))
+        res.append(ComparisonCountResult(rid, rsql, _clamp_est(hit[i], cap), cum))
     _persist_blocking_cache(ctx["store"], wr)
     return res, crecs
+
+
+def count_or_rule_union(con: Any, input_tables: Any, branches: Sequence[Any], **kw: Any) -> int:
+    ctx = _prepare_count_ctx(con, input_tables, branches, kw)
+    norm = ctx["norm"]
+    if not norm or not ctx["tot"] or (ctx["lt"] in ("link", "link_only") and len(ctx["non_empty"]) < 2):
+        return 0
+    ckw = _count_kwargs(ctx, con, kw.get("cfg"), kw.get("unique_id_col"))
+    cap = int(ctx["max_pairs"]) if float(ckw["record_sample_proportion"]) < 1.0 else None
+    pfx = f"{','.join(ctx['all_targets'])}|{ctx['lt']}|{ctx['prop']}|{ctx['seed']}|{ctx['tot']}"
+    fp = "||OR||".join(x[4] for x in norm)
+    h = hashlib.sha256(f"{pfx}|{fp}".encode()).hexdigest()
+    if 0 in (hit := _lookup_blocking_cache(ctx["store"], [h])):
+        return _clamp_est(hit[0], cap)
+    crecs = count_splink_comparisons_from_blocking_rules(con, ctx["targets"], [sr for _, _, _, sr, _ in norm], **ckw)
+    est = _clamp_est(max(0, int((crecs[-1] if crecs else {}).get("cumulative_comparison_count") or 0)), cap)
+    _persist_blocking_cache(ctx["store"], [BlockingCache(rule_hash=h, input_fingerprint=f"{pfx}|{fp}", est_pairs=est)])
+    return est
 
 
 def count_comparisons_with_records(con: Any, input_tables: Any, rules: Any, **kw: Any) -> tuple[list[ComparisonCountResult], list[dict[str, Any]] | None, int, float]:
@@ -340,8 +369,10 @@ def count_comparisons_with_records(con: Any, input_tables: Any, rules: Any, **kw
     hit = _lookup_blocking_cache(ctx["store"], hs)
     ckw = _count_kwargs(ctx, con, kw.get("cfg"), kw.get("unique_id_col"))
     eff_prop = float(ckw["record_sample_proportion"])
+    cap = int(ctx["max_pairs"]) if eff_prop < 1.0 else None
     if len(norm) == 1 and 0 in hit:
-        return [ComparisonCountResult(norm[0][0], norm[0][1], hit[0], hit[0])], None, tot, eff_prop
+        clamped = _clamp_est(hit[0], cap)
+        return [ComparisonCountResult(norm[0][0], norm[0][1], clamped, clamped)], None, tot, eff_prop
     res, crecs = _run_count_queries(con, ctx, norm, hs, hit, pfx, ckw)
     return res, crecs, tot, eff_prop
 

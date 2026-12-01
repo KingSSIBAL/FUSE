@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 import splink.comparison_library as cl
 from splink import SettingsCreator
 from splink.internals import labelling_tool as _slt
@@ -19,7 +20,6 @@ from fused_engine.splink_layer import _compat, predict, slt_scoring, training
 
 if TYPE_CHECKING:
     import duckdb
-    import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -573,3 +573,21 @@ def test_prepare_widened_multisource_views_strips_shadowing_source_dataset(ephem
     assert "source_dataset" not in cols_v2
     assert len(pred2) == 1
     assert "src_origin" not in cols_v3
+
+
+def test_slt_row_guards_non_finite_and_bool_scores() -> None:
+    """Verify _slt_row falls back to match_weight=0.0 and match_probability=0.5 on NaN, Inf, and bool inputs (#39)."""
+    # Arrange
+    bad_rows: list[dict[str, Any]] = [
+        {"unique_id_l": "1", "unique_id_r": "2", "match_weight": float("nan"), "match_probability": float("nan")},
+        {"unique_id_l": "1", "unique_id_r": "2", "match_weight": float("inf"), "match_probability": float("-inf")},
+        {"unique_id_l": "1", "unique_id_r": "2", "match_weight": True, "match_probability": True},
+    ]
+
+    # Act
+    cleaned = [slt_scoring._slt_row(r, "unique_id", "source_dataset", {"unique_id"}) for r in bad_rows]
+
+    # Assert
+    for row in cleaned:
+        assert row["match_weight"] == pytest.approx(0.0)
+        assert row["match_probability"] == pytest.approx(0.5)

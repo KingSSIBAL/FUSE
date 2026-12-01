@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from splink.blocking_rule_library import CustomRule
 from sqlalchemy import select
 
-from fused_engine.api.routers.blocking import analyse_blocking_rules, get_blocking_suggestions, skew_cache_key, validate_rules_or_400
+from fused_engine.api.routers.blocking import analyse_blocking_rules, estimate_suggestion_pairs, get_blocking_suggestions, skew_cache_key, validate_rules_or_400
 from fused_engine.blocking import count_comparisons, detect_block_skew, expand_blocking_rule, extract_rule_sql, filter_branch_arrays, split_top_level_or_rules, validate_blocking_sql
 from fused_engine.schemas import BlockingAnalysisRequest, BlockingRule
 from fused_engine.splink_layer.predict import create_splink_linker
@@ -354,3 +354,37 @@ def test_extract_rule_sql_supports_custom_rule_and_blocking_rule_creator() -> No
     assert extract_rule_sql(CustomRule("l.a = r.a")) == "l.a = r.a"
     assert extract_rule_sql({"sql_condition": "l.b = r.b"}) == "l.b = r.b"
     assert extract_rule_sql(brl.block_on("city")) == 'l."city" = r."city"'
+
+
+@pytest.mark.asyncio
+async def test_analyse_overlapping_or_rule_deduplicates_union_and_clamps_sampled_estimates(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify overlapping OR rules report deduplicated union pair_count and sampled estimates clamp to total_possible_pairs."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_or_ov (unique_id INT, a VARCHAR, b VARCHAR, c VARCHAR); INSERT INTO src_or_ov VALUES (1,'X','Y','P'),(2,'X','Y','Q'),(3,'X','Y','R'),(4,'X','Y','S');")
+    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "or_ov"}]})
+    r_disjoint = BlockingRule(id="r_c", rule_sql="l.c = r.c")
+    r_overlap = BlockingRule(id="r_or", rule_sql="l.a = r.a OR l.b = r.b")
+
+    resp_single = await client.post("/api/v1/blocking/analyse", json={"rules": [r_overlap.model_dump()]})
+    resp_second = await client.post("/api/v1/blocking/analyse", json={"rules": [r_disjoint.model_dump(), r_overlap.model_dump()]})
+    assert resp_single.status_code == 200
+    assert resp_single.json()["total_possible_pairs"] == 6
+    assert resp_single.json()["results"][0]["pair_count"] == 6
+    assert resp_single.json()["cumulative_pair_count"] == 6
+    assert resp_second.status_code == 200
+    assert [r["pair_count"] for r in resp_second.json()["results"]] == [0, 6]
+
+    con.execute("CREATE TABLE sug_big (unique_id INT, k VARCHAR); INSERT INTO sug_big SELECT i, 'ALL' FROM range(1, 2001) t(i);")
+    with patch("fused_engine.blocking.count_splink_comparisons_from_blocking_rules", return_value=[{"marginal_comparison_count": 9_999_999, "cumulative_comparison_count": 9_999_999}]):
+        clamped = count_comparisons(con, "sug_big", ["l.k = r.k"], record_sample_proportion=0.05)
+    assert clamped[0].pair_count == 1_999_000
+    assert clamped[0].cumulative_pair_count == 1_999_000
+
+    with patch("fused_engine.api.routers.blocking.count_table_rows", side_effect=lambda c, t, s=None: 1_000_001 if t == "sug_big" else 0):
+        est_sug = estimate_suggestion_pairs(con, ["sug_big"], ["k"], "dedupe_only", [{"k": "k"}], seed=1)
+    max_sug = 1_000_001 * 1_000_000 // 2
+    assert est_sug <= max_sug
+    temp_project_store.set_table_count("sug_big", 1_000_001)
+    with patch("fused_engine.api.routers.blocking.compute_total_possible_pairs", return_value=500):
+        est_clamped = estimate_suggestion_pairs(con, ["sug_big"], ["k"], "dedupe_only", [{"k": "k"}], seed=42, store=temp_project_store)
+    assert est_clamped == 500

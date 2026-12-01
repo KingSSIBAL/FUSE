@@ -21,6 +21,10 @@ export function formatWeight(w?: number | null, signed = false, fallback = '—'
 
 export function formatProb(p?: number | null, signed = false, fallback = '—'): string {
   if (typeof p !== 'number' || !Number.isFinite(p)) return fallback;
+  if (!signed) {
+    if (p > 0 && p < 0.001) return '<0.001';
+    if (p > 0.999 && p < 1) return '>0.999';
+  }
   const rounded = Math.round(p * 1000) / 1000 || 0;
   const formatted = rounded.toFixed(3);
   return signed && rounded > 0 ? `+${formatted}` : formatted;

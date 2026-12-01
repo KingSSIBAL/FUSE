@@ -737,3 +737,93 @@ def test_persist_incremental_results_bak_parquet_rollback_on_failure(tmp_path: P
                 assert outputs.list_bridge_items(store=st) == []
         finally:
             con.close()
+
+
+def test_link_only_incremental_eviction_3source_weights_and_split_cids(tmp_path: Path) -> None:
+    """Verify link_only SBL avoids evicted singleton CID collisions, queries real 3-source intra-cluster weights, and splits 3+ clusters cleanly."""
+    with ProjectStore(tmp_path / "sbl_evict_2src") as st2:
+        st2.initialize_layout("SblEvict2")
+        st2.write_config({**st2.read_config(), "link_mode": "link_only", "sources": [{"name": "A"}, {"name": "B"}]})
+        c2 = st2.get_duckdb_cursor()
+        try:
+            c2.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('A:1', 'A:1'), ('A:1', 'B:2'); "
+                "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('A', '1', 'B', '2', 5.0);"
+            )
+            incremental.match_incremental_subgraph(
+                c2,
+                st2,
+                [{"unique_id": "0", "source_dataset": "A", "candidate_links": [{"target_uid": "2", "target_source_dataset": "B", "match_weight": 9.0}]}],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v1",
+                persist=True,
+            )
+            m2 = dict(c2.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert m2["A:0"] == m2["B:2"]
+            assert m2["A:1"] != m2["A:0"]
+        finally:
+            c2.close()
+
+    with ProjectStore(tmp_path / "sbl_3src_real") as st3:
+        st3.initialize_layout("Sbl3Src")
+        st3.write_config({**st3.read_config(), "link_mode": "link_only", "sources": [{"name": "A"}, {"name": "B"}, {"name": "C"}]})
+        c3 = st3.get_duckdb_cursor()
+        try:
+            c3.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('A:1', 'A:1'), ('A:1', 'B:1'), ('A:1', 'C:1'); "
+                "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('A', '1', 'B', '1', 5.0), ('B', '1', 'C', '1', 8.0);"
+            )
+            incremental.match_incremental_subgraph(
+                c3,
+                st3,
+                [{"unique_id": "2", "source_dataset": "B", "candidate_links": [{"target_uid": "1", "target_source_dataset": "C", "match_weight": 6.0}]}],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v1",
+                persist=True,
+            )
+            m3_weaker = dict(c3.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert m3_weaker["A:1"] == m3_weaker["B:1"] == m3_weaker["C:1"]
+            assert m3_weaker["B:2"] != m3_weaker["A:1"]
+
+            incremental.match_incremental_subgraph(
+                c3,
+                st3,
+                [{"unique_id": "3", "source_dataset": "B", "candidate_links": [{"target_uid": "1", "target_source_dataset": "C", "match_weight": 9.5}]}],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v1",
+                persist=True,
+            )
+            m3_split = dict(c3.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert m3_split["A:1"] == m3_split["B:1"]
+            assert m3_split["B:3"] == m3_split["C:1"]
+            assert m3_split["A:1"] != m3_split["B:3"]
+        finally:
+            c3.close()
+
+
+def test_two_hop_intra_batch_chain_quarantined_as_bridges(tmp_path: Path) -> None:
+    """Verify a 2-hop new-record chain c1 -- d1 -- d2 -- c2 within one batch quarantines as bridges instead of merging c1 and c2."""
+    with ProjectStore(tmp_path / "inc_2hop_br") as st:
+        st.initialize_layout("Inc2Hop")
+        con = st.get_duckdb_cursor()
+        try:
+            write_parquet_atomic(st, "SELECT 'c1' AS cluster_id, 'p1' AS unique_id UNION ALL SELECT 'c2', 'p2'", st.cache_dir / "clusters_v1.parquet", con=con, mount_view_as="clusters")
+            batch = [_lnk("d1", ("p1", 8.0), ("d2", 8.0)), _lnk("d2", ("p2", 8.0), ("d1", 8.0))]
+            res = incremental.match_incremental_subgraph(con, st, batch, clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=True)
+            assert res["touched_clusters"] == ["c1", "c2"]
+            assert len(res["bridges_queued"]) == 2
+            cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert cmap["p1"] == "c1"
+            assert cmap["p2"] == "c2"
+        finally:
+            con.close()

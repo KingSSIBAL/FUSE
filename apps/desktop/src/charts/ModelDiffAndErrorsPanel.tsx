@@ -49,14 +49,42 @@ interface ErrorsPayload { run_id: string; total_errors: number; errors: ErrorPai
 
 const fmtPairSide = (id: string, src?: string): string => (src && src !== 'default' ? `${src}:${id}` : id);
 
-const fmtPrior = (v: number | null | undefined): string =>
-  typeof v === 'number' && Number.isFinite(v) ? v.toFixed(6) : '—';
+const fmtPrior = (v: number | null | undefined): string => {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
+  const clean = Object.is(v, -0) || Math.abs(v) < 1e-12 ? 0 : v;
+  if (clean !== 0 && Math.abs(clean) < 1e-4) return clean.toExponential(2);
+  return (Number(clean.toFixed(6)) || 0).toFixed(6);
+};
 
-const fmtSignedPrior = (v: number | null | undefined): string =>
-  typeof v === 'number' && Number.isFinite(v) ? `${v > 0 ? '+' : ''}${v.toFixed(6)}` : '—';
+const fmtSignedPrior = (v: number | null | undefined): string => {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
+  const clean = Object.is(v, -0) || Math.abs(v) < 1e-12 ? 0 : v;
+  if (clean !== 0 && Math.abs(clean) < 1e-4) return `${clean > 0 ? '+' : ''}${clean.toExponential(2)}`;
+  const rounded = Number(clean.toFixed(6)) || 0;
+  return `${rounded > 0 ? '+' : ''}${rounded.toFixed(6)}`;
+};
 
-const deltaBadgeColor = (delta: number | null | undefined): string => {
-  if (typeof delta !== 'number' || !Number.isFinite(delta) || delta === 0) return 'gray';
+const fmtParamProb = (v: number | null | undefined): string => {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
+  const clean = Object.is(v, -0) || Math.abs(v) < 1e-12 ? 0 : v;
+  if (clean === 0) return '0.000';
+  if (Math.abs(clean) < 1e-4) return clean.toExponential(2);
+  if (Math.abs(clean) < 1e-3) return clean.toFixed(6);
+  return formatProb(clean);
+};
+
+const fmtParamDelta = (v: number | null | undefined): string => {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
+  const clean = Object.is(v, -0) || Math.abs(v) < 1e-12 ? 0 : v;
+  if (clean === 0) return '0.000';
+  const abs = Math.abs(clean);
+  if (abs < 1e-4) return `${clean > 0 ? '+' : '-'}${abs.toExponential(2)}`;
+  if (abs < 1e-3) return `${clean > 0 ? '+' : '-'}${abs.toFixed(6)}`;
+  return formatProb(clean, true);
+};
+
+const deltaBadgeColor = (delta: number | null | undefined, minAbs = 5e-4): string => {
+  if (typeof delta !== 'number' || !Number.isFinite(delta) || Math.abs(delta) < minAbs) return 'gray';
   return delta > 0 ? 'blue' : 'orange';
 };
 
@@ -86,10 +114,10 @@ function ParamDiffTable({ comparisons, changedOnly }: { comparisons: ComparisonD
           <Table.Tr key={`${r.column}-${r.label}-${String(i)}`}>
             <Table.Td ff="monospace" fw={600}>{r.column}</Table.Td>
             <Table.Td>{r.label}</Table.Td>
-            <Table.Td ta="right" ff="monospace" className="tabular-nums">{formatProb(r.m_left)} → {formatProb(r.m_right)}</Table.Td>
-            <Table.Td ta="right" ff="monospace" className="tabular-nums"><Badge size="xs" variant="light" color={deltaBadgeColor(r.m_delta)} className="tabular-nums">{formatProb(r.m_delta, true)}</Badge></Table.Td>
-            <Table.Td ta="right" ff="monospace" className="tabular-nums">{formatProb(r.u_left)} → {formatProb(r.u_right)}</Table.Td>
-            <Table.Td ta="right" ff="monospace" className="tabular-nums"><Badge size="xs" variant="light" color={deltaBadgeColor(r.u_delta)} className="tabular-nums">{formatProb(r.u_delta, true)}</Badge></Table.Td>
+            <Table.Td ta="right" ff="monospace" className="tabular-nums">{fmtParamProb(r.m_left)} → {fmtParamProb(r.m_right)}</Table.Td>
+            <Table.Td ta="right" ff="monospace" className="tabular-nums"><Badge size="xs" variant="light" color={deltaBadgeColor(r.m_delta, 1e-12)} className="tabular-nums">{fmtParamDelta(r.m_delta)}</Badge></Table.Td>
+            <Table.Td ta="right" ff="monospace" className="tabular-nums">{fmtParamProb(r.u_left)} → {fmtParamProb(r.u_right)}</Table.Td>
+            <Table.Td ta="right" ff="monospace" className="tabular-nums"><Badge size="xs" variant="light" color={deltaBadgeColor(r.u_delta, 1e-12)} className="tabular-nums">{fmtParamDelta(r.u_delta)}</Badge></Table.Td>
             <Table.Td ta="right" ff="monospace" className="tabular-nums">{formatWeight(r.weight_delta, true)}</Table.Td>
           </Table.Tr>
         ))}
@@ -189,7 +217,7 @@ export function ModelDiffAndErrorsPanel({ defaultEvalMode = 'auto' }: { defaultE
                 </Badge>
               ))}
               {priorDiff && (
-                <Badge size="sm" variant="outline" color={deltaBadgeColor(priorDiff.delta)} ff="monospace" className="tabular-nums">
+                <Badge size="sm" variant="outline" color={deltaBadgeColor(priorDiff.delta, 1e-12)} ff="monospace" className="tabular-nums">
                   Prior λ: {fmtPrior(priorDiff.left)} → {fmtPrior(priorDiff.right)} ({fmtSignedPrior(priorDiff.delta)})
                 </Badge>
               )}

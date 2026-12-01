@@ -447,6 +447,9 @@ def test_memory_governor_limits_low_memory_and_temp_spill(tot_gb: float, av_gb: 
     cfg = dict(con.execute("SELECT name, value FROM duckdb_settings() WHERE name IN ('max_memory','threads','preserve_insertion_order')").fetchall())
     assert cfg["preserve_insertion_order"] == "false"
     assert "max_memory" in cfg
+    assert gov.format_bytes_for_duckdb(256 << 20) == "256MiB"
+    assert gov.format_bytes_for_duckdb(1023 << 20) == "1023MiB"
+    assert gov.format_bytes_for_duckdb(1024 << 20) == "1.00GiB"
 
 
 @pytest.mark.asyncio

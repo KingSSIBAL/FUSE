@@ -554,3 +554,69 @@ def test_cluster_single_best_links_three_sources_triangle_and_ties(ephemeral_duc
     assert s3_map[("C", "2")] != s3_map[("A", "1")]
     assert drop_map["A:1"] == drop_map["B:1"] == drop_map["C:1"]
     assert len({drop_map["A:2"], drop_map["B:2"], drop_map["B:3"]}) == 3
+
+
+def test_tf_cache_meta_fingerprint_invalidates_on_mode_switch_and_table_update(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify tf_<col>.meta.json invalidates stale cached TF Parquet across link_only <-> dedupe_only switches and norm_ updates (#22)."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE norm_crm (unique_id INT, sn VARCHAR); INSERT INTO norm_crm VALUES (1, 'Smith'), (2, 'UniqueA');")
+    con.execute("CREATE TABLE norm_erp (unique_id INT, sn VARCHAR); INSERT INTO norm_erp SELECT i, 'Other' FROM range(1, 999) t(i);")
+    cache_dir = tmp_path / "tf_meta_cache"
+    cache_dir.mkdir()
+
+    # Act
+    splink_tf.compute_tf_table(con, {"crm": "norm_crm", "erp": "norm_erp"}, "sn", cache_dir=cache_dir, force=False)
+    tf_multi = dict(con.execute("SELECT sn, tf_sn FROM tf_sn").fetchall())
+    pq_cols = [str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{(cache_dir / 'tf_sn.parquet').as_posix()}')").fetchall()]
+
+    splink_tf.compute_tf_table(con, {"crm": "norm_crm"}, "sn", cache_dir=cache_dir, force=False)
+    tf_dedupe = dict(con.execute("SELECT sn, tf_sn FROM tf_sn").fetchall())
+
+    con.execute("UPDATE norm_crm SET sn = 'Smith' WHERE unique_id = 2")
+    splink_tf.compute_tf_table(con, {"crm": "norm_crm"}, "sn", cache_dir=cache_dir, force=False)
+    tf_updated = dict(con.execute("SELECT sn, tf_sn FROM tf_sn").fetchall())
+
+    # Assert
+    assert (cache_dir / "tf_sn.meta.json").is_file()
+    assert pq_cols == ["sn", "tf_sn"]
+    assert tf_multi["Smith"] == pytest.approx(0.001)
+    assert tf_dedupe["Smith"] == pytest.approx(0.5)
+    assert tf_updated["Smith"] == pytest.approx(1.0)
+
+
+def test_pairwise_truth_metrics_unrounded_boundary_dedup_and_native_colon_pks(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify exact unrounded threshold KPIs (#1), canonical pair dedup + self-pair exclusion (#9), and native colon PKs (#26-partA)."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE bnd_truth (unique_id INT, cluster INT); "
+        "INSERT INTO bnd_truth VALUES (1, 10), (2, 20), (3, 30), (4, 30); "
+        "CREATE TABLE bnd_scored (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+        "INSERT INTO bnd_scored VALUES (1, 2, -0.04), (3, 4, 5.0); "
+        "CREATE TABLE dup_truth (unique_id INT, cluster VARCHAR); "
+        "INSERT INTO dup_truth VALUES (1, 'c1'), (2, 'c1'), (3, 'c2'); "
+        "CREATE TABLE dup_scored (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+        "INSERT INTO dup_scored VALUES (1, 2, 5.0), (2, 1, 4.0), (1, 1, 9.0), (2, 2, 9.0); "
+        "CREATE TABLE col_pk_truth (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+        "INSERT INTO col_pk_truth VALUES ('acct', 'acct:10', 'e1'), ('acct', '10', 'e2'), ('other', '1', 'e1'); "
+        "CREATE TABLE col_pk_scored (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO col_pk_scored VALUES ('acct:10', 'acct', '1', 'other', 6.0);"
+    )
+
+    # Act
+    m_bnd = training.compute_splink_pairwise_truth_metrics(con, "bnd_scored", "bnd_truth", "unique_id", "CAST(cluster AS VARCHAR)", threshold_weight=0.0)
+    m_dup = training.compute_splink_pairwise_truth_metrics(con, "dup_scored", "dup_truth", "unique_id", "cluster", threshold_weight=0.0)
+    m_col = training.compute_splink_pairwise_truth_metrics(con, "col_pk_scored", "col_pk_truth", "unique_id", "cluster", link_type="link_only", threshold_weight=0.0)
+
+    # Assert
+    assert m_bnd["precision"] == pytest.approx(1.0)
+    assert m_bnd["recall"] == pytest.approx(1.0)
+    assert m_bnd["f1"] == pytest.approx(1.0)
+    assert m_dup["precision"] == pytest.approx(1.0)
+    assert m_dup["recall"] == pytest.approx(1.0)
+    assert m_dup["mcc"] == pytest.approx(1.0)
+    assert m_col["precision"] == pytest.approx(1.0)
+    assert m_col["recall"] == pytest.approx(1.0)
+    assert m_col["f1"] == pytest.approx(1.0)
+    assert m_col["pr_auc"] == pytest.approx(1.0)

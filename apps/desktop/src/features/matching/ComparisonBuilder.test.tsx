@@ -600,3 +600,96 @@ describe('ComparisonBuilder roving listbox keyboard navigation', () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 });
+
+describe('ComparisonLevelEditor SQL parity & probability clamping (#13-UI, #19-UI, #35)', () => {
+  beforeEach(resetComparisonMocks);
+
+  it('emits empty-string length guards without -100 for Jaccard, TRY_CAST null for string dob, (=) OR for pct diff, and partner-aware Haversine', async () => {
+    const actual = await vi.importActual<typeof import('./ComparisonLevelEditor')>('./ComparisonLevelEditor');
+    const jaccardStr = actual.ensureValidLevelEnvelope('bio', [
+      actual.buildLibraryComparisonLevel('JaccardLevel', 'bio'),
+    ]);
+    expect(jaccardStr[0]?.sqlCondition).toBe('"bio_l" IS NULL OR "bio_r" IS NULL OR length("bio_l") = 0 OR length("bio_r") = 0');
+    expect(jaccardStr[0]?.sqlCondition).not.toContain('-100');
+
+    const jaccardInt = actual.ensureValidLevelEnvelope('zip', [
+      actual.buildLibraryComparisonLevel('JaccardLevel', 'zip', undefined, 'INTEGER'),
+    ], 'INTEGER');
+    expect(jaccardInt[0]?.sqlCondition).toBe('"zip_l" IS NULL OR "zip_r" IS NULL OR length(CAST("zip_l" AS VARCHAR)) = 0 OR length(CAST("zip_r" AS VARCHAR)) = 0');
+
+    const dobStr = actual.buildPresetComparisonLevels('dob', 'dob');
+    expect(dobStr[0]?.sqlCondition).toBe('TRY_CAST("dob_l" AS DATE) IS NULL OR TRY_CAST("dob_r" AS DATE) IS NULL');
+
+    const pctLvl = actual.buildLibraryComparisonLevel('PercentageDifferenceLevel', 'amount');
+    expect(pctLvl.sqlCondition.startsWith('("amount_l" = "amount_r") OR ')).toBe(true);
+
+    const distLvl = actual.buildLibraryComparisonLevel('DistanceInKMLevel', 'lat', 'lon');
+    expect(distLvl.sqlCondition).toContain('asin(LEAST(1.0, sqrt(');
+    expect(distLvl.sqlCondition).toContain('"lon_r"');
+    const distEnv = actual.ensureValidLevelEnvelope('lat', [distLvl]);
+    expect(distEnv[0]?.sqlCondition).toBe('("lat_l" IS NULL OR "lat_r" IS NULL) OR ("lon_l" IS NULL OR "lon_r" IS NULL)');
+
+    expect(() => actual.buildLibraryComparisonLevel('DistanceInKMLevel', 'lat')).toThrow(/partner/i);
+    expect(() => actual.buildLibraryComparisonLevel('DistanceInKMLevel', 'lat', 'lat')).toThrow(/partner/i);
+  });
+
+  it('clamps m/u to [1e-6, 1 - 1e-6], preserves 6-decimal u=1e-6, and clears/disables fix flags without valid probabilities', async () => {
+    const actual = await vi.importActual<typeof import('./ComparisonLevelEditor')>('./ComparisonLevelEditor');
+    const RealEditor = actual.ComparisonLevelEditor;
+    const clampedRaw = actual.mapRawLevel({
+      sql_condition: '"ssn_l" = "ssn_r"',
+      label_for_charts: 'Exact SSN',
+      m_probability: 0.9999999,
+      u_probability: 1e-9,
+      fix_m_probability: true,
+    }, 1);
+    expect(clampedRaw.mProbability).toBeCloseTo(0.999999, 6);
+    expect(clampedRaw.uProbability).toBeCloseTo(1e-6, 9);
+    expect(clampedRaw.matchWeight).toBeCloseTo(Math.log2(0.999999 / 1e-6), 4);
+
+    const unsetFixed = actual.mapRawLevel({
+      sql_condition: '"ssn_l" = "ssn_r"',
+      label_for_charts: 'Unset Fixed',
+      m_probability: null,
+      u_probability: 1,
+      fix_m_probability: true,
+      fix_u_probability: true,
+    }, 1);
+    expect(unsetFixed.fixMProbability).toBe(false);
+    expect(unsetFixed.fixUProbability).toBe(false);
+
+    let latest: ComparisonLevelItem[] = [
+      actual.mapRawLevel({ sql_condition: '"ssn_l" IS NULL OR "ssn_r" IS NULL', is_null_level: true, label_for_charts: 'Null' }, 0),
+      actual.mapRawLevel({ sql_condition: '"ssn_l" = "ssn_r"', label_for_charts: 'Exact', m_probability: 0.95, u_probability: 0.000001, fix_m_probability: true }, 1),
+      actual.mapRawLevel({ sql_condition: 'ELSE', label_for_charts: 'Else' }, 2),
+    ];
+    function ClampHarness(): React.JSX.Element {
+      const [lvls, setLvls] = useState(latest);
+      return (
+        <RealEditor
+          selectedCol="ssn"
+          partnerCol="ssn"
+          preset="exact"
+          onPresetChange={vi.fn()}
+          paletteLevels={[{ name: 'DistanceInKMLevel', category: 'Geo', description: 'Geo km', example: '' }]}
+          levels={lvls}
+          onLevelsChange={(next) => { latest = next; setLvls(next); }}
+        />
+      );
+    }
+    render(<ClampHarness />);
+    expect((screen.getByTestId('add-library-level-btn') as HTMLButtonElement).disabled).toBe(true);
+    const uInputs = screen.getAllByLabelText('u probability') as HTMLInputElement[];
+    const mInputs = screen.getAllByLabelText('m probability') as HTMLInputElement[];
+    expect(uInputs[0]?.value).toBe('0.000001');
+    expect((screen.getByLabelText('Fix m probability on level 3') as HTMLInputElement).disabled).toBe(true);
+
+    fireEvent.change(mInputs[0]!, { target: { value: '' } });
+    const saved = actual.computeUpdatedComparisons([], 'ssn', latest);
+    expect((saved[0]?.comparison_levels as Array<Record<string, unknown>>)[1]).toMatchObject({
+      m_probability: null,
+      fix_m_probability: false,
+      u_probability: 0.000001,
+    });
+  });
+});
