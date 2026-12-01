@@ -475,3 +475,63 @@ async def test_human_preserved_autolabel_pool_charts_and_imported_label_merge(cl
         s.commit()
         merged_rows = load_sqlite_label_rows(s, ls_id)
     assert any((str(r[0]), str(r[1])) == ("3", "4") for r in merged_rows)
+
+
+@pytest.mark.asyncio
+async def test_cte_queue_pair_dedup_largest_remainder_global_uncertain_spillover_and_suspicious_bridge(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify #16/#30 undirected pair dedup, Hamilton quotas, global uncertain rank, proportional spillover, and suspicious >=th priority."""
+    con = temp_project_store.get_duckdb_connection()
+    disjoint_rows = [*((str(i), str(i + 200), 0.02 * i) for i in range(1, 25)), *((str(i), str(i + 200), 4.5 + 0.1 * (i % 4)) for i in range(30, 50)), *((str(i), str(i + 200), 3.0 + 0.1 * (i - 60)) for i in range(60, 68))]
+    con.execute("CREATE TABLE q_disjoint (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
+    con.executemany("INSERT INTO q_disjoint VALUES (?, ?, ?)", disjoint_rows)
+    susp_list = [str(i) for i in range(60, 68)]
+
+    expected_quotas = {1: (1, 0, 0), 3: (2, 1, 0), 5: (4, 1, 0), 7: (5, 1, 1), 10: (7, 2, 1), 15: (11, 3, 1)}
+    for n, exp_q in expected_quotas.items():
+        b_n = sample_review_batch_cte(con, "q_disjoint", batch_size=n, threshold_weight=0.0, suspicious_uids=susp_list, seed=42)
+        dedup_n, _ = dedup_and_format_batch(b_n, n)
+        assert len(b_n) == n
+        assert len(dedup_n) == n
+        st_n = [r["stratum"] for r in b_n]
+        assert (st_n.count("uncertain"), st_n.count("stratified"), st_n.count("suspicious")) == exp_q
+
+    b_custom_1 = sample_review_batch_cte(con, "q_disjoint", batch_size=1, threshold_weight=0.0, mix_uncertain=0.1, mix_random=0.9, mix_suspicious=0.0, seed=42, dedup_pairs=True)
+    assert [r["stratum"] for r in b_custom_1] == ["stratified"]
+
+    b_spill_50 = sample_review_batch_cte(con, "q_disjoint", batch_size=50, threshold_weight=0.0, suspicious_uids=None, seed=42, dedup_pairs=True)
+    st_50 = [r["stratum"] for r in b_spill_50]
+    assert len(b_spill_50) == 50
+    assert (st_50.count("uncertain"), st_50.count("stratified"), st_50.count("suspicious")) == (39, 11, 0)
+
+    con.execute("CREATE TABLE gap_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
+    con.executemany("INSERT INTO gap_pool VALUES (?, ?, ?)", [*((f"g{i}", f"h{i}", round(2.0 + 0.1 * i, 2)) for i in range(1, 31)), ("s1", "t1", 3.5)])
+    b_gap = sample_review_batch_cte(con, "gap_pool", batch_size=10, threshold_weight=0.0, suspicious_uids=["s1"], seed=42, dedup_pairs=True)
+    st_gap = [r["stratum"] for r in b_gap]
+    assert (st_gap.count("uncertain"), st_gap.count("stratified"), st_gap.count("suspicious")) == (7, 2, 1)
+
+    con.execute(
+        "CREATE TABLE susp_pri (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO susp_pri VALUES ('bridge', 'cluster_B', 8.0), ('bridge', 'noise', -0.1), ('neg_susp', 'other', -9.9), "
+        "('u1','v1',0.1),('u2','v2',0.2),('u3','v3',0.3),('u4','v4',0.4),('u5','v5',0.5),('u6','v6',0.6),('u7','v7',0.7),('s1','t1',4.1),('s2','t2',4.2);"
+    )
+    b_susp = sample_review_batch_cte(con, "susp_pri", batch_size=10, threshold_weight=0.0, suspicious_uids=["bridge", "neg_susp"], seed=42, dedup_pairs=True)
+    susp_rows = [r for r in b_susp if r["stratum"] == "suspicious"]
+    assert len(susp_rows) == 1
+    assert susp_rows[0]["unique_id"] == "bridge"
+    assert susp_rows[0]["best_candidate_id"] == "cluster_B"
+
+    con.execute("CREATE TABLE src_low (unique_id VARCHAR); INSERT INTO src_low VALUES ('1'), ('2');")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "low"}], "link_mode": "dedupe_only", "active_blocking_hash": "h_low"})
+    ls_low = (await client.post("/api/v1/review/label-sets", json={"name": "LowMW", "kind": "human"})).json()["id"]
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="h_low", applied=True, threshold_weight=0.0, settings_json={"link_type": "dedupe_only"}))
+        s.commit()
+    pool_low = temp_project_store.project_dir / "pairs" / "h_low" / "pool" / "review_pool_v0001.parquet"
+    pool_low.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [-12.5], "match_probability": [0.0002]}), pool_low)
+    r_low = await client.post("/api/v1/review/rounds", json={"label_set_id": ls_low, "sample_size": 1})
+    assert r_low.status_code == 200
+    rr_low_id = r_low.json()["id"]
+    cand_low = temp_project_store.project_dir / "review" / f"round_{rr_low_id}_candidates.parquet"
+    assert cand_low.is_file()
+    assert con.execute("SELECT unique_id_l, unique_id_r FROM read_parquet(?)", [cand_low.as_posix()]).fetchall() == [("1", "2")]

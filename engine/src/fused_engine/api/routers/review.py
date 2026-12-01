@@ -533,12 +533,20 @@ def _format_round_pair_id(src_l: Any, uid_l: Any, src_r: Any, uid_r: Any) -> str
     return f"{u_l}:{u_r}"
 
 
+def _canon_batch_src(val: Any) -> str:
+    s = re.sub(r"^(?:norm_|src_|input_)+", "", str(val or "default").strip(), flags=re.IGNORECASE).lower()
+    return s or "default"
+
+
 def dedup_and_format_batch(batch: list[dict[str, Any]], sample_size: int) -> tuple[list[dict[str, Any]], list[str]]:
-    dedup, seen_canon = list[dict[str, Any]](), set[tuple[tuple[str, str], tuple[str, str]]]()
+    dedup: list[dict[str, Any]] = []
+    seen_canon: set[tuple[tuple[str, str], tuple[str, str]]] = set()
     for r in batch:
-        s_a, u_a, b_id = str(r.get("source_dataset") or "default"), str(r["unique_id"]), r.get("best_candidate_id")
+        u_a = str(r["unique_id"])
+        b_id = r.get("best_candidate_id")
         if b_id is not None:
-            k_a, k_b = (s_a, u_a), (str(r.get("best_candidate_src") or "default"), str(b_id))
+            k_a = (_canon_batch_src(r.get("source_dataset")), u_a)
+            k_b = (_canon_batch_src(r.get("best_candidate_src")), str(b_id))
             canon = (k_a, k_b) if k_a <= k_b else (k_b, k_a)
             if canon in seen_canon:
                 continue
@@ -647,7 +655,7 @@ def _run_active_cte_sample(
     batch = sample_review_batch_cte(
         con,
         pool_src,
-        batch_size=req.sample_size * 2,
+        batch_size=req.sample_size,
         threshold_weight=threshold_w,
         seed=round_seed,
         seen_uids=sorted(seen_uids) or None,
@@ -657,6 +665,7 @@ def _run_active_cte_sample(
         mix_random=req.mix_random,
         mix_suspicious=req.mix_suspicious,
         preferred_uid=pref_uid,
+        dedup_pairs=True,
     )
     dedup, sample_ids = dedup_and_format_batch(batch, req.sample_size)
     if not seen_uids or len(dedup) >= req.sample_size:
@@ -665,7 +674,7 @@ def _run_active_cte_sample(
     extra = sample_review_batch_cte(
         con,
         pool_src,
-        batch_size=(req.sample_size - len(dedup)) * 2,
+        batch_size=req.sample_size - len(dedup),
         threshold_weight=threshold_w,
         seed=round_seed,
         seen_uids=None,
@@ -675,8 +684,17 @@ def _run_active_cte_sample(
         mix_random=req.mix_random,
         mix_suspicious=req.mix_suspicious,
         preferred_uid=pref_uid,
+        dedup_pairs=True,
     )
     return dedup_and_format_batch([*dedup, *extra], req.sample_size) if extra else (dedup, sample_ids)
+
+
+def _round_candidates_min_weight(threshold_w: float, dedup: list[dict[str, Any]]) -> float:
+    floor = min(-4.0, threshold_w - 6.0)
+    for r in dedup:
+        if isinstance(mw := r.get("match_weight"), (int, float)) and math.isfinite(float(mw)):
+            floor = min(floor, float(mw) - 1e-6)
+    return floor
 
 
 def _sample_round_ids(
@@ -719,7 +737,8 @@ def _sample_round_ids(
         if dedup:
             if not store.in_memory and cand_src:
                 anchors = [f"{r['source_dataset']}:{r['unique_id']}" if r.get("source_dataset") and r["source_dataset"] != "default" else str(r["unique_id"]) for r in dedup]
-                materialize_round_candidates(con, cand_src, anchors, store.project_dir / "review" / f"round_{rr_id}_candidates.parquet", min_weight=min(-4.0, threshold_w - 6.0), preferred_uid=pref_uid)
+                cand_min_w = _round_candidates_min_weight(threshold_w, dedup)
+                materialize_round_candidates(con, cand_src, anchors, store.project_dir / "review" / f"round_{rr_id}_candidates.parquet", min_weight=cand_min_w, preferred_uid=pref_uid)
             return sample_ids
         if isinstance(pool_src, list) and not seen_uids and not seen_pairs:
             return _fallback_raw_parquet_pairs(con, pool_src, pref_uid, req.sample_size)
