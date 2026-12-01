@@ -117,6 +117,35 @@ def test_parquet_os_replace_retries_winerror_5_and_32_permission_errors(tmp_path
         assert list(store.cache_dir.glob("*.tmp*")) == []
 
 
+def test_write_parquet_atomic_rejects_output_outside_project(tmp_path: Path) -> None:
+    """Verify a project-backed Parquet write cannot escape its project directory."""
+    store = type("Store", (), {"in_memory": False, "project_dir": tmp_path})()
+
+    for bad_target in ("../outside.parquet", tmp_path.parent / "outside.parquet", ".", "C:outside.parquet"):
+        with pytest.raises(ValueError, match=r"project directory|drive-relative"):
+            store_mod.write_parquet_atomic(store, "SELECT 1", bad_target)
+
+
+def test_sqlite_backup_uses_parameterized_vacuum_for_untrusted_destination(tmp_path: Path) -> None:
+    """Verify SQLite backup uses parameterized VACUUM INTO without leaking file handles on Windows."""
+    source = sdb.create_sqlite_engine(tmp_path / "source.sqlite")
+    target_path = tmp_path / "backup'; DROP TABLE records;--.sqlite"
+    try:
+        with source.begin() as conn:
+            conn.execute(text("CREATE TABLE records (id INTEGER PRIMARY KEY, value TEXT)"))
+            conn.execute(text("INSERT INTO records VALUES (1, 'copied')"))
+        sdb.backup_sqlite(source, target_path)
+        assert list(tmp_path.glob("*.tmp")) == []
+        with sqlite3.connect(target_path) as raw_bak:
+            journal_mode = str(raw_bak.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            val = raw_bak.execute("SELECT value FROM records").fetchone()[0]
+        raw_bak.close()
+        assert journal_mode == "delete"
+        assert val == "copied"
+    finally:
+        source.dispose()
+
+
 @pytest.mark.parametrize(("msg", "is_op", "expected"), [("database is locked", True, True), ("database is busy", True, True), ("database table is locked", True, True), ("no such table: test", True, False), ("invalid", False, False)])
 def test_c04_sqlite_retry_uow_and_g05_staleness_dag(msg: str, is_op: bool, expected: bool, tmp_path: Path) -> None:
     """Verify C-04 @retriable_uow / retry_sqlite SQLITE_BUSY handling and G-05 stage staleness DAG invalidation."""

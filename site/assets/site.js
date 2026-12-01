@@ -114,6 +114,19 @@ function initThemeSwitcher() {
    -------------------------------------------------------------------------- */
 
 const copyTimers = new WeakMap();
+const copyOriginalChildren = new WeakMap();
+
+function createCheckIcon() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  for (const [k, v] of [['viewBox', '0 0 24 24'], ['fill', 'none'], ['stroke', 'currentColor'], ['stroke-width', '1.5'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round'], ['aria-hidden', 'true']]) {
+    svg.setAttribute(k, v);
+  }
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M20 6 9 17l-5-5');
+  svg.appendChild(path);
+  return svg;
+}
 
 async function writeTextToClipboard(text) {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -167,21 +180,23 @@ function initCopyAndDownloadHandlers() {
         return;
       }
 
-      if (!copyBtn.hasAttribute('data-orig-html')) {
-        copyBtn.setAttribute('data-orig-html', copyBtn.innerHTML);
-      }
+      if (!copyOriginalChildren.has(copyBtn)) copyOriginalChildren.set(copyBtn, Array.from(copyBtn.childNodes));
       const existingTimer = copyTimers.get(copyBtn);
       if (existingTimer) window.clearTimeout(existingTimer);
 
+      const copiedLabel = document.createElement('span');
+      copiedLabel.textContent = 'Copied';
       copyBtn.classList.add('is-copied');
-      copyBtn.innerHTML = `${ICON_CHECK}<span>Copied</span>`;
+      copyBtn.replaceChildren(createCheckIcon(), copiedLabel);
       announcePolite('Copied to clipboard');
 
       const timerId = window.setTimeout(() => {
-        const orig = copyBtn.getAttribute('data-orig-html');
-        if (orig !== null) copyBtn.innerHTML = orig;
+        const orig = copyOriginalChildren.get(copyBtn);
+        if (orig) {
+          copyBtn.replaceChildren(...orig);
+          copyOriginalChildren.delete(copyBtn);
+        }
         copyBtn.classList.remove('is-copied');
-        copyBtn.removeAttribute('data-orig-html');
         copyTimers.delete(copyBtn);
       }, 1800);
       copyTimers.set(copyBtn, timerId);
