@@ -183,16 +183,23 @@ if ($UsedUnpinnedPythonFallback) { $SbomArgs += "--unpinned-python" }
 if ($LASTEXITCODE -ne 0) { throw "generate_sbom.py failed" }
 
 $StagePkg = "$PythonTargetDir\Lib\site-packages\fused_engine"
-Get-ChildItem -Path "$ProjectRoot\engine\src\fused_engine" -Recurse -Filter "*.pyc" -File -ErrorAction SilentlyContinue | ForEach-Object {
-    $ModStem = $_.BaseName -replace '\.cpython-\d+.*$', ''
-    $SrcDir = if ($_.Directory.Name -eq "__pycache__") { $_.Directory.Parent.FullName } else { $_.Directory.FullName }
-    if (-not (Test-Path (Join-Path $SrcDir "$ModStem.py") -PathType Leaf)) {
-        Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue
-    }
-}
+$SrcPkg = (Resolve-Path (Join-Path $ProjectRoot "engine\src\fused_engine")).Path
 if (Test-Path $StagePkg) { Remove-Item -Recurse -Force $StagePkg }
 New-Item -ItemType Directory -Path $StagePkg -Force | Out-Null
-Get-ChildItem -Path "$ProjectRoot\engine\src\fused_engine" -Exclude "__pycache__" | Copy-Item -Recurse -Destination $StagePkg -Force
+Get-ChildItem -Path $SrcPkg -Recurse -Force | ForEach-Object {
+    $Rel = $_.FullName.Substring($SrcPkg.Length).TrimStart('\', '/')
+    if ($Rel -match '(^|[\\/])__pycache__([\\/]|$)' -or (-not $_.PSIsContainer -and $_.Extension -in @('.pyc', '.pyo'))) {
+        return
+    }
+    $Dest = Join-Path $StagePkg $Rel
+    if ($_.PSIsContainer) {
+        New-Item -ItemType Directory -Path $Dest -Force | Out-Null
+    } else {
+        $DestParent = Split-Path -Parent $Dest
+        if (-not (Test-Path $DestParent)) { New-Item -ItemType Directory -Path $DestParent -Force | Out-Null }
+        Copy-Item -Path $_.FullName -Destination $Dest -Force
+    }
+}
 Get-ChildItem -Path "$PythonTargetDir\Lib\site-packages" -Directory -Recurse -Filter "__pycache__" -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 Get-ChildItem -Path "$PythonTargetDir\Lib\site-packages" -Recurse -Include "*.pyc", "*.pyo" -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 $CompilerPy = if (Test-Path $EmbedPy) { $EmbedPy } else { $VenvPy }
