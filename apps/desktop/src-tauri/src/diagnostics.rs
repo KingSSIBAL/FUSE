@@ -395,7 +395,7 @@ fn scan_single_quote(
                 } else if !is_word_byte(bytes.get(i + 1).copied()) {
                     return Some(i + 1);
                 } else {
-                    return None;
+                    return first_nl;
                 }
             }
             _ => i += 1,

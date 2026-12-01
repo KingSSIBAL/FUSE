@@ -974,45 +974,45 @@ fn test_record_startup_error_and_native_redaction_edge_cases() -> TestResult {
     assert!(!bundled_err.contains("Alice"));
     assert!(bundled_err.contains("<REDACTED_USER>"));
 
-    // SQL literals, contractions, multi-word Windows usernames, and Bearer token literal preservation.
-    assert_eq!(
-        scrub_sensitive_text(
+    // SQL literals, truncated/multi-line quotes, contractions, multi-word Windows usernames, and Bearer preservation.
+    for (raw, expected) in [
+        (
             r"open 'C:\SecretDir\' next='BobSecret' nat=N'D:\NatDir\' esc=E'Alice\'s\\' Couldn't",
-            None
+            "open '?' next='?' nat='?' esc='?' Couldn't",
         ),
-        "open '?' next='?' nat='?' esc='?' Couldn't"
-    );
-    assert_eq!(
-        scrub_sensitive_text(
+        (
             "SQL $$DollarSecret$$ $tag$TagSecret$tag$ Bearer token Bearer SecTok123",
-            None
+            "SQL '?' '?' Bearer token Bearer [REDACTED_TOKEN]",
         ),
-        "SQL '?' '?' Bearer token Bearer [REDACTED_TOKEN]"
-    );
-    assert_eq!(
-        scrub_sensitive_text("WHERE name = 'SecretTruncated", None),
-        "WHERE name = '?'"
-    );
-    assert_eq!(
-        scrub_sensitive_text("WHERE bio = $$SecretDollarTruncated", None),
-        "WHERE bio = '?'"
-    );
-    assert_eq!(
-        scrub_sensitive_text(r"C:\Users\Alice C:\Users\Bob\x.csv", None),
-        r"C:\Users\<REDACTED_USER> C:\Users\<REDACTED_USER>\x.csv"
-    );
-    assert_eq!(
-        scrub_sensitive_text(r"C:\Users\John Doe: denied", None),
-        r"C:\Users\<REDACTED_USER>: denied"
-    );
-    assert_eq!(
-        scrub_sensitive_text(r"C:\Users\<REDACTED_USER>ice\secret.csv", None),
-        r"C:\Users\<REDACTED_USER>\secret.csv"
-    );
-    assert_eq!(
-        scrub_sensitive_text(r#"{"p":"C:\\Users\\John Doe"}"#, None),
-        r#"{"p":"C:\\Users\\<REDACTED_USER>"}"#
-    );
+        ("WHERE name = 'SecretTruncated", "WHERE name = '?'"),
+        (
+            "WHERE name = 'AliceSecret\nWHERE name = 'BobSecret'",
+            "WHERE name = '?'\nWHERE name = '?'",
+        ),
+        (
+            "WHERE name = 'AliceSecret\nINFO: don't fail",
+            "WHERE name = '?'\nINFO: don't fail",
+        ),
+        ("WHERE bio = $$SecretDollarTruncated", "WHERE bio = '?'"),
+        (
+            r"C:\Users\Alice C:\Users\Bob\x.csv",
+            r"C:\Users\<REDACTED_USER> C:\Users\<REDACTED_USER>\x.csv",
+        ),
+        (
+            r"C:\Users\John Doe: denied",
+            r"C:\Users\<REDACTED_USER>: denied",
+        ),
+        (
+            r"C:\Users\<REDACTED_USER>ice\secret.csv",
+            r"C:\Users\<REDACTED_USER>\secret.csv",
+        ),
+        (
+            r#"{"p":"C:\\Users\\John Doe"}"#,
+            r#"{"p":"C:\\Users\\<REDACTED_USER>"}"#,
+        ),
+    ] {
+        assert_eq!(scrub_sensitive_text(raw, None), expected, "input={raw:?}");
+    }
     {
         let _up_g = EnvVarGuard::set("USERPROFILE", r"C:\Users\al");
         let _un_g = EnvVarGuard::set("USERNAME", "al");
