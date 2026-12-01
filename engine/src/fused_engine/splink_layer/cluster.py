@@ -16,11 +16,21 @@ from . import _compat as _c
 from .predict import create_splink_linker
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     import duckdb
 
 logger = logging.getLogger(__name__)
 
 type _Con = duckdb.DuckDBPyConnection
+
+_GM_FETCH_CHUNK_SIZE: int = 10_000
+
+
+def _iter_rows(con: _Con, sql: str) -> Iterator[tuple[Any, ...]]:
+    cur = con.execute(sql)
+    while batch := cur.fetchmany(_GM_FETCH_CHUNK_SIZE):
+        yield from batch
 
 
 def _cols_sql(con: _Con, tbl_expr: str, alias: str = "", exclude: set[str] | frozenset[str] = frozenset()) -> str:
@@ -293,7 +303,7 @@ def _filter_hairball_subtables(con: _Con, clusters_table: str, edges_table: str,
             "SELECT n.rc, n.cid, n.vc, COALESCE(e.ec, 0.0) FROM hn n LEFT JOIN he e ON n.cid = e.cid "
             f"WHERE n.vc > {hb_limit} OR COALESCE(e.raw_ec, 0) > {hb_edge_limit}"
         )
-        for rc, cid, v, e in con.execute(q_hb).fetchall():
+        for rc, cid, v, e in _iter_rows(con, q_hb):
             hb_cids.append(str(cid))
             mx = float(v) * (float(v) - 1.0) / 2.0
             hb_dens[rc] = hb_dens[str(cid)] = round(min(1.0, max(0.0, float(e) / mx)) if mx > 0 else 1.0, 4)
@@ -351,41 +361,78 @@ def _adapt_gm_subtables(con: _Con, cs: str, es: str, drop_tbls: list[str]) -> tu
     return cs, es
 
 
-def _read_splink_gm_outputs(con: _Con, gm: Any, include_node_centrality: bool, cent: dict[Any, float], dens: dict[Any, float], bridges: list[tuple[Any, Any]]) -> None:
-    sz: dict[Any, int] = {}
-    for cid, nn_raw, rd in con.execute(f"SELECT cluster_id, n_nodes, density FROM {escape_identifier(gm.clusters.physical_name)}").fetchall():
-        nn = int(nn_raw or 1)
-        sz[cid] = nn
-        dens[cid] = 1.0 if (nn <= 1 or rd is None) else min(1.0, max(0.0, float(rd)))
+def _filter_singleton_clusters(con: _Con, cs: str, es: str, drop_tbls: list[str]) -> tuple[str, str]:
+    cs_q = escape_identifier(cs)
+    if con.execute(f"SELECT 1 FROM {cs_q} GROUP BY cluster_id HAVING COUNT(DISTINCT unique_id) <= 1 LIMIT 1").fetchone() is None:
+        return cs, es
+    tok = uuid.uuid4().hex[:8]
+    cs_m, es_m = f"_fused_gm_multi_c_{tok}", f"_fused_gm_multi_e_{tok}"
+    es_q = escape_identifier(es)
+    c_cols, e_cols = _cols_sql(con, cs_q, "c"), _cols_sql(con, es_q, "e")
+    con.execute(
+        f'CREATE OR REPLACE TEMP VIEW "{cs_m}" AS '
+        f"WITH mc AS (SELECT cluster_id FROM {cs_q} GROUP BY cluster_id HAVING COUNT(DISTINCT unique_id) > 1) "
+        f"SELECT {c_cols} FROM {cs_q} c JOIN mc ON c.cluster_id = mc.cluster_id; "
+        f'CREATE OR REPLACE TEMP VIEW "{es_m}" AS '
+        f'WITH mu AS (SELECT DISTINCT CAST(unique_id AS VARCHAR) AS uid, cluster_id FROM "{cs_m}") '
+        f"SELECT {e_cols} FROM {es_q} e "
+        "JOIN mu cl ON CAST(e.unique_id_l AS VARCHAR) = cl.uid "
+        "JOIN mu cr ON CAST(e.unique_id_r AS VARCHAR) = cr.uid "
+        "WHERE cl.cluster_id = cr.cluster_id"
+    )
+    drop_tbls.extend([es_m, cs_m])
+    return cs_m, es_m
+
+
+def _read_splink_gm_outputs(con: _Con, gm: Any, include_node_centrality: bool, cent: dict[Any, float], dens: dict[Any, float], bridges: list[tuple[Any, Any]], *, include_cluster_density: bool = True) -> None:
+    cl_q = escape_identifier(gm.clusters.physical_name)
+    if include_cluster_density:
+        q_cl = f"SELECT cluster_id, CASE WHEN density IS NULL THEN 1.0 ELSE LEAST(1.0, GREATEST(0.0, CAST(density AS DOUBLE))) END FROM {cl_q} WHERE COALESCE(n_nodes, 0) > 1"
+        for cid, rd in _iter_rows(con, q_cl):
+            dens[cid] = float(rd)
     if include_node_centrality:
-        for cuid, cid, ncv in con.execute(f"SELECT composite_unique_id, cluster_id, node_centrality FROM {escape_identifier(gm.nodes.physical_name)}").fetchall():
-            cent[cuid] = 1.0 if sz.get(cid, 1) <= 1 else round(float(ncv or 0.0), 4)
-    for u, v in con.execute(f"SELECT composite_unique_id_l, composite_unique_id_r FROM {escape_identifier(gm.edges.physical_name)} WHERE is_bridge").fetchall():
+        nd_q = escape_identifier(gm.nodes.physical_name)
+        q_nd = f"SELECT n.composite_unique_id, n.node_centrality FROM {nd_q} n JOIN {cl_q} c ON n.cluster_id = c.cluster_id WHERE COALESCE(c.n_nodes, 0) > 1"
+        for cuid, ncv in _iter_rows(con, q_nd):
+            cent[cuid] = round(float(ncv or 0.0), 4)
+    ed_q = escape_identifier(gm.edges.physical_name)
+    q_ed = f"SELECT composite_unique_id_l, composite_unique_id_r FROM {ed_q} WHERE is_bridge"
+    for u, v in _iter_rows(con, q_ed):
         bridges.append((u, v) if str(u) <= str(v) else (v, u))
 
 
-def compute_splink_graph_metrics(con: _Con, clusters_table: str, edges_table: str, *, include_node_centrality: bool = True, hairball_node_cutoff: int = 500) -> tuple[dict[Any, float], list[tuple[Any, Any]], dict[Any, float]]:
-    cs, es, hb_dens, drop_tbls = _filter_hairball_subtables(con, clusters_table, edges_table, hairball_node_cutoff=hairball_node_cutoff)
-    cent, dens, bridges = dict[Any, float](), dict(hb_dens), list[tuple[Any, Any]]()
+def _has_rows(con: _Con, tbl: str) -> bool:
+    return con.execute(f"SELECT 1 FROM {escape_identifier(tbl)} LIMIT 1").fetchone() is not None
+
+
+def _run_splink_gm(con: _Con, cs: str, es: str, *, include_node_centrality: bool, include_cluster_density: bool, cent: dict[Any, float], dens: dict[Any, float], bridges: list[tuple[Any, Any]]) -> None:
+    lnk = create_splink_linker(con, cs, {"link_type": "dedupe_only", "comparisons": []}, validate_settings=False)
+    dp: Any = None
+    dc: Any = None
+    gm: Any = None
     try:
-        cr = con.execute(f"SELECT COUNT(*) FROM {escape_identifier(cs)}").fetchone()
-        er = con.execute(f"SELECT COUNT(*) FROM {escape_identifier(es)}").fetchone()
-        if cr and cr[0] > 0 and er and er[0] > 0:
+        dp = cast("_c.SplinkDataFrame", cast("Any", lnk)._table_to_splink_dataframe(es, es))
+        dc = cast("_c.SplinkDataFrame", cast("Any", lnk)._table_to_splink_dataframe(cs, cs))
+        gm = lnk.clustering.compute_graph_metrics(dp, dc, threshold_match_probability=0.0)
+        _read_splink_gm_outputs(con, gm, include_node_centrality, cent, dens, bridges, include_cluster_density=include_cluster_density)
+    finally:
+        if gm is not None:
+            _c.drop_sdfs(getattr(gm, "nodes", None), getattr(gm, "edges", None), getattr(gm, "clusters", None))
+        _c.drop_sdfs(dp, dc)
+        _c.drop_created_tables(con, lnk)
+
+
+def compute_splink_graph_metrics(
+    con: _Con, clusters_table: str, edges_table: str, *, include_node_centrality: bool = True, include_cluster_density: bool = True, hairball_node_cutoff: int = 500
+) -> tuple[dict[Any, float], list[tuple[Any, Any]], dict[Any, float]]:
+    cs, es, hb_dens, drop_tbls = _filter_hairball_subtables(con, clusters_table, edges_table, hairball_node_cutoff=hairball_node_cutoff)
+    cent, dens, bridges = dict[Any, float](), (dict(hb_dens) if include_cluster_density else dict[Any, float]()), list[tuple[Any, Any]]()
+    try:
+        if _has_rows(con, cs) and _has_rows(con, es):
             cs, es = _adapt_gm_subtables(con, cs, es, drop_tbls)
-            lnk = create_splink_linker(con, cs, {"link_type": "dedupe_only", "comparisons": []}, validate_settings=False)
-            dp: Any = None
-            dc: Any = None
-            gm: Any = None
-            try:
-                dp = cast("_c.SplinkDataFrame", cast("Any", lnk)._table_to_splink_dataframe(es, es))
-                dc = cast("_c.SplinkDataFrame", cast("Any", lnk)._table_to_splink_dataframe(cs, cs))
-                gm = lnk.clustering.compute_graph_metrics(dp, dc, threshold_match_probability=0.0)
-                _read_splink_gm_outputs(con, gm, include_node_centrality, cent, dens, bridges)
-            finally:
-                if gm is not None:
-                    _c.drop_sdfs(getattr(gm, "nodes", None), getattr(gm, "edges", None), getattr(gm, "clusters", None))
-                _c.drop_sdfs(dp, dc)
-                _c.drop_created_tables(con, lnk)
+            cs, es = _filter_singleton_clusters(con, cs, es, drop_tbls)
+            if _has_rows(con, cs) and _has_rows(con, es):
+                _run_splink_gm(con, cs, es, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
     finally:
         _drop_tbls(con, *drop_tbls)
     return cent, sorted(bridges, key=lambda b: (str(b[0]), str(b[1]))), dens

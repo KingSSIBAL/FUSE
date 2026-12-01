@@ -588,7 +588,9 @@ def compute_cluster_graph_metrics(
             f"CREATE OR REPLACE TEMP TABLE _fused_multi_clusters AS SELECT DISTINCT {m_uid}, cluster_id FROM {c_ident} WHERE cluster_id IN (SELECT cluster_id FROM _fused_cluster_sizes WHERE cluster_size >= 2 AND cluster_size <= {hb_limit}); "
             "CREATE OR REPLACE TEMP TABLE _fused_active_edges_filtered AS SELECT unique_id_l, unique_id_r, match_weight, match_probability, cluster_id FROM _fused_active_edges WHERE cluster_id IN (SELECT cluster_id FROM _fused_multi_clusters);"
         )
-        nc, bridges, _ = sc.compute_splink_graph_metrics(con=con, clusters_table="_fused_multi_clusters", edges_table="_fused_active_edges_filtered", include_node_centrality=inc_cent, hairball_node_cutoff=hb_limit)
+        nc, bridges, _ = sc.compute_splink_graph_metrics(
+            con=con, clusters_table="_fused_multi_clusters", edges_table="_fused_active_edges_filtered", include_node_centrality=inc_cent, include_cluster_density=False, hairball_node_cutoff=hb_limit
+        )
         susp, dens_sum = _query_suspicious_and_density(con, bridges, sng, tot_cl, hairball_node_cutoff=hb_limit)
         return GraphMetricsSummary(tot_cl, sng, multi_cl, max_sz, sz_hist, dens_sum, nc, bridges, susp, truth_col=truth_col, hairball_node_cutoff=hb_limit)
     finally:
