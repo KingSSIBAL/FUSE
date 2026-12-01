@@ -8,7 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from fused_engine.api.deps import find_pool_parquets, find_scored_parquets, find_scored_source
+from fused_engine.api.deps import find_pool_parquets, find_scored_parquets, find_scored_source, lookup_model_version
 from fused_engine.api.routers.review import split_pair_id
 from fused_engine.app import create_app
 
@@ -40,11 +40,16 @@ def test_deps_unicode_digits_do_not_crash(temp_project_store: ProjectStore, bad_
     scored_files = find_scored_parquets(temp_project_store, bad_ver, fallback_any=False)
     pool_files = find_pool_parquets(temp_project_store, bad_ver, fallback_any=False)
     scored_src = find_scored_source(temp_project_store, bad_ver, fallback_any=False, include_pool=True)
+    with temp_project_store.get_sqlite_session() as sess:
+        mv = lookup_model_version(sess, bad_ver)
 
     # Assert
     assert scored_files == []
     assert pool_files == []
     assert scored_src is None
+    assert mv is None
+    assert len(find_scored_parquets(temp_project_store, "1", fallback_any=False)) == 1
+    assert len(find_pool_parquets(temp_project_store, "v1", fallback_any=False)) == 1
 
 
 @pytest.mark.parametrize("bad_id", ["¹:a:b", "a:¹:²", "¹:²:³"])

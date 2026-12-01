@@ -506,3 +506,19 @@ async def test_closed_project_summary_prefers_sqlite_over_stale_yaml(client: Asy
     legacy_match = next(x for x in legacy_items if x["path"] == str(proj_dir.resolve()))
     assert legacy_match["name"] == "Stale YAML"
     assert legacy_match["link_mode"] == "dedupe_only"
+
+
+@pytest.mark.asyncio
+async def test_closed_project_summary_handles_hash_and_percent_in_path(client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify GET /api/v1/projects opens read-only SQLite via file URI when folder name contains # and %."""
+    monkeypatch.setenv("FUSED_DATA_DIR", str(tmp_path / "data_special"))
+    proj_dir = tmp_path / "Proj #1 %20"
+    assert (await client.post("/api/v1/projects/create", json={"name": "Hash Percent Canonical", "path": str(proj_dir)})).status_code == 200
+    assert (await client.put("/api/v1/projects/settings", json={"link_mode": "link_only"})).status_code == 200
+    assert (await client.post("/api/v1/projects/close")).status_code == 200
+    (proj_dir / "project.yaml").write_text("name: Stale Fallback\nlink_mode: dedupe_only\n", encoding="utf-8")
+
+    items = (await client.get("/api/v1/projects")).json()
+    match = next(x for x in items if x["path"] == str(proj_dir.resolve()))
+    assert match["name"] == "Hash Percent Canonical"
+    assert match["link_mode"] == "link_only"

@@ -32,6 +32,7 @@ _NFKC_LIGATURES: tuple[tuple[str, str], ...] = (("\ufb00", "ff"), ("\ufb01", "fi
 
 
 def compile_nfkc_sql(input_expr: str) -> str:
+    # ponytail: 103-char SQL NFKC subset for direct SQL tests; full UAX #15 NFKC runs in normalize.py PyArrow pass; replace if DuckDB adds native nfkc().
     cur = f"nfc_normalize(translate(CAST({input_expr} AS VARCHAR), {sql_str(_NFKC_COMPAT_FROM)}, {sql_str(_NFKC_COMPAT_TO)}))"
     for lig, rep in _NFKC_LIGATURES:
         cur = f"REPLACE({cur}, {sql_str(lig)}, {sql_str(rep)})"

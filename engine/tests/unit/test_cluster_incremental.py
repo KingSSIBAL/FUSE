@@ -827,3 +827,29 @@ def test_two_hop_intra_batch_chain_quarantined_as_bridges(tmp_path: Path) -> Non
             assert cmap["p2"] == "c2"
         finally:
             con.close()
+
+
+def test_incremental_match_executes_phone_e164_and_nfkc_macros_via_unified_materializer(tmp_path: Path) -> None:
+    """Verify match_incremental_subgraph materializes phone_e164 and full UAX #15 nfkc macros without CatalogException or NFKC divergence."""
+    with ProjectStore(tmp_path / "inc_macros") as st:
+        st.initialize_layout("IncMacros")
+        cfg = {
+            **st.read_config(),
+            "sources": [{"name": "contacts"}],
+            "macros": [
+                {"id": "m_ph", "name": "Phone", "input_column": "phone", "output_column": "phone_e164", "steps": [{"type": "phone_e164", "params": {"country": "GB"}}]},
+                {"id": "m_nf", "name": "NFKC", "input_column": "label", "output_column": "label_nf", "steps": [{"type": "nfkc"}]},
+            ],
+            "blocking": ["l.phone_e164 = r.phone_e164"],
+            "comparisons": [{"col_name": "phone_e164", "comparison_type": "ExactMatch"}, {"col_name": "label_nf", "comparison_type": "ExactMatch"}],
+        }
+        st.write_config(cfg)
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute("CREATE TABLE src_contacts (unique_id VARCHAR, phone VARCHAR, label VARCHAR); INSERT INTO src_contacts VALUES ('p1', '020 7946 0921 ext 42', 'file 21 TM No');")
+            con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c_p1', 'p1');")
+            res = incremental.match_incremental_subgraph(con, st, [{"unique_id": "d1", "phone": "+44 20 7946 0921", "label": "file \u00b2\u2460 \u2122 \u2116"}], clusters_table="clusters", threshold_weight=0.0, persist=False)
+            by_uid = {a["unique_id"]: a for a in res["assigned"]}
+            assert by_uid["d1"]["cluster_id"] == "c_p1"
+        finally:
+            con.close()

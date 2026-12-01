@@ -773,5 +773,13 @@ def test_splink_graph_metrics_chunked_fetchmany_and_singleton_exclusion(monkeypa
         con.execute("CREATE TABLE cl_sng_only AS SELECT 's_' || s::VARCHAR AS cluster_id, s::BIGINT AS unique_id FROM range(1, 11) s(s);")
         assert splink_cluster.compute_splink_graph_metrics(con, "cl_sng_only", "ed_chunk") == ({}, [], {})
         assert [r[0] for r in con.execute("SHOW TABLES").fetchall() if str(r[0]).startswith(("_fused_gm_", "__splink__"))] == []
+
+        cs_s, _es_s, dens_s, drops_s = splink_cluster._filter_hairball_subtables(con, "cl_chunk", "ed_chunk", include_cluster_density=False)
+        try:
+            assert dens_s == {}
+            assert con.execute(f'SELECT COUNT(DISTINCT cluster_id) FROM "{cs_s}"').fetchone() == (5,)
+            assert not hasattr(splink_cluster, "_filter_singleton_clusters")
+        finally:
+            splink_cluster._drop_tbls(con, *drops_s)
     finally:
         con.close()
