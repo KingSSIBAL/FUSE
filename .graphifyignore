@@ -1,2 +1,5 @@
 # Vendored slt.js + bundled datasets/extensions: noise in caller/dependent queries.
 resources/
+brag-output/
+.stryker-tmp/
+mutants.out*
