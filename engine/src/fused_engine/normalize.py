@@ -342,16 +342,15 @@ def _cp(ctx: JobContext, s: str, src: str, out: str, c: int, t0: float, d: int, 
     ctx.report_progress(units_done=d, units_total=tot, **({"rows_out": c} if s == "materialize" else {}))
 
 
-def _sample_distinct_ratios(cur: Any, ste: str, cols: list[str], seed: int) -> dict[str, float]:
+def _sample_distinct_ratios(cur: Any, ste: str, cols: list[str], seed: int = 42) -> dict[str, float]:
+    del seed
     if not cols:
         return {}
     with suppress(Exception):
-        proj = ", ".join(escape_identifier(c) for c in cols)
         aggs = ", ".join(f"approx_count_distinct({escape_identifier(c)})" for c in cols)
-        smp = f"(SELECT {proj} FROM {ste} USING SAMPLE reservoir(10000 ROWS) REPEATABLE ({int(seed)})) AS __smp"
-        row = cur.execute(f"SELECT COUNT(*), {aggs} FROM {smp}").fetchone()
+        row = cur.execute(f"SELECT COUNT(*), {aggs} FROM {ste}").fetchone()
         if row and (tot := int(row[0] or 0)) > 0:
-            return {c: float(row[i + 1] or 0) / float(tot) for i, c in enumerate(cols)}
+            return {c: min(1.0, float(row[i + 1] or 0) / float(tot)) for i, c in enumerate(cols)}
     return {}
 
 
