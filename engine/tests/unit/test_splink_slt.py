@@ -7,7 +7,6 @@ import json
 import re
 import shutil
 import subprocess
-from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
@@ -18,32 +17,13 @@ from splink.internals import labelling_tool as _slt
 
 from fused_engine.splink_layer import _compat, predict, slt_scoring, training
 
+from .conftest import extract_script_bodies
+
 if TYPE_CHECKING:
     import duckdb
     import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-
-
-class _ScriptBodyParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=False)
-        self.scripts: list[list[str]] = []
-        self._current: list[str] | None = None
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        del attrs
-        if tag.lower() == "script":
-            self._current = []
-            self.scripts.append(self._current)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "script":
-            self._current = None
-
-    def handle_data(self, data: str) -> None:
-        if self._current is not None:
-            self._current.append(data)
 
 
 def _cmp(col: str = "name", *, m: float | None = None, u: float | None = None) -> dict[str, Any]:
@@ -506,9 +486,7 @@ def test_slt_bridge_multisource_uid_collision_and_no_compare_sweep(ephemeral_duc
     slt_scoring.score_pair_waterfall_from_settings(con, cfg, tmp_path / "iso_wf", {"unique_id": 1, "fn": "Alice"}, {"unique_id": 2, "fn": "Alicia"}, input_tables={"sw_iso": "sw_iso"})
     kept = con.execute("SELECT table_name FROM information_schema.tables WHERE table_name = '__splink__compare_two_records_otherjob'").fetchall()
     rendered = slt_scoring.render_labelling_tool_html(recs, cfg, nonce="ms_nonce_99", show_predictions=False)
-    parser = _ScriptBodyParser()
-    parser.feed(rendered)
-    bridge_js = "".join(parser.scripts[-1])
+    bridge_js = extract_script_bodies(rendered)[-1]
 
     node_bin = shutil.which("node")
     assert node_bin is not None

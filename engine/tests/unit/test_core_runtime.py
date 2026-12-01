@@ -282,6 +282,9 @@ def test_sqlutil_readonly_guards_and_where_clauses() -> None:
         "SELECT 1 EXCEPT SELECT 2",
         "SUMMARIZE users",
         "DESCRIBE users",
+        "EXPLAIN -- cr comment\rSELECT 1",
+        "EXPLAIN /* outer /* inner */ */ SELECT 1",
+        "SELECT $ä$a; b$ä$",
     ):
         su.validate_read_only_sql(ok_q)
 
@@ -344,6 +347,12 @@ def test_sqlutil_readonly_guards_and_where_clauses() -> None:
         "SELECT * FROM duckdb_external_file_cache()",
         "SELECT $tag$x$TAG$; DROP TABLE u",
         "MERGE INTO a USING b ON a.id = b.id WHEN MATCHED THEN DELETE",
+        "SELECT 1 AS a INTO pwned_into",
+        "EXPLAIN ANALYZE SELECT 1 AS a INTO pwned_into",
+        "SELECT 1 /* unclosed block comment",
+        "SELECT 1\x00",
+        "SELECT $tag$" + ("x" * 100_000),
+        "SELECT $_$" + ("$_$" * 20_000),
     )
     for bad_q in bad_queries:
         with pytest.raises(su.ReadOnlySQLViolationError):
@@ -359,20 +368,23 @@ def test_sqlutil_readonly_guards_and_where_clauses() -> None:
         "1=0 INTERSECT SELECT 1",
         "1=0 EXCEPT SELECT 1",
         "1=1 LIMIT 0",
+        "1=1 -- trailing",
+        r"1=0 OR x = E'\'' --'",
+        r"1=0 OR x = e'\'' --'",
         r"1=0 OR x = E'\''; DROP TABLE u",
         "1=1 AND EXISTS (SELECT 1 FROM (TABLE 'secret.parquet'))",
         "getenv('FUSED_TOKEN') = 'x'",
         "1=1) AND (1=1",
         "1=1) UNION ALL SELECT (1=1",
         "1=1) LIMIT 1 --",
+        "/* $$ */ 1=1 -- $$",
+        "/* ' */ 1=1 -- '",
+        "1=1 /* unclosed",
+        "id = 1 OR '' = $ä$'$ä$ -- '",
+        "1=1 -- \x00\n OR 1=1",
     ):
         with pytest.raises(su.ReadOnlySQLViolationError):
             su.validate_where_clause(bad_w)
-    assert su.validate_where_clause("1=1 -- trailing") == "1 = 1"
-    assert su.validate_where_clause(r"1=0 OR x = E'\'' --'") == "1 = 0 OR x = e''''"
-    assert su.validate_where_clause("/* $$ */ 1=1 -- $$") == "1 = 1"
-    with pytest.raises(su.ReadOnlySQLViolationError):
-        su.validate_read_only_sql("SELECT $tag$" + ("x" * 100_000))
 
 
 def test_sqlutil_arrow_paging_provenance_and_or_split() -> None:

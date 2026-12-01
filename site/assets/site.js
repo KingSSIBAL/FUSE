@@ -116,6 +116,18 @@ function initThemeSwitcher() {
 const copyTimers = new WeakMap();
 const copyOriginalChildren = new WeakMap();
 
+function createCheckIcon() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  for (const [k, v] of [['viewBox', '0 0 24 24'], ['fill', 'none'], ['stroke', 'currentColor'], ['stroke-width', '1.5'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round'], ['aria-hidden', 'true']]) {
+    svg.setAttribute(k, v);
+  }
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M20 6 9 17l-5-5');
+  svg.appendChild(path);
+  return svg;
+}
+
 async function writeTextToClipboard(text) {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
     try {
@@ -172,8 +184,10 @@ function initCopyAndDownloadHandlers() {
       const existingTimer = copyTimers.get(copyBtn);
       if (existingTimer) window.clearTimeout(existingTimer);
 
+      const copiedLabel = document.createElement('span');
+      copiedLabel.textContent = 'Copied';
       copyBtn.classList.add('is-copied');
-      copyBtn.textContent = 'Copied';
+      copyBtn.replaceChildren(createCheckIcon(), copiedLabel);
       announcePolite('Copied to clipboard');
 
       const timerId = window.setTimeout(() => {

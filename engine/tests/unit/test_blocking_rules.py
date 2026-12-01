@@ -62,6 +62,7 @@ _HOSTILE_BLOCKING_SQL = (
     "l.city = r.city AND (list_intersect(l.tags, r.tags))",
     "l.a = r.a AND \"read_csv\"('secret.csv') IS NOT NULL",
     "l.a = r.a AND row_number() OVER () = 1",
+    r"l.a = r.a AND l.b = E'\\'",
 )
 
 

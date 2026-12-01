@@ -93,17 +93,6 @@ def test_nfkc_iso_dates_e164_phones_rfc5321_emails_and_uts39(norm_con: duckdb.Du
     assert junk.control_char_count == 1
 
 
-def test_custom_sql_removes_comments_before_execution() -> None:
-    """Verify a trailing comment cannot escape custom SQL validation into compiled SQL."""
-    comment_sql, _ = MacroCompiler._compile_step("custom_sql", "'value'", {"sql_expression": "COALESCE({col}, 'MISSING') -- trailing comment"})
-    assert "--" not in comment_sql
-    con = duckdb.connect()
-    try:
-        assert con.execute(f"SELECT {comment_sql}").fetchone() == ("value",)
-    finally:
-        con.close()
-
-
 def test_distinct_values_evaluation_sql_injection_and_phonetics(norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore) -> None:
     """Verify P-07 @distinct_values hash-join evaluation, SQL injection defense, phonetics, and normalize runner."""
     for bad_sql in ("1=1; DROP TABLE users", "col); DROP TABLE users; --", "id IN (SELECT id FROM read_parquet('x.parquet'))"):

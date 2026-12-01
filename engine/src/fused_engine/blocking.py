@@ -122,7 +122,7 @@ def validate_blocking_sql(sql_str: str, dialect: str = "duckdb", known_columns: 
         stmts = [p for p in sqlglot.parse(body, read=dialect) if p is not None]
     except Exception as pe:
         raise ValueError(f"Invalid SQL syntax in blocking rule: {pe}") from pe
-    if len(stmts) != 1 or stmts[0].find(e.AggFunc, e.Window) or any(stmts[0].find(t) for t in _BAD):
+    if len(stmts) != 1 or stmts[0].find(e.AggFunc, e.Window, e.ByteString) or any(stmts[0].find(t) for t in _BAD):
         raise ValueError("DDL, DML, SELECT, aggregates, and window functions are forbidden in blocking rules")
     ast = _norm_ast(stmts[0], {c.lower() for c in known_columns} if known_columns else None)
     if ast is None:

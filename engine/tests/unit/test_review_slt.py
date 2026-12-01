@@ -7,7 +7,6 @@ import re
 import shutil
 import subprocess
 import threading
-from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any, cast
 
 import duckdb
@@ -23,6 +22,8 @@ from fused_engine.jobs.context import CancellableCursor, JobCancelledException, 
 from fused_engine.splink_layer.slt_scoring import drop_temp_views, render_labelling_tool_html
 from fused_engine.storage.models import Job, Label, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
+
+from .conftest import extract_script_bodies
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -61,31 +62,8 @@ def _raiser(exc: BaseException) -> Callable[..., Any]:
     return _raise
 
 
-class _ScriptBodyParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=False)
-        self.scripts: list[list[str]] = []
-        self._current: list[str] | None = None
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        del attrs
-        if tag.lower() == "script":
-            self._current = []
-            self.scripts.append(self._current)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "script":
-            self._current = None
-
-    def handle_data(self, data: str) -> None:
-        if self._current is not None:
-            self._current.append(data)
-
-
 def _eval_slt_bridge(html_text: str, nonce: str, msg_type: str) -> dict[str, Any]:
-    parser = _ScriptBodyParser()
-    parser.feed(html_text)
-    bridge_js = "".join(parser.scripts[-1])
+    bridge_js = extract_script_bodies(html_text)[-1]
     show_pred = "window.SHOW_SPLINK_PREDICTIONS = true" in html_text
     m = re.search(r"window\.pairwise_comparison_data_from_splink = (\[[\s\S]*?\]);", html_text)
     assert m is not None

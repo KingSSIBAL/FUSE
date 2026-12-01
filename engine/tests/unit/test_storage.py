@@ -121,14 +121,13 @@ def test_write_parquet_atomic_rejects_output_outside_project(tmp_path: Path) -> 
     """Verify a project-backed Parquet write cannot escape its project directory."""
     store = type("Store", (), {"in_memory": False, "project_dir": tmp_path})()
 
-    with pytest.raises(ValueError, match="inside the project directory"):
-        store_mod.write_parquet_atomic(store, "SELECT 1", "../outside.parquet")
-    with pytest.raises(ValueError, match="inside the project directory"):
-        store_mod.write_parquet_atomic(store, "SELECT 1", tmp_path.parent / "outside.parquet")
+    for bad_target in ("../outside.parquet", tmp_path.parent / "outside.parquet", ".", "C:outside.parquet"):
+        with pytest.raises(ValueError, match=r"project directory|drive-relative"):
+            store_mod.write_parquet_atomic(store, "SELECT 1", bad_target)
 
 
-def test_sqlite_backup_uses_backup_api_for_untrusted_destination(tmp_path: Path) -> None:
-    """Verify SQLite backup paths are handled as filesystem paths, not interpolated SQL."""
+def test_sqlite_backup_uses_parameterized_vacuum_for_untrusted_destination(tmp_path: Path) -> None:
+    """Verify SQLite backup uses parameterized VACUUM INTO without leaking file handles on Windows."""
     source = sdb.create_sqlite_engine(tmp_path / "source.sqlite")
     target_path = tmp_path / "backup'; DROP TABLE records;--.sqlite"
     try:
@@ -136,12 +135,13 @@ def test_sqlite_backup_uses_backup_api_for_untrusted_destination(tmp_path: Path)
             conn.execute(text("CREATE TABLE records (id INTEGER PRIMARY KEY, value TEXT)"))
             conn.execute(text("INSERT INTO records VALUES (1, 'copied')"))
         sdb.backup_sqlite(source, target_path)
-        backup = sdb.create_sqlite_engine(target_path)
-        try:
-            with backup.connect() as conn:
-                assert conn.execute(text("SELECT value FROM records")).scalar_one() == "copied"
-        finally:
-            backup.dispose()
+        assert list(tmp_path.glob("*.tmp")) == []
+        with sqlite3.connect(target_path) as raw_bak:
+            journal_mode = str(raw_bak.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            val = raw_bak.execute("SELECT value FROM records").fetchone()[0]
+        raw_bak.close()
+        assert journal_mode == "delete"
+        assert val == "copied"
     finally:
         source.dispose()
 

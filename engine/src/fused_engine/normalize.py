@@ -113,7 +113,8 @@ def _g1(k: str, e: str, p: dict[str, Any]) -> str:
     if k == "null_if":
         return _g1_null_if(e, ce, p)
     sq = str(p.get("sql_expression") or p.get("expression") or "{col}")
-    return validate_where_clause(sq.replace("{col}", e).replace("{}", e))
+    validate_where_clause(sq.replace("{col}", "1").replace("{}", "1"))
+    return sq.replace("{col}", e).replace("{}", e)
 
 
 def _mk_fn(k: str) -> Callable[[str, dict[str, Any]], str]:

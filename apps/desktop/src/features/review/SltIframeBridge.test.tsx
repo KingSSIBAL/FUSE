@@ -24,7 +24,7 @@ describe('SltIframeBridge sandbox, postMessage protocol & origin/nonce guards (G
     useUIStore.getState().resetUIStore();
   });
 
-  it('restricts the iframe to the ticket origin and syncs theme, scoresVisible, activePair, and visibleColumns', () => {
+  it('enforces sandbox="allow-scripts" without allow-same-origin and syncs theme, scoresVisible, activePair, and visibleColumns', () => {
     const iframeRef = createRef<HTMLIFrameElement>();
     useUIStore.getState().setTheme('dark');
     const { rerender } = renderWithMantine(
@@ -40,24 +40,25 @@ describe('SltIframeBridge sandbox, postMessage protocol & origin/nonce guards (G
     );
 
     const iframe = screen.getByTitle('Splink Review Framing');
-    expect(iframe.getAttribute('sandbox')).toBe('allow-scripts allow-same-origin');
+    expect(iframe.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(iframe.getAttribute('sandbox')).not.toContain('allow-same-origin');
 
     const postSpy = vi.fn();
     Object.defineProperty(iframe, 'contentWindow', { value: { postMessage: postSpy }, configurable: true });
     fireEvent.load(iframe);
 
-    expect(postSpy).toHaveBeenCalledWith({ type: 'FUSE.set_theme', theme: 'dark', nonce: VALID_NONCE }, 'http://127.0.0.1:8001');
+    expect(postSpy).toHaveBeenCalledWith({ type: 'FUSE.set_theme', theme: 'dark', nonce: VALID_NONCE }, '*');
     expect(postSpy).toHaveBeenCalledWith(
       { type: 'slt:set-scores-visible', scores_visible: false, nonce: VALID_NONCE },
-      'http://127.0.0.1:8001',
+      '*',
     );
     expect(postSpy).toHaveBeenCalledWith(
       { type: 'FUSE.select_pair', uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default', nonce: VALID_NONCE },
-      'http://127.0.0.1:8001',
+      '*',
     );
     expect(postSpy).toHaveBeenCalledWith(
       { type: 'FUSE.set_visible_columns', visible_columns: ['first_name', 'surname'], nonce: VALID_NONCE },
-      'http://127.0.0.1:8001',
+      '*',
     );
 
     postSpy.mockClear();
@@ -73,11 +74,11 @@ describe('SltIframeBridge sandbox, postMessage protocol & origin/nonce guards (G
     );
     expect(postSpy).toHaveBeenCalledWith(
       { type: 'slt:set-scores-visible', scores_visible: true, nonce: VALID_NONCE },
-      'http://127.0.0.1:8001',
+      '*',
     );
     expect(postSpy).toHaveBeenCalledWith(
       { type: 'FUSE.select_pair', uid_l: '3', uid_r: '4', src_l: 'alpha', src_r: 'beta', nonce: VALID_NONCE },
-      'http://127.0.0.1:8001',
+      '*',
     );
   });
 });
@@ -148,7 +149,7 @@ describe('SltIframeBridge postMessage origin, nonce & hotkey allowlist (S-03)', 
     window.dispatchEvent(
       new MessageEvent('message', {
         source: fakeChildWin,
-        origin: 'http://127.0.0.1:8001',
+        origin: 'null',
         data: { type: 'FUSE.columns', nonce: VALID_NONCE, all_columns: ['city'] },
       }),
     );
@@ -157,7 +158,7 @@ describe('SltIframeBridge postMessage origin, nonce & hotkey allowlist (S-03)', 
     window.dispatchEvent(
       new MessageEvent('message', {
         source: fakeChildWin,
-        origin: 'http://127.0.0.1:8001',
+        origin: 'null',
         data: {
           type: 'label_decision',
           nonce: VALID_NONCE,
@@ -182,7 +183,7 @@ describe('SltIframeBridge postMessage origin, nonce & hotkey allowlist (S-03)', 
     window.dispatchEvent(
       new MessageEvent('message', {
         source: fakeChildWin,
-        origin: 'http://127.0.0.1:8001',
+        origin: 'null',
         data: { type: 'slt:ack', nonce: VALID_NONCE, scores_visible: true },
       }),
     );
@@ -220,21 +221,21 @@ describe('SltIframeBridge FUSE.hotkey allowlist', () => {
       window.dispatchEvent(
         new MessageEvent('message', {
           source: fakeChildWin,
-          origin: 'http://127.0.0.1:8001',
+          origin: 'null',
           data: { type: 'FUSE.hotkey', nonce: VALID_NONCE, key: 'm' },
         }),
       );
       window.dispatchEvent(
         new MessageEvent('message', {
           source: fakeChildWin,
-          origin: 'http://127.0.0.1:8001',
+          origin: 'null',
           data: { type: 'FUSE.hotkey', nonce: VALID_NONCE, key: 'mod+z' },
         }),
       );
       window.dispatchEvent(
         new MessageEvent('message', {
           source: fakeChildWin,
-          origin: 'http://127.0.0.1:8001',
+          origin: 'null',
           data: { type: 'FUSE.hotkey', nonce: VALID_NONCE, key: 'Delete', scores_visible: false },
         }),
       );

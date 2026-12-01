@@ -63,9 +63,9 @@ from fused_engine.schemas import (
 from fused_engine.schemas.ingest_projects import ProjectConfigDetailResponse, ProjectDetailSummary, ProjectStatusDetailResponse, SourceCatalogEntry
 from fused_engine.sqlutil import (
     ReadOnlySQLViolationError,
-    _explain_prefix,
     count_table_rows,
     escape_identifier,
+    explain_prefix,
     fetch_arrow_page,
     is_valid_parquet,
     normalize_link_mode,
@@ -119,16 +119,18 @@ def _resolve_project_path(raw_path: str) -> Path:
     p = Path(raw_path.strip())
     if p.is_absolute():
         return p.resolve()
+    if p.drive:
+        raise ValueError("Relative project paths must not specify a drive letter.")
     base = _fuse_data_dir()
+    projects_root = os.path.realpath(base / "projects")
     rel_base = base if (p.parts and p.parts[0].lower() == "projects") else base / "projects"
-    resolved_base = os.path.realpath(rel_base)
     resolved_path = os.path.realpath(rel_base / p)
-    base_for_check = os.path.normcase(resolved_base)
+    root_for_check = os.path.normcase(projects_root)
     path_for_check = os.path.normcase(resolved_path)
-    root_prefix = base_for_check if base_for_check.endswith(os.sep) else base_for_check + os.sep
-    if path_for_check != base_for_check and not path_for_check.startswith(root_prefix):
+    root_prefix = root_for_check if root_for_check.endswith(os.sep) else root_for_check + os.sep
+    if not path_for_check.startswith(root_prefix):
         raise ValueError("Relative project paths must remain inside the managed projects directory.")
-    return Path(resolved_path)
+    return Path(resolved_path).resolve()
 
 
 def _write_recent_paths(reg_path: Path, paths: list[str]) -> None:
@@ -933,7 +935,7 @@ def query_grid(req: GridQueryRequest, store: ProjectStore = Depends(get_current_
 def execute_query(req: QueryExecuteRequest, store: ProjectStore = Depends(get_current_store)) -> QueryExecuteResponse:
     clean_sql = req.sql.strip().rstrip(";")
     try:
-        parsed_sql = validate_read_only_sql(clean_sql)
+        validate_read_only_sql(clean_sql)
     except ReadOnlySQLViolationError as exc:
         raise prob(status.HTTP_403_FORBIDDEN, "SQL_READ_ONLY_VIOLATION", str(exc), "Only read-only SELECT expressions and approved macros are permitted.") from exc
     cur = store.get_duckdb_cursor()
@@ -942,13 +944,7 @@ def execute_query(req: QueryExecuteRequest, store: ProjectStore = Depends(get_cu
     timer.daemon = True
     timer.start()
     try:
-        explain = _explain_prefix(clean_sql)
-        normalized_sql = parsed_sql.sql(dialect="duckdb")
-        if explain:
-            prefix = "EXPLAIN ANALYZE " if explain[1] else "EXPLAIN "
-            exec_sql = f"{prefix}{normalized_sql}"
-        else:
-            exec_sql = f"SELECT * FROM ({normalized_sql}\n) AS _user_query LIMIT {req.limit} OFFSET {req.offset}"
+        exec_sql = clean_sql if explain_prefix(clean_sql) is not None else f"SELECT * FROM ({clean_sql}\n) AS _user_query LIMIT {req.limit} OFFSET {req.offset}"
         columns, rows = fetch_arrow_page(cur, exec_sql)
         duration_ms = (time.perf_counter() - start_time) * 1000.0
     except Exception as exc:

@@ -5,12 +5,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
-import duckdb
 import pytest
 
 from fused_engine.api.deps import get_optional_store, set_active_store
-from fused_engine.api.routers.projects import _resolve_project_path, execute_query, get_project_config, update_project_settings
-from fused_engine.schemas import ProjectSettings, QueryExecuteRequest
+from fused_engine.api.routers.projects import get_project_config, update_project_settings
+from fused_engine.schemas import ProjectSettings
 from fused_engine.storage.models import Job
 from fused_engine.storage.store import ProjectLockError, ProjectStore
 
@@ -20,24 +19,17 @@ if TYPE_CHECKING:
     from httpx import AsyncClient
 
 
-def test_relative_project_path_cannot_escape_managed_directory(tmp_path: Path) -> None:
-    """Verify relative project paths cannot traverse outside the app-managed project directory."""
-    with patch("fused_engine.api.routers.projects._fuse_data_dir", return_value=tmp_path), pytest.raises(ValueError, match="remain inside"):
-        _resolve_project_path("../outside")
-
-
-def test_execute_query_normalizes_comments_and_explain_prefix() -> None:
-    """Verify query execution uses normalized SQL after validation and preserves EXPLAIN ANALYZE."""
-
-    class Store:
-        def get_duckdb_cursor(self) -> duckdb.DuckDBPyConnection:
-            return duckdb.connect()
-
-    result = execute_query(QueryExecuteRequest(sql="SELECT 1 AS num -- trailing comment"), Store())
-    assert result.rows == [{"num": 1}]
-
-    explained = execute_query(QueryExecuteRequest(sql="EXPLAIN ANALYZE SELECT 1"), Store())
-    assert explained.rows
+@pytest.mark.asyncio
+async def test_relative_project_path_traversal_rejected_by_endpoints(client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify relative project paths cannot escape the managed projects directory via create or open endpoints."""
+    monkeypatch.setenv("FUSED_DATA_DIR", str(tmp_path))
+    for bad_path in ("../outside", "projects/../WebView2Data", "projects/..", "projects", ".", "C:relative", "a" * 35_000):
+        r_create = await client.post("/api/v1/projects/create", json={"name": "Bad", "path": bad_path})
+        assert r_create.status_code == 400, (bad_path, r_create.text)
+        assert r_create.json()["code"] == "INVALID_PROJECT_PATH"
+        r_open = await client.post("/api/v1/projects/open", json={"path": bad_path})
+        assert r_open.status_code == 400, (bad_path, r_open.text)
+        assert r_open.json()["code"] == "INVALID_PROJECT_PATH"
 
 
 @pytest.mark.asyncio
@@ -274,10 +266,24 @@ async def test_null_sources_profile_null_name_force_switch_drain_and_preset_inva
 
 @pytest.mark.asyncio
 async def test_execute_query_with_trailing_line_comment(client: AsyncClient, temp_project_store: ProjectStore) -> None:
-    """Verify POST /api/v1/queries/execute succeeds on SQL ending with single-line comments."""
+    """Verify POST /api/v1/queries/execute handles comments, EXPLAIN ANALYZE, and blocks SELECT INTO / escape-string injection."""
     r_comment = await client.post("/api/v1/queries/execute", json={"sql": "SELECT 1 AS num -- trailing line comment without newline"})
     assert r_comment.status_code == 200, r_comment.text
     assert r_comment.json()["rows"] == [{"num": 1}]
+
+    r_explain = await client.post("/api/v1/queries/execute", json={"sql": "EXPLAIN ANALYZE SELECT 1 AS num"})
+    assert r_explain.status_code == 200, r_explain.text
+    assert len(r_explain.json()["rows"]) > 0
+
+    r_into = await client.post("/api/v1/queries/execute", json={"sql": "EXPLAIN ANALYZE SELECT 1 AS a INTO pwned_into"})
+    assert r_into.status_code == 403, r_into.text
+
+    escape_sql = r"SELECT E'\\' AS a, ') AS _q; CREATE TABLE pwned_exec (x INT); --' AS b"
+    r_escape = await client.post("/api/v1/queries/execute", json={"sql": escape_sql})
+    assert r_escape.status_code == 200, r_escape.text
+    assert r_escape.json()["rows"] == [{"a": "\\", "b": ") AS _q; CREATE TABLE pwned_exec (x INT); --"}]
+    con = temp_project_store.get_duckdb_connection()
+    assert con.execute("SELECT table_name FROM information_schema.tables WHERE table_name IN ('pwned_exec', 'pwned_into')").fetchall() == []
 
 
 @pytest.mark.asyncio
