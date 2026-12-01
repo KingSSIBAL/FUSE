@@ -226,7 +226,7 @@ def _run_export(dest_in: P, fmt: str, opts: str, **kw: Any) -> Path:
         if not su.SAFE_IDENTIFIER_REGEX.match(tbl):
             raise ValueError(f"Invalid table name identifier: '{tbl}'")
         if where:
-            su.validate_where_clause(where)
+            where = su.validate_where_clause(where)
         if tbl == "labels" and store is not None and not su.table_exists(cur, "labels"):
             tbl = tmp_lbl = _materialize_sqlite_labels_temp(cur, store)
         sql = _build_export_select_sql(cur, tbl, fmt, kw.get("columns"), where, bool(kw.get("sanitize_formulas", False)), kw.get("raw_columns"), skip_excel_count_check=bool(kw.get("skip_excel_count_check", False)))

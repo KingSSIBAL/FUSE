@@ -55,6 +55,7 @@ def test_sentinel_null_level_suffixes_and_settings_compiler() -> None:
 
     assert settings.normalize_custom_level_sql('l."fn" = r."fn"') == '"fn_l" = "fn_r"'
     assert settings.normalize_custom_level_sql("address_l.postcode = address_r.postcode") == "address_l.postcode = address_r.postcode"
+    assert settings.normalize_custom_level_sql("l.postcode = r.postcode -- trailing comment") == '"postcode_l" = "postcode_r"'
     with pytest.raises(ValueError, match="Invalid table alias"):
         settings.normalize_custom_level_sql("other_tbl.postcode = address_r.postcode")
 

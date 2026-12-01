@@ -58,7 +58,7 @@ describe('SltIframeBridge outbound postMessage gating', () => {
     expect(post).not.toHaveBeenCalled();
 
     fireEvent.load(screen.getByTitle(TITLE));
-    expect(post).toHaveBeenCalledWith({ type: 'slt:set-scores-visible', scores_visible: false, nonce: NONCE }, '*');
+    expect(post).toHaveBeenCalledWith({ type: 'slt:set-scores-visible', scores_visible: false, nonce: NONCE }, ORIGIN);
     expect(postedTypes(post)).not.toContain('FUSE.set_visible_columns');
 
     post.mockClear();
@@ -146,7 +146,7 @@ describe('SltIframeBridge inbound message routing', () => {
   });
 
   it('dispatches allowlisted hotkeys as bubbling, cancelable keydown events', () => {
-    renderWithMantine(<SltIframeBridge ticketUrl={URL_A} ticketNonce={NONCE} scoresVisible />);
+    renderWithMantine(<SltIframeBridge ticketUrl={URL_A} ticketNonce={NONCE} expectedOrigin={ORIGIN} scoresVisible />);
     const { win } = attachChild();
     const seen: Array<{ key: string; cancelable: boolean }> = [];
     const onKey = (ev: KeyboardEvent): void => {
@@ -177,9 +177,9 @@ describe('SltIframeBridge listener lifecycle', () => {
     const ack = { type: 'slt:ack', nonce: NONCE, scores_visible: true };
 
     const { rerender, unmount } = renderWithMantine(
-      <SltIframeBridge ticketUrl={URL_A} ticketNonce={NONCE} iframeRef={stickyRef} scoresVisible onMessage={first} />,
+      <SltIframeBridge ticketUrl={URL_A} ticketNonce={NONCE} expectedOrigin={ORIGIN} iframeRef={stickyRef} scoresVisible onMessage={first} />,
     );
-    rerender(<SltIframeBridge ticketUrl={URL_A} ticketNonce={NONCE} iframeRef={stickyRef} scoresVisible onMessage={second} />);
+    rerender(<SltIframeBridge ticketUrl={URL_A} ticketNonce={NONCE} expectedOrigin={ORIGIN} iframeRef={stickyRef} scoresVisible onMessage={second} />);
     send(win, ack);
     expect(first).not.toHaveBeenCalled();
     expect(second).toHaveBeenCalledTimes(1);

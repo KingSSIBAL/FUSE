@@ -17,9 +17,6 @@ from sqlglot import exp
 SAFE_IDENTIFIER_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 TRUTH_COL_CANDIDATES: tuple[str, ...] = ("__fuse_truth_cluster", "cluster", "ground_truth", "rec_id", "__raw_rec_id")
 _PQ_OPTS = "(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880)"
-_SC_RE = re.compile(r"(?i:\be'(?:\\.|''|[^'\\])*')|'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|\$([A-Za-z_][A-Za-z0-9_]*|)\$[\s\S]*?\$\1\$|--[^\r\n]*|/\*[\s\S]*?\*/")
-_WS = r"(?:\s+|--[^\r\n]*|/\*[\s\S]*?\*/)"
-_EXPLAIN_RE = re.compile(rf"^{_WS}*\bEXPLAIN{_WS}+(?:ANALYZE{_WS}+)?", re.IGNORECASE)
 _FFS = (
     "read_text read_blob read_csv read_csv_auto read_parquet read_json read_json_auto "
     "glob query read_json_objects read_json_objects_auto read_ndjson read_ndjson_auto "
@@ -40,10 +37,6 @@ PROHIBITED_FILE_FUNC_PATTERN = re.compile(rf"\b({'|'.join(sorted(_FF, key=len)[:
 _AN = "Drop Delete Insert Update Create Alter Command Copy LoadData Pragma Set Attach Detach Kill Merge"
 _BAD_AST = tuple(getattr(exp, n) for n in re.findall(r"\w+", _AN) if hasattr(exp, n))
 _ROOTS = (exp.Select, exp.SetOperation, exp.Describe, exp.Show, exp.Summarize)
-_CMD_RE = re.compile(
-    r"\b(DELETE|INSERT|UPDATE|DROP|ATTACH|DETACH|INSTALL|TRUNCATE|CHECKPOINT|PRAGMA|ALTER|CREATE|COPY|RESET)\b|\bCALL\s+[A-Za-z0-9_.]+\s*\(|\bSET\s+[A-Za-z0-9_.]+\s*(=|TO\b)|\bLOAD\s+(['\"][^'\"]+['\"]|[A-Za-z0-9_]+(?:\s*;|\s*\)|\s*$))",
-    re.I,
-)
 _EXTS = "parquet csv json jsonl ndjson xlsx db ddb sqlite duckdb txt tsv arrow feather ipc orc avro"
 _BAD_EXT = tuple(f".{x}" for x in re.findall(r"\w+", _EXTS))
 _COMP_EXT_RE = re.compile(r"\.(?:b?gz|zst)$")
@@ -53,6 +46,55 @@ _EXCL = tuple(re.findall(r"\S+", _EXS))
 
 class ReadOnlySQLViolationError(ValueError):
     pass
+
+
+def _skip_block_comment(sql: str, pos: int) -> int:
+    pos, depth = pos + 2, 1
+    while pos < len(sql) and depth:
+        if sql.startswith("/*", pos):
+            depth += 1
+            pos += 2
+        elif sql.startswith("*/", pos):
+            depth -= 1
+            pos += 2
+        else:
+            pos += 1
+    return pos if not depth else len(sql)
+
+
+def _skip_sql_trivia(sql: str, pos: int) -> int:
+    while pos < len(sql):
+        if sql[pos].isspace():
+            pos += 1
+        elif sql.startswith("--", pos):
+            newline = sql.find("\n", pos + 2)
+            if newline == -1:
+                return len(sql)
+            pos = newline + 1
+        elif sql.startswith("/*", pos):
+            pos = _skip_block_comment(sql, pos)
+            if pos == len(sql):
+                return pos
+        else:
+            break
+    return pos
+
+
+def _explain_prefix(sql: str) -> tuple[int, bool] | None:
+    pos = _skip_sql_trivia(sql, 0)
+    if sql[pos : pos + 7].upper() != "EXPLAIN":
+        return None
+    pos += 7
+    if pos < len(sql) and (sql[pos].isalnum() or sql[pos] == "_"):
+        return None
+    pos = _skip_sql_trivia(sql, pos)
+    analyze = sql[pos : pos + 7].upper() == "ANALYZE"
+    if analyze:
+        pos += 7
+        if pos < len(sql) and (sql[pos].isalnum() or sql[pos] == "_"):
+            return None
+        pos = _skip_sql_trivia(sql, pos)
+    return (pos, analyze) if pos < len(sql) else None
 
 
 def resolve_resources_dir() -> Path:
@@ -409,11 +451,8 @@ def validate_read_only_sql(sql: str) -> exp.Expression:
     raw_sql: object = sql
     if not isinstance(raw_sql, str) or not (s := raw_sql.strip().rstrip(";").strip()):
         raise ReadOnlySQLViolationError("SQL query cannot be empty")
-    cl = _SC_RE.sub(lambda m: "''" if m[0][0] in ("'", "$", "e", "E") else ('""' if m[0][0] == '"' else " "), s)
-    if ";" in cl or _CMD_RE.search(cl) or PROHIBITED_FILE_FUNC_PATTERN.search(cl):
-        raise ReadOnlySQLViolationError("Prohibited SQL command or file function")
-    em = _EXPLAIN_RE.match(s)
-    if not (pt := s[em.end() :].strip() if em else s):
+    explain = _explain_prefix(s)
+    if not (pt := s[explain[0] :].strip() if explain else s):
         raise ReadOnlySQLViolationError("SQL query cannot be empty")
     try:
         stmts = sqlglot.parse(pt, read="duckdb")
@@ -423,17 +462,20 @@ def validate_read_only_sql(sql: str) -> exp.Expression:
         raise ReadOnlySQLViolationError("Only single read-only SQL statements are allowed")
     for n in st.walk():
         _check_ast_node(n)
+        if n.comments:
+            n.comments = None
     return st
 
 
-def validate_where_clause(where_clause: str) -> None:
+def validate_where_clause(where_clause: str) -> str:
     raw_wc: object = where_clause
     c = raw_wc.strip() if isinstance(raw_wc, str) else ""
-    if not c or ";" in _SC_RE.sub(" ", c) or any(m[0].startswith("--") and m.end() == len(c) for m in _SC_RE.finditer(c)):
+    if not c:
         raise ReadOnlySQLViolationError("Invalid WHERE clause")
     st = validate_read_only_sql(f"SELECT 1 WHERE {c}")
-    if not isinstance(st, exp.Select) or ({k for k, v in st.args.items() if v} - {"expressions", "where"}):
+    if not isinstance(st, exp.Select) or ({k for k, v in st.args.items() if v} - {"expressions", "where"}) or not (where := st.args.get("where")):
         raise ReadOnlySQLViolationError("Invalid WHERE clause")
+    return where.this.sql(dialect="duckdb")
 
 
 def _fmt_interval(v: Any) -> str | None:

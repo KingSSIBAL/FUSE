@@ -62,8 +62,8 @@ from fused_engine.schemas import (
 )
 from fused_engine.schemas.ingest_projects import ProjectConfigDetailResponse, ProjectDetailSummary, ProjectStatusDetailResponse, SourceCatalogEntry
 from fused_engine.sqlutil import (
-    _EXPLAIN_RE,
     ReadOnlySQLViolationError,
+    _explain_prefix,
     count_table_rows,
     escape_identifier,
     fetch_arrow_page,
@@ -121,7 +121,11 @@ def _resolve_project_path(raw_path: str) -> Path:
         return p.resolve()
     base = _fuse_data_dir()
     rel_base = base if (p.parts and p.parts[0].lower() == "projects") else base / "projects"
-    return (rel_base / p).resolve()
+    resolved_base = rel_base.resolve()
+    resolved_path = (rel_base / p).resolve()
+    if not resolved_path.is_relative_to(resolved_base):
+        raise ValueError("Relative project paths must remain inside the managed projects directory.")
+    return resolved_path
 
 
 def _write_recent_paths(reg_path: Path, paths: list[str]) -> None:
@@ -926,7 +930,7 @@ def query_grid(req: GridQueryRequest, store: ProjectStore = Depends(get_current_
 def execute_query(req: QueryExecuteRequest, store: ProjectStore = Depends(get_current_store)) -> QueryExecuteResponse:
     clean_sql = req.sql.strip().rstrip(";")
     try:
-        validate_read_only_sql(clean_sql)
+        parsed_sql = validate_read_only_sql(clean_sql)
     except ReadOnlySQLViolationError as exc:
         raise prob(status.HTTP_403_FORBIDDEN, "SQL_READ_ONLY_VIOLATION", str(exc), "Only read-only SELECT expressions and approved macros are permitted.") from exc
     cur = store.get_duckdb_cursor()
@@ -935,7 +939,13 @@ def execute_query(req: QueryExecuteRequest, store: ProjectStore = Depends(get_cu
     timer.daemon = True
     timer.start()
     try:
-        exec_sql = clean_sql if _EXPLAIN_RE.match(clean_sql) else f"SELECT * FROM ({clean_sql}\n) AS _user_query LIMIT {req.limit} OFFSET {req.offset}"
+        explain = _explain_prefix(clean_sql)
+        normalized_sql = parsed_sql.sql(dialect="duckdb")
+        if explain:
+            prefix = "EXPLAIN ANALYZE " if explain[1] else "EXPLAIN "
+            exec_sql = f"{prefix}{normalized_sql}"
+        else:
+            exec_sql = f"SELECT * FROM ({normalized_sql}\n) AS _user_query LIMIT {req.limit} OFFSET {req.offset}"
         columns, rows = fetch_arrow_page(cur, exec_sql)
         duration_ms = (time.perf_counter() - start_time) * 1000.0
     except Exception as exc:

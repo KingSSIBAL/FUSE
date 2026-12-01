@@ -129,10 +129,9 @@ def backup_sqlite(engine: Engine, backup_path: Path | str) -> None:
     target = Path(backup_path).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex[:8]}.tmp")
-    q_tmp = tmp.as_posix().replace("'", "''")
     try:
-        with engine.connect() as conn:
-            conn.execution_options(isolation_level="AUTOCOMMIT").execute(text(f"VACUUM INTO '{q_tmp}'"))
+        with engine.connect() as conn, sqlite3.connect(tmp) as backup:
+            conn.connection.driver_connection.backup(backup)
         replace_atomic(tmp, target)
     finally:
         with suppress(OSError):

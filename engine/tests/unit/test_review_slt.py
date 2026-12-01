@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import threading
+from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any, cast
 
 import duckdb
@@ -60,8 +61,31 @@ def _raiser(exc: BaseException) -> Callable[..., Any]:
     return _raise
 
 
+class _ScriptBodyParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.scripts: list[list[str]] = []
+        self._current: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        del attrs
+        if tag.lower() == "script":
+            self._current = []
+            self.scripts.append(self._current)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script":
+            self._current = None
+
+    def handle_data(self, data: str) -> None:
+        if self._current is not None:
+            self._current.append(data)
+
+
 def _eval_slt_bridge(html_text: str, nonce: str, msg_type: str) -> dict[str, Any]:
-    bridge_js = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html_text, flags=re.IGNORECASE)[-1]
+    parser = _ScriptBodyParser()
+    parser.feed(html_text)
+    bridge_js = "".join(parser.scripts[-1])
     show_pred = "window.SHOW_SPLINK_PREDICTIONS = true" in html_text
     m = re.search(r"window\.pairwise_comparison_data_from_splink = (\[[\s\S]*?\]);", html_text)
     assert m is not None

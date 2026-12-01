@@ -114,6 +114,7 @@ function initThemeSwitcher() {
    -------------------------------------------------------------------------- */
 
 const copyTimers = new WeakMap();
+const copyOriginalChildren = new WeakMap();
 
 async function writeTextToClipboard(text) {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -167,21 +168,21 @@ function initCopyAndDownloadHandlers() {
         return;
       }
 
-      if (!copyBtn.hasAttribute('data-orig-html')) {
-        copyBtn.setAttribute('data-orig-html', copyBtn.innerHTML);
-      }
+      if (!copyOriginalChildren.has(copyBtn)) copyOriginalChildren.set(copyBtn, Array.from(copyBtn.childNodes));
       const existingTimer = copyTimers.get(copyBtn);
       if (existingTimer) window.clearTimeout(existingTimer);
 
       copyBtn.classList.add('is-copied');
-      copyBtn.innerHTML = `${ICON_CHECK}<span>Copied</span>`;
+      copyBtn.textContent = 'Copied';
       announcePolite('Copied to clipboard');
 
       const timerId = window.setTimeout(() => {
-        const orig = copyBtn.getAttribute('data-orig-html');
-        if (orig !== null) copyBtn.innerHTML = orig;
+        const orig = copyOriginalChildren.get(copyBtn);
+        if (orig) {
+          copyBtn.replaceChildren(...orig);
+          copyOriginalChildren.delete(copyBtn);
+        }
         copyBtn.classList.remove('is-copied');
-        copyBtn.removeAttribute('data-orig-html');
         copyTimers.delete(copyBtn);
       }, 1800);
       copyTimers.set(copyBtn, timerId);

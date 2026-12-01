@@ -625,7 +625,7 @@ def _check_excel_cluster_row_limit(con: Any, tbl: str, orig_params: Mapping[str,
         return False
     where = orig_params.get("where_clause")
     if where:
-        validate_where_clause(str(where))
+        where = validate_where_clause(str(where))
     w_sql = f" WHERE {where}" if where else ""
     cnt_row = con.execute(f"SELECT COUNT(*) FROM {escape_identifier(tbl)}{w_sql}").fetchone()
     if (n := int((cnt_row or [0])[0] or 0)) > EXCEL_MAX_DATA_ROWS:

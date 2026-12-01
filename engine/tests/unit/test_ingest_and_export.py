@@ -150,6 +150,18 @@ def test_resolve_preview_ref_ensures_excel_extension_for_xlsx(tmp_path: Path) ->
             con.close()
 
 
+def test_csv_export_uses_canonical_where_clause(tmp_path: Path) -> None:
+    """Verify trailing SQL comments cannot alter the generated export query."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE records (id INT); INSERT INTO records VALUES (1), (2)")
+        dest = tmp_path / "filtered.csv"
+        export_to_csv(dest, con=con, table_name="records", columns=["id"], where_clause="id = 1 -- trailing comment")
+        assert dest.read_text(encoding="utf-8").splitlines() == ["id", "1"]
+    finally:
+        con.close()
+
+
 def test_owasp_formula_sanitization_excel_row_cap_and_path_traversal(tmp_path: Path) -> None:
     """Verify F-04 OWASP formula sanitization (=, +, -, @, \\t, \\r), G-15 >1,048,575 Excel row cap, and export confinement."""
     assert EXCEL_MAX_DATA_ROWS == 1_048_575

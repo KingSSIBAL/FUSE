@@ -415,7 +415,7 @@ export function ReviewView(): React.JSX.Element {
     const syncedCount = countCompletedPairs(useReviewStore.getState().candidatePairs, resumedIdxRef.current, priorLabeledRef.current ?? activeRoundData?.labeled_count ?? null, decidedIdxRef.current);
     useReviewStore.setState({ labelledCount: syncedCount });
     if (iframeRef.current?.contentWindow && nonce) {
-      try { iframeRef.current.contentWindow.postMessage({ type: 'FUSE.decision', nonce, uid_l: pair.uid_l, uid_r: pair.uid_r, src_l: pair.src_l || 'default', src_r: pair.src_r || 'default', decision: dec, clerical_match_score: normalizedSt.clerical_match_score, scores_visible: isBlindLocked ? false : (normalizedSt.scores_visible ?? !hideScores) }, '*'); } catch { /* ignore */ }
+      try { iframeRef.current.contentWindow.postMessage({ type: 'FUSE.decision', nonce, uid_l: pair.uid_l, uid_r: pair.uid_r, src_l: pair.src_l || 'default', src_r: pair.src_r || 'default', decision: dec, clerical_match_score: normalizedSt.clerical_match_score, scores_visible: isBlindLocked ? false : (normalizedSt.scores_visible ?? !hideScores) }, expectedOrigin); } catch { /* ignore */ }
     }
     const persistPromise = persistEntry(normalizedSt, normalizedSt.timestamp);
     if (syncedCount >= totalPairs) useReviewStore.getState().nextPair();

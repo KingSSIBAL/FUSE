@@ -1066,8 +1066,7 @@ def generate_splink_completeness_chart(con: _Con, table_names: Sequence[str], di
 def _validate_scalar_col_ast(raw_col: str, col_map: Mapping[str, str]) -> ColumnExpression:
     if PROHIBITED_FILE_FUNC_PATTERN.search(raw_col):
         raise ValueError("Prohibited SQL function in column expression.")
-    validate_where_clause(raw_col)
-    ast = sqlglot.parse_one(raw_col, read="duckdb")
+    ast = sqlglot.parse_one(validate_where_clause(raw_col), read="duckdb")
     if any(isinstance(n, (exp.Query, exp.AggFunc, exp.Window)) for n in ast.walk()):
         raise ValueError("Profile column expression must be a scalar expression without subqueries, aggregates, or windows.")
     cols = list(ast.find_all(exp.Column))

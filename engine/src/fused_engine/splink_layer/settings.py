@@ -220,7 +220,7 @@ def normalize_custom_level_sql(sql_condition: str) -> str:
         raise ValueError("CustomLevel sql_condition cannot be empty")
     if clean.upper() == "ELSE":
         return "ELSE"
-    validate_where_clause(clean)
+    clean = validate_where_clause(clean)
     try:
         ast = sqlglot.parse_one(clean, read="duckdb")
     except Exception as exc:

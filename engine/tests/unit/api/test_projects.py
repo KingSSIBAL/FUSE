@@ -5,11 +5,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
+import duckdb
 import pytest
 
 from fused_engine.api.deps import get_optional_store, set_active_store
-from fused_engine.api.routers.projects import get_project_config, update_project_settings
-from fused_engine.schemas import ProjectSettings
+from fused_engine.api.routers.projects import _resolve_project_path, execute_query, get_project_config, update_project_settings
+from fused_engine.schemas import ProjectSettings, QueryExecuteRequest
 from fused_engine.storage.models import Job
 from fused_engine.storage.store import ProjectLockError, ProjectStore
 
@@ -17,6 +18,26 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from httpx import AsyncClient
+
+
+def test_relative_project_path_cannot_escape_managed_directory(tmp_path: Path) -> None:
+    """Verify relative project paths cannot traverse outside the app-managed project directory."""
+    with patch("fused_engine.api.routers.projects._fuse_data_dir", return_value=tmp_path), pytest.raises(ValueError, match="remain inside"):
+        _resolve_project_path("../outside")
+
+
+def test_execute_query_normalizes_comments_and_explain_prefix() -> None:
+    """Verify query execution uses normalized SQL after validation and preserves EXPLAIN ANALYZE."""
+
+    class Store:
+        def get_duckdb_cursor(self) -> duckdb.DuckDBPyConnection:
+            return duckdb.connect()
+
+    result = execute_query(QueryExecuteRequest(sql="SELECT 1 AS num -- trailing comment"), Store())
+    assert result.rows == [{"num": 1}]
+
+    explained = execute_query(QueryExecuteRequest(sql="EXPLAIN ANALYZE SELECT 1"), Store())
+    assert explained.rows
 
 
 @pytest.mark.asyncio
@@ -255,7 +276,7 @@ async def test_null_sources_profile_null_name_force_switch_drain_and_preset_inva
 async def test_execute_query_with_trailing_line_comment(client: AsyncClient, temp_project_store: ProjectStore) -> None:
     """Verify POST /api/v1/queries/execute succeeds on SQL ending with single-line comments."""
     r_comment = await client.post("/api/v1/queries/execute", json={"sql": "SELECT 1 AS num -- trailing line comment without newline"})
-    assert r_comment.status_code == 200
+    assert r_comment.status_code == 200, r_comment.text
     assert r_comment.json()["rows"] == [{"num": 1}]
 
 

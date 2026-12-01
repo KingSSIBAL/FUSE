@@ -359,20 +359,20 @@ def test_sqlutil_readonly_guards_and_where_clauses() -> None:
         "1=0 INTERSECT SELECT 1",
         "1=0 EXCEPT SELECT 1",
         "1=1 LIMIT 0",
-        "1=1 -- trailing",
-        r"1=0 OR x = E'\'' --'",
-        r"1=0 OR x = e'\'' --'",
         r"1=0 OR x = E'\''; DROP TABLE u",
         "1=1 AND EXISTS (SELECT 1 FROM (TABLE 'secret.parquet'))",
         "getenv('FUSED_TOKEN') = 'x'",
         "1=1) AND (1=1",
         "1=1) UNION ALL SELECT (1=1",
         "1=1) LIMIT 1 --",
-        "/* $$ */ 1=1 -- $$",
-        "/* ' */ 1=1 -- '",
     ):
         with pytest.raises(su.ReadOnlySQLViolationError):
             su.validate_where_clause(bad_w)
+    assert su.validate_where_clause("1=1 -- trailing") == "1 = 1"
+    assert su.validate_where_clause(r"1=0 OR x = E'\'' --'") == "1 = 0 OR x = e''''"
+    assert su.validate_where_clause("/* $$ */ 1=1 -- $$") == "1 = 1"
+    with pytest.raises(su.ReadOnlySQLViolationError):
+        su.validate_read_only_sql("SELECT $tag$" + ("x" * 100_000))
 
 
 def test_sqlutil_arrow_paging_provenance_and_or_split() -> None:

@@ -349,7 +349,7 @@ describe('ReviewFocusAndHoldout Apply Model double-click and column visibility t
     );
 
     renderWithProviders(<ReviewView />);
-    const iframe = await screen.findByTitle('Splink Review Framing');
+    const iframe = (await screen.findByTitle('Splink Review Framing')) as HTMLIFrameElement, iframeOrigin = new URL(iframe.src).origin;
     await waitFor(() => expect(iframe.getAttribute('src')).toContain('tkt_cols'));
     const postSpy = vi.fn();
     const childWin = { postMessage: postSpy } as unknown as Window;
@@ -361,7 +361,7 @@ describe('ReviewFocusAndHoldout Apply Model double-click and column visibility t
     act(() => {
       window.dispatchEvent(new MessageEvent('message', {
         source: childWin,
-        origin: 'null',
+        origin: iframeOrigin,
         data: { type: 'FUSE.columns', nonce, all_columns: ['first_name', 'surname', 'dob'], visible_columns: ['first_name', 'surname', 'dob'] },
       }));
     });
@@ -378,7 +378,7 @@ describe('ReviewFocusAndHoldout Apply Model double-click and column visibility t
     await waitFor(() => {
       expect(colsBtn.textContent).toContain('Columns (2/3)');
       expect(surnameItem.getAttribute('aria-checked')).toBe('false');
-      expect(postSpy).toHaveBeenCalledWith({ type: 'FUSE.set_visible_columns', visible_columns: ['first_name', 'dob'], nonce }, '*');
+      expect(postSpy).toHaveBeenCalledWith({ type: 'FUSE.set_visible_columns', visible_columns: ['first_name', 'dob'], nonce }, iframeOrigin);
     });
 
     fireEvent.click(within(surnameItem).getByText('surname'));
@@ -634,7 +634,7 @@ describe('ReviewFocusAndHoldout ticket handshake retry and tab switching tickets
     const retryBtn = await screen.findByRole('button', { name: 'Retry Ticket Handshake' });
     fail = false;
     fireEvent.click(retryBtn);
-    const iframe = await screen.findByTitle('Splink Review Framing');
+    const iframe = (await screen.findByTitle('Splink Review Framing')) as HTMLIFrameElement;
     expect(iframe).toBeInstanceOf(HTMLElement);
   });
 
@@ -745,13 +745,14 @@ describe('ReviewFocusAndHoldout 4-band holdout dataset and blind review', () => 
     expect(useReviewStore.getState().hideScores).toBe(true);
     expect(screen.queryByText('Bayesian Evidence Breakdown')).toBeNull();
 
-    const iframe = await screen.findByTitle('Splink Review Framing');
+    const iframe = (await screen.findByTitle('Splink Review Framing')) as HTMLIFrameElement;
+    const iframeOrigin = new URL(iframe.src).origin;
     await waitFor(() => expect(iframe.getAttribute('src')).toContain('/api/v1/review/tool/t_ho'), { timeout: 3000 });
     const postSpy = vi.fn();
     Object.defineProperty(iframe, 'contentWindow', { value: { postMessage: postSpy }, configurable: true });
     fireEvent.load(iframe);
     await waitFor(
-      () => expect(postSpy).toHaveBeenCalledWith({ type: 'slt:set-scores-visible', scores_visible: false, nonce }, '*'),
+      () => expect(postSpy).toHaveBeenCalledWith({ type: 'slt:set-scores-visible', scores_visible: false, nonce }, iframeOrigin),
       { timeout: 3000 },
     );
 
@@ -905,7 +906,8 @@ describe('ReviewFocusAndHoldout tool-ticket scores_visible and postMessage revea
     );
 
     renderWithProviders(<ReviewView />);
-    const iframe = await screen.findByTitle('Splink Review Framing');
+    const iframe = (await screen.findByTitle('Splink Review Framing')) as HTMLIFrameElement;
+    const iframeOrigin = new URL(iframe.src).origin;
     await waitFor(() => {
       expect(ticketQueries).toEqual([{ scores_visible: 'false', model_version: 'v0002' }]);
       expect(iframe.getAttribute('src')).toContain('/api/v1/review/tool/t_sv_1');
@@ -915,14 +917,14 @@ describe('ReviewFocusAndHoldout tool-ticket scores_visible and postMessage revea
     Object.defineProperty(iframe, 'contentWindow', { value: { postMessage: postSpy }, configurable: true });
     fireEvent.load(iframe);
     await waitFor(
-      () => expect(postSpy).toHaveBeenCalledWith({ type: 'slt:set-scores-visible', scores_visible: false, nonce }, '*'),
+      () => expect(postSpy).toHaveBeenCalledWith({ type: 'slt:set-scores-visible', scores_visible: false, nonce }, iframeOrigin),
       { timeout: 3000 },
     );
     postSpy.mockClear();
 
     fireEvent.click(screen.getByTestId('toggle-blind-scores-btn'));
     await waitFor(
-      () => expect(postSpy).toHaveBeenCalledWith({ type: 'slt:set-scores-visible', scores_visible: true, nonce }, '*'),
+      () => expect(postSpy).toHaveBeenCalledWith({ type: 'slt:set-scores-visible', scores_visible: true, nonce }, iframeOrigin),
       { timeout: 3000 },
     );
     expect(ticketQueries).toHaveLength(1);
@@ -1278,14 +1280,15 @@ describe('ReviewFocusAndHoldout 70/30 Focus Mode split, shortcut strip, clerical
 
     const { container } = renderWithProviders(<ReviewView />);
     expect(await screen.findByRole('heading', { level: 1, name: 'Clerical Review Queue' })).toBeInstanceOf(HTMLElement);
-    const iframe = await screen.findByTitle('Splink Review Framing');
+    const iframe = (await screen.findByTitle('Splink Review Framing')) as HTMLIFrameElement;
+    const iframeOrigin = new URL(iframe.src).origin;
     const childWin = { postMessage: vi.fn() } as unknown as Window;
     Object.defineProperty(iframe, 'contentWindow', { value: childWin, configurable: true });
     act(() => {
       window.dispatchEvent(
         new MessageEvent('message', {
           source: childWin,
-          origin: 'null',
+          origin: iframeOrigin,
           data: { type: 'FUSE.columns', nonce, all_columns: ['first_name', 'surname'], visible_columns: ['first_name', 'surname'] },
         }),
       );

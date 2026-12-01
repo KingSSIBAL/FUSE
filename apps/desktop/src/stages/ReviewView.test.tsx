@@ -76,7 +76,8 @@ describe('ReviewView Okabe-Ito styling, keyboard shortcuts, and accessibility', 
     const nonMatchBtn = screen.getByTestId('decision-non-match-btn');
     const unsureBtn = screen.getByTestId('decision-unsure-btn');
 
-    const iframe = await screen.findByTitle('Splink Review Framing');
+    const iframe = (await screen.findByTitle('Splink Review Framing')) as HTMLIFrameElement;
+    const iframeOrigin = new URL(iframe.src).origin;
     const postSpy = vi.fn();
     Object.defineProperty(iframe, 'contentWindow', { value: { postMessage: postSpy }, configurable: true });
 
@@ -91,7 +92,7 @@ describe('ReviewView Okabe-Ito styling, keyboard shortcuts, and accessibility', 
     // Keyboard shortcuts via Mantine useHotkeys (dispatched on document.body so they bubble to documentElement)
     fireEvent.keyDown(document.body, { key: 'm', bubbles: true });
     await waitFor(() => expect(submittedScores).toEqual([1.0]));
-    expect(postSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'FUSE.decision', decision: 'match' }), '*');
+    expect(postSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'FUSE.decision', decision: 'match' }), iframeOrigin);
 
     fireEvent.keyDown(document.body, { key: 'n', bubbles: true });
     await waitFor(() => expect(submittedScores).toEqual([1.0, 0.0]));
@@ -370,21 +371,22 @@ describe('ReviewView mid-round resume and iframe FUSE.labels', () => {
     );
 
     renderWithProviders(<ReviewView />);
-    const iframe = await screen.findByTitle('Splink Review Framing');
+    const iframe = (await screen.findByTitle('Splink Review Framing')) as HTMLIFrameElement;
+    const iframeOrigin = new URL(iframe.src).origin;
     await waitFor(() => expect(useReviewStore.getState().activeRoundId).toBe('round_iframe'));
     const childWin = { postMessage: vi.fn() } as unknown as Window;
     Object.defineProperty(iframe, 'contentWindow', { value: childWin, configurable: true });
 
     window.dispatchEvent(new MessageEvent('message', {
       source: childWin,
-      origin: 'null',
+      origin: iframeOrigin,
       data: { type: 'FUSE.labels', nonce, rows: [{ uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default', label: 'match' }] },
     }));
     await waitFor(() => expect(cursorUpdates).toContainEqual({ current_index: 1 }));
 
     window.dispatchEvent(new MessageEvent('message', {
       source: childWin,
-      origin: 'null',
+      origin: iframeOrigin,
       data: { type: 'FUSE.labels', nonce, rows: [{ uid_l: '3', uid_r: '4', src_l: 'default', src_r: 'default', label: 'non_match' }] },
     }));
     await waitFor(() => expect(cursorUpdates).toContainEqual({ current_index: 2, status: 'completed' }));
@@ -797,18 +799,19 @@ describe('ReviewView deduplication and threshold drift metrics', () => {
       }),
     );
     renderWithProviders(<ReviewView />);
-    const iframe = await screen.findByTitle('Splink Review Framing');
+    const iframe = (await screen.findByTitle('Splink Review Framing')) as HTMLIFrameElement;
+    const iframeOrigin = new URL(iframe.src).origin;
     await waitFor(() => expect(useReviewStore.getState().activeRoundId).toBe('r_dup'));
     const childWin = { postMessage: vi.fn() } as unknown as Window;
     Object.defineProperty(iframe, 'contentWindow', { value: childWin, configurable: true });
 
-    window.dispatchEvent(new MessageEvent('message', { source: childWin, origin: 'null', data: { type: 'FUSE.labels', nonce, rows: [{ uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default', clerical_match_score: 1.0 }] } }));
-    window.dispatchEvent(new MessageEvent('message', { source: childWin, origin: 'null', data: { type: 'label_decision', nonce, uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default', clerical_match_score: 1.0 } }));
+    window.dispatchEvent(new MessageEvent('message', { source: childWin, origin: iframeOrigin, data: { type: 'FUSE.labels', nonce, rows: [{ uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default', clerical_match_score: 1.0 }] } }));
+    window.dispatchEvent(new MessageEvent('message', { source: childWin, origin: iframeOrigin, data: { type: 'label_decision', nonce, uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default', clerical_match_score: 1.0 } }));
     await waitFor(() => expect(labelPosts).toHaveLength(1));
     expect(useReviewStore.getState().activePairIndex).toBe(1);
     expect(cursors).toEqual([{ current_index: 1 }]);
 
-    window.dispatchEvent(new MessageEvent('message', { source: childWin, origin: 'null', data: { type: 'FUSE.labels', nonce, rows: [{ uid_l: '1', uid_r: '99', src_l: 'default', src_r: 'default', clerical_match_score: 0.0 }] } }));
+    window.dispatchEvent(new MessageEvent('message', { source: childWin, origin: iframeOrigin, data: { type: 'FUSE.labels', nonce, rows: [{ uid_l: '1', uid_r: '99', src_l: 'default', src_r: 'default', clerical_match_score: 0.0 }] } }));
     await waitFor(() => expect(labelPosts).toHaveLength(2));
     expect(useReviewStore.getState().activePairIndex).toBe(1);
     expect(cursors).toEqual([{ current_index: 1 }]);

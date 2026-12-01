@@ -26,18 +26,18 @@ export function SltIframeBridge(p: {
   useEffect(() => { setLoadSeq(0); setLoadError(null); }, [ticketUrl]);
   useEffect(() => {
     const cw = iframeRef.current?.contentWindow;
-    if (!cw || loadSeq === 0 || !ticketNonce) return;
-    const send = (msg: Record<string, unknown>) => { try { cw.postMessage({ ...msg, nonce: ticketNonce }, '*'); } catch { /* ignore */ } };
+    if (!cw || loadSeq === 0 || !ticketNonce || !expectedOrigin) return;
+    const send = (msg: Record<string, unknown>) => { try { cw.postMessage({ ...msg, nonce: ticketNonce }, expectedOrigin); } catch { /* ignore */ } };
     send({ type: 'FUSE.set_theme', theme });
     send({ type: 'slt:set-scores-visible', scores_visible: scoresVisible });
     if (activePair) send({ type: 'FUSE.select_pair', uid_l: activePair.uid_l, uid_r: activePair.uid_r, src_l: activePair.src_l || 'default', src_r: activePair.src_r || 'default' });
     if (visibleColumns) send({ type: 'FUSE.set_visible_columns', visible_columns: visibleColumns });
-  }, [theme, scoresVisible, activePair, visibleColumns, loadSeq, ticketNonce, iframeRef]);
+  }, [theme, scoresVisible, activePair, visibleColumns, loadSeq, ticketNonce, expectedOrigin, iframeRef]);
 
   useEffect(() => {
     const onMsg = (ev: MessageEvent) => {
       if (!iframeRef.current?.contentWindow || ev.source !== iframeRef.current.contentWindow) return;
-      if (expectedOrigin && ev.origin !== 'null' && ev.origin !== expectedOrigin) return;
+      if (!expectedOrigin || ev.origin !== expectedOrigin) return;
       if (!ticketNonce || !ev.data || typeof ev.data !== 'object') return;
       const raw = ev.data as { nonce?: unknown; type?: unknown };
       if (raw.nonce !== ticketNonce) return;
@@ -74,7 +74,7 @@ export function SltIframeBridge(p: {
       {errorMessage ? (
         <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-2"><AlertTriangle className="w-7 h-7 text-stale" /><p className="text-xs text-muted-foreground">{errorMessage}</p><Button size="xs" variant="default" leftSection={<RefreshCw size={13} />} onClick={() => { setLoadError(null); setLoadSeq(0); onRetryTicket?.(); }}>Retry Ticket Handshake</Button></div>
       ) : ticketUrl ? (
-        <iframe ref={iframeRef as React.RefObject<HTMLIFrameElement>} src={ticketUrl} sandbox="allow-scripts" onLoad={() => setLoadSeq((n) => n + 1)} onError={() => setLoadError('Failed to load sandboxed review ticket.')} className="w-full h-full border-0 bg-transparent flex-1" title="Splink Review Framing" />
+        <iframe ref={iframeRef as React.RefObject<HTMLIFrameElement>} src={ticketUrl} sandbox="allow-scripts allow-same-origin" onLoad={() => setLoadSeq((n) => n + 1)} onError={() => setLoadError('Failed to load sandboxed review ticket.')} className="w-full h-full border-0 bg-transparent flex-1" title="Splink Review Framing" />
       ) : (
         <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-muted-foreground gap-2"><Shield className="w-7 h-7 opacity-40 text-primary" /><p className="text-xs">Awaiting active review ticket from backend supervisor...</p></div>
       )}
