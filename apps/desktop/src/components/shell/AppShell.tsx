@@ -16,7 +16,13 @@ const LazyAboutModal = React.lazy(() => import('./AboutModal'));
 import { StageErrorFallback } from '@/components/ui/StageErrorFallback';
 import { useEngine } from '@/context/EngineContext';
 import { exportSupportBundle } from '@/lib/diagnosticsBundle';
-import { useUIStore, type PipelineStage, type ThemePreference } from '@/state/useUIStore';
+import {
+  useUIStore,
+  type PipelineStage,
+  type PipelineSubStep,
+  type ProjectMetadata,
+  type ThemePreference,
+} from '@/state/useUIStore';
 import { useJobStore } from '@/state/useJobStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useReviewStore } from '@/state/useReviewStore';
@@ -168,8 +174,97 @@ export function NextStepBanner(): React.JSX.Element | null {
   );
 }
 
-export interface StalenessBannerProps { className?: string | undefined; stageOverride?: PipelineStage | undefined; onRecompute?: (() => void) | undefined; }
-export function StalenessBanner({ className = '', stageOverride, onRecompute }: StalenessBannerProps): React.JSX.Element | null {
+export type StalenessOriginKey =
+  | 'sources'
+  | 'ingest_schema'
+  | 'normalize'
+  | 'materialized_norm'
+  | 'blocking'
+  | 'comparisons'
+  | 'training_config'
+  | 'model_applied'
+  | 'review_labels'
+  | 'ground_truth'
+  | 'predict'
+  | 'outputs';
+
+export interface StalenessRouteTarget {
+  stage: PipelineStage;
+  subStep: PipelineSubStep;
+}
+
+const STALENESS_ROUTE_BY_KEY: Record<StalenessOriginKey, StalenessRouteTarget> = {
+  sources: { stage: 'ingest', subStep: 'sources' },
+  ingest_schema: { stage: 'ingest', subStep: 'profile' },
+  normalize: { stage: 'ingest', subStep: 'macros' },
+  materialized_norm: { stage: 'matching', subStep: 'training' },
+  blocking: { stage: 'matching', subStep: 'predict' },
+  comparisons: { stage: 'matching', subStep: 'training' },
+  training_config: { stage: 'matching', subStep: 'training' },
+  model_applied: { stage: 'matching', subStep: 'predict' },
+  review_labels: { stage: 'matching', subStep: 'training' },
+  ground_truth: { stage: 'review', subStep: 'dashboard' },
+  predict: { stage: 'matching', subStep: 'predict' },
+  outputs: { stage: 'matching', subStep: 'predict' },
+};
+
+const STALENESS_STAGE_FALLBACK: Record<PipelineStage, StalenessRouteTarget> = {
+  projects: { stage: 'ingest', subStep: 'sources' },
+  ingest: { stage: 'ingest', subStep: 'profile' },
+  matching: { stage: 'matching', subStep: 'predict' },
+  review: { stage: 'matching', subStep: 'predict' },
+  outputs: { stage: 'matching', subStep: 'predict' },
+};
+
+const STALENESS_REASON_KEY_RULES: ReadonlyArray<readonly [StalenessOriginKey, ReadonlyArray<string>]> = [
+  ['ground_truth', ['ground-truth']],
+  ['materialized_norm', ['materialized']],
+  ['model_applied', ['predict', 'retrained', 'rolled back', 'applied', 'activated', 'bridge resolution', 'incremental matching']],
+  ['ingest_schema', ['source', 'mapping', 'designation', 'semantic', 'unique id', 'ingest']],
+  ['normalize', ['macro', 'normaliz', 'synonym', 'librar']],
+  ['comparisons', ['comparison']],
+  ['training_config', ['link mode', 'seed', 'training', 'review round']],
+  ['review_labels', ['label']],
+  ['blocking', ['blocking', 'rule']],
+];
+
+function classifyStalenessOrigin(rawReason: string): StalenessOriginKey | null {
+  const normalized = rawReason.trim().toLowerCase();
+  if (!normalized) return null;
+  for (const [key, markers] of STALENESS_REASON_KEY_RULES) {
+    if (markers.some((marker) => normalized.includes(marker))) return key;
+  }
+  return null;
+}
+
+function resolveStalenessRoute(
+  stage: PipelineStage,
+  reason: string | undefined,
+  metadata: ProjectMetadata | null,
+  originStage?: StalenessOriginKey,
+): StalenessRouteTarget {
+  if (!metadata?.hasSources) return STALENESS_ROUTE_BY_KEY.sources;
+  if (!metadata.isNormalized) return STALENESS_ROUTE_BY_KEY.normalize;
+  if (originStage) {
+    if (originStage === 'blocking' && !metadata.hasModel) return STALENESS_ROUTE_BY_KEY.training_config;
+    return STALENESS_ROUTE_BY_KEY[originStage];
+  }
+  const key = reason ? classifyStalenessOrigin(reason) : null;
+  if (key === 'ground_truth' || key === 'ingest_schema' || key === 'normalize') {
+    return STALENESS_ROUTE_BY_KEY[key];
+  }
+  if (!metadata.hasModel) return STALENESS_ROUTE_BY_KEY.training_config;
+  if (key) return STALENESS_ROUTE_BY_KEY[key];
+  return STALENESS_STAGE_FALLBACK[stage];
+}
+
+export interface StalenessBannerProps {
+  className?: string | undefined;
+  stageOverride?: PipelineStage | undefined;
+  originStage?: StalenessOriginKey | undefined;
+  onRecompute?: (() => void) | undefined;
+}
+export function StalenessBanner({ className = '', stageOverride, originStage, onRecompute }: StalenessBannerProps): React.JSX.Element | null {
   const activeStage = useUIStore((s) => s.activeStage);
   const stageStatuses = useUIStore((s) => s.stageStatuses);
   const setActiveStage = useUIStore((s) => s.setActiveStage);
@@ -180,16 +275,8 @@ export function StalenessBanner({ className = '', stageOverride, onRecompute }: 
   const reason = rec.reason || 'Upstream sources or model configuration have changed. Downstream predictions and clusters are stale.';
   const handleRecompute = (): void => {
     if (onRecompute) { onRecompute(); return; }
-    const rawReason = (rec.reason ?? '').toLowerCase();
-    const isMaterializedNorm = /\bmaterialized\b/.test(rawReason);
-    if (!m?.hasSources) setActiveStage('ingest', 'sources');
-    else if (!m.isNormalized) setActiveStage('ingest', 'macros');
-    else if (/ground-truth/.test(rawReason)) setActiveStage('review', 'dashboard');
-    else if (!isMaterializedNorm && /(source|mapping|designation|semantic|unique id|ingest)/.test(rawReason)) setActiveStage('ingest', 'profile');
-    else if (!isMaterializedNorm && /(macro|normaliz|synonym|librar)/.test(rawReason)) setActiveStage('ingest', 'macros');
-    else if (!m.hasModel) setActiveStage('matching', 'training');
-    else if (!/(predict|retrained|rolled back|applied|activated)/.test(rawReason) && (isMaterializedNorm || /(comparison|link mode|seed|training|review round|label)/.test(rawReason))) setActiveStage('matching', 'training');
-    else setActiveStage('matching', 'predict');
+    const target = resolveStalenessRoute(stage, rec.reason, m, originStage);
+    setActiveStage(target.stage, target.subStep);
   };
   return (
     <div role="alert" aria-live="polite" className={`mx-6 mt-3 px-4 py-2.5 rounded-lg bg-stale-tint border border-stale/40 flex items-center justify-between shadow-sm ${className}`}>
