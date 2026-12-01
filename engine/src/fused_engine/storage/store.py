@@ -486,11 +486,16 @@ def write_parquet_atomic(store: Any, query_sql: str, target_path: Path | str, *,
             if hasattr(store, "_hydrated_views"):
                 store._hydrated_views.add(mount_view_as) if isinstance(store._hydrated_views, set) else store._hydrated_views.append(mount_view_as)
             return cnt
-    project_root = Path(store.project_dir).resolve()
+    project_root = os.path.realpath(store.project_dir)
     raw_target = Path(target_path)
-    fp = (raw_target if raw_target.is_absolute() else project_root / raw_target).resolve()
-    if not fp.is_relative_to(project_root):
+    target = raw_target if raw_target.is_absolute() else Path(project_root) / raw_target
+    resolved_target = os.path.realpath(target)
+    root_for_check = os.path.normcase(project_root)
+    target_for_check = os.path.normcase(resolved_target)
+    root_prefix = root_for_check if root_for_check.endswith(os.sep) else root_for_check + os.sep
+    if target_for_check != root_for_check and not target_for_check.startswith(root_prefix):
         raise ValueError("Parquet output path must remain inside the project directory.")
+    fp = Path(resolved_target)
     with nullcontext(con) if con is not None else closing(store.get_duckdb_cursor()) as tc:
         rows = copy_parquet_atomic(tc, query_sql, fp)
         if mount_view_as:

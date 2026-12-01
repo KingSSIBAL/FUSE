@@ -121,11 +121,14 @@ def _resolve_project_path(raw_path: str) -> Path:
         return p.resolve()
     base = _fuse_data_dir()
     rel_base = base if (p.parts and p.parts[0].lower() == "projects") else base / "projects"
-    resolved_base = rel_base.resolve()
-    resolved_path = (rel_base / p).resolve()
-    if not resolved_path.is_relative_to(resolved_base):
+    resolved_base = os.path.realpath(rel_base)
+    resolved_path = os.path.realpath(rel_base / p)
+    base_for_check = os.path.normcase(resolved_base)
+    path_for_check = os.path.normcase(resolved_path)
+    root_prefix = base_for_check if base_for_check.endswith(os.sep) else base_for_check + os.sep
+    if path_for_check != base_for_check and not path_for_check.startswith(root_prefix):
         raise ValueError("Relative project paths must remain inside the managed projects directory.")
-    return resolved_path
+    return Path(resolved_path)
 
 
 def _write_recent_paths(reg_path: Path, paths: list[str]) -> None:
