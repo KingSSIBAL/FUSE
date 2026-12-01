@@ -114,8 +114,8 @@ def _preset_base_dir() -> Path:
 
 
 def _resolve_project_path(raw_path: str) -> Path:
-    if "\0" in raw_path:
-        raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_PROJECT_PATH", "Project path contains invalid characters.", "Provide a valid filesystem path without null bytes.")
+    if "\0" in raw_path or len(raw_path) > 4096:
+        raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_PROJECT_PATH", "Project path contains invalid characters or exceeds maximum length.", "Provide a valid filesystem path without null bytes.")
     p = Path(raw_path.strip())
     if p.is_absolute():
         return p.resolve()
@@ -130,7 +130,7 @@ def _resolve_project_path(raw_path: str) -> Path:
     root_prefix = root_for_check if root_for_check.endswith(os.sep) else root_for_check + os.sep
     if not path_for_check.startswith(root_prefix):
         raise ValueError("Relative project paths must remain inside the managed projects directory.")
-    return Path(resolved_path).resolve()
+    return Path(resolved_path)
 
 
 def _write_recent_paths(reg_path: Path, paths: list[str]) -> None:
