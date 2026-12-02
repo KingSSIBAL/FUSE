@@ -85,6 +85,9 @@ test-results/
 playwright-report/
 blob-report/
 .stryker-tmp/
+apps/desktop/reports/
+stryker-incremental.json
+.cr-tmp-*/
 mutants.out*
 
 # ------------------------------------------------------------------------------
