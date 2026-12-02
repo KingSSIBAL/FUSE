@@ -219,7 +219,14 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
         con = self.store.get_duckdb_connection()
         scored_view = f"scored_{model_ver}"
         rows = con.execute(f"SELECT CAST(unique_id_l AS VARCHAR), CAST(unique_id_r AS VARCHAR) FROM {sqlutil.escape_identifier(scored_view)} WHERE match_weight >= ?", [threshold]).fetchall()
-        return {(str(u), str(v)) for u, v in rows if str(u) != str(v)}
+        edges = {(min(str(u), str(v)), max(str(u), str(v))) for u, v in rows if str(u) != str(v)}
+        for (_, _, ul, _, ur), sc in self.expected_labels.items():
+            pair = (min(ul, ur), max(ul, ur))
+            if sc == 0.0:
+                edges.discard(pair)
+            elif sc == 1.0 and ul != ur and ul in self.ingested_uids and ur in self.ingested_uids:
+                edges.add(pair)
+        return edges
 
     @precondition(lambda self: not self.ingested)
     @rule()
