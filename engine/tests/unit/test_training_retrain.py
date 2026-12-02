@@ -746,10 +746,10 @@ def _seed_u_retrain_store(proj_dir: Path, comp: dict[str, Any], s_json: dict[str
     st = ProjectStore(proj_dir)
     st.initialize_layout("ULearnProj")
     con = st.get_duckdb_connection()
-    con.execute("CREATE TABLE ur_src (unique_id INT, fn VARCHAR);")
-    rows = [(i, "ada" if i <= 6 else f"name_{i}") for i in range(1, 51)]
-    con.executemany("INSERT INTO ur_src VALUES (?, ?)", rows)
-    st.write_config({**st.read_config(), "sources": [{"name": "ur_src"}], "link_mode": "dedupe_only", "comparisons": [comp], "blocking": ['l."fn" = r."fn"']})
+    con.execute("CREATE TABLE ur_src (unique_id INT, grp VARCHAR, fn VARCHAR);")
+    rows = [(i, "g", "ada" if i <= 6 else f"name_{i}") for i in range(1, 51)]
+    con.executemany("INSERT INTO ur_src VALUES (?, ?, ?)", rows)
+    st.write_config({**st.read_config(), "sources": [{"name": "ur_src"}], "link_mode": "dedupe_only", "comparisons": [comp], "blocking": ['l."grp" = r."grp"']})
     with st.get_sqlite_session() as s:
         s.add_all([ModelVersion(version="v1", kind="em", blocking_hash="h_ur", applied=True, threshold_weight=2.4, settings_json=s_json), LabelSet(id="ls_ur", name="UR", kind="human")])
         s.commit()
@@ -767,7 +767,7 @@ def test_retrain_u_learning_neff_gate_queue_source_and_multi_round_idempotence(t
             {"sql_condition": "ELSE", "m_probability": 0.15, "u_probability": 0.75},
         ],
     }
-    s_json = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.1, "comparisons": [comp], "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"']}
+    s_json = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.1, "comparisons": [comp], "blocking_rules_to_generate_predictions": ['l."grp" = r."grp"']}
     r1_lbls = [(1, 2, 1.0, "uncertain"), (2, 3, 1.0, "uncertain"), *[(7, i, 0.0, "random") for i in range(8, 18)]]
     r2_lbls = [(3, 4, 1.0, "uncertain"), *[(7, i, 0.0, "random") for i in range(18, 38)], *[(4, i, 0.0, "uncertain") for i in range(5, 7)]]
 
@@ -993,7 +993,7 @@ def test_retrain_parent_prior_cycle_source_maps_and_stage_helpers(t_store: Proje
     saved: dict[str, Any] = {}
     ckpt = tmp_path / "stg.json"
     tr_mod._retrain_estimate_m_stage(ctx, lnk_fake, "lbls", 5, True, "v1", 1.24, saved, ckpt, has_neg=True, baseline_fn=None)
-    assert calls == ["u", "m"]
+    assert calls == ["m", "u"]
     assert saved["baseline_f1"] == pytest.approx(0.77)
     assert saved["threshold_weight"] == pytest.approx(1.2)
     monkeypatch.setattr(splink_training, "evaluate_thresholds_from_labels", lambda *_a, **_kw: [])
@@ -1384,3 +1384,55 @@ def test_p6_retrain_pool_meta_link_type_tf_and_f1_guard_exact(t_store: ProjectSt
     assert (tf_kw[-1]["cache_dir"], tf_kw[-1]["force"]) == (t_store.cache_dir, False)
     tr_mod.run_retrain_round_job(JobContext("j_p6_rt", "retrain_round", {"label_set_id": "ls_m"}, t_store, threading.Event()))
     assert (tf_kw[-1]["cache_dir"], tf_kw[-1]["force"]) == (t_store.cache_dir, False)
+
+
+def test_retrain_u_calibration_gate_accept_reject_and_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _retrain_update_u_gated accepts u only when Brier improves by >= 1e-4 without PR-AUC/F1 drop, and restores u otherwise."""
+
+    # Arrange
+    def _mk_linker() -> tuple[Any, Any, Any]:
+        lv0 = SimpleNamespace(is_null_level=False, _u_probability=0.1, _trained_u_probabilities=[], _comparison_level_dict={"u_probability": 0.1})
+        lv1 = SimpleNamespace(is_null_level=False, _u_probability=0.9, _trained_u_probabilities=[], _comparison_level_dict={"u_probability": 0.9})
+        comp = SimpleNamespace(output_column_name="city", comparison_levels=[lv0, lv1])
+        return SimpleNamespace(_settings_obj=SimpleNamespace(comparisons=[comp])), lv0, lv1
+
+    def _mutate_u(lnk: Any, **_kw: Any) -> dict[str, dict[str, float | bool]]:
+        lvs = lnk._settings_obj.comparisons[0].comparison_levels
+        lvs[0]._u_probability, lvs[1]._u_probability = 0.25, 0.75
+        lvs[0]._comparison_level_dict["u_probability"], lvs[1]._comparison_level_dict["u_probability"] = 0.25, 0.75
+        return {"city": {"n_eff": 30.0, "updated": True, "raw_count": 30.0}}
+
+    monkeypatch.setattr(tr_mod, "estimate_u_from_pairwise_labels", _mutate_u)
+
+    # Case 1: Brier improves by >= 1e-4 and PR-AUC/max-F1 hold -> accept
+    lnk_acc, lv0_acc, lv1_acc = _mk_linker()
+    seq_acc = iter([{"brier": 0.0600, "pr_auc": 0.94, "max_f1": 0.92}, {"brier": 0.0650, "pr_auc": 0.94, "max_f1": 0.92}])
+    monkeypatch.setattr(splink_training, "evaluate_labeled_calibration", lambda *_a: next(seq_acc))
+    tr_mod._retrain_update_u_gated(lnk_acc, "lbls", has_pos=True)
+    assert (lv0_acc._u_probability, lv1_acc._u_probability) == pytest.approx((0.25, 0.75))
+
+    # Case 2: Brier worsens or improves < 1e-4, or PR-AUC drops, or max-F1 drops, or has_pos=False -> restore u
+    reject_pairs = [
+        ({"brier": 0.0800, "pr_auc": 0.94, "max_f1": 0.92}, {"brier": 0.0650, "pr_auc": 0.94, "max_f1": 0.92}),
+        ({"brier": 0.06495, "pr_auc": 0.94, "max_f1": 0.92}, {"brier": 0.0650, "pr_auc": 0.94, "max_f1": 0.92}),
+        ({"brier": 0.0600, "pr_auc": 0.93, "max_f1": 0.92}, {"brier": 0.0650, "pr_auc": 0.94, "max_f1": 0.92}),
+        ({"brier": 0.0600, "pr_auc": 0.94, "max_f1": 0.91}, {"brier": 0.0650, "pr_auc": 0.94, "max_f1": 0.92}),
+        (None, {"brier": 0.0650, "pr_auc": 0.94, "max_f1": 0.92}),
+    ]
+    for after_m, before_m in reject_pairs:
+        lnk_r, lv0_r, lv1_r = _mk_linker()
+        seq_r = iter([after_m, before_m])
+        monkeypatch.setattr(splink_training, "evaluate_labeled_calibration", lambda *_a, _s=seq_r: next(_s))
+        tr_mod._retrain_update_u_gated(lnk_r, "lbls", has_pos=True)
+        assert (lv0_r._u_probability, lv1_r._u_probability) == pytest.approx((0.1, 0.9))
+
+    lnk_np, lv0_np, lv1_np = _mk_linker()
+    tr_mod._retrain_update_u_gated(lnk_np, "lbls", has_pos=False)
+    assert (lv0_np._u_probability, lv1_np._u_probability) == pytest.approx((0.1, 0.9))
+
+    # Case 3: Evaluation error restores baseline u and re-raises
+    lnk_err, lv0_err, lv1_err = _mk_linker()
+    monkeypatch.setattr(splink_training, "evaluate_labeled_calibration", lambda *_a: (_ for _ in ()).throw(RuntimeError("cal boom")))
+    with pytest.raises(RuntimeError, match="cal boom"):
+        tr_mod._retrain_update_u_gated(lnk_err, "lbls", has_pos=True)
+    assert (lv0_err._u_probability, lv1_err._u_probability) == pytest.approx((0.1, 0.9))

@@ -25,6 +25,7 @@ def _node_span(lines: list[bytes], node: ast.AST) -> Span | None:
     return ((ln, len(lines[ln - 1][:col].decode("utf-8"))), (eln, len(lines[eln - 1][:ecol].decode("utf-8"))))
 
 
+# ponytail: treats PEP-563 annotations as unevaluated; skip Pydantic FuseBaseModel / FastAPI APIRouter bodies if mutate ever targets api/ or schemas/
 def _unevaluated_nodes(tree: ast.Module, *, has_pep563: bool) -> list[ast.AST]:
     nodes: list[ast.AST] = []
     for n in ast.walk(tree):

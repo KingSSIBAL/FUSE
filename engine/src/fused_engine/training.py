@@ -1180,6 +1180,39 @@ def _compute_parent_baseline_f1(
         _drop_linker_only(con, p_linker)
 
 
+def _snapshot_linker_u(linker: Any) -> list[Any]:
+    comps = list(getattr(getattr(linker, "_settings_obj", None), "comparisons", None) or ())
+    nn_list = [[lv for lv in getattr(c, "comparison_levels", ()) if not getattr(lv, "is_null_level", False)] for c in comps]
+    saved_u, _ = _st._snapshot_level_priors(nn_list, "u")
+    return saved_u
+
+
+def _u_update_improves_calibration(before: Mapping[str, float] | None, after: Mapping[str, float] | None) -> bool:
+    if before is None or after is None:
+        return False
+    return after["brier"] <= before["brier"] - 1e-4 and after["pr_auc"] >= before["pr_auc"] - 1e-6 and after["max_f1"] >= before["max_f1"] - 1e-6
+
+
+def _retrain_update_u_gated(linker: Any, labels_tbl: str, *, has_pos: bool) -> None:
+    saved_u = _snapshot_linker_u(linker)
+    summary = estimate_u_from_pairwise_labels(linker, labels_table_name=labels_tbl)
+    if not summary or not any(bool(v.get("updated")) for v in summary.values()):
+        return
+    if not has_pos:
+        _st._restore_level_priors(saved_u, "u")
+        return
+    try:
+        after = _st.evaluate_labeled_calibration(linker, labels_tbl)
+        saved_after = _snapshot_linker_u(linker)
+        _st._restore_level_priors(saved_u, "u")
+        before = _st.evaluate_labeled_calibration(linker, labels_tbl)
+        if _u_update_improves_calibration(before, after):
+            _st._restore_level_priors(saved_after, "u")
+    except Exception:
+        _st._restore_level_priors(saved_u, "u")
+        raise
+
+
 def _retrain_estimate_m_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcnt: int, has_pos: bool, parent_ver: Any, prior_thr: float, saved: dict[str, Any], ckpt_file: Path, *, has_neg: bool = False, baseline_fn: Any = None) -> None:
     if not _begin(ctx, "estimate_m", 60):
         return
@@ -1190,10 +1223,10 @@ def _retrain_estimate_m_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcn
                     saved["baseline_f1"] = bf1
             elif in_recs := _st.evaluate_thresholds_from_labels(linker, labels_table_name=labels_tbl, match_weight_round_to_nearest=0.1):
                 saved["baseline_f1"] = sanitize_float(_rec_at_threshold(in_recs, prior_thr).get("f1", 0.0))
-    if has_neg:
-        estimate_u_from_pairwise_labels(linker, labels_table_name=labels_tbl)
     if has_pos:
         estimate_m_from_pairwise_labels(linker, labels_table_name=labels_tbl)
+    if has_neg:
+        _retrain_update_u_gated(linker, labels_tbl, has_pos=has_pos)
     saved.setdefault("parent_version", parent_ver)
     saved.setdefault("threshold_weight", round(prior_thr, 1))
     saved["settings_dict"] = _as_dict(linker)
