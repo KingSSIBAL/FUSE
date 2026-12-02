@@ -97,7 +97,7 @@ pub struct ReadyPayload {
 }
 
 fn default_version() -> String {
-    "0.1.0".to_string()
+    "0.2.0".to_string()
 }
 
 /// Endpoint metadata exposed to Tauri IPC and frontend webview.
