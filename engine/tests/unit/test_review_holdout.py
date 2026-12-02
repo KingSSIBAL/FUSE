@@ -23,7 +23,7 @@ from fused_engine.api.routers.dashboard import compute_ht_f1_ci95
 from fused_engine.errors import FuseProblemError
 from fused_engine.jobs.context import JobContext
 from fused_engine.jobs.manager import job_manager
-from fused_engine.review import sample_holdout_bands
+from fused_engine.review import canonical_holdout_pair_key, materialize_holdout_candidates, materialize_round_candidates, sample_holdout_bands, sample_review_batch_cte
 from fused_engine.storage.models import Job, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
 
@@ -561,3 +561,74 @@ def test_sample_holdout_bands_separates_count_and_uses_pair_id_hash(tmp_path: Pa
         assert all("GROUP BY canon_src_l, uid_l, canon_src_r, uid_r" not in q for q in executed_sql)
     finally:
         raw_con.close()
+
+
+def test_review_source_meta_validation_empty_generators_and_batch_strata(tmp_path: Path) -> None:
+    """Verify review.py source path variants, validation guards, empty generators, pair dedup, strata mixes, and candidate materialization."""
+    con = duckdb.connect(":memory:")
+    try:
+        b_pq, s_pq, _ = _write_synthetic_holdout_parquets(tmp_path)
+        s_dir = tmp_path / "s_dir"
+        s_dir.mkdir()
+        pq.write_table(pq.read_table(s_pq), s_dir / "part.parquet")
+        empty_dir = tmp_path / "empty_dir"
+        empty_dir.mkdir()
+
+        res_single = sample_holdout_bands(con, b_pq, s_dir, n_per_band=5, seed=7, seen_pairs=[("bad_len",), ("src_a", "3000", "src_b", "4000"), ("src_b", "4000", "src_a", "3000")])
+        assert res_single["N_h"][0] == 599
+
+        for b_arg, s_arg, cuts, n_b, err_pat in (
+            ([tmp_path / "missing.parquet"], [s_pq], (-4.0, 0.0, 4.0), 5, "No valid Parquet"),
+            ([b_pq], empty_dir, (-4.0, 0.0, 4.0), 5, "No Parquet files"),
+            ([b_pq], None, (-4.0, 0.0, 4.0), 5, "scored_files or scored_pairs"),
+            ([b_pq], [s_pq], (-4.0, 0.0), 5, "Expected exactly 3 cutpoints"),
+            ([b_pq], [s_pq], (-4.0, float("nan"), 4.0), 5, "finite floats"),
+            ([b_pq], [s_pq], (-4.0, 0.0, float("inf")), 5, "finite floats"),
+            ([b_pq], [s_pq], (0.0, 0.0, 4.0), 5, "strictly ascending"),
+            ([b_pq], [s_pq], (-4.0, 2.0, 2.0), 5, "strictly ascending"),
+            ([b_pq], [s_pq], (-4.0, 0.0, 4.0), 0, "must be positive"),
+        ):
+            with pytest.raises(ValueError, match=err_pat):
+                sample_holdout_bands(con, b_arg, s_arg, cutpoints=cuts, n_per_band=n_b)
+
+        assert canonical_holdout_pair_key("", "2", "", "1") == ("default", "1", "default", "2", "default:::1:::default:::2")
+
+        assert sample_review_batch_cte(con, s_pq, batch_size=0) == []
+        empty_gen: tuple[str, ...] = ()
+        strat_only = sample_review_batch_cte(con, s_pq, batch_size=4, mix_uncertain=0.0, mix_random=1.0, mix_suspicious=0.0, seen_uids=iter(empty_gen), seen_pairs=iter(empty_gen))
+        assert len(strat_only) == 4
+        assert all(r["stratum"] == "stratified" for r in strat_only)
+
+        unc_only = sample_review_batch_cte(con, s_pq, batch_size=4, mix_uncertain=1.0, mix_random=0.0, mix_suspicious=0.0, dedup_pairs=True)
+        assert len(unc_only) == 4
+        assert all(r["stratum"] == "uncertain" for r in unc_only)
+
+        zero_mix = sample_review_batch_cte(con, s_pq, batch_size=3, mix_uncertain=0.0, mix_random=0.0, mix_suspicious=0.0)
+        assert len(zero_mix) == 3
+
+        empty_cands = materialize_round_candidates(con, s_pq, [], tmp_path / "empty_cands.parquet")
+        assert pq.read_table(empty_cands).num_rows == 0
+        empty_ho = materialize_holdout_candidates(con, [], tmp_path / "empty_ho.parquet")
+        assert pq.read_table(empty_ho).num_rows == 0
+
+        custom_ho = materialize_holdout_candidates(con, [{"canon_src_l": "src_a", "uid_l": "1", "canon_src_r": "src_b", "uid_r": "2", "match_weight": 1.5, "match_probability": 0.7}], tmp_path / "custom_ho.parquet", preferred_uid="cust_id")
+        custom_tbl = pq.read_table(custom_ho)
+        assert {"cust_id_l", "cust_id_r", "unique_id_l", "unique_id_r"}.issubset(set(custom_tbl.column_names))
+
+        con.execute("CREATE TABLE scored_edge (src_l VARCHAR, join_key_l VARCHAR, src_r VARCHAR, join_key_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)")
+        con.execute("INSERT INTO scored_edge VALUES ('', 'plain1', NULL, 'plain2', -8.0, NULL), ('s1', 's1-__-10', 's2', 's2-__-20', 2.0, NULL)")
+        ho_empty_blk = sample_holdout_bands(con, [], "scored_edge", n_per_band=5, seed=11, default_source="fallback_src")
+        assert ho_empty_blk["N_h"] == [1, 0, 1, 0]
+        assert ho_empty_blk["pairs"][0]["canon_src_l"] == "fallback_src"
+
+        c_neg_inf = pq.read_table(materialize_round_candidates(con, "scored_edge", ["plain1", "s1-__-10"], tmp_path / "c_ninf.parquet", min_weight=float("-inf"), top_k=1))
+        assert c_neg_inf.num_rows == 2
+        c_pos_inf = pq.read_table(materialize_round_candidates(con, "scored_edge", ["plain1"], tmp_path / "c_pinf.parquet", min_weight=float("inf")))
+        assert c_pos_inf.num_rows == 0
+        c_nan = pq.read_table(materialize_round_candidates(con, "scored_edge", ["plain1"], tmp_path / "c_nan.parquet", min_weight=float("nan")))
+        assert c_nan.num_rows == 0
+
+        neg_mix = sample_review_batch_cte(con, s_pq, batch_size=5, mix_uncertain=0.5, mix_random=-0.5, mix_suspicious=0.5)
+        assert len(neg_mix) == 5
+    finally:
+        con.close()
