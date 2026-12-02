@@ -446,7 +446,7 @@ class ClusterRequest(FuseBaseModel):
     threshold: float | None = None
     threshold_match_weight: float | None = None
     auto_threshold: bool | None = None
-    method: str | None = None
+    method: Literal["connected_components", "single_best_links", "correlation_clustering"] | None = None
     ties_method: Literal["lowest_id", "drop", "highest_weight", "random"] = "lowest_id"
     hairball_node_cutoff: int | None = Field(default=None, ge=1)
 

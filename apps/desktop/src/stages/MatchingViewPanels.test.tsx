@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { axe } from 'vitest-axe';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/test/setup';
 import { renderWithProviders } from '@/test/utils';
@@ -980,5 +981,38 @@ describe('PredictClusterSlider Re-cluster Only action and -4.0 prune floor', () 
       expect(successSpy).toHaveBeenCalledWith('Graph re-clustering complete.');
     });
     successSpy.mockRestore();
+  });
+
+  it('selects Bridge-Cut (correlation_clustering) mode, submits payload, and passes vitest-axe', async () => {
+    const user = userEvent.setup();
+    const clusterPayloads: Array<Record<string, unknown>> = [];
+    useUIStore.getState().updateProjectMetadata({ hasPredictions: true });
+
+    server.use(
+      http.post('*/api/v1/predict/preflight', () =>
+        HttpResponse.json({ estimated_pairs: 24, estimated_clusters: 8, estimated_singletons: 4 }),
+      ),
+      http.post('*/api/v1/predict/cluster', async ({ request }) => {
+        clusterPayloads.push((await request.json()) as Record<string, unknown>);
+        return HttpResponse.json({ job_id: 'job_corr_1' });
+      }),
+      http.get('*/api/v1/jobs/:id', () => HttpResponse.json({ status: 'done' })),
+    );
+
+    const { container } = renderWithProviders(<PredictClusterSlider />);
+    const bridgeCutOption = await screen.findByText('Bridge-Cut');
+    await user.click(bridgeCutOption);
+    expect(screen.queryByLabelText('Tie-breaking method')).toBeNull();
+
+    await user.click(await screen.findByTestId('recluster-only-btn'));
+    await waitFor(() => {
+      expect(clusterPayloads).toEqual([
+        expect.objectContaining({
+          method: 'correlation_clustering',
+          model_version: 'v1',
+        }),
+      ]);
+    });
+    expect(await axe(container, { rules: { 'label-title-only': { enabled: false } } })).toHaveNoViolations();
   });
 });

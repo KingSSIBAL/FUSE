@@ -20,6 +20,7 @@ const formatModelVer = (raw: string | number | null | undefined): string =>
   `v${raw !== null && raw !== undefined ? String(raw).replace(/^v/i, '') || '1' : '1'}`;
 const DEFAULT_PREFLIGHT: PreflightFeasibilityInfo = { isFeasible: true, warning: null, estimatedDiskBytes: 0, diskAvailableBytes: 0 };
 const NO_PROJECT = '__none__';
+type ClusterMethod = 'connected_components' | 'single_best_links' | 'correlation_clustering';
 
 export interface PredictClusterSliderProps {
   isActive?: boolean | undefined;
@@ -39,7 +40,7 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
   const manualThresholdProject = useUIStore((s) => s.manualThresholdProject);
   const isManual = manualThresholdProject === (selectedProject ?? NO_PROJECT);
   const [threshold, setThreshold] = useState<number>(typeof storedThreshold === 'number' && Number.isFinite(storedThreshold) ? roundThreshold(storedThreshold) : 2.4);
-  const [clusterMethod, setClusterMethod] = useState<'connected_components' | 'single_best_links'>(linkMode === 'link_only' ? 'single_best_links' : 'connected_components');
+  const [clusterMethod, setClusterMethod] = useState<ClusterMethod>(linkMode === 'link_only' ? 'single_best_links' : 'connected_components');
   const [tiesMethod, setTiesMethod] = useState<'lowest_id' | 'drop' | 'highest_weight' | 'random'>('lowest_id');
   const [autoThreshold, setAutoThreshold] = useState(false);
   const [runningMode, setRunningMode] = useState<'full' | 'cluster' | null>(null);
@@ -225,7 +226,7 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
         <Group justify="space-between" align="flex-start" wrap="wrap" gap="xs">
           <div><Group gap="xs"><Network size={16} className="text-primary" aria-hidden="true" /><Title order={2} fz={18} lh="28px" fw={600}>Predict &amp; graph clustering</Title></Group><Text size="xs" c="dimmed">Score candidate pairs and group linked records into entity clusters.</Text></div>
           <Group gap="xs" wrap="wrap">
-            <SegmentedControl size="xs" aria-label="Clustering mode" disabled={isLocked} value={clusterMethod} onChange={(v) => { setClusterMethod(v as 'connected_components' | 'single_best_links'); }} data={[{ value: 'connected_components', label: 'One-to-Many' }, { value: 'single_best_links', label: 'One-to-One' }]} />
+            <SegmentedControl size="xs" aria-label="Clustering mode" disabled={isLocked} value={clusterMethod} onChange={(v) => { setClusterMethod(v as ClusterMethod); }} data={[{ value: 'connected_components', label: 'One-to-Many' }, { value: 'single_best_links', label: 'One-to-One' }, { value: 'correlation_clustering', label: 'Bridge-Cut' }]} />
             {clusterMethod === 'single_best_links' ? <SegmentedControl size="xs" aria-label="Tie-breaking method" disabled={isLocked} value={tiesMethod} onChange={(v) => { setTiesMethod(v as 'lowest_id' | 'drop' | 'highest_weight' | 'random'); }} data={[{ value: 'lowest_id', label: 'Lowest ID' }, { value: 'drop', label: 'Drop' }, { value: 'highest_weight', label: 'Highest Weight' }, { value: 'random', label: 'Random' }]} /> : null}
             <Button size="xs" data-testid="run-predict-btn" disabled={isRunning || isLocked} leftSection={<Play size={14} />} onClick={() => { void executeClusterPipeline(false); }}>{runningMode === 'full' ? 'Scoring & Clustering...' : 'Run Predict & Cluster'}</Button>
             {showRecluster && (
