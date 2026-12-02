@@ -12,7 +12,7 @@ import tempfile
 import threading
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -206,6 +206,7 @@ class HoldoutEvalContext:
     band_populations: list[float]
     pair_band_ci: dict[str, int]
     rows: list[tuple[str, str, float, str, str]]
+    unsure_rows: list[tuple[str, str, str, str]] = field(default_factory=list)
     total_sampled: int = 0
     n_unsure: int = 0
     response_rate: float | None = None
@@ -322,15 +323,33 @@ def _query_holdout_rows(session: Any, label_set_id: str, round_id: str | None) -
     return [(str(r[0]), str(r[1]), float(r[2]), str(r[3] or ""), str(r[4] or "")) for r in raw]
 
 
-def _query_holdout_unsure_count(session: Any, label_set_id: str, round_id: str | None) -> int:
-    base = "SELECT COUNT(*) FROM labels_current WHERE clerical_match_score IS NULL AND label_set_id = :lsid"
+def _query_holdout_unsure_rows(session: Any, label_set_id: str, round_id: str | None) -> list[tuple[str, str, str, str]]:
+    base = "SELECT uid_l, uid_r, src_l, src_r FROM labels_current WHERE clerical_match_score IS NULL AND label_set_id = :lsid"
     sql_q = f"{base} AND round_id = :rid" if round_id is not None else f"{base} AND round_id IS NULL"
     params: dict[str, Any] = {"lsid": label_set_id, **({"rid": round_id} if round_id is not None else {})}
     try:
-        return int(session.scalar(text(sql_q), params) or 0)
+        raw = list(session.execute(text(sql_q), params).all())
     except Exception:
         conds = [Label.clerical_match_score.is_(None), Label.label_set_id == label_set_id, Label.round_id == round_id if round_id is not None else Label.round_id.is_(None)]
-        return len(list(session.scalars(select(Label.id).where(*conds)).all()))
+        raw = list(session.execute(select(Label.uid_l, Label.uid_r, Label.src_l, Label.src_r).where(*conds)).all())
+    return [(str(r[0]), str(r[1]), str(r[2] or ""), str(r[3] or "")) for r in raw]
+
+
+def _unannotated_holdout_pairs(session: Any, rr: ReviewRound, rows: Sequence[tuple[str, str, float, str, str]], unsure_rows: Sequence[tuple[str, str, str, str]]) -> list[tuple[str, str, str, str]]:
+    single_src = _infer_single_label_source(session, [(r[0], r[1], None, r[3], r[4]) for r in rows])
+    seen = {_canon_label_pair(r[0], r[1], r[3], r[4], single_src) for r in rows}
+    seen.update(_canon_label_pair(r[0], r[1], r[2], r[3], single_src) for r in unsure_rows)
+    extra: list[tuple[str, str, str, str]] = []
+    for raw_tok in rr.record_ids_json or ():
+        parts = str(raw_tok).split(":::")
+        if len(parts) != 4:
+            continue
+        sl, ul, sr, ur = parts
+        key = _canon_label_pair(ul, ur, sl, sr, single_src)
+        if key not in seen:
+            seen.add(key)
+            extra.append((ul, ur, sl, sr))
+    return extra
 
 
 def _build_holdout_ctx(session: Any, lsid: str, rr: ReviewRound | None, mv_blocking_hash: str | None, cur_row_counts: Mapping[str, int] | None) -> HoldoutEvalContext:
@@ -341,12 +360,28 @@ def _build_holdout_ctx(session: Any, lsid: str, rr: ReviewRound | None, mv_block
     if _is_holdout_round_blind_locked(session, rr):
         return HoldoutEvalContext(round_id=rid, label_set_id=lsid, cutpoints=cp, band_populations=pops, pair_band_ci=pb, rows=[], stale=stale, stale_reason=stale_reason)
     rows = _query_holdout_rows(session, lsid, rid)
-    explicit_unsure = _query_holdout_unsure_count(session, lsid, rid)
+    unsure_rows = _query_holdout_unsure_rows(session, lsid, rid)
     target_n = len(rr.record_ids_json or []) if rr is not None else 0
+    if rr is not None and target_n > len(rows) + len(unsure_rows):
+        unsure_rows.extend(_unannotated_holdout_pairs(session, rr, rows, unsure_rows))
+    explicit_unsure = len(unsure_rows)
     total_sampled = max(target_n, len(rows) + explicit_unsure)
     n_unsure = max(explicit_unsure, max(0, total_sampled - len(rows)))
     resp_rate = round(len(rows) / float(total_sampled), 4) if total_sampled > 0 else None
-    return HoldoutEvalContext(round_id=rid, label_set_id=lsid, cutpoints=cp, band_populations=pops, pair_band_ci=pb, rows=rows, total_sampled=total_sampled, n_unsure=n_unsure, response_rate=resp_rate, stale=stale, stale_reason=stale_reason)
+    return HoldoutEvalContext(
+        round_id=rid,
+        label_set_id=lsid,
+        cutpoints=cp,
+        band_populations=pops,
+        pair_band_ci=pb,
+        rows=rows,
+        unsure_rows=unsure_rows,
+        total_sampled=total_sampled,
+        n_unsure=n_unsure,
+        response_rate=resp_rate,
+        stale=stale,
+        stale_reason=stale_reason,
+    )
 
 
 def _collect_holdout_candidates(session: Any) -> list[tuple[str, ReviewRound | None]]:
@@ -719,12 +754,16 @@ def _normalize_holdout_side(raw_uid: str, raw_src: str, alias_map: Mapping[str, 
     return u, mapped_src
 
 
+_UNSURE_SCORE_SENTINEL = -1.0
+
+
 def _register_holdout_arrow_table(con: Any, holdout_ctx: HoldoutEvalContext, target_tables: Mapping[str, str], eff_uid: str, single_src: str | None) -> tuple[str, set[str]]:
     alias_map = _build_source_alias_map(target_tables)
     fb_alias = next(iter(target_tables)) if len(target_tables) == 1 else "default"
     recs: list[dict[str, Any]] = []
     endpoint_uids: set[str] = set()
-    for uid_l, uid_r, score, src_l, src_r in holdout_ctx.rows:
+    all_pairs = [*holdout_ctx.rows, *((u_l, u_r, _UNSURE_SCORE_SENTINEL, s_l, s_r) for u_l, u_r, s_l, s_r in holdout_ctx.unsure_rows)]
+    for uid_l, uid_r, score, src_l, src_r in all_pairs:
         ul_norm, sl_norm = _normalize_holdout_side(uid_l, src_l, alias_map, fb_alias)
         ur_norm, sr_norm = _normalize_holdout_side(uid_r, src_r, alias_map, fb_alias)
         endpoint_uids.update((ul_norm, ur_norm))
@@ -822,21 +861,27 @@ def _extract_error_rows_from_scored(scored_rows: Sequence[Mapping[str, Any]], th
     return out
 
 
-def _tally_ht_band_outcomes(scored_rows: Sequence[Mapping[str, Any]], threshold_w: float) -> dict[int, list[int]]:
+def _tally_ht_band_confusion(scored_rows: Sequence[Mapping[str, Any]], threshold_w: float) -> dict[int, list[int]]:
     counts: dict[int, list[int]] = {}
     for r in scored_rows:
         sc, mw = r.get("clerical_match_score"), r.get("match_weight")
-        if sc is None or mw is None:
+        if sc is None or mw is None or float(sc) < 0.0:
             continue
-        cell = counts.setdefault(int(r.get("band_id", 0)), [0, 0, 0])
+        cell = counts.setdefault(int(r.get("band_id", 0)), [0, 0, 0, 0])
         cell[0] += 1
         y_pos = float(sc) >= 0.5
         p_pos = bool(r.get("found_by_blocking_rules", True)) and float(mw) >= threshold_w
         if y_pos and p_pos:
             cell[1] += 1
-        elif y_pos != p_pos:
+        elif p_pos:
             cell[2] += 1
+        elif y_pos:
+            cell[3] += 1
     return counts
+
+
+def _tally_ht_band_outcomes(scored_rows: Sequence[Mapping[str, Any]], threshold_w: float) -> dict[int, list[int]]:
+    return {b: [c[0], c[1], c[2] + c[3]] for b, c in _tally_ht_band_confusion(scored_rows, threshold_w).items()}
 
 
 def _has_valid_ht_strata(pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> bool:
@@ -859,18 +904,52 @@ def _ht_weighted_totals(pops: Mapping[int, float], counts: Mapping[int, list[int
     return tp_hat, err_hat, incomplete
 
 
-def ht_linearized_f1_variance(pops: Mapping[int, float], counts: Mapping[int, list[int]], tp_hat: float, err_hat: float, denom: float) -> float:
-    denom_sq = denom * denom
-    g_tp = (2.0 * err_hat) / denom_sq
-    g_err = (-2.0 * tp_hat) / denom_sq
-    var_f1 = 0.0
-    for b, (n_h, a_h, m_h) in counts.items():
+def _ht_confusion_totals(pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> tuple[float, float, float, bool]:
+    tp_hat, fp_hat, fn_hat, incomplete = 0.0, 0.0, 0.0, False
+    for b, (n_h, tp_h, fp_h, fn_h) in counts.items():
+        n_pop = pops.get(b, 0.0)
+        if n_pop > n_h:
+            incomplete = True
+        w = max(n_pop, float(n_h)) / n_h
+        tp_hat += w * tp_h
+        fp_hat += w * fp_h
+        fn_hat += w * fn_h
+    return tp_hat, fp_hat, fn_hat, incomplete
+
+
+def _ht_two_group_variance(pops: Mapping[int, float], counts_2g: Mapping[int, tuple[int, int, int]], g1: float, g2: float) -> float:
+    var = 0.0
+    for b, (n_h, c1, c2) in counts_2g.items():
         n_pop = max(pops[b], float(n_h))
         if n_pop > n_h:
-            mean_z = (a_h * g_tp + m_h * g_err) / n_h
-            s2_z = max(0.0, a_h * g_tp * g_tp + m_h * g_err * g_err - n_h * mean_z * mean_z) / (n_h - 1)
-            var_f1 += (n_pop * n_pop) * (1.0 - (n_h / n_pop)) * (s2_z / n_h)
-    return var_f1
+            mean_z = (c1 * g1 + c2 * g2) / n_h
+            c0 = n_h - c1 - c2
+            s2_z = (c1 * (g1 - mean_z) ** 2 + c2 * (g2 - mean_z) ** 2 + c0 * (mean_z * mean_z)) / (n_h - 1)
+            var += (n_pop * n_pop) * (1.0 - (n_h / n_pop)) * (s2_z / n_h)
+    return var
+
+
+def ht_linearized_f1_variance(pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, err_hat: float, denom: float) -> float:
+    denom_sq = denom * denom
+    return _ht_two_group_variance(pops, {b: (c[0], c[1], c[2]) for b, c in counts.items()}, (2.0 * err_hat) / denom_sq, (-2.0 * tp_hat) / denom_sq)
+
+
+def ht_linearized_precision_variance(pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, fp_hat: float) -> float:
+    """Woodruff linearized stratified SRS variance for Precision over (n_h, tp_h, fp_h[, fn_h]) stratum tallies."""
+    denom = tp_hat + fp_hat
+    if denom <= 0.0:
+        return 0.0
+    denom_sq = denom * denom
+    return _ht_two_group_variance(pops, {b: (c[0], c[1], c[2]) for b, c in counts.items()}, fp_hat / denom_sq, -tp_hat / denom_sq)
+
+
+def ht_linearized_recall_variance(pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, fn_hat: float) -> float:
+    """Woodruff linearized stratified SRS variance for Recall over (n_h, tp_h, fp_h, fn_h) stratum tallies."""
+    denom = tp_hat + fn_hat
+    if denom <= 0.0:
+        return 0.0
+    denom_sq = denom * denom
+    return _ht_two_group_variance(pops, {b: (c[0], c[1], c[3]) for b, c in counts.items()}, fn_hat / denom_sq, -tp_hat / denom_sq)
 
 
 def _ht_zero_hit_fn_upper_95(pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> float:
@@ -928,30 +1007,206 @@ def compute_ht_f1_ci95(scored_rows: Sequence[Mapping[str, Any]], band_population
     return compute_ht_f1_ci95_bounds(scored_rows, band_populations, threshold_w)[0]
 
 
+def _ratio_wald_ci95(est: float, denom: float, incomplete: bool, var_val: float) -> tuple[float, float, float] | None:
+    if denom <= 0.0:
+        return None if incomplete else (0.0, 0.0, 0.0)
+    if not incomplete:
+        v = round(max(0.0, min(1.0, est)), 4)
+        return (v, v, 0.0)
+    if var_val <= 0.0:
+        return None
+    hw = min(1.0, 1.959964 * math.sqrt(var_val))
+    return (round(max(0.0, est - hw), 4), round(min(1.0, est + hw), 4), round(hw, 4))
+
+
+def _combine_recall_wald_and_cp(r_hat: float, tp_hat: float, denom_r: float, wald_hw: float | None, e_zero: float, pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> tuple[float, float, float] | None:
+    if e_zero <= 0.0:
+        if wald_hw is None:
+            return None
+        return (round(max(0.0, r_hat - wald_hw), 4), round(min(1.0, r_hat + wald_hw), 4), round(wald_hw, 4))
+    if tp_hat <= 0.0:
+        return None
+    cp_lower = tp_hat / (denom_r + e_zero)
+    if wald_hw is not None and (r_hat - cp_lower) <= wald_hw:
+        return (round(max(0.0, r_hat - wald_hw), 4), round(min(1.0, r_hat + wald_hw), 4), round(wald_hw, 4))
+    lo = round(max(0.0, cp_lower), 4)
+    if wald_hw is not None:
+        hi = round(min(1.0, r_hat + wald_hw), 4)
+    else:
+        has_inc_fn = any(pops.get(b, 0.0) > c[0] and c[3] > 0 for b, c in counts.items())
+        hi = 1.0 if has_inc_fn else round(min(1.0, r_hat), 4)
+    return (lo, hi, round(max(0.0, hi - lo) / 2.0, 4))
+
+
+def _compute_recall_ci95(pops: Mapping[int, float], counts: Mapping[int, list[int]], tp_hat: float, fn_hat: float, incomplete: bool) -> tuple[float, float, float] | None:
+    denom_r = tp_hat + fn_hat
+    if denom_r <= 0.0:
+        return None if incomplete else (0.0, 0.0, 0.0)
+    r_hat = tp_hat / denom_r
+    if not incomplete:
+        wald_hw: float | None = 0.0
+    elif tp_hat <= 0.0 or fn_hat <= 0.0:
+        wald_hw = None
+    else:
+        var_r = ht_linearized_recall_variance(pops, counts, tp_hat, fn_hat)
+        wald_hw = None if var_r <= 0.0 else min(1.0, 1.959964 * math.sqrt(var_r))
+    e_zero = _ht_zero_hit_fn_upper_95(pops, {b: [c[0], c[1], c[3]] for b, c in counts.items() if (c[0] - c[1] - c[2] - c[3]) > 0})
+    return _combine_recall_wald_and_cp(r_hat, tp_hat, denom_r, wald_hw, e_zero, pops, counts)
+
+
+def compute_ht_precision_recall_ci95(scored_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None]:
+    pops = {i: float(v) for i, v in enumerate(band_populations)}
+    counts = _tally_ht_band_confusion(scored_rows, threshold_w)
+    if not _has_valid_ht_strata(pops, counts):
+        return None, None
+    tp_hat, fp_hat, fn_hat, incomplete = _ht_confusion_totals(pops, counts)
+    denom_p = tp_hat + fp_hat
+    p_hat = tp_hat / denom_p if denom_p > 0.0 else 0.0
+    var_p = ht_linearized_precision_variance(pops, counts, tp_hat, fp_hat) if (incomplete and tp_hat > 0.0 and fp_hat > 0.0) else 0.0
+    prec_ci = _ratio_wald_ci95(p_hat, denom_p, incomplete, var_p)
+    rec_ci = _compute_recall_ci95(pops, counts, tp_hat, fn_hat, incomplete)
+    return prec_ci, rec_ci
+
+
+def _tally_unsure_by_band(unsure_rows: Sequence[Mapping[str, Any]], threshold_w: float, missing_unsure_by_band: Mapping[int, int] | None = None) -> dict[int, list[int]]:
+    uns: dict[int, list[int]] = {}
+    for r in unsure_rows:
+        cell = uns.setdefault(int(r.get("band_id", 0)), [0, 0])
+        mw = r.get("match_weight")
+        if mw is not None and bool(r.get("found_by_blocking_rules", True)) and float(mw) >= threshold_w:
+            cell[0] += 1
+        else:
+            cell[1] += 1
+    for b, cnt in (missing_unsure_by_band or {}).items():
+        if cnt > 0:
+            uns.setdefault(int(b), [0, 0])[1] += int(cnt)
+    return uns
+
+
+def _has_valid_manski_strata(pops: Mapping[int, float], dec_counts: Mapping[int, list[int]], uns_counts: Mapping[int, list[int]]) -> bool:
+    all_bands = set(dec_counts) | set(uns_counts)
+    if any(pops.get(b, 0.0) <= 0.0 for b in all_bands):
+        return False
+    return not any(n_pop > 0.0 and (dec_counts.get(b, [0])[0] + sum(uns_counts.get(b, [0, 0]))) == 0 for b, n_pop in pops.items())
+
+
+def _manski_weighted_totals(pops: Mapping[int, float], is_strat: bool, dec_counts: Mapping[int, list[int]], uns_counts: Mapping[int, list[int]]) -> tuple[float, float, float, float]:
+    tp_d, err_d, w_u1, w_u0 = 0.0, 0.0, 0.0, 0.0
+    for b in set(dec_counts) | set(uns_counts):
+        n_dec, tp_h, fp_h, fn_h = dec_counts.get(b, [0, 0, 0, 0])
+        u1_h, u0_h = uns_counts.get(b, [0, 0])
+        n_tot = n_dec + u1_h + u0_h
+        if n_tot <= 0:
+            continue
+        w = (max(pops[b], float(n_tot)) / float(n_tot)) if is_strat else 1.0
+        tp_d += w * tp_h
+        err_d += w * (fp_h + fn_h)
+        w_u1 += w * u1_h
+        w_u0 += w * u0_h
+    return tp_d, err_d, w_u1, w_u0
+
+
+def compute_ht_manski_f1_bounds(
+    decided_rows: Sequence[Mapping[str, Any]], unsure_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float, *, missing_unsure_by_band: Mapping[int, int] | None = None
+) -> tuple[float | None, float | None]:
+    uns_counts = _tally_unsure_by_band(unsure_rows, threshold_w, missing_unsure_by_band)
+    if sum(u1 + u0 for u1, u0 in uns_counts.values()) <= 0:
+        return None, None
+    dec_counts = _tally_ht_band_confusion(decided_rows, threshold_w)
+    pops = {i: float(v) for i, v in enumerate(band_populations)}
+    is_strat = any(v > 0.0 for v in pops.values())
+    if is_strat and not _has_valid_manski_strata(pops, dec_counts, uns_counts):
+        return None, None
+    tp_d, err_d, w_u1, w_u0 = _manski_weighted_totals(pops, is_strat, dec_counts, uns_counts)
+    denom_lo = 2.0 * tp_d + err_d + w_u1 + w_u0
+    f1_lo = max(0.0, min(1.0, (2.0 * tp_d) / denom_lo)) if denom_lo > 0.0 else 0.0
+    tp_hi = tp_d + w_u1
+    denom_hi = 2.0 * tp_hi + err_d
+    f1_hi = max(0.0, min(1.0, (2.0 * tp_hi) / denom_hi)) if denom_hi > 0.0 else 0.0
+    return f1_lo, f1_hi
+
+
+def _expected_unsure_by_band(holdout_ctx: HoldoutEvalContext, single_src: str | None) -> dict[int, int]:
+    out: dict[int, int] = {}
+    for u_l, u_r, s_l, s_r in holdout_ctx.unsure_rows:
+        b = _lookup_holdout_band(holdout_ctx.pair_band_ci, s_l, u_l, s_r, u_r, single_src)
+        bk = b if b >= 0 else 0
+        out[bk] = out.get(bk, 0) + 1
+    return out
+
+
+def _missing_unsure_counts(expected: Mapping[int, int] | None, scored_unsure: Sequence[Mapping[str, Any]], *, stratified_bands: bool = True) -> dict[int, int]:
+    if not expected:
+        return {}
+    if not stratified_bands:
+        rem = sum(expected.values()) - len(scored_unsure)
+        return {0: rem} if rem > 0 else {}
+    seen: dict[int, int] = {}
+    for r in scored_unsure:
+        bk = int(r.get("band_id", 0))
+        seen[bk] = seen.get(bk, 0) + 1
+    return {b: cnt - seen.get(b, 0) for b, cnt in expected.items() if cnt > seen.get(b, 0)}
+
+
+def _attach_holdout_intervals(
+    metrics: dict[str, float],
+    decided_rows: Sequence[Mapping[str, Any]],
+    unsure_rows: Sequence[Mapping[str, Any]],
+    band_populations: Sequence[float],
+    threshold_w: float,
+    *,
+    has_recs: bool,
+    n_unsure: int,
+    expected_unsure_by_band: Mapping[int, int] | None,
+    stratified_bands: bool = True,
+) -> None:
+    if has_recs:
+        ci95, ci_bounds = compute_ht_f1_ci95_bounds(decided_rows, band_populations, threshold_w)
+        if ci95 is not None:
+            metrics["f1_ci95"] = ci95
+        if ci_bounds is not None:
+            metrics["ci_95_lower"], metrics["ci_95_upper"], metrics["ci_95_half_width"] = ci_bounds
+        p_ci, r_ci = compute_ht_precision_recall_ci95(decided_rows, band_populations, threshold_w)
+        if p_ci is not None:
+            metrics["precision_ci_95_lower"], metrics["precision_ci_95_upper"], metrics["precision_ci_95_half_width"] = p_ci
+        if r_ci is not None:
+            metrics["recall_ci_95_lower"], metrics["recall_ci_95_upper"], metrics["recall_ci_95_half_width"] = r_ci
+    if n_unsure > 0:
+        missing = _missing_unsure_counts(expected_unsure_by_band, unsure_rows, stratified_bands=stratified_bands)
+        m_lo, m_hi = compute_ht_manski_f1_bounds(decided_rows, unsure_rows, band_populations, threshold_w, missing_unsure_by_band=missing)
+        if m_lo is not None and m_hi is not None:
+            metrics["f1_manski_lower"], metrics["f1_manski_upper"] = m_lo, m_hi
+
+
 def _eval_from_scored_holdout_rows(
-    con: Any, scored_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float, include_errors: bool
+    con: Any,
+    scored_rows: Sequence[Mapping[str, Any]],
+    band_populations: Sequence[float],
+    threshold_w: float,
+    include_errors: bool,
+    *,
+    n_unsure: int = 0,
+    expected_unsure_by_band: Mapping[int, int] | None = None,
+    stratified_bands: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, float], list[BenchmarkErrorPair], int]:
-    if not scored_rows:
+    decided_rows = [r for r in scored_rows if r.get("clerical_match_score") is not None and float(r["clerical_match_score"]) >= 0.0]
+    unsure_rows = [r for r in scored_rows if r.get("clerical_match_score") is None or float(r["clerical_match_score"]) < 0.0]
+    if not decided_rows:
         return [], extract_truth_space_metrics_at_threshold([], threshold_weight=threshold_w), [], 0
     tbl_alias = f"_fuse_ho_sc_{uuid.uuid4().hex[:8]}"
     schema = pa.schema([("clerical_match_score", pa.float64()), ("found_by_blocking_rules", pa.bool_()), ("match_weight", pa.float64()), ("band_id", pa.int32())])
-    con.register(tbl_alias, pa.Table.from_pylist([{k: r[k] for k in schema.names} for r in scored_rows], schema=schema))
+    con.register(tbl_alias, pa.Table.from_pylist([{k: r[k] for k in schema.names} for r in decided_rows], schema=schema))
     try:
         q_sc = escape_identifier(tbl_alias)
         recs = compute_horvitz_thompson_truth_space_from_scored(con, f"SELECT clerical_match_score, found_by_blocking_rules, match_weight, band_id FROM {q_sc}", band_populations)
         metrics = extract_truth_space_metrics_at_threshold(recs, threshold_weight=threshold_w)
-        if recs:
-            ci95, ci_bounds = compute_ht_f1_ci95_bounds(scored_rows, band_populations, threshold_w)
-            if ci95 is not None:
-                metrics["f1_ci95"] = ci95
-            if ci_bounds is not None:
-                metrics["ci_95_lower"], metrics["ci_95_upper"], metrics["ci_95_half_width"] = ci_bounds
+        _attach_holdout_intervals(metrics, decided_rows, unsure_rows, band_populations, threshold_w, has_recs=bool(recs), n_unsure=n_unsure, expected_unsure_by_band=expected_unsure_by_band, stratified_bands=stratified_bands)
     finally:
         with contextlib.suppress(Exception):
             con.unregister(tbl_alias)
     if not include_errors or not recs:
         return recs, metrics, [], 0
-    err_pairs, err_total = _format_holdout_error_pairs(_extract_error_rows_from_scored(scored_rows, threshold_w), threshold_w)
+    err_pairs, err_total = _format_holdout_error_pairs(_extract_error_rows_from_scored(decided_rows, threshold_w), threshold_w)
     return recs, metrics, err_pairs, err_total
 
 
@@ -966,7 +1221,8 @@ def _rethrow_if_holdout_band_error(exc: Exception) -> None:
 
 
 def _resolve_scored_holdout_bands(holdout_ctx: HoldoutEvalContext, single_src: str | None) -> tuple[list[int], bool]:
-    bands = [_lookup_holdout_band(holdout_ctx.pair_band_ci, r[3], r[0], r[4], r[1], single_src) for r in holdout_ctx.rows]
+    all_pairs = [*holdout_ctx.rows, *((u_l, u_r, _UNSURE_SCORE_SENTINEL, s_l, s_r) for u_l, u_r, s_l, s_r in holdout_ctx.unsure_rows)]
+    bands = [_lookup_holdout_band(holdout_ctx.pair_band_ci, r[3], r[0], r[4], r[1], single_src) for r in all_pairs]
     strict_bands = bool(holdout_ctx.band_populations) or any(b >= 0 for b in bands)
     if strict_bands and any(b < 0 for b in bands):
         raise ValueError("HOLDOUT_INVALID_BANDS: Holdout labels contain missing or negative band_id while band metadata is present; refusing to re-bin by current match_weight.")
@@ -981,17 +1237,18 @@ def _evaluate_holdout_via_scored(
     scored_src = find_scored_source(store, mv_ver, fallback_any=mv_ver is None, include_pool=True)
     if scored_src is None:
         return [], extract_truth_space_metrics_at_threshold([], threshold_weight=threshold_w), [], 0
+    all_pairs = [*holdout_ctx.rows, *((u_l, u_r, _UNSURE_SCORE_SENTINEL, s_l, s_r) for u_l, u_r, s_l, s_r in holdout_ctx.unsure_rows)]
     tbl_alias = f"_fuse_ho_fb_{uuid.uuid4().hex[:8]}"
     con.register(
         tbl_alias,
         pa.table(
             {
-                "_lbl_id": list(range(len(holdout_ctx.rows))),
-                "uid_l": [r[0] for r in holdout_ctx.rows],
-                "uid_r": [r[1] for r in holdout_ctx.rows],
-                "clerical_match_score": [r[2] for r in holdout_ctx.rows],
-                "src_l": [r[3] for r in holdout_ctx.rows],
-                "src_r": [r[4] for r in holdout_ctx.rows],
+                "_lbl_id": list(range(len(all_pairs))),
+                "uid_l": [r[0] for r in all_pairs],
+                "uid_r": [r[1] for r in all_pairs],
+                "clerical_match_score": [r[2] for r in all_pairs],
+                "src_l": [r[3] for r in all_pairs],
+                "src_r": [r[4] for r in all_pairs],
                 "band_id": bands,
             }
         ),
@@ -1002,7 +1259,9 @@ def _evaluate_holdout_via_scored(
     finally:
         with contextlib.suppress(Exception):
             con.unregister(tbl_alias)
-    return _eval_from_scored_holdout_rows(con, scored_rows, holdout_ctx.band_populations, threshold_w, include_errors)
+    exp_uns = _expected_unsure_by_band(holdout_ctx, single_src)
+    strat_bands = bool(holdout_ctx.band_populations) and bool(holdout_ctx.pair_band_ci)
+    return _eval_from_scored_holdout_rows(con, scored_rows, holdout_ctx.band_populations, threshold_w, include_errors, n_unsure=holdout_ctx.n_unsure, expected_unsure_by_band=exp_uns, stratified_bands=strat_bands)
 
 
 def _holdout_cache_key(store: ProjectStore, mv: ModelVersion | None, clean_settings: Mapping[str, Any], input_tables: Mapping[str, str], eff_lt: str, holdout_ctx: HoldoutEvalContext) -> tuple[Any, ...]:
@@ -1019,6 +1278,7 @@ def _holdout_cache_key(store: ProjectStore, mv: ModelVersion | None, clean_setti
         tuple(holdout_ctx.cutpoints),
         bool(holdout_ctx.band_populations),
         tuple(holdout_ctx.rows),
+        tuple(holdout_ctx.unsure_rows),
         tuple(sorted(holdout_ctx.pair_band_ci.items())),
     )
 
@@ -1030,6 +1290,8 @@ def compute_holdout_evaluation(
         return [], extract_truth_space_metrics_at_threshold([], threshold_weight=threshold_w), [], 0
     input_tables = resolve_input_tables(con, dict(cfg))
     single_src = canonical_source_name(next(iter(input_tables)).lower()) if len(input_tables) == 1 else None
+    exp_uns = _expected_unsure_by_band(holdout_ctx, single_src)
+    strat_bands = bool(holdout_ctx.band_populations) and bool(holdout_ctx.pair_band_ci)
     clean_settings = {k: v for k, v in (mv.settings_json or {}).items() if not str(k).startswith("__fuse_")} if mv is not None else {}
     if clean_settings and input_tables:
         eff_lt = reconcile_link_type(clean_settings, cfg, len(input_tables))
@@ -1037,7 +1299,7 @@ def compute_holdout_evaluation(
         with _HOLDOUT_CACHE_LOCK:
             cached_rows = _HOLDOUT_SCORED_CACHE.get(ckey)
         if cached_rows is not None:
-            return _eval_from_scored_holdout_rows(con, cached_rows, holdout_ctx.band_populations, threshold_w, include_errors)
+            return _eval_from_scored_holdout_rows(con, cached_rows, holdout_ctx.band_populations, threshold_w, include_errors, n_unsure=holdout_ctx.n_unsure, expected_unsure_by_band=exp_uns, stratified_bands=strat_bands)
         try:
             with _holdout_linker_and_labels(con, store, clean_settings, cfg, input_tables, holdout_ctx, single_src) as (linker, lbl_tbl):
                 scored_rows = score_holdout_labels_with_linker(linker, lbl_tbl, cutpoints=holdout_ctx.cutpoints, require_bands=bool(holdout_ctx.band_populations))
@@ -1045,7 +1307,7 @@ def compute_holdout_evaluation(
                 if len(_HOLDOUT_SCORED_CACHE) >= 16:
                     _HOLDOUT_SCORED_CACHE.pop(next(iter(_HOLDOUT_SCORED_CACHE)))
                 _HOLDOUT_SCORED_CACHE[ckey] = scored_rows
-            return _eval_from_scored_holdout_rows(con, scored_rows, holdout_ctx.band_populations, threshold_w, include_errors)
+            return _eval_from_scored_holdout_rows(con, scored_rows, holdout_ctx.band_populations, threshold_w, include_errors, n_unsure=holdout_ctx.n_unsure, expected_unsure_by_band=exp_uns, stratified_bands=strat_bands)
         except (KeyboardInterrupt, SystemExit, duckdb.InterruptException):
             raise
         except Exception as e:
@@ -1201,18 +1463,35 @@ def _compute_kish_effective_n(holdout_ctx: HoldoutEvalContext | None, single_src
     return round((sum_w * sum_w) / sum_w2, 2) if sum_w2 > 0.0 else float(len(holdout_ctx.rows))
 
 
+def _build_ci95_from_prefix(metrics: Mapping[str, Any] | None, prefix: str) -> ConfidenceInterval95 | None:
+    if metrics is None:
+        return None
+    lo_raw, hi_raw = metrics.get(f"{prefix}_lower"), metrics.get(f"{prefix}_upper")
+    if isinstance(lo_raw, (int, float)) and isinstance(hi_raw, (int, float)) and math.isfinite(float(lo_raw)) and math.isfinite(float(hi_raw)):
+        lo = round(_safe_float(lo_raw), 4)
+        hi = round(max(lo, _safe_float(hi_raw)), 4)
+        hw_raw = metrics.get(f"{prefix}_half_width")
+        hw = round(_safe_float(hw_raw), 4) if isinstance(hw_raw, (int, float)) and math.isfinite(float(hw_raw)) else round((hi - lo) / 2.0, 4)
+        return ConfidenceInterval95(lower=lo, upper=hi, half_width=hw)
+    return None
+
+
 def _build_ci95(f1_val: float, f1_ci: float | None, metrics: Mapping[str, Any] | None = None) -> ConfidenceInterval95 | None:
-    if metrics is not None:
-        lo_raw, hi_raw = metrics.get("ci_95_lower"), metrics.get("ci_95_upper")
-        if isinstance(lo_raw, (int, float)) and isinstance(hi_raw, (int, float)) and math.isfinite(float(lo_raw)) and math.isfinite(float(hi_raw)):
-            lo = round(_safe_float(lo_raw), 4)
-            hi = round(max(lo, _safe_float(hi_raw)), 4)
-            hw_raw = metrics.get("ci_95_half_width")
-            hw = round(_safe_float(hw_raw), 4) if isinstance(hw_raw, (int, float)) and math.isfinite(float(hw_raw)) else round((hi - lo) / 2.0, 4)
-            return ConfidenceInterval95(lower=lo, upper=hi, half_width=hw)
+    if (ci := _build_ci95_from_prefix(metrics, "ci_95")) is not None:
+        return ci
     if f1_ci is None:
         return None
     return ConfidenceInterval95(lower=round(max(0.0, f1_val - f1_ci), 4), upper=round(min(1.0, f1_val + f1_ci), 4), half_width=round(f1_ci, 4))
+
+
+def _extract_holdout_bounds_and_cis(metrics: Mapping[str, Any], is_holdout: bool, n_unsure: int) -> tuple[float | None, float | None, ConfidenceInterval95 | None, ConfidenceInterval95 | None]:
+    if not is_holdout:
+        return None, None, None, None
+    m_lo = _finite_metric(metrics.get("f1_manski_lower")) if n_unsure > 0 else None
+    m_hi = _finite_metric(metrics.get("f1_manski_upper")) if n_unsure > 0 else None
+    if m_lo is None or m_hi is None:
+        m_lo, m_hi = None, None
+    return m_lo, m_hi, _build_ci95_from_prefix(metrics, "precision_ci_95"), _build_ci95_from_prefix(metrics, "recall_ci_95")
 
 
 _UNSUPERVISED_KINDS = frozenset({"em", "u", "prior"})
@@ -1392,6 +1671,7 @@ def get_dashboard_kpis(
         ls_kind = "holdout" if eval_source == "holdout" else (str(ls_obj.kind) if ls_obj is not None else None)
         opt_tw, opt_prob = _resolve_opt_threshold(metrics, threshold_w, has_saved_tw)
         resp_rate, n_unsure, ho_stale, ho_stale_reason = _holdout_meta_for_kpis(mode, eval_source, holdout_ctx)
+        m_lo, m_hi, prec_ci, rec_ci = _extract_holdout_bounds_and_cis(metrics, eval_source == "holdout", n_unsure)
         return DashboardKpisResponse(
             precision=prec,
             recall=rec,
@@ -1422,6 +1702,10 @@ def get_dashboard_kpis(
             round_history=_build_round_history(session),
             response_rate=resp_rate,
             n_unsure=n_unsure,
+            f1_manski_lower=m_lo,
+            f1_manski_upper=m_hi,
+            precision_ci_95=prec_ci,
+            recall_ci_95=rec_ci,
             holdout_stale=ho_stale,
             holdout_stale_reason=ho_stale_reason,
         )
@@ -1829,6 +2113,7 @@ def _build_holdout_summary(store: ProjectStore, mv: ModelVersion | None, cfg: Ma
         f1_v = _safe_float(ho_m.get("f1", 0.0))
         raw_ci = ho_m.get("f1_ci95")
         ci_v = _safe_float(raw_ci) if isinstance(raw_ci, (int, float)) and math.isfinite(float(raw_ci)) else None
+        m_lo, m_hi, prec_ci, rec_ci = _extract_holdout_bounds_and_cis(ho_m, True, holdout_ctx.n_unsure)
         return HoldoutMetricsSummary(
             round_id=holdout_ctx.round_id,
             label_set_id=holdout_ctx.label_set_id,
@@ -1843,6 +2128,10 @@ def _build_holdout_summary(store: ProjectStore, mv: ModelVersion | None, cfg: Ma
             band_populations=[int(p) for p in holdout_ctx.band_populations],
             response_rate=holdout_ctx.response_rate,
             n_unsure=holdout_ctx.n_unsure,
+            f1_manski_lower=m_lo,
+            f1_manski_upper=m_hi,
+            precision_ci_95=prec_ci,
+            recall_ci_95=rec_ci,
             holdout_stale=holdout_ctx.stale,
             holdout_stale_reason=holdout_ctx.stale_reason,
         )

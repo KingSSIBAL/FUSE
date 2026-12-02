@@ -1047,3 +1047,130 @@ async def test_dashboard_h5_unstratified_imported_holdout_remains_valid(client: 
     r_errs = await client.get("/api/v1/dashboard/errors", params=params)
     assert r_errs.status_code == 200
     assert r_errs.json()["total_errors"] == 0
+
+
+def _seed_manski_ci_holdout_project(store: ProjectStore, *, include_unsure: bool, use_linker: bool, tag: str) -> str:
+    con = store.get_duckdb_connection()
+    con.execute(
+        f"CREATE OR REPLACE TABLE src_{tag} (unique_id VARCHAR, name VARCHAR); "
+        f"INSERT INTO src_{tag} VALUES "
+        f"('1','Ada'),('2','Ada'),('3','Ada'),('4','Ada'),('5','Ada'),('6','Ada'),"
+        f"('7','Bob'),('8','Cara'),('9','Dan'),('10','Eve'),('11','Fay'),('12','Gus'); "
+        f"CREATE OR REPLACE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        f"INSERT INTO scored_pairs VALUES "
+        f"('{tag}','1','{tag}','2',5.0,0.96),('{tag}','3','{tag}','4',5.0,0.96),('{tag}','5','{tag}','6',5.0,0.96),"
+        f"('{tag}','7','{tag}','8',-5.0,0.03),('{tag}','9','{tag}','10',-5.0,0.03),('{tag}','11','{tag}','12',-5.0,0.03);"
+    )
+    store.write_config({**store.read_config(), "sources": [{"name": tag, "unique_id_col": "unique_id"}], "link_mode": "dedupe_only"})
+    rid, lsid = f"rr_m_{tag}", f"ls_m_{tag}"
+    pairs: list[tuple[str, str, int, float | None]] = [("1", "2", 3, 1.0), ("3", "4", 3, 0.0), ("7", "8", 0, 0.0), ("9", "10", 0, 1.0)]
+    if include_unsure:
+        pairs.extend([("5", "6", 3, None), ("11", "12", 0, None)])
+    pair_band = {f"{tag}:::{ul}:::{tag}:::{ur}": b for ul, ur, b, _ in pairs}
+    with store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version=f"v_{tag}", kind="em", blocking_hash="aaaa1111bbbb2222", threshold_weight=0.0, applied=True, settings_json=_H5_LINKER_SETTINGS if use_linker else {}))
+        sess.add(LabelSet(id=lsid, name=f"HO_{tag}", kind="holdout"))
+        sess.flush()
+        sess.add(
+            ReviewRound(
+                id=rid,
+                label_set_id=lsid,
+                model_in_version=f"v_{tag}",
+                status="completed",
+                record_ids_json=list(pair_band),
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [100, 0, 0, 50], "pair_band": pair_band, "blocking_hash": "aaaa1111bbbb2222", "source_row_counts": {tag: 12}},
+            )
+        )
+        sess.flush()
+        sess.add_all([Label(label_set_id=lsid, round_id=rid, uid_l=ul, src_l=tag, uid_r=ur, src_r=tag, clerical_match_score=sc, reviewer="u", queue_source="holdout") for ul, ur, _, sc in pairs])
+        sess.commit()
+    return rid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tag", "use_linker"), [("lnk", True), ("fb", False)])
+async def test_dashboard_kpis_and_report_manski_unsure_bounds_and_pr_cis(client: AsyncClient, temp_project_store: ProjectStore, tag: str, use_linker: bool) -> None:
+    """Verify Manski Unsure bounds and HT Precision/Recall 95% CIs on /kpis and /report for both Linker and scored-fallback paths."""
+    rid_dec = _seed_manski_ci_holdout_project(temp_project_store, include_unsure=False, use_linker=use_linker, tag=f"{tag}_d")
+    p_dec = {"model_version": f"v_{tag}_d", "evaluation_mode": "holdout", "holdout_round_id": rid_dec}
+    kpi_dec = (await client.get("/api/v1/dashboard/kpis", params=p_dec)).json()
+    assert kpi_dec["n_unsure"] == 0
+    assert kpi_dec["f1_manski_lower"] is None
+    assert kpi_dec["f1_manski_upper"] is None
+    assert kpi_dec["precision_ci_95"] is not None
+    assert kpi_dec["recall_ci_95"] is not None
+    assert 0.0 <= kpi_dec["precision_ci_95"]["lower"] <= kpi_dec["precision"] <= kpi_dec["precision_ci_95"]["upper"] <= 1.0
+    assert 0.0 <= kpi_dec["recall_ci_95"]["lower"] <= kpi_dec["recall"] <= kpi_dec["recall_ci_95"]["upper"] <= 1.0
+
+    rid_uns = _seed_manski_ci_holdout_project(temp_project_store, include_unsure=True, use_linker=use_linker, tag=f"{tag}_u")
+    p_uns = {"model_version": f"v_{tag}_u", "evaluation_mode": "holdout", "holdout_round_id": rid_uns}
+    kpi_uns = (await client.get("/api/v1/dashboard/kpis", params=p_uns)).json()
+    assert kpi_uns["n_unsure"] == 2
+    # Band 0: N0=100, n_tot=3 (1 TN, 1 FN, 1 unsure pred0) => w0=100/3; Band 3: N3=50, n_tot=3 (1 TP, 1 FP, 1 unsure pred1) => w3=50/3
+    w0, w3 = 100.0 / 3.0, 50.0 / 3.0
+    exp_lo = (2.0 * w3) / (2.0 * w3 + (w3 + w0) + w3 + w0)
+    exp_hi = (2.0 * (w3 + w3)) / (2.0 * (w3 + w3) + (w3 + w0))
+    assert kpi_uns["f1_manski_lower"] == pytest.approx(exp_lo, abs=1e-6)
+    assert kpi_uns["f1_manski_upper"] == pytest.approx(exp_hi, abs=1e-6)
+    assert 0.0 <= kpi_uns["f1_manski_lower"] <= kpi_uns["f1"] <= kpi_uns["f1_manski_upper"] <= 1.0
+    assert kpi_uns["precision_ci_95"] is not None
+    assert kpi_uns["recall_ci_95"] is not None
+
+    rep = (await client.get("/api/v1/dashboard/report", params=p_uns)).json()
+    for blk in (rep["kpis"], rep["holdout_metrics"]):
+        assert blk["f1_manski_lower"] == pytest.approx(exp_lo, abs=1e-6)
+        assert blk["f1_manski_upper"] == pytest.approx(exp_hi, abs=1e-6)
+        assert blk["precision_ci_95"] == kpi_uns["precision_ci_95"]
+        assert blk["recall_ci_95"] == kpi_uns["recall_ci_95"]
+
+    kpi_tr = (await client.get("/api/v1/dashboard/kpis", params={"model_version": f"v_{tag}_u", "evaluation_mode": "training"})).json()
+    assert kpi_tr["f1_manski_lower"] is None
+    assert kpi_tr["f1_manski_upper"] is None
+    assert kpi_tr["precision_ci_95"] is None
+    assert kpi_tr["recall_ci_95"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tag", "use_linker"), [("ulnk", True), ("ufb", False)])
+async def test_dashboard_kpis_unstratified_manski_does_not_double_count_high_weight_unsure(client: AsyncClient, temp_project_store: ProjectStore, tag: str, use_linker: bool) -> None:
+    """Verify unstratified holdouts (empty N_h & pair_band) with high-weight (w=5) Unsure pairs compute exact Manski bounds without phantom missing pred0 double-counting."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        f"CREATE OR REPLACE TABLE src_{tag} (unique_id VARCHAR, name VARCHAR); "
+        f"INSERT INTO src_{tag} VALUES ('1','Ada'),('2','Ada'),('3','Ada'),('4','Ada'),('5','Bob'),('6','Cara'),('7','Ada'),('8','Ada'); "
+        f"CREATE OR REPLACE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        f"INSERT INTO scored_pairs VALUES "
+        f"('{tag}','1','{tag}','2',5.0,0.96),('{tag}','3','{tag}','4',5.0,0.96),('{tag}','5','{tag}','6',-5.0,0.03),('{tag}','7','{tag}','8',5.0,0.96);"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": tag, "unique_id_col": "unique_id"}], "link_mode": "dedupe_only"})
+    rid, lsid = f"rr_um_{tag}", f"ls_um_{tag}"
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version=f"v_{tag}", kind="em", blocking_hash="bbbb1111cccc2222", threshold_weight=0.0, applied=True, settings_json=_H5_LINKER_SETTINGS if use_linker else {}))
+        sess.add(LabelSet(id=lsid, name=f"UHO_{tag}", kind="holdout"))
+        sess.flush()
+        sess.add(
+            ReviewRound(
+                id=rid,
+                label_set_id=lsid,
+                model_in_version=f"v_{tag}",
+                status="completed",
+                record_ids_json=[f"{tag}:::1:::{tag}:::2", f"{tag}:::3:::{tag}:::4", f"{tag}:::5:::{tag}:::6", f"{tag}:::7:::{tag}:::8"],
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [], "pair_band": {}, "blocking_hash": "bbbb1111cccc2222", "source_row_counts": {tag: 8}},
+            )
+        )
+        sess.flush()
+        # 1 TP (w=5), 1 FP (w=5), 1 TN (w=-5), 1 Unsure (w=5 -> pred1)
+        sess.add_all(
+            [
+                Label(label_set_id=lsid, round_id=rid, uid_l="1", src_l=tag, uid_r="2", src_r=tag, clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id=lsid, round_id=rid, uid_l="3", src_l=tag, uid_r="4", src_r=tag, clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id=lsid, round_id=rid, uid_l="5", src_l=tag, uid_r="6", src_r=tag, clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id=lsid, round_id=rid, uid_l="7", src_l=tag, uid_r="8", src_r=tag, clerical_match_score=None, reviewer="u", queue_source="holdout"),
+            ]
+        )
+        sess.commit()
+
+    kpi = (await client.get("/api/v1/dashboard/kpis", params={"model_version": f"v_{tag}", "evaluation_mode": "holdout", "holdout_round_id": rid})).json()
+    assert kpi["n_unsure"] == 1
+    assert kpi["f1_manski_lower"] == pytest.approx(2.0 / 4.0, abs=1e-6)
+    assert kpi["f1_manski_upper"] == pytest.approx(4.0 / 5.0, abs=1e-6)

@@ -825,6 +825,41 @@ describe('ClusterExplorer & AccuracyDashboard math and parity fixes (#18-UI, #20
     expect(staleAlert.textContent).toContain('blocking rules changed');
     const respRate = await screen.findByTestId('holdout-response-rate');
     expect(respRate.textContent).toBe('Response rate: 80.0% (2 unsure)');
+    expect(screen.queryByTestId('holdout-manski-bounds')).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+});
+
+describe('AccuracyDashboard Manski Unsure bounds & Precision/Recall 95% CIs', () => {
+  beforeEach(resetDashboardEnv);
+
+  it('renders Manski Unsure bounds and Precision/Recall 95% CIs in holdout mode with axe compliance', async () => {
+    setProject('proj_holdout_manski_ci', 3);
+    server.use(
+      http.get('*/api/v1/dashboard/kpis', () =>
+        HttpResponse.json({
+          ...buildDashboardMetricsResponse({
+            evaluation_source: 'holdout',
+            labels_count: 18,
+            f1: 0.84,
+            precision: 0.8,
+            recall: 0.884,
+            f1_ci95: null,
+            ci_95: { lower: 0.72, upper: 0.94, half_width: 0.11 },
+          }),
+          response_rate: 0.9,
+          n_unsure: 2,
+          f1_manski_lower: 0.65,
+          f1_manski_upper: 0.92,
+          precision_ci_95: { lower: 0.71, upper: 0.89, half_width: 0.09 },
+          recall_ci_95: { lower: 0.42, upper: 1.0, half_width: 0.29 },
+        }),
+      ),
+    );
+    const { container } = renderWithProviders(<AccuracyDashboard defaultEvalMode="holdout" />);
+    expect((await screen.findByTestId('holdout-manski-bounds')).textContent).toBe('Manski Unsure bounds: [0.650, 0.920]');
+    expect((await screen.findByTestId('ht-precision-ci95')).textContent).toBe('95% CI: [0.710, 0.890]');
+    expect((await screen.findByTestId('ht-recall-ci95')).textContent).toBe('95% CI: [0.420, 1.000]');
     expect(await axe(container)).toHaveNoViolations();
   });
 });

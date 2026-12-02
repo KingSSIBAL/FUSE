@@ -22,7 +22,15 @@ from sqlalchemy import text
 
 import fused_engine.predict as pred_mod
 import fused_engine.training as tr_mod
-from fused_engine.api.routers.dashboard import compute_ht_f1_ci95, compute_ht_f1_ci95_bounds, ht_linearized_f1_variance
+from fused_engine.api.routers.dashboard import (
+    compute_ht_f1_ci95,
+    compute_ht_f1_ci95_bounds,
+    compute_ht_manski_f1_bounds,
+    compute_ht_precision_recall_ci95,
+    ht_linearized_f1_variance,
+    ht_linearized_precision_variance,
+    ht_linearized_recall_variance,
+)
 from fused_engine.errors import FuseProblemError
 from fused_engine.jobs.context import JobContext
 from fused_engine.jobs.manager import job_manager
@@ -956,3 +964,201 @@ def test_holdout_ht_monte_carlo_coverage_inclusion_and_cross_model_invariance() 
     """Phase 2 Oracle: R=200-seed Monte Carlo verifies HT unbiasedness, dense + rare-event coverage, hash inclusion rates, and v1->v2 fixed-stratum invariance."""
     _mc_dense_and_cross_model_check(200)
     _mc_rare_event_and_hash_inclusion_check(200)
+
+
+def _textbook_ratio_woodruff_var(pops: dict[int, float], sample_units: dict[int, list[tuple[int, int, int]]], ratio_hat: float, denom: float, *, kind: str) -> float:
+    total = 0.0
+    for b, units in sample_units.items():
+        n_h, n_pop = len(units), pops[b]
+        if n_pop > n_h:
+            zs = [((tp - ratio_hat * (tp + fp)) / denom) if kind == "precision" else ((tp - ratio_hat * (tp + fn)) / denom) for tp, fp, fn in units]
+            mean_z = sum(zs) / n_h
+            s2_z = sum((z - mean_z) ** 2 for z in zs) / (n_h - 1)
+            total += (n_pop * n_pop) * (1.0 - n_h / n_pop) * (s2_z / n_h)
+    return total
+
+
+def _check_pr_sample_exact_var(pops: dict[int, float], s_map: dict[int, list[tuple[int, int, int]]], counts: dict[int, list[int]]) -> None:
+    tp_hat = sum((pops[b] / c[0]) * c[1] for b, c in counts.items())
+    fp_hat = sum((pops[b] / c[0]) * c[2] for b, c in counts.items())
+    fn_hat = sum((pops[b] / c[0]) * c[3] for b, c in counts.items())
+    if (d_p := tp_hat + fp_hat) > 0.0:
+        act_p = ht_linearized_precision_variance(pops, counts, tp_hat, fp_hat)
+        ref_p = _textbook_ratio_woodruff_var(pops, s_map, tp_hat / d_p, d_p, kind="precision")
+        assert math.isclose(act_p, ref_p, rel_tol=1e-12, abs_tol=1e-12)
+    if (d_r := tp_hat + fn_hat) > 0.0:
+        act_r = ht_linearized_recall_variance(pops, counts, tp_hat, fn_hat)
+        ref_r = _textbook_ratio_woodruff_var(pops, s_map, tp_hat / d_r, d_r, kind="recall")
+        assert math.isclose(act_r, ref_r, rel_tol=1e-12, abs_tol=1e-12)
+
+
+def test_holdout_ht_precision_recall_variance_exact_enumeration() -> None:
+    """Exact enumeration over all prod_h C(N_h, n_h) = 900 stratified samples checks Precision & Recall Woodruff variances to 1e-12."""
+    # Each unit is (tp, fp, fn) with mutually exclusive 0/1 flags
+    strata: dict[int, list[tuple[int, int, int]]] = {
+        0: [(0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 1), (0, 0, 1), (0, 1, 0)],  # N0=6, n0=2 -> 15
+        1: [(1, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (0, 0, 0)],  # N1=5, n1=2 -> 10
+        2: [(1, 0, 0), (1, 0, 0), (1, 0, 0), (0, 1, 0)],  # N2=4, n2=2 -> 6
+    }
+    pops = {b: float(len(u)) for b, u in strata.items()}
+    true_tp = float(sum(u[0] for units in strata.values() for u in units))
+    true_fp = float(sum(u[1] for units in strata.values() for u in units))
+    true_fn = float(sum(u[2] for units in strata.values() for u in units))
+    true_dp, true_dr = true_tp + true_fp, true_tp + true_fn
+    true_p, true_r = true_tp / true_dp, true_tp / true_dr
+
+    all_combos = list(itertools.product(*(itertools.combinations(strata[b], 2) for b in (0, 1, 2))))
+    assert len(all_combos) == 900
+    zp_hats, zr_hats, vp_true, vr_true = list[float](), list[float](), list[float](), list[float]()
+    for s0, s1, s2 in all_combos:
+        s_map = {0: list(s0), 1: list(s1), 2: list(s2)}
+        counts = {b: [len(u), sum(x[0] for x in u), sum(x[1] for x in u), sum(x[2] for x in u)] for b, u in s_map.items()}
+        tp_hat = sum((pops[b] / c[0]) * c[1] for b, c in counts.items())
+        fp_hat = sum((pops[b] / c[0]) * c[2] for b, c in counts.items())
+        fn_hat = sum((pops[b] / c[0]) * c[3] for b, c in counts.items())
+        zp_hats.append((tp_hat - true_p * (tp_hat + fp_hat)) / true_dp)
+        zr_hats.append((tp_hat - true_r * (tp_hat + fn_hat)) / true_dr)
+        vp_true.append(ht_linearized_precision_variance(pops, counts, true_tp, true_fp))
+        vr_true.append(ht_linearized_recall_variance(pops, counts, true_tp, true_fn))
+        _check_pr_sample_exact_var(pops, s_map, counts)
+
+    for z_vals, v_vals in ((zp_hats, vp_true), (zr_hats, vr_true)):
+        mean_z = sum(z_vals) / len(z_vals)
+        exact_var_z = sum((z - mean_z) ** 2 for z in z_vals) / len(z_vals)
+        assert math.isclose(sum(v_vals) / len(v_vals), exact_var_z, rel_tol=1e-12, abs_tol=1e-12)
+
+    assert ht_linearized_precision_variance(pops, {0: [2, 0, 0, 0]}, 0.0, 0.0) == 0.0
+    assert ht_linearized_recall_variance(pops, {0: [2, 0, 0, 0]}, 0.0, 0.0) == 0.0
+    census_rows = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 3.0, "found_by_blocking_rules": True}, {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 3.0, "found_by_blocking_rules": True}]
+    p_c, r_c = compute_ht_precision_recall_ci95(census_rows, [2.0], 0.0)
+    assert p_c == (0.5, 0.5, 0.0)
+    assert r_c == (1.0, 1.0, 0.0)
+
+
+def _mc_pr_dense_coverage(n_seeds: int) -> tuple[float, float]:
+    spec = [(0, 800, 100, 24, -6.0), (1, 400, 80, 40, -2.0), (2, 300, 80, 210, 1.5), (3, 300, 80, 285, 6.0)]
+    pops = [float(s[1]) for s in spec]
+    pop_by_band = {b: [(1.0 if i < n_pos else 0.0, w) for i in range(n_pop)] for b, n_pop, _, n_pos, w in spec}
+    true_tp = sum(1 for units in pop_by_band.values() for y, w in units if y >= 0.5 and w >= 0.0)
+    true_fp = sum(1 for units in pop_by_band.values() for y, w in units if y < 0.5 and w >= 0.0)
+    true_fn = sum(1 for units in pop_by_band.values() for y, w in units if y >= 0.5 and w < 0.0)
+    true_p, true_r = true_tp / (true_tp + true_fp), true_tp / (true_tp + true_fn)
+
+    p_cov, r_cov = 0, 0
+    for sd in range(1, n_seeds + 1):
+        rng = random.Random(2000 + sd)
+        rows = [{"band_id": b, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for b, _, n_s, _, _ in spec for y, w in rng.sample(pop_by_band[b], n_s)]
+        p_ci, r_ci = compute_ht_precision_recall_ci95(rows, pops, 0.0)
+        if p_ci is not None and p_ci[0] <= true_p <= p_ci[1]:
+            p_cov += 1
+        if r_ci is not None and r_ci[0] <= true_r <= r_ci[1]:
+            r_cov += 1
+    return p_cov / n_seeds, r_cov / n_seeds
+
+
+def _mc_pr_rare_band0_coverage(n_seeds: int) -> tuple[float, float]:
+    b0_pop = [(1.0 if i < 5 else 0.0, -6.0) for i in range(5000)]
+    b3_pop = [(1.0 if i < 320 else 0.0, 6.0) for i in range(400)]
+    true_p, true_r = 320.0 / 400.0, 320.0 / 325.0
+    p_cov, r_cov, zero_hits = 0, 0, 0
+    for sd in range(1, n_seeds + 1):
+        rng = random.Random(3000 + sd)
+        s0 = rng.sample(b0_pop, 100)
+        s3 = rng.sample(b3_pop, 100)
+        rows = [{"band_id": 0, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for y, w in s0] + [{"band_id": 3, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for y, w in s3]
+        p_ci, r_ci = compute_ht_precision_recall_ci95(rows, [5000.0, 0.0, 0.0, 400.0], 0.0)
+        p_ci_no_b0, _ = compute_ht_precision_recall_ci95(rows, [100.0, 0.0, 0.0, 400.0], 0.0)
+        # Band-0 zero-hit Clopper-Pearson accounts for hidden FNs and must NOT widen Precision
+        assert p_ci == p_ci_no_b0
+        if all(y == 0.0 for y, _ in s0):
+            zero_hits += 1
+            assert r_ci is not None
+            assert r_ci[0] < 1.0
+        if p_ci is not None and p_ci[0] <= true_p <= p_ci[1]:
+            p_cov += 1
+        if r_ci is not None and r_ci[0] <= true_r <= r_ci[1]:
+            r_cov += 1
+    assert zero_hits > n_seeds * 0.75
+    return p_cov / n_seeds, r_cov / n_seeds
+
+
+def test_holdout_ht_precision_recall_mc_coverage_dense_and_rare_band0() -> None:
+    """200-seed Monte Carlo verifies Precision & Recall 95% CI coverage in dense and rare-event Band-0 regimes without widening Precision."""
+    p_dense, r_dense = _mc_pr_dense_coverage(200)
+    assert p_dense >= 0.89
+    assert r_dense >= 0.89
+    p_rare, r_rare = _mc_pr_rare_band0_coverage(200)
+    assert p_rare >= 0.89
+    assert r_rare >= 0.90
+
+
+def test_recall_band0_clopper_pearson_with_fp_and_all_fp_strata() -> None:
+    """Verify Recall Band-0 Clopper-Pearson triggers for [100, 0, 1, 0] (99 TN + 1 FP) and skips all-FP [100, 0, 100, 0] (0 TN)."""
+    b3_rows = [{"band_id": 3, "clerical_match_score": 1.0, "match_weight": 6.0, "found_by_blocking_rules": True}] * 80 + [{"band_id": 3, "clerical_match_score": 0.0, "match_weight": 6.0, "found_by_blocking_rules": True}] * 20
+    # [100, 0, 1, 0]: 99 TNs + 1 FP + 0 TP + 0 FN in incomplete Band 0 -> triggers hidden-FN CP lower bound on Recall
+    b0_tn_fp = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True}] * 99 + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 1.0, "found_by_blocking_rules": True}]
+    p_ci, r_ci = compute_ht_precision_recall_ci95(b0_tn_fp + b3_rows, [5000.0, 0.0, 0.0, 400.0], 0.0)
+    assert p_ci is not None
+    assert r_ci is not None
+    e_zero = (5000.0 - 100.0) * (-math.expm1(math.log(0.05) / 100.0))
+    exp_lo = round(320.0 / (320.0 + e_zero), 4)
+    assert r_ci[0] == pytest.approx(exp_lo, abs=1e-4)
+    assert r_ci[1] == pytest.approx(1.0, abs=1e-4)
+
+    # [100, 0, 100, 0]: 0 TNs, all 100 sampled pairs are FP -> no TN pool for hidden FNs, must NOT trigger CP
+    b0_all_fp = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 1.0, "found_by_blocking_rules": True}] * 100
+    _, r_ci_all_fp = compute_ht_precision_recall_ci95(b0_all_fp + b3_rows, [5000.0, 0.0, 0.0, 400.0], 0.0)
+    assert r_ci_all_fp is None
+
+
+def test_compute_ht_manski_f1_bounds_exact_arithmetic_and_invariants() -> None:
+    """Verify Manski Unsure bounds: n_unsure==0 -> None, exact HT arithmetic, conservative missing/unblocked pred0, and lo <= f1_dec <= hi."""
+    decided = [
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True},
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": -5.0, "found_by_blocking_rules": True},
+        {"band_id": 1, "clerical_match_score": 1.0, "match_weight": 5.0, "found_by_blocking_rules": True},
+        {"band_id": 1, "clerical_match_score": 0.0, "match_weight": 4.0, "found_by_blocking_rules": True},
+    ]
+    assert compute_ht_manski_f1_bounds(decided, [], [100.0, 50.0], 0.0) == (None, None)
+
+    # Band 0: N0=100, n_dec=2 (1 TN, 1 FN), n_unsure=2 (1 pred0, 1 unblocked -> pred0) => w0 = 100/4 = 25
+    # Band 1: N1=50,  n_dec=2 (1 TP, 1 FP), n_unsure=2 (1 pred1, 1 missing -> pred0)   => w1 = 50/4 = 12.5
+    unsure = [{"band_id": 0, "match_weight": -4.0, "found_by_blocking_rules": True}, {"band_id": 0, "match_weight": 9.0, "found_by_blocking_rules": False}, {"band_id": 1, "match_weight": 6.0, "found_by_blocking_rules": True}]
+    lo, hi = compute_ht_manski_f1_bounds(decided, unsure, [100.0, 50.0], 0.0, missing_unsure_by_band={1: 1})
+    assert lo is not None
+    assert hi is not None
+    tp_d, err_d, w_u1, w_u0 = 12.5, 25.0 + 12.5, 12.5, 50.0 + 12.5
+    f1_dec = (2.0 * tp_d) / (2.0 * tp_d + err_d)
+    assert math.isclose(lo, (2.0 * tp_d) / (2.0 * tp_d + err_d + w_u1 + w_u0), rel_tol=1e-12, abs_tol=1e-12)
+    assert math.isclose(hi, (2.0 * (tp_d + w_u1)) / (2.0 * (tp_d + w_u1) + err_d), rel_tol=1e-12, abs_tol=1e-12)
+    assert 0.0 <= lo <= f1_dec <= hi <= 1.0
+
+    # Unstratified (empty band_populations -> w_i = 1.0)
+    u_lo, u_hi = compute_ht_manski_f1_bounds(decided, [unsure[2]], [], 0.0)
+    assert u_lo == pytest.approx(2.0 / 5.0, abs=1e-12)
+    assert u_hi == pytest.approx(4.0 / 6.0, abs=1e-12)
+
+    # Zero TP + zero pred1 unsure -> (0.0, 0.0)
+    tn_only = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True}]
+    assert compute_ht_manski_f1_bounds(tn_only, [unsure[0]], [10.0], 0.0) == (0.0, 0.0)
+
+    # Property check across random stratified decided + unsure outcomes
+    @given(tp0=st.integers(0, 5), fp0=st.integers(0, 5), fn0=st.integers(0, 5), u1=st.integers(0, 5), u0=st.integers(0, 5), n_pop=st.integers(20, 200))
+    @settings(max_examples=40, deadline=None)
+    def _prop(tp0: int, fp0: int, fn0: int, u1: int, u0: int, n_pop: int) -> None:
+        if u1 + u0 == 0:
+            return
+        d_rows = (
+            [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0, "found_by_blocking_rules": True}] * tp0
+            + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0, "found_by_blocking_rules": True}] * fp0
+            + [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0, "found_by_blocking_rules": True}] * fn0
+        )
+        u_rows = [{"band_id": 0, "match_weight": 2.0, "found_by_blocking_rules": True}] * u1 + [{"band_id": 0, "match_weight": -2.0, "found_by_blocking_rules": True}] * u0
+        b_lo, b_hi = compute_ht_manski_f1_bounds(d_rows, u_rows, [float(n_pop)], 0.0)
+        assert b_lo is not None
+        assert b_hi is not None
+        f1_d = (2.0 * tp0) / (2.0 * tp0 + fp0 + fn0) if (2 * tp0 + fp0 + fn0) > 0 else 0.0
+        assert 0.0 <= b_lo <= f1_d + 1e-12
+        assert f1_d - 1e-12 <= b_hi <= 1.0
+
+    _prop()

@@ -32,10 +32,25 @@ import {
 import { invalidateMatchingCaches, useUIStore } from '@/state/useUIStore';
 
 type ReviewRoundItem = ReviewRoundSchema & { round_number?: number | undefined; current_f1?: number | undefined };
+interface CiBounds { lower: number; upper: number; half_width?: number | undefined; }
+type DashboardMetricsWithManski = DashboardMetricsSchema & {
+  n_unsure?: number | undefined;
+  f1_manski_lower?: number | null | undefined;
+  f1_manski_upper?: number | null | undefined;
+  precision_ci_95?: CiBounds | null | undefined;
+  recall_ci_95?: CiBounds | null | undefined;
+};
+const parseCiBounds = (raw: CiBounds | null | undefined): { lower: number; upper: number } | null => (
+  raw && typeof raw.lower === 'number' && Number.isFinite(raw.lower) && typeof raw.upper === 'number' && Number.isFinite(raw.upper)
+    ? { lower: raw.lower, upper: raw.upper }
+    : null
+);
 
 export interface ActiveRoundData {
   id: string; label_set_id?: string | null | undefined; round_number?: number | undefined; is_holdout?: boolean | undefined; n_per_band?: number | undefined;
   f1_ci95?: number | null | undefined; ci_95?: { lower: number; upper: number } | null | undefined;
+  n_unsure?: number | undefined; f1_manski_lower?: number | null | undefined; f1_manski_upper?: number | null | undefined;
+  precision_ci_95?: { lower: number; upper: number } | null | undefined; recall_ci_95?: { lower: number; upper: number } | null | undefined;
   status?: string | undefined; current_index?: number | undefined; labeled_count?: number | null | undefined;
   model_in_version?: string | null | undefined; model_out_version?: string | null | undefined;
   pool_pair_flips?: number | null | undefined; pool_flip_rate?: number | null | undefined;
@@ -219,7 +234,13 @@ export function useReviewSession(p: {
           status: active.status, current_index: active.current_index, labeled_count: rawLabeled,
           model_in_version: modelInVer, model_out_version: modelOutVer, pool_pair_flips: active.pool_pair_flips ?? null, pool_flip_rate: active.pool_flip_rate ?? null,
           current_f1: typeof active.current_f1 === 'number' ? active.current_f1 : (prev && prev.id === active.id && (prev.current_f1 ?? -1) > 0 ? prev.current_f1 : -1),
-          f1_ci95: prev && prev.id === active.id ? prev.f1_ci95 : null, ci_95: prev && prev.id === active.id ? prev.ci_95 : null, threshold_weight_drift: 0,
+          f1_ci95: prev && prev.id === active.id ? prev.f1_ci95 : null, ci_95: prev && prev.id === active.id ? prev.ci_95 : null,
+          n_unsure: prev && prev.id === active.id ? prev.n_unsure : 0,
+          f1_manski_lower: prev && prev.id === active.id ? prev.f1_manski_lower : null,
+          f1_manski_upper: prev && prev.id === active.id ? prev.f1_manski_upper : null,
+          precision_ci_95: prev && prev.id === active.id ? prev.precision_ci_95 : null,
+          recall_ci_95: prev && prev.id === active.id ? prev.recall_ci_95 : null,
+          threshold_weight_drift: 0,
         }));
         const kParams = activeHoldout ? { ...(targetModelVer ? { model_version: targetModelVer } : {}), evaluation_mode: 'holdout', holdout_round_id: active.id } : (targetModelVer ? { model_version: targetModelVer } : undefined);
         const kKey = activeHoldout ? ([...queryKeys.dashboard.kpis(targetModelVer), currentProjectId, 'holdout', active.id] as const) : ([...queryKeys.dashboard.kpis(targetModelVer), currentProjectId] as const);
@@ -229,8 +250,15 @@ export function useReviewSession(p: {
           if (isStale() || !k) return;
           if ('truth_col' in k) setTruthCol(typeof k.truth_col === 'string' && k.truth_col ? k.truth_col : null);
           if (typeof k.f1 === 'number' && Number.isFinite(k.f1)) {
-            const kF1 = k.f1, kCi = typeof k.f1_ci95 === 'number' && Number.isFinite(k.f1_ci95) ? k.f1_ci95 : null, kCi95 = k.ci_95 && typeof k.ci_95.lower === 'number' && typeof k.ci_95.upper === 'number' ? { lower: k.ci_95.lower, upper: k.ci_95.upper } : null;
-            setActiveRoundData((prev) => (prev && prev.id === active.id && (kF1 > 0 || (prev.current_f1 ?? -1) < 0) ? { ...prev, current_f1: kF1, f1_ci95: kCi, ci_95: kCi95 } : prev));
+            const ext: DashboardMetricsWithManski = k;
+            const kF1 = k.f1, kCi = typeof k.f1_ci95 === 'number' && Number.isFinite(k.f1_ci95) ? k.f1_ci95 : null, kCi95 = parseCiBounds(k.ci_95);
+            const kUnsure = typeof ext.n_unsure === 'number' && Number.isFinite(ext.n_unsure) ? ext.n_unsure : 0;
+            const kMLo = typeof ext.f1_manski_lower === 'number' && Number.isFinite(ext.f1_manski_lower) ? ext.f1_manski_lower : null;
+            const kMHi = typeof ext.f1_manski_upper === 'number' && Number.isFinite(ext.f1_manski_upper) ? ext.f1_manski_upper : null;
+            const kPrecCi = parseCiBounds(ext.precision_ci_95), kRecCi = parseCiBounds(ext.recall_ci_95);
+            setActiveRoundData((prev) => (prev && prev.id === active.id && (kF1 > 0 || (prev.current_f1 ?? -1) < 0)
+              ? { ...prev, current_f1: kF1, f1_ci95: kCi, ci_95: kCi95, n_unsure: kUnsure, f1_manski_lower: kMLo, f1_manski_upper: kMHi, precision_ci_95: kPrecCi, recall_ci_95: kRecCi }
+              : prev));
           }
         });
         if (modelOutVer && !activeHoldout) {
