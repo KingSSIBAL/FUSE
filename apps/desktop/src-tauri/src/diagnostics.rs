@@ -870,3 +870,171 @@ pub fn build_diagnostics_bundle_with_timeout(
     write_deflate_zip(output_path, &entries, epoch_seconds)?;
     Ok(output_path.to_path_buf())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_unit_dir(label: &str) -> io::Result<PathBuf> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fuse_diag_unit_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn dos_datetime_from_epoch_packs_bits_and_clamps_bounds() {
+        // 1980-01-01T00:00:00Z -> epoch 315_532_800
+        assert_eq!(dos_datetime_from_epoch(315_532_800), (0x0000, 0x0021));
+        // 2026-07-19T13:45:38Z -> yr=46, mo=7, day=19, hr=13, min=45, sec/2=19
+        assert_eq!(dos_datetime_from_epoch(1_784_468_738), (0x6DB3, 0x5CF3));
+        // Pre-1980 clamps year to 1980 (yr=0, 1970-01-01)
+        assert_eq!(dos_datetime_from_epoch(0), (0x0000, 0x0021));
+        // 2110-01-01T00:00:00Z clamps year to 2107 (yr=127)
+        assert_eq!(
+            dos_datetime_from_epoch(4_417_977_600),
+            (0x0000, (127 << 9) | (1 << 5) | 1)
+        );
+        // i64 overflow falls back to UNIX_EPOCH (1970-01-01 clamped to yr=0)
+        assert_eq!(dos_datetime_from_epoch(u64::MAX), (0x0000, 0x0021));
+    }
+
+    #[test]
+    fn sql_literal_scanners_handle_quotes_escapes_and_dollar_tags() {
+        let cases = [
+            (
+                "WHERE a = 'line1\nline2' AND b = 'ok'",
+                "WHERE a = '?' AND b = '?'",
+            ),
+            ("WHERE a = 'line1\r\nline2'", "WHERE a = '?'"),
+            ("x 'unclosed\nKEEP", "x '?'\nKEEP"),
+            ("a 'abc\n''\nKEEP", "a '?'\n'?'\nKEEP"),
+            ("a 'unclosed\nb 'closed'\nc", "a '?'\nb '?'\nc"),
+            ("E'foo\\' bar' end", "'?' end"),
+            ("e'a\\'b' end", "'?' end"),
+            (
+                "n'v1' N'v2' b'10' B'01' x'ff' X'AA'",
+                "'?' '?' '?' '?' '?' '?'",
+            ),
+            ("name'foo' don't", "name'foo' don't"),
+            (
+                "WHERE n = 'O\\'Brien' AND m = 'O''Brien'",
+                "WHERE n = '?' AND m = '?'",
+            ),
+            ("'abc'def", "'abc'def"),
+            (
+                "SELECT $$s1$$, $a_1$s2$a_1$, $_x$s3$_x$, $1$123$1$",
+                "SELECT '?', '?', '?', $1$123$1$",
+            ),
+            ("SELECT $abc", "SELECT $abc"),
+            ("a $$unclosed\nb $$closed$$ c", "a '?'closed'?'"),
+            ("a $$unclosed\r\nb $tag$x", "a '?'\r\nb '?'"),
+            ("a $tag$unclosed\nKEEP", "a '?'\nKEEP"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(scrub_sql_string_literals(raw), expected, "raw={raw:?}");
+        }
+        assert_eq!(match_dollar_tag(b"abc", 0), None);
+        assert_eq!(match_dollar_tag(b"$a$", 0), Some(3));
+        assert_eq!(match_dollar_tag(b"$a_1$", 0), Some(5));
+        assert_eq!(match_dollar_tag(b"$1$", 0), None);
+        assert_eq!(line_end_from(b"abcde\nfg", 2), 5);
+    }
+
+    #[test]
+    fn read_log_tail_handles_exact_threshold_and_line_boundaries() -> io::Result<()> {
+        let dir = unique_unit_dir("tail")?;
+        let res = (|| -> io::Result<()> {
+            let exact = dir.join("exact.log");
+            let exact_bytes = vec![b'A'; ENGINE_LOG_TAIL_BYTES];
+            fs::write(&exact, &exact_bytes)?;
+            assert_eq!(read_log_tail(&exact)?.len(), ENGINE_LOG_TAIL_BYTES);
+
+            let nl_at_zero = dir.join("nl_zero.log");
+            let mut nl_bytes = Vec::with_capacity(ENGINE_LOG_TAIL_BYTES + 1);
+            nl_bytes.push(b'\n');
+            nl_bytes.extend(std::iter::repeat_n(b'B', ENGINE_LOG_TAIL_BYTES));
+            fs::write(&nl_at_zero, &nl_bytes)?;
+            let tail_nl = read_log_tail(&nl_at_zero)?;
+            assert_eq!(tail_nl.len(), ENGINE_LOG_TAIL_BYTES);
+            assert!(tail_nl.bytes().all(|b| b == b'B'));
+
+            let partial = dir.join("partial.log");
+            let mut part_bytes = vec![b'X'; 10];
+            part_bytes.extend_from_slice(b"DROP_ME\nKEEP_LINE\n");
+            part_bytes.resize(ENGINE_LOG_TAIL_BYTES + 10, b'C');
+            fs::write(&partial, &part_bytes)?;
+            let tail_part = read_log_tail(&partial)?;
+            assert!(!tail_part.contains("DROP_ME"));
+            assert!(tail_part.starts_with("KEEP_LINE\n"));
+
+            let no_nl = dir.join("no_nl.log");
+            fs::write(&no_nl, vec![b'Z'; ENGINE_LOG_TAIL_BYTES + 10])?;
+            assert_eq!(read_log_tail(&no_nl)?, "");
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn helpers_scrub_paths_json_timeouts_and_boot_logs() -> io::Result<()> {
+        assert!(is_win_delim_byte(None));
+        assert!(is_win_delim_byte(Some(b'\\')));
+        assert!(!is_win_delim_byte(Some(b'a')));
+        assert!(!is_win_delim_byte(Some(b' ')));
+
+        assert_eq!(replace_ci_at_path_boundary("", "abc", "x"), "");
+        assert_eq!(replace_ci_at_path_boundary("abc", "", "x"), "abc");
+        assert_eq!(
+            scrub_windows_users_paths(r"C:\Users\John Doe D:\data and C:\Users\John Doe: denied"),
+            r"C:\Users\<REDACTED_USER> Doe D:\data and C:\Users\<REDACTED_USER>: denied"
+        );
+
+        let scrubbed_json = scrub_json_log_line(
+            r#"{"timestamp":"2026-11-14T00:00:00Z","message":"ok","extra":"drop"}"#,
+            None,
+        );
+        assert!(scrubbed_json.contains("\"timestamp\":\"2026-11-14T00:00:00Z\""));
+        assert!(scrubbed_json.contains("\"message\":\"ok\""));
+        assert!(!scrubbed_json.contains("extra"));
+        assert_eq!(scrub_json_log_line("plain text", None), "plain text");
+
+        assert!(is_timeout_error(&ureq::Error::Timeout(
+            ureq::Timeout::Global
+        )));
+        assert!(is_timeout_error(&ureq::Error::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "t",
+        ))));
+        assert!(is_timeout_error(&ureq::Error::Io(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "wb",
+        ))));
+        assert!(!is_timeout_error(&ureq::Error::Io(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "refused",
+        ))));
+
+        let dir = unique_unit_dir("bootlog")?;
+        let res = (|| -> io::Result<()> {
+            fs::create_dir_all(dir.join("sidecar_boot.log.dir"))?;
+            fs::write(dir.join("other.log"), "ignore")?;
+            let older = dir.join("sidecar_boot.log.2026-10-30");
+            let newer = dir.join("sidecar_boot.log.2026-10-31");
+            fs::write(&older, "old")?;
+            fs::write(&newer, "new")?;
+            assert_eq!(latest_sidecar_boot_log(&dir), Some(newer));
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+}

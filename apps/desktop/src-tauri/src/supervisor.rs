@@ -593,3 +593,45 @@ impl Drop for Supervisor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_join_caps_lines_and_joins_with_newlines() {
+        let (tx, rx) = channel();
+        for i in 0..(MAX_HANDSHAKE_STDERR_LINES + 5) {
+            assert!(tx.send(format!("err-{i}")).is_ok());
+        }
+        drop(tx);
+        let mut buf = VecDeque::with_capacity(MAX_HANDSHAKE_STDERR_LINES);
+        let joined = drain_join(&rx, &mut buf);
+        let lines: Vec<&str> = joined.lines().collect();
+        assert_eq!(lines.len(), MAX_HANDSHAKE_STDERR_LINES);
+        assert_eq!(lines.first().copied(), Some("err-5"));
+        assert_eq!(
+            lines.last().copied(),
+            Some(format!("err-{}", MAX_HANDSHAKE_STDERR_LINES + 4).as_str())
+        );
+    }
+
+    #[test]
+    fn kill_and_wait_terminates_running_child() -> Result<(), std::io::Error> {
+        #[cfg(windows)]
+        let mut child = Command::new("ping")
+            .args(["-n", "10", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        #[cfg(not(windows))]
+        let mut child = Command::new("sleep")
+            .arg("10")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        kill_and_wait(&mut child);
+        assert!(matches!(child.try_wait(), Ok(Some(_))));
+        Ok(())
+    }
+}

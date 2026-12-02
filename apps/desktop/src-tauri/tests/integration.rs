@@ -1042,10 +1042,61 @@ fn test_record_startup_error_and_native_redaction_edge_cases() -> TestResult {
         r#"{"timestamp":"2026-11-14T00:00:00Z","message":"ok","secret_extra":"drop_me"}"#,
         None,
     );
+    assert!(scrubbed_json.contains("\"timestamp\":\"2026-11-14T00:00:00Z\""));
+    assert!(scrubbed_json.contains("\"message\":\"ok\""));
     assert!(!scrubbed_json.contains("secret_extra"));
     assert!(!scrubbed_json.contains("drop_me"));
 
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn test_scrub_context_env_bounds_and_webview2_arg_preservation() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    {
+        let _up_short = EnvVarGuard::set("USERPROFILE", "C:");
+        let _hm_short = EnvVarGuard::set("HOME", "/ab");
+        let _un_short = EnvVarGuard::set("USERNAME", "A");
+        let _u_short = EnvVarGuard::set("USER", "a");
+        let unchanged = r"C:\ok /ab/f /Users/A/f";
+        assert_eq!(scrub_sensitive_text(unchanged, None), unchanged);
+    }
+    {
+        let _up_min = EnvVarGuard::set("USERPROFILE", r"C:\X");
+        let _hm_win = EnvVarGuard::set("HOME", r"D:\hm");
+        let _un_mix = EnvVarGuard::set("USERNAME", "AliceTwo");
+        let _u_dup = EnvVarGuard::set("USER", "alicetwo");
+        let out = scrub_sensitive_text(
+            r"C:\X\file.csv D:/hm/note.txt /Users/alicetwo/doc.txt",
+            None,
+        );
+        assert!(
+            !out.contains(r"C:\X")
+                && out.contains("<REDACTED_USER>")
+                && out.ends_with(
+                    r"\file.csv <REDACTED_USER_HOME>/note.txt /Users/<REDACTED_USER>/doc.txt"
+                ),
+            "unexpected scrubbed output: {out}"
+        );
+    }
+    let wv2_tmp = unique_temp_dir("wv2_keep")?;
+    {
+        let _wv2_data = EnvVarGuard::set("WEBVIEW2_USER_DATA_FOLDER", &wv2_tmp);
+        let _wv2_args = EnvVarGuard::set(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--custom --disable-background-networking",
+        );
+        let _wv2_dir = EnvVarGuard::set("FUSE_WEBVIEW2_DIR", "");
+        fuse_desktop_lib::configure_webview2_env();
+        assert_eq!(
+            std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")?,
+            "--custom --disable-background-networking"
+        );
+    }
+    let _ = fs::remove_dir_all(&wv2_tmp);
     Ok(())
 }
 

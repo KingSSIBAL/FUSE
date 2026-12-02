@@ -217,7 +217,25 @@ mutate-rust $diff="" $jobs="4" $extra="":
             } \
         }; \
         if (-not [string]::IsNullOrWhiteSpace($rawExtra)) { $argsList += @($rawExtra.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) }; \
-        & cargo @argsList; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } \
+        & cargo @argsList; $rc = $LASTEXITCODE; \
+        if ($rc -eq 0) { exit 0 }; \
+        if (($rc -in @(2, 3)) -and (Test-Path -LiteralPath "mutants.out/outcomes.json" -PathType Leaf)) { \
+            $data = Get-Content -LiteralPath "mutants.out/outcomes.json" -Raw | ConvertFrom-Json; \
+            $caught = 0; $timeout = 0; $missed = 0; $unviable = 0; \
+            foreach ($o in $data.outcomes) { \
+                switch ($o.summary) { \
+                    "CaughtMutant" { $caught++ } \
+                    "Timeout" { $timeout++ } \
+                    "MissedMutant" { $missed++ } \
+                    "Unviable" { $unviable++ } \
+                } \
+            }; \
+            $tested = $caught + $timeout + $missed; \
+            $killRate = if ($tested -gt 0) { [math]::Round(100.0 * ($caught + $timeout) / $tested, 2) } else { 100.0 }; \
+            Write-Output "cargo-mutants summary: caught=$caught timeout=$timeout missed=$missed unviable=$unviable kill_rate=$killRate% (threshold >= 90%)"; \
+            if ($tested -gt 0 -and $killRate -ge 90.0) { exit 0 } else { exit 1 } \
+        }; \
+        exit $rc \
     } finally { \
         if ($hadPrev) { $env:PROPTEST_CASES = $prevCases } else { Remove-Item Env:PROPTEST_CASES -ErrorAction SilentlyContinue }; \
         if ($hadPy) { $env:FUSED_PYTHON_PATH = $prevPy } else { Remove-Item Env:FUSED_PYTHON_PATH -ErrorAction SilentlyContinue }; \

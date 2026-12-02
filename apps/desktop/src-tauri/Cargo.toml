@@ -12,7 +12,6 @@ publish = false
 name = "fuse_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 # Win32 ComCtl32 v6 manifest (resource.lib) is linked via rustc-link-arg-bins and rustc-link-arg-tests.
-test = false
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
