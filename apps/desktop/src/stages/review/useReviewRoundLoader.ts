@@ -34,7 +34,7 @@ import { invalidateMatchingCaches, useUIStore } from '@/state/useUIStore';
 type ReviewRoundItem = ReviewRoundSchema & { round_number?: number | undefined; current_f1?: number | undefined };
 
 export interface ActiveRoundData {
-  id: string; round_number?: number | undefined; is_holdout?: boolean | undefined; n_per_band?: number | undefined;
+  id: string; label_set_id?: string | null | undefined; round_number?: number | undefined; is_holdout?: boolean | undefined; n_per_band?: number | undefined;
   f1_ci95?: number | null | undefined; ci_95?: { lower: number; upper: number } | null | undefined;
   status?: string | undefined; current_index?: number | undefined; labeled_count?: number | null | undefined;
   model_in_version?: string | null | undefined; model_out_version?: string | null | undefined;
@@ -96,9 +96,9 @@ export function useReviewSession(p: {
   const { pendingAction, projMeta, outputsStatus } = useUIStore(
     useShallow((s) => ({ pendingAction: s.pendingAction, projMeta: s.projectMetadata, outputsStatus: s.stageStatuses.outputs.status })),
   );
-  const { activeRoundId, activeBridgeId, queueSource, candidatePairs, activePairIndex, labelledCount, hideScores, toggleHideScores } = useReviewStore(
+  const { activeRoundId, activeBridgeId, activeLabelSetId, queueSource, candidatePairs, activePairIndex, labelledCount, hideScores, toggleHideScores } = useReviewStore(
     useShallow((s) => ({
-      activeRoundId: s.activeRoundId, activeBridgeId: s.activeBridgeId, queueSource: s.queueSource, candidatePairs: s.candidatePairs,
+      activeRoundId: s.activeRoundId, activeBridgeId: s.activeBridgeId, activeLabelSetId: s.activeLabelSetId, queueSource: s.queueSource, candidatePairs: s.candidatePairs,
       activePairIndex: s.activePairIndex, labelledCount: s.labelledCount, hideScores: s.hideScores, toggleHideScores: s.toggleHideScores,
     })),
   );
@@ -214,7 +214,7 @@ export function useReviewSession(p: {
         const targetModelVer = modelOutVer ?? modelInVer ?? undefined;
         const rawLabeled = typeof active.labeled_count === 'number' && active.labeled_count >= 0 ? active.labeled_count : null;
         setActiveRoundData((prev) => ({
-          id: active.id, is_holdout: activeHoldout, ...(nPerBand !== undefined ? { n_per_band: nPerBand } : {}),
+          id: active.id, label_set_id: active.label_set_id ?? null, is_holdout: activeHoldout, ...(nPerBand !== undefined ? { n_per_band: nPerBand } : {}),
           round_number: typeof active.round_number === 'number' ? active.round_number : rounds.filter((r) => (r.started_at ?? '') <= (active.started_at ?? '')).length,
           status: active.status, current_index: active.current_index, labeled_count: rawLabeled,
           model_in_version: modelInVer, model_out_version: modelOutVer, pool_pair_flips: active.pool_pair_flips ?? null, pool_flip_rate: active.pool_flip_rate ?? null,
@@ -540,9 +540,10 @@ export function useReviewSession(p: {
 
   const isOutApplied = Boolean(activeRoundData?.model_out_version && projMeta?.isModelApplied && projMeta.activeModelVersion != null && normalizeModelVer(projMeta.activeModelVersion) === normalizeModelVer(activeRoundData.model_out_version));
   const hasFreshClusters = Boolean(isOutApplied && projMeta?.hasClusters && outputsStatus !== 'stale');
+  const effLabelSetId = activeRoundData?.label_set_id ?? activeLabelSetId;
   const { prevPoolFlipRate: prevCompletedFlipRate, convergedFlipRate } = useMemo(
-    () => resolveRoundStabilization(roundsList, activeRoundData?.id, activeRoundData?.pool_flip_rate, isHoldout, isBridgeMode),
-    [roundsList, activeRoundData?.id, activeRoundData?.pool_flip_rate, isHoldout, isBridgeMode],
+    () => resolveRoundStabilization(roundsList, activeRoundData?.id, activeRoundData?.pool_flip_rate, isHoldout, isBridgeMode, effLabelSetId),
+    [roundsList, activeRoundData?.id, activeRoundData?.pool_flip_rate, isHoldout, isBridgeMode, effLabelSetId],
   );
 
   return {

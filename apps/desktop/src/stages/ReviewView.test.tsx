@@ -918,9 +918,9 @@ describe('ReviewView cross-source colon UIDs and 2-round stabilization gate', ()
 
     resetReviewTestState();
     roundsPayload = [
-      { id: 'r_st_2', round_number: 3, label_set_id: 'set_1', status: 'completed', current_index: 2, record_ids: ['default:3:default:4'], model_in_version: 'v2', model_out_version: 'v3', pool_pair_flips: 8, pool_flip_rate: 0.004, started_at: '2026-01-03T00:00:00Z' },
+      { id: 'r_st_2', round_number: 3, label_set_id: 'set_1', status: 'completed', current_index: 2, record_ids: ['default:3:default:4'], model_in_version: 'v2', model_out_version: 'v3', pool_pair_flips: 8, pool_flip_rate: 0.004, started_at: '2026-01-03T00:00:00Z', metrics_delta: { positive_labels: 6, negative_labels: 6 } },
       { id: 'r_ho_mid', round_number: 2, label_set_id: 'set_ho', label_set_kind: 'holdout', is_holdout: true, status: 'completed', current_index: 200, record_ids: ['default:9:default:10'], pool_flip_rate: null, started_at: '2026-01-02T00:00:00Z' },
-      { id: 'r_st_1', round_number: 1, label_set_id: 'set_1', status: 'completed', current_index: 2, record_ids: ['default:1:default:2'], model_in_version: 'v1', model_out_version: 'v2', pool_pair_flips: 12, pool_flip_rate: 0.006, started_at: '2026-01-01T00:00:00Z' },
+      { id: 'r_st_1', round_number: 1, label_set_id: 'set_1', status: 'completed', current_index: 2, record_ids: ['default:1:default:2'], model_in_version: 'v1', model_out_version: 'v2', pool_pair_flips: 12, pool_flip_rate: 0.006, started_at: '2026-01-01T00:00:00Z', metrics_delta: { positive_labels: 5, negative_labels: 5 } },
     ];
 
     const second = renderWithProviders(<ReviewView />);
