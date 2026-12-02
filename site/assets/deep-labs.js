@@ -944,7 +944,7 @@ const CITATION_FORMATS = {
     body: `@software{agub2026fuse,
   author  = {Agub, Reijel C.},
   title   = {{FUSE: Offline Desktop Entity-Resolution Workbench}},
-  version = {0.1.0},
+  version = {0.2.0},
   year    = {2026},
   license = {GPL-3.0-or-later},
   url     = {https://github.com/KingSSIBAL/FUSE},
@@ -953,19 +953,19 @@ const CITATION_FORMATS = {
   },
   apa: {
     heading: "APA 7th edition · Reference list entry",
-    body: `Agub, R. C. (2026). FUSE: Offline Desktop Entity-Resolution Workbench (Version 0.1.0) [Computer software]. GitHub. https://github.com/KingSSIBAL/FUSE`,
+    body: `Agub, R. C. (2026). FUSE: Offline Desktop Entity-Resolution Workbench (Version 0.2.0) [Computer software]. GitHub. https://github.com/KingSSIBAL/FUSE`,
   },
   ieee: {
     heading: "IEEE · Numbered software reference",
-    body: `[1] R. C. Agub, "FUSE: Offline Desktop Entity-Resolution Workbench," Version 0.1.0, 2026. [Online]. Available: https://github.com/KingSSIBAL/FUSE`,
+    body: `[1] R. C. Agub, "FUSE: Offline Desktop Entity-Resolution Workbench," Version 0.2.0, 2026. [Online]. Available: https://github.com/KingSSIBAL/FUSE`,
   },
   acm: {
     heading: "ACM · Association for Computing Machinery reference format",
-    body: `Reijel C. Agub. 2026. FUSE: Offline Desktop Entity-Resolution Workbench (v0.1.0). Retrieved from https://github.com/KingSSIBAL/FUSE`,
+    body: `Reijel C. Agub. 2026. FUSE: Offline Desktop Entity-Resolution Workbench (v0.2.0). Retrieved from https://github.com/KingSSIBAL/FUSE`,
   },
   mla: {
     heading: "MLA 9th edition · Works cited entry",
-    body: `Agub, Reijel C. FUSE: Offline Desktop Entity-Resolution Workbench. Version 0.1.0, GitHub, 2026, https://github.com/KingSSIBAL/FUSE.`,
+    body: `Agub, Reijel C. FUSE: Offline Desktop Entity-Resolution Workbench. Version 0.2.0, GitHub, 2026, https://github.com/KingSSIBAL/FUSE.`,
   },
   cff: {
     heading: "Citation File Format · CITATION.cff (v1.2.0)",
@@ -977,8 +977,8 @@ authors:
   - family-names: "Agub"
     given-names: "Reijel C."
     alias: "KingSSIBAL"
-version: "0.1.0"
-date-released: "2026-11-27"
+version: "0.2.0"
+date-released: "2026-12-02"
 license: "GPL-3.0-or-later"
 repository-code: "https://github.com/KingSSIBAL/FUSE"
 url: "https://kingssibal.github.io/FUSE/"
