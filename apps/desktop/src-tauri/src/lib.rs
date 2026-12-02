@@ -419,3 +419,69 @@ pub fn run() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn format_utc_now_returns_recent_iso_timestamp() {
+        let (epoch, iso) = format_utc_now();
+        assert!(epoch > 1_700_000_000, "unexpected epoch: {epoch}");
+        assert_eq!(iso.len(), 24);
+        assert!(iso.ends_with('Z'));
+        assert_eq!(&iso[..19], &format_epoch_utc(epoch, 0)[..19]);
+    }
+
+    #[test]
+    fn watchdog_stop_guard_signals_channel_on_drop() {
+        let (tx, rx) = sync_channel::<()>(1);
+        let guard = WatchdogStopGuard(tx);
+        drop(guard);
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn run_health_watchdog_counts_misses_and_grows_backoff() {
+        let (stop_tx, stop_rx) = sync_channel::<()>(1);
+        let lock = Mutex::new(());
+        let probes = [false, false, true, true];
+        let mut idx = 0usize;
+        let mut restarts = 0u32;
+        let exit = run_health_watchdog(
+            &stop_rx,
+            Duration::ZERO,
+            &lock,
+            || {
+                let ok = probes.get(idx).copied().unwrap_or(true);
+                idx += 1;
+                if idx == probes.len() {
+                    let _ = stop_tx.try_send(());
+                }
+                ok
+            },
+            |()| restarts += 1,
+        );
+        assert_eq!(exit, WatchdogExitReason::Stopped);
+        assert_eq!(restarts, 0);
+
+        let (_tx2, rx2) = sync_channel::<()>(1);
+        let restart_times: RefCell<Vec<std::time::Instant>> = RefCell::new(Vec::new());
+        let exit2 = run_health_watchdog(
+            &rx2,
+            Duration::from_millis(8),
+            &lock,
+            || false,
+            |()| restart_times.borrow_mut().push(std::time::Instant::now()),
+        );
+        assert_eq!(
+            exit2,
+            WatchdogExitReason::CircuitBreakerTripped { attempts: 5 }
+        );
+        let times = restart_times.into_inner();
+        assert_eq!(times.len(), 5);
+        assert!(times[4].duration_since(times[0]) >= Duration::from_millis(100));
+        assert!(times[3].duration_since(times[2]) > times[1].duration_since(times[0]));
+    }
+}

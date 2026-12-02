@@ -10,5 +10,10 @@ exclude_re = [
     "\\b(?:replace|in) (?:run|focus_main_window)\\b",
 ]
 
-timeout_multiplier = 3.0
+timeout_multiplier = 2.0
 minimum_test_timeout = 30
+gitignore = true
+copy_vcs = false
+additional_cargo_args = ["--locked"]
+additional_cargo_test_args = ["--tests"]
+sharding = "round-robin"

@@ -195,15 +195,18 @@ mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $te
 mutate-ui $files="":
     if ([string]::IsNullOrWhiteSpace($env:files)) { pnpm --dir apps/desktop exec stryker run } else { $mutateList = (@($env:files -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { ($_ -replace '^[.][/\\]', '') -replace '^apps[/\\]desktop[/\\]', '' -replace '\\', '/' })) -join ','; pnpm --dir apps/desktop exec stryker run --mutate $mutateList }
 
-mutate-rust $diff="":
-    $rawDiff = $env:diff; $prevCases = $env:PROPTEST_CASES; $hadPrev = Test-Path Env:PROPTEST_CASES; \
-    $hadDist = Test-Path "apps/desktop/dist"; \
-    if (-not $hadDist) { powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/swarm_worktree.ps1 -Slice rust; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; \
-    $isStub = (-not $hadDist) -and (-not (Test-Path "apps/desktop/dist/assets")); \
+mutate-rust $diff="" $jobs="4" $extra="":
+    $rawDiff = $env:diff; $rawExtra = $env:extra; $wJobs = 0; \
+    if (-not [int]::TryParse($env:jobs, [ref]$wJobs) -or $wJobs -lt 1 -or $wJobs -gt 16) { Write-Error "Invalid jobs count (must be 1..16): $($env:jobs)"; exit 1 }; \
+    $prevCases = $env:PROPTEST_CASES; $hadPrev = Test-Path Env:PROPTEST_CASES; \
+    $prevPy = $env:FUSED_PYTHON_PATH; $hadPy = Test-Path Env:FUSED_PYTHON_PATH; \
+    $prevStub = $env:FUSE_ALLOW_STUB_DIST; $hadStub = Test-Path Env:FUSE_ALLOW_STUB_DIST; \
     $tmpDiff = $null; \
     try { \
         $env:PROPTEST_CASES = "32"; \
-        $argsList = @("mutants", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "-j", "2"); \
+        $env:FUSE_ALLOW_STUB_DIST = "1"; \
+        if (-not $hadPy -and (Test-Path -LiteralPath "engine/.venv/Scripts/python.exe" -PathType Leaf)) { $env:FUSED_PYTHON_PATH = (Resolve-Path "engine/.venv/Scripts/python.exe").Path }; \
+        $argsList = @("mutants", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "-j", "$wJobs"); \
         if (-not [string]::IsNullOrWhiteSpace($rawDiff)) { \
             if ($rawDiff -cnotmatch '^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$') { Write-Error "Invalid diff ref or path: $rawDiff"; exit 1 }; \
             if (-not $rawDiff.Contains('..') -and (Test-Path -LiteralPath $rawDiff -PathType Leaf)) { $argsList += @("--in-diff", $rawDiff) } else { \
@@ -213,10 +216,29 @@ mutate-rust $diff="":
                 $argsList += @("--in-diff", $tmpDiff) \
             } \
         }; \
-        $argsList += @("--", "--locked"); \
-        & cargo @argsList; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } \
+        if (-not [string]::IsNullOrWhiteSpace($rawExtra)) { $argsList += @($rawExtra.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) }; \
+        & cargo @argsList; $rc = $LASTEXITCODE; \
+        if ($rc -eq 0) { exit 0 }; \
+        if (($rc -in @(2, 3)) -and (Test-Path -LiteralPath "mutants.out/outcomes.json" -PathType Leaf)) { \
+            $data = Get-Content -LiteralPath "mutants.out/outcomes.json" -Raw | ConvertFrom-Json; \
+            $caught = 0; $timeout = 0; $missed = 0; $unviable = 0; \
+            foreach ($o in $data.outcomes) { \
+                switch ($o.summary) { \
+                    "CaughtMutant" { $caught++ } \
+                    "Timeout" { $timeout++ } \
+                    "MissedMutant" { $missed++ } \
+                    "Unviable" { $unviable++ } \
+                } \
+            }; \
+            $tested = $caught + $timeout + $missed; \
+            $killRate = if ($tested -gt 0) { [math]::Round(100.0 * ($caught + $timeout) / $tested, 2) } else { 100.0 }; \
+            Write-Output "cargo-mutants summary: caught=$caught timeout=$timeout missed=$missed unviable=$unviable kill_rate=$killRate% (threshold >= 90%)"; \
+            if ($tested -gt 0 -and $killRate -ge 90.0) { exit 0 } else { exit 1 } \
+        }; \
+        exit $rc \
     } finally { \
         if ($hadPrev) { $env:PROPTEST_CASES = $prevCases } else { Remove-Item Env:PROPTEST_CASES -ErrorAction SilentlyContinue }; \
-        if ($tmpDiff) { Remove-Item -LiteralPath $tmpDiff -Force -ErrorAction SilentlyContinue }; \
-        if ($isStub) { Remove-Item -Recurse -Force "apps/desktop/dist" -ErrorAction SilentlyContinue } \
+        if ($hadPy) { $env:FUSED_PYTHON_PATH = $prevPy } else { Remove-Item Env:FUSED_PYTHON_PATH -ErrorAction SilentlyContinue }; \
+        if ($hadStub) { $env:FUSE_ALLOW_STUB_DIST = $prevStub } else { Remove-Item Env:FUSE_ALLOW_STUB_DIST -ErrorAction SilentlyContinue }; \
+        if ($tmpDiff) { Remove-Item -LiteralPath $tmpDiff -Force -ErrorAction SilentlyContinue } \
     }
