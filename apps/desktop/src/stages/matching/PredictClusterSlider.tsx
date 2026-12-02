@@ -45,6 +45,7 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
   const [runningMode, setRunningMode] = useState<'full' | 'cluster' | null>(null);
   const isRunning = runningMode !== null;
   const [estimates, setEstimates] = useState({ pairs: 0, clusters: 0, singletons: 0, isScored: true });
+  const [preflightScored, setPreflightScored] = useState(false);
   const [preflightInfo, setPreflightInfo] = useState<PreflightFeasibilityInfo>(DEFAULT_PREFLIGHT);
   const [statsVer, setStatsVer] = useState(0);
   const runningRef = useRef(false);
@@ -85,6 +86,7 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
     setAutoThreshold(false);
     autoThresholdRef.current = false;
     setEstimates({ pairs: 0, clusters: 0, singletons: 0, isScored: true });
+    setPreflightScored(false);
     setPreflightInfo(DEFAULT_PREFLIGHT);
   }, [selectedProject]);
   useEffect(() => {
@@ -117,6 +119,7 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
           if (!isStale() && res) {
             const isScored = res.estimated_clusters != null || res.pairs_above_threshold != null;
             setEstimates({ pairs: res.estimated_pairs ?? 0, clusters: res.estimated_clusters ?? 0, singletons: res.estimated_singletons ?? 0, isScored });
+            setPreflightScored(isScored);
             setPreflightInfo({
               isFeasible: res.is_feasible !== false,
               warning: typeof res.warning === 'string' && res.warning.trim() ? res.warning.trim() : null,
@@ -125,7 +128,7 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
             });
           }
         })
-        .catch(() => { if (!isStale()) { setEstimates({ pairs: 0, clusters: 0, singletons: 0, isScored: true }); setPreflightInfo(DEFAULT_PREFLIGHT); } });
+        .catch(() => { if (!isStale()) { setEstimates({ pairs: 0, clusters: 0, singletons: 0, isScored: true }); setPreflightScored(false); setPreflightInfo(DEFAULT_PREFLIGHT); } });
     }, 200);
     return () => { clearTimeout(timer); ctrl.abort(); };
   }, [client, isActive, threshold, statsVer, selectedProject, activeModelVersion]);
@@ -201,8 +204,8 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
     thresholdRef.current = clean;
     setThreshold(clean); useUIStore.getState().updateProjectMetadata({ decisionThreshold: clean });
   };
-  const showRecluster = hasPredictions || estimates.isScored;
-  const belowPruneFloor = threshold < -4.0;
+  const showRecluster = hasPredictions || preflightScored;
+  const belowPruneFloor = !autoThreshold && threshold < -4.0;
   const reclusterBtn = (
     <Button
       size="xs"

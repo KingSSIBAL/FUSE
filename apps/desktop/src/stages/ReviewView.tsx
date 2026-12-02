@@ -40,6 +40,8 @@ export function ReviewView(): React.JSX.Element {
     (isFocusMode || currentTab === 'queue') &&
     !importOpen &&
     !s.isHoldout &&
+    !s.isBridgeMode &&
+    !s.hasPendingSubmissions &&
     Boolean(targetRoundId) &&
     !s.activeRoundData?.model_out_version &&
     !(s.retrain.isPending || s.retrain.isPolling || s.isRetrainJob) &&

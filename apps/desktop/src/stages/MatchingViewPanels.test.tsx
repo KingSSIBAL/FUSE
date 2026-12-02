@@ -897,20 +897,22 @@ describe('PredictClusterSlider Re-cluster Only action and -4.0 prune floor', () 
     vi.restoreAllMocks();
   });
 
-  it('hides Re-cluster Only when unscored, skips POST /api/v1/predict when clicked, updates auto threshold, and disables below -4.0', async () => {
+  it('hides Re-cluster Only when unscored or preflight fails, unlocks below -4.0 when Auto threshold is ON, and skips POST /api/v1/predict when clicked', async () => {
     const user = userEvent.setup();
     let predictPosts = 0;
     const clusterPayloads: Array<Record<string, unknown>> = [];
-    let isScored = false;
+    let preflightMode: 'unscored' | 'error' | 'scored' = 'unscored';
     const successSpy = vi.spyOn(showToast, 'success');
 
     server.use(
       http.post('*/api/v1/predict/preflight', () =>
-        HttpResponse.json(
-          isScored
-            ? { estimated_pairs: 12, estimated_clusters: 4, estimated_singletons: 2 }
-            : { estimated_pairs: 40, estimated_clusters: null, pairs_above_threshold: null },
-        ),
+        preflightMode === 'error'
+          ? HttpResponse.json({ detail: 'Preflight unavailable' }, { status: 500 })
+          : HttpResponse.json(
+              preflightMode === 'scored'
+                ? { estimated_pairs: 12, estimated_clusters: 4, estimated_singletons: 2 }
+                : { estimated_pairs: 40, estimated_clusters: null, pairs_above_threshold: null },
+            ),
       ),
       http.post('*/api/v1/predict', () => {
         predictPosts += 1;
@@ -927,11 +929,18 @@ describe('PredictClusterSlider Re-cluster Only action and -4.0 prune floor', () 
     );
 
     const first = renderWithProviders(<PredictClusterSlider />);
+    expect(screen.queryByTestId('recluster-only-btn')).toBeNull();
     await screen.findByText('40 pairs');
-    await waitFor(() => expect(screen.queryByTestId('recluster-only-btn')).toBeNull());
+    expect(screen.queryByTestId('recluster-only-btn')).toBeNull();
     first.unmount();
 
-    isScored = true;
+    preflightMode = 'error';
+    const second = renderWithProviders(<PredictClusterSlider />);
+    expect(screen.queryByTestId('recluster-only-btn')).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId('recluster-only-btn')).toBeNull());
+    second.unmount();
+
+    preflightMode = 'scored';
     useUIStore.getState().updateProjectMetadata({ hasPredictions: true });
     renderWithProviders(<PredictClusterSlider />);
     const reclusterBtn = (await screen.findByTestId('recluster-only-btn')) as HTMLButtonElement;
@@ -941,10 +950,16 @@ describe('PredictClusterSlider Re-cluster Only action and -4.0 prune floor', () 
     fireEvent.change(numInput, { target: { value: '-4.1' } });
     expect(reclusterBtn.disabled).toBe(true);
 
+    const autoSwitch = screen.getByLabelText('Auto threshold') as HTMLInputElement;
+    await user.click(autoSwitch);
+    expect(reclusterBtn.disabled).toBe(false);
+    await user.click(autoSwitch);
+    expect(reclusterBtn.disabled).toBe(true);
+
     fireEvent.change(numInput, { target: { value: '-4.0' } });
     expect(reclusterBtn.disabled).toBe(false);
 
-    await user.click(screen.getByLabelText('Auto threshold'));
+    await user.click(autoSwitch);
     await user.click(reclusterBtn);
 
     await waitFor(() => {

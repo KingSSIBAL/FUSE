@@ -1051,6 +1051,30 @@ describe('ReviewView oracle banner truthCol guard and R retrain shortcut', () =>
     expect(retrainCalls).toBe(0);
 
     act(() => { useUIStore.getState().closeModal(); });
+    act(() => {
+      useReviewStore.setState({
+        pendingSubmissions: {
+          'default:::1:::default:::2': {
+            round_id: 'r_hk_done',
+            uid_l: '1',
+            src_l: 'default',
+            uid_r: '2',
+            src_r: 'default',
+            clerical_match_score: 1.0,
+            decision: 'match',
+            reviewer: 'reviewer',
+            queue_source: 'uncertain',
+            timestamp: 1,
+            status: 'pending',
+            retryCount: 0,
+          },
+        },
+      });
+    });
+    fireEvent.keyDown(document.body, { key: 'r', bubbles: true });
+    expect(retrainCalls).toBe(0);
+
+    act(() => { useReviewStore.setState({ pendingSubmissions: {} }); });
     fireEvent.keyDown(document.body, { key: 'r', bubbles: true });
     await waitFor(() => expect(retrainCalls).toBe(1));
     view1.unmount();
@@ -1065,7 +1089,11 @@ describe('ReviewView oracle banner truthCol guard and R retrain shortcut', () =>
     fireEvent.keyDown(document.body, { key: 'r', bubbles: true });
     expect(retrainCalls).toBe(1);
 
-    act(() => { useReviewStore.setState({ labelledCount: 1 }); });
+    act(() => { useReviewStore.setState({ labelledCount: 1, queueSource: 'bridge' }); });
+    fireEvent.keyDown(document.body, { key: 'r', bubbles: true });
+    expect(retrainCalls).toBe(1);
+
+    act(() => { useReviewStore.setState({ queueSource: 'uncertain' }); });
     fireEvent.keyDown(document.body, { key: 'r', bubbles: true });
     await waitFor(() => expect(retrainCalls).toBe(2));
     view2.unmount();
