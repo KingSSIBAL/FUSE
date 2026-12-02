@@ -92,7 +92,7 @@ def _sync_activated_store(store: ProjectStore, target: ModelVersion) -> None:
             hv()
     if pdir is not None:
         cver = canonical_model_version_id(target.version)
-        vers = list(dict.fromkeys([cver, target.version, *([f"v{int(d)}", f"v{int(d):04d}"] if (d := cver.removeprefix("v")).isdigit() else [])]))
+        vers = list(dict.fromkeys([cver, target.version, *([f"v{int(d)}", f"v{int(d):04d}"] if (d := cver.removeprefix("v")).isascii() and d.isdigit() else [])]))
         bh = tbh if has_target_pdir else str(cfg.get("active_blocking_hash") or "")
         sdirs = [pdir / bh / "scored" / v for v in vers] if bh else [d for v in vers for d in pdir.glob(f"*/scored/{v}")]
         sfiles = next((vf for d in dict.fromkeys(sdirs) if d.is_dir() and (vf := [f for f in sorted(d.glob("*.parquet")) if su.is_valid_parquet(f)])), [])
@@ -122,7 +122,7 @@ def _resolve_initial_threshold(meta: Mapping[str, Any], label_count: int) -> flo
 
 def _insert_model_version(session: Session, stamped: dict[str, Any], meta: dict[str, Any]) -> ModelVersion:
     existing = session.scalars(select(ModelVersion.version)).all()
-    nums = [int(d) for v in existing if (d := "".join(c for c in v if c.isdigit()))]
+    nums = [int(d) for v in existing if (d := "".join(c for c in v if c.isascii() and c.isdigit()))]
     new_id, applied = f"v{(max(nums) if nums else 0) + 1}", bool(meta.get("applied", not existing))
     if applied:
         for m in session.scalars(select(ModelVersion)):
@@ -719,7 +719,7 @@ def _raise_empty_label_set(lsid: str) -> None:
 
 
 def _ver_num(ver: str) -> int:
-    digits = "".join(c for c in ver if c.isdigit())
+    digits = "".join(c for c in ver if c.isascii() and c.isdigit())
     return int(digits) if digits else 0
 
 
@@ -1345,7 +1345,7 @@ def run_retrain_round_job(ctx: JobContext) -> None:
 def _version_dir_candidates(version: str) -> list[str]:
     cver = canonical_model_version_id(version)
     digits = cver.removeprefix("v")
-    extra = [f"v{int(digits)}", f"v{int(digits):04d}"] if digits.isdigit() else []
+    extra = [f"v{int(digits)}", f"v{int(digits):04d}"] if digits.isascii() and digits.isdigit() else []
     return list(dict.fromkeys([cver, version, *extra]))
 
 

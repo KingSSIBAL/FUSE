@@ -40,7 +40,6 @@ from fused_engine.sqlutil import (
     resolve_source_column_mapping,
     sql_str,
 )
-from fused_engine.sqlutil import replace_atomic as replace_atomic
 from fused_engine.storage.database import CURRENT_SCHEMA_VERSION, backup_sqlite, create_session_factory, create_sqlite_engine, run_migrations, with_db_retry
 from fused_engine.storage.models import AuditLog, Meta, ModelVersion, _utc_now, canonical_model_version_id
 
@@ -333,7 +332,7 @@ def register_phonetic_udfs(con: duckdb.DuckDBPyConnection) -> None:
 
 def _ver_key(path: Path) -> tuple[int, int, str]:
     s = path.stem if path.suffix == ".parquet" else path.name
-    v = s[1:] if s.startswith("v") and s[1:].isdigit() else (s.rsplit("_v", 1)[1] if "_v" in s and s.rsplit("_v", 1)[1].isdigit() else "")
+    v = s[1:] if s.startswith("v") and s[1:].isascii() and s[1:].isdigit() else (r if "_v" in s and (r := s.rsplit("_v", 1)[1]).isascii() and r.isdigit() else "")
     return (1, int(v), s) if v else (0, 0, s)
 
 
@@ -367,7 +366,7 @@ def _active_ver(cfg: dict[str, Any]) -> str:
 
 
 def _bind_ver(by_ver: dict[str, str], prefix: str, d: str, sql: str) -> None:
-    if d.isdigit():
+    if d.isascii() and d.isdigit():
         by_ver.setdefault(f"{prefix}v{int(d)}", sql)
         by_ver.setdefault(f"{prefix}v{int(d):04d}", sql)
 
@@ -412,7 +411,7 @@ def _hydrate_pairs(tc: duckdb.DuckDBPyConnection, pdir: Path, cfg: dict[str, Any
             with suppress(Exception):
                 _mount_view(tc, f"scored_{vd.name}", sql, mounted)
                 by_ver[vd.name] = by_ver[canonical_model_version_id(vd.name)] = last_ss = sql
-                if (d := vd.name.removeprefix("v")).isdigit():
+                if (d := vd.name.removeprefix("v")).isascii() and d.isdigit():
                     has_v = True
                     _bind_ver(by_ver, "", d, sql)
     chosen = by_ver.get(av) if av else None
@@ -487,16 +486,6 @@ def write_parquet_atomic(store: Any, query_sql: str, target_path: Path | str, *,
         return rows
 
 
-def atomic_write_yaml(yaml_path: Path, config: dict[str, Any]) -> None:
-    tmp = yaml_path.with_suffix(f".yaml.{uuid.uuid4().hex[:8]}.tmp")
-    try:
-        with tmp.open("w", encoding="utf-8") as f:
-            yaml.safe_dump(config, f, sort_keys=False)
-        replace_atomic(tmp, yaml_path)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
 def _new_meta(cfg: dict[str, Any]) -> Meta:
     return Meta(id=1, schema_version=CURRENT_SCHEMA_VERSION, fused_version="0.1.0", draft_config_json=cfg, stage_state_json=default_stage_state(), table_counts_json={})
 
@@ -513,7 +502,7 @@ def _read_yaml_dict(yaml_path: Path) -> dict[str, Any] | None:
 def _read_sqlite_config_ro(sqlite_path: Path) -> dict[str, Any] | None:
     if not sqlite_path.is_file():
         return None
-    with suppress(Exception), closing(sqlite3.connect(f"file:{sqlite_path.as_posix()}?mode=ro", uri=True, timeout=1.0)) as con:
+    with suppress(Exception), closing(sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as con:
         if row := con.execute("SELECT draft_config_json FROM meta WHERE id = 1").fetchone():
             raw = row[0]
             parsed = raw if isinstance(raw, dict) else (json.loads(raw) if isinstance(raw, str) and raw.strip() else None)
@@ -566,13 +555,13 @@ def _seed_or_load_meta(store: Any, project_name: str) -> dict[str, Any]:
             _ensure_calibration(store, cfg)
             s.add(_new_meta(cfg))
             s.add(AuditLog(actor="system", action="project_created", target=project_name))
-            store._config_cache = copy.deepcopy(cfg)
-            return cfg
-        cfg, dirty = _load_existing_meta(store, meta)
-        if dirty:
-            s.add(meta)
+        else:
+            cfg, dirty = _load_existing_meta(store, meta)
+            if dirty:
+                s.add(meta)
+    with store._lock:
         store._config_cache = copy.deepcopy(cfg)
-        return cfg
+    return cfg
 
 
 @with_db_retry()
@@ -731,10 +720,6 @@ class ProjectStore:
                 try:
                     self.apply_governor_limits(con)
                     load_bundled_extensions(con)
-                    try:
-                        register_phonetic_udfs(con)
-                    except Exception as exc:
-                        logger.warning("Failed to register phonetic UDFs: %s", exc)
                     with suppress(Exception):
                         register_sql_macros(con)
                 except Exception:

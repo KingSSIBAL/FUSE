@@ -863,7 +863,7 @@ def test_num_chunks_fallback_mem_clamps_and_predict_progress_etas(tmp_path: Path
             mp.setattr(pred_mod, "estimate_predict_resources", _est_for_pairs(10_000_001))
             assert pred_mod._resolve_num_chunks(con, ctx, {"sample_fraction": 0.5}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only") == 2
 
-        # run_predict_job checks default pool_size=200_000, chunk_size=1, progress_range=(100,500)/(500,900), and exact ETA tuples
+        # run_predict_job checks default pool_size=200_000, chunk_size=1, stage progress (100..500 / 500..900), and exact ETA tuples
         prog: list[tuple[int, int, int | None]] = []
         orig_rep = ctx.report_progress
 
@@ -916,24 +916,24 @@ def test_pool_fast_path_hash_sync_and_three_source_predict_ranges(tmp_path: Path
             )
             s.commit()
 
-        # Spy progress_range and chunk_size=0 clamp to 1 on 3-source run_predict_job
-        ranges: list[Any] = []
+        # Spy chunk_size=0 clamp to 1 on 3-source run_predict_job
+        calls_seen: list[Any] = []
         orig_blk = pred_mod.block_pairs_chunked
         orig_scr = pred_mod.score_pairs_chunked
 
         def _spy_blk(*a: Any, **kw: Any) -> list[Path]:
-            ranges.append(("b", kw.get("progress_range"), kw.get("chunk_size")))
+            calls_seen.append(("b", kw.get("chunk_size")))
             return orig_blk(*a, **kw)
 
         def _spy_scr(*a: Any, **kw: Any) -> list[Path]:
-            ranges.append(("s", kw.get("progress_range")))
+            calls_seen.append(("s", len(kw.get("blocked_files") or ())))
             return orig_scr(*a, **kw)
 
         with monkeypatch.context() as mp:
             mp.setattr(pred_mod, "block_pairs_chunked", _spy_blk)
             mp.setattr(pred_mod, "score_pairs_chunked", _spy_scr)
             pred_mod.run_predict_job(JobContext("j_3s", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "chunk_size": 0, "threshold": -15.0}, st, threading.Event()))
-        assert ranges == [("b", (100, 500), 1), ("s", (500, 900))]
+        assert calls_seen == [("b", 1), ("s", 3)]
         bhash = pred_mod.compute_blocking_hash(con, {"a": "norm_a", "b": "norm_b", "c": "norm_c"}, rl)
         assert len(list((st.project_dir / "pairs" / bhash / "blocked").glob("blocked_slice_1_part_*.parquet"))) == 3
 

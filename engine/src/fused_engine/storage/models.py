@@ -17,7 +17,7 @@ def _uuid7_str() -> str:
 
 
 def canonical_model_version_id(version: str) -> str:
-    return f"v{version}" if version.isdigit() else version
+    return f"v{version}" if version.isascii() and version.isdigit() else version
 
 
 class UTCDateTime(TypeDecorator[datetime]):
