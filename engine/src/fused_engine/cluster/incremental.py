@@ -2526,6 +2526,8 @@ def match_incremental_subgraph(
     rescored_prior_cids = set(rescored_prior_cl.values())
     rescored_cmp_uids = {_uid_cmp_key(q_u, is_ms=is_ms, src_canon_map=src_canon_map) for q_u, _ in rescored_uids}
     existing_cl = _fetch_existing_clusters_for_targets(con, clusters_table, recs, edges_by_uid, is_ms=is_ms, source_canon_map=src_canon_map, uid_cols=uid_cols, source_uid_map=src_uid_map, pending_bridge_uids=pending_bridge_uids)
+    if rescored_cmp_uids:
+        existing_cl = {k: v for k, v in existing_cl.items() if _uid_cmp_key(k, is_ms=is_ms, src_canon_map=src_canon_map) not in rescored_cmp_uids}
     assigned, bridges, touched_cids, sg_records = _partition_incremental_records(
         recs,
         edges_by_uid,

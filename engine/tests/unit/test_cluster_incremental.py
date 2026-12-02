@@ -925,6 +925,20 @@ def test_force_rescore_rebuilds_cut_vertex_triangle_and_star_fallback(tmp_path: 
             incremental.match_incremental_subgraph(con, st, [{"unique_id": "u1", "candidate_links": []}], clusters_table="clusters", threshold_weight=0.0, persist=True, force_rescore=True)
             fb_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
             assert _partition_sets(fb_map) == {frozenset({"u1"}), frozenset({"u2", "u3"})}
+
+            # Rescoring u1 -> [v1] (dropping u1-u2) and u3 -> [u1] must not use stale existing_cl[u1]=c1 to create false bridges merging u2
+            sqlutil.drop_rel(con, "clusters")
+            sqlutil.drop_rel(con, "scored_pairs")
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c1', 'u1'), ('c1', 'u2'), ('c2', 'v1'), ('c3', 'u3'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('u1', 'u2', 5.0);"
+            )
+            res_move = incremental.match_incremental_subgraph(con, st, [_lnk("u1", ("v1", 5.0)), _lnk("u3", ("u1", 5.0))], clusters_table="clusters", threshold_weight=0.0, persist=True, force_rescore=True)
+            assert res_move["bridges_queued"] == []
+            move_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert _partition_sets(move_map) == {frozenset({"u2"}), frozenset({"u1", "u3", "v1"})}
         finally:
             con.close()
 
@@ -1161,6 +1175,23 @@ def test_hypothesis_sbl_single_source_mutual_best_oracle(n_nodes: int, raw_edges
         con.close()
 
 
+def _assert_sbl_multisource_invariants(rows: list[tuple[str, str, str]], edges: list[tuple[tuple[str, str], tuple[str, str], float]], *, n_nodes: int, n_sources: int, ties_method: str) -> None:
+    assert len(rows) == n_nodes
+    by_cid: dict[str, list[tuple[str, str]]] = {}
+    for s, u, c in rows:
+        by_cid.setdefault(c, []).append((s.lower(), u))
+    for members in by_cid.values():
+        assert len({s for s, _ in members}) == len(members)
+    cross_edges = {((u[0].lower(), u[1]), (v[0].lower(), v[1])) for u, v, _ in edges if u[0].lower() != v[0].lower()}
+    cross_undir = cross_edges | {(v, u) for u, v in cross_edges}
+    for members in by_cid.values():
+        if len(members) > 1:
+            assert all(any((m, o) in cross_undir for o in members if o != m) for m in members)
+    if n_sources == 2 and ties_method == "lowest_id":
+        singletons = {members[0] for members in by_cid.values() if len(members) == 1}
+        assert not any(u in singletons and v in singletons for u, v in cross_edges)
+
+
 @hyp_settings(max_examples=30, deadline=None)
 @given(
     n_sources=st.integers(min_value=2, max_value=3),
@@ -1181,16 +1212,6 @@ def test_hypothesis_sbl_multisource_invariants(n_sources: int, per_src: int, raw
             con.executemany("INSERT INTO ms_e VALUES (?, ?, ?, ?, ?)", [(u[0], u[1], v[0], v[1], w) for u, v, w in edges])
         splink_cluster.cluster_single_best_links_standalone(con, "ms_n", "ms_e", "ms_out", ties_method=ties_method)
         rows = [(str(s), str(u), str(c)) for s, u, c in con.execute("SELECT source_dataset, unique_id, cluster_id FROM ms_out").fetchall()]
-        assert len(rows) == len(nodes)
-        by_cid: dict[str, list[tuple[str, str]]] = {}
-        for s, u, c in rows:
-            by_cid.setdefault(c, []).append((s.lower(), u))
-        for members in by_cid.values():
-            assert len({s for s, _ in members}) == len(members)
-        cross_edges = {((u[0].lower(), u[1]), (v[0].lower(), v[1])) for u, v, _ in edges if u[0].lower() != v[0].lower()}
-        cross_undir = cross_edges | {(v, u) for u, v in cross_edges}
-        for members in by_cid.values():
-            if len(members) > 1:
-                assert all(any((m, o) in cross_undir for o in members if o != m) for m in members)
+        _assert_sbl_multisource_invariants(rows, edges, n_nodes=len(nodes), n_sources=n_sources, ties_method=ties_method)
     finally:
         con.close()
