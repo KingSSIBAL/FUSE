@@ -538,7 +538,7 @@ def _snapshot_level_priors(nn_list: Sequence[Sequence[Any]], kind: Literal["m", 
         comp_priors: list[float | None] = []
         for lv in nn:
             dict_p = (getattr(lv, "_comparison_level_dict", None) or {}).get(p_key)
-            trained_p = list(getattr(lv, tr_attr, ()))
+            trained_p = list(getattr(lv, tr_attr, None) or ())
             saved.append((lv, getattr(lv, raw_attr, None), dict_p, trained_p))
             comp_priors.append(_c.safe_level_probabilities(lv, raw=False)[p_idx])
         priors.append(comp_priors)
@@ -649,8 +649,10 @@ def compute_kish_neff(weights: Sequence[float]) -> float:
     valid = [float(w) for w in weights if _is_finite_num(w) and float(w) > 0.0]
     if not valid:
         return 0.0
-    s1 = sum(valid)
-    s2 = sum(w * w for w in valid)
+    m = max(valid)
+    scaled = [w / m for w in valid]
+    s1 = sum(scaled)
+    s2 = sum(x * x for x in scaled)
     return (s1 * s1) / s2 if s2 > 0.0 else 0.0
 
 
@@ -753,6 +755,48 @@ def _collect_negative_comp_obs(rows: Sequence[tuple[Any, ...]], comp_names: Sequ
     return obs
 
 
+def _column_base_name(cn: exp.Column, *, strip_lr: bool) -> str:
+    db, tn, nm = cn.db.strip().lower(), cn.table.strip().lower(), cn.name.strip().lower()
+    if not strip_lr:
+        return tn if db in ("l", "r") and tn else nm
+    if tn.endswith(("_l", "_r")):
+        return tn[:-2].strip()
+    return nm[:-2] if nm.endswith(("_l", "_r")) else nm
+
+
+def _sql_referenced_cols(sql: str, *, strip_lr: bool) -> set[str]:
+    cols: set[str] = set()
+    with contextlib.suppress(Exception):
+        for cn in sqlglot.parse_one(sql, read="duckdb").find_all(exp.Column):
+            if col := _column_base_name(cn, strip_lr=strip_lr):
+                cols.add(col)
+    return cols
+
+
+def _blocking_rule_columns(linker: Linker) -> set[str]:
+    rules = getattr(getattr(linker, "_settings_obj", None), "_blocking_rules_to_generate_predictions", None) or ()
+    cols: set[str] = set()
+    for br in rules:
+        sql = br.get("blocking_rule") if isinstance(br, Mapping) else (br if isinstance(br, str) else getattr(br, "blocking_rule_sql", None) or getattr(br, "sql_condition", None))
+        if isinstance(sql, str) and sql.strip():
+            cols |= _sql_referenced_cols(sql, strip_lr=False)
+        arr = br.get("arrays_to_explode") if isinstance(br, Mapping) else (getattr(br, "arrays_to_explode", None) or getattr(br, "array_columns_to_explode", None))
+        if isinstance(arr, (list, tuple)):
+            cols.update(str(c).strip().lower() for c in arr if str(c).strip())
+    return cols
+
+
+def _comparison_columns(comp: Any) -> set[str]:
+    cols: set[str] = set()
+    for lv in getattr(comp, "comparison_levels", ()) or ():
+        sql = getattr(lv, "sql_condition", None)
+        if isinstance(sql, str) and sql.strip() and sql.strip().upper() != "ELSE":
+            cols |= _sql_referenced_cols(sql, strip_lr=True)
+    if not cols and (cn := str(getattr(comp, "output_column_name", None) or "").strip().lower()):
+        cols.add(cn)
+    return cols
+
+
 def _shrink_comparison_u(comp: Any, nn: Sequence[Any], pr: Sequence[float | None], obs: Sequence[tuple[int, float]], *, alpha_0_u: float, min_n_eff: float) -> tuple[float, bool]:
     cname = str(getattr(comp, "output_column_name", None) or "")
     _, unfixed_lvs, sum_fixed = _validate_fixed_levels(nn, cname, "u")
@@ -762,13 +806,13 @@ def _shrink_comparison_u(comp: Any, nn: Sequence[Any], pr: Sequence[float | None
     cvv_to_idx = {int(getattr(lv, "comparison_vector_value", -1)): i for i, (lv, _) in enumerate(unfixed)}
     unfixed_obs = [(cvv_to_idx[g], w) for g, w in obs if g in cvv_to_idx]
     n_eff = compute_kish_neff([w for _, w in unfixed_obs])
-    if n_eff < min_n_eff:
+    if not _is_finite_num(n_eff) or n_eff < min_n_eff:
         return n_eff, False
     w_counts = [0.0] * len(unfixed)
     for idx, w in unfixed_obs:
         w_counts[idx] += w
     w_total = sum(w_counts)
-    if w_total <= 0.0:
+    if not _is_finite_num(w_total) or w_total <= 0.0:
         return n_eff, False
     raw_priors = [float(pv) if pv is not None and _is_finite_num(pv) and pv > 0.0 else (1.0 / len(unfixed)) for _, pv in unfixed]
     pr_sum = sum(raw_priors)
@@ -782,10 +826,42 @@ def _shrink_comparison_u(comp: Any, nn: Sequence[Any], pr: Sequence[float | None
     return n_eff, True
 
 
+def _apply_u_shrinkage_to_comps(
+    comp_names: Sequence[str],
+    comps: Sequence[Any],
+    nn_list: Sequence[Sequence[Any]],
+    priors: Sequence[Sequence[float | None]],
+    obs_map: Mapping[str, Sequence[tuple[int, float]]],
+    blocked_cols: set[str],
+    *,
+    alpha_0_u: float,
+    min_n_eff: float,
+) -> tuple[dict[str, dict[str, float | bool]], bool]:
+    summary: dict[str, dict[str, float | bool]] = {}
+    any_updated = False
+    for cname, comp, nn, pr in zip(comp_names, comps, nn_list, priors, strict=True):
+        c_obs = obs_map[cname]
+        if blocked_cols and (_comparison_columns(comp) & blocked_cols):
+            summary[cname] = {"n_eff": 0.0, "updated": False, "raw_count": float(len(c_obs)), "skipped_blocked": True}
+            continue
+        n_eff, updated = _shrink_comparison_u(comp, nn, pr, c_obs, alpha_0_u=alpha_0_u, min_n_eff=min_n_eff)
+        summary[cname] = {"n_eff": n_eff, "updated": updated, "raw_count": float(len(c_obs))}
+        any_updated = any_updated or updated
+    return summary, any_updated
+
+
 def estimate_u_from_pairwise_labels(
-    linker: Linker, labels_table_name: str | None = None, *, alpha_0_u: float = DEFAULT_U_ALPHA_0, min_n_eff: float = DEFAULT_U_MIN_NEFF, w_min: float = IPW_WEIGHT_MIN, w_max: float = IPW_WEIGHT_MAX, **kw: Any
+    linker: Linker,
+    labels_table_name: str | None = None,
+    *,
+    alpha_0_u: float = DEFAULT_U_ALPHA_0,
+    min_n_eff: float = DEFAULT_U_MIN_NEFF,
+    w_min: float = IPW_WEIGHT_MIN,
+    w_max: float = IPW_WEIGHT_MAX,
+    allow_blocked_comparisons: bool = False,
+    **kw: Any,
 ) -> dict[str, dict[str, float | bool]]:
-    """Update u-probabilities from 0.0 labels via IPW-weighted Dirichlet shrinkage gated by Kish n_eff."""
+    """Update non-blocked u-probabilities from 0.0 labels via IPW-weighted Dirichlet shrinkage gated by Kish n_eff."""
     a0, gate, lo_w, hi_w = _validate_u_learning_params(alpha_0_u, min_n_eff, w_min, w_max)
     tbl = labels_table_name or kw.get("labels_table")
     before = _c.splink_table_names(linker)
@@ -803,14 +879,10 @@ def estimate_u_from_pairwise_labels(
         try:
             sdf = _run_unfloored_labels_pipeline(linker, neg_tbl)
             rows = con.execute(_build_negative_obs_sql(con, sdf.physical_name, neg_tbl, uid_col, src_col, comps)).fetchall()
+            has_calibrated_prop = bool(rows) and all(r[2] is not None and _is_finite_num(r[2]) and float(r[2]) > 0.0 for r in rows)
+            blocked_cols = set() if (allow_blocked_comparisons or has_calibrated_prop) else _blocking_rule_columns(linker)
             obs_map = _collect_negative_comp_obs(rows, comp_names, w_min=lo_w, w_max=hi_w)
-            summary: dict[str, dict[str, float | bool]] = {}
-            any_updated = False
-            for cname, comp, nn, pr in zip(comp_names, comps, nn_list, priors, strict=True):
-                c_obs = obs_map[cname]
-                n_eff, updated = _shrink_comparison_u(comp, nn, pr, c_obs, alpha_0_u=a0, min_n_eff=gate)
-                summary[cname] = {"n_eff": n_eff, "updated": updated, "raw_count": float(len(c_obs))}
-                any_updated = any_updated or updated
+            summary, any_updated = _apply_u_shrinkage_to_comps(comp_names, comps, nn_list, priors, obs_map, blocked_cols, alpha_0_u=a0, min_n_eff=gate)
             if any_updated:
                 clamp_linker_probabilities(linker)
             return summary
@@ -1472,6 +1544,38 @@ def evaluate_holdout_with_linker(
         join_sql = _build_holdout_band_join_sql(con, sdf.physical_name, tmp_tbl, uid_col, cutpoints)
         recs = compute_horvitz_thompson_truth_space_from_scored(con, join_sql, band_populations, match_weight_round_to_nearest=match_weight_round_to_nearest)
         return recs, extract_truth_space_metrics_at_threshold(recs, threshold_weight=threshold_weight)
+    finally:
+        _c.drop_sdfs(sdf)
+        drop_rel(con, tmp_tbl)
+        _c.drop_created_tables(con, linker, before)
+
+
+def evaluate_labeled_calibration(linker: Linker, labels_table_name: str) -> dict[str, float] | None:
+    """Compute labeled Brier score, PR-AUC, and max-F1 over decided pairs with both classes present."""
+    before = _c.splink_table_names(linker)
+    con, tmp_tbl, _uid_col, decided = _prepare_eval_labels_temp(linker, labels_table_name)
+    sdf: _c.SplinkDataFrame | None = None
+    try:
+        if decided == 0:
+            return None
+        sdf = _run_unfloored_labels_pipeline(linker, tmp_tbl)
+        pe = escape_identifier(sdf.physical_name)
+        agg_sql = (
+            f"SELECT "
+            f"COUNT(*) FILTER (WHERE TRY_CAST(clerical_match_score AS DOUBLE) >= 0.5), "
+            f"COUNT(*) FILTER (WHERE TRY_CAST(clerical_match_score AS DOUBLE) < 0.5), "
+            f"AVG(POWER(CAST(match_probability AS DOUBLE) - CASE WHEN TRY_CAST(clerical_match_score AS DOUBLE) >= 0.5 THEN 1.0 ELSE 0.0 END, 2)) "
+            f"FROM {pe} WHERE clerical_match_score IS NOT NULL AND match_probability IS NOT NULL"
+        )
+        row = con.execute(agg_sql).fetchone()
+        if not row or int(row[0] or 0) == 0 or int(row[1] or 0) == 0 or not _is_finite_num(row[2]):
+            return None
+        ts_sql = (
+            f"SELECT CAST(clerical_match_score AS DOUBLE) AS clerical_match_score, TRUE AS found_by_blocking_rules, CAST(match_weight AS DOUBLE) AS match_weight FROM {pe} WHERE clerical_match_score IS NOT NULL AND match_weight IS NOT NULL"
+        )
+        recs = compute_splink_truth_space_from_scored(con, ts_sql, match_weight_round_to_nearest=0.1)
+        metrics = extract_truth_space_metrics_at_threshold(recs, threshold_weight=None)
+        return {"brier": float(row[2]), "pr_auc": float(metrics["pr_auc"]), "max_f1": float(metrics["max_f1"])}
     finally:
         _c.drop_sdfs(sdf)
         drop_rel(con, tmp_tbl)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import tempfile
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
@@ -969,3 +970,124 @@ def test_estimate_u_from_pairwise_labels_ipw_bias_correction_fixed_u_and_rollbac
     assert [float(lv.u_probability or 0.0) for lv in sn_lvs] == pytest.approx([0.1, 0.9])
     assert err_u == pytest.approx([0.2, 0.8])
     assert leaked == []
+
+
+def test_kish_neff_extreme_scale_stability_and_nan_gate_safety(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify compute_kish_neff resists overflow/underflow at 1e±200..1e±308 and _shrink_comparison_u rejects NaN n_eff."""
+    # Act & Assert: scale stability
+    assert training.compute_kish_neff([1e-200, 1e-200]) == pytest.approx(2.0)
+    assert training.compute_kish_neff([1e200, 1e200]) == pytest.approx(2.0)
+    assert training.compute_kish_neff([1e-308, 1e-308]) == pytest.approx(2.0)
+    assert training.compute_kish_neff([1e308, 1e308]) == pytest.approx(2.0)
+    assert training.compute_kish_neff([1e308, 1e-308]) == pytest.approx(1.0)
+
+    # Arrange: NaN n_eff must NOT bypass the min_n_eff gate
+    lv0 = MagicMock(_fix_u_probability=False, comparison_vector_value=1, is_null_level=False, _comparison_level_dict={}, _u_probability=0.2)
+    lv1 = MagicMock(_fix_u_probability=False, comparison_vector_value=0, is_null_level=False, _comparison_level_dict={}, _u_probability=0.8)
+    comp = MagicMock(output_column_name="fn")
+    monkeypatch.setattr(training, "compute_kish_neff", lambda _w: float("nan"))
+
+    # Act
+    n_eff, updated = training._shrink_comparison_u(comp, [lv0, lv1], [0.2, 0.8], [(1, 1.0)] * 25, alpha_0_u=50.0, min_n_eff=20.0)
+
+    # Assert
+    assert math.isnan(n_eff)
+    assert updated is False
+    assert lv0._u_probability == pytest.approx(0.2)
+    assert lv1._u_probability == pytest.approx(0.8)
+
+
+def test_estimate_u_blocking_column_exclusion_and_propensity_override(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify estimate_u_from_pairwise_labels skips comparisons referencing blocking columns unless calibrated propensity or allow_blocked_comparisons=True is supplied."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    _seed_u_learning_records(con)
+    con.execute(
+        "CREATE TABLE lbl_blk_no_prop (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE, queue_source VARCHAR); "
+        "CREATE TABLE lbl_blk_full_prop (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE, sampling_propensity DOUBLE); "
+        "CREATE TABLE lbl_blk_partial_prop (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE, sampling_propensity DOUBLE);"
+    )
+    # 25 pairs agreeing on fn and disagreeing on sn (1..25 paired with 27) -> uniform weight (n_eff=25); fn u would explode if not excluded
+    base_pairs = [(i, 27) for i in range(1, 26)]
+    con.executemany("INSERT INTO lbl_blk_no_prop VALUES (?, ?, 0.0, 'random')", base_pairs)
+    con.executemany("INSERT INTO lbl_blk_full_prop VALUES (?, ?, 0.0, 0.5)", base_pairs)
+    con.executemany("INSERT INTO lbl_blk_partial_prop VALUES (?, ?, 0.0, ?)", [(a, b, 0.5 if idx > 0 else None) for idx, (a, b) in enumerate(base_pairs)])
+
+    def _blocked_linker() -> Any:
+        cfg = {
+            "link_type": "dedupe_only",
+            "probability_two_random_records_match": 0.05,
+            "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"'],
+            "comparisons": [
+                {
+                    "output_column_name": "fn",
+                    "comparison_levels": [
+                        {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+                        {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.9, "u_probability": 0.2},
+                        {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.8},
+                    ],
+                },
+                {
+                    "output_column_name": "sn",
+                    "comparison_levels": [
+                        {"sql_condition": '"sn_l" IS NULL OR "sn_r" IS NULL', "is_null_level": True},
+                        {"sql_condition": '"sn_l" = "sn_r"', "m_probability": 0.9, "u_probability": 0.1},
+                        {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+                    ],
+                },
+            ],
+        }
+        return predict.create_splink_linker(con, "df_u_ipw", cfg, validate_settings=False)
+
+    # Act: default skips blocked fn, updates unblocked sn; partial propensity also skips fn
+    lnk_def = _blocked_linker()
+    s_def = training.estimate_u_from_pairwise_labels(lnk_def, "lbl_blk_no_prop", alpha_0_u=50.0, min_n_eff=20.0)
+    fn_def = [float(lv.u_probability or 0.0) for lv in lnk_def._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
+
+    lnk_part = _blocked_linker()
+    s_part = training.estimate_u_from_pairwise_labels(lnk_part, "lbl_blk_partial_prop", alpha_0_u=50.0, min_n_eff=20.0)
+
+    # Act: explicit calibrated propensity OR allow_blocked_comparisons=True allows fn update
+    lnk_prop = _blocked_linker()
+    s_prop = training.estimate_u_from_pairwise_labels(lnk_prop, "lbl_blk_full_prop", alpha_0_u=50.0, min_n_eff=20.0)
+    lnk_allow = _blocked_linker()
+    s_allow = training.estimate_u_from_pairwise_labels(lnk_allow, "lbl_blk_no_prop", alpha_0_u=50.0, min_n_eff=20.0, allow_blocked_comparisons=True)
+
+    # Assert
+    assert s_def["fn"]["updated"] is False
+    assert s_def["fn"].get("skipped_blocked") is True
+    assert s_def["sn"]["updated"] is True
+    assert fn_def == pytest.approx([0.2, 0.8])
+    assert s_part["fn"]["updated"] is False
+    assert s_part["fn"].get("skipped_blocked") is True
+    assert s_prop["fn"]["updated"] is True
+    assert s_allow["fn"]["updated"] is True
+
+
+def test_evaluate_labeled_calibration_metrics_and_single_class_none(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify evaluate_labeled_calibration computes finite Brier/PR-AUC/max-F1 on two-class labels and returns None on empty/one-class sets."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    _seed_u_learning_records(con)
+    con.execute(
+        "CREATE TABLE lbl_cal_both (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); "
+        "INSERT INTO lbl_cal_both VALUES (1, 2, 1.0), (2, 4, 1.0), (31, 32, 0.0), (33, 34, 0.0); "
+        "CREATE TABLE lbl_cal_neg_only (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); "
+        "INSERT INTO lbl_cal_neg_only VALUES (31, 32, 0.0), (33, 34, 0.0); "
+        "CREATE TABLE lbl_cal_empty (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); "
+        "INSERT INTO lbl_cal_empty VALUES (1, 2, NULL);"
+    )
+    lnk = _make_u_linker(con)
+
+    # Act
+    both = training.evaluate_labeled_calibration(lnk, "lbl_cal_both")
+    neg_only = training.evaluate_labeled_calibration(lnk, "lbl_cal_neg_only")
+    empty = training.evaluate_labeled_calibration(lnk, "lbl_cal_empty")
+
+    # Assert
+    assert both is not None
+    assert 0.0 <= both["brier"] <= 1.0
+    assert 0.0 <= both["pr_auc"] <= 1.0
+    assert 0.0 <= both["max_f1"] <= 1.0
+    assert neg_only is None
+    assert empty is None

@@ -33,8 +33,6 @@ ALLOWED_SPDX_LICENSES: frozenset[str] = frozenset(
         "BSD-3-Clause",
         "BSL-1.0",
         "CC0-1.0",
-        "GPL-2.0",
-        "GPL-2.0-only",
         "GPL-2.0-or-later",
         "GPL-3.0",
         "GPL-3.0-only",

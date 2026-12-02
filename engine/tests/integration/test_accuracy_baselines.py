@@ -212,6 +212,66 @@ def test_fake_1000_calibration_clamping_and_positive_only_label_invariants(tmp_p
         assert brier_v2 <= brier_v1 + 1e-3
 
 
+def _exact_u_map(settings_json: dict[str, Any]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for comp in settings_json.get("comparisons", []):
+        lvs = [lv for lv in comp.get("comparison_levels", []) if not lv.get("is_null_level")]
+        if lvs:
+            out[str(comp["output_column_name"])] = float(lvs[0]["u_probability"])
+    return out
+
+
+def _run_fake_1000_n_label_retrain(proj_dir: Path, *, n_labels: int, blocking_override: list[dict[str, str]] | None = None) -> tuple[float, float, dict[str, float], dict[str, float]]:
+    with ProjectStore.open_project(proj_dir) as store:
+        load_res = load_project_dataset("fake_1000", store=store)
+        src_name = load_res.sources[0]
+        if blocking_override is not None:
+            store.write_config({**store.read_config(), "blocking": blocking_override})
+        run_training_job(_make_job_ctx(store, "u_em", {"kind": "em", "seed": 42, "max_pairs": 50_000}))
+        run_predict_job(_make_job_ctx(store, "u_p1", {"mode": "full", "score_floor": -10.0, "seed": 42}))
+        con = store.get_duckdb_cursor()
+        v1_files = sorted(store.project_dir.glob("pairs/*/scored/v1/*.parquet"))
+        brier_v1, _ = _compute_brier_and_f1(con, v1_files, src_name, "u_v1")
+        with store.get_sqlite_session() as sess:
+            v1 = sess.scalar(sa_select(ModelVersion).where(ModelVersion.version == "v1"))
+            assert v1 is not None
+            u_v1 = _exact_u_map(v1.settings_json)
+
+        ls = create_label_set(LabelSetCreateRequest(name=f"Sim{n_labels}", kind="simulation"), store=store)
+        rows = con.execute(f"SELECT CAST(unique_id_l AS VARCHAR), CAST(unique_id_r AS VARCHAR) FROM read_parquet([{', '.join(sql_str(p) for p in v1_files)}]) ORDER BY hash(unique_id_l, unique_id_r) LIMIT {n_labels}").fetchall()
+        round_id = str(uuid.uuid4())
+        with store.get_sqlite_session() as sess:
+            sess.add(ReviewRound(id=round_id, label_set_id=ls.id, model_in_version="v1", record_ids_json=[f"{r[0]}:{r[1]}" for r in rows], started_at=datetime.now(UTC)))
+            sess.commit()
+        assert auto_label_round(round_id, store=store).status == "ready_to_retrain"
+        run_retrain_round_job(_make_job_ctx(store, "u_rt", {"round_id": round_id, "label_set_id": ls.id, "kind": "retrain_round", "seed": 42}))
+        with store.get_sqlite_session() as sess:
+            v2 = sess.scalar(sa_select(ModelVersion).where(ModelVersion.version == "v2"))
+            assert v2 is not None
+            _assert_settings_clamped(v2.settings_json)
+            u_v2 = _exact_u_map(v2.settings_json)
+        run_predict_job(_make_job_ctx(store, "u_p2", {"mode": "full", "model_version": "v2", "score_floor": -10.0, "seed": 42}))
+        v2_files = sorted(store.project_dir.glob("pairs/*/scored/v2/*.parquet"))
+        brier_v2, _ = _compute_brier_and_f1(con, v2_files, src_name, "u_v2")
+        return brier_v1, brier_v2, u_v1, u_v2
+
+
+def test_fake_1000_u_learning_blocking_exclusion_and_brier_gate(tmp_path: Path) -> None:
+    """Regression guard (#161): blocked columns never explode u and retrain never degrades Brier on fake_1000 (n=300 & single-rule city)."""
+    # Act: standard multi-rule blocking (n=300) and single blocking rule l.city = r.city (n=200)
+    b1_multi, b2_multi, u1_multi, u2_multi = _run_fake_1000_n_label_retrain(tmp_path / "u_multi_300", n_labels=300)
+    b1_city, b2_city, u1_city, u2_city = _run_fake_1000_n_label_retrain(tmp_path / "u_city_200", n_labels=200, blocking_override=[{"id": "br_city", "rule_sql": 'l."city" = r."city"', "description": "City"}])
+
+    # Assert: blocked columns remain anchored to baseline random-sampling u_0 and Brier improves cleanly (never +36% explosion)
+    for col in ("first_name", "surname", "dob", "email"):
+        assert u2_multi[col] == pytest.approx(u1_multi[col], rel=1e-9)
+    assert b2_multi <= b1_multi - 0.005
+    assert b2_multi <= 0.066
+
+    assert u2_city["city"] == pytest.approx(u1_city["city"], rel=1e-9)
+    assert b2_city <= b1_city - 0.005
+
+
 def _run_unsupervised_preset(tmp_path: Path, dataset_id: str) -> dict[str, Any]:
     proj_dir = tmp_path / f"bench_{dataset_id}"
     store = ProjectStore(proj_dir)
