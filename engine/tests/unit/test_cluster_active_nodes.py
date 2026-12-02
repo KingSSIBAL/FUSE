@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 import duckdb
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from fused_engine import sqlutil
 from fused_engine.cluster import incremental, runner
@@ -500,5 +502,111 @@ def test_multisource_sbl_ignores_within_source_edges_and_preserves_3source_links
         pmap = dict(con.execute("SELECT unique_id, cluster_id FROM cl_pfx_sbl").fetchall())
         assert pmap["a:1"] == pmap["b:1"] == pmap["c:1"]
         assert pmap["a:2"] != pmap["a:1"]
+    finally:
+        con.close()
+
+
+def _bruteforce_bipartite_max_excess(n_left: int, adj: dict[int, list[tuple[int, float]]], idx: int, used_mask: int, memo: dict[tuple[int, int], float]) -> float:
+    if idx >= n_left:
+        return 0.0
+    key = (idx, used_mask)
+    if key in memo:
+        return memo[key]
+    best = _bruteforce_bipartite_max_excess(n_left, adj, idx + 1, used_mask, memo)
+    for r_i, w in adj.get(idx, ()):
+        bit = 1 << r_i
+        if not (used_mask & bit):
+            cand = w + _bruteforce_bipartite_max_excess(n_left, adj, idx + 1, used_mask | bit, memo)
+            if cand > best:
+                best = cand
+    memo[key] = best
+    return best
+
+
+@st.composite
+def _bipartite_graph_case(draw: st.DrawFn) -> tuple[int, int, float, list[tuple[int, int, float]]]:
+    n_l = draw(st.integers(min_value=1, max_value=6))
+    n_r = draw(st.integers(min_value=1, max_value=6))
+    tau = draw(st.floats(min_value=-5.0, max_value=5.0, allow_nan=False, allow_infinity=False, width=32))
+    pairs = [(i, j) for i in range(n_l) for j in range(n_r)]
+    chosen = draw(st.lists(st.sampled_from(pairs), min_size=1, max_size=min(len(pairs), 12), unique=True))
+    edges = [(i, j, tau + draw(st.floats(min_value=0.0, max_value=15.0, allow_nan=False, allow_infinity=False, width=32))) for i, j in chosen]
+    return n_l, n_r, tau, edges
+
+
+@given(case=_bipartite_graph_case())
+@settings(max_examples=40, deadline=None)
+def test_bipartite_sbl_exact_matches_bruteforce_property(case: tuple[int, int, float, list[tuple[int, int, float]]]) -> None:
+    """Verify exact 2-source igraph bipartite matching matches brute-force optimal total excess weight on random 6x6 graphs."""
+    n_l, n_r, tau, edges = case
+    adj: dict[int, list[tuple[int, float]]] = {}
+    edge_w: dict[tuple[str, str], float] = {}
+    for i, j, w in edges:
+        ex = max(w - tau, 0.0) + 1e-6
+        adj.setdefault(i, []).append((j, ex))
+        edge_w[(f"a:{i}", f"b:{j}")] = ex
+    expected_opt = _bruteforce_bipartite_max_excess(n_l, adj, 0, 0, {})
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE bn (source_dataset VARCHAR, unique_id VARCHAR); CREATE TABLE be (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);")
+        con.executemany("INSERT INTO bn VALUES (?, ?)", [("a", str(i)) for i in range(n_l)] + [("b", str(j)) for j in range(n_r)])
+        con.executemany("INSERT INTO be VALUES (?, ?, ?, ?, ?)", [("a", str(i), "b", str(j), w) for i, j, w in edges])
+        splink_cluster.cluster_single_best_links_standalone(con, "bn", "be", "b_out", ties_method="lowest_id", threshold_match_weight=tau)
+        groups: dict[str, list[tuple[str, str]]] = {}
+        for cid, src, uid in con.execute("SELECT cluster_id, source_dataset, unique_id FROM b_out").fetchall():
+            groups.setdefault(str(cid), []).append((str(src), str(uid)))
+    finally:
+        con.close()
+
+    achieved = 0.0
+    for members in groups.values():
+        assert len(members) <= 2
+        if len(members) == 2:
+            m_sorted = sorted(members)
+            assert m_sorted[0][0] == "a"
+            assert m_sorted[1][0] == "b"
+            key = (f"a:{m_sorted[0][1]}", f"b:{m_sorted[1][1]}")
+            assert key in edge_w
+            achieved += edge_w[key]
+    assert achieved == pytest.approx(expected_opt, rel=1e-5, abs=1e-5)
+
+
+def test_bipartite_sbl_augmenting_path_counterexamples_and_hairball_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify 2-source exact matching beats greedy on 6-10-6, keeps 10 over 1+1 on 1-10-1, handles negative tau, and honors hairball fallback."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE bp_n (source_dataset VARCHAR, unique_id VARCHAR); INSERT INTO bp_n VALUES ('a','1'),('a','2'),('b','1'),('b','2'); "
+            "CREATE TABLE bp_aug (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO bp_aug VALUES ('a','1','b','1',6.0),('b','1','a','2',10.0),('a','2','b','2',6.0); "
+            "CREATE TABLE bp_strong (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO bp_strong VALUES ('a','1','b','1',1.0),('b','1','a','2',10.0),('a','2','b','2',1.0); "
+            "CREATE TABLE bp_neg (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO bp_neg VALUES ('a','1','b','1',-1.0),('b','1','a','2',-0.5),('a','2','b','2',-1.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "bp_n", "bp_aug", "o_aug", threshold_match_weight=0.0)
+        m_aug = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_aug").fetchall()}
+        assert m_aug[("a", "1")] == m_aug[("b", "1")]
+        assert m_aug[("a", "2")] == m_aug[("b", "2")]
+        assert m_aug[("a", "1")] != m_aug[("a", "2")]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "bp_n", "bp_strong", "o_strong", threshold_match_weight=0.0)
+        m_str = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_strong").fetchall()}
+        assert m_str[("a", "2")] == m_str[("b", "1")]
+        assert m_str[("a", "1")] != m_str[("b", "1")]
+        assert m_str[("b", "2")] != m_str[("a", "2")]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "bp_n", "bp_neg", "o_neg", threshold_match_weight=-2.0)
+        m_neg = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_neg").fetchall()}
+        assert m_neg[("a", "1")] == m_neg[("b", "1")]
+        assert m_neg[("a", "2")] == m_neg[("b", "2")]
+        assert m_neg[("a", "1")] != m_neg[("a", "2")]
+
+        monkeypatch.setattr(splink_cluster, "_SBL_BIPARTITE_MAX_COMP_EDGES", 2)
+        splink_cluster.cluster_single_best_links_standalone(con, "bp_n", "bp_aug", "o_fb", threshold_match_weight=0.0)
+        m_fb = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_fb").fetchall()}
+        assert m_fb[("a", "2")] == m_fb[("b", "1")]
+        assert m_fb[("a", "1")] != m_fb[("b", "1")]
     finally:
         con.close()

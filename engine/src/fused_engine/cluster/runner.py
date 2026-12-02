@@ -17,13 +17,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from fused_engine import sqlutil as su
 from fused_engine.splink_layer import cluster as sc
 from fused_engine.splink_layer.training import compute_splink_pairwise_truth_space, extract_truth_space_metrics_at_threshold
 from fused_engine.storage.database import retriable_uow
-from fused_engine.storage.models import ModelVersion, canonical_model_version_id
+from fused_engine.storage.models import LabelSet, ModelVersion, ReviewRound, canonical_model_version_id
 
 from .incremental import _canon_src_sql, _check_con_cancelled, _configured_source_canon_map, _qualify_uid_sql, _should_mount_active_clusters, _strip_src_pfx, _table_exists
 from .incremental import _model_version_variants as _model_version_variants
@@ -748,14 +748,157 @@ def _materialize_cluster_output(con: duckdb.DuckDBPyConnection, output_table: st
     con.execute(f"CREATE OR REPLACE TABLE {q_out} AS {select_sql}")
 
 
-def _execute_clustering_mode(con: duckdb.DuckDBPyConnection, output_table: str, all_nodes_sql: str | None, use_single_best: bool, ties_method: str, ctx: JobContext | None, seed: int = 42) -> None:
+def _parse_holdout_pair_token(raw_tok: str, known_srcs: set[str]) -> tuple[str, str, str, str] | None:
+    if ":::" in raw_tok:
+        p = raw_tok.split(":::", 3)
+        return (p[0] or "default", p[1], p[2] or "default", p[3]) if len(p) == 4 and p[1] and p[3] else None
+    p_col = raw_tok.split(":")
+    if len(p_col) == 4 and p_col[1] and p_col[3]:
+        return (p_col[0] or "default", p_col[1], p_col[2] or "default", p_col[3])
+    if len(p_col) == 2 and p_col[0] and p_col[1] and p_col[0].lower() not in known_srcs:
+        return ("default", p_col[0], "default", p_col[1])
+    return None
+
+
+def _collect_holdout_round_quarantine(session: Any, ho_ls_ids: set[str], known_srcs: set[str]) -> tuple[set[str], list[tuple[str, str, str, str]]]:
+    ho_rids: set[str] = set()
+    tok_pairs: list[tuple[str, str, str, str]] = []
+    for rr in session.scalars(select(ReviewRound)).all():
+        md = rr.metrics_delta_json if isinstance(rr.metrics_delta_json, Mapping) else {}
+        if rr.label_set_id not in ho_ls_ids and md.get("kind") != "holdout_4band":
+            continue
+        ho_rids.add(str(rr.id))
+        if rr.status == "aborted":
+            continue
+        pb = md.get("pair_band")
+        for tok in [*(rr.record_ids_json or ()), *(pb.keys() if isinstance(pb, Mapping) else ())]:
+            if parsed := _parse_holdout_pair_token(str(tok), known_srcs):
+                tok_pairs.append(parsed)
+    return ho_rids, tok_pairs
+
+
+def _load_mlcl_label_rows(store: Any, known_srcs: set[str]) -> list[tuple[str, str, str, str, float, bool]]:
+    if store is None or not hasattr(store, "get_sqlite_session"):
+        return []
+    with store.get_sqlite_session() as session:
+        raw_rows = session.execute(
+            text(
+                "SELECT lc.src_l, lc.uid_l, lc.src_r, lc.uid_r, lc.clerical_match_score, "
+                "LOWER(COALESCE(ls.kind, '')) AS ls_kind, lc.round_id "
+                "FROM labels_current lc JOIN label_sets ls ON ls.id = lc.label_set_id "
+                "WHERE lc.clerical_match_score IN (0.0, 1.0) "
+                "ORDER BY lc.created_at DESC, lc.id DESC"
+            )
+        ).all()
+        if not raw_rows:
+            return []
+        ho_ls_ids = {str(ls_id) for ls_id in session.scalars(select(LabelSet.id).where(text("LOWER(COALESCE(kind, '')) = 'holdout'"))).all()}
+        ho_rids, tok_pairs = _collect_holdout_round_quarantine(session, ho_ls_ids, known_srcs)
+        ho_lbl_rows = session.execute(
+            text(
+                "SELECT lc.src_l, lc.uid_l, lc.src_r, lc.uid_r, lc.round_id, LOWER(COALESCE(ls.kind, '')) "
+                "FROM labels_current lc JOIN label_sets ls ON ls.id = lc.label_set_id "
+                "WHERE LOWER(COALESCE(ls.kind, '')) = 'holdout' OR lc.round_id IS NOT NULL"
+            )
+        ).all()
+    out = [(str(sl or ""), str(ul or ""), str(sr or ""), str(ur or ""), float(sc_v), str(lk) == "holdout" or (rid is not None and str(rid) in ho_rids)) for sl, ul, sr, ur, sc_v, lk, rid in raw_rows]
+    for sl, ul, sr, ur, rid, lk in ho_lbl_rows:
+        if str(lk) == "holdout" or (rid is not None and str(rid) in ho_rids):
+            out.append((str(sl or ""), str(ul or ""), str(sr or ""), str(ur or ""), -1.0, True))
+    out.extend((sl, ul, sr, ur, -1.0, True) for sl, ul, sr, ur in tok_pairs)
+    return out
+
+
+def _canon_label_endpoint(uid: str, src: str, eff_canon: Mapping[str, str], *, has_ms: bool) -> tuple[str, str]:
+    raw_s = _strip_src_pfx(src.strip())
+    canon_s = eff_canon.get(raw_s.lower(), raw_s) if (raw_s and raw_s.lower() != "default") else ""
+    u = uid.strip()
+    if ":" in u:
+        pfx, rest = u.split(":", 1)
+        p_clean = _strip_src_pfx(pfx.strip())
+        p_canon = eff_canon.get(p_clean.lower(), p_clean)
+        if canon_s and p_canon.lower() == canon_s.lower():
+            u = rest
+        elif not canon_s and p_clean.lower() in eff_canon:
+            canon_s, u = eff_canon[p_clean.lower()], rest
+    key = f"{canon_s}:{u}" if (has_ms and canon_s) else u
+    return key, canon_s.lower()
+
+
+def _split_mlcl_pairs(rows: Sequence[tuple[str, str, str, str, float, bool]], eff_canon: Mapping[str, str], *, has_ms: bool, require_cross_src: bool) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    parsed = [(*_canon_label_endpoint(ul, sl, eff_canon, has_ms=has_ms), *_canon_label_endpoint(ur, sr, eff_canon, has_ms=has_ms), sc_v, is_ho) for sl, ul, sr, ur, sc_v, is_ho in rows]
+    ho_pairs = {(kl, kr) if kl <= kr else (kr, kl) for kl, _, kr, _, _, is_ho in parsed if is_ho}
+    seen: set[tuple[str, str]] = set()
+    cl_pairs: list[tuple[str, str]] = []
+    ml_pairs: list[tuple[str, str]] = []
+    for kl, sl, kr, sr, sc_v, is_ho in parsed:
+        pair = (kl, kr) if kl <= kr else (kr, kl)
+        if is_ho or kl == kr or pair in ho_pairs or pair in seen:
+            continue
+        seen.add(pair)
+        if sc_v == 0.0:
+            cl_pairs.append(pair)
+        elif sc_v == 1.0 and (not require_cross_src or (sl != sr and bool(sl) and bool(sr))):
+            ml_pairs.append(pair)
+    return cl_pairs, ml_pairs
+
+
+def _apply_human_mlcl_constraints(
+    con: duckdb.DuckDBPyConnection, ctx: JobContext | None, all_nodes_sql: str | None, eff_canon: Mapping[str, str], threshold_match_weight: float, *, has_ms: bool, use_sbl: bool, eff_cfg: Mapping[str, Any] | None
+) -> None:
+    known_srcs = {k.lower() for k in eff_canon} | {v.lower() for v in eff_canon.values()} | {"default"}
+    if ctx is None or not (rows := _load_mlcl_label_rows(ctx.store, known_srcs)):
+        return
+    require_cross = has_ms and (use_sbl or su.normalize_link_mode((eff_cfg or {}).get("link_mode"), default="") in ("link", "link_only"))
+    cl_pairs, ml_pairs = _split_mlcl_pairs(rows, eff_canon, has_ms=has_ms, require_cross_src=require_cross)
+    del_pairs = cl_pairs + ml_pairs
+    if not del_pairs:
+        return
+    raw_con = getattr(con, "_raw", getattr(con, "_cursor", con))
+    tok = uuid.uuid4().hex[:8]
+    del_tbl, ml_tbl = f"_fused_mlcl_del_{tok}", f"_fused_mlcl_ml_{tok}"
+    raw_con.register(del_tbl, pa.table({"u": pa.array([u for u, _ in del_pairs], type=pa.string()), "v": pa.array([v for _, v in del_pairs], type=pa.string())}))
+    if ml_pairs and all_nodes_sql:
+        raw_con.register(ml_tbl, pa.table({"u": pa.array([u for u, _ in ml_pairs], type=pa.string()), "v": pa.array([v for _, v in ml_pairs], type=pa.string())}))
+    try:
+        con.execute(
+            f'DELETE FROM _fused_clustering_edges e WHERE EXISTS (SELECT 1 FROM "{del_tbl}" c '
+            "WHERE LEAST(CAST(e.unique_id_l AS VARCHAR), CAST(e.unique_id_r AS VARCHAR)) = c.u "
+            "AND GREATEST(CAST(e.unique_id_l AS VARCHAR), CAST(e.unique_id_r AS VARCHAR)) = c.v)"
+        )
+        if ml_pairs and all_nodes_sql:
+            edge_types = {str(r[0]).lower(): str(r[1]) for r in con.execute("DESCRIBE _fused_clustering_edges").fetchall()}
+            lt, rt = edge_types.get("unique_id_l", "VARCHAR"), edge_types.get("unique_id_r", "VARCHAR")
+            max_row = con.execute("SELECT COALESCE(MAX(match_weight), 0.0) FROM _fused_clustering_edges").fetchone()
+            max_w = float(max_row[0] or 0.0) if max_row else 0.0
+            tau = float(threshold_match_weight)
+            ml_w = max(tau, max_w * 2.0, tau + 2.0 * max(max_w - tau, 0.0), 0.0) + 1e5
+            con.execute(
+                "INSERT INTO _fused_clustering_edges (unique_id_l, unique_id_r, match_weight, match_probability) "
+                f"WITH an AS ({all_nodes_sql}) SELECT TRY_CAST(al.unique_id AS {lt}), TRY_CAST(ar.unique_id AS {rt}), {ml_w}::DOUBLE, 1.0::DOUBLE "
+                f'FROM "{ml_tbl}" m JOIN an al ON CAST(al.unique_id AS VARCHAR) = m.u JOIN an ar ON CAST(ar.unique_id AS VARCHAR) = m.v '
+                f"WHERE TRY_CAST(al.unique_id AS {lt}) IS NOT NULL AND TRY_CAST(ar.unique_id AS {rt}) IS NOT NULL AND CAST(al.unique_id AS VARCHAR) != CAST(ar.unique_id AS VARCHAR)"
+            )
+    finally:
+        with contextlib.suppress(Exception):
+            raw_con.unregister(del_tbl)
+        if ml_pairs and all_nodes_sql:
+            with contextlib.suppress(Exception):
+                raw_con.unregister(ml_tbl)
+
+
+def _execute_clustering_mode(
+    con: duckdb.DuckDBPyConnection, output_table: str, all_nodes_sql: str | None, use_single_best: bool, ties_method: str, ctx: JobContext | None, seed: int = 42, *, threshold_match_weight: float | None = None
+) -> None:
     if use_single_best:
         stream_sbl = ctx is not None and not getattr(ctx.store, "in_memory", True) and not output_table.startswith("_fused_")
         sbl_target = "_fused_sbl_out" if stream_sbl else output_table
         su.drop_rel(con, sbl_target)
         con.execute(f"CREATE OR REPLACE TEMP TABLE _fused_sbl_all_nodes AS {all_nodes_sql or 'SELECT unique_id_l AS unique_id FROM _fused_clustering_edges UNION SELECT unique_id_r AS unique_id FROM _fused_clustering_edges'}")
         try:
-            sc.cluster_single_best_links_standalone(con=con, nodes_table="_fused_sbl_all_nodes", edges_table="_fused_clustering_edges", output_table_name=sbl_target, ties_method=ties_method, seed=seed)
+            sc.cluster_single_best_links_standalone(
+                con=con, nodes_table="_fused_sbl_all_nodes", edges_table="_fused_clustering_edges", output_table_name=sbl_target, ties_method=ties_method, seed=seed, threshold_match_weight=threshold_match_weight
+            )
             if stream_sbl:
                 _materialize_cluster_output(con, output_table, 'SELECT cluster_id, unique_id FROM "_fused_sbl_out"', ctx)
         finally:
@@ -819,14 +962,18 @@ def cluster_predictions(
     q_er = su.escape_identifier(su.resolve_pair_id_col(edge_cols, "r", preferred_uid=pref_uid, default="unique_id_r") or "unique_id_r")
     ul, ur = (_qualify_uid_sql(q_el, "source_dataset_l", eff_canon), _qualify_uid_sql(q_er, "source_dataset_r", eff_canon)) if (has_ms and edge_has_src) else (q_el, q_er)
     sbl_cross = f" AND LOWER({_canon_src_sql('source_dataset_l', eff_canon)}) != LOWER({_canon_src_sql('source_dataset_r', eff_canon)})" if (use_sbl and has_ms and edge_has_src) else ""
+    mp_sel = "COALESCE(match_probability, 1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0))))" if "match_probability" in {c.lower() for c in edge_cols} else "1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0)))"
     con.execute(
-        f"CREATE OR REPLACE TEMP TABLE _fused_clustering_edges AS WITH se AS ({edge_sql}) SELECT {ul} AS unique_id_l, {ur} AS unique_id_r, COALESCE(match_weight, 0.0) AS match_weight FROM se WHERE COALESCE(match_weight, 0.0) >= {float(threshold_match_weight)}{sbl_cross}"
+        f"CREATE OR REPLACE TEMP TABLE _fused_clustering_edges AS WITH se AS ({edge_sql}) "
+        f"SELECT {ul} AS unique_id_l, {ur} AS unique_id_r, COALESCE(match_weight, 0.0) AS match_weight, {mp_sel} AS match_probability "
+        f"FROM se WHERE COALESCE(match_weight, 0.0) >= {float(threshold_match_weight)}{sbl_cross}"
     )
-    if ctx is not None:
-        ctx.check_cancelled()
-    seed = su.resolve_project_seed(eff_cfg, (ctx.params or {}).get("seed") if ctx is not None and ctx.params else None)
     try:
-        _execute_clustering_mode(con, output_table, all_nodes_sql, use_sbl, ties_method, ctx, seed=seed)
+        _apply_human_mlcl_constraints(con, ctx, all_nodes_sql, eff_canon, threshold_match_weight, has_ms=has_ms, use_sbl=use_sbl, eff_cfg=eff_cfg)
+        if ctx is not None:
+            ctx.check_cancelled()
+        seed = su.resolve_project_seed(eff_cfg, (ctx.params or {}).get("seed") if ctx is not None and ctx.params else None)
+        _execute_clustering_mode(con, output_table, all_nodes_sql, use_sbl, ties_method, ctx, seed=seed, threshold_match_weight=threshold_match_weight)
     finally:
         for t in ("_fused_clustering_edges", "_fused_active_edges_noself", "_fused_active_nodes", "_fused_cc_nodes"):
             su.drop_rel(con, t)
