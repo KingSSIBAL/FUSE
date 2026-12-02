@@ -1,7 +1,8 @@
 import React from 'react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { waitFor, renderHook, act } from '@testing-library/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
+import { notifications } from '@mantine/notifications';
 import { http, HttpResponse } from 'msw';
 import fc from 'fast-check';
 import { server } from '@/test/setup';
@@ -30,10 +31,37 @@ import {
 } from './client';
 import { queryKeys } from './queryKeys';
 import { connectSSE, parseSSEMessage, type SSEConnectionStatus } from './sse';
+import { EngineProvider, useEngine } from '@/context/EngineContext';
+import { useJobEventSync, syncActiveModelMetadata } from '@/hooks/useJobEventSync';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
-import { handleGridCopy, sanitizeClipboardSelection } from '@/lib/clipboard';
+import { useUIStore } from '@/state/useUIStore';
+import { copyToClipboard, handleGridCopy, sanitizeClipboardSelection } from '@/lib/clipboard';
 import { scrubDiagnosticText } from '@/lib/diagnosticsBundle';
+
+type TauriListenCb = (ev: { payload: unknown }) => void;
+
+const tauriMocks = vi.hoisted(() => ({
+  isTauri: vi.fn<() => boolean>(() => false),
+  listen: vi.fn<(evt: string, cb: TauriListenCb) => Promise<() => void>>(async () => () => {}),
+  writeText: vi.fn<(text: string) => Promise<void>>(async () => {}),
+  getEngineEndpoint: vi.fn<() => Promise<unknown>>(async () => ({ status: 'error', error: 'mocked' })),
+  restartEngine: vi.fn<() => Promise<unknown>>(async () => ({ status: 'error', error: 'mocked' })),
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => tauriMocks.isTauri() }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: (evt: string, cb: TauriListenCb) => tauriMocks.listen(evt, cb),
+}));
+vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({
+  writeText: (text: string) => tauriMocks.writeText(text),
+}));
+vi.mock('../bindings', () => ({
+  commands: {
+    getEngineEndpoint: () => tauriMocks.getEngineEndpoint(),
+    restartEngine: () => tauriMocks.restartEngine(),
+  },
+}));
 
 const ENDPOINT = {
   port: 8001,
@@ -56,7 +84,14 @@ function restoreDefaultJobWatcher(): void {
 function cleanupClientTest(): void {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  tauriMocks.isTauri.mockReset().mockReturnValue(false);
+  tauriMocks.listen.mockReset().mockImplementation(async () => () => {});
+  tauriMocks.writeText.mockReset().mockImplementation(async () => {});
+  tauriMocks.getEngineEndpoint.mockReset().mockImplementation(async () => ({ status: 'error', error: 'mocked' }));
+  tauriMocks.restartEngine.mockReset().mockImplementation(async () => ({ status: 'error', error: 'mocked' }));
+  useUIStore.getState().resetUIStore();
   useJobProgressStore.getState().resetProgress();
+  useJobStore.getState().resetJobStore();
   restoreDefaultJobWatcher();
 }
 
@@ -155,6 +190,110 @@ describe('ApiClient HTTP verbs, URL building, RFC 9457 ApiError & query helpers'
     expect(apiErr.message).toContain('Remediation: Use a read-only SELECT query.');
 
     await expect(client.get('/api/v1/plain-502')).rejects.toThrow('Bad Gateway');
+  });
+});
+
+describe('ApiClient headers, queryOptions/useMutation & orvalFetch', () => {
+  afterEach(cleanupClientTest);
+
+  it('enforces headers, non-JSON error guard, URL normalization, queryOptions/useMutation params, and createApiClient active binding', async () => {
+    const captured: Array<{
+      method: string;
+      url: string;
+      accept: string | null;
+      contentType: string | null;
+      auth: string | null;
+      skipHeader: string | null;
+      custom: string | null;
+      rawBody: string;
+    }> = [];
+
+    server.use(
+      http.all('http://127.0.0.1:8001/api/v1/hdr*', async ({ request }) => {
+        captured.push({
+          method: request.method,
+          url: request.url,
+          accept: request.headers.get('accept'),
+          contentType: request.headers.get('content-type'),
+          auth: request.headers.get('authorization'),
+          skipHeader: request.headers.get('x-fuse-skip-auth'),
+          custom: request.headers.get('x-custom'),
+          rawBody: request.method === 'GET' || request.method === 'DELETE' ? '' : await request.text(),
+        });
+        return HttpResponse.json({ ok: true });
+      }),
+      http.get('http://127.0.0.1:8001/api/v1/fake-json-plain', () =>
+        new HttpResponse('{"title":"ShouldNotParse"}', {
+          status: 500,
+          statusText: 'PlainError',
+          headers: { 'Content-Type': 'text/plain' },
+        }),
+      ),
+    );
+
+    setActiveApiClient(null);
+    const client = createApiClient({ ...ENDPOINT, baseUrl: 'http://127.0.0.1:8001/api/v1///' });
+    expect(client.baseUrl).toBe('http://127.0.0.1:8001/api/v1');
+    expect(client.buildUrl('/api/v1hdr')).toBe('http://127.0.0.1:8001/api/v1/hdr');
+    expect((await orvalFetch<{ data: { ok: boolean } }>('/api/v1/hdr')).data).toEqual({ ok: true });
+
+    await client.request('/api/v1/hdr', { method: 'GET', headers: { Accept: 'text/plain' } });
+    await client.request('/api/v1/hdr', { method: 'POST', body: '{"a":1}', headers: { 'Content-Type': 'text/plain' } });
+    await client.request('/api/v1/hdr', { method: 'POST', body: new Uint8Array([1, 2]) });
+    await client.post('/api/v1/hdr', undefined, { p: 'post_q' });
+    await client.put('/api/v1/hdr', undefined, { p: 'put_q' });
+    await client.del('/api/v1/hdr', { p: 'del_q' });
+
+    const qAuth = client.query.queryOptions('get', '/api/v1/hdr/{id}', {
+      params: { path: { id: 'a/b' }, query: { q: 1 } },
+      headers: { 'x-fuse-skip-auth': '0' },
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    await qAuth.queryFn({ signal: new AbortController().signal });
+    expect(fetchSpy.mock.calls.at(-1)?.[1]?.method).toBe('GET');
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, children);
+    const { result } = renderHook(() => client.query.useMutation('put', '/api/v1/hdr/{id}'), { wrapper });
+    await result.current.mutateAsync({
+      params: { path: { id: 'x y' }, query: { mode: 'raw' } },
+      headers: { 'x-custom': 'yes' },
+      body: '{"raw":true}',
+    });
+    expect(fetchSpy.mock.calls.at(-1)?.[1]?.method).toBe('PUT');
+    fetchSpy.mockRestore();
+
+    expect(captured[0]).toMatchObject({ accept: 'application/json', contentType: null, auth: 'Bearer secret-bearer-123' });
+    expect(captured[1]).toMatchObject({ accept: 'text/plain', contentType: null });
+    expect(captured[2]).toMatchObject({ contentType: 'text/plain', rawBody: '{"a":1}' });
+    expect(captured[3]?.contentType).not.toBe('application/json');
+    expect(captured[4]).toMatchObject({ method: 'POST', url: 'http://127.0.0.1:8001/api/v1/hdr?p=post_q', rawBody: '' });
+    expect(captured[5]).toMatchObject({ method: 'PUT', url: 'http://127.0.0.1:8001/api/v1/hdr?p=put_q', rawBody: '' });
+    expect(captured[6]).toMatchObject({ method: 'DELETE', url: 'http://127.0.0.1:8001/api/v1/hdr?p=del_q' });
+    expect(captured[7]).toMatchObject({
+      method: 'GET',
+      url: 'http://127.0.0.1:8001/api/v1/hdr/a%2Fb?q=1',
+      auth: 'Bearer secret-bearer-123',
+      skipHeader: null,
+    });
+    expect(captured[8]).toMatchObject({
+      method: 'PUT',
+      url: 'http://127.0.0.1:8001/api/v1/hdr/x%20y?mode=raw',
+      custom: 'yes',
+      contentType: 'application/json',
+      rawBody: '{"raw":true}',
+    });
+
+    let plainErr: unknown;
+    try {
+      await client.get('/api/v1/fake-json-plain');
+    } catch (e) {
+      plainErr = e;
+    }
+    expect(plainErr).toBeInstanceOf(ApiError);
+    expect((plainErr as ApiError).problem).toBeNull();
+    expect((plainErr as ApiError).message).toBe('PlainError');
   });
 
   it('forwards body/data in ApiClient.query.useMutation and guards orvalFetch when activeClient is null', async () => {
@@ -281,6 +420,168 @@ describe('waitForJob polling, cancellation & listener cleanup', () => {
     await vi.advanceTimersByTimeAsync(250);
     await expect(slowWait).resolves.toEqual({ status: 'done', ok: true });
     expect(slowCalls).toBe(2);
+  });
+});
+
+describe('waitForJob error bounds & cancellation guards', () => {
+  afterEach(cleanupClientTest);
+
+  it('enforces waitForJob error status, pre-poll/watcher cancellation, 400/499/500 bounds, and 10-error threshold', async () => {
+    vi.useFakeTimers();
+    const client = new ApiClient(ENDPOINT);
+
+    // Watcher rejection attaches .status and ignores duplicate terminal notifications
+    const unsubDup = vi.fn();
+    let emitDup!: (s: { status: string; error?: string | null }) => void;
+    registerJobWatcher((_id, cb) => {
+      emitDup = cb;
+      return unsubDup;
+    });
+    const getSpy = vi.spyOn(client, 'get').mockResolvedValue({ status: 'running' } as never);
+    const pDup = waitForJob(client, 'job_dup', () => false, 1000);
+    // Initial poll fires immediately without waiting for interval
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    emitDup({ status: 'failed', error: null });
+    emitDup({ status: 'failed', error: 'second' });
+    let dupErr: unknown;
+    try {
+      await pDup;
+    } catch (e) {
+      dupErr = e;
+    }
+    expect(dupErr).toBeInstanceOf(Error);
+    expect((dupErr as Error & { status?: string }).status).toBe('failed');
+    expect((dupErr as Error).message).toBe('Job job_dup failed');
+    expect(unsubDup).toHaveBeenCalledTimes(1);
+
+    // Pre-cancelled before first poll resolves undefined without calling client.get
+    getSpy.mockClear();
+    registerJobWatcher(null);
+    expect(await waitForJob(client, 'job_pre_cancel', () => true, 100)).toBeUndefined();
+    expect(getSpy).not.toHaveBeenCalled();
+
+    // Cancelled inside watcher check resolves undefined
+    let watchCancelled = false;
+    let emitCancel!: (s: { status: string }) => void;
+    registerJobWatcher((_id, cb) => {
+      emitCancel = cb;
+      return () => {};
+    });
+    const pWatchCancel = waitForJob(client, 'job_watch_cancel', () => watchCancelled, 1000);
+    watchCancelled = true;
+    emitCancel({ status: 'done' });
+    expect(await pWatchCancel).toBeUndefined();
+
+    // Poll returns failed with detail (no error field) and with error field
+    registerJobWatcher(null);
+    getSpy.mockResolvedValueOnce({ status: 'failed', detail: 'detail-only' } as never);
+    await expect(waitForJob(client, 'job_detail_err', () => false, 100)).rejects.toThrow('detail-only');
+    getSpy.mockResolvedValueOnce({ status: 'cancelled', error: 'explicit-err', detail: 'ignored-detail' } as never);
+    await expect(waitForJob(client, 'job_explicit_err', () => false, 100)).rejects.toThrow('explicit-err');
+
+    // 499 fails fast on attempt 1; 500 retries 9 times and fails on attempt 10
+    getSpy.mockRejectedValueOnce(new ApiError(499, { detail: 'client-499' }));
+    await expect(waitForJob(client, 'job_499', () => false, 50)).rejects.toThrow('client-499');
+
+    let attempts500 = 0;
+    getSpy.mockImplementation(() => {
+      attempts500 += 1;
+      return Promise.reject(new ApiError(500, { detail: 'srv-500' }));
+    });
+    const p500 = waitForJob(client, 'job_500', () => false, 50);
+    const p500Handled = p500.catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(50 * 8);
+    expect(attempts500).toBe(9);
+    await vi.advanceTimersByTimeAsync(50);
+    const err500 = await p500Handled;
+    expect(attempts500).toBe(10);
+    expect((err500 as Error).message).toBe('srv-500');
+
+    // Non-ApiError 10x rejects with unreachable message
+    let netAttempts = 0;
+    getSpy.mockImplementation(() => {
+      netAttempts += 1;
+      return Promise.reject(new Error('ECONNREFUSED'));
+    });
+    const pNet = waitForJob(client, 'job_net', () => false, 50);
+    const pNetHandled = pNet.catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(50 * 9);
+    const errNet = await pNetHandled;
+    expect(netAttempts).toBe(10);
+    expect((errNet as Error).message).toBe('Engine unreachable after 10 polling attempts for job job_net');
+
+    // Settled before in-flight poll rejects is ignored without unhandled rejection
+    let rejectStale!: (e: Error) => void;
+    let emitDone!: (s: { status: string; data?: Record<string, unknown> }) => void;
+    registerJobWatcher((_id, cb) => {
+      emitDone = cb;
+      return () => {};
+    });
+    getSpy.mockImplementationOnce(
+      () =>
+        new Promise((_res, rej) => {
+          rejectStale = rej;
+        }),
+    );
+    const pSettledRace = waitForJob(client, 'job_settled_race', () => false, 500);
+    emitDone({ status: 'done', data: { ok: 1 } });
+    expect(await pSettledRace).toEqual({ ok: 1 });
+    rejectStale(new ApiError(400, { detail: 'late-400' }));
+    await Promise.resolve();
+  });
+});
+
+describe('waitForJob 399/400 status boundary & mid-error cancellation', () => {
+  afterEach(cleanupClientTest);
+
+  it('distinguishes 399 retry vs 400 fast-fail, non-string poll errors, and mid-error cancellation', async () => {
+    vi.useFakeTimers();
+    const client = new ApiClient(ENDPOINT);
+    registerJobWatcher(null);
+
+    // 400 fails fast on attempt 1; 399 retries and succeeds on attempt 2
+    const getSpy = vi.spyOn(client, 'get');
+    getSpy.mockRejectedValueOnce(new ApiError(400, { detail: 'exact-400' }));
+    await expect(waitForJob(client, 'job_400_exact', () => false, 50)).rejects.toThrow('exact-400');
+
+    let calls399 = 0;
+    getSpy.mockImplementation(() => {
+      calls399 += 1;
+      if (calls399 === 1) return Promise.reject(new ApiError(399, { detail: 'retry-399' }));
+      return Promise.resolve({ status: 'done', ok: true } as never);
+    });
+    const p399 = waitForJob(client, 'job_399', () => false, 50);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await p399).toEqual({ status: 'done', ok: true });
+    expect(calls399).toBe(2);
+
+    // Non-string error/detail falls back to default message instead of String(123)
+    getSpy.mockResolvedValueOnce({ status: 'failed', error: 123 } as never);
+    await expect(waitForJob(client, 'job_num_err', () => false, 50)).rejects.toThrow('Job job_num_err failed');
+
+    // Cancelled during error catch resolves undefined on first attempt
+    let errCancelled = false;
+    let errCalls = 0;
+    getSpy.mockImplementation(() => {
+      errCalls += 1;
+      errCancelled = true;
+      return Promise.reject(new ApiError(500, { detail: 'boom' }));
+    });
+    expect(await waitForJob(client, 'job_err_cancel', () => errCancelled, 50)).toBeUndefined();
+    expect(errCalls).toBe(1);
+
+    // Watcher firing with non-terminal status while cancelled resolves undefined
+    let watchCancelled = false;
+    let emitRunning!: (s: { status: string }) => void;
+    registerJobWatcher((_id, cb) => {
+      emitRunning = cb;
+      return () => {};
+    });
+    getSpy.mockImplementation(() => new Promise(() => {}));
+    const pWatchRunningCancel = waitForJob(client, 'job_w_run_c', () => watchCancelled, 500);
+    watchCancelled = true;
+    emitRunning({ status: 'running' });
+    expect(await pWatchRunningCancel).toBeUndefined();
   });
 });
 
@@ -527,24 +828,19 @@ describe('Clipboard fallback & EngineContext races', () => {
 
   it('copyToClipboard uses Tauri writeText, falls back to navigator.clipboard.writeText, and returns false on failure', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    let tauri = true;
-    const tauriWrite = vi.fn(async () => {});
+    tauriMocks.isTauri.mockReturnValue(true);
     const navWrite = vi.fn(async () => {});
-    vi.resetModules();
-    vi.doMock('@tauri-apps/api/core', () => ({ isTauri: () => tauri }));
-    vi.doMock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: tauriWrite }));
     vi.stubGlobal('navigator', { clipboard: { writeText: navWrite } });
     try {
-      const { copyToClipboard } = await import('@/lib/clipboard');
       expect(await copyToClipboard('alpha')).toBe(true);
-      expect(tauriWrite).toHaveBeenCalledWith('alpha');
+      expect(tauriMocks.writeText).toHaveBeenCalledWith('alpha');
       expect(navWrite).not.toHaveBeenCalled();
 
-      tauriWrite.mockRejectedValueOnce(new Error('tauri unavailable'));
+      tauriMocks.writeText.mockRejectedValueOnce(new Error('tauri unavailable'));
       expect(await copyToClipboard('beta')).toBe(true);
       expect(navWrite).toHaveBeenCalledWith('beta');
 
-      tauri = false;
+      tauriMocks.isTauri.mockReturnValue(false);
       navWrite.mockRejectedValueOnce(new Error('denied'));
       expect(await copyToClipboard('gamma')).toBe(false);
 
@@ -552,9 +848,6 @@ describe('Clipboard fallback & EngineContext races', () => {
       expect(await copyToClipboard('delta')).toBe(false);
     } finally {
       warnSpy.mockRestore();
-      vi.doUnmock('@tauri-apps/api/core');
-      vi.doUnmock('@tauri-apps/plugin-clipboard-manager');
-      vi.resetModules();
     }
   });
 });
@@ -564,9 +857,8 @@ describe('EngineContext 503 reset & restart sequencing', () => {
 
   it('EngineContext resets endpoint/activeApiClient on 503', async () => {
     server.use(http.get('http://127.0.0.1:8001/api/v1/health', () => new HttpResponse(null, { status: 503 })));
-    const { EngineProvider: FailProvider, useEngine: useFailEngine } = await import('@/context/EngineContext');
-    const failHook = renderHook(() => useFailEngine(), {
-      wrapper: ({ children }: { children: React.ReactNode }) => React.createElement(FailProvider, null, children),
+    const failHook = renderHook(() => useEngine(), {
+      wrapper: ({ children }: { children: React.ReactNode }) => React.createElement(EngineProvider, null, children),
     });
     await waitFor(() => expect(failHook.result.current.status).toBe('error'));
     expect(failHook.result.current.endpoint).toBeNull();
@@ -608,78 +900,65 @@ describe('EngineContext 503 reset & restart sequencing', () => {
       }),
     );
 
-    vi.resetModules();
-    vi.doMock('@tauri-apps/api/core', () => ({ isTauri: () => true }));
-    vi.doMock('@tauri-apps/api/event', () => ({
-      listen: async (evt: string, cb: typeof restartCb) => {
-        if (evt === 'engine-restarted') restartCb = cb;
-        return () => {};
-      },
-    }));
-    vi.doMock('../bindings', () => ({
-      commands: { getEngineEndpoint: async () => ({ status: 'ok', data: { port: 8001, token: 't1', pid: 10 } }) },
-    }));
-    try {
-      const { QueryClient: FreshQC, QueryClientProvider: FreshQCP, useQuery: freshUseQuery } = await import('@tanstack/react-query');
-      const { EngineProvider, useEngine } = await import('@/context/EngineContext');
-      const { orvalFetch: freshOrvalFetch } = await import('./client');
-      const { useUIStore: freshUI } = await import('@/state/useUIStore');
-      freshUI.getState().setSelectedProject('p1', {
-        id: 'p1', name: 'P1', path: 'C:/p1', linkMode: 'dedupe_only', activeModelVersion: null, isModelApplied: false,
-        hasSources: false, isProfiled: false, isNormalized: false, hasModel: false, hasPredictions: false, hasClusters: false, labelCount: 0,
-      });
-      const qc = new FreshQC({ defaultOptions: { queries: { retry: false } } });
-      const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
-        React.createElement(FreshQCP, { client: qc }, React.createElement(EngineProvider, null, children));
-      const { result, unmount } = renderHook(() => {
-        const eng = useEngine();
-        const [ready, setReady] = React.useState(false);
-        React.useEffect(() => {
-          if (eng.client) setReady(true);
-        }, [eng.client]);
-        const q = freshUseQuery({
-          queryKey: ['restart-probe'],
-          queryFn: () => freshOrvalFetch<{ data: { auth: string | null } }>('/api/v1/ping'),
-          enabled: ready,
-        });
-        return { q, eng };
-      }, { wrapper });
-      await waitFor(() => {
-        expect(restartCb).toBeDefined();
-        expect(result.current.q.data?.data).toEqual({ auth: 'Bearer t1' });
-      });
-      seenTokens.length = 0;
-      restartCb?.({ payload: { port: 8001, token: 't2', pid: 11 } });
-      restartCb?.({ payload: { port: 8001, token: 't3', pid: 12 } });
-      await waitFor(() => expect(result.current.q.data?.data).toEqual({ auth: 'Bearer t3' }));
-      expect(seenTokens).toEqual(['Bearer t3']);
-      releaseFirstOpen?.();
-      await Promise.resolve();
-      expect(freshUI.getState().selectedProject).toBe('p1');
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.listen.mockImplementation(async (evt, cb) => {
+      if (evt === 'engine-restarted') {
+        restartCb = cb as (ev: { payload: { port: number; token: string; pid: number } }) => void;
+      }
+      return () => {};
+    });
+    tauriMocks.getEngineEndpoint.mockResolvedValue({ status: 'ok', data: { port: 8001, token: 't1', pid: 10 } });
 
-      healthMode = 'slow-fail';
-      let slowRetry!: Promise<void>;
-      act(() => {
-        slowRetry = result.current.eng.retryConnect();
+    useUIStore.getState().setSelectedProject('p1', {
+      id: 'p1', name: 'P1', path: 'C:/p1', linkMode: 'dedupe_only', activeModelVersion: null, isModelApplied: false,
+      hasSources: false, isProfiled: false, isNormalized: false, hasModel: false, hasPredictions: false, hasClusters: false, labelCount: 0,
+    });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+    const { result, unmount } = renderHook(() => {
+      const eng = useEngine();
+      const [ready, setReady] = React.useState(false);
+      React.useEffect(() => {
+        if (eng.client) setReady(true);
+      }, [eng.client]);
+      const q = useQuery({
+        queryKey: ['restart-probe'],
+        queryFn: () => orvalFetch<{ data: { auth: string | null } }>('/api/v1/ping'),
+        enabled: ready,
       });
-      await waitFor(() => expect(releaseSlowHealth).toBeDefined());
-      await act(async () => {
-        restartCb?.({ payload: { port: 8001, token: 't4', pid: 13 } });
-      });
-      await waitFor(() => expect(result.current.eng.endpoint?.token).toBe('t4'));
-      releaseSlowHealth?.();
-      await act(async () => {
-        await slowRetry;
-      });
-      expect(result.current.eng.status).toBe('online');
-      expect(result.current.eng.endpoint?.token).toBe('t4');
-      unmount();
-    } finally {
-      vi.doUnmock('@tauri-apps/api/core');
-      vi.doUnmock('@tauri-apps/api/event');
-      vi.doUnmock('../bindings');
-      vi.resetModules();
-    }
+      return { q, eng };
+    }, { wrapper });
+    await waitFor(() => {
+      expect(restartCb).toBeDefined();
+      expect(result.current.q.data?.data).toEqual({ auth: 'Bearer t1' });
+    });
+    seenTokens.length = 0;
+    restartCb?.({ payload: { port: 8001, token: 't2', pid: 11 } });
+    restartCb?.({ payload: { port: 8001, token: 't3', pid: 12 } });
+    await waitFor(() => expect(result.current.q.data?.data).toEqual({ auth: 'Bearer t3' }));
+    expect(seenTokens).toEqual(['Bearer t3']);
+    releaseFirstOpen?.();
+    await Promise.resolve();
+    expect(useUIStore.getState().selectedProject).toBe('p1');
+
+    healthMode = 'slow-fail';
+    let slowRetry!: Promise<void>;
+    act(() => {
+      slowRetry = result.current.eng.retryConnect();
+    });
+    await waitFor(() => expect(releaseSlowHealth).toBeDefined());
+    await act(async () => {
+      restartCb?.({ payload: { port: 8001, token: 't4', pid: 13 } });
+    });
+    await waitFor(() => expect(result.current.eng.endpoint?.token).toBe('t4'));
+    releaseSlowHealth?.();
+    await act(async () => {
+      await slowRetry;
+    });
+    expect(result.current.eng.status).toBe('online');
+    expect(result.current.eng.endpoint?.token).toBe('t4');
+    unmount();
   });
 });
 
@@ -690,41 +969,29 @@ describe('EngineContext watchdog circuit-breaker', () => {
     let watchdogCb: ((ev: { payload: number }) => void) | undefined;
     server.use(getHealthCheckApiV1HealthGetMockHandler(() => buildHealthResponse()));
 
-    vi.resetModules();
-    vi.doMock('@tauri-apps/api/core', () => ({ isTauri: () => true }));
-    vi.doMock('@tauri-apps/api/event', () => ({
-      listen: async (evt: string, cb: (ev: { payload: number }) => void) => {
-        if (evt === 'engine-watchdog-tripped') watchdogCb = cb;
-        return () => {};
-      },
-    }));
-    vi.doMock('../bindings', () => ({
-      commands: { getEngineEndpoint: async () => ({ status: 'ok', data: { port: 8001, token: 't1', pid: 20 } }) },
-    }));
-    try {
-      const { EngineProvider, useEngine } = await import('@/context/EngineContext');
-      const { result, unmount } = renderHook(() => useEngine(), {
-        wrapper: ({ children }: { children: React.ReactNode }) => React.createElement(EngineProvider, null, children),
-      });
-      await waitFor(() => {
-        expect(result.current.status).toBe('online');
-        expect(watchdogCb).toBeDefined();
-      });
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.listen.mockImplementation(async (evt, cb) => {
+      if (evt === 'engine-watchdog-tripped') watchdogCb = cb as (ev: { payload: number }) => void;
+      return () => {};
+    });
+    tauriMocks.getEngineEndpoint.mockResolvedValue({ status: 'ok', data: { port: 8001, token: 't1', pid: 20 } });
 
-      act(() => {
-        watchdogCb?.({ payload: 5 });
-      });
-      expect(result.current.status).toBe('error');
-      expect(result.current.endpoint).toBeNull();
-      expect(result.current.client).toBeNull();
-      expect(result.current.error?.message).toContain('5 restart attempts');
-      unmount();
-    } finally {
-      vi.doUnmock('@tauri-apps/api/core');
-      vi.doUnmock('@tauri-apps/api/event');
-      vi.doUnmock('../bindings');
-      vi.resetModules();
-    }
+    const { result, unmount } = renderHook(() => useEngine(), {
+      wrapper: ({ children }: { children: React.ReactNode }) => React.createElement(EngineProvider, null, children),
+    });
+    await waitFor(() => {
+      expect(result.current.status).toBe('online');
+      expect(watchdogCb).toBeDefined();
+    });
+
+    act(() => {
+      watchdogCb?.({ payload: 5 });
+    });
+    expect(result.current.status).toBe('error');
+    expect(result.current.endpoint).toBeNull();
+    expect(result.current.client).toBeNull();
+    expect(result.current.error?.message).toContain('5 restart attempts');
+    unmount();
   });
 });
 
@@ -747,53 +1014,42 @@ describe('EngineContext IPC-3 restart_engine', () => {
       }),
     );
 
-    vi.resetModules();
-    vi.doMock('@tauri-apps/api/core', () => ({ isTauri: () => true }));
-    vi.doMock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
-    vi.doMock('../bindings', () => ({
-      commands: {
-        getEngineEndpoint: async () => {
-          engineHealthy = false;
-          return { status: 'ok', data: { port: 8001, token: 'dead-tok', pid: 50 } };
-        },
-        restartEngine: async () => {
-          restartCalls += 1;
-          engineHealthy = allowHealthyRestart;
-          return { status: 'ok', data: { port: 8001, token: 'revived-tok', pid: 51, base_url: 'http://127.0.0.1:8001/api/v1', version: '0.1.0' } };
-        },
-      },
-    }));
-    try {
-      const { EngineProvider, useEngine } = await import('@/context/EngineContext');
-      const { useUIStore: freshUI } = await import('@/state/useUIStore');
-      freshUI.getState().setSelectedProject('C:/Workspaces/active_er', {
-        id: 'C:/Workspaces/active_er', name: 'Active ER', path: 'C:/Workspaces/active_er', linkMode: 'dedupe_only',
-        activeModelVersion: null, isModelApplied: false, hasSources: true, isProfiled: true, isNormalized: true,
-        hasModel: false, hasPredictions: false, hasClusters: false, labelCount: 0,
-      });
-      const hook = renderHook(() => useEngine(), {
-        wrapper: ({ children }: { children: React.ReactNode }) => React.createElement(EngineProvider, null, children),
-      });
-      await waitFor(() => {
-        expect(hook.result.current.error).toBeNull();
-        expect(hook.result.current.status).toBe('online');
-        expect(hook.result.current.endpoint?.token).toBe('revived-tok');
-      });
-      expect(restartCalls).toBe(1);
-      expect(reopenedPaths).toEqual(['C:/Workspaces/active_er']);
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.getEngineEndpoint.mockImplementation(async () => {
+      engineHealthy = false;
+      return { status: 'ok', data: { port: 8001, token: 'dead-tok', pid: 50 } };
+    });
+    tauriMocks.restartEngine.mockImplementation(async () => {
+      restartCalls += 1;
+      engineHealthy = allowHealthyRestart;
+      return {
+        status: 'ok',
+        data: { port: 8001, token: 'revived-tok', pid: 51, base_url: 'http://127.0.0.1:8001/api/v1', version: '0.1.0' },
+      };
+    });
 
-      allowHealthyRestart = false;
-      await act(async () => {
-        await hook.result.current.retryConnect();
-      });
-      expect(hook.result.current.status).toBe('error');
-      hook.unmount();
-    } finally {
-      vi.doUnmock('@tauri-apps/api/core');
-      vi.doUnmock('@tauri-apps/api/event');
-      vi.doUnmock('../bindings');
-      vi.resetModules();
-    }
+    useUIStore.getState().setSelectedProject('C:/Workspaces/active_er', {
+      id: 'C:/Workspaces/active_er', name: 'Active ER', path: 'C:/Workspaces/active_er', linkMode: 'dedupe_only',
+      activeModelVersion: null, isModelApplied: false, hasSources: true, isProfiled: true, isNormalized: true,
+      hasModel: false, hasPredictions: false, hasClusters: false, labelCount: 0,
+    });
+    const hook = renderHook(() => useEngine(), {
+      wrapper: ({ children }: { children: React.ReactNode }) => React.createElement(EngineProvider, null, children),
+    });
+    await waitFor(() => {
+      expect(hook.result.current.error).toBeNull();
+      expect(hook.result.current.status).toBe('online');
+      expect(hook.result.current.endpoint?.token).toBe('revived-tok');
+    });
+    expect(restartCalls).toBe(1);
+    expect(reopenedPaths).toEqual(['C:/Workspaces/active_er']);
+
+    allowHealthyRestart = false;
+    await act(async () => {
+      await hook.result.current.retryConnect();
+    });
+    expect(hook.result.current.status).toBe('error');
+    hook.unmount();
   });
 });
 
@@ -801,20 +1057,13 @@ describe('useJobEventSync model metadata & chronological hydration', () => {
   afterEach(cleanupClientTest);
 
   it('syncs model metadata, chronological hydration, reconnectSeq, and engine.restarted in useJobEventSync', async () => {
-    const { notifications: freshNotifications } = await import('@mantine/notifications');
-    const { useUIStore: freshUI } = await import('@/state/useUIStore');
-    const { useJobStore: freshJobStore } = await import('@/state/useJobStore');
-    const { QueryClient: FreshQC, QueryClientProvider: FreshQCP } = await import('@tanstack/react-query');
-    const { EngineProvider } = await import('@/context/EngineContext');
-    const { useJobEventSync, syncActiveModelMetadata } = await import('@/hooks/useJobEventSync');
-
-    const toastSpy = vi.spyOn(freshNotifications, 'show').mockReturnValue('t1');
+    const toastSpy = vi.spyOn(notifications, 'show').mockReturnValue('t1');
     let modelFetches = 0;
-    freshUI.getState().setSelectedProject('proj_rt_sync', {
+    useUIStore.getState().setSelectedProject('proj_rt_sync', {
       id: 'proj_rt_sync', name: 'RT', path: 'C:/rt', linkMode: 'dedupe_only', activeModelVersion: 1, isModelApplied: false,
       hasSources: true, isProfiled: true, isNormalized: true, hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 2,
     });
-    freshJobStore.getState().handleJobEvent({ event_type: 'job.started', job_id: 'j_hyd_tr', kind: 'train_em', progress: 0.5 });
+    useJobStore.getState().handleJobEvent({ event_type: 'job.started', job_id: 'j_hyd_tr', kind: 'train_em', progress: 0.5 });
     server.use(
       getHealthCheckApiV1HealthGetMockHandler(() => buildHealthResponse()),
       getListJobsApiV1JobsGetMockHandler(() =>
@@ -834,15 +1083,15 @@ describe('useJobEventSync model metadata & chronological hydration', () => {
       ),
     );
 
-    const qc = new FreshQC({ defaultOptions: { queries: { retry: false } } });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const invSpy = vi.spyOn(qc, 'invalidateQueries');
     const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
-      React.createElement(FreshQCP, { client: qc }, React.createElement(EngineProvider, null, children));
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
 
     const { unmount } = renderHook(() => useJobEventSync(ENDPOINT), { wrapper });
     await waitFor(() => {
       expect(modelFetches).toBeGreaterThanOrEqual(2);
-      expect(freshUI.getState().projectMetadata).toMatchObject({
+      expect(useUIStore.getState().projectMetadata).toMatchObject({
         activeModelVersion: 3,
         isModelApplied: true,
         decisionThreshold: 4.2,
@@ -860,6 +1109,6 @@ describe('useJobEventSync model metadata & chronological hydration', () => {
     await p2;
     res1({ rows: [{ version: 'v4', applied: true, threshold_weight: 1.1 }] });
     await p1;
-    expect(freshUI.getState().projectMetadata).toMatchObject({ activeModelVersion: 5, decisionThreshold: 5.5 });
+    expect(useUIStore.getState().projectMetadata).toMatchObject({ activeModelVersion: 5, decisionThreshold: 5.5 });
   });
 });

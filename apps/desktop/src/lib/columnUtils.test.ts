@@ -139,15 +139,19 @@ describe('useProjectColumns discovery, filtering, and error fallback', () => {
             { name: 'src_customers' },
             { name: 'raw_items' },
             { name: 'items' },
+            { name: 'user_profile_id' },
+            { name: 'clusters_archive' },
+            { name: 'clustersx' },
+            { name: 'scoredx' },
             { table_name: 'orders' },
-            { table_name: 'profile_orders' },
+            { table_name: 'PROFILE_orders' },
             { name: 'tf_first_name' },
             { name: 'clusters' },
-            { name: 'clusters_v2' },
+            { name: 'CLUSTERS_v2' },
             { name: 'edges_v1' },
             { name: 'graph_v1' },
             { name: 'scored' },
-            { name: 'scored_v1' },
+            { name: 'SCORED_v1' },
             { name: 'pool_v1' },
             { name: '_tmp' },
             { name: '__splink_m' },
@@ -178,7 +182,7 @@ describe('useProjectColumns discovery, filtering, and error fallback', () => {
 
     const { result: filtered } = renderHook(() => useProjectColumns(client, false, 'p_merge'), { wrapper });
     await waitFor(() => expect(filtered.current).toEqual(['amount', 'city', 'first_name', 'last_name', 'raw_given']));
-    expect(schemaTargets.sort()).toEqual(['items', 'no_cols_src', 'orders', 'raw_items', 'src_customers']);
+    expect(schemaTargets.sort()).toEqual(['clustersx', 'items', 'no_cols_src', 'orders', 'raw_items', 'scoredx', 'src_customers', 'user_profile_id']);
 
     const { result: withInternal } = renderHook(() => useProjectColumns(client, true, 'p_merge'), { wrapper });
     await waitFor(() =>

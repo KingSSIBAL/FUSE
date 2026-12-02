@@ -25,7 +25,7 @@ const CHUNKS: Array<[RegExp | string, string]> = [
 const isStrykerSandbox =
   __dirname.includes('.stryker-tmp') ||
   process.cwd().includes('.stryker-tmp') ||
-  process.argv.some((arg) => arg.toLowerCase().includes('stryker')) ||
+  process.argv.some((arg) => arg.includes('@stryker-mutator') || arg.includes('.stryker-tmp')) ||
   Boolean(process.env['STRYKER_MUTATOR_RUNNER']);
 
 export default defineConfig({
@@ -60,6 +60,7 @@ export default defineConfig({
   },
   test: {
     environment: 'happy-dom',
+    ...(isStrykerSandbox ? {} : { poolOptions: { forks: { minForks: 1, maxForks: 6 } }, testTimeout: 10000 }),
     include: isStrykerSandbox
       ? [
           'src/api/client.test.ts',
