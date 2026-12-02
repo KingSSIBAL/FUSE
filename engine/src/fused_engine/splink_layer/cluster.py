@@ -25,6 +25,9 @@ logger = logging.getLogger(__name__)
 type _Con = duckdb.DuckDBPyConnection
 
 _GM_FETCH_CHUNK_SIZE: int = 10_000
+GM_MAX_NON_CLIQUE_EDGES: int = 200_000
+GM_TOP_CANDIDATE_CLUSTERS: int = 2_000
+GM_BATCH_EDGE_LIMIT: int = 50_000
 
 
 def _iter_rows(con: _Con, sql: str) -> Iterator[tuple[Any, ...]]:
@@ -401,6 +404,115 @@ def _run_splink_gm(con: _Con, cs: str, es: str, *, include_node_centrality: bool
         _c.drop_created_tables(con, lnk)
 
 
+def _build_gm_cluster_stats(con: _Con, cs: str, es: str, drop_tbls: list[str]) -> str:
+    cs_q, es_q = escape_identifier(cs), escape_identifier(es)
+    cstats = f"_fused_gm_cstats_{uuid.uuid4().hex[:8]}"
+    con.execute(
+        f'CREATE OR REPLACE TEMP TABLE "{cstats}" AS '
+        f"WITH cn AS (SELECT cluster_id AS rc, CAST(cluster_id AS VARCHAR) AS cid, COUNT(DISTINCT CAST(unique_id AS VARCHAR))::BIGINT AS n_nodes FROM {cs_q} GROUP BY cluster_id), "
+        f"de AS (SELECT CAST(cl.cluster_id AS VARCHAR) AS cid, LEAST(CAST(e.unique_id_l AS VARCHAR), CAST(e.unique_id_r AS VARCHAR)) AS u, GREATEST(CAST(e.unique_id_l AS VARCHAR), CAST(e.unique_id_r AS VARCHAR)) AS v "
+        f"FROM {es_q} e JOIN {cs_q} cl ON CAST(e.unique_id_l AS VARCHAR) = CAST(cl.unique_id AS VARCHAR) JOIN {cs_q} cr ON CAST(e.unique_id_r AS VARCHAR) = CAST(cr.unique_id AS VARCHAR) "
+        "WHERE cl.cluster_id = cr.cluster_id AND CAST(e.unique_id_l AS VARCHAR) != CAST(e.unique_id_r AS VARCHAR) GROUP BY 1, 2, 3), "
+        "ce AS (SELECT cid, COUNT(*)::BIGINT AS n_edges FROM de GROUP BY cid) "
+        "SELECT n.rc, n.cid, n.n_nodes, COALESCE(e.n_edges, 0)::BIGINT AS n_edges, "
+        "CASE WHEN n.n_nodes > 1 THEN LEAST(1.0, GREATEST(0.0, 2.0 * COALESCE(e.n_edges, 0)::DOUBLE / (n.n_nodes::DOUBLE * (n.n_nodes::DOUBLE - 1.0)))) ELSE 1.0 END AS density, "
+        "(n.n_nodes >= 3 AND COALESCE(e.n_edges, 0) = (n.n_nodes * (n.n_nodes - 1)) // 2) AS is_clique "
+        "FROM cn n LEFT JOIN ce e ON n.cid = e.cid WHERE n.n_nodes > 1"
+    )
+    drop_tbls.append(cstats)
+    return cstats
+
+
+def _fill_clique_metrics(con: _Con, cs: str, cstats: str, *, include_node_centrality: bool, include_cluster_density: bool, cent: dict[Any, float], dens: dict[Any, float]) -> None:
+    if include_cluster_density:
+        for (rc,) in _iter_rows(con, f'SELECT rc FROM "{cstats}" WHERE is_clique'):
+            dens[rc] = 1.0
+    if include_node_centrality:
+        q_nodes = f'SELECT DISTINCT c.unique_id FROM {escape_identifier(cs)} c JOIN "{cstats}" s ON CAST(c.cluster_id AS VARCHAR) = s.cid WHERE s.is_clique'
+        for (uid,) in _iter_rows(con, q_nodes):
+            cent[uid] = 1.0
+
+
+def _fill_uncovered_density(con: _Con, cstats: str, sel_t: str | None, dens: dict[Any, float]) -> None:
+    where = f'NOT is_clique AND cid NOT IN (SELECT cid FROM "{sel_t}")' if sel_t else "NOT is_clique"
+    for rc, d_val in _iter_rows(con, f'SELECT rc, density FROM "{cstats}" WHERE {where}'):
+        dens[rc] = float(d_val)
+
+
+def _select_gm_candidate_clusters(con: _Con, cstats: str, cand_edges: int, drop_tbls: list[str]) -> str:
+    sel_t = f"_fused_gm_sel_{uuid.uuid4().hex[:8]}"
+    drop_tbls.append(sel_t)
+    if cand_edges > int(GM_MAX_NON_CLIQUE_EDGES):
+        top_k = max(1, int(GM_TOP_CANDIDATE_CLUSTERS))
+        logger.info("Capping igraph graph metrics to top %d non-clique clusters (%d edges > %d limit)", top_k, cand_edges, int(GM_MAX_NON_CLIQUE_EDGES))
+        con.execute(
+            f'CREATE OR REPLACE TEMP TABLE "{sel_t}" AS SELECT cid, n_edges FROM "{cstats}" WHERE NOT is_clique AND n_edges > 0 '
+            f"ORDER BY (n_nodes > 20 OR (density < 0.5 AND n_nodes >= 3)) DESC, n_nodes DESC, density ASC, cid ASC LIMIT {top_k}"
+        )
+    else:
+        con.execute(f'CREATE OR REPLACE TEMP TABLE "{sel_t}" AS SELECT cid, n_edges FROM "{cstats}" WHERE NOT is_clique AND n_edges > 0')
+    return sel_t
+
+
+def _run_splink_gm_batch(con: _Con, cs: str, es: str, batch_cids: list[str], *, include_node_centrality: bool, include_cluster_density: bool, cent: dict[Any, float], dens: dict[Any, float], bridges: list[tuple[Any, Any]]) -> None:
+    tok = uuid.uuid4().hex[:8]
+    b_ids, b_cs, b_es = f"_fused_gm_bids_{tok}", f"_fused_gm_bcs_{tok}", f"_fused_gm_bes_{tok}"
+    cs_q, es_q = escape_identifier(cs), escape_identifier(es)
+    cs_cols, es_cols = _cols_sql(con, cs_q), _cols_sql(con, es_q, "e")
+    try:
+        con.execute(f'CREATE OR REPLACE TEMP TABLE "{b_ids}" AS SELECT UNNEST(?::VARCHAR[]) AS cid', [batch_cids])
+        con.execute(f'CREATE OR REPLACE TEMP TABLE "{b_cs}" AS SELECT {cs_cols} FROM {cs_q} WHERE CAST(cluster_id AS VARCHAR) IN (SELECT cid FROM "{b_ids}")')
+        con.execute(
+            f'CREATE OR REPLACE TEMP TABLE "{b_es}" AS SELECT {es_cols} FROM {es_q} e '
+            f'JOIN "{b_cs}" cl ON CAST(e.unique_id_l AS VARCHAR) = CAST(cl.unique_id AS VARCHAR) '
+            f'JOIN "{b_cs}" cr ON CAST(e.unique_id_r AS VARCHAR) = CAST(cr.unique_id AS VARCHAR) WHERE cl.cluster_id = cr.cluster_id'
+        )
+        _run_splink_gm(con, b_cs, b_es, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
+    finally:
+        _drop_tbls(con, b_ids, b_cs, b_es)
+
+
+def _execute_gm_batches(con: _Con, cs: str, es: str, sel_t: str, batch_limit: int, *, include_node_centrality: bool, include_cluster_density: bool, cent: dict[Any, float], dens: dict[Any, float], bridges: list[tuple[Any, Any]]) -> None:
+    batches: list[list[str]] = []
+    cur_cids: list[str] = []
+    cur_edges = 0
+    for cid, ec in _iter_rows(con, f'SELECT cid, n_edges FROM "{sel_t}" ORDER BY n_edges DESC, cid ASC'):
+        ec_i = int(ec or 0)
+        if cur_cids and cur_edges + ec_i > batch_limit:
+            batches.append(cur_cids)
+            cur_cids, cur_edges = [], 0
+        cur_cids.append(str(cid))
+        cur_edges += ec_i
+    if cur_cids:
+        batches.append(cur_cids)
+    for batch_cids in batches:
+        _run_splink_gm_batch(con, cs, es, batch_cids, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
+
+
+def _run_batched_splink_gm(con: _Con, cs: str, es: str, drop_tbls: list[str], *, include_node_centrality: bool, include_cluster_density: bool, cent: dict[Any, float], dens: dict[Any, float], bridges: list[tuple[Any, Any]]) -> None:
+    cstats = _build_gm_cluster_stats(con, cs, es, drop_tbls)
+    row = con.execute(
+        f"SELECT SUM(CASE WHEN is_clique THEN 1 ELSE 0 END)::BIGINT, "
+        f"SUM(CASE WHEN NOT is_clique AND n_edges > 0 THEN 1 ELSE 0 END)::BIGINT, "
+        f'COALESCE(SUM(CASE WHEN NOT is_clique AND n_edges > 0 THEN n_edges ELSE 0 END), 0)::BIGINT FROM "{cstats}"'
+    ).fetchone()
+    n_cliques, n_cand, cand_edges = (int(row[0] or 0), int(row[1] or 0), int(row[2] or 0)) if row else (0, 0, 0)
+    if n_cliques > 0:
+        _fill_clique_metrics(con, cs, cstats, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens)
+    if n_cand == 0 or cand_edges == 0:
+        if include_cluster_density:
+            _fill_uncovered_density(con, cstats, None, dens)
+        return
+    batch_limit = max(1, int(GM_BATCH_EDGE_LIMIT))
+    if n_cliques == 0 and cand_edges <= min(int(GM_MAX_NON_CLIQUE_EDGES), batch_limit):
+        _run_splink_gm(con, cs, es, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
+        return
+    sel_t = _select_gm_candidate_clusters(con, cstats, cand_edges, drop_tbls)
+    if include_cluster_density:
+        _fill_uncovered_density(con, cstats, sel_t, dens)
+    _execute_gm_batches(con, cs, es, sel_t, batch_limit, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
+
+
 def compute_splink_graph_metrics(
     con: _Con, clusters_table: str, edges_table: str, *, include_node_centrality: bool = True, include_cluster_density: bool = True, hairball_node_cutoff: int = 500
 ) -> tuple[dict[Any, float], list[tuple[Any, Any]], dict[Any, float]]:
@@ -409,7 +521,7 @@ def compute_splink_graph_metrics(
     try:
         if _has_rows(con, cs) and _has_rows(con, es):
             cs, es = _adapt_gm_subtables(con, cs, es, drop_tbls)
-            _run_splink_gm(con, cs, es, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
+            _run_batched_splink_gm(con, cs, es, drop_tbls, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
     finally:
         _drop_tbls(con, *drop_tbls)
     return cent, sorted(bridges, key=lambda b: (str(b[0]), str(b[1]))), dens

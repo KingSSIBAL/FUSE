@@ -392,7 +392,8 @@ def test_run_cluster_job_omitted_version_prefers_active_model_and_stages_cleanly
         assert len(write_calls) == 1
         q_sql, out_pq, mounted_as = write_calls[0]
         assert "_fused_persist_clusters_tmp" not in q_sql
-        assert "clusters_v2__staging" in q_sql
+        assert "clusters_v2__staging" not in q_sql
+        assert "QUALIFY ROW_NUMBER()" in q_sql
         assert out_pq.name == "clusters_v2.parquet"
         assert mounted_as == "clusters_v2"
         assert not (st.cache_dir / "clusters_v0001.parquet").exists()
@@ -576,3 +577,63 @@ def test_compute_cluster_graph_metrics_excludes_2node_pairs_from_igraph_above_10
         assert any(c["cluster_id"] == "tri" and "Critical bridge edge detected" in c["reason"] for c in gm.suspicious_clusters)
     finally:
         con.close()
+
+
+def _rel_type(con: duckdb.DuckDBPyConnection, name: str) -> str | None:
+    row = con.execute("SELECT table_type FROM information_schema.tables WHERE table_schema = 'main' AND table_name = ?", [name]).fetchone()
+    return str(row[0]) if row else None
+
+
+def test_cluster_pipeline_streams_parquet_views_without_base_table_materialization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify cluster_predictions, persist_clusters, and apply_bridge_resolution_to_clusters stream directly via Parquet views."""
+    with ProjectStore(tmp_path / "stream_clusters") as st:
+        st.initialize_layout("StreamClusters")
+        with st.uow() as s:
+            s.add_all([Job(id="j_stream", kind="cluster", status="running"), ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={"link_type": "dedupe_only"})])
+        st.write_config({**st.read_config(), "active_model_version": "v1", "sources": [{"name": "a"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            st.write_parquet_atomic("SELECT i::VARCHAR AS unique_id FROM range(1, 7) t(i)", st.sources_dir / "src_a.parquet", con=con, mount_view_as="src_a")
+            spq = st.pairs_dir / "bh1" / "scored" / "v1" / "part_0.parquet"
+            spq.parent.mkdir(parents=True, exist_ok=True)
+            con.execute(f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 6.0::DOUBLE AS match_weight UNION ALL SELECT '3', '4', 6.0) TO '{spq.as_posix()}' (FORMAT PARQUET)")
+
+            ctx = JobContext("j_stream", "cluster", {"threshold_match_weight": 0.0, "model_version": "v1"}, st, threading.Event())
+            summ = runner.cluster_predictions(con=con, scored_dir=[spq], threshold_match_weight=0.0, output_table="clusters", input_tables=["src_a"], ctx=ctx)
+            assert (summ.total_records, summ.total_clusters, summ.multi_record_clusters) == (6, 4, 2)
+            assert _rel_type(con, "clusters") == "VIEW"
+            assert [r[0] for r in con.execute("DESCRIBE clusters").fetchall()] == ["cluster_id", "unique_id"]
+
+            write_sqls: list[str] = []
+            orig_wpa = st.write_parquet_atomic
+
+            def _spy_wpa(query_sql: str, target_path: Path | str, *, con: Any = None, mount_view_as: str | None = None) -> int:
+                write_sqls.append(query_sql)
+                return orig_wpa(query_sql, target_path, con=con, mount_view_as=mount_view_as)
+
+            monkeypatch.setattr(st, "write_parquet_atomic", _spy_wpa)
+            runner.persist_clusters(store=st, model_version="v1", clusters_table="clusters", con=con, threshold_weight=0.0)
+            assert len(write_sqls) == 1
+            assert "clusters_v1__staging" not in write_sqls[0]
+            assert "QUALIFY ROW_NUMBER()" in write_sqls[0]
+            assert _rel_type(con, "clusters_v1") == "VIEW"
+            assert _rel_type(con, "clusters") == "VIEW"
+            assert (st.cache_dir / "clusters_v1.parquet").is_file()
+            assert list(st.temp_dir.glob("_fused_clusters_*.parquet")) == []
+
+            cmap_before = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            c1, c2 = cmap_before["1"], cmap_before["3"]
+            write_sqls.clear()
+            finalize = runner.apply_bridge_resolution_to_clusters(st, "b_new", [c1, c2], "merge", c1, model_version="v1")
+            finalize(True)
+            assert len(write_sqls) == 1
+            assert "_fused_bridge_res" not in write_sqls[0]
+            assert _rel_type(con, "clusters_v1") == "VIEW"
+            assert _rel_type(con, "clusters") == "VIEW"
+            cmap_after = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert cmap_after["1"] == cmap_after["2"] == cmap_after["3"] == cmap_after["4"] == cmap_after["b_new"] == c1
+
+            inc_res = incremental.match_incremental_subgraph(con, st, [_lnk("inc_1", ("1", 7.0))], clusters_table="clusters", threshold_weight=0.0, model_version="v1")
+            assert inc_res["assigned"] == [{"unique_id": "inc_1", "cluster_id": c1, "status": "joined"}]
+        finally:
+            con.close()
