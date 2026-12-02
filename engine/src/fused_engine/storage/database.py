@@ -164,7 +164,7 @@ MIGRATIONS: dict[str, Callable[[Connection], None]] = {"1.1.0": _m_1_1, "1.2.0":
 
 
 def _vtuple(v: str) -> tuple[int, ...]:
-    return tuple(int("".join(c for c in t if c.isdigit()) or "0") for t in v.strip().split("."))
+    return tuple(int("".join(c for c in t if c.isascii() and c.isdigit()) or "0") for t in v.strip().split("."))
 
 
 def run_migrations(engine: Engine, sqlite_path: Path | None = None) -> str:

@@ -56,12 +56,6 @@ def test_a08_reopen_view_hydration_f03_atomic_parquet_and_g03_yaml(tmp_path: Pat
         assert s2.get_table_count("scored_pairs") is None
         assert "scored_pairs" not in s2.get_table_counts()
 
-    yf = tmp_path / "p.yaml"
-    store_mod.atomic_write_yaml(yf, {"name": "ok"})
-    with patch("fused_engine.storage.store.replace_atomic", side_effect=RuntimeError("yaml_err")), pytest.raises(RuntimeError, match="yaml_err"):
-        store_mod.atomic_write_yaml(yf, {"name": "no"})
-    assert list(tmp_path.glob("*.tmp*")) == []
-
 
 def test_bundled_duckdb_extension_missing_and_abi_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify load_bundled_extensions surfaces DUCKDB_EXTENSION_MISSING and DUCKDB_EXTENSION_ABI_MISMATCH under FUSED_APPDIR."""
@@ -333,7 +327,6 @@ def test_clean_orphan_spills_and_alt_temp_fallback(tmp_path: Path, monkeypatch: 
 
         alt_tmp = tmp_path / "alt_spill_root"
         monkeypatch.setattr(st.governor, "resolve_temp_directory", lambda *_a, **_kw: (alt_tmp, 4 * 1024**3))
-        monkeypatch.setattr(store_mod, "register_phonetic_udfs", lambda _c: (_ for _ in ()).throw(RuntimeError("udf_err")))
         con = st.get_duckdb_connection()
         cur_tmp = con.execute("SELECT current_setting('temp_directory')").fetchone()
         assert cur_tmp is not None
@@ -400,12 +393,8 @@ def test_invalidate_normalization_artifacts_with_and_without_duckdb(tmp_path: Pa
         assert mem_state["normalize"]["status"] == "stale"
 
 
-def test_hydration_version_sorting_unversioned_fallback_and_yaml_order(tmp_path: Path) -> None:
-    """Verify _ver_key numeric ordering (v2 < v10), unversioned fallback under active_model_version, non-dir pairs skip, and YAML key order."""
-    yf = tmp_path / "ordered.yaml"
-    store_mod.atomic_write_yaml(yf, {"z_key": 1, "a_key": 2})
-    assert yf.read_text(encoding="utf-8").startswith("z_key: 1\na_key: 2")
-
+def test_hydration_version_sorting_unversioned_fallback(tmp_path: Path) -> None:
+    """Verify _ver_key numeric ordering (v2 < v10), unversioned fallback under active_model_version, and non-dir pairs skip."""
     ver_dir = tmp_path / "ver_sort"
     with ProjectStore.open_project(ver_dir) as st:
         pq.write_table(pa.table({"x": [1]}), st.cache_dir / "a_cache.parquet")

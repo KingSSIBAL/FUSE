@@ -11,10 +11,14 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 import duckdb
 import portalocker
@@ -1147,3 +1151,42 @@ def test_storage_ver_key_meta_noop_and_reinit_guards(tmp_path: Path, monkeypatch
             s.delete(m2)
         st2._config_cache = None
         assert st2.read_config() == {}
+
+
+def test_sqlite_ro_uri_special_chars_and_seed_meta_commit_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _read_sqlite_config_ro handles '#'/'%' paths via as_uri() and _seed_or_load_meta caches only after SQLite commit."""
+    # Arrange
+    proj_dir = tmp_path / "Proj #1 %20"
+    with ProjectStore.open_project(proj_dir, project_name="HashProj") as st:
+        st.write_config({**st.read_config(), "governor_memory_limit_mb": 512, "governor_threads": 2})
+        assert not st.yaml_path.exists()
+
+    # Act
+    ro_cfg = store_mod._read_sqlite_config_ro(proj_dir / "project.sqlite")
+    with ProjectStore.open_project(proj_dir, hydrate=False) as reopened:
+        gov_mem = reopened.governor.override_mem_limit
+        gov_threads = reopened.governor.override_threads
+
+    # Assert
+    assert ro_cfg is not None
+    assert ro_cfg["name"] == "HashProj"
+    assert (gov_mem, gov_threads) == (512 * 1024**2, 2)
+
+    # Commit failure during _seed_or_load_meta must not poison _config_cache
+    race_store = ProjectStore(":memory:", in_memory=True)
+    try:
+        sdb.run_migrations(race_store.get_sqlite_engine())
+        orig_sess = race_store.get_sqlite_session
+
+        @contextmanager
+        def _failing_commit() -> Generator[Any, None, None]:
+            with orig_sess() as s:
+                yield s
+                raise RuntimeError("commit_boom")
+
+        monkeypatch.setattr(race_store, "get_sqlite_session", _failing_commit)
+        with pytest.raises(RuntimeError, match="commit_boom"):
+            store_mod._seed_or_load_meta(race_store, "Uncommitted")
+        assert race_store._config_cache is None
+    finally:
+        race_store.close()

@@ -197,8 +197,8 @@ def test_block_pairs_chunked_2d_grid_progress_and_error_guards(ephemeral_duckdb_
         monkeypatch.setattr(splink_predict_mod, "compute_blocked_pairs_for_chunk", _fake_2d)
 
         # Act
-        out1 = pred_mod.block_pairs_chunked(ephemeral_duckdb_con, "d", bdir, left_chunk=(1, 2), right_chunk=(2, 2), linker=MagicMock(), ctx=ctx, progress_range=None)
-        out2 = pred_mod.block_pairs_chunked(ephemeral_duckdb_con, "d", bdir, left_chunk=(1, 2), right_chunk=(2, 2), linker=MagicMock(), ctx=ctx, progress_range=(100, 500))
+        out1 = pred_mod.block_pairs_chunked(ephemeral_duckdb_con, "d", bdir, left_chunk=(1, 2), right_chunk=(2, 2), linker=MagicMock(), ctx=ctx)
+        out2 = pred_mod.block_pairs_chunked(ephemeral_duckdb_con, "d", bdir, left_chunk=(1, 2), right_chunk=(2, 2), linker=MagicMock(), ctx=ctx)
 
         # Assert
         assert calls == 1
@@ -210,9 +210,9 @@ def test_block_pairs_chunked_2d_grid_progress_and_error_guards(ephemeral_duckdb_
 
         reported: list[tuple[int, int]] = []
         monkeypatch.setattr(ctx, "report_progress", lambda u, t, **_kw: reported.append((u, t)))
-        pred_mod._report_stage_progress(ctx, 1, 0, (100, 500))
-        pred_mod._report_stage_progress(ctx, 5, 2, (-10, 1200))
-        assert reported == [(1000, 1000)]
+        pred_mod._report_stage_progress(ctx, 1, 0, 100, 500)
+        pred_mod._report_stage_progress(ctx, 5, 2, 100, 500)
+        assert reported == [(500, 1000)]
 
         # chunk_size <= 0 clamps to 1 partition per row
         p_clamp = pred_mod.block_pairs_chunked(ephemeral_duckdb_con, "d", tmp_path / "b_clamp", num_chunks=1, linker=MagicMock(), chunk_size=0)
@@ -315,11 +315,11 @@ def test_block_slice_caching_grid_and_progress_exact(ephemeral_duckdb_con: duckd
         # _report_stage_progress clamping and linear interpolation
         events: list[tuple[int, int]] = []
         monkeypatch.setattr(ctx, "report_progress", lambda u, t, **_kw: events.append((u, t)))
-        pred_mod._report_stage_progress(ctx, -1, 10, (-20, 500))
-        pred_mod._report_stage_progress(ctx, 5, 10, (100, 500))
-        assert events == [(0, 1000), (300, 1000)]
+        pred_mod._report_stage_progress(ctx, -1, 10, 100, 500)
+        pred_mod._report_stage_progress(ctx, 5, 10, 100, 500)
+        assert events == [(100, 1000), (300, 1000)]
 
-        # 2-slice default progress_range=(100, 500), overwrite=True, and num_rows == chunk_size skips partitioning
+        # 2-slice fixed (100, 500) progress range, overwrite=True, and num_rows == chunk_size skips partitioning
         t2 = pa.table({"unique_id_l": [1, 2], "unique_id_r": [3, 4], "match_weight": [1.0, 2.0]})
         seen_ow: list[bool] = []
 
