@@ -653,8 +653,36 @@ def execute_clusters_export_job(ctx: JobContext) -> Path:
                 drop_rel(dcon, view_name)
 
 
+def _build_scored_clusters_query(q_tbl: str, q_c_uid: str, m_uid: str, weights_cte: str, *, hb_cutoff: int, threshold: float, limit: int, offset: int, min_density: float | None) -> tuple[str, list[float]]:
+    hb_edge_cutoff = max(5000, hb_cutoff * 10)
+    filter_density = min_density is not None and min_density > 0.0
+    cte_limit = "" if filter_density else f" ORDER BY size DESC, cluster_id LIMIT {int(limit)} OFFSET {int(offset)}"
+    density_expr = "CASE WHEN tc.size <= 1 THEN 1.0::DOUBLE ELSE LEAST(1.0::DOUBLE, (2.0 * COALESCE(ec.edge_cnt, 0.0)) / (tc.size::DOUBLE * (tc.size - 1)::DOUBLE)) END"
+    base_ctes = (
+        f"WITH top_clusters AS (SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label FROM {q_tbl} GROUP BY cluster_id{cte_limit}), "
+        f"members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cluster_id, {m_uid} AS uid FROM {q_tbl} c JOIN top_clusters tc ON CAST(c.cluster_id AS VARCHAR) = tc.cluster_id WHERE tc.size > 1), "
+        f"{weights_cte}"
+    )
+    select_body = (
+        f"SELECT tc.cluster_id, tc.size, {density_expr} AS density, "
+        f"(tc.size > {hb_cutoff} OR COALESCE(ec.edge_cnt, 0) > {hb_edge_cutoff}) AS is_oversized_hairball, "
+        f"tc.canonical_label, ec.min_weight, ec.max_weight, ec.mean_weight "
+        f"FROM top_clusters tc LEFT JOIN edge_counts ec ON tc.cluster_id = ec.cluster_id"
+    )
+    if min_density is not None and min_density > 0.0:
+        sql = f"{base_ctes}, scored_clusters AS ({select_body}) SELECT cluster_id, size, density, is_oversized_hairball, canonical_label, min_weight, max_weight, mean_weight FROM scored_clusters WHERE density >= ? ORDER BY size DESC, cluster_id LIMIT {int(limit)} OFFSET {int(offset)}"
+        return sql, [threshold, float(min_density)]
+    return f"{base_ctes} {select_body} ORDER BY tc.size DESC, tc.cluster_id", [threshold]
+
+
 @router.get("/outputs/clusters", response_model=list[ClusterSummaryItem])
-def list_clusters(limit: Annotated[int, Query(ge=1, le=5000)] = 500, model_version: Annotated[str | None, Query()] = None, store: ProjectStore = Depends(get_current_store)) -> list[ClusterSummaryItem]:
+def list_clusters(
+    limit: Annotated[int, Query(ge=1, le=5000)] = 500,
+    model_version: Annotated[str | None, Query()] = None,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+    min_density: Annotated[float | None, Query(ge=0.0, le=1.0)] = None,
+    store: ProjectStore = Depends(get_current_store),
+) -> list[ClusterSummaryItem]:
     try:
         with contextlib.closing(store.get_duckdb_cursor()) as con:
             tbl, threshold, scored_src, cfg, hb_cutoff = _resolve_clusters_context(con, store, model_version)
@@ -669,22 +697,15 @@ def list_clusters(limit: Annotated[int, Query(ge=1, le=5000)] = 500, model_versi
             if (sp_info := _scored_pair_info(con, use_comp, scored_src=scored_src, preferred_uid=pref_uid, source_canon_map=src_canon_map)) is None:
                 raw_unscored = (
                     con.sql(
-                        f"SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, 1.0::DOUBLE AS density, (COUNT(*) > {hb_cutoff}) AS is_oversized_hairball, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label, NULL::DOUBLE AS min_weight, NULL::DOUBLE AS max_weight, NULL::DOUBLE AS mean_weight FROM {q_tbl} GROUP BY cluster_id ORDER BY size DESC, cluster_id LIMIT {int(limit)}"
+                        f"SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, 1.0::DOUBLE AS density, (COUNT(*) > {hb_cutoff}) AS is_oversized_hairball, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label, NULL::DOUBLE AS min_weight, NULL::DOUBLE AS max_weight, NULL::DOUBLE AS mean_weight FROM {q_tbl} GROUP BY cluster_id ORDER BY size DESC, cluster_id LIMIT {int(limit)} OFFSET {int(offset)}"
                     )
                     .to_arrow_table()
                     .to_pylist()
                 )
                 return [ClusterSummaryItem.model_validate(r) for r in raw_unscored]
             m_uid = _clusters_uid_sql({c.lower() for c in describe_cols(con, tbl)}, alias="c", is_ms=use_comp, source_canon_map=src_canon_map, lower_pfx=True, uid_col=c_uid_col)
-            weights_cte = _intra_cluster_weights_cte_sql(sp_info, "?")
-            hb_edge_cutoff = max(5000, hb_cutoff * 10)
-            sql = (
-                f"WITH top_clusters AS (SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label FROM {q_tbl} GROUP BY cluster_id ORDER BY size DESC, cluster_id LIMIT {int(limit)}), "
-                f"members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cluster_id, {m_uid} AS uid FROM {q_tbl} c JOIN top_clusters tc ON CAST(c.cluster_id AS VARCHAR) = tc.cluster_id WHERE tc.size > 1), "
-                f"{weights_cte} "
-                f"SELECT tc.cluster_id, tc.size, CASE WHEN tc.size <= 1 THEN 1.0::DOUBLE ELSE LEAST(1.0::DOUBLE, (2.0 * COALESCE(ec.edge_cnt, 0.0)) / (tc.size::DOUBLE * (tc.size - 1)::DOUBLE)) END AS density, (tc.size > {hb_cutoff} OR COALESCE(ec.edge_cnt, 0) > {hb_edge_cutoff}) AS is_oversized_hairball, tc.canonical_label, ec.min_weight, ec.max_weight, ec.mean_weight FROM top_clusters tc LEFT JOIN edge_counts ec ON tc.cluster_id = ec.cluster_id ORDER BY tc.size DESC, tc.cluster_id"
-            )
-            return [ClusterSummaryItem.model_validate(r) for r in con.execute(sql, [threshold]).to_arrow_table().to_pylist()]
+            sql, params = _build_scored_clusters_query(q_tbl, q_c_uid, m_uid, _intra_cluster_weights_cte_sql(sp_info, "?"), hb_cutoff=hb_cutoff, threshold=threshold, limit=limit, offset=offset, min_density=min_density)
+            return [ClusterSummaryItem.model_validate(r) for r in con.execute(sql, params).to_arrow_table().to_pylist()]
     except HTTPException:
         raise
     except Exception as exc:

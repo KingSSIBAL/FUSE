@@ -689,3 +689,107 @@ def test_incremental_job_marks_export_and_dashboard_stale(temp_project_store: Pr
     assert state["dashboard"]["status"] == "stale"
     assert state["export"]["stale_reason"] is not None
     assert state["dashboard"]["stale_reason"] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_scores", [False, True])
+async def test_list_clusters_offset_pagination_past_500_has_no_gaps_or_duplicates(client: AsyncClient, temp_project_store: ProjectStore, with_scores: bool) -> None:
+    """Verify GET /api/v1/outputs/clusters paginates deterministically past 500 clusters without gaps or duplicates."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters AS "
+        "SELECT printf('c_%03d', i) AS cluster_id, printf('u_%03d_1', i) AS unique_id FROM range(0, 625) t(i) "
+        "UNION ALL SELECT printf('c_%03d', i), printf('u_%03d_2', i) FROM range(0, 100) t(i) "
+        "UNION ALL SELECT 'c_000', 'u_000_3'"
+    )
+    if with_scores:
+        con.execute(
+            "CREATE TABLE scored_pairs AS "
+            "SELECT printf('u_%03d_1', i) AS unique_id_l, printf('u_%03d_2', i) AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(0, 100) t(i) "
+            "UNION ALL SELECT 'u_000_1', 'u_000_3', 5.0::DOUBLE "
+            "UNION ALL SELECT 'u_000_2', 'u_000_3', 5.0::DOUBLE"
+        )
+
+    pages: list[list[dict[str, Any]]] = []
+    for off in (0, 250, 500, 750):
+        resp = await client.get("/api/v1/outputs/clusters", params={"limit": 250, "offset": off})
+        assert resp.status_code == 200
+        pages.append(resp.json())
+
+    assert [len(p) for p in pages] == [250, 250, 125, 0]
+    combined = [row for page in pages for row in page]
+    ids = [str(row["cluster_id"]) for row in combined]
+    assert len(ids) == 625
+    assert len(set(ids)) == 625
+    assert set(ids) == {f"c_{i:03d}" for i in range(625)}
+    assert combined == sorted(combined, key=lambda r: (-int(r["size"]), str(r["cluster_id"])))
+    assert combined[0]["cluster_id"] == "c_000"
+    assert combined[0]["size"] == 3
+
+
+@pytest.mark.asyncio
+async def test_list_clusters_min_density_filtering_scored_and_unscored(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify min_density fast path (None/0.0) and filtered path (>0.0) across scored and unscored clusters."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id VARCHAR); "
+        "INSERT INTO clusters_v0001 VALUES "
+        "('c_full4', 'f1'), ('c_full4', 'f2'), ('c_full4', 'f3'), ('c_full4', 'f4'), "
+        "('c_half4', 'h1'), ('c_half4', 'h2'), ('c_half4', 'h3'), ('c_half4', 'h4'), "
+        "('c_tri2', 't1'), ('c_tri2', 't2'), ('c_tri2', 't3'), "
+        "('c_zero2', 'z1'), ('c_zero2', 'z2'), "
+        "('c_single', 's1'); "
+        "CREATE TABLE scored_v0001 (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_v0001 VALUES "
+        "('f1', 'f2', 5.0), ('f1', 'f3', 5.0), ('f1', 'f4', 5.0), ('f2', 'f3', 5.0), ('f2', 'f4', 5.0), ('f3', 'f4', 5.0), "
+        "('h1', 'h2', 5.0), ('h2', 'h3', 5.0), ('h3', 'h4', 5.0), "
+        "('t1', 't2', 5.0), ('t2', 't3', 5.0), "
+        "('z1', 'z2', -1.0);"
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, threshold_weight=1.0, applied=True))
+        s.commit()
+
+    r_default = await client.get("/api/v1/outputs/clusters")
+    r_zero = await client.get("/api/v1/outputs/clusters", params={"min_density": 0.0})
+    assert [c["cluster_id"] for c in r_default.json()] == ["c_full4", "c_half4", "c_tri2", "c_zero2", "c_single"]
+    assert r_zero.json() == r_default.json()
+    assert next(c["density"] for c in r_default.json() if c["cluster_id"] == "c_zero2") == pytest.approx(0.0)
+
+    r_half = await client.get("/api/v1/outputs/clusters", params={"min_density": 0.5})
+    assert [c["cluster_id"] for c in r_half.json()] == ["c_full4", "c_half4", "c_tri2", "c_single"]
+    r_half_page = await client.get("/api/v1/outputs/clusters", params={"min_density": 0.5, "limit": 2, "offset": 1})
+    assert [c["cluster_id"] for c in r_half_page.json()] == ["c_half4", "c_tri2"]
+
+    r_dense = await client.get("/api/v1/outputs/clusters", params={"min_density": 0.8})
+    assert [c["cluster_id"] for c in r_dense.json()] == ["c_full4", "c_single"]
+    r_exact1 = await client.get("/api/v1/outputs/clusters", params={"min_density": 1.0, "limit": 1, "offset": 1})
+    assert [c["cluster_id"] for c in r_exact1.json()] == ["c_single"]
+
+    drop_rel(con, "scored_v0001")
+    r_unscored = await client.get("/api/v1/outputs/clusters", params={"min_density": 1.0, "limit": 2, "offset": 2})
+    assert [(c["cluster_id"], c["density"]) for c in r_unscored.json()] == [("c_tri2", 1.0), ("c_zero2", 1.0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("params", "expected_status"),
+    [
+        ({"offset": -1}, 422),
+        ({"offset": 1_000_001}, 422),
+        ({"min_density": -0.01}, 422),
+        ({"min_density": 1.01}, 422),
+        ({"limit": 0}, 422),
+        ({"limit": 5001}, 422),
+        ({"offset": 0, "min_density": 0.0}, 200),
+        ({"offset": 1_000_000, "min_density": 1.0}, 200),
+    ],
+)
+async def test_list_clusters_query_param_boundary_validation(client: AsyncClient, params: dict[str, Any], expected_status: int) -> None:
+    """Verify offset, min_density, and limit query parameter boundaries return 422 when invalid and 200 at valid extremes."""
+    resp = await client.get("/api/v1/outputs/clusters", params=params)
+    assert resp.status_code == expected_status
+    if expected_status == 422:
+        assert "application/problem+json" in resp.headers.get("content-type", "")
+    else:
+        assert resp.json() == []

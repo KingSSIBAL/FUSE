@@ -508,3 +508,35 @@ async def test_dashboard_curves_and_report_use_custom_uid_over_decoy_columns(cli
     assert report_resp.status_code == 200
     report = EvaluationReportResponse.model_validate(report_resp.json())
     assert report.kpis.precision == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_outputs_clusters_pagination_and_min_density_contracts(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    # Arrange
+    from fused_engine.schemas.review_outputs import ClusterSummaryItem
+
+    with contextlib.closing(temp_project_store.get_duckdb_cursor()) as con:
+        con.execute(
+            "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO clusters VALUES ('c_dense', '1'), ('c_dense', '2'), ('c_sparse', '3'), ('c_sparse', '4'), ('c_sparse', '5'), ('c_single', '6'); "
+            "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO scored_pairs VALUES ('1', '2', 4.0), ('3', '4', 4.0)"
+        )
+
+    # Act
+    page_resp = await client.get("/api/v1/outputs/clusters", params={"limit": 2, "offset": 1})
+    filt_resp = await client.get("/api/v1/outputs/clusters", params={"min_density": 0.8, "limit": 2, "offset": 0})
+    bad_offset = await client.get("/api/v1/outputs/clusters", params={"offset": -1})
+    bad_density = await client.get("/api/v1/outputs/clusters", params={"min_density": 1.5})
+
+    # Assert
+    assert page_resp.status_code == 200
+    page_items = [ClusterSummaryItem.model_validate(item) for item in page_resp.json()]
+    assert [item.cluster_id for item in page_items] == ["c_dense", "c_single"]
+    assert filt_resp.status_code == 200
+    filt_items = [ClusterSummaryItem.model_validate(item) for item in filt_resp.json()]
+    assert [item.cluster_id for item in filt_items] == ["c_dense", "c_single"]
+    assert bad_offset.status_code == 422
+    assert "application/problem+json" in bad_offset.headers.get("content-type", "")
+    assert bad_density.status_code == 422
+    assert "application/problem+json" in bad_density.headers.get("content-type", "")
