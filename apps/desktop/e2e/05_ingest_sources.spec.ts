@@ -160,6 +160,11 @@ test.describe('Stage 1 Ingest — Sources Tab, Multi-Format Streaming & Column D
     page.on('response', onSourcePost);
 
     await page.getByRole('button', { name: /Upload data files dropzone/i }).click();
+    await expect(page.getByTestId('pre-ingest-preview-modal')).toBeVisible();
+    await expect(page.getByTestId('preview-summary')).toBeVisible({ timeout: 15_000 });
+    const confirmBtn = page.getByTestId('confirm-ingest-btn');
+    await expect(confirmBtn).toBeEnabled({ timeout: 15_000 });
+    await confirmBtn.click();
     await expect.poll(() => ingestedPosts.length, { timeout: 20_000 }).toBe(3);
     page.off('response', onSourcePost);
 
