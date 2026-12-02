@@ -722,3 +722,288 @@ def test_predict_job_full_mode_retains_pool_floor_and_negative_center(tmp_path: 
         p_v2 = pq.read_table(st.project_dir / "pairs" / bhash / "pool" / "review_pool_v2.parquet")
         assert all(-14.5 <= float(w) <= -2.5 for w in p_v2.column("match_weight").to_pylist())
         assert p_v2.num_rows == 2
+
+
+def test_part_sort_key_and_resolve_scored_paths_variants(tmp_path: Path) -> None:
+    """Verify _part_sort_key ordering across slice/part formats and _resolve_scored_paths error/glob paths."""
+    # Arrange
+    names = ["beta.parquet", "foo_part_10.parquet", "blocked_slice_10_part_1.parquet", "blocked_slice_2_part_10.parquet", "scored_slice_2_part_2.parquet", "foo_part_2.parquet", "alpha.parquet"]
+
+    # Act
+    ordered = [p.name for p in sorted((tmp_path / n for n in names), key=pred_mod._part_sort_key)]
+
+    # Assert
+    assert ordered == ["alpha.parquet", "beta.parquet", "foo_part_2.parquet", "foo_part_10.parquet", "scored_slice_2_part_2.parquet", "blocked_slice_2_part_10.parquet", "blocked_slice_10_part_1.parquet"]
+
+    f1 = tmp_path / "scored_slice_1_part_2.parquet"
+    f2 = tmp_path / "scored_slice_1_part_10.parquet"
+    tmp_ignored = tmp_path / "scored_slice_1_part_99.tmp_abc.parquet"
+    pq.write_table(pa.table({"match_weight": [1.0]}), f1)
+    pq.write_table(pa.table({"match_weight": [2.0]}), f2)
+    tmp_ignored.write_bytes(b"not-parquet")
+
+    assert [p.name for p in pred_mod._resolve_scored_paths(tmp_path)] == ["scored_slice_1_part_2.parquet", "scored_slice_1_part_10.parquet"]
+    assert [p.name for p in pred_mod._resolve_scored_paths(str(tmp_path / "scored_slice_1_part_?.parquet"))] == ["scored_slice_1_part_2.parquet"]
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        pred_mod._resolve_scored_paths([f1, tmp_path / "missing.parquet"])
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        pred_mod._resolve_scored_paths(tmp_path / "no_such_dir")
+    with pytest.raises(TypeError, match="Unsupported scored_dir_or_files"):
+        pred_mod._resolve_scored_paths(123)  # type: ignore[arg-type]
+
+
+def test_generate_review_pool_validation_and_boundary_cases(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify generate_review_pool validation errors, same-source inference, boundary_width, and pool_size cap."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    bad_ext = tmp_path / "out.csv"
+    no_mw = tmp_path / "no_mw.parquet"
+    no_uid = tmp_path / "no_uid.parquet"
+    same_src = tmp_path / "same_src.parquet"
+    pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2]}), no_mw)
+    pq.write_table(pa.table({"match_weight": [1.0], "col_a": [1]}), no_uid)
+    pq.write_table(pa.table({"source_dataset_l": ["a"] * 5, "source_dataset_r": ["a"] * 5, "unique_id_l": [1, 2, 3, 4, 5], "unique_id_r": [6, 7, 8, 9, 10], "match_weight": [-1.0, 2.0, 3.0, 5.0, 5.01]}), same_src)
+
+    # Act & Assert: validation guards
+    with pytest.raises(ValueError, match=r"must end with '\.parquet'"):
+        pred_mod.generate_review_pool(con, same_src, bad_ext)
+    with pytest.raises(ValueError, match="match_weight"):
+        pred_mod.generate_review_pool(con, no_mw, tmp_path / "o1.parquet")
+    with pytest.raises(ValueError, match="unique_id_l"):
+        pred_mod.generate_review_pool(con, no_uid, tmp_path / "o2.parquet")
+
+    # Act & Assert: same-source inference uses bare join_key, boundary_width inclusive, pool_size cap
+    out_same = tmp_path / "out_same.parquet"
+    pred_mod.generate_review_pool(con, same_src, out_same, threshold_weight=2.0, boundary_width=3.0, pool_size=10, seed=42)
+    t_same = pq.read_table(out_same)
+    assert t_same.column("unique_id_l").to_pylist() == [1, 2, 3, 4]
+    assert t_same.column("join_key_l").to_pylist() == [1, 2, 3, 4]
+
+    out_cap = tmp_path / "out_cap.parquet"
+    pred_mod.generate_review_pool(con, same_src, out_cap, threshold_weight=2.0, boundary_width=3.0, pool_size=2, seed=42)
+    assert pq.read_table(out_cap).num_rows == 2
+
+    # Missing source_dataset_l -> single-source inference False
+    one_src = tmp_path / "one_src.parquet"
+    out_one = tmp_path / "out_one.parquet"
+    pq.write_table(pa.table({"source_dataset_r": ["b"], "unique_id_l": [1], "unique_id_r": [2], "match_weight": [0.0]}), one_src)
+    pred_mod.generate_review_pool(con, one_src, out_one, threshold_weight=0.0, pool_size=5)
+    assert pq.read_table(out_one).column("join_key_l").to_pylist() == [1]
+
+
+def test_score_pairs_chunked_inputs_legacy_ckpt_and_defaults(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify score_pairs_chunked linker guard, empty dir, single file, default threshold, and legacy score checkpoint."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    with pytest.raises(ValueError, match="Splink Linker is required"):
+        pred_mod.score_pairs_chunked(con, tmp_path, tmp_path / "s_no", linker=None)
+
+    with ProjectStore(tmp_path / "proj_sc_edge") as st:
+        st.initialize_layout("ScoreEdge")
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_sc", kind="score_full", status="running"))
+            s.commit()
+        ctx = JobContext("j_sc", "score_full", {}, st, threading.Event())
+        seen_prog: list[tuple[int, int]] = []
+        monkeypatch.setattr(ctx, "report_progress", lambda u, t, **_kw: seen_prog.append((u, t)))
+
+        empty_bdir = tmp_path / "empty_b"
+        empty_bdir.mkdir()
+        assert pred_mod.score_pairs_chunked(con, empty_bdir, tmp_path / "s_emp", linker=MagicMock(), ctx=ctx) == []
+        assert seen_prog == [(900, 1000)]
+
+        # Single blocked file path, default threshold=-8.0, filtering invalid blocked_files
+        bfile = tmp_path / "blocked_slice_1_part_1.parquet"
+        sdir = tmp_path / "s_single"
+        pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [1.0]}), bfile)
+        seen_thresh: list[float] = []
+
+        def _fake_score(**kw: Any) -> None:
+            seen_thresh.append(float(kw["threshold_match_weight"]))
+            pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [1.0]}), kw["output_path"])
+
+        monkeypatch.setattr(splink_predict_mod, "score_blocked_pairs_chunk", _fake_score)
+        out_single = pred_mod.score_pairs_chunked(con, bfile, sdir, linker=MagicMock())
+        assert out_single == [sdir / "scored_slice_1_part_1.parquet"]
+        assert seen_thresh == [-8.0]
+
+        # Legacy "score" checkpoint hits cache when target is valid and non-empty
+        ctx.record_checkpoint("score", "slice_1_part_1", str(out_single[0]), 1, 1)
+        out_cached = pred_mod.score_pairs_chunked(con, empty_bdir, sdir, linker=MagicMock(), ctx=ctx, blocked_files=[bfile, tmp_path / "blocked_slice_1_part_99.tmp.parquet"])
+        assert out_cached == out_single
+        assert len(seen_thresh) == 1
+
+        # 0-byte target invalidates cache and forces rescore
+        out_single[0].write_bytes(b"")
+        pred_mod.score_pairs_chunked(con, empty_bdir, sdir, linker=MagicMock(), ctx=ctx, blocked_files=[bfile])
+        assert len(seen_thresh) == 2
+
+
+def test_resolve_predict_model_prior_pool_and_settings_edge_cases(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify _resolve_predict_model, _pool_link_type_matches, _find_prior_pool, and _build_predict_settings edge cases."""
+    # Arrange
+    with ProjectStore(tmp_path / "proj_mod_edge") as st:
+        st.initialize_layout("ModEdge")
+        with st.get_sqlite_session() as s:
+            s.add(ModelVersion(version="v1", kind="em", applied=True, threshold_weight=None, settings_json={"comparisons": [_sn_cmp()], "__fuse_splink_version": "5.0.0"}))
+            s.commit()
+        ctx = JobContext("j_me", "score_pool", {}, st, threading.Event())
+
+        # Act & Assert: non-interned mode="POOL" vs mode="full" and mode="zmode"
+        _, _, c_def, f_pool = pred_mod._resolve_predict_model(ctx, {"mode": "POOL", "threshold_match_weight": 5.0})
+        _, _, c_full, f_full = pred_mod._resolve_predict_model(ctx, {"mode": "full", "threshold_match_weight": 5.0})
+        _, _, _, f_zmode = pred_mod._resolve_predict_model(ctx, {"mode": "zmode", "threshold_match_weight": 5.0})
+        _, _, c_none, f_none = pred_mod._resolve_predict_model(ctx, {"mode": "pool"})
+        assert (c_def, f_pool) == (5.0, -8.0)
+        assert (c_full, f_full, f_zmode) == (5.0, -4.0, -4.0)
+        assert (c_none, f_none) == (0.0, -8.0)
+
+    # _pool_link_type_matches & write_pool_link_type default seed=42
+    p_dir = tmp_path / "pools"
+    assert pred_mod._find_prior_pool(p_dir, None, p_dir / "review_pool_v3.parquet") is None
+    p_dir.mkdir()
+    p1 = p_dir / "review_pool_v1.parquet"
+    p2 = p_dir / "review_pool_v2.parquet"
+    p3 = p_dir / "review_pool_v3.parquet"
+    for p in (p1, p2, p3):
+        pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [0.0]}), p)
+        pred_mod.write_pool_link_type(p, "dedupe_only")
+    assert p1.with_suffix(".link_type").read_text(encoding="utf-8") == "dedupe_only|42"
+    assert pred_mod._pool_link_type_matches(p1, "dedupe_only", seed=43) is False
+    p1.with_suffix(".link_type").write_text("dedupe_only|badseed", encoding="utf-8")
+    assert pred_mod._pool_link_type_matches(p1, "dedupe_only", seed=42) is False
+    mv_missing_parent = ModelVersion(version="v3", parent_version="v99", kind="labels", applied=True)
+    assert pred_mod._find_prior_pool(p_dir, mv_missing_parent, p3, link_type="dedupe_only", seed=42) == p2
+    assert pred_mod._find_prior_pool(p_dir, None, p2, link_type="dedupe_only", seed=42) == p3
+
+    # _build_predict_settings with mv=None, __fuse_splink_version pop, and num_tables=None
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE s_edge (unique_id BIGINT, surname VARCHAR); INSERT INTO s_edge VALUES (1, 'Smith')")
+    with pytest.raises(ValueError, match="Comparisons are required"):
+        pred_mod._build_predict_settings(con, None, {}, "s_edge", "dedupe_only", ["l.surname = r.surname"])
+    mv_ver = ModelVersion(version="v1", kind="em", applied=True, settings_json={"comparisons": [_sn_cmp()], "__fuse_splink_version": "5.0.0", "link_type": "dedupe_only"})
+    s_auto = pred_mod._build_predict_settings(con, mv_ver, {"comparisons": [_sn_cmp()]}, "s_edge", "link_only", ["l.surname = r.surname"], num_tables=None)
+    assert "__fuse_splink_version" not in s_auto
+    assert s_auto["link_type"] == "link_only"
+
+
+def test_pool_helpers_exact_tuples_and_defaults(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _part_sort_key exact tuples, _jk_expr multi_source=False, _infer_pool_multi_source error, and pool defaults."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    assert pred_mod._part_sort_key(tmp_path / "foo_part_5.parquet") == (0, 5, "foo_part_5.parquet")
+    assert pred_mod._part_sort_key(tmp_path / "alpha.parquet") == (0, 0, "alpha.parquet")
+    assert pred_mod._jk_expr(["unique_id_l", "source_dataset_l"], {"unique_id_l": "unique_id_l", "source_dataset_l": "source_dataset_l"}, "l") == '"unique_id_l" AS "join_key_l"'
+
+    bad_pq = tmp_path / "bad.parquet"
+    bad_pq.write_bytes(b"corrupt")
+    assert pred_mod._infer_pool_multi_source(con, [bad_pq], {"source_dataset_l": "sl", "source_dataset_r": "sr"}, None) is False
+
+    # Empty first file + non-empty second file kills sum(...) == -1; default threshold_weight=0.0 filters [-6, 6]
+    emp_pq = tmp_path / "emp.parquet"
+    dat_pq = tmp_path / "dat.parquet"
+    pq.write_table(pa.table({"unique_id_l": pa.array([], type=pa.int64()), "unique_id_r": pa.array([], type=pa.int64()), "match_weight": pa.array([], type=pa.float64())}), emp_pq)
+    pq.write_table(pa.table({"unique_id_l": [1, 2, 3], "unique_id_r": [4, 5, 6], "match_weight": [-6.5, 0.0, 6.5]}), dat_pq)
+    out_def = tmp_path / "out_def.parquet"
+    pred_mod.generate_review_pool(con, [emp_pq, dat_pq], out_def)
+    assert pq.read_table(out_def).column("unique_id_l").to_pylist() == [2]
+
+    # pool_size=-1 produces empty pool (kills pool_size == 0 / < 0)
+    out_neg = tmp_path / "out_neg.parquet"
+    pred_mod.generate_review_pool(con, [dat_pq], out_neg, pool_size=-1)
+    assert pq.read_table(out_neg).num_rows == 0
+
+
+def test_score_pairs_chunked_mtime_and_retention_defaults(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _is_score_chunk_cached equal-mtime hit and score_pairs_chunked retention flags/overwrite/progress."""
+    con = ephemeral_duckdb_con
+    dat_pq = tmp_path / "dat_s.parquet"
+    pq.write_table(pa.table({"unique_id_l": [1, 2], "unique_id_r": [3, 4], "match_weight": [0.0, 1.0]}), dat_pq)
+
+    # _is_score_chunk_cached equal mtime hits cache and missing ckpt misses cache
+    with ProjectStore(tmp_path / "proj_sc_mt") as st:
+        st.initialize_layout("ScMtime")
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_mt", kind="score_full", status="running"))
+            s.commit()
+        ctx = JobContext("j_mt", "score_full", {}, st, threading.Event())
+        s_target = tmp_path / "scored_slice_1_part_1.parquet"
+        pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [1.0]}), s_target)
+        assert pred_mod._is_score_chunk_cached(ctx, s_target, "slice_1_part_1", dat_pq) is False
+
+        ns = dat_pq.stat().st_mtime_ns
+        os.utime(s_target, ns=(ns, ns))
+        ctx.record_checkpoint("score_chunk", s_target.name, str(s_target), 1, 1)
+        assert pred_mod._is_score_chunk_cached(ctx, s_target, "slice_1_part_1", dat_pq) is True
+
+    # score_pairs_chunked resets _settings_obj retention flags, passes overwrite=True, and uses default (500, 900) progress_range
+    sobj = type("_S", (), {"_retain_matching_columns": True, "_retain_intermediate_calculation_columns": True})()
+    fake_lnk: Any = MagicMock(_settings_obj=sobj)
+    seen_kw: list[dict[str, Any]] = []
+
+    def _spy_score(**kw: Any) -> None:
+        seen_kw.append(kw)
+        pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [1.0]}), kw["output_path"])
+
+    monkeypatch.setattr(splink_predict_mod, "score_blocked_pairs_chunk", _spy_score)
+    prog_s: list[tuple[int, int]] = []
+    with ProjectStore(tmp_path / "proj_sc_prog") as st2:
+        st2.initialize_layout("ScProg")
+        with st2.get_sqlite_session() as s:
+            s.add(Job(id="j_sp", kind="score_full", status="running"))
+            s.commit()
+        ctx2 = JobContext("j_sp", "score_full", {}, st2, threading.Event())
+        monkeypatch.setattr(ctx2, "report_progress", lambda u, t, **_kw: prog_s.append((u, t)))
+        b2 = tmp_path / "blocked_slice_2_part_1.parquet"
+        pq.write_table(pa.table({"unique_id_l": [3], "unique_id_r": [4], "match_weight": [1.0]}), b2)
+        pred_mod.score_pairs_chunked(con, tmp_path, tmp_path / "out_sp2", linker=fake_lnk, ctx=ctx2, blocked_files=[dat_pq, b2])
+    assert sobj._retain_matching_columns is False
+    assert sobj._retain_intermediate_calculation_columns is False
+    assert all(k["overwrite"] is True for k in seen_kw)
+    assert prog_s == [(700, 1000), (900, 1000)]
+
+
+def test_model_resolution_link_type_seed_and_prior_pool_ordering(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify _resolve_predict_model empty-ver detail, _pool_link_type_matches seed bounds, and _find_prior_pool ordering."""
+    # Arrange
+    with ProjectStore(tmp_path / "proj_m_empty") as st:
+        st.initialize_layout("MEmpty")
+        ctx = JobContext("j_me2", "score_pool", {}, st, threading.Event())
+        with pytest.raises(FuseProblemError, match="No trained model version exists"):
+            pred_mod._resolve_predict_model(ctx, {})
+
+        with st.get_sqlite_session() as s:
+            s.add(ModelVersion(version="", kind="em", applied=True, threshold_weight=0.0, settings_json={"comparisons": [_sn_cmp()]}))
+            s.commit()
+        _, mver_req, _, _ = pred_mod._resolve_predict_model(ctx, {"model_version": "2"})
+        assert mver_req == "v2"
+
+    p_dir = tmp_path / "p_ord"
+    p_dir.mkdir()
+    pv2 = p_dir / "review_pool_v2.parquet"
+    pv10 = p_dir / "review_pool_v10.parquet"
+    p_non = p_dir / "review_pool_custom.parquet"
+    for p in (pv2, pv10, p_non):
+        pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [0.0]}), p)
+        pred_mod.write_pool_link_type(p, "dedupe_only", seed=10_000)
+
+    assert pred_mod._pool_link_type_matches(pv2, "dedupe_only", seed=10_000) is True
+    assert pred_mod._pool_link_type_matches(pv2, "dedupe_only", seed=50) is False
+    assert pred_mod._find_prior_pool(p_dir, None, pv2, link_type="dedupe_only", seed=10_000) == pv10
+    assert pred_mod._find_prior_pool(p_dir, None, pv10, link_type="dedupe_only", seed=10_000) == pv2
+    pv1 = p_dir / "review_pool_v1.parquet"
+    pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [0.0]}), pv1)
+    pred_mod.write_pool_link_type(pv1, "dedupe_only", seed=10_000)
+    assert pred_mod._find_prior_pool(p_dir, ModelVersion(version="v3", parent_version="v1", kind="labels"), p_dir / "review_pool_v3.parquet", link_type="dedupe_only", seed=10_000) == pv1
+
+    solo_dir = tmp_path / "p_solo"
+    solo_dir.mkdir()
+    psolo = solo_dir / "review_pool_v1.parquet"
+    pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [0.0]}), psolo)
+    pred_mod.write_pool_link_type(psolo, "dedupe_only", seed=42)
+    assert pred_mod._find_prior_pool(solo_dir, None, psolo, link_type="dedupe_only", seed=42) == psolo
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE s_t3 (unique_id BIGINT, surname VARCHAR)")
+    s3 = pred_mod._build_predict_settings(con, ModelVersion(version="v1", kind="em", settings_json={"comparisons": [_sn_cmp()], "link_type": "link_only"}), {}, "s_t3", "link_only", ["l.surname = r.surname"], num_tables=3)
+    assert s3["link_type"] == "link_only"

@@ -6,6 +6,7 @@ import shutil
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import MagicMock
 
 import duckdb
 import pyarrow.parquet as pq
@@ -14,9 +15,11 @@ from sqlalchemy import select
 
 import fused_engine.predict as pred_mod
 import fused_engine.training as tr_mod
+from fused_engine import sqlutil as su
 from fused_engine.api.routers.predict import get_predict_status, preview_scored_pairs
 from fused_engine.jobs.context import JobCancelledException, JobContext
 from fused_engine.splink_layer import predict as splink_predict_mod
+from fused_engine.splink_layer import tf as splink_tf
 from fused_engine.storage.models import Job, JobCheckpoint, ModelVersion
 from fused_engine.storage.store import ProjectStore
 
@@ -619,3 +622,348 @@ def test_training_job_em_decouples_u_max_pairs_while_u_uses_max_pairs(tmp_path: 
         assert u_calls[0]["max_pairs"] == 5_000_000
         assert em_calls[0]["max_pairs"] == 12_345
         assert u_calls[1]["max_pairs"] == 12_345
+
+
+def test_run_predict_job_missing_tables_and_pool_empty_band_fallback(tmp_path: Path) -> None:
+    """Verify run_predict_job requires input tables and widens boundary_width when initial pool band is empty."""
+    # Arrange
+    with ProjectStore(tmp_path / "proj_runner_fb") as st:
+        st.initialize_layout("RunnerFb")
+        con = st.get_duckdb_connection()
+        cmp = _sn_cmp()
+        rl = ["l.surname = r.surname"]
+        mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
+        with st.get_sqlite_session() as s:
+            s.add_all([Job(id="j_no_tbl", kind="score_full", status="running"), Job(id="j_wide", kind="score_full", status="running"), ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json=mvc)])
+            s.commit()
+
+        # Act & Assert: missing input tables
+        st.write_config({"blocking": rl, "comparisons": [cmp]})
+        with pytest.raises(ValueError, match="Input tables are required"):
+            pred_mod.run_predict_job(JobContext("j_no_tbl", "score_full", {"mode": "full", "model_version": "v1"}, st, threading.Event()))
+
+        # Act & Assert: threshold=100.0 yields 0 rows in +-6 band -> boundary_width=1e9 fallback captures pair
+        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith')")
+        pred_mod.run_predict_job(JobContext("j_wide", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": 100.0, "score_floor": -15.0}, st, threading.Event()))
+        bhash = pred_mod.compute_blocking_hash(con, {"norm_c": "norm_c"}, rl)
+        pfile = st.project_dir / "pairs" / bhash / "pool" / "review_pool_v1.parquet"
+        assert pq.read_metadata(pfile).num_rows == 1
+
+
+def test_sync_model_blocking_hash_and_restore_count_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _sync_model_blocking_hash persistence/skip and _restore_scored_pairs_count fallback paths."""
+    # Arrange
+    with ProjectStore(tmp_path / "proj_sync_mv") as st:
+        st.initialize_layout("SyncMv")
+        with st.get_sqlite_session() as s:
+            s.add(ModelVersion(version="v1", kind="em", applied=True, blocking_hash="old_hash"))
+            s.commit()
+        ctx = JobContext("j_sync", "score_full", {}, st, threading.Event())
+
+        # Act & Assert: no-op when mv is None, empty version, or matching bhash
+        sess_calls = 0
+        orig_sess = st.get_sqlite_session
+
+        def _spy_sess() -> Any:
+            nonlocal sess_calls
+            sess_calls += 1
+            return orig_sess()
+
+        monkeypatch.setattr(st, "get_sqlite_session", _spy_sess)
+        pred_mod._sync_model_blocking_hash(ctx, None, "abc")
+        pred_mod._sync_model_blocking_hash(ctx, ModelVersion(version="", kind="em"), "abc")
+        mv_same = ModelVersion(version="v1", kind="em", blocking_hash="abc")
+        pred_mod._sync_model_blocking_hash(ctx, mv_same, "abc")
+        assert sess_calls == 0
+
+        # Different hash updates SQLite
+        mv_diff = ModelVersion(version="v1", kind="em", blocking_hash="old_hash")
+        pred_mod._sync_model_blocking_hash(ctx, mv_diff, "new_hash")
+        assert mv_diff.blocking_hash == "new_hash"
+        with orig_sess() as s:
+            row = s.get(ModelVersion, "v1")
+            assert row is not None
+            assert row.blocking_hash == "new_hash"
+
+        # _restore_scored_pairs_count falls back to non-numeric subdir when active_model_version has no match
+        sdir = st.pairs_dir / "bh1" / "scored" / "custom_tag"
+        sdir.mkdir(parents=True)
+        import pyarrow as pa
+
+        pq.write_table(pa.table({"unique_id_l": [1, 2, 3], "unique_id_r": [4, 5, 6], "match_weight": [1.0, 2.0, 3.0]}), sdir / "part.parquet")
+        pred_mod._restore_scored_pairs_count(ctx, st.project_dir, "bh1", {"active_model_version": "v99"})
+        assert st.get_table_count("scored_pairs") == 3
+
+
+def test_resolve_num_chunks_tiers_and_pool_fast_path_syncs_model_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _resolve_num_chunks sample_fraction tiers/clamps and pool fast path model hash + progress units."""
+    # Arrange
+    with ProjectStore(tmp_path / "proj_chunks_tiers") as st:
+        st.initialize_layout("ChunkTiers")
+        con = st.get_duckdb_connection()
+        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith')")
+        cmp = _sn_cmp()
+        rl = ["l.surname = r.surname"]
+        mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
+        st.write_config({"blocking": rl, "comparisons": [cmp], "seed": 42})
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    Job(id="j_f1", kind="score_full", status="running"),
+                    Job(id="j_p2", kind="score_pool", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=False, threshold_weight=0.0, settings_json=mvc),
+                    ModelVersion(version="v2", parent_version="v1", kind="labels", applied=True, threshold_weight=0.0, settings_json=mvc),
+                ]
+            )
+            s.commit()
+        ctx = JobContext("j_f1", "score_full", {}, st, threading.Event())
+
+        # Act & Assert: sample_fraction tiers at 100_000, 100_001, 1_000_000, 1_000_001
+        seen: list[float] = []
+
+        def _spy_est(**kw: Any) -> pred_mod.PredictResourceEstimate:
+            seen.append(float(kw["sample_fraction"]))
+            return pred_mod.PredictResourceEstimate(0, 0, 0.1, 10**10, True)
+
+        with monkeypatch.context() as mp:
+            for fake_rows, expected_frac in ((100_000, 1.0), (100_001, 0.20), (1_000_000, 0.20), (1_000_001, 0.05)):
+                mp.setattr(su, "count_table_rows", lambda *_a, r=fake_rows, **_kw: r)
+                mp.setattr(pred_mod, "estimate_predict_resources", _spy_est)
+                mp.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: 128 * 1024**2)
+                assert pred_mod._resolve_num_chunks(con, ctx, {}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only") == 1
+                assert seen[-1] == expected_frac
+
+            # num_chunks <= 0 clamps to 1; mem=4GB clamps pairs_per_slice to 10M
+            mp.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: 4 * 1024**3)
+            mp.setattr(pred_mod, "estimate_predict_resources", lambda **_kw: pred_mod.PredictResourceEstimate(15_000_000, 0, 0.1, 10**10, True))
+            assert pred_mod._resolve_num_chunks(con, ctx, {}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only") == 2
+            assert pred_mod._resolve_num_chunks(con, ctx, {"num_chunks": 0}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only") == 1
+
+        # Pool fast path updates v2.blocking_hash and emits exact 1000-scale progress units
+        pred_mod.run_predict_job(JobContext("j_f1", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0}, st, threading.Event()))
+        ctx_p2 = JobContext("j_p2", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 50}, st, threading.Event())
+        prog_events: list[tuple[int, int, int | None]] = []
+        orig_rep = ctx_p2.report_progress
+
+        def _cap_prog(u: int, t: int, eta_s: int | None = None, **kw: Any) -> None:
+            prog_events.append((u, t, eta_s))
+            orig_rep(u, t, eta_s=eta_s, **kw)
+
+        monkeypatch.setattr(ctx_p2, "report_progress", _cap_prog)
+        pred_mod.run_predict_job(ctx_p2)
+        bhash = pred_mod.compute_blocking_hash(con, {"norm_c": "norm_c"}, rl)
+        with st.get_sqlite_session() as s:
+            v2_row = s.get(ModelVersion, "v2")
+            assert v2_row is not None
+            assert v2_row.blocking_hash == bhash
+        assert prog_events == [(0, 1000, 10), (500, 1000, 2), (1000, 1000, 0)]
+
+
+def test_sync_uow_non_interned_hash_and_create_predict_linker_kwargs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _sync_model_blocking_hash uow/non-interned skip, _create_predict_linker kwargs, and _cleanup_predict_cursor."""
+    # Arrange
+    saved = 0
+
+    class _FakeSess:
+        def __init__(self, row: ModelVersion) -> None:
+            self._row = row
+
+        def __enter__(self) -> _FakeSess:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def get(self, _cls: Any, _pk: str) -> ModelVersion:
+            return self._row
+
+        def add(self, _row: Any) -> None:
+            nonlocal saved
+            saved += 1
+
+    row = ModelVersion(version="v1", kind="em", blocking_hash="old")
+    uow_store = type("_UowStore", (), {"uow": staticmethod(lambda: _FakeSess(row))})()
+    ctx_uow: Any = type("_Ctx", (), {"store": uow_store})()
+    non_interned = "hash_" + str(123)
+    mv_eq = ModelVersion(version="v1", kind="em", blocking_hash="hash_123")
+
+    # Act & Assert
+    pred_mod._sync_model_blocking_hash(ctx_uow, mv_eq, non_interned)
+    assert saved == 0
+    pred_mod._sync_model_blocking_hash(ctx_uow, ModelVersion(version="v1", kind="em", blocking_hash="old"), "new_h")
+    assert saved == 1
+    assert row.blocking_hash == "new_h"
+
+    # _create_predict_linker passes validate_settings=False, force=False, cache_dir=None for in_memory else store.cache_dir
+    lnk_calls: list[dict[str, Any]] = []
+    tf_calls: list[dict[str, Any]] = []
+    fake_lnk = type("_L", (), {"_input_tables_dict": {"a": "sdf_a"}})()
+
+    def _spy_lnk(**kw: Any) -> Any:
+        lnk_calls.append(kw)
+        return fake_lnk
+
+    monkeypatch.setattr(pred_mod, "create_splink_linker", _spy_lnk)
+    monkeypatch.setattr(splink_tf, "materialize_tf_tables", lambda *_a, **kw: tf_calls.append(kw))
+    mem_store = type("_MemStore", (), {"in_memory": True, "cache_dir": tmp_path / "unused"})()
+    disk_store = type("_DiskStore", (), {"cache_dir": tmp_path / "cache"})()
+
+    with duckdb.connect(":memory:") as con:
+        lnk = pred_mod._create_predict_linker(con, {"a": "t_a"}, {}, tmp_path, mem_store)
+        pred_mod._create_predict_linker(con, {"a": "t_a"}, {}, tmp_path, disk_store)
+        assert lnk_calls[0]["validate_settings"] is False
+        assert tf_calls[0] == {"cache_dir": None, "force": False}
+        assert tf_calls[1] == {"cache_dir": tmp_path / "cache", "force": False}
+
+        drop_calls: list[bool] = []
+        monkeypatch.setattr(pred_mod, "drop_sdfs", lambda *_a, **kw: drop_calls.append(bool(kw["force"])))
+        pred_mod._cleanup_predict_cursor(con, lnk, temp_views=())
+        assert drop_calls == [True]
+
+
+def test_num_chunks_fallback_mem_clamps_and_predict_progress_etas(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _resolve_num_chunks fallback mem math and run_predict_job exact progress/eta/pool_size/chunk_size forwarding."""
+    # Arrange
+    with ProjectStore(tmp_path / "proj_mem_clamp") as st:
+        st.initialize_layout("MemClamp")
+        con = st.get_duckdb_connection()
+        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith')")
+        cmp = _sn_cmp()
+        rl = ["l.surname = r.surname"]
+        mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
+        st.write_config({"blocking": rl, "comparisons": [cmp], "seed": 42})
+        with st.get_sqlite_session() as s:
+            s.add_all([Job(id="j_mc", kind="score_full", status="running"), ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json=mvc)])
+            s.commit()
+
+        ctx = JobContext("j_mc", "score_full", {}, st, threading.Event())
+        seen_proj_dirs: list[Path | None] = []
+
+        def _est_for_pairs(n: int) -> Any:
+            def _fn(**kw: Any) -> pred_mod.PredictResourceEstimate:
+                seen_proj_dirs.append(kw["project_dir"])
+                return pred_mod.PredictResourceEstimate(n, 0, 0.1, 10**10, True)
+
+            return _fn
+
+        with monkeypatch.context() as mp:
+            # Fallback mem=512MiB+64B -> pairs_per_slice=4_194_304 (//128 != /128); 8_388_609 pairs -> 3 chunks
+            mp.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: 512 * 1024**2 + 64)
+            mp.setattr(pred_mod, "estimate_predict_resources", _est_for_pairs(8_388_609))
+            assert pred_mod._resolve_num_chunks(con, ctx, {"sample_fraction": 0.5}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only") == 3
+            assert seen_proj_dirs[-1] == st.project_dir
+
+            # 4_194_304 pairs -> 1 chunk (512*1023**2//128=4_186_116 gives 2)
+            mp.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: (_ for _ in ()).throw(RuntimeError("no mem")))
+            mp.setattr(pred_mod, "estimate_predict_resources", _est_for_pairs(4_194_304))
+            assert pred_mod._resolve_num_chunks(con, ctx, {"sample_fraction": 0.5}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only") == 1
+
+            # 10M cap: mem=10_000_000*128+64 -> 10M; 10_000_001 pairs -> 2 chunks
+            mp.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: 10_000_000 * 128 + 64)
+            mp.setattr(pred_mod, "estimate_predict_resources", _est_for_pairs(10_000_001))
+            assert pred_mod._resolve_num_chunks(con, ctx, {"sample_fraction": 0.5}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only") == 2
+
+        # run_predict_job checks default pool_size=200_000, chunk_size=1, progress_range=(100,500)/(500,900), and exact ETA tuples
+        prog: list[tuple[int, int, int | None]] = []
+        orig_rep = ctx.report_progress
+
+        def _cap_prog2(u: int, t: int, eta_s: int | None = None, **kw: Any) -> None:
+            prog.append((u, t, eta_s))
+            orig_rep(u, t, eta_s=eta_s, **kw)
+
+        monkeypatch.setattr(ctx, "report_progress", _cap_prog2)
+        seen_pool_sz: list[int] = []
+        orig_gen = pred_mod.generate_review_pool
+
+        def _spy_gen(*a: Any, **kw: Any) -> Path:
+            seen_pool_sz.append(int(kw["pool_size"]))
+            return orig_gen(*a, **kw)
+
+        monkeypatch.setattr(pred_mod, "generate_review_pool", _spy_gen)
+        ctx.params = {"mode": "full", "model_version": "v1", "num_chunks": 1, "chunk_size": 1, "threshold": -15.0}
+        pred_mod.run_predict_job(ctx)
+        assert seen_pool_sz == [200_000]
+        assert prog == [(0, 1000, 10), (100, 1000, 8), (500, 1000, None), (500, 1000, 4), (900, 1000, None), (920, 1000, 2), (1000, 1000, 0)]
+        with st.get_sqlite_session() as s:
+            pool_ckpt = s.scalar(select(JobCheckpoint).where(JobCheckpoint.job_id == "j_mc", JobCheckpoint.step == "pool"))
+            assert pool_ckpt is not None
+            assert pool_ckpt.duration_ms == 0
+
+
+def test_pool_fast_path_hash_sync_and_three_source_predict_ranges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _run_pool_rescore_fast_path overwrite/hash sync, _finalize_review_pool zmode/pool, chunk_size=0, and 3-source run_predict_job."""
+    # Arrange
+    with ProjectStore(tmp_path / "proj_3src") as st:
+        st.initialize_layout("ThreeSrc")
+        con = st.get_duckdb_connection()
+        con.execute(
+            "CREATE TABLE norm_a (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_a VALUES (1,'Smith'); "
+            "CREATE TABLE norm_b (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_b VALUES (2,'Smith'); "
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (3,'Smith');"
+        )
+        cmp = _sn_cmp()
+        rl = ["l.surname = r.surname"]
+        mvc = {"link_type": "link_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
+        st.write_config({"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}, {"name": "c"}], "blocking": rl, "comparisons": [cmp]})
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    Job(id="j_3s", kind="score_full", status="running"),
+                    Job(id="j_fp", kind="score_pool", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=False, threshold_weight=-15.0, settings_json=mvc),
+                    ModelVersion(version="v2", parent_version="v1", kind="labels", applied=True, threshold_weight=-15.0, settings_json=mvc),
+                ]
+            )
+            s.commit()
+
+        # Spy progress_range and chunk_size=0 clamp to 1 on 3-source run_predict_job
+        ranges: list[Any] = []
+        orig_blk = pred_mod.block_pairs_chunked
+        orig_scr = pred_mod.score_pairs_chunked
+
+        def _spy_blk(*a: Any, **kw: Any) -> list[Path]:
+            ranges.append(("b", kw.get("progress_range"), kw.get("chunk_size")))
+            return orig_blk(*a, **kw)
+
+        def _spy_scr(*a: Any, **kw: Any) -> list[Path]:
+            ranges.append(("s", kw.get("progress_range")))
+            return orig_scr(*a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(pred_mod, "block_pairs_chunked", _spy_blk)
+            mp.setattr(pred_mod, "score_pairs_chunked", _spy_scr)
+            pred_mod.run_predict_job(JobContext("j_3s", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "chunk_size": 0, "threshold": -15.0}, st, threading.Event()))
+        assert ranges == [("b", (100, 500), 1), ("s", (500, 900))]
+        bhash = pred_mod.compute_blocking_hash(con, {"a": "norm_a", "b": "norm_b", "c": "norm_c"}, rl)
+        assert len(list((st.project_dir / "pairs" / bhash / "blocked").glob("blocked_slice_1_part_*.parquet"))) == 3
+
+        # _finalize_review_pool mode="zmode" swallows non-fatal error while non-interned "pool" re-raises
+        ctx_fin = JobContext("j_fp", "score_pool", {}, st, threading.Event())
+        p_dummy = tmp_path / "dummy_pool.parquet"
+        with monkeypatch.context() as mp:
+            mp.setattr(pred_mod, "generate_review_pool", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+            pred_mod._finalize_review_pool(con, ctx_fin, {}, {}, [], p_dummy, 0.0, 10, "link_only", {}, "zmode")
+            with pytest.raises(RuntimeError, match="boom"):
+                pred_mod._finalize_review_pool(con, ctx_fin, {}, {}, [], p_dummy, 0.0, 10, "link_only", {}, "".join(["po", "ol"]))
+
+        # _run_pool_rescore_fast_path checks overwrite=True, skips sync on equal non-interned bhash, syncs on "zzz" != bhash
+        seen_ow: list[bool] = []
+        sync_calls: list[str] = []
+
+        def _spy_sync(_c: Any, h: str) -> dict[str, Any]:
+            sync_calls.append(h)
+            return {"active_blocking_hash": h}
+
+        def _spy_score_pool(_lnk: Any, src_p: Path, dst_p: Path, **kw: Any) -> None:
+            seen_ow.append(bool(kw["overwrite"]))
+            shutil.copy2(src_p, dst_p)
+
+        monkeypatch.setattr(splink_predict_mod, "score_pool_pairs", _spy_score_pool)
+        monkeypatch.setattr(pred_mod, "_sync_active_blocking_hash", _spy_sync)
+        pfile = st.project_dir / "pairs" / bhash / "pool" / "review_pool_v2.parquet"
+        prev = st.project_dir / "pairs" / bhash / "pool" / "review_pool_v1.parquet"
+        pred_mod._run_pool_rescore_fast_path(con, ctx_fin, None, {"active_blocking_hash": "".join(list(bhash))}, st.project_dir, bhash, prev, pfile, "link_only", MagicMock())
+        assert sync_calls == []
+        pred_mod._run_pool_rescore_fast_path(con, ctx_fin, None, {"active_blocking_hash": "zzz"}, st.project_dir, bhash, prev, pfile, "link_only", MagicMock())
+        assert sync_calls == [bhash]
+        assert seen_ow == [True, True]
