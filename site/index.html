@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>FUSE: An Offline Desktop Workbench for Probabilistic Entity Resolution — Paper &amp; Architecture</title>
-  <meta name="description" content="Research companion for FUSE v0.1.0: offline probabilistic record linkage, out-of-core DuckDB and Splink 5 execution, active-learning clerical review, and air-gapped security architecture.">
+  <meta name="description" content="Research companion for FUSE v0.2.0: offline probabilistic record linkage, out-of-core DuckDB and Splink 5 execution, active-learning clerical review, and air-gapped security architecture.">
   <meta name="author" content="Reijel C. Agub">
   <link rel="preload" href="assets/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="assets/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
@@ -23,7 +23,7 @@
           <circle cx="12" cy="12" r="3.4" fill="currentColor"/>
         </svg>
         <span>FUSE</span>
-        <span class="version-pill">v0.1.0</span>
+        <span class="version-pill">v0.2.0</span>
       </a>
 
       <nav class="site-nav" aria-label="Research portal navigation">
@@ -58,7 +58,7 @@
         <li><a href="#quick-cite">Reference BibTeX</a></li>
       </ul>
       <div class="toc-meta">
-        <div><strong>Artifact:</strong> FUSE v0.1.0</div>
+        <div><strong>Artifact:</strong> FUSE v0.2.0</div>
         <div><strong>License:</strong> GPL-3.0-or-later</div>
         <div><strong>Target:</strong> Windows 10/11 x64</div>
       </div>
@@ -73,11 +73,11 @@
           <strong>Reijel C. Agub</strong>
           <span class="badge-outline"><code>@KingSSIBAL</code></span>
           <span>Creator &amp; Independent Researcher</span>
-          <span>Published 2026-11-27</span>
+          <span>Published 2026-12-02</span>
         </div>
 
         <div class="meta-strip" aria-label="Software metadata">
-          <span class="meta-pill">Version <code>0.1.0</code></span>
+          <span class="meta-pill">Version <code>0.2.0</code></span>
           <span class="meta-pill">License <code>GPL-3.0-or-later</code></span>
           <span class="meta-pill">Windows x64 Portable</span>
           <span class="meta-pill"><code>Tauri 2 · FastAPI · Splink 5.0.0 · DuckDB 1.5.6</code></span>
@@ -131,7 +131,7 @@
                 <th scope="col">Cloud ER SaaS</th>
                 <th scope="col">Ad-hoc Jupyter / SQL</th>
                 <th scope="col">Legacy desktop GUIs</th>
-                <th scope="col">FUSE (<code>v0.1.0</code>)</th>
+                <th scope="col">FUSE (<code>v0.2.0</code>)</th>
               </tr>
             </thead>
             <tbody>
@@ -188,7 +188,7 @@
 
         <figure class="diagram-frame">
           <svg viewBox="0 0 860 440" role="img" aria-labelledby="arch-diagram-title arch-diagram-desc">
-            <title id="arch-diagram-title">FUSE v0.1.0 Multi-Process and Dual-Database System Architecture</title>
+            <title id="arch-diagram-title">FUSE v0.2.0 Multi-Process and Dual-Database System Architecture</title>
             <desc id="arch-diagram-desc">Block diagram showing Tauri 2 Rust Supervisor with Win32 Job Object spawning the FastAPI Python 3.12 Sidecar and communicating with the WebView2 UI and sandboxed slt.js iframe, backed by Zero-WAL in-memory DuckDB over ZSTD Parquet views and transactional WAL SQLite.</desc>
 
             <defs>
@@ -268,7 +268,7 @@
             <text x="661" y="328" fill="var(--fg)" font-family="var(--font-sans)" font-size="10.5">6-pragma durability suite</text>
             <text x="661" y="344" fill="var(--fg-muted)" font-family="var(--font-sans)" font-size="10.2">SQLAlchemy 2.0 @retriable</text>
             <text x="661" y="360" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="9.8">labels_current · models</text>
-            <text x="661" y="376" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="9.8">jobs · checkpoints ·yaml</text>
+            <text x="661" y="376" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="9.8">jobs · checkpoints · config</text>
             <text x="661" y="394" fill="var(--fg-subtle)" font-family="var(--font-sans)" font-size="10">VACUUM INTO .sqlite.bak</text>
 
             <!-- Inter-domain Connectors -->
@@ -286,7 +286,7 @@
             <line x1="553" y1="212" x2="553" y2="288" stroke="var(--primary)" stroke-width="1.5" marker-end="url(#arrow-teal)"/>
             <line x1="739" y1="212" x2="739" y2="288" stroke="var(--chart-ref)" stroke-width="1.5" marker-end="url(#arrow-muted)"/>
           </svg>
-          <figcaption><strong>Figure 1.</strong> Multi-process supervision and dual-database storage split in FUSE <code>v0.1.0</code>. Analytical scans and Splink pipelines execute inside a zero-WAL <code>:memory:</code> DuckDB instance backed by immutable <code>ZSTD</code> Parquet snapshots, while irreplaceable human labels, model lineage, and resumable job checkpoints persist inside a 6-pragma WAL <code>project.sqlite</code> database.</figcaption>
+          <figcaption><strong>Figure 1.</strong> Multi-process supervision and dual-database storage split in FUSE <code>v0.2.0</code>. Analytical scans and Splink pipelines execute inside a zero-WAL <code>:memory:</code> DuckDB instance backed by immutable <code>ZSTD</code> Parquet snapshots, while irreplaceable human labels, model lineage, and resumable job checkpoints persist inside a 6-pragma WAL <code>project.sqlite</code> database.</figcaption>
         </figure>
 
         <h3>Why splitting storage by data value eliminates WAL stalls</h3>
@@ -294,7 +294,7 @@
         <p>FUSE resolves this tension structurally by partitioning workspace state according to <em>recomputability versus human cost</em>:</p>
         <ul>
           <li><strong>Rebuildable analytical artifacts (Zero-WAL <code>:memory:</code> DuckDB + Parquet views):</strong> The primary DuckDB connection opens strictly as <code>duckdb.connect(":memory:")</code> with disk spill directed to <code>&lt;project&gt;/temp</code> (wiped cleanly on every project open). Normalized tables (<code>norm_&lt;source&gt;</code>), ISO 8000-8 data profiles (<code>profile_&lt;source&gt;</code>), term-frequency lookups (<code>tf_&lt;col&gt;</code>), blocked slices, scored pair partitions (<code>pairs/&lt;hash16&gt;/scored/v&lt;N&gt;/*.parquet</code>), and cluster assignments (<code>clusters_v&lt;N&gt;.parquet</code>) are written atomically as <code>ZSTD</code> (level 3) Parquet files with <code>ROW_GROUP_SIZE 122880</code> and mounted as zero-copy SQL views in under <code>20 ms</code> upon reopen.</li>
-          <li><strong>Irreplaceable human &amp; lineage state (<code>project.sqlite</code> 6-pragma WAL):</strong> Clerical pair labels, review rounds, model version manifests, resumable chunk checkpoints, and draft pipeline configurations live in SQLite managed via SQLAlchemy 2.0 <code>Mapped[T]</code> units of work wrapped in <code>@tenacity.retry</code> backoff. Every connection checkout enforces a six-pragma durability and anti-tamper suite: <code>journal_mode = WAL</code>, <code>synchronous = FULL</code>, <code>foreign_keys = ON</code>, <code>busy_timeout = 15000</code>, <code>trusted_schema = OFF</code>, and <code>cell_size_check = ON</code>. At the completion of every clerical review round, FUSE executes an online <code>VACUUM INTO 'project.sqlite.bak'</code> snapshot and maintains write-through parity with human-readable <code>project.yaml</code>.</li>
+          <li><strong>Irreplaceable human &amp; lineage state (<code>project.sqlite</code> 6-pragma WAL):</strong> Clerical pair labels, review rounds, model version manifests, resumable chunk checkpoints, and draft pipeline configurations live in SQLite managed via SQLAlchemy 2.0 <code>Mapped[T]</code> units of work wrapped in <code>@tenacity.retry</code> backoff. Every connection checkout enforces a six-pragma durability and anti-tamper suite: <code>journal_mode = WAL</code>, <code>synchronous = FULL</code>, <code>foreign_keys = ON</code>, <code>busy_timeout = 15000</code>, <code>trusted_schema = OFF</code>, and <code>cell_size_check = ON</code>. At the completion of every clerical review round, FUSE executes an online <code>VACUUM INTO 'project.sqlite.bak'</code> snapshot and persists canonical project configuration in SQLite <code>meta.draft_config_json</code> (retaining <code>project.yaml</code> as a read-only legacy fallback on open).</li>
         </ul>
 
         <div class="callout-box">
@@ -359,7 +359,7 @@
 
         <div class="table-wrap">
           <table class="data-table">
-            <caption>Table 2. Threat surfaces and defense-in-depth mitigations across the FUSE v0.1.0 stack.</caption>
+            <caption>Table 2. Threat surfaces and defense-in-depth mitigations across the FUSE v0.2.0 stack.</caption>
             <thead>
               <tr>
                 <th scope="col">Threat vector</th>
@@ -427,7 +427,7 @@ frame-ancestors 'none';</pre>
 
       <section id="contributions" class="section-block">
         <h2>Summary of technical contributions and portal structure</h2>
-        <p>This research portal documents the mathematical foundations, out-of-core algorithms, empirical benchmarks, and cryptographic provenance of FUSE <code>v0.1.0</code> across four companion chapters:</p>
+        <p>This research portal documents the mathematical foundations, out-of-core algorithms, empirical benchmarks, and cryptographic provenance of FUSE <code>v0.2.0</code> across four companion chapters:</p>
 
         <div class="table-wrap">
           <table class="data-table">
@@ -486,7 +486,7 @@ frame-ancestors 'none';</pre>
           <pre id="index-bibtex">@software{agub2026fuse,
   author  = {Agub, Reijel C.},
   title   = {FUSE: Offline Desktop Entity-Resolution Workbench},
-  version = {0.1.0},
+  version = {0.2.0},
   year    = {2026},
   license = {GPL-3.0-or-later},
   url     = {https://github.com/KingSSIBAL/FUSE}
@@ -498,7 +498,7 @@ frame-ancestors 'none';</pre>
 
   <footer class="site-footer">
     <div class="site-footer-inner">
-      <p><strong>FUSE Academic Research Portal</strong> · Version <code>0.1.0</code> · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
+      <p><strong>FUSE Academic Research Portal</strong> · Version <code>0.2.0</code> · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
       <div class="site-footer-links">
         <a href="methodology.html">Next: Statistical Methodology</a>
         <a href="cite.html">Cite FUSE</a>

@@ -97,7 +97,7 @@ pub struct ReadyPayload {
 }
 
 fn default_version() -> String {
-    "0.1.0".to_string()
+    "0.2.0".to_string()
 }
 
 /// Endpoint metadata exposed to Tauri IPC and frontend webview.
@@ -124,7 +124,10 @@ impl AppState {
     ///
     /// Returns an error if the supervisor lock is poisoned or starting the new sidecar fails.
     pub fn restart_sidecar(&self) -> Result<EngineEndpoint, SupervisorError> {
-        let mut sup_guard = self.supervisor.lock().map_err(|_| SupervisorError::LockPoisoned)?;
+        let mut sup_guard = self
+            .supervisor
+            .lock()
+            .map_err(|_| SupervisorError::LockPoisoned)?;
         Self::restart_with_guard(&mut sup_guard, &self.endpoint)
     }
 
@@ -197,12 +200,23 @@ pub async fn restart_engine<R: tauri::Runtime>(
 /// Returns an error string if the state lock is poisoned or writing the `.zip` archive fails.
 #[tauri::command]
 #[specta::specta]
-pub async fn export_diagnostics_bundle(output_path: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let ep = state.endpoint.read().map_err(|_| SupervisorError::LockPoisoned.to_string())?.clone();
+pub async fn export_diagnostics_bundle(
+    output_path: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let ep = state
+        .endpoint
+        .read()
+        .map_err(|_| SupervisorError::LockPoisoned.to_string())?
+        .clone();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::build_diagnostics_bundle(std::path::Path::new(&output_path), &resolve_logs_dir(), ep.as_ref())
-            .map(|p| p.to_string_lossy().into_owned())
-            .map_err(|e| e.to_string())
+        crate::build_diagnostics_bundle(
+            std::path::Path::new(&output_path),
+            &resolve_logs_dir(),
+            ep.as_ref(),
+        )
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -219,14 +233,28 @@ pub fn generate_secret_token() -> String {
 /// Resolve the Python executable path across environments.
 #[must_use]
 pub fn resolve_python_path() -> PathBuf {
-    if let Some(p) = std::env::var("FUSED_PYTHON_PATH").ok().map(PathBuf::from).filter(|p| p.exists()) {
+    if let Some(p) = std::env::var("FUSED_PYTHON_PATH")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+    {
         return p;
     }
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(b) = exe.parent().map(|p| p.join("python/python.exe")).filter(|p| p.exists()) {
+        if let Some(b) = exe
+            .parent()
+            .map(|p| p.join("python/python.exe"))
+            .filter(|p| p.exists())
+        {
             return b;
         }
-        if let Some(v) = exe.ancestors().skip(1).map(|a| a.join("engine/.venv/Scripts/python.exe")).find(|p| p.exists()) {
+        #[cfg(debug_assertions)]
+        if let Some(v) = exe
+            .ancestors()
+            .skip(1)
+            .map(|a| a.join("engine/.venv/Scripts/python.exe"))
+            .find(|p| p.exists())
+        {
             return v;
         }
     }
@@ -241,25 +269,43 @@ pub fn resolve_python_path() -> PathBuf {
             return p;
         }
     }
-    PathBuf::from(if cfg!(windows) { "python.exe" } else { "python3" })
+    PathBuf::from(if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python3"
+    })
 }
 
 /// Resolve the bundled resources directory across portable and dev layouts.
 #[must_use]
 pub fn resolve_resources_dir() -> PathBuf {
-    if let Some(p) = std::env::var("FUSE_RESOURCES_DIR").ok().map(PathBuf::from).filter(|p| p.exists()) {
+    if let Some(p) = std::env::var("FUSE_RESOURCES_DIR")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+    {
         return p;
     }
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(c) = exe.ancestors().skip(1).map(|a| a.join("resources")).find(|p| p.exists()) {
+        if let Some(c) = exe
+            .ancestors()
+            .skip(1)
+            .map(|a| a.join("resources"))
+            .find(|p| p.exists())
+        {
             return c;
         }
     }
-    ["resources", "../resources", "../../resources", "../../../resources"]
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("resources"))
+    [
+        "resources",
+        "../resources",
+        "../../resources",
+        "../../../resources",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| p.exists())
+    .unwrap_or_else(|| PathBuf::from("resources"))
 }
 
 /// Parse a single line from stdout for the `FUSED_READY` handshake.
@@ -268,7 +314,10 @@ pub fn parse_handshake_line(line: &str) -> Option<Result<ReadyPayload, Superviso
     line.trim().strip_prefix("FUSED_READY").map(|rest| {
         let json_str = rest.trim();
         serde_json::from_str::<ReadyPayload>(json_str).map_err(|source| {
-            SupervisorError::MalformedHandshake { raw: json_str.to_owned(), source }
+            SupervisorError::MalformedHandshake {
+                raw: json_str.to_owned(),
+                source,
+            }
         })
     })
 }
@@ -281,13 +330,21 @@ pub struct Supervisor {
     child: Option<Child>,
 }
 
+/// Build a `ureq::Agent` for loopback `127.0.0.1` calls with env proxy resolution disabled so
+/// `HTTP_PROXY`/`ALL_PROXY` never leaks `Bearer <FUSED_TOKEN>` off-box or breaks loopback probes.
+#[must_use]
+pub(crate) fn loopback_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .proxy(None)
+        .build()
+        .new_agent()
+}
+
 /// Probe `GET /api/v1/health` on the local sidecar port via `ureq` with a 2-second timeout.
 #[must_use]
 pub fn check_health(port: u16) -> bool {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(2)))
-        .build()
-        .new_agent()
+    loopback_agent(Duration::from_secs(2))
         .get(&format!("http://127.0.0.1:{port}/api/v1/health"))
         .call()
         .is_ok_and(|resp| resp.status().as_u16() == 200)
@@ -359,7 +416,14 @@ impl Supervisor {
         let app_data_dir = std::env::var("FUSED_DATA_DIR")
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .map_or_else(|| dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("FUSE"), PathBuf::from);
+            .map_or_else(
+                || {
+                    dirs::config_dir()
+                        .unwrap_or_else(std::env::temp_dir)
+                        .join("FUSE")
+                },
+                PathBuf::from,
+            );
 
         let mut cmd = Command::new(&python_path);
         cmd.args(["-m", "fused_engine", "--port", "0"])
@@ -377,13 +441,22 @@ impl Supervisor {
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW (C-18)
 
-        let mut child = cmd.spawn().map_err(|source| SupervisorError::Spawn { path: python_path, source })?;
+        let mut child = cmd.spawn().map_err(|source| SupervisorError::Spawn {
+            path: python_path,
+            source,
+        })?;
 
         #[cfg(windows)]
         assign_process_to_job(&job, &child).inspect_err(|_| kill_and_wait(&mut child))?;
 
-        let stdout = child.stdout.take().ok_or(SupervisorError::MissingPipe("stdout"))?;
-        let stderr = child.stderr.take().ok_or(SupervisorError::MissingPipe("stderr"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or(SupervisorError::MissingPipe("stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or(SupervisorError::MissingPipe("stderr"))?;
         let (stdout_tx, stdout_rx) = channel();
         let (stderr_tx, stderr_rx) = channel();
 
@@ -439,7 +512,9 @@ impl Supervisor {
     ) -> Result<EngineEndpoint, SupervisorError> {
         let start_time = Instant::now();
         let mut stderr_lines = VecDeque::with_capacity(MAX_HANDSHAKE_STDERR_LINES);
-        let poll_step = timeout.min(Duration::from_millis(100)).max(Duration::from_millis(10));
+        let poll_step = timeout
+            .min(Duration::from_millis(100))
+            .max(Duration::from_millis(10));
 
         while start_time.elapsed() < timeout {
             drain_stderr_capped(stderr_rx, &mut stderr_lines);
@@ -474,7 +549,10 @@ impl Supervisor {
             }
         }
 
-        Err(SupervisorError::HandshakeTimeout(drain_join(stderr_rx, &mut stderr_lines)))
+        Err(SupervisorError::HandshakeTimeout(drain_join(
+            stderr_rx,
+            &mut stderr_lines,
+        )))
     }
 }
 
@@ -491,16 +569,20 @@ pub fn drain_stderr_capped(stderr_rx: &Receiver<String>, buf: &mut VecDeque<Stri
 impl Drop for Supervisor {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let agent = ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_millis(500)))
-                .build()
-                .new_agent();
-            let _ = agent
-                .post(&format!("http://127.0.0.1:{}/api/v1/system/shutdown", self.endpoint.port))
+            let _ = loopback_agent(Duration::from_millis(500))
+                .post(&format!(
+                    "http://127.0.0.1:{}/api/v1/system/shutdown",
+                    self.endpoint.port
+                ))
                 .header("Authorization", &format!("Bearer {}", self.endpoint.token))
                 .send_empty();
 
-            if child.wait_timeout(Duration::from_secs(1)).ok().flatten().is_none() {
+            if child
+                .wait_timeout(Duration::from_secs(1))
+                .ok()
+                .flatten()
+                .is_none()
+            {
                 #[cfg(windows)]
                 {
                     let _ = self.job.take();
@@ -509,5 +591,47 @@ impl Drop for Supervisor {
             }
             let _ = child.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_join_caps_lines_and_joins_with_newlines() {
+        let (tx, rx) = channel();
+        for i in 0..(MAX_HANDSHAKE_STDERR_LINES + 5) {
+            assert!(tx.send(format!("err-{i}")).is_ok());
+        }
+        drop(tx);
+        let mut buf = VecDeque::with_capacity(MAX_HANDSHAKE_STDERR_LINES);
+        let joined = drain_join(&rx, &mut buf);
+        let lines: Vec<&str> = joined.lines().collect();
+        assert_eq!(lines.len(), MAX_HANDSHAKE_STDERR_LINES);
+        assert_eq!(lines.first().copied(), Some("err-5"));
+        assert_eq!(
+            lines.last().copied(),
+            Some(format!("err-{}", MAX_HANDSHAKE_STDERR_LINES + 4).as_str())
+        );
+    }
+
+    #[test]
+    fn kill_and_wait_terminates_running_child() -> Result<(), std::io::Error> {
+        #[cfg(windows)]
+        let mut child = Command::new("ping")
+            .args(["-n", "10", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        #[cfg(not(windows))]
+        let mut child = Command::new("sleep")
+            .arg("10")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        kill_and_wait(&mut child);
+        assert!(matches!(child.try_wait(), Ok(Some(_))));
+        Ok(())
     }
 }

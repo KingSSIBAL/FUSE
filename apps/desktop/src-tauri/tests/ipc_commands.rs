@@ -10,8 +10,9 @@ use fuse_desktop_lib::supervisor::{
     SupervisorError,
 };
 use fuse_desktop_lib::{
-    build_diagnostics_bundle, configure_webview2_env, focus_main_window, initialize_shell_runtime,
-    register_ipc_handlers, shutdown_shell_runtime, spawn_health_watchdog, WatchdogStopGuard,
+    build_diagnostics_bundle_with_timeout, configure_webview2_env, focus_main_window,
+    initialize_shell_runtime, register_ipc_handlers, shutdown_shell_runtime, spawn_health_watchdog,
+    WatchdogStopGuard,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -21,7 +22,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
-use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY};
+use tauri::test::{
+    get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
+};
 use tauri::webview::InvokeRequest;
 use tauri::{App, Listener, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
@@ -86,7 +89,8 @@ fn require_python_interpreter() -> Result<Option<PathBuf>, Box<dyn std::error::E
     Ok(None)
 }
 
-fn build_mock_app() -> Result<(App<MockRuntime>, WebviewWindow<MockRuntime>), Box<dyn std::error::Error>> {
+fn build_mock_app(
+) -> Result<(App<MockRuntime>, WebviewWindow<MockRuntime>), Box<dyn std::error::Error>> {
     let app = register_ipc_handlers(mock_builder().manage(AppState::default()))
         .build(mock_context(noop_assets()))?;
     let webview = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default()).build()?;
@@ -144,7 +148,10 @@ fn test_ipc_get_engine_endpoint_uninitialized_and_active() -> TestResult {
     };
     {
         let state = app.state::<AppState>();
-        let mut writer = state.endpoint.write().map_err(|_| "endpoint lock poisoned")?;
+        let mut writer = state
+            .endpoint
+            .write()
+            .map_err(|_| "endpoint lock poisoned")?;
         *writer = Some(expected.clone());
     }
 
@@ -155,22 +162,12 @@ fn test_ipc_get_engine_endpoint_uninitialized_and_active() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn test_ipc_restart_engine_rotates_token_pid_and_emits_event() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(real_py) = require_python_interpreter()? else {
-        return Ok(());
-    };
-
-    let dir = unique_temp_dir("restart_engine")?;
-    let logs_dir = dir.join("logs");
-    let data_dir = dir.join("data");
-    fs::create_dir_all(&logs_dir)?;
-    fs::create_dir_all(&data_dir)?;
-
-    // Lightweight mock sidecar script binding an ephemeral port, printing FUSED_READY with its real OS PID,
-    // and serving /api/v1/system/shutdown cleanly so Supervisor::Drop terminates in < 20ms.
-    let mock_sidecar_py = dir.join("mock_sidecar.py");
+fn write_mock_sidecar_wrapper(
+    dir: &Path,
+    real_py: &Path,
+    stem: &str,
+) -> Result<PathBuf, std::io::Error> {
+    let script_path = dir.join(format!("{stem}.py"));
     let py_source = [
         "import http.server, json, os, socketserver, sys, threading",
         "class H(http.server.BaseHTTPRequestHandler):",
@@ -187,23 +184,67 @@ fn test_ipc_restart_engine_rotates_token_pid_and_emits_event() -> TestResult {
         "srv.serve_forever()",
     ]
     .join("\n");
-    fs::write(&mock_sidecar_py, py_source)?;
-
-    let wrapper_path = dir.join(if cfg!(windows) { "mock_py.cmd" } else { "mock_py.sh" });
-    let wrapper = if cfg!(windows) {
-        format!("@echo off\r\n\"{}\" \"{}\"\r\n", real_py.display(), mock_sidecar_py.display())
+    fs::write(&script_path, py_source)?;
+    let wrapper_path = dir.join(if cfg!(windows) {
+        format!("{stem}.cmd")
     } else {
-        format!("#!/bin/sh\nexec \"{}\" \"{}\"\n", real_py.display(), mock_sidecar_py.display())
+        format!("{stem}.sh")
+    });
+    let wrapper = if cfg!(windows) {
+        format!(
+            "@echo off\r\n\"{}\" \"{}\"\r\n",
+            real_py.display(),
+            script_path.display()
+        )
+    } else {
+        format!(
+            "#!/bin/sh\nexec \"{}\" \"{}\"\n",
+            real_py.display(),
+            script_path.display()
+        )
     };
     fs::write(&wrapper_path, wrapper)?;
+    Ok(wrapper_path)
+}
 
-    let failing_path = dir.join(if cfg!(windows) { "fail_py.cmd" } else { "fail_py.sh" });
-    let fail_wrapper = if cfg!(windows) {
-        "@echo sidecar_crash_on_boot 1>&2\r\n@exit /b 3\r\n"
+fn write_platform_script(
+    dir: &Path,
+    stem: &str,
+    win_body: &str,
+    unix_body: &str,
+) -> Result<PathBuf, std::io::Error> {
+    let path = dir.join(if cfg!(windows) {
+        format!("{stem}.cmd")
     } else {
-        "#!/bin/sh\necho sidecar_crash_on_boot >&2\nexit 3\n"
+        format!("{stem}.sh")
+    });
+    let body = if cfg!(windows) { win_body } else { unix_body };
+    fs::write(&path, body)?;
+    Ok(path)
+}
+
+#[test]
+fn test_ipc_restart_engine_rotates_token_pid_and_emits_event() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(real_py) = require_python_interpreter()? else {
+        return Ok(());
     };
-    fs::write(&failing_path, fail_wrapper)?;
+
+    let dir = unique_temp_dir("restart_engine")?;
+    let logs_dir = dir.join("logs");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&logs_dir)?;
+    fs::create_dir_all(&data_dir)?;
+
+    let wrapper_path = write_mock_sidecar_wrapper(&dir, &real_py, "mock_sidecar")?;
+    let failing_path = write_platform_script(
+        &dir,
+        "fail_py",
+        "@echo sidecar_crash_on_boot 1>&2\r\n@exit /b 3\r\n",
+        "#!/bin/sh\necho sidecar_crash_on_boot >&2\nexit 3\n",
+    )?;
 
     let res = (|| -> TestResult {
         let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
@@ -221,32 +262,31 @@ fn test_ipc_restart_engine_rotates_token_pid_and_emits_event() -> TestResult {
             }
         });
 
-        // First restart spawns sidecar, populates AppState, and emits engine-restarted.
         let r1 = invoke_ipc(&webview, "restart_engine", InvokeBody::default())?
             .map_err(|e| format!("1st restart_engine failed: {e}"))?;
         let ep1: EngineEndpoint = r1.deserialize()?;
-        assert!(ep1.port > 0);
-        assert!(ep1.pid > 0);
-        assert_eq!(ep1.token.len(), 64);
+        assert!(ep1.port > 0 && ep1.pid > 0 && ep1.token.len() == 64);
 
-        let get1: EngineEndpoint = invoke_ipc(&webview, "get_engine_endpoint", InvokeBody::default())?
-            .map_err(|e| format!("get_engine_endpoint after r1 failed: {e}"))?
-            .deserialize()?;
+        let get1: EngineEndpoint =
+            invoke_ipc(&webview, "get_engine_endpoint", InvokeBody::default())?
+                .map_err(|e| format!("get_engine_endpoint after r1 failed: {e}"))?
+                .deserialize()?;
         assert_eq!(get1, ep1);
 
-        // Second restart rotates token & PID and emits a second engine-restarted event.
         let r2 = invoke_ipc(&webview, "restart_engine", InvokeBody::default())?
             .map_err(|e| format!("2nd restart_engine failed: {e}"))?;
         let ep2: EngineEndpoint = r2.deserialize()?;
-        assert!(ep2.port > 0);
-        assert!(ep2.pid > 0);
+        assert!(ep2.port > 0 && ep2.pid > 0);
         assert_ne!(ep2.pid, ep1.pid, "Restart must spawn a new OS process PID");
-        assert_ne!(ep2.token, ep1.token, "Restart must rotate the 256-bit secret token");
+        assert_ne!(
+            ep2.token, ep1.token,
+            "Restart must rotate the 256-bit secret token"
+        );
+        assert_eq!(
+            events.lock().map_err(|_| "events lock poisoned")?.clone(),
+            vec![ep1, ep2]
+        );
 
-        let recorded = events.lock().map_err(|_| "events lock poisoned")?.clone();
-        assert_eq!(recorded, vec![ep1, ep2]);
-
-        // Failing restart surfaces error over IPC without emitting a spurious event.
         {
             let _fail_py = EnvVarGuard::set("FUSED_PYTHON_PATH", &failing_path);
             let fail_resp = invoke_ipc(&webview, "restart_engine", InvokeBody::default())?;
@@ -276,7 +316,9 @@ fn test_ipc_restart_engine_rotates_token_pid_and_emits_event() -> TestResult {
 
 #[test]
 fn test_ipc_export_diagnostics_bundle_valid_zip_and_invalid_paths() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(real_py) = require_python_interpreter()? else {
         return Ok(());
     };
@@ -328,17 +370,16 @@ fn test_ipc_export_diagnostics_bundle_valid_zip_and_invalid_paths() -> TestResul
 
         let returned_path: String = ok_resp.deserialize()?;
         assert_eq!(Path::new(&returned_path), valid_zip);
-        assert!(valid_zip.is_file(), "Diagnostics bundle .zip must exist on disk");
+        assert!(
+            valid_zip.is_file(),
+            "Diagnostics bundle .zip must exist on disk"
+        );
 
-        let py_check = "import json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps({n:z.read(n).decode('utf-8','replace') for n in z.namelist()}))";
-        let out = Command::new(&real_py)
-            .args(["-c", py_check, &valid_zip.to_string_lossy()])
-            .env("PYTHONUTF8", "1")
-            .output()?;
-        assert!(out.status.success());
-        let entries: std::collections::BTreeMap<String, String> = serde_json::from_slice(&out.stdout)?;
+        let entries = read_zip_entries_with_py(&real_py, &valid_zip)?;
         assert!(entries.contains_key("manifest.json"));
-        let panic_entry = entries.get("rust_panic.log").ok_or("missing rust_panic.log")?;
+        let panic_entry = entries
+            .get("rust_panic.log")
+            .ok_or("missing rust_panic.log")?;
         assert!(!panic_entry.contains("IpcCanaryUser"));
         assert!(!panic_entry.contains("ipc.canary@secret.org"));
         Ok(())
@@ -348,9 +389,48 @@ fn test_ipc_export_diagnostics_bundle_valid_zip_and_invalid_paths() -> TestResul
     res
 }
 
+fn assert_webview2_env_behavior(custom_wv2_data: &Path, custom_wv2_bin: &Path) -> TestResult {
+    {
+        let _wv2_data_unset = EnvVarGuard::remove("WEBVIEW2_USER_DATA_FOLDER");
+        let _wv2_args_unset = EnvVarGuard::remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+        let _wv2_dir_unset = EnvVarGuard::remove("FUSE_WEBVIEW2_DIR");
+        configure_webview2_env();
+        assert!(std::env::var("WEBVIEW2_USER_DATA_FOLDER")?.contains("FUSE"));
+        assert!(std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")?
+            .contains("--disable-background-networking"));
+    }
+    {
+        let _wv2_data_g = EnvVarGuard::set("WEBVIEW2_USER_DATA_FOLDER", custom_wv2_data);
+        let _wv2_args_g = EnvVarGuard::set(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--remote-debugging-port=9222",
+        );
+        let _wv2_dir_g = EnvVarGuard::set("FUSE_WEBVIEW2_DIR", custom_wv2_bin);
+        let _wv2_exe_g = EnvVarGuard::remove("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER");
+
+        configure_webview2_env();
+        configure_webview2_env();
+        assert_eq!(
+            PathBuf::from(std::env::var("WEBVIEW2_USER_DATA_FOLDER")?),
+            custom_wv2_data
+        );
+        assert!(custom_wv2_data.is_dir());
+        let merged = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")?;
+        assert!(merged.contains("--remote-debugging-port=9222"));
+        assert!(merged.contains("--disable-background-networking"));
+        assert_eq!(
+            PathBuf::from(std::env::var("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER")?),
+            custom_wv2_bin
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn test_supervisor_timeout_malformed_handshake_and_webview2_env() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = unique_temp_dir("shell_edges")?;
     let logs_dir = dir.join("logs");
     let custom_res = dir.join("custom_resources");
@@ -365,67 +445,31 @@ fn test_supervisor_timeout_malformed_handshake_and_webview2_env() -> TestResult 
         let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
         let _res_g = EnvVarGuard::set("FUSE_RESOURCES_DIR", &custom_res);
         assert_eq!(resolve_resources_dir(), custom_res);
+        assert_webview2_env_behavior(&custom_wv2_data, &custom_wv2_bin)?;
 
-        // Verify configure_webview2_env default fallback when env vars are unset.
-        {
-            let _wv2_data_unset = EnvVarGuard::remove("WEBVIEW2_USER_DATA_FOLDER");
-            let _wv2_args_unset = EnvVarGuard::remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
-            let _wv2_dir_unset = EnvVarGuard::remove("FUSE_WEBVIEW2_DIR");
-            configure_webview2_env();
-            assert!(std::env::var("WEBVIEW2_USER_DATA_FOLDER")?.contains("FUSE"));
-            assert!(std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")?
-                .contains("--disable-background-networking"));
-        }
-
-        // Verify configure_webview2_env preserves caller overrides and merges browser flags idempotently.
-        {
-            let _wv2_data_g = EnvVarGuard::set("WEBVIEW2_USER_DATA_FOLDER", &custom_wv2_data);
-            let _wv2_args_g =
-                EnvVarGuard::set("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--remote-debugging-port=9222");
-            let _wv2_dir_g = EnvVarGuard::set("FUSE_WEBVIEW2_DIR", &custom_wv2_bin);
-            let _wv2_exe_g = EnvVarGuard::remove("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER");
-
-            configure_webview2_env();
-            configure_webview2_env();
-            assert_eq!(
-                PathBuf::from(std::env::var("WEBVIEW2_USER_DATA_FOLDER")?),
-                custom_wv2_data
-            );
-            assert!(custom_wv2_data.is_dir());
-            let merged = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")?;
-            assert!(merged.contains("--remote-debugging-port=9222"));
-            assert!(merged.contains("--disable-background-networking"));
-            assert_eq!(
-                PathBuf::from(std::env::var("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER")?),
-                custom_wv2_bin
-            );
-        }
-
-        // Verify MalformedHandshake error in Supervisor::start.
-        let malformed_py = dir.join(if cfg!(windows) { "malformed.cmd" } else { "malformed.sh" });
-        let malformed_script = if cfg!(windows) {
-            "@echo FUSED_READY {not_json}\r\n@ping -n 3 127.0.0.1 >nul\r\n"
-        } else {
-            "#!/bin/sh\necho 'FUSED_READY {not_json}'\nsleep 2\n"
-        };
-        fs::write(&malformed_py, malformed_script)?;
+        let malformed_py = write_platform_script(
+            &dir,
+            "malformed",
+            "@echo FUSED_READY {not_json}\r\n@ping -n 3 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\necho 'FUSED_READY {not_json}'\nsleep 2\n",
+        )?;
         {
             let _py_g = EnvVarGuard::set("FUSED_PYTHON_PATH", &malformed_py);
             match Supervisor::start_with_timeout(Duration::from_secs(2)) {
                 Err(SupervisorError::MalformedHandshake { .. }) => {}
                 Ok(_) => return Err("Expected MalformedHandshake, got Ok".into()),
-                Err(other) => return Err(format!("Expected MalformedHandshake, got {other}").into()),
+                Err(other) => {
+                    return Err(format!("Expected MalformedHandshake, got {other}").into())
+                }
             }
         }
 
-        // Verify HandshakeTimeout error in Supervisor::start_with_timeout (80ms, zero multi-second wait).
-        let silent_py = dir.join(if cfg!(windows) { "silent.cmd" } else { "silent.sh" });
-        let silent_script = if cfg!(windows) {
-            "@echo waiting_stderr 1>&2\r\n@ping -n 10 127.0.0.1 >nul\r\n"
-        } else {
-            "#!/bin/sh\necho waiting_stderr >&2\nsleep 10\n"
-        };
-        fs::write(&silent_py, silent_script)?;
+        let silent_py = write_platform_script(
+            &dir,
+            "silent",
+            "@echo waiting_stderr 1>&2\r\n@ping -n 10 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\necho waiting_stderr >&2\nsleep 10\n",
+        )?;
         {
             let _py_g = EnvVarGuard::set("FUSED_PYTHON_PATH", &silent_py);
             match Supervisor::start_with_timeout(Duration::from_millis(80)) {
@@ -437,24 +481,37 @@ fn test_supervisor_timeout_malformed_handshake_and_webview2_env() -> TestResult 
             }
         }
 
-        // Verify DiagnosticsSubprocess non-zero exit branch.
-        let fail_diag_py = dir.join(if cfg!(windows) { "fail_diag.cmd" } else { "fail_diag.sh" });
-        let fail_diag_script = if cfg!(windows) {
-            "@echo diag_boom_stderr 1>&2\r\n@exit /b 5\r\n"
-        } else {
-            "#!/bin/sh\necho diag_boom_stderr >&2\nexit 5\n"
+        // Verify native diagnostics bundle degrades gracefully to an offline .zip on snapshot timeout.
+        fs::write(
+            logs_dir.join("rust_panic.log"),
+            "panic at C:\\Users\\TimeoutCanary\\lib.rs\n",
+        )?;
+        let zero_ep = EngineEndpoint {
+            port: 9,
+            token: "tok".to_string(),
+            pid: 1,
+            base_url: "http://127.0.0.1:9/api/v1".to_string(),
+            version: "0.1.0".to_string(),
         };
-        fs::write(&fail_diag_py, fail_diag_script)?;
-        {
-            let _py_g = EnvVarGuard::set("FUSED_PYTHON_PATH", &fail_diag_py);
-            match build_diagnostics_bundle(&dir.join("valid_name.zip"), &logs_dir, None) {
-                Err(SupervisorError::DiagnosticsSubprocess(stderr)) => {
-                    assert!(stderr.contains("diag_boom_stderr"));
-                }
-                other => return Err(format!("Expected DiagnosticsSubprocess, got {other:?}").into()),
-            }
+        let timed_out_zip = dir.join("valid_name.zip");
+        assert_eq!(
+            build_diagnostics_bundle_with_timeout(
+                &timed_out_zip,
+                &logs_dir,
+                Some(&zero_ep),
+                Duration::ZERO,
+            )?,
+            timed_out_zip
+        );
+        assert!(timed_out_zip.is_file());
+        if let Some(real_py) = require_python_interpreter()? {
+            let entries = read_zip_entries_with_py(&real_py, &timed_out_zip)?;
+            let mf: serde_json::Value = serde_json::from_str(&entries["manifest.json"])?;
+            assert_eq!(mf["engine_reachable"], serde_json::Value::Bool(false));
+            assert_eq!(mf["engine_error"], "timed out");
+            assert!(!entries.contains_key("engine_diagnostics_snapshot.json"));
+            assert!(!entries["rust_panic.log"].contains("TimeoutCanary"));
         }
-
         Ok(())
     })();
 
@@ -464,7 +521,9 @@ fn test_supervisor_timeout_malformed_handshake_and_webview2_env() -> TestResult 
 
 #[test]
 fn test_supervisor_stdout_closed_and_fallback_resolvers() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(real_py) = require_python_interpreter()? else {
         return Ok(());
     };
@@ -478,7 +537,11 @@ fn test_supervisor_stdout_closed_and_fallback_resolvers() -> TestResult {
         .args(["-c", "import pathlib,sys; print(pathlib.Path(sys.base_prefix)/('python.exe' if sys.platform=='win32' else 'bin/python3'))"])
         .output()?;
     let direct_py = PathBuf::from(String::from_utf8_lossy(&base_py_out.stdout).trim());
-    let exec_py = if direct_py.is_file() { direct_py } else { real_py };
+    let exec_py = if direct_py.is_file() {
+        direct_py
+    } else {
+        real_py
+    };
 
     let closed_mod = dir.join("fused_engine.py");
     let closed_code = [
@@ -529,7 +592,9 @@ fn test_supervisor_stdout_closed_and_fallback_resolvers() -> TestResult {
 
 #[test]
 fn test_shell_runtime_watchdog_auto_restart_emits_event() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(real_py) = require_python_interpreter()? else {
         return Ok(());
     };
@@ -539,30 +604,7 @@ fn test_shell_runtime_watchdog_auto_restart_emits_event() -> TestResult {
     fs::create_dir_all(&logs_dir)?;
     fs::create_dir_all(&data_dir)?;
 
-    let healthy_py = dir.join("healthy_sidecar.py");
-    let healthy_code = [
-        "import http.server, json, os, socketserver, sys, threading",
-        "class H(http.server.BaseHTTPRequestHandler):",
-        "    def log_message(self, *a): pass",
-        "    def do_GET(self):",
-        "        self.send_response(200); self.end_headers(); self.wfile.write(b'{\"status\":\"ok\"}')",
-        "    def do_POST(self):",
-        "        self.send_response(200); self.end_headers()",
-        "        threading.Thread(target=self.server.shutdown, daemon=True).start()",
-        "srv = socketserver.TCPServer(('127.0.0.1', 0), H)",
-        "sys.stdout.write('FUSED_READY ' + json.dumps({'port': srv.server_address[1], 'pid': os.getpid(), 'version': '0.1.0'}) + '\\n')",
-        "sys.stdout.flush()",
-        "srv.serve_forever()",
-    ]
-    .join("\n");
-    fs::write(&healthy_py, healthy_code)?;
-    let healthy_wrapper = dir.join(if cfg!(windows) { "healthy_py.cmd" } else { "healthy_py.sh" });
-    let healthy_cmd = if cfg!(windows) {
-        format!("@echo off\r\n\"{}\" \"{}\"\r\n", real_py.display(), healthy_py.display())
-    } else {
-        format!("#!/bin/sh\nexec \"{}\" \"{}\"\n", real_py.display(), healthy_py.display())
-    };
-    fs::write(&healthy_wrapper, healthy_cmd)?;
+    let healthy_wrapper = write_mock_sidecar_wrapper(&dir, &real_py, "healthy_sidecar")?;
 
     let res = (|| -> TestResult {
         let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
@@ -631,7 +673,8 @@ fn repo_resources_dir() -> PathBuf {
     let raw = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../resources");
     raw.canonicalize().map_or(raw, |canon| {
         let s = canon.to_string_lossy();
-        s.strip_prefix(r"\\?\").map_or_else(|| canon.clone(), PathBuf::from)
+        s.strip_prefix(r"\\?\")
+            .map_or_else(|| canon.clone(), PathBuf::from)
     })
 }
 
@@ -665,6 +708,14 @@ fn ensure_test_exe_resources_linked() -> Result<(), Box<dyn std::error::Error>> 
         std::os::unix::fs::symlink(&src_res, &target_res)?;
     }
     Ok(())
+}
+
+fn guard_real_sidecar_python() -> Option<EnvVarGuard> {
+    let local_venv =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../engine/.venv/Scripts/python.exe");
+    local_venv
+        .is_file()
+        .then(|| EnvVarGuard::remove("FUSED_PYTHON_PATH"))
 }
 
 fn require_real_sidecar_python() -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -770,7 +821,12 @@ fn wait_until_pid_gone(
     ]
     .join("\n");
     let _ = Command::new(py)
-        .args(["-c", &script, &pid.to_string(), &timeout.as_secs_f64().to_string()])
+        .args([
+            "-c",
+            &script,
+            &pid.to_string(),
+            &timeout.as_secs_f64().to_string(),
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()?;
@@ -838,7 +894,10 @@ fn open_preset_and_await_sqlite_jobs(
     let auth = format!("Bearer {}", ep.token);
 
     let mut load_http = agent
-        .post(&format!("{}/projects/datasets/fake_1000/load?create_or_switch=true", ep.base_url))
+        .post(&format!(
+            "{}/projects/datasets/fake_1000/load?create_or_switch=true",
+            ep.base_url
+        ))
         .header("Authorization", &auth)
         .send_empty()?;
     let load_code = load_http.status().as_u16();
@@ -900,7 +959,9 @@ fn open_preset_and_await_sqlite_jobs(
 
 #[test]
 fn test_ipc_real_sidecar_export_diagnostics_bundle_with_open_project_and_jobs() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = unique_temp_dir("real_sidecar_diag_bundle")?;
     let logs_dir = dir.join("logs");
     let data_dir = dir.join("data");
@@ -908,7 +969,7 @@ fn test_ipc_real_sidecar_export_diagnostics_bundle_with_open_project_and_jobs() 
     fs::create_dir_all(&data_dir)?;
 
     let res = (|| -> TestResult {
-        let _no_py_override = EnvVarGuard::remove("FUSED_PYTHON_PATH");
+        let _no_py_override = guard_real_sidecar_python();
         let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
         let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
         let _res_g = EnvVarGuard::set("FUSE_RESOURCES_DIR", repo_resources_dir());
@@ -957,7 +1018,9 @@ fn test_ipc_real_sidecar_export_diagnostics_bundle_with_open_project_and_jobs() 
         assert!(bundle_zip.is_file());
 
         let entries = read_zip_entries_with_py(&real_py, &bundle_zip)?;
-        let mf_raw = entries.get("manifest.json").ok_or("missing manifest.json")?;
+        let mf_raw = entries
+            .get("manifest.json")
+            .ok_or("missing manifest.json")?;
         let snap_raw = entries
             .get("engine_diagnostics_snapshot.json")
             .ok_or("missing engine_diagnostics_snapshot.json")?;
@@ -986,9 +1049,34 @@ fn test_ipc_real_sidecar_export_diagnostics_bundle_with_open_project_and_jobs() 
     res
 }
 
+fn assert_bearer_token_rotation(ep1: &EngineEndpoint, ep2: &EngineEndpoint) -> TestResult {
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .new_agent();
+    let stale_status = agent
+        .get(&format!("{}/system/info", ep2.base_url))
+        .header("Authorization", &format!("Bearer {}", ep1.token))
+        .call()?
+        .status()
+        .as_u16();
+    let fresh_status = agent
+        .get(&format!("{}/system/info", ep2.base_url))
+        .header("Authorization", &format!("Bearer {}", ep2.token))
+        .call()?
+        .status()
+        .as_u16();
+    assert_eq!(stale_status, 401);
+    assert_eq!(fresh_status, 200);
+    Ok(())
+}
+
 #[test]
 fn test_ipc_real_sidecar_mid_session_kill_restart_and_watchdog_recovery() -> TestResult {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = unique_temp_dir("real_sidecar_crash_recovery")?;
     let logs_dir = dir.join("logs");
     let data_dir = dir.join("data");
@@ -996,7 +1084,7 @@ fn test_ipc_real_sidecar_mid_session_kill_restart_and_watchdog_recovery() -> Tes
     fs::create_dir_all(&data_dir)?;
 
     let res = (|| -> TestResult {
-        let _no_py_override = EnvVarGuard::remove("FUSED_PYTHON_PATH");
+        let _no_py_override = guard_real_sidecar_python();
         let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
         let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
         let _res_g = EnvVarGuard::set("FUSE_RESOURCES_DIR", repo_resources_dir());
@@ -1014,7 +1102,11 @@ fn test_ipc_real_sidecar_mid_session_kill_restart_and_watchdog_recovery() -> Tes
         let ep1: EngineEndpoint = invoke_ipc(&webview, "restart_engine", InvokeBody::default())?
             .map_err(|e| format!("initial restart_engine failed: {e}"))?
             .deserialize()?;
-        assert!(ep1.pid > 0 && ep1.token.len() == 64 && ep1.token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(
+            ep1.pid > 0
+                && ep1.token.len() == 64
+                && ep1.token.chars().all(|c| c.is_ascii_hexdigit())
+        );
         assert!(check_health(ep1.port) && is_python_pid_alive(&real_py, ep1.pid)?);
         let _ = restarted_rx.recv_timeout(Duration::from_secs(2))?;
 
@@ -1027,45 +1119,45 @@ fn test_ipc_real_sidecar_mid_session_kill_restart_and_watchdog_recovery() -> Tes
             .deserialize()?;
         let emitted_ep2 = restarted_rx.recv_timeout(Duration::from_secs(5))?;
         assert_eq!(emitted_ep2, ep2);
-        assert_ne!(ep2.pid, ep1.pid, "Restart must spawn a fresh python.exe PID");
-        assert_ne!(ep2.token, ep1.token, "Restart must rotate the 64-hex Bearer token");
+        assert_ne!(
+            ep2.pid, ep1.pid,
+            "Restart must spawn a fresh python.exe PID"
+        );
+        assert_ne!(
+            ep2.token, ep1.token,
+            "Restart must rotate the 64-hex Bearer token"
+        );
         assert!(ep2.token.len() == 64 && ep2.token.chars().all(|c| c.is_ascii_hexdigit()));
-        assert!(check_health(ep2.port), "Restarted sidecar /api/v1/health must return 200 OK");
-        assert!(is_python_pid_alive(&real_py, ep2.pid)?);
-        assert!(!is_python_pid_alive(&real_py, ep1.pid)?, "Zero orphan old python.exe PIDs");
-
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(10)))
-            .build()
-            .new_agent();
-        let stale_status = agent
-            .get(&format!("{}/system/info", ep2.base_url))
-            .header("Authorization", &format!("Bearer {}", ep1.token))
-            .call()?
-            .status()
-            .as_u16();
-        let fresh_status = agent
-            .get(&format!("{}/system/info", ep2.base_url))
-            .header("Authorization", &format!("Bearer {}", ep2.token))
-            .call()?
-            .status()
-            .as_u16();
-        assert_eq!(stale_status, 401);
-        assert_eq!(fresh_status, 200);
+        assert!(check_health(ep2.port) && is_python_pid_alive(&real_py, ep2.pid)?);
+        assert!(
+            !is_python_pid_alive(&real_py, ep1.pid)?,
+            "Zero orphan old python.exe PIDs"
+        );
+        assert_bearer_token_rotation(&ep1, &ep2)?;
 
         // 2. Kill ep2.pid mid-session under live health watchdog -> auto-restarts & emits engine-restarted.
         let (watchdog_tx, watchdog_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let stop_guard = WatchdogStopGuard(watchdog_tx.clone());
         let state = app.state::<AppState>();
-        spawn_health_watchdog(app.handle().clone(), &state, watchdog_rx, Duration::from_millis(60));
+        spawn_health_watchdog(
+            app.handle().clone(),
+            &state,
+            watchdog_rx,
+            Duration::from_millis(60),
+        );
 
         kill_pid_and_wait(&real_py, ep2.pid)?;
         let ep3 = restarted_rx.recv_timeout(Duration::from_secs(20))?;
         assert!(ep3.pid != ep2.pid && ep3.pid != ep1.pid);
-        assert!(ep3.token != ep2.token && ep3.token.len() == 64 && ep3.token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(
+            ep3.token != ep2.token
+                && ep3.token.len() == 64
+                && ep3.token.chars().all(|c| c.is_ascii_hexdigit())
+        );
         assert!(check_health(ep3.port) && is_python_pid_alive(&real_py, ep3.pid)?);
-        assert!(!is_python_pid_alive(&real_py, ep1.pid)? && !is_python_pid_alive(&real_py, ep2.pid)?);
+        assert!(
+            !is_python_pid_alive(&real_py, ep1.pid)? && !is_python_pid_alive(&real_py, ep2.pid)?
+        );
 
         app.unlisten(listener_id);
         shutdown_shell_runtime(&watchdog_tx, &state);

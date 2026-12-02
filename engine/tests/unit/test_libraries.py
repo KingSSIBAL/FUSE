@@ -20,7 +20,7 @@ from fused_engine.libraries import SynonymStore, compile_synonym_replace_sql
 from fused_engine.sqlutil import register_sql_macros
 from fused_engine.storage.database import create_session_factory, create_sqlite_engine, init_db
 from fused_engine.storage.models import Synonym, _uuid7_str
-from fused_engine.storage.store import ProjectStore, register_nfkc_udf
+from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -29,7 +29,6 @@ if TYPE_CHECKING:
 @pytest.fixture
 def lib_con() -> Generator[duckdb.DuckDBPyConnection, None, None]:
     con = duckdb.connect(":memory:")
-    register_nfkc_udf(con)
     register_sql_macros(con)
     try:
         yield con
@@ -61,7 +60,6 @@ def test_synonym_store_overlay_import_csv_and_re2_replacer(temp_project_store: P
     assert st.get_canonical_mapping("company_suffixes").get("corp_x") == "Corporation X"
 
     con = duckdb.connect(":memory:")
-    register_nfkc_udf(con)
     try:
         mp = {"corp.": "Corporation", "corp": "Corporation", "inc.": "Incorporated", "llc": "Limited Liability Company"}
         expr = compile_synonym_replace_sql("raw_val", mp)
@@ -311,6 +309,7 @@ def test_synonym_global_store_cache_dispose_and_noncsv_guard(tmp_path: Path, mon
 
         monkeypatch.setattr(engines[0], "dispose", _spy_dispose)
 
+        st_mem.yaml_path.write_text("name: sentinel\n", encoding="utf-8")
         yaml_before = st_mem.yaml_path.read_text(encoding="utf-8")
         for bad_dest in (st_mem.yaml_path, "notes.txt", "no_ext"):
             with pytest.raises(FuseProblemError) as exc_info:
@@ -455,3 +454,16 @@ def test_synonym_chr1_preservation_seed_lock_retry_and_given_names_alias(temp_pr
     assert seed_attempts == 2
     assert seeded_map.get("corp") == "Corporation"
     assert seeded_map.get("corp.") == "Corporation"
+
+
+def test_synonym_replace_full_uax15_nfkc_compat_chars_via_preview(temp_project_store: ProjectStore) -> None:
+    """Verify full UAX #15 NFKC compatibility chars (™, №, Ⅱ, ², ①) match stored synonyms in preview_macro_transformations."""
+    from fused_engine.normalize import preview_macro_transformations
+    from fused_engine.schemas import MacroDefinition, MacroStep
+
+    st = SynonymStore(temp_project_store)
+    for term, canon in (("tm", "Trademark"), ("no", "Number"), ("ii", "Second"), ("2", "Two"), ("1", "One")):
+        st.create_synonym("nfkc_compat", term, canon, scope="project")
+    m = MacroDefinition(id="m_nfkc_syn", name="CompatSyn", input_column="v", output_column="vo", steps=[MacroStep(type="synonym_replace", params={"category": "nfkc_compat"})])
+    res = preview_macro_transformations(m, ["Acme \u2122", "\u2116 5", "Henry \u2161", "item \u00b2", "rank \u2460", None], synonym_store=st)
+    assert res.output_values == ["Acme Trademark", "Number 5", "Henry Second", "item Two", "rank One", None]

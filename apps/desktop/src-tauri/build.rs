@@ -3,6 +3,19 @@ fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
     println!("cargo:rerun-if-changed=icons/icon.png");
     println!("cargo:rerun-if-changed=../dist");
+    if std::env::var_os("FUSE_ALLOW_STUB_DIST").is_some()
+        && std::env::var("PROFILE").as_deref() != Ok("release")
+    {
+        let dist_dir = std::path::Path::new("../dist");
+        if !dist_dir.exists() {
+            // ponytail: compile-only stub for cargo-mutants scratch dir when gitignore=true skips ../dist.
+            let _ = std::fs::create_dir_all(dist_dir);
+            let _ = std::fs::write(
+                dist_dir.join("index.html"),
+                "<!doctype html><title>FUSE</title>\n",
+            );
+        }
+    }
     let mut attrs = tauri_build::Attributes::new();
     #[cfg(windows)]
     {

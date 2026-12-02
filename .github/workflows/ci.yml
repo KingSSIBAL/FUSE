@@ -52,10 +52,10 @@ jobs:
           advanced-security: false
           annotations: true
 
-  verify:
-    name: Verify (Windows x64)
+  verify-py:
+    name: Verify Python & Contracts (Windows x64)
     runs-on: windows-latest
-    timeout-minutes: 75
+    timeout-minutes: 30
     permissions:
       contents: read
     defaults:
@@ -91,6 +91,90 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
         with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Python dependencies
+        run: uv sync --directory engine --frozen
+
+      - name: Install Node.js dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Python lint, unit, integration, and contract suites
+        run: uv run --frozen --directory engine just --justfile ../Justfile py
+
+      - name: Run contract drift and SBOM gate
+        run: uv run --frozen --directory engine just --justfile ../Justfile drift
+
+  verify-ui:
+    name: Verify UI (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install just
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: just
+          checksum: true
+          fallback: none
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ".node-version"
+          cache: "pnpm"
+          cache-dependency-path: "pnpm-lock.yaml"
+
+      - name: Install Node.js dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run UI lint, typecheck, coverage, build, and bundle budget
+        run: just ui
+
+  verify-rust:
+    name: Verify Rust & Coverage (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: "engine/uv.lock"
+
+      - name: Install Python sidecar runtime
+        run: uv sync --directory engine --frozen --no-dev
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+        with:
           components: clippy, rustfmt, llvm-tools-preview
           targets: x86_64-pc-windows-msvc
 
@@ -102,9 +186,75 @@ jobs:
       - name: Install Cargo QA tools
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
-          tool: cargo-deny, cargo-machete, cargo-llvm-cov
+          tool: just, cargo-deny, cargo-machete, cargo-llvm-cov
           checksum: true
           fallback: none
+
+      - name: Run Rust static checks (fmt, deny, machete, clippy)
+        run: just rust-fast
+
+      - name: Run Rust tests and line coverage gate (single pass)
+        run: |
+          $hadDist = Test-Path "apps/desktop/dist"
+          if (-not $hadDist) {
+            powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/swarm_worktree.ps1 -Slice rust
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $isStub = (-not $hadDist) -and (-not (Test-Path "apps/desktop/dist/assets"))
+          try {
+            cargo llvm-cov --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets --fail-under-lines 85
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if ($isStub) {
+              Remove-Item -Recurse -Force "apps/desktop/dist" -ErrorAction SilentlyContinue
+            }
+          }
+
+  verify:
+    name: Verify (Windows x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [verify-py, verify-ui, verify-rust]
+    permissions: {}
+    steps:
+      - name: Confirm parallel verification gates succeeded
+        run: echo "verify-py, verify-ui, and verify-rust passed"
+
+  verify-e2e:
+    name: Verify E2E & Accuracy (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: "engine/uv.lock"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ".node-version"
+          cache: "pnpm"
+          cache-dependency-path: "pnpm-lock.yaml"
 
       - name: Install Python dependencies
         run: uv sync --directory engine --frozen
@@ -112,14 +262,8 @@ jobs:
       - name: Install Node.js dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Run full verification gate
-        run: uv run --frozen --directory engine just --justfile ../Justfile check
-
-      - name: Run Rust line coverage gate
-        run: cargo llvm-cov --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets --fail-under-lines 85
-
-      - name: Run dependency vulnerability audit
-        run: uv run --frozen --directory engine just --justfile ../Justfile audit
+      - name: Build UI bundle for preview server
+        run: pnpm --dir apps/desktop build
 
       - name: Install Playwright Chromium
         run: pnpm --dir apps/desktop exec playwright install chromium
@@ -143,3 +287,60 @@ jobs:
             apps/desktop/test-results
           retention-days: 7
           if-no-files-found: ignore
+
+  audit:
+    name: Security & Dependency Audit
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: "engine/uv.lock"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ".node-version"
+          cache: "pnpm"
+          cache-dependency-path: "pnpm-lock.yaml"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Cargo QA tools
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny
+          checksum: true
+          fallback: none
+
+      - name: Install Python dependencies
+        run: uv sync --directory engine --frozen
+
+      - name: Install Node.js dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run dependency vulnerability audit
+        run: uv run --frozen --directory engine just --justfile ../Justfile audit

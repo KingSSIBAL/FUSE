@@ -15,7 +15,12 @@ import { createTestQueryClient, renderWithProviders } from '@/test/utils';
 import { useUIStore } from '@/state/useUIStore';
 import { useJobStore } from '@/state/useJobStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
-import { AppShell, KeyboardShortcutsModal, NextStepBanner, StalenessBanner } from './AppShell';
+import {
+  AppShell,
+  KeyboardShortcutsModal,
+  NextStepBanner,
+  StalenessBanner,
+} from './AppShell';
 import { StageSidebar } from './StageSidebar';
 import App from '@/App';
 
@@ -300,8 +305,15 @@ describe('StalenessBanner reason routing & Focus Mode chrome suppression', () =>
     ['Labels imported', 'matching', 'training'],
     ['Simulation oracle auto-labeled pairs', 'matching', 'training'],
     ['Source files modified', 'ingest', 'profile'],
+    ['Source mapping applied', 'ingest', 'profile'],
     ['Column mappings modified', 'ingest', 'profile'],
     ['Unique ID updated for src_a', 'ingest', 'profile'],
+    ['Normalization macros modified', 'ingest', 'macros'],
+    ['Normalization macro applied', 'ingest', 'macros'],
+    ['Synonym overrides modified', 'ingest', 'macros'],
+    ['Blocking rules modified', 'matching', 'predict'],
+    ['Model v2 applied from clerical review', 'matching', 'predict'],
+    ['Model rolled back to version v1', 'matching', 'predict'],
     ["Ground-truth column updated for 'src_a'", 'review', 'dashboard'],
   ] as const)('StalenessBanner routes "%s" when hasModel=true to %s/%s', (reason, expectedStage, expectedSubStep) => {
     useUIStore.getState().setSelectedProject('proj_reason', {
@@ -347,13 +359,57 @@ describe('StalenessBanner reason routing & Focus Mode chrome suppression', () =>
     expect(screen.queryByTestId('stage-nav-projects')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Open job drawer' })).toBeNull();
     expect(screen.getByTestId('review-overlay')).toBeInstanceOf(HTMLElement);
-
     act(() => {
       useUIStore.getState().setFocusMode(false);
     });
     expect(container.querySelector('header')).not.toBeNull();
     expect(screen.getByTestId('stage-nav-projects')).toBeInstanceOf(HTMLElement);
     expect(screen.getByRole('button', { name: 'Open job drawer' })).toBeInstanceOf(HTMLElement);
+  });
+});
+
+describe('StalenessBanner persisted origin, pre-model guard & onRecompute', () => {
+  beforeEach(setupShellEnv);
+  afterEach(teardownShellEnv);
+
+  it('routes persisted StageStatusRecord.origin directly without string matching and enforces !hasModel on all predict routes', () => {
+    useUIStore.getState().setSelectedProject('proj_origin', {
+      id: 'proj_origin', name: 'Origin', path: 'C:/origin', linkMode: 'dedupe_only',
+      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true,
+      isNormalized: true, hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 0,
+    });
+    useUIStore.getState().setActiveStage('outputs', 'clusters');
+    useUIStore.getState().setStageStatus('outputs', 'stale', 'Opaque server message', 'normalize');
+
+    const { rerender } = renderWithProviders(<StalenessBanner />);
+    fireEvent.click(screen.getByRole('button', { name: /Recompute Artifacts/i }));
+    expect(useUIStore.getState().activeStage).toBe('ingest');
+    expect(useUIStore.getState().activeSubStep.ingest).toBe('macros');
+
+    act(() => {
+      useUIStore.getState().updateProjectMetadata({ hasModel: false });
+      useUIStore.getState().setActiveStage('matching', 'blocking');
+      useUIStore.getState().setStageStatus('matching', 'stale', 'Model v2 applied', 'predict');
+    });
+    rerender(<StalenessBanner />);
+    fireEvent.click(screen.getByRole('button', { name: /Recompute Artifacts/i }));
+    expect(useUIStore.getState().activeStage).toBe('matching');
+    expect(useUIStore.getState().activeSubStep.matching).toBe('training');
+
+    act(() => {
+      useUIStore.getState().updateProjectMetadata({ hasSources: false, isNormalized: false });
+      useUIStore.getState().setActiveStage('ingest', 'profile');
+      useUIStore.getState().setStageStatus('ingest', 'stale', 'Missing source');
+    });
+    rerender(<StalenessBanner />);
+    fireEvent.click(screen.getByRole('button', { name: /Recompute Artifacts/i }));
+    expect(useUIStore.getState().activeStage).toBe('ingest');
+    expect(useUIStore.getState().activeSubStep.ingest).toBe('sources');
+
+    const customSpy = vi.fn();
+    rerender(<StalenessBanner stageOverride="ingest" onRecompute={customSpy} />);
+    fireEvent.click(screen.getByRole('button', { name: /Recompute Artifacts/i }));
+    expect(customSpy).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -639,7 +695,7 @@ describe('TopBar About/Docs triggers, F1 footer cross-links & CommandPalette act
     );
 
     const versionAboutBtn = screen.getByTestId('topbar-version-about-btn');
-    expect(versionAboutBtn.getAttribute('aria-label')).toBe('About FUSE v0.1.0');
+    expect(versionAboutBtn.getAttribute('aria-label')).toBe('About FUSE v0.2.0');
     expect(versionAboutBtn.className).toContain('min-h-[28px]');
     await user.click(versionAboutBtn);
     expect(useUIStore.getState().activeModal).toBe('about');

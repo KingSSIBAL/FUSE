@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT = 2.4
 estimate_m_from_pairwise_labels = _st.estimate_m_from_pairwise_labels
+estimate_u_from_pairwise_labels = _st.estimate_u_from_pairwise_labels
 estimate_parameters_using_expectation_maximisation = _st.estimate_parameters_using_expectation_maximisation
 estimate_u_using_random_sampling = _st.estimate_u_using_random_sampling
 _INT_TYPES = frozenset({"TINYINT", "SMALLINT", "INTEGER", "INT", "INT1", "INT2", "INT4", "INT8", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT", "INT128", "UINT128"})
@@ -91,7 +92,7 @@ def _sync_activated_store(store: ProjectStore, target: ModelVersion) -> None:
             hv()
     if pdir is not None:
         cver = canonical_model_version_id(target.version)
-        vers = list(dict.fromkeys([cver, target.version, *([f"v{int(d)}", f"v{int(d):04d}"] if (d := cver.removeprefix("v")).isdigit() else [])]))
+        vers = list(dict.fromkeys([cver, target.version, *([f"v{int(d)}", f"v{int(d):04d}"] if (d := cver.removeprefix("v")).isascii() and d.isdigit() else [])]))
         bh = tbh if has_target_pdir else str(cfg.get("active_blocking_hash") or "")
         sdirs = [pdir / bh / "scored" / v for v in vers] if bh else [d for v in vers for d in pdir.glob(f"*/scored/{v}")]
         sfiles = next((vf for d in dict.fromkeys(sdirs) if d.is_dir() and (vf := [f for f in sorted(d.glob("*.parquet")) if su.is_valid_parquet(f)])), [])
@@ -121,7 +122,7 @@ def _resolve_initial_threshold(meta: Mapping[str, Any], label_count: int) -> flo
 
 def _insert_model_version(session: Session, stamped: dict[str, Any], meta: dict[str, Any]) -> ModelVersion:
     existing = session.scalars(select(ModelVersion.version)).all()
-    nums = [int(d) for v in existing if (d := "".join(c for c in v if c.isdigit()))]
+    nums = [int(d) for v in existing if (d := "".join(c for c in v if c.isascii() and c.isdigit()))]
     new_id, applied = f"v{(max(nums) if nums else 0) + 1}", bool(meta.get("applied", not existing))
     if applied:
         for m in session.scalars(select(ModelVersion)):
@@ -718,7 +719,7 @@ def _raise_empty_label_set(lsid: str) -> None:
 
 
 def _ver_num(ver: str) -> int:
-    digits = "".join(c for c in ver if c.isdigit())
+    digits = "".join(c for c in ver if c.isascii() and c.isdigit())
     return int(digits) if digits else 0
 
 
@@ -773,8 +774,8 @@ def _resolve_retrain_prior(store: ProjectStore, parent_ver: str | None) -> tuple
 
 def _query_retrain_label_rows(session: Session, lsid: str) -> list[dict[str, Any]]:
     q_lbl = text(
-        "SELECT unique_id_l, source_dataset_l, unique_id_r, source_dataset_r, clerical_match_score FROM ("
-        "SELECT lc.unique_id_l, lc.source_dataset_l, lc.unique_id_r, lc.source_dataset_r, lc.clerical_match_score, "
+        "SELECT unique_id_l, source_dataset_l, unique_id_r, source_dataset_r, clerical_match_score, queue_source FROM ("
+        "SELECT lc.unique_id_l, lc.source_dataset_l, lc.unique_id_r, lc.source_dataset_r, lc.clerical_match_score, lc.queue_source, "
         "CASE WHEN lc.label_set_id = :lsid THEN 0 ELSE 1 END AS __prio, lc.created_at AS __created_at, lc.id AS __id, "
         "ROW_NUMBER() OVER (PARTITION BY lc.source_dataset_l, CAST(lc.unique_id_l AS TEXT), lc.source_dataset_r, CAST(lc.unique_id_r AS TEXT) "
         "ORDER BY CASE WHEN lc.label_set_id = :lsid THEN 0 ELSE 1 END ASC, lc.created_at DESC, lc.id DESC) AS __rn "
@@ -782,7 +783,17 @@ def _query_retrain_label_rows(session: Session, lsid: str) -> list[dict[str, Any
         "WHERE __rn = 1 ORDER BY __prio ASC, __created_at DESC, __id DESC"
     )
     rows = session.execute(q_lbl, {"lsid": lsid}).all()
-    pylist = [{"unique_id_l": str(r[0]), "source_dataset_l": str(r[1] or "default"), "unique_id_r": str(r[2]), "source_dataset_r": str(r[3] or "default"), "clerical_match_score": None if r[4] is None else float(r[4])} for r in rows]
+    pylist = [
+        {
+            "unique_id_l": str(r[0]),
+            "source_dataset_l": str(r[1] or "default"),
+            "unique_id_r": str(r[2]),
+            "source_dataset_r": str(r[3] or "default"),
+            "clerical_match_score": None if r[4] is None else float(r[4]),
+            "queue_source": None if r[5] is None else str(r[5]),
+        }
+        for r in rows
+    ]
     if not any(r["clerical_match_score"] is not None for r in pylist):
         _raise_empty_label_set(lsid)
     return pylist
@@ -889,7 +900,8 @@ def _dedup_canonical_label_rows(pylist: Sequence[Mapping[str, Any]], norm_side: 
             continue
         seen.add(key)
         if (sc := r.get("clerical_match_score")) is not None:
-            decided.append({"unique_id_l": ul_v, "source_dataset_l": sl_v, "unique_id_r": ur_v, "source_dataset_r": sr_v, "clerical_match_score": float(sc)})
+            qs = r.get("queue_source")
+            decided.append({"unique_id_l": ul_v, "source_dataset_l": sl_v, "unique_id_r": ur_v, "source_dataset_r": sr_v, "clerical_match_score": float(sc), "queue_source": None if qs is None else str(qs)})
     return decided
 
 
@@ -948,7 +960,7 @@ def _register_labels_table(con: Any, input_tables: dict[str, str], cfg: dict[str
     slug = re.sub(r"[^a-zA-Z0-9_]", "_", lsid)
     labels_tbl = f"_labels_{slug}"
     raw_tbl = f"_arrow_labels_{slug}"
-    schema = pa.schema([("unique_id_l", pa.string()), ("source_dataset_l", pa.string()), ("unique_id_r", pa.string()), ("source_dataset_r", pa.string()), ("clerical_match_score", pa.float64())])
+    schema = pa.schema([("unique_id_l", pa.string()), ("source_dataset_l", pa.string()), ("unique_id_r", pa.string()), ("source_dataset_r", pa.string()), ("clerical_match_score", pa.float64()), ("queue_source", pa.string())])
     con.register(raw_tbl, pa.Table.from_pylist(norm_rows, schema=schema))
     try:
         int_sql_type = _st.resolve_int_uid_sql_type(uid_types) if (input_tables and len(uid_types) == len(input_tables)) else None
@@ -956,7 +968,7 @@ def _register_labels_table(con: Any, input_tables: dict[str, str], cfg: dict[str
         ur = f"TRY_CAST(unique_id_r AS {int_sql_type})" if int_sql_type is not None else "unique_id_r"
         q_ul = su.escape_identifier(f"{uid_col}_l")
         q_ur = su.escape_identifier(f"{uid_col}_r")
-        con.execute(f"CREATE OR REPLACE TABLE {su.escape_identifier(labels_tbl)} AS SELECT {ul} AS {q_ul}, source_dataset_l, {ur} AS {q_ur}, source_dataset_r, clerical_match_score FROM {su.escape_identifier(raw_tbl)}")
+        con.execute(f"CREATE OR REPLACE TABLE {su.escape_identifier(labels_tbl)} AS SELECT {ul} AS {q_ul}, source_dataset_l, {ur} AS {q_ur}, source_dataset_r, clerical_match_score, queue_source FROM {su.escape_identifier(raw_tbl)}")
     finally:
         with contextlib.suppress(Exception):
             con.unregister(raw_tbl)
@@ -1168,7 +1180,40 @@ def _compute_parent_baseline_f1(
         _drop_linker_only(con, p_linker)
 
 
-def _retrain_estimate_m_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcnt: int, has_pos: bool, parent_ver: Any, prior_thr: float, saved: dict[str, Any], ckpt_file: Path, *, baseline_fn: Any = None) -> None:
+def _snapshot_linker_u(linker: Any) -> list[Any]:
+    comps = list(getattr(getattr(linker, "_settings_obj", None), "comparisons", None) or ())
+    nn_list = [[lv for lv in getattr(c, "comparison_levels", ()) if not getattr(lv, "is_null_level", False)] for c in comps]
+    saved_u, _ = _st._snapshot_level_priors(nn_list, "u")
+    return saved_u
+
+
+def _u_update_improves_calibration(before: Mapping[str, float] | None, after: Mapping[str, float] | None) -> bool:
+    if before is None or after is None:
+        return False
+    return after["brier"] <= before["brier"] - 1e-4 and after["pr_auc"] >= before["pr_auc"] - 1e-6 and after["max_f1"] >= before["max_f1"] - 1e-6
+
+
+def _retrain_update_u_gated(linker: Any, labels_tbl: str, *, has_pos: bool) -> None:
+    saved_u = _snapshot_linker_u(linker)
+    summary = estimate_u_from_pairwise_labels(linker, labels_table_name=labels_tbl)
+    if not summary or not any(bool(v.get("updated")) for v in summary.values()):
+        return
+    if not has_pos:
+        _st._restore_level_priors(saved_u, "u")
+        return
+    try:
+        after = _st.evaluate_labeled_calibration(linker, labels_tbl)
+        saved_after = _snapshot_linker_u(linker)
+        _st._restore_level_priors(saved_u, "u")
+        before = _st.evaluate_labeled_calibration(linker, labels_tbl)
+        if _u_update_improves_calibration(before, after):
+            _st._restore_level_priors(saved_after, "u")
+    except Exception:
+        _st._restore_level_priors(saved_u, "u")
+        raise
+
+
+def _retrain_estimate_m_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcnt: int, has_pos: bool, parent_ver: Any, prior_thr: float, saved: dict[str, Any], ckpt_file: Path, *, has_neg: bool = False, baseline_fn: Any = None) -> None:
     if not _begin(ctx, "estimate_m", 60):
         return
     if "baseline_f1" not in saved:
@@ -1180,6 +1225,8 @@ def _retrain_estimate_m_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcn
                 saved["baseline_f1"] = sanitize_float(_rec_at_threshold(in_recs, prior_thr).get("f1", 0.0))
     if has_pos:
         estimate_m_from_pairwise_labels(linker, labels_table_name=labels_tbl)
+    if has_neg:
+        _retrain_update_u_gated(linker, labels_tbl, has_pos=has_pos)
     saved.setdefault("parent_version", parent_ver)
     saved.setdefault("threshold_weight", round(prior_thr, 1))
     saved["settings_dict"] = _as_dict(linker)
@@ -1313,7 +1360,7 @@ def run_retrain_round_job(ctx: JobContext) -> None:
         def _bf1() -> float | None:
             return _compute_parent_baseline_f1(con, store, aligned_tables, cfg, input_tables, params, linker, labels_tbl, parent_settings, prior_settings, parent_thr)
 
-        _retrain_estimate_m_stage(ctx, linker, labels_tbl, lcnt, pos_cnt > 0, parent_ver, parent_thr, saved, ckpt_file, baseline_fn=_bf1)
+        _retrain_estimate_m_stage(ctx, linker, labels_tbl, lcnt, pos_cnt > 0, parent_ver, parent_thr, saved, ckpt_file, has_neg=neg_cnt > 0, baseline_fn=_bf1)
         metrics, thr_w = _retrain_evaluate_thresholds_stage(ctx, linker, labels_tbl, lcnt, pos_cnt, neg_cnt, parent_thr, saved, ckpt_file, anchor_thr=anchor_thr)
         applied = bool(params["applied"]) if "applied" in params else not bool(rid)
         _retrain_save_model_stage(ctx, con, store, linker, input_tables, aligned_tables, cfg, settings_dict, lsid, lcnt, seed, parent_ver, thr_w, metrics, saved, ckpt_file, applied=applied)
@@ -1331,7 +1378,7 @@ def run_retrain_round_job(ctx: JobContext) -> None:
 def _version_dir_candidates(version: str) -> list[str]:
     cver = canonical_model_version_id(version)
     digits = cver.removeprefix("v")
-    extra = [f"v{int(digits)}", f"v{int(digits):04d}"] if digits.isdigit() else []
+    extra = [f"v{int(digits)}", f"v{int(digits):04d}"] if digits.isascii() and digits.isdigit() else []
     return list(dict.fromkeys([cver, version, *extra]))
 
 

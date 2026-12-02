@@ -4,12 +4,6 @@ default: check
 
 fast: py-fast drift ui-fast rust-fast
 
-hook-fast:
-    uv run --frozen --directory engine ruff check . ../tools
-    uv run --frozen --directory engine ruff format --check . ../tools
-    pnpm --dir apps/desktop typecheck
-    pnpm --dir apps/desktop lint
-
 check: py drift ui rust
 
 audit:
@@ -36,7 +30,7 @@ py-fast: py-lint
     uv run --frozen --directory engine pytest tests/unit --tb=short -q
 
 py: py-lint
-    uv run --frozen --directory engine pytest tests/unit tests/integration -m "not lowmem and not accuracy and not contract" --cov=fused_engine --cov-branch --cov-fail-under=90 --tb=short -q
+    uv run --frozen --directory engine pytest -n auto tests/unit tests/integration -m "not lowmem and not accuracy and not contract" --cov=fused_engine --cov-branch --cov-fail-under=90 --tb=short -q
     uv run --frozen --directory engine pytest tests/contract -m "contract" --tb=short -q
 
 drift:
@@ -50,22 +44,201 @@ ui-fast:
 ui: ui-fast
     pnpm --dir apps/desktop run test:coverage
     pnpm --dir apps/desktop build
-    uv run --frozen --directory engine python ../tools/check_drift.py --bundle-only
+    $py = if (Test-Path "engine/.venv/Scripts/python.exe") { "engine/.venv/Scripts/python.exe" } else { "python" }; & $py tools/check_drift.py --bundle-only
 
-rust-fast:
+_rust-static:
+    cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
     cargo fetch --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
     cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --offline check --hide-inclusion-graph licenses bans
     cargo machete apps/desktop/src-tauri
-    cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 
-rust: rust-fast
-    cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
+_with-rust-dist +steps:
+    $hadDist = Test-Path "apps/desktop/dist"; \
+    if (-not $hadDist) { powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/swarm_worktree.ps1 -Slice rust; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; \
+    $isStub = (-not $hadDist) -and (-not (Test-Path "apps/desktop/dist/assets")); \
+    try { \
+        foreach ($s in '{{steps}}'.Split(' ')) { \
+            if ($s -eq 'clippy') { cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings } \
+            elseif ($s -eq 'test') { cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked }; \
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } \
+        } \
+    } finally { if ($isStub) { Remove-Item -Recurse -Force "apps/desktop/dist" -ErrorAction SilentlyContinue } }
 
-mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $test="":
-    $rawMods = $env:modules; $rawTest = $env:test; if ([string]::IsNullOrWhiteSpace($rawMods)) { Write-Error "No modules provided"; exit 1 }; $modMap = @{ "comparisons" = "tests/unit/test_matching_rules.py"; "blocking" = "tests/unit/test_blocking_rules.py tests/unit/test_blocking_skew_and_cache.py"; "normalize" = "tests/unit/test_normalize.py"; "cluster" = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_incremental.py tests/unit/test_cluster_runner.py tests/unit/test_cluster_hairball_types.py"; "review" = "tests/unit/test_review_queue.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py tests/unit/test_review_slt.py"; "splink_layer" = "tests/unit/test_splink_settings.py tests/unit/test_splink_training.py tests/unit/test_splink_slt.py tests/unit/test_splink_predict_tf.py" }; foreach ($entry in $rawMods.Split(',')) { $rawMod = $entry.Trim(); if ([string]::IsNullOrWhiteSpace($rawMod) -or $rawMod -cnotmatch '^[A-Za-z0-9_./-]+$' -or $rawMod.Contains('..') -or $rawMod.StartsWith('/')) { Write-Error "Invalid module path: $rawMod"; exit 1 }; $mod = $rawMod -replace '\.py$', ''; if (Test-Path "engine/src/fused_engine/$mod" -PathType Container) { $modPath = "src/fused_engine/$mod" } elseif (Test-Path "engine/src/fused_engine/$mod.py" -PathType Leaf) { $modPath = "src/fused_engine/$mod.py" } else { Write-Error "Module not found: $mod"; exit 1 }; if (-not [string]::IsNullOrWhiteSpace($rawTest)) { foreach ($tok in $rawTest.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) { if ($tok -cnotmatch '^[A-Za-z0-9_./-]+$' -or $tok.Contains('..') -or $tok.StartsWith('/') -or -not (Test-Path "engine/$tok")) { Write-Error "Invalid or missing test path: $tok"; exit 1 } }; $testArg = $rawTest } elseif ($modMap.ContainsKey($mod)) { $testArg = $modMap[$mod] } else { $testArg = "tests/unit" }; $tmp = Join-Path $env:TEMP ("cr-" + [guid]::NewGuid().ToString("N").Substring(0, 8)); New-Item -ItemType Directory -Path $tmp -Force | Out-Null; try { $cfg = Join-Path $tmp "cr.toml"; $db = Join-Path $tmp "cr.sqlite"; $lines = @("[cosmic-ray]", "module-path = `"$modPath`"", "timeout = 30.0", "excluded-modules = []", "test-command = `".venv/Scripts/python.exe -m pytest $testArg -x -q --tb=no`"", "", "[cosmic-ray.distributor]", 'name = "local"'); [System.IO.File]::WriteAllLines($cfg, $lines, [System.Text.UTF8Encoding]::new($false)); uv run --frozen --directory engine cosmic-ray baseline $cfg; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --frozen --directory engine cosmic-ray init $cfg $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --frozen --directory engine cosmic-ray exec $cfg $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --frozen --directory engine cr-report $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --frozen --directory engine cr-rate --fail-over 10 $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } } finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue } }
+rust-fast: _rust-static (_with-rust-dist "clippy")
 
-mutate-ui:
-    pnpm --dir apps/desktop exec stryker run
+verify-rust: (_with-rust-dist "clippy test")
 
-mutate-rust:
-    cargo mutants --manifest-path apps/desktop/src-tauri/Cargo.toml -- --locked
+rust: _rust-static verify-rust
+
+verify-py +paths:
+    $items = @('{{paths}}'.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { \
+        $n = ($_ -replace '^[.][/\\]', '') -replace '\\', '/'; \
+        if ($n -eq 'engine') { '.' } elseif ($n -like 'engine/*') { $n.Substring(7) } elseif ($n -eq 'tools' -or $n -like 'tools/*') { '../' + $n } else { $n } \
+    }); \
+    $tmp = Join-Path $env:TEMP ("fuse-py-" + [guid]::NewGuid().ToString("N").Substring(0, 8)); \
+    New-Item -ItemType Directory -Path $tmp -Force | Out-Null; \
+    $env:COVERAGE_FILE = Join-Path $tmp ".coverage"; \
+    try { \
+        uv run --frozen --directory engine ruff check @items; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+        uv run --frozen --directory engine ruff format --check @items; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+        uv run --frozen --directory engine mypy @items; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+        $testItems = @($items | Where-Object { $_ -eq 'tests' -or $_ -like 'tests/*' }); \
+        if ($testItems.Count -gt 0) { uv run --frozen --directory engine ruff check @testItems --config ruff-private-imports.toml; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; \
+        $pytestTargets = [System.Collections.Generic.List[string]]::new(); \
+        foreach ($t in $testItems) { $pytestTargets.Add($t) }; \
+        $unitDir = Join-Path (Resolve-Path 'engine').Path 'tests\unit'; \
+        foreach ($tl in @($items | Where-Object { $_ -like '../tools/*.py' })) { \
+            $tPath = Join-Path $unitDir ("test_" + [System.IO.Path]::GetFileNameWithoutExtension($tl) + ".py"); \
+            if (Test-Path -LiteralPath $tPath) { $pytestTargets.Add("tests/unit/" + (Split-Path -Leaf $tPath)) } \
+        }; \
+        $srcItems = @($items | Where-Object { $_ -eq 'src' -or $_ -like 'src/*' }); \
+        if ($srcItems.Count -gt 0) { \
+            $unitFiles = @(Get-ChildItem -LiteralPath $unitDir -Recurse -Filter 'test_*.py' -File); \
+            foreach ($s in $srcItems) { \
+                if ($s -eq 'src' -or $s -eq 'src/fused_engine') { $pytestTargets.Add('tests/unit'); continue }; \
+                $stem = [System.IO.Path]::GetFileNameWithoutExtension($s); \
+                $parent = [System.IO.Path]::GetFileName((Split-Path -Parent $s)); \
+                $key = if ($stem -eq '__init__') { $parent } else { $stem }; \
+                if ($key -eq 'splink_layer') { $key = 'splink' }; \
+                $matched = @($unitFiles | Where-Object { ($_.BaseName -like "*$key*") -or (Select-String -LiteralPath $_.FullName -Pattern "\b$key\b" -Quiet) }); \
+                if ($matched.Count -gt 0) { \
+                    $engRoot = (Resolve-Path 'engine').Path.TrimEnd('\', '/') + '\'; \
+                    foreach ($m in $matched) { $pytestTargets.Add(($m.FullName.Replace($engRoot, '') -replace '\\', '/')) } \
+                } else { $pytestTargets.Add('tests/unit') } \
+            } \
+        }; \
+        $uniqueTargets = @($pytestTargets | Select-Object -Unique); \
+        if ($uniqueTargets.Count -gt 0) { uv run --frozen --directory engine pytest @uniqueTargets -o "cache_dir=$(Join-Path $tmp 'pytest_cache')" --tb=short -q; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } } \
+    } finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
+
+verify-ui +paths:
+    $items = @('{{paths}}'.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { ($_ -replace '^[.][/\\]', '') -replace '^apps[/\\]desktop[/\\]', '' -replace '\\', '/' }); pnpm --dir apps/desktop typecheck; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; pnpm --dir apps/desktop exec eslint @items --max-warnings=0 --no-warn-ignored; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; pnpm --dir apps/desktop exec vitest related --run --passWithNoTests @items; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $test="" $workers="4":
+    $rawMods = $env:modules; $rawTest = $env:test; $wCount = 0; \
+    if ([string]::IsNullOrWhiteSpace($rawMods)) { Write-Error "No modules provided"; exit 1 }; \
+    if (-not [int]::TryParse($env:workers, [ref]$wCount) -or $wCount -lt 1 -or $wCount -gt 16) { Write-Error "Invalid workers count (must be 1..16): $($env:workers)"; exit 1 }; \
+    $modMap = @{ \
+        "comparisons" = "tests/unit/test_matching_rules.py"; \
+        "blocking" = "tests/unit/test_blocking_rules.py tests/unit/test_blocking_skew_and_cache.py"; \
+        "normalize" = "tests/unit/test_normalize.py"; \
+        "cluster" = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_incremental.py tests/unit/test_cluster_runner.py tests/unit/test_cluster_hairball_types.py"; \
+        "review" = "tests/unit/test_review_queue.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py tests/unit/test_review_slt.py"; \
+        "splink_layer" = "tests/unit/test_splink_settings.py tests/unit/test_splink_training.py tests/unit/test_splink_slt.py tests/unit/test_splink_predict_tf.py"; \
+        "training" = "tests/unit/test_training.py tests/unit/test_training_retrain.py"; \
+        "predict" = "tests/unit/test_predict_blocking.py tests/unit/test_predict_scoring.py tests/unit/test_predict_runner.py"; \
+        "export" = "tests/unit/test_ingest_and_export.py"; \
+        "sqlutil" = "tests/unit/test_sqlutil.py"; \
+        "storage" = "tests/unit/test_storage.py tests/unit/test_storage_hydration.py" \
+    }; \
+    foreach ($entry in $rawMods.Split(',')) { \
+        $rawMod = $entry.Trim(); \
+        if ([string]::IsNullOrWhiteSpace($rawMod) -or $rawMod -cnotmatch '^[A-Za-z0-9_./-]+$' -or $rawMod.Contains('..') -or $rawMod.StartsWith('/')) { Write-Error "Invalid module path: $rawMod"; exit 1 }; \
+        $mod = $rawMod -replace '\.py$', ''; \
+        if (Test-Path "engine/src/fused_engine/$mod" -PathType Container) { $modPath = "src/fused_engine/$mod" } elseif (Test-Path "engine/src/fused_engine/$mod.py" -PathType Leaf) { $modPath = "src/fused_engine/$mod.py" } else { Write-Error "Module not found: $mod"; exit 1 }; \
+        if (-not [string]::IsNullOrWhiteSpace($rawTest)) { \
+            foreach ($tok in $rawTest.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) { \
+                if ($tok -cnotmatch '^[A-Za-z0-9_./-]+$' -or $tok.Contains('..') -or $tok.StartsWith('/') -or -not (Test-Path "engine/$tok")) { Write-Error "Invalid or missing test path: $tok"; exit 1 } \
+            }; \
+            $testArg = $rawTest \
+        } elseif ($modMap.ContainsKey($mod)) { $testArg = $modMap[$mod] } else { $testArg = "tests/unit" }; \
+        $id = [guid]::NewGuid().ToString("N").Substring(0, 8); \
+        $tmp = Join-Path $env:TEMP "cr-$id"; \
+        New-Item -ItemType Directory -Path $tmp -Force | Out-Null; \
+        $procs = [System.Collections.Generic.List[System.Diagnostics.Process]]::new(); \
+        $wDirs = [System.Collections.Generic.List[string]]::new(); \
+        try { \
+            $cfg = Join-Path $tmp "cr.toml"; $db = Join-Path $tmp "cr.sqlite"; \
+            if ($wCount -eq 1) { \
+                $lines = @("[cosmic-ray]", "module-path = `"$modPath`"", "timeout = 120.0", "excluded-modules = []", "test-command = `".venv/Scripts/python.exe -m pytest $testArg -x -q --tb=no -p no:cov`"", "", "[cosmic-ray.distributor]", 'name = "local"') \
+            } else { \
+                $venvPy = ((Resolve-Path "engine/.venv/Scripts/python.exe").Path -replace '\\', '/'); \
+                $crExe = (Resolve-Path "engine/.venv/Scripts/cosmic-ray.exe").Path; \
+                $testAbs = (@($testArg.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { "'" + ((Resolve-Path "engine/$_").Path -replace '\\', '/') + "'" }) -join ' '); \
+                $urls = [System.Collections.Generic.List[string]]::new(); \
+                for ($i = 0; $i -lt $wCount; $i++) { \
+                    $wDir = Join-Path (Get-Location).Path ".cr-tmp-$id-w$i"; New-Item -ItemType Directory -Path $wDir -Force | Out-Null; $wDirs.Add($wDir); \
+                    Copy-Item -LiteralPath "engine/src" -Destination (Join-Path $wDir "src") -Recurse -Force; \
+                    Get-ChildItem -Path (Join-Path $wDir "src") -Directory -Filter "__pycache__" -Recurse | Remove-Item -Recurse -Force; \
+                    Copy-Item -LiteralPath "engine/pyproject.toml" -Destination (Join-Path $wDir "pyproject.toml") -Force; \
+                    $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $l.Start(); $port = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port; $l.Stop(); \
+                    $psi = [System.Diagnostics.ProcessStartInfo]::new($crExe, "http-worker --port $port"); \
+                    $psi.WorkingDirectory = $wDir; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; \
+                    $psi.Environment["PYTHONPATH"] = (Join-Path $wDir "src"); $psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1"; \
+                    $proc = [System.Diagnostics.Process]::Start($psi); $procs.Add($proc); \
+                    $ready = $false; for ($t = 0; $t -lt 300; $t++) { \
+                        if ($proc.HasExited) { Write-Error "cosmic-ray http-worker exited early (code $($proc.ExitCode))"; exit 1 }; \
+                        $c = [System.Net.Sockets.TcpClient]::new(); \
+                        try { $c.Connect([System.Net.IPAddress]::Loopback, $port); $ready = $true; break } catch {} finally { $c.Dispose() }; \
+                        Start-Sleep -Milliseconds 50 \
+                    }; \
+                    if (-not $ready) { Write-Error "Timed out waiting for cosmic-ray http-worker on port $port"; exit 1 }; \
+                    $urls.Add("`"http://127.0.0.1:$port`"") \
+                }; \
+                $urlList = $urls -join ", "; \
+                $lines = @("[cosmic-ray]", "module-path = `"$modPath`"", "timeout = 120.0", "excluded-modules = []", "test-command = `"'$venvPy' -m pytest -c pyproject.toml --rootdir=. $testAbs -x -q --tb=no -p no:cov`"", "", "[cosmic-ray.distributor]", 'name = "http"', "", "[cosmic-ray.distributor.http]", "worker-urls = [$urlList]") \
+            }; \
+            [System.IO.File]::WriteAllLines($cfg, $lines, [System.Text.UTF8Encoding]::new($false)); \
+            uv run --frozen --directory engine cosmic-ray baseline $cfg; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+            uv run --frozen --directory engine cosmic-ray init $cfg $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+            uv run --frozen --directory engine python ../tools/cr_filter_annotations.py $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+            uv run --frozen --directory engine cosmic-ray exec $cfg $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+            uv run --frozen --directory engine cr-report $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+            uv run --frozen --directory engine cr-rate --fail-over 10 $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } \
+        } finally { \
+            foreach ($p in $procs) { try { if (-not $p.HasExited) { & taskkill /PID $p.Id /T /F 2>$null | Out-Null; $null = $p.WaitForExit(2000) } } catch {} finally { $p.Dispose() } }; \
+            foreach ($wd in $wDirs) { Remove-Item -Recurse -Force $wd -ErrorAction SilentlyContinue }; \
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue \
+        } \
+    }
+
+mutate-ui $files="":
+    if ([string]::IsNullOrWhiteSpace($env:files)) { pnpm --dir apps/desktop exec stryker run } else { $mutateList = (@($env:files -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { ($_ -replace '^[.][/\\]', '') -replace '^apps[/\\]desktop[/\\]', '' -replace '\\', '/' })) -join ','; pnpm --dir apps/desktop exec stryker run --mutate $mutateList }
+
+mutate-rust $diff="" $jobs="4" $extra="":
+    $rawDiff = $env:diff; $rawExtra = $env:extra; $wJobs = 0; \
+    if (-not [int]::TryParse($env:jobs, [ref]$wJobs) -or $wJobs -lt 1 -or $wJobs -gt 16) { Write-Error "Invalid jobs count (must be 1..16): $($env:jobs)"; exit 1 }; \
+    $prevCases = $env:PROPTEST_CASES; $hadPrev = Test-Path Env:PROPTEST_CASES; \
+    $prevPy = $env:FUSED_PYTHON_PATH; $hadPy = Test-Path Env:FUSED_PYTHON_PATH; \
+    $prevStub = $env:FUSE_ALLOW_STUB_DIST; $hadStub = Test-Path Env:FUSE_ALLOW_STUB_DIST; \
+    $tmpDiff = $null; \
+    try { \
+        $env:PROPTEST_CASES = "32"; \
+        $env:FUSE_ALLOW_STUB_DIST = "1"; \
+        if (-not $hadPy -and (Test-Path -LiteralPath "engine/.venv/Scripts/python.exe" -PathType Leaf)) { $env:FUSED_PYTHON_PATH = (Resolve-Path "engine/.venv/Scripts/python.exe").Path }; \
+        $argsList = @("mutants", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "-j", "$wJobs"); \
+        if (-not [string]::IsNullOrWhiteSpace($rawDiff)) { \
+            if ($rawDiff -cnotmatch '^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$') { Write-Error "Invalid diff ref or path: $rawDiff"; exit 1 }; \
+            if (-not $rawDiff.Contains('..') -and (Test-Path -LiteralPath $rawDiff -PathType Leaf)) { $argsList += @("--in-diff", $rawDiff) } else { \
+                $tmpDiff = Join-Path $env:TEMP ("mutants-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".diff"); \
+                $diffLines = & git diff $rawDiff; if ($LASTEXITCODE -ne 0) { Write-Error "git diff failed for ref: $rawDiff"; exit 1 }; \
+                [System.IO.File]::WriteAllLines($tmpDiff, @($diffLines), [System.Text.UTF8Encoding]::new($false)); \
+                $argsList += @("--in-diff", $tmpDiff) \
+            } \
+        }; \
+        if (-not [string]::IsNullOrWhiteSpace($rawExtra)) { $argsList += @($rawExtra.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) }; \
+        & cargo @argsList; $rc = $LASTEXITCODE; \
+        if ($rc -eq 0) { exit 0 }; \
+        if (($rc -in @(2, 3)) -and (Test-Path -LiteralPath "mutants.out/outcomes.json" -PathType Leaf)) { \
+            $data = Get-Content -LiteralPath "mutants.out/outcomes.json" -Raw | ConvertFrom-Json; \
+            $caught = 0; $timeout = 0; $missed = 0; $unviable = 0; \
+            foreach ($o in $data.outcomes) { \
+                switch ($o.summary) { \
+                    "CaughtMutant" { $caught++ } \
+                    "Timeout" { $timeout++ } \
+                    "MissedMutant" { $missed++ } \
+                    "Unviable" { $unviable++ } \
+                } \
+            }; \
+            $tested = $caught + $timeout + $missed; \
+            $killRate = if ($tested -gt 0) { [math]::Round(100.0 * ($caught + $timeout) / $tested, 2) } else { 100.0 }; \
+            Write-Output "cargo-mutants summary: caught=$caught timeout=$timeout missed=$missed unviable=$unviable kill_rate=$killRate% (threshold >= 90%)"; \
+            if ($tested -gt 0 -and $killRate -ge 90.0) { exit 0 } else { exit 1 } \
+        }; \
+        exit $rc \
+    } finally { \
+        if ($hadPrev) { $env:PROPTEST_CASES = $prevCases } else { Remove-Item Env:PROPTEST_CASES -ErrorAction SilentlyContinue }; \
+        if ($hadPy) { $env:FUSED_PYTHON_PATH = $prevPy } else { Remove-Item Env:FUSED_PYTHON_PATH -ErrorAction SilentlyContinue }; \
+        if ($hadStub) { $env:FUSE_ALLOW_STUB_DIST = $prevStub } else { Remove-Item Env:FUSE_ALLOW_STUB_DIST -ErrorAction SilentlyContinue }; \
+        if ($tmpDiff) { Remove-Item -LiteralPath $tmpDiff -Force -ErrorAction SilentlyContinue } \
+    }

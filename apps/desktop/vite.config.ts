@@ -25,7 +25,7 @@ const CHUNKS: Array<[RegExp | string, string]> = [
 const isStrykerSandbox =
   __dirname.includes('.stryker-tmp') ||
   process.cwd().includes('.stryker-tmp') ||
-  process.argv.some((arg) => arg.toLowerCase().includes('stryker')) ||
+  process.argv.some((arg) => arg.includes('@stryker-mutator') || arg.includes('.stryker-tmp')) ||
   Boolean(process.env['STRYKER_MUTATOR_RUNNER']);
 
 export default defineConfig({
@@ -39,7 +39,11 @@ export default defineConfig({
     dedupe: ['react', 'react-dom'],
   },
   clearScreen: false,
-  server: { host: '127.0.0.1', port: 5173, strictPort: true },
+  server: {
+    host: '127.0.0.1',
+    port: 5173,
+    strictPort: true,
+  },
   envPrefix: ['VITE_', 'TAURI_'],
   build: {
     target: 'chrome105',
@@ -56,15 +60,19 @@ export default defineConfig({
   },
   test: {
     environment: 'happy-dom',
+    ...(isStrykerSandbox ? {} : { poolOptions: { forks: { minForks: 1, maxForks: 6 } }, testTimeout: 10000 }),
     include: isStrykerSandbox
       ? [
           'src/api/client.test.ts',
+          'src/api/sse.test.ts',
           'src/hooks/useJobEventSync.test.ts',
           'src/state/stores.test.ts',
           'src/features/review/SltIframeBridge.test.tsx',
           'src/features/review/SltIframeBridge.guards.test.tsx',
+          'src/features/review/labelValidator.test.ts',
           'src/hooks/useGlobalHotkeys.test.ts',
           'src/state/useJobProgressStore.test.ts',
+          'src/lib/columnUtils.test.ts',
         ]
       : ['src/**/*.{test,spec}.{ts,tsx}'],
     setupFiles: ['./src/test/setup.ts'],

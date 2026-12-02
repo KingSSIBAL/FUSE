@@ -19,13 +19,24 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from fused_engine.errors import FuseProblemError
 from fused_engine.export import resolve_export_destination
 from fused_engine.ingest import sniff_csv_charset, validate_local_file_path
-from fused_engine.sqlutil import resolve_resources_dir
+from fused_engine.sqlutil import resolve_resources_dir, sql_str
 from fused_engine.storage.database import create_session_factory, create_sqlite_engine, init_db, with_db_retry
 from fused_engine.storage.models import Synonym, _utc_now, _uuid7_str
 
 _G_FAC: Any = None
 _SEEDS: dict[str, str] = {"company_suffixes": "company_legal_forms.csv", "address_terms": "address_terms.csv", "person_names": "person_given_names.csv"}
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_NFKC_COMPAT_FROM = "".join(chr(c) for c in range(0xFF01, 0xFF5F)) + "\u3000\u00a0"
+_NFKC_COMPAT_TO = "".join(chr(c) for c in range(0x21, 0x7F)) + "  "
+_NFKC_LIGATURES: tuple[tuple[str, str], ...] = (("\ufb00", "ff"), ("\ufb01", "fi"), ("\ufb02", "fl"), ("\ufb03", "ffi"), ("\ufb04", "ffl"), ("\ufb05", "st"), ("\ufb06", "st"))
+
+
+def compile_nfkc_sql(input_expr: str) -> str:
+    # ponytail: 103-char SQL NFKC subset for direct SQL tests; full UAX #15 NFKC runs in normalize.py PyArrow pass; replace if DuckDB adds native nfkc().
+    cur = f"nfc_normalize(translate(CAST({input_expr} AS VARCHAR), {sql_str(_NFKC_COMPAT_FROM)}, {sql_str(_NFKC_COMPAT_TO)}))"
+    for lig, rep in _NFKC_LIGATURES:
+        cur = f"REPLACE({cur}, {sql_str(lig)}, {sql_str(rep)})"
+    return cur
 
 
 def _sanitize_formula(val: str) -> str:
@@ -69,7 +80,7 @@ def compile_synonym_replace_sql(input_expr: str, mapping: Any, *, chunk_size: in
     its = [(idx, v, c) for idx, (v, c) in enumerate(sorted(norm_mapping.items(), key=lambda x: -len(x[0]))) if v]
     if not its:
         return f"CAST({input_expr} AS VARCHAR)"
-    cur = f"REPLACE(fuse_nfkc(CAST({input_expr} AS VARCHAR)), chr(1), chr(1) || chr(2))"
+    cur = f"REPLACE({compile_nfkc_sql(input_expr)}, chr(1), chr(1) || chr(2))"
     step = max(1, int(chunk_size))
     for i in range(0, len(its), step):
         cur = f"(SELECT {_compile_match_chunk_expr(its[i : i + step])} FROM (SELECT {cur} AS __v))"

@@ -1139,12 +1139,15 @@ dependencies = [
 
 [[package]]
 name = "fuse-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "crc32fast",
  "dirs",
+ "flate2",
  "hex",
  "proptest",
  "rand 0.8.8",
+ "regex",
  "serde",
  "serde_json",
  "specta",

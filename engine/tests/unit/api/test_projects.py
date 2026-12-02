@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 async def test_relative_project_path_traversal_rejected_by_endpoints(client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify relative project paths cannot escape the managed projects directory via create or open endpoints."""
     monkeypatch.setenv("FUSED_DATA_DIR", str(tmp_path))
-    for bad_path in ("../outside", "projects/../WebView2Data", "projects/..", "projects", ".", "C:relative", "a" * 35_000):
+    for bad_path in ("../outside", "projects/../WebView2Data", "projects/..", "projects", ".", "C:relative", r"\\evil-smb\share\proj", r"\\.\C:\proj", "a" * 35_000):
         r_create = await client.post("/api/v1/projects/create", json={"name": "Bad", "path": bad_path})
         assert r_create.status_code == 400, (bad_path, r_create.text)
         assert r_create.json()["code"] == "INVALID_PROJECT_PATH"
@@ -476,3 +476,49 @@ async def test_update_project_settings_seed_staleness_caches_and_corrupt_yaml_se
 
     temp_project_store.write_config({**temp_project_store.read_config(), "seed": True})
     assert (await client.get("/api/v1/projects/config")).json()["seed"] == 42
+
+
+@pytest.mark.asyncio
+async def test_closed_project_summary_prefers_sqlite_over_stale_yaml(client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify GET /api/v1/projects reads closed project metadata from SQLite meta.draft_config_json and only falls back to legacy project.yaml when empty."""
+    from fused_engine.storage.models import Meta
+
+    monkeypatch.setenv("FUSED_DATA_DIR", str(tmp_path / "data"))
+    proj_dir = tmp_path / "closed_authority"
+    r_create = await client.post("/api/v1/projects/create", json={"name": "SQLite Canonical", "path": str(proj_dir)})
+    assert r_create.status_code == 200
+    assert (await client.put("/api/v1/projects/settings", json={"link_mode": "link_only"})).status_code == 200
+    assert (await client.post("/api/v1/projects/close")).status_code == 200
+    (proj_dir / "project.yaml").write_text("name: Stale YAML\nlink_mode: dedupe_only\n", encoding="utf-8")
+
+    items = (await client.get("/api/v1/projects")).json()
+    match = next(x for x in items if x["path"] == str(proj_dir.resolve()))
+    assert match["name"] == "SQLite Canonical"
+    assert match["link_mode"] == "link_only"
+
+    with ProjectStore.open_project(proj_dir) as st, st.get_sqlite_session() as sess:
+        meta = sess.get(Meta, 1)
+        assert meta is not None
+        meta.draft_config_json = {}
+        sess.add(meta)
+
+    legacy_items = (await client.get("/api/v1/projects")).json()
+    legacy_match = next(x for x in legacy_items if x["path"] == str(proj_dir.resolve()))
+    assert legacy_match["name"] == "Stale YAML"
+    assert legacy_match["link_mode"] == "dedupe_only"
+
+
+@pytest.mark.asyncio
+async def test_closed_project_summary_handles_hash_and_percent_in_path(client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify GET /api/v1/projects opens read-only SQLite via file URI when folder name contains # and %."""
+    monkeypatch.setenv("FUSED_DATA_DIR", str(tmp_path / "data_special"))
+    proj_dir = tmp_path / "Proj #1 %20"
+    assert (await client.post("/api/v1/projects/create", json={"name": "Hash Percent Canonical", "path": str(proj_dir)})).status_code == 200
+    assert (await client.put("/api/v1/projects/settings", json={"link_mode": "link_only"})).status_code == 200
+    assert (await client.post("/api/v1/projects/close")).status_code == 200
+    (proj_dir / "project.yaml").write_text("name: Stale Fallback\nlink_mode: dedupe_only\n", encoding="utf-8")
+
+    items = (await client.get("/api/v1/projects")).json()
+    match = next(x for x in items if x["path"] == str(proj_dir.resolve()))
+    assert match["name"] == "Hash Percent Canonical"
+    assert match["link_mode"] == "link_only"

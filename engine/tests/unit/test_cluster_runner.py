@@ -541,3 +541,38 @@ def test_slice5_training_prior_skip_tf_reuse_and_predict_chunk_size(tmp_path: Pa
             bhash = pred_mod.compute_blocking_hash(cur, {"a": "src_a"}, ["l.sn = r.sn"])
         bdir = pred_mod.get_blocking_cache_dir(st.project_dir, bhash)
         assert len(list(bdir.glob("blocked_slice_1_part_*.parquet"))) == 3
+
+
+def test_compute_cluster_graph_metrics_excludes_2node_pairs_from_igraph_above_10k(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify >10k-row clustering restricts _fused_multi_clusters to size >= 3 when not inc_cent while keeping 2-node SQL density and >=3 bridges."""
+    from fused_engine.splink_layer import cluster as sc
+
+    con = duckdb.connect(":memory:")
+    seen_cluster_ids: list[str] = []
+    orig_gm = sc.compute_splink_graph_metrics
+
+    def _spy_gm(*args: Any, **kwargs: Any) -> tuple[dict[Any, float], list[tuple[Any, Any]], dict[Any, float]]:
+        c_tbl = kwargs.get("clusters_table") or args[1]
+        seen_cluster_ids.extend(str(r[0]) for r in con.execute(f'SELECT DISTINCT cluster_id FROM "{c_tbl}"').fetchall())
+        return orig_gm(*args, **kwargs)
+
+    try:
+        con.execute(
+            "CREATE TABLE cl_big AS "
+            "SELECT 'p_' || g::VARCHAR AS cluster_id, (g * 2)::BIGINT AS unique_id FROM range(1, 5002) g(g) "
+            "UNION ALL SELECT 'p_' || g::VARCHAR, (g * 2 + 1)::BIGINT FROM range(1, 5002) g(g) "
+            "UNION ALL SELECT 'tri', 90001::BIGINT UNION ALL SELECT 'tri', 90002::BIGINT UNION ALL SELECT 'tri', 90003::BIGINT; "
+            "CREATE TABLE ed_big AS "
+            "SELECT (g * 2)::BIGINT AS unique_id_l, (g * 2 + 1)::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(1, 5002) g(g) "
+            "UNION ALL SELECT 90001::BIGINT, 90002::BIGINT, 5.0::DOUBLE UNION ALL SELECT 90002::BIGINT, 90003::BIGINT, 5.0::DOUBLE;"
+        )
+        monkeypatch.setattr(sc, "compute_splink_graph_metrics", _spy_gm)
+        gm = runner.compute_cluster_graph_metrics(con, "cl_big", scored_table="ed_big", threshold_match_weight=0.0)
+        assert seen_cluster_ids == ["tri"]
+        assert gm.node_centrality == {}
+        assert gm.bridge_edges == [(90001, 90002), (90002, 90003)]
+        assert gm.multi_record_clusters == 5002
+        assert gm.density_summary["max_density"] == 1.0
+        assert any(c["cluster_id"] == "tri" and "Critical bridge edge detected" in c["reason"] for c in gm.suspicious_clusters)
+    finally:
+        con.close()

@@ -208,16 +208,19 @@ def test_cancellable_cursor_duckdb_interrupt_and_temp_cleanup(temp_project_store
             cancelled_ev.set()
         return orig_pub(et, d)
 
-    def _notify_udf(v: int) -> int:
-        started_ev.set()
-        return v
-
     def _long_duckdb(ctx: JobContext) -> None:
+        import pyarrow as pa
+
         tmp_f.write_text("x", encoding="utf-8")
         ctx.register_temp_file(tmp_f)
         cur = ctx.get_duckdb_cursor()
-        cur.create_function("test_notify_in_flight", _notify_udf, ["BIGINT"], "BIGINT")
-        cur.execute("WITH gate AS MATERIALIZED (SELECT test_notify_in_flight(r) AS g FROM range(1) t(r)) SELECT count(*) FROM gate, range(500000000) a, range(100) b WHERE a.range >= gate.g")
+
+        def _gate_batches() -> Any:
+            started_ev.set()
+            yield pa.record_batch([[0]], names=["g"])
+
+        cur.register("test_gate", pa.RecordBatchReader.from_batches(pa.schema([("g", pa.int64())]), _gate_batches()))
+        cur.execute("WITH gate AS MATERIALIZED (SELECT g FROM test_gate) SELECT count(*) FROM gate, range(500000000) a, range(100) b WHERE a.range >= gate.g")
 
     try:
         with patch.object(event_bus, "publish_sync", side_effect=_spy_canc):

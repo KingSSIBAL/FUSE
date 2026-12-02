@@ -30,6 +30,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify release tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $pkgVersion = (Get-Content -Path "package.json" -Raw | ConvertFrom-Json).version
+          $expectedTag = "v$pkgVersion"
+          if ($env:RELEASE_TAG -ne $expectedTag) {
+            throw "Release tag '$env:RELEASE_TAG' does not match package.json version '$pkgVersion' (expected '$expectedTag')."
+          }
+
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -64,6 +75,21 @@ jobs:
           checksum: true
           fallback: none
 
+      - name: Provision WebDriver prerequisites
+        run: |
+          if (-not (Get-Command msedgedriver -ErrorAction SilentlyContinue)) {
+            $edgeDriverDir = @($env:EDGEWEBDRIVER, "C:\SeleniumWebDrivers\EdgeDriver") |
+              Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path (Join-Path $_ "msedgedriver.exe") -PathType Leaf) } |
+              Select-Object -First 1
+            if (-not $edgeDriverDir) {
+              throw "msedgedriver.exe not found on PATH or in EDGEWEBDRIVER"
+            }
+            $edgeDriverDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          # Source install with --locked --version 2.1.0: tauri-driver has no verified prebuilt manifest in taiki-e/install-action.
+          cargo install tauri-driver --locked --version 2.1.0
+          if ($LASTEXITCODE -ne 0) { throw "cargo install tauri-driver failed" }
+
       - name: Install Python dependencies
         run: uv sync --directory engine --frozen
 
@@ -79,7 +105,7 @@ jobs:
       - name: Build portable Windows x64 distribution
         env:
           FUSE_STRICT_COLD_START: "1"
-        run: pwsh -NoLogo -NoProfile -File tools/build_portable.ps1
+        run: pwsh -NoLogo -NoProfile -File tools/build_portable.ps1 -RunTauriDriver
 
       - name: Verify portable distribution artifacts
         run: |

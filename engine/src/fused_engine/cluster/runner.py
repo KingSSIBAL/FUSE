@@ -580,15 +580,18 @@ def compute_cluster_graph_metrics(
         q_el = su.escape_identifier(su.resolve_pair_id_col(edge_cols, "l", preferred_uid=pref_uid, default="unique_id_l") or "unique_id_l")
         q_er = su.escape_identifier(su.resolve_pair_id_col(edge_cols, "r", preferred_uid=pref_uid, default="unique_id_r") or "unique_id_r")
         raw_l, raw_r, cl_l_cmp, cl_r_cmp, cl_l_uid, cl_r_uid, m_uid = _graph_metrics_uid_exprs(con, c_ident, c_uid, q_c_uid, c_cols, edge_sql, edge_cols, q_el, q_er, src_canon_map, cfg)
+        min_gm_sz = 2 if inc_cent else 3
         con.execute(
             f"CREATE OR REPLACE TEMP TABLE _fused_active_edges AS WITH src_edges AS ({edge_sql}), prep AS (SELECT {raw_l} AS uid_l, {raw_r} AS uid_r, COALESCE(e.match_weight, 0.0) AS match_weight FROM src_edges e) "
             f"SELECT CASE WHEN CAST({cl_l_uid} AS VARCHAR) <= CAST({cl_r_uid} AS VARCHAR) THEN {cl_l_uid} ELSE {cl_r_uid} END AS unique_id_l, CASE WHEN CAST({cl_l_uid} AS VARCHAR) <= CAST({cl_r_uid} AS VARCHAR) THEN {cl_r_uid} ELSE {cl_l_uid} END AS unique_id_r, "
             f"MAX(p.match_weight) AS match_weight, 1.0::DOUBLE AS match_probability, cl.cluster_id AS cluster_id FROM prep p JOIN {c_ident} cl ON CAST(p.uid_l AS VARCHAR) = {cl_l_cmp} JOIN {c_ident} cr ON CAST(p.uid_r AS VARCHAR) = {cl_r_cmp} "
             f"WHERE p.match_weight >= {float(threshold_match_weight)} AND CAST(p.uid_l AS VARCHAR) != CAST(p.uid_r AS VARCHAR) AND cl.cluster_id = cr.cluster_id GROUP BY 1, 2, 5; "
-            f"CREATE OR REPLACE TEMP TABLE _fused_multi_clusters AS SELECT DISTINCT {m_uid}, cluster_id FROM {c_ident} WHERE cluster_id IN (SELECT cluster_id FROM _fused_cluster_sizes WHERE cluster_size >= 2 AND cluster_size <= {hb_limit}); "
+            f"CREATE OR REPLACE TEMP TABLE _fused_multi_clusters AS SELECT DISTINCT {m_uid}, cluster_id FROM {c_ident} WHERE cluster_id IN (SELECT cluster_id FROM _fused_cluster_sizes WHERE cluster_size >= {min_gm_sz} AND cluster_size <= {hb_limit}); "
             "CREATE OR REPLACE TEMP TABLE _fused_active_edges_filtered AS SELECT unique_id_l, unique_id_r, match_weight, match_probability, cluster_id FROM _fused_active_edges WHERE cluster_id IN (SELECT cluster_id FROM _fused_multi_clusters);"
         )
-        nc, bridges, _ = sc.compute_splink_graph_metrics(con=con, clusters_table="_fused_multi_clusters", edges_table="_fused_active_edges_filtered", include_node_centrality=inc_cent, hairball_node_cutoff=hb_limit)
+        nc, bridges, _ = sc.compute_splink_graph_metrics(
+            con=con, clusters_table="_fused_multi_clusters", edges_table="_fused_active_edges_filtered", include_node_centrality=inc_cent, include_cluster_density=False, hairball_node_cutoff=hb_limit
+        )
         susp, dens_sum = _query_suspicious_and_density(con, bridges, sng, tot_cl, hairball_node_cutoff=hb_limit)
         return GraphMetricsSummary(tot_cl, sng, multi_cl, max_sz, sz_hist, dens_sum, nc, bridges, susp, truth_col=truth_col, hairball_node_cutoff=hb_limit)
     finally:
@@ -617,7 +620,7 @@ def _resolve_edges_cache_key(p_paths: list[Path], ctx: JobContext | None) -> tup
         if parts[idx] == "pairs" and parts[idx + 2] == "scored":
             b_hash = (str((ctx.params or {}).get("blocking_hash") or "") if ctx is not None else "") or parts[idx + 1]
             cache_dir = cache_dir or (Path(*parts[:idx]) / "cache" if idx >= 1 else None)
-            if v_sub := next((pt for pt in parts[idx + 3 : -1] if pt.startswith("v") and pt[1:].isdigit()), None):
+            if v_sub := next((pt for pt in parts[idx + 3 : -1] if pt.startswith("v") and pt[1:].isascii() and pt[1:].isdigit()), None):
                 v_tag = v_sub
             return cache_dir, b_hash, v_tag
     return cache_dir, hashlib.sha256(",".join(p.as_posix() for p in p_paths).encode()).hexdigest()[:16], v_tag

@@ -2,25 +2,31 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pyarrow.parquet as pq
 import pytest
 import splink.comparison_library as cl
 import sqlglot
 from splink import SettingsCreator, block_on
+from sqlalchemy import select
 from sqlglot import exp
 
-from fused_engine.cluster.runner import ClusterSummary, cluster_predictions
+from fused_engine import predict as pred_mod
+from fused_engine.cluster.runner import ClusterSummary, cluster_predictions, compute_cluster_graph_metrics
 from fused_engine.governor import MIN_DUCKDB_MEMORY_BYTES, MemoryGovernor
+from fused_engine.jobs.context import JobContext
 from fused_engine.normalize import MacroCompiler, register_phonetic_udfs
-from fused_engine.predict import block_pairs_chunked, score_pairs_chunked
+from fused_engine.predict import MAX_AUTO_BLOCK_SLICES, block_pairs_chunked, run_predict_job, score_pairs_chunked
 from fused_engine.schemas import MacroDefinition, MacroStep
+from fused_engine.splink_layer import cluster as splink_cluster
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.splink_layer.settings import build_splink_comparison, compile_settings, create_block_on_rule
 from fused_engine.splink_layer.training import estimate_u_using_random_sampling
+from fused_engine.storage.models import Job, JobCheckpoint, ModelVersion
 from fused_engine.storage.store import ProjectStore
 
 from .conftest import wait_for_job_async
@@ -204,3 +210,95 @@ def test_lowmem_300mb_spill_chunked_blocking_and_scoring(tmp_path: Path) -> None
     assert summary.total_records == 250_000
     assert summary.multi_record_clusters > 0
     assert elapsed_s < 15.0, f"250k-row 300MB spill pipeline took {elapsed_s:.2f}s (>= 15s)"
+
+
+def _exact_surname_comp() -> dict[str, Any]:
+    return {
+        "output_column_name": "surname",
+        "comparison_levels": [
+            {"sql_condition": '"surname_l" IS NULL OR "surname_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"surname_l" = "surname_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+
+
+def test_lowmem_resolve_num_chunks_and_multislice_predict_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _resolve_num_chunks scales past 16 under constrained memory and multi-slice run_predict_job advances monotonically."""
+    with ProjectStore.open_project(tmp_path / "lowmem_slices_proj") as store:
+        store.governor = MemoryGovernor(override_mem_limit=MIN_DUCKDB_MEMORY_BYTES)
+        con = store.get_duckdb_connection()
+        con.execute(f"SET memory_limit='128MB'; SET threads=2; SET preserve_insertion_order=false; SET temp_directory='{store.temp_dir.as_posix()}'")
+        con.execute("CREATE TABLE dense_9k AS SELECT i::BIGINT AS unique_id, 'A' AS block_key FROM range(1, 9001) t(i);")
+        con.execute("CREATE TABLE norm_people AS SELECT i::BIGINT AS unique_id, 'S' || (i % 100)::VARCHAR AS surname FROM range(1, 601) t(i);")
+        probe_ctx = JobContext("j_probe", "score_full", {}, store, threading.Event())
+        resolved_20 = pred_mod._resolve_num_chunks(con, probe_ctx, {"sample_fraction": 1.0}, {"dense_9k": "dense_9k"}, ["l.block_key = r.block_key"], store.project_dir, "dedupe_only")
+        assert 16 < resolved_20 <= MAX_AUTO_BLOCK_SLICES
+        assert pred_mod._resolve_num_chunks(con, probe_ctx, {"num_chunks": 24, "sample_fraction": 1.0}, {"dense_9k": "dense_9k"}, ["l.block_key = r.block_key"], store.project_dir, "dedupe_only") == 24
+
+        cmp = _exact_surname_comp()
+        rules = ["l.surname = r.surname"]
+        store.write_config({"blocking": rules, "comparisons": [cmp]})
+        settings_json = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rules, "comparisons": [cmp]}
+        with store.get_sqlite_session() as s:
+            s.add_all([Job(id="j_ms20", kind="score_full", status="running"), ModelVersion(version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=settings_json)])
+            s.commit()
+
+        pcts: list[float] = []
+        ctx = JobContext("j_ms20", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 20, "threshold": -15.0}, store, threading.Event())
+        orig_report = ctx.report_progress
+
+        def _track(units_done: int, units_total: int, eta_s: int | None = None, rows_out: int | None = None, *, commit_db: bool = False) -> None:
+            pcts.append(units_done / max(units_total, 1))
+            orig_report(units_done, units_total, eta_s=eta_s, rows_out=rows_out, commit_db=commit_db)
+
+        monkeypatch.setattr(ctx, "report_progress", _track)
+        run_predict_job(ctx)
+
+        assert pcts[0] == 0.0
+        assert pcts[-1] == 1.0
+        assert all(0.0 <= p <= 1.0 for p in pcts)
+        assert all(pcts[i] <= pcts[i + 1] for i in range(len(pcts) - 1))
+        assert len({p for p in pcts if 0.1 < p <= 0.5}) == 20
+        assert len({p for p in pcts if 0.5 < p <= 0.9}) == 20
+        assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (1500,)
+        with store.get_sqlite_session() as s:
+            ckpts = s.scalars(select(JobCheckpoint).where(JobCheckpoint.job_id == "j_ms20", JobCheckpoint.step == "block_slice")).all()
+            assert len(ckpts) == 20
+
+
+def test_lowmem_graph_metrics_hairball_gate_and_chunked_reading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify compute_splink_graph_metrics and compute_cluster_graph_metrics under 128MB with hairball gate and chunked fetchmany reading."""
+    with ProjectStore.open_project(tmp_path / "lowmem_gm_proj") as store:
+        con = store.get_duckdb_connection()
+        con.execute(f"SET memory_limit='128MB'; SET threads=2; SET preserve_insertion_order=false; SET temp_directory='{store.temp_dir.as_posix()}'")
+        con.execute(
+            "CREATE TABLE gm_clusters AS "
+            "SELECT 'sng_' || i::VARCHAR AS cluster_id, i::BIGINT AS unique_id FROM range(1, 5001) t(i) "
+            "UNION ALL SELECT 'chain_' || g::VARCHAR, (100000 + g * 10 + k)::BIGINT FROM range(1, 201) g(g), range(1, 4) k(k) "
+            "UNION ALL SELECT 'hb_0', (900000 + i)::BIGINT FROM range(1, 511) h(i); "
+            "CREATE TABLE gm_edges AS "
+            "SELECT (100000 + g * 10 + 1)::BIGINT AS unique_id_l, (100000 + g * 10 + 2)::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(1, 201) g(g) "
+            "UNION ALL SELECT (100000 + g * 10 + 2)::BIGINT, (100000 + g * 10 + 3)::BIGINT, 5.0::DOUBLE FROM range(1, 201) g(g) "
+            "UNION ALL SELECT (900000 + i)::BIGINT, (900001 + i)::BIGINT, 5.0::DOUBLE FROM range(1, 510) h(i);"
+        )
+
+        monkeypatch.setattr(splink_cluster, "_GM_FETCH_CHUNK_SIZE", 50)
+        cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(con, "gm_clusters", "gm_edges", hairball_node_cutoff=500)
+        assert "hb_0" in dens
+        assert dens["hb_0"] == pytest.approx(round(509.0 / (510.0 * 509.0 / 2.0), 4), abs=1e-4)
+        assert len(dens) == 201
+        assert all(f"sng_{i}" not in dens for i in range(1, 10))
+        assert len(cent) == 600
+        assert len(bridges) == 400
+        assert [r[0] for r in con.execute("SHOW TABLES").fetchall() if str(r[0]).startswith(("_fused_gm_", "__splink__"))] == []
+
+        gm = compute_cluster_graph_metrics(con, "gm_clusters", scored_table="gm_edges", threshold_match_weight=0.0, hairball_node_cutoff=500)
+        assert gm.total_clusters == 5201
+        assert gm.singletons == 5000
+        assert gm.multi_record_clusters == 201
+        assert gm.max_cluster_size == 510
+        assert len(gm.suspicious_clusters) == 100
+        assert gm.suspicious_clusters[0]["cluster_id"] == "hb_0"
+        assert gm.suspicious_clusters[0]["is_oversized_hairball"] is True
+        assert len(gm.bridge_edges) == 400

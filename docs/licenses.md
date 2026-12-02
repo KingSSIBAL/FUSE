@@ -8,7 +8,7 @@ Every bundled binary, extension, frontend script, and open-source seed dataset s
 
 | Component | Version | License | Source / Upstream |
 | :--- | :--- | :--- | :--- |
-| **Python Embeddable Runtime (Windows x64)** | `3.12.x` | PSF-2.0 | Python Software Foundation (`python.org`, PSF-signed `python.exe` / `python312.dll`) |
+| **Python Embeddable Runtime (Windows x64)** | `3.12.8` | PSF-2.0 | Python Software Foundation (`python.org`, PSF-signed `python.exe` / `python312.dll`) |
 | **Microsoft Edge WebView2** | OS Evergreen (Windows 10/11) | Microsoft WebView2 EULA | Microsoft Corporation (uses OS Evergreen WebView2 by default; not redistributed in the default portable `.zip`, with optional drop-in `WebView2/` folder support for air-gapped machines) |
 | **Splink** | `5.0.0` | MIT | UK Ministry of Justice (`moj-analytical-services/splink`) |
 | **DuckDB** | `1.5.6` | MIT | DuckDB Foundation (`duckdb/duckdb`) |

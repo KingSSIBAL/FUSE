@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fused-engine"
-version = "0.1.0"
+version = "0.2.0"
 description = "FUSE: High-performance local record linkage and entity resolution engine"
 readme = "README.md"
 authors = [{ name = "Reijel C. Agub" }]
@@ -30,8 +30,6 @@ dependencies = [
     "charset-normalizer>=3.3.0",
     "phonenumberslite>=8.13.0",
     "DoubleMetaphone>=1.1",
-    # Required by DuckDB 1.5.6 C++ con.create_function Python-UDF bridge; direct import in fused_engine banned by import-linter
-    "numpy>=2.0.0",
     "cachetools>=5.5",
 ]
 
@@ -56,6 +54,7 @@ dev = [
     "license-expression>=30.4",
     "rust-just>=1.36.0",
     "pytest-cov>=5.0",
+    "pytest-xdist>=3.6.0",
     "cosmic-ray>=8.9.0",
     "pip-audit>=2.7.3",
 ]
@@ -148,7 +147,7 @@ known_first_party = ["fused_engine"]
 ignore = ["DEP003"]
 
 [tool.deptry.per_rule_ignores]
-DEP002 = ["numpy", "igraph"]
+DEP002 = ["igraph"]
 
 [tool.vulture]
 min_confidence = 80

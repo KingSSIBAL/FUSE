@@ -18,7 +18,7 @@ from fused_engine import __version__
 from fused_engine.api.deps import get_current_store, get_optional_store, paginate_stmt, verify_token
 from fused_engine.governor import MemoryGovernor
 from fused_engine.jobs.events import event_bus
-from fused_engine.logging import _format_utc_z, redact_sql_literals, scrub_pii_paths_and_tokens
+from fused_engine.logging import _format_utc_z, _jl, redact_sql_literals, scrub_pii_paths_and_tokens
 from fused_engine.schemas import DiagnosticsSnapshotResponse, HealthResponse, JobCancelResponse, JobEventEnvelope, JobResponse, JobResumeResponse, PagedResponse, SystemInfoResponse
 
 if TYPE_CHECKING:
@@ -148,8 +148,6 @@ def _collect_recent_jobs(store: Any) -> list[dict[str, Any]]:
 
 
 def _collect_project_diagnostics(store: Any) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, list[str]]]:
-    from fused_engine.diagnostics import _jl
-
     cfg = store.read_config() if hasattr(store, "read_config") else {}
     macros = cfg.get("macros", []) if isinstance(cfg, dict) else []
     step_types = [str(st["type"]) for m in (macros if isinstance(macros, list) else []) if isinstance(m, dict) for st in (m.get("steps", []) if isinstance(m.get("steps"), list) else []) if isinstance(st, dict) and st.get("type")]

@@ -8,14 +8,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-if str(_TOOLS := Path(__file__).resolve().parent) not in sys.path:
-    sys.path.insert(0, str(_TOOLS))
-from generate_sbom import build_sbom
-
+_TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = _TOOLS.parent
 BUNDLE_CEILING_BYTES = 300 * 1024
 
@@ -53,6 +49,8 @@ def _extract_manifest_version(manifest_path: Path) -> str:
 
 
 def check_version_parity(repo_root: Path = REPO_ROOT) -> str:
+    import tomllib
+
     versions: dict[str, str] = {
         "package.json": str(json.loads((repo_root / "package.json").read_text(encoding="utf-8"))["version"]),
         "apps/desktop/package.json": str(json.loads((repo_root / "apps/desktop/package.json").read_text(encoding="utf-8"))["version"]),
@@ -112,6 +110,10 @@ def check_contracts_and_sbom() -> None:
         after_norm = _norm_tree(tmp_gen)
         if not after_norm or Path("endpoints.msw.ts") not in after_norm or after_norm != _norm_tree(gen_dir):
             raise RuntimeError("Contract drift: apps/desktop/src/api/generated out of sync with openapi.json.")
+    if str(_TOOLS) not in sys.path:
+        sys.path.insert(0, str(_TOOLS))
+    from generate_sbom import build_sbom
+
     json.dumps(build_sbom(REPO_ROOT))
 
 

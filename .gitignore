@@ -84,6 +84,11 @@ htmlcov/
 test-results/
 playwright-report/
 blob-report/
+.stryker-tmp/
+apps/desktop/reports/
+stryker-incremental.json
+.cr-tmp-*/
+mutants.out*
 
 # ------------------------------------------------------------------------------
 # Data Files, Databases & Runtime Storage (SQLite WAL, DuckDB, Parquet, Arrow)
@@ -167,6 +172,7 @@ $RECYCLE.BIN/
 .agents/
 .impeccable/
 .system_generated/
+brag-output/
 graphify-out/
 /GEMINI.md
 /docs/*

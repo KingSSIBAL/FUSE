@@ -17,8 +17,10 @@ from fused_engine.normalize import (
     _exec_source_norm_sql,
     _has_non_spillable_or_heavy_op,
     _norm_one,
-    _prepare_source_norm,
+    _resolve_norm_inputs,
     double_metaphone,
+    materialize_source_norm,
+    materialize_table_macros,
     persist_normalized_table,
     preview_macro_transformations,
     register_phonetic_udfs,
@@ -31,18 +33,17 @@ from fused_engine.profile import profile_column_metrics_and_junk
 from fused_engine.schemas import MacroDefinition, MacroStep
 from fused_engine.sqlutil import ReadOnlySQLViolationError, register_sql_macros
 from fused_engine.storage.models import Job
-from fused_engine.storage.store import ProjectStore, register_nfkc_udf, register_phone_udf
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+
+    from fused_engine.storage.store import ProjectStore
 
 
 @pytest.fixture
 def norm_con() -> Generator[duckdb.DuckDBPyConnection, None, None]:
     con = duckdb.connect(":memory:")
     register_phonetic_udfs(con)
-    register_nfkc_udf(con)
-    register_phone_udf(con)
     register_sql_macros(con)
     try:
         yield con
@@ -84,13 +85,68 @@ def test_nfkc_iso_dates_e164_phones_rfc5321_emails_and_uts39(norm_con: duckdb.Du
         ("", "GB", None),
     )
     for raw_phone, cc, exp_phone in phone_cases:
-        sql, _ = MacroCompiler._compile_step("phone_e164", repr(raw_phone), {"country": cc})
-        assert norm_con.execute(f"SELECT {sql}").fetchone() == (exp_phone,)
+        pm = MacroDefinition(id=f"m_ph_{cc}", name="Phone", input_column="ph", output_column="ph_out", steps=[MacroStep(type="phone_e164", params={"country": cc})])
+        assert preview_macro_transformations(pm, [raw_phone], con=norm_con).output_values == [exp_phone]
 
     norm_con.execute("CREATE TABLE tuts (v VARCHAR); INSERT INTO tuts VALUES ('\u0420aypal'),('Micr\u03bfsoft'),('Apple'),('\u041c\u043e\u0441\u043a\u0432\u0430'),('\ufeffbom'),('Latin\u0500Mix');")
     _, junk = profile_column_metrics_and_junk(norm_con, "tuts", "v")
     assert junk.mixed_script_count == 3
     assert junk.control_char_count == 1
+
+
+def test_pyarrow_distinct_values_nfkc_phone_and_phonetic_fallback_without_numpy(temp_project_store: ProjectStore) -> None:
+    """Verify PyArrow @distinct_values evaluates NFKC, E.164 phones, double_metaphone, and soundex with zero numpy UDFs (even without splink_udfs)."""
+    bare_con = duckdb.connect(":memory:")
+    try:
+        bare_con.execute(
+            "CREATE TABLE src_pa AS SELECT 1 AS __row, '\ufb01le \u00b2\u2460' AS txt, '020 7946 0921 ext 42' AS ph, 'Smith' AS sn "
+            "UNION ALL SELECT 2, ' \u00a0hello\u200b \ufeffworld  ', '123', 'Schmidt' "
+            "UNION ALL SELECT 3, NULL, NULL, NULL"
+        )
+        macros = [
+            _macro("m_nf", "NFKC", "txt", "txt_nf", ["nfkc"]),
+            MacroDefinition(id="m_ph", name="Phone", input_column="ph", output_column="ph_e164", steps=[MacroStep(type="trim"), MacroStep(type="phone_e164", params={"country": "GB"})]),
+            _macro("m_dm", "DM", "sn", "sn_dm", ["double_metaphone"]),
+            MacroDefinition(id="m_dmp", name="DMPrim", input_column="sn", output_column="sn_dmp", steps=[MacroStep(type="double_metaphone", params={"return_mode": "primary"}), MacroStep(type="lower")]),
+            _macro("m_sx", "SX", "sn", "sn_sx", ["soundex"]),
+        ]
+        assert materialize_source_norm(temp_project_store, bare_con, "pa", macros) == 3
+        rows = bare_con.execute("SELECT txt_nf, ph_e164, sn_dm, sn_dmp, sn_sx FROM norm_pa ORDER BY __row").fetchall()
+        assert rows == [("file 21", "+442079460921", ["SM0", "XMT"], "sm0", "S530"), ("hello world", None, ["XMT", "SMT"], "xmt", "S530"), (None, None, None, None, None)]
+    finally:
+        bare_con.close()
+
+
+def test_pyarrow_sibling_custom_sql_before_after_and_chained_downstream(temp_project_store: ProjectStore) -> None:
+    """Verify sibling custom_sql before phone_e164 and chained downstream PyArrow/distinct macros never emit removed fuse_phone_e164 SQL."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE TABLE src_sib_pa AS SELECT 1 AS __row, '555-123-4567' AS phone, 'US' AS country UNION ALL SELECT 2, '020 7946 0921', 'GB'")
+
+    m_before = MacroDefinition(
+        id="m_sib_before",
+        name="PrefixThenE164",
+        input_column="phone",
+        output_column="phone_intl",
+        steps=[MacroStep(type="custom_sql", params={"sql_expression": "CASE WHEN country = 'US' THEN '+1 ' || {col} ELSE '+44 ' || {col} END"}), MacroStep(type="phone_e164", params={"country": ""})],
+    )
+    m_after = MacroDefinition(
+        id="m_sib_after",
+        name="E164ThenTag",
+        input_column="phone",
+        output_column="phone_tagged",
+        steps=[MacroStep(type="phone_e164", params={"country": "US"}), MacroStep(type="custom_sql", params={"sql_expression": "COALESCE({col}, 'NONE') || '-' || country"})],
+    )
+    m_down_nfkc = _macro("m_down_nfkc", "DownNfkc", "phone_tagged", "phone_tagged_nf", ["nfkc"])
+    m_down_dm = _macro("m_down_dm", "DownDM", "phone_tagged", "phone_tagged_dm", ["double_metaphone"])
+    m_p1 = MacroDefinition(id="m_p1", name="P1", input_column="phone", output_column="p_us", steps=[MacroStep(type="phone_e164", params={"country": "US"})])
+    m_p2 = MacroDefinition(id="m_p2", name="P2", input_column="p_us", output_column="p_us_cc", steps=[MacroStep(type="custom_sql", params={"sql_expression": "COALESCE({col}, 'NONE') || ' ' || country"})])
+    m_p3 = _macro("m_p3", "P3", "p_us_cc", "p_us_sorted", ["token_sort"])
+    m_p4 = _macro("m_p4", "P4", "p_us_cc", "p_us_nf", ["nfkc"])
+
+    assert materialize_source_norm(temp_project_store, con, "sib_pa", [m_before, m_after, m_down_nfkc, m_down_dm, m_p1, m_p2, m_p3, m_p4]) == 2
+    rows = con.execute("SELECT phone_intl, phone_tagged, phone_tagged_nf, p_us_sorted, p_us_nf FROM norm_sib_pa ORDER BY __row").fetchall()
+    assert rows == [("+15551234567", "+15551234567-US", "+15551234567-US", "+15551234567 US", "+15551234567 US"), ("+442079460921", "NONE-GB", "NONE-GB", "GB NONE", "NONE GB")]
+    assert con.execute("SELECT phone_tagged_dm FROM norm_sib_pa WHERE __row = 2").fetchone() == (["NNKP"],)
 
 
 def test_distinct_values_evaluation_sql_injection_and_phonetics(norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore) -> None:
@@ -226,7 +282,7 @@ def test_norm_cleanup_wildcard_overdrop(temp_project_store: ProjectStore) -> Non
     con.execute("CREATE TABLE __dict_orphan AS SELECT 'sample' AS token;")
 
     with pytest.raises(duckdb.Error):
-        _exec_source_norm_sql(temp_project_store, con, "dummy", "SELECT * FROM non_existent_table_raise_error;")
+        _exec_source_norm_sql(temp_project_store, con, "dummy", [], ["id"])
 
     assert con.execute("SELECT COUNT(*) FROM asdict_users").fetchone() == (1,)
     tables = [t[0] for t in con.execute("SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__dict_')").fetchall()]
@@ -381,8 +437,8 @@ def test_topo_sort_inplace_after_producer_multi_writer_and_cycle_fallback(norm_c
     sorted_inplace_first = MacroCompiler.sort_macros_topologically([m_in1, m_prod1])
     sorted_multi = MacroCompiler.sort_macros_topologically([m_in1, m_prod1, m_in2, m_prod2, m_cons])
     sorted_cycle = MacroCompiler.sort_macros_topologically([m_cyc_ab, m_cyc_ba])
-    prep_sql, _ = _prepare_source_norm(norm_con, "ord", [m_in1, m_prod1], None)
-    norm_con.execute(prep_sql)
+    rcols_ord, eff_ord, rts_ord = _resolve_norm_inputs(norm_con, "ord", [m_in1, m_prod1])
+    norm_con.execute(MacroCompiler.compile_table_materialization_sql("ord", eff_ord, rcols_ord, None, rts_ord))
 
     assert [m.id for m in sorted_inplace_first] == ["m_prod1", "m_in1"]
     assert [m.id for m in sorted_multi] == ["m_prod1", "m_prod2", "m_in1", "m_in2", "m_cons"]
@@ -501,7 +557,8 @@ def test_inplace_array_step_rejected_diff_segments_removed_and_10k_sample_fallba
     norm_con.execute("CREATE TABLE src_unprofiled AS SELECT range + 1 AS __row, concat('uid_', range) AS uid, concat('city_', range % 5) AS city FROM range(12000)")
     m_city = _macro("m_city", "CleanCity", "city", "city_clean", ["trim", "lower"])
     m_uid = _macro("m_uid", "CleanUid", "uid", "uid_clean", ["trim", "lower"])
-    sql_unprof, _ = _prepare_source_norm(norm_con, "unprofiled", [m_city, m_uid], SynonymStore(temp_project_store))
+    rcols_u, eff_u, rts_u = _resolve_norm_inputs(norm_con, "unprofiled", [m_city, m_uid])
+    sql_unprof = MacroCompiler.compile_table_materialization_sql("unprofiled", eff_u, rcols_u, SynonymStore(temp_project_store), rts_u)
     ddls = [ln for ln in sql_unprof.splitlines() if ln.startswith("CREATE OR REPLACE TEMP TABLE")]
     assert len(ddls) == 1
     assert '"city"' in ddls[0]
@@ -543,5 +600,52 @@ def test_sample_distinct_ratios_uses_full_relation_cardinality(norm_con: duckdb.
     """Verify unprofiled >10k-row tables compute approx_count_distinct(col) / COUNT(*) over the full relation instead of 10k sample size."""
     norm_con.execute("CREATE TABLE src_medcard AS SELECT range + 1 AS __row, concat('v_', range % 5000) AS code FROM range(100000)")
     m_code = _macro("m_code", "CleanCode", "code", "code_clean", ["date_iso"])
-    sql_med, _ = _prepare_source_norm(norm_con, "medcard", [m_code], SynonymStore(temp_project_store))
+    rcols_m, eff_m, rts_m = _resolve_norm_inputs(norm_con, "medcard", [m_code])
+    sql_med = MacroCompiler.compile_table_materialization_sql("medcard", eff_m, rcols_m, SynonymStore(temp_project_store), rts_m)
     assert 'CREATE OR REPLACE TEMP TABLE "__dict_' in sql_med
+
+
+def test_streaming_pyarrow_batching_empty_table_and_nfkc_synonym_single_lookup(temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify bounded chunked PyArrow streaming (incl. empty table), UAX #15 NFKC before synonym_replace, and single SynonymStore lookup per category."""
+    import fused_engine.normalize as norm_mod
+
+    monkeypatch.setattr(norm_mod, "_PYARROW_BATCH_SIZE", 2)
+    st = SynonymStore(temp_project_store)
+    st.create_synonym("compat_cat", "tm", "Trademark", scope="project")
+    st.create_synonym("compat_cat", "no", "Number", scope="project")
+    st.create_synonym("compat_cat", "ii", "Second", scope="project")
+    st.create_synonym("compat_cat", "21", "TwentyOne", scope="project")
+
+    calls = 0
+    orig_get = st.get_canonical_mapping
+
+    def _spy_get(cat: str) -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        return orig_get(cat)
+
+    monkeypatch.setattr(st, "get_canonical_mapping", _spy_get)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE src_stream AS "
+            "SELECT 1 AS __row, 'Acme \u2122' AS txt, '020 7946 0921' AS ph "
+            "UNION ALL SELECT 2, '\u2116 5', '020 7946 0922' "
+            "UNION ALL SELECT 3, 'Henry \u2161', '020 7946 0923' "
+            "UNION ALL SELECT 4, 'file \u00b2\u2460', '020 7946 0924' "
+            "UNION ALL SELECT 5, NULL, NULL"
+        )
+        m_syn = MacroDefinition(id="m_syn", name="Syn", input_column="txt", output_column="txt_syn", steps=[MacroStep(type="synonym_replace", params={"category": "compat_cat"})])
+        m_ph = MacroDefinition(id="m_ph", name="Ph", input_column="ph", output_column="ph_e164", steps=[MacroStep(type="phone_e164", params={"country": "GB"})])
+        materialize_table_macros(con, "stream", [m_syn, m_ph], ["__row", "txt", "ph"], st)
+        rows = con.execute("SELECT txt_syn, ph_e164 FROM norm_stream ORDER BY __row").fetchall()
+        assert rows == [("Acme Trademark", "+442079460921"), ("Number 5", "+442079460922"), ("Henry Second", "+442079460923"), ("file TwentyOne", "+442079460924"), (None, None)]
+        assert calls == 1
+
+        con.execute("CREATE TABLE src_empty (__row BIGINT, txt VARCHAR, ph VARCHAR);")
+        materialize_table_macros(con, "empty", [m_syn, m_ph, _macro("m_dm", "DM", "txt", "txt_dm", ["double_metaphone"])], ["__row", "txt", "ph"], st)
+        assert con.execute("SELECT COUNT(*) FROM norm_empty").fetchone() == (0,)
+        desc = {str(r[0]): str(r[1]) for r in con.execute("DESCRIBE norm_empty").fetchall()}
+        assert desc["txt_dm"] == "VARCHAR[]"
+    finally:
+        con.close()

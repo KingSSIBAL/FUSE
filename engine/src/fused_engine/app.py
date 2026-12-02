@@ -184,7 +184,7 @@ def create_app(title: str = "FUSE Engine API", version: str = __version__, docs_
 
     app.add_middleware(LogContextMiddleware)
     ep = os.environ.get("FUSED_FRONTEND_PORT", "").strip()
-    extra = [f"http://localhost:{ep}", f"http://127.0.0.1:{ep}"] if ep.isdigit() and 1 <= int(ep) <= 65535 else []
+    extra = [f"http://localhost:{ep}", f"http://127.0.0.1:{ep}"] if ep.isascii() and ep.isdigit() and 1 <= int(ep) <= 65535 else []
     app.add_middleware(CORSMiddleware, allow_origins=[*_BASE_ORIGINS, *extra], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
     _register_exception_handlers(app)
 

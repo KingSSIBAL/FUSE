@@ -113,22 +113,39 @@ def _preset_base_dir() -> Path:
     return Path(os.environ.get("APPDATA") or Path.home()) / "FUSE" / "presets"
 
 
+_WIN_DRIVE_ROOTS: tuple[str, ...] = tuple(f"{c}:\\" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def _resolve_local_abs_path(stripped: str) -> Path:
+    resolved_abs = os.path.normpath(os.path.realpath(stripped))
+    if os.name == "nt":
+        safe_root = next((r for r in _WIN_DRIVE_ROOTS if resolved_abs.startswith(r)), None)
+        if safe_root is None or not resolved_abs.startswith(safe_root):
+            raise ValueError("Absolute project paths must reside on a local drive root.")
+    elif not resolved_abs.startswith(os.sep):
+        raise ValueError("Absolute project paths must reside under the local filesystem root.")
+    return Path(resolved_abs)
+
+
 def _resolve_project_path(raw_path: str) -> Path:
     if "\0" in raw_path or len(raw_path) > 4096:
         raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_PROJECT_PATH", "Project path contains invalid characters or exceeds maximum length.", "Provide a valid filesystem path without null bytes.")
-    p = Path(raw_path.strip())
+    stripped = raw_path.strip()
+    if stripped.startswith("\\\\"):
+        raise ValueError("UNC and Windows device paths are not permitted for project directories.")
+    p = Path(stripped)
     if p.is_absolute():
-        return p.resolve()
+        return _resolve_local_abs_path(stripped)
     if p.drive:
         raise ValueError("Relative project paths must not specify a drive letter.")
     base = _fuse_data_dir()
-    projects_root = os.path.realpath(base / "projects")
+    projects_root = os.path.normpath(os.path.realpath(base / "projects"))
     rel_base = base if (p.parts and p.parts[0].lower() == "projects") else base / "projects"
-    resolved_path = os.path.realpath(rel_base / p)
-    root_for_check = os.path.normcase(projects_root)
-    path_for_check = os.path.normcase(resolved_path)
-    root_prefix = root_for_check if root_for_check.endswith(os.sep) else root_for_check + os.sep
-    if not path_for_check.startswith(root_prefix):
+    resolved_path = os.path.normpath(os.path.realpath(rel_base / p))
+    root_prefix = projects_root if projects_root.endswith(os.sep) else projects_root + os.sep
+    if not resolved_path.startswith(root_prefix) and os.path.normcase(resolved_path).startswith(os.path.normcase(root_prefix)):
+        resolved_path = projects_root + resolved_path[len(projects_root) :]
+    if not resolved_path.startswith(root_prefix):
         raise ValueError("Relative project paths must remain inside the managed projects directory.")
     return Path(resolved_path)
 
@@ -310,10 +327,9 @@ def _closed_project_summary(proj_dir: Path) -> ProjectDetailSummary | None:
     sqlite_path = proj_dir / "project.sqlite"
     if not sqlite_path.is_file():
         return None
-    disk_cfg = _read_yaml_dict(proj_dir / "project.yaml")
     draft_cfg, stage_raw, counts_raw = dict[str, Any](), dict[str, Any](), dict[str, Any]()
     labels_cnt, has_model, active_ver, is_applied, created_at, updated_at = 0, False, None, False, None, None
-    with contextlib.suppress(Exception), contextlib.closing(sqlite3.connect(f"file:{sqlite_path.as_posix()}?mode=ro", uri=True, timeout=1.0)) as con:
+    with contextlib.suppress(Exception), contextlib.closing(sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as con:
         if mrow := con.execute("SELECT draft_config_json, stage_state_json, table_counts_json, created_at, updated_at FROM meta WHERE id = 1").fetchone():
             draft_cfg, stage_raw, counts_raw = _parse_json_dict(mrow[0]), _parse_json_dict(mrow[1]), _parse_json_dict(mrow[2])
             created_at, updated_at = _fmt_iso(mrow[3]), _fmt_iso(mrow[4])
@@ -330,7 +346,7 @@ def _closed_project_summary(proj_dir: Path) -> ProjectDetailSummary | None:
     if updated_at is None:
         with contextlib.suppress(OSError):
             updated_at = datetime.fromtimestamp(sqlite_path.stat().st_mtime, tz=UTC).isoformat()
-    cfg = disk_cfg if disk_cfg is not None else draft_cfg
+    cfg = draft_cfg if draft_cfg else (_read_yaml_dict(proj_dir / "project.yaml") or {})
     cfg_sources = [s for s in (cfg.get("sources") or []) if isinstance(s, dict)]
     stage_state = StalenessGraph.ensure_initialized(stage_raw)
     row_cnt = _sum_source_rows(cfg_sources, counts_raw, proj_dir)

@@ -16,7 +16,15 @@ const LazyAboutModal = React.lazy(() => import('./AboutModal'));
 import { StageErrorFallback } from '@/components/ui/StageErrorFallback';
 import { useEngine } from '@/context/EngineContext';
 import { exportSupportBundle } from '@/lib/diagnosticsBundle';
-import { useUIStore, type PipelineStage, type ThemePreference } from '@/state/useUIStore';
+import type { StaleOriginStage } from '@/lib/columnUtils';
+import {
+  useUIStore,
+  type PipelineStage,
+  type PipelineSubStep,
+  type ProjectMetadata,
+  type StageStatusRecord,
+  type ThemePreference,
+} from '@/state/useUIStore';
 import { useJobStore } from '@/state/useJobStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useReviewStore } from '@/state/useReviewStore';
@@ -47,7 +55,7 @@ export function TopBar(): React.JSX.Element {
   const toggleTheme = useUIStore((s) => s.toggleTheme);
   const fitToScreenZoom = useUIStore((s) => s.fitToScreenZoom);
   const setFitToScreenZoom = useUIStore((s) => s.setFitToScreenZoom);
-  const versionStr = endpoint?.version || '0.1.0';
+  const versionStr = endpoint?.version || '0.2.0';
 
   return (
     <header className="flex items-center justify-between px-6 py-3 border-b border-border bg-card sticky top-0 z-40 select-none">
@@ -168,7 +176,45 @@ export function NextStepBanner(): React.JSX.Element | null {
   );
 }
 
-export interface StalenessBannerProps { className?: string | undefined; stageOverride?: PipelineStage | undefined; onRecompute?: (() => void) | undefined; }
+const STALE_ORIGIN_ROUTES: Record<StaleOriginStage, readonly [PipelineStage, PipelineSubStep]> = {
+  ingest: ['ingest', 'profile'],
+  normalize: ['ingest', 'macros'],
+  comparisons: ['matching', 'training'],
+  blocking: ['matching', 'predict'],
+  train: ['matching', 'predict'],
+  predict: ['matching', 'predict'],
+  review: ['matching', 'predict'],
+};
+
+function resolveStalenessRoute(
+  stage: PipelineStage,
+  rec: StageStatusRecord,
+  metadata: ProjectMetadata | null,
+): readonly [PipelineStage, PipelineSubStep] {
+  if (!metadata?.hasSources) return ['ingest', 'sources'];
+  if (!metadata.isNormalized) return ['ingest', 'macros'];
+  let target: readonly [PipelineStage, PipelineSubStep];
+  if (rec.origin) {
+    target = STALE_ORIGIN_ROUTES[rec.origin];
+  } else {
+    const r = (rec.reason ?? '').toLowerCase();
+    if (/ground-truth/.test(r)) target = ['review', 'dashboard'];
+    else if (/\bmaterialized\b/.test(r)) target = ['matching', 'training'];
+    else if (/source|mapping|designation|semantic|unique id|ingest/.test(r)) target = ['ingest', 'profile'];
+    else if (/macro|normaliz|synonym|librar/.test(r)) target = ['ingest', 'macros'];
+    else if (/predict|retrained|rolled back|\bapplied\b|activated|bridge resolution|incremental matching/.test(r)) target = ['matching', 'predict'];
+    else if (/comparison|link mode|seed|training|review round|\blabel/.test(r)) target = ['matching', 'training'];
+    else if (/blocking/.test(r)) target = ['matching', 'predict'];
+    else target = stage === 'projects' ? ['ingest', 'sources'] : stage === 'ingest' ? ['ingest', 'profile'] : ['matching', 'predict'];
+  }
+  return target[0] === 'matching' && target[1] === 'predict' && !metadata.hasModel ? ['matching', 'training'] : target;
+}
+
+export interface StalenessBannerProps {
+  className?: string | undefined;
+  stageOverride?: PipelineStage | undefined;
+  onRecompute?: (() => void) | undefined;
+}
 export function StalenessBanner({ className = '', stageOverride, onRecompute }: StalenessBannerProps): React.JSX.Element | null {
   const activeStage = useUIStore((s) => s.activeStage);
   const stageStatuses = useUIStore((s) => s.stageStatuses);
@@ -180,16 +226,8 @@ export function StalenessBanner({ className = '', stageOverride, onRecompute }: 
   const reason = rec.reason || 'Upstream sources or model configuration have changed. Downstream predictions and clusters are stale.';
   const handleRecompute = (): void => {
     if (onRecompute) { onRecompute(); return; }
-    const rawReason = (rec.reason ?? '').toLowerCase();
-    const isMaterializedNorm = /\bmaterialized\b/.test(rawReason);
-    if (!m?.hasSources) setActiveStage('ingest', 'sources');
-    else if (!m.isNormalized) setActiveStage('ingest', 'macros');
-    else if (/ground-truth/.test(rawReason)) setActiveStage('review', 'dashboard');
-    else if (!isMaterializedNorm && /(source|mapping|designation|semantic|unique id|ingest)/.test(rawReason)) setActiveStage('ingest', 'profile');
-    else if (!isMaterializedNorm && /(macro|normaliz|synonym|librar)/.test(rawReason)) setActiveStage('ingest', 'macros');
-    else if (!m.hasModel) setActiveStage('matching', 'training');
-    else if (!/(predict|retrained|rolled back|applied|activated)/.test(rawReason) && (isMaterializedNorm || /(comparison|link mode|seed|training|review round|label)/.test(rawReason))) setActiveStage('matching', 'training');
-    else setActiveStage('matching', 'predict');
+    const [targetStage, targetSubStep] = resolveStalenessRoute(stage, rec, m);
+    setActiveStage(targetStage, targetSubStep);
   };
   return (
     <div role="alert" aria-live="polite" className={`mx-6 mt-3 px-4 py-2.5 rounded-lg bg-stale-tint border border-stale/40 flex items-center justify-between shadow-sm ${className}`}>

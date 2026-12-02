@@ -169,29 +169,27 @@ export function DocumentationDrawer({ opened, onClose }: DocumentationDrawerProp
   if (!isOpen) return null;
 
   return (
-    <Drawer
+    <Drawer.Root
       opened={isOpen}
       onClose={handleClose}
       position="right"
       size="xl"
       trapFocus
       withinPortal={false}
-      withCloseButton={false}
-      title="Documentation & Splink glossary"
-      aria-label="Documentation and glossary"
       transitionProps={{ duration: 150, exitDuration: 0, timingFunction: 'ease-out' }}
-      styles={{
-        header: { display: 'none' },
-        body: { padding: 0, height: '100%', display: 'flex', flexDirection: 'column' },
-        content: {
+    >
+      <Drawer.Overlay />
+      <Drawer.Content
+        aria-label="Documentation & Splink glossary"
+        style={{
           boxShadow: OVERLAY_SHADOW,
           backgroundColor: 'rgb(var(--card))',
           borderLeft: '1px solid rgb(var(--border))',
           display: 'flex',
           flexDirection: 'column',
-        },
-      }}
-    >
+        }}
+      >
+        <Drawer.Body style={{ padding: 0, height: '100%', display: 'flex', flexDirection: 'column' }}>
       <div role="region" aria-label="Offline documentation and glossary" className="flex flex-col h-full overflow-hidden bg-card text-foreground">
         <div className="px-5 py-3.5 flex items-center justify-between gap-3 border-b border-border bg-card shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -558,7 +556,9 @@ export function DocumentationDrawer({ opened, onClose }: DocumentationDrawerProp
           </Button>
         </div>
       </div>
-    </Drawer>
+        </Drawer.Body>
+      </Drawer.Content>
+    </Drawer.Root>
   );
 }
 

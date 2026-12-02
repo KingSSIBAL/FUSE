@@ -1,109 +1,17 @@
-import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { Alert, Badge, Button, Group, Menu, NativeSelect, Paper, SimpleGrid, Stack, Table, Text, TextInput, Title, Tooltip } from '@mantine/core';
-import { QueryClientContext, useMutation } from '@tanstack/react-query';
-import { isTauri } from '@tauri-apps/api/core';
-import { save } from '@tauri-apps/plugin-dialog';
-import { Check, X, HelpCircle, ArrowLeft, ArrowRight, CheckCircle2, AlertTriangle, RefreshCw, RotateCcw, Sparkles, FlaskConical, Download, FileUp, ShieldAlert, GitMerge, PlusCircle, Eye, EyeOff, Columns, CheckSquare, Maximize2, Minimize2 } from 'lucide-react';
-import { waitForJob, type HoldoutSampleRequestSchema, type HoldoutSampleResponseSchema, type ReviewRoundSchema, type WorksheetExportRequestSchema, type WorksheetExportResponseSchema } from '@/api/client';
-import type { BridgeItemResponse, BridgeResolveRequest } from '@/api/generated/model';
-import { queryKeys } from '@/api/queryKeys';
-import { useEngine } from '@/context/EngineContext';
-import { syncActiveModelMetadata } from '@/hooks/useJobEventSync';
-import { markDownstreamStale } from '@/lib/columnUtils';
-import { showToast } from '@/lib/toast';
-import { useJobProgressStore } from '@/state/useJobProgressStore';
-import { useJobStore } from '@/state/useJobStore';
-import { isHoldoutRound, isLowFlipRate, useReviewStore } from '@/state/useReviewStore';
-import { useUIStore } from '@/state/useUIStore';
+import React from 'react';
+import { Alert, Badge, Button, Group, Menu, Paper, SimpleGrid, Stack, Table, Text, TextInput, Title, Tooltip } from '@mantine/core';
+import {
+  AlertTriangle, ArrowLeft, ArrowRight, Check, CheckCircle2, CheckSquare, Columns, Eye, EyeOff,
+  HelpCircle, Maximize2, Minimize2, RefreshCw, RotateCcw, Sparkles, X,
+} from 'lucide-react';
+import type { ReviewRoundSchema } from '@/api/client';
+import { isHoldoutRound, isLowFlipRate } from '@/state/useReviewStore';
+import { HoldoutSampleButton, HoldoutWorksheetControls } from './HoldoutAndBridgeControls';
 
-type RawBridgeItem = Omit<BridgeItemResponse, 'candidate_cluster_ids' | 'match_weights' | 'created_at'> & { candidate_cluster_ids?: string[]; match_weights?: Record<string, number>; created_at?: string };
-interface BridgeCandidateOption { id: string; matchWeight?: number | undefined }
-const FOCUS_SHORTCUTS: ReadonlyArray<readonly [string, string]> = [['M', 'Match'], ['N', 'Non-match'], ['U', 'Unsure'], ['←/→', 'Prev/Next'], ['B', 'Toggle scores'], ['?', 'Shortcuts'], ['Esc', 'Exit focus']];
-
-function useProjectGuard(onProjectChange: () => void) {
-  const currentProjectId = useUIStore((s) => s.currentProjectId), mountedRef = useRef(true), seqRef = useRef(0), cbRef = useRef(onProjectChange);
-  cbRef.current = onProjectChange;
-  useEffect(() => {
-    mountedRef.current = true;
-    const unsub = useUIStore.subscribe((s, p) => { if (s.currentProjectId !== p.currentProjectId) { seqRef.current += 1; cbRef.current(); } });
-    return () => { mountedRef.current = false; seqRef.current += 1; unsub(); };
-  }, []);
-  useEffect(() => { cbRef.current(); }, [currentProjectId]);
-  return { currentProjectId, mountedRef, seqRef };
-}
-
-// eslint-disable-next-line react-refresh/only-export-components
-export function useReviewTicket({ recordId, modelVersion, roundId, queueSource, bridgeId, scoresVisible = false, currentProjectId, enabled = true }: { recordId: string | null; modelVersion?: string | null | undefined; roundId?: string | null | undefined; queueSource?: string | undefined; bridgeId?: string | null | undefined; scoresVisible?: boolean | undefined; currentProjectId?: string | null | undefined; enabled?: boolean | undefined }) {
-  const { client, status: engineStatus } = useEngine();
-  const [st, setSt] = useState<{ iframeUrl: string | null; nonce: string | null; error: string | null }>({ iframeUrl: null, nonce: null, error: null });
-  const seqRef = useRef(0), mountedRef = useRef(true), prevProjectRef = useRef(currentProjectId), scoresVisRef = useRef(scoresVisible);
-  scoresVisRef.current = scoresVisible;
-  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
-  const refreshTicket = useCallback(async () => {
-    const seq = ++seqRef.current, reqProject = currentProjectId ?? useUIStore.getState().currentProjectId;
-    const projChanged = prevProjectRef.current !== currentProjectId;
-    prevProjectRef.current = currentProjectId;
-    if (!enabled || !recordId || engineStatus === 'connecting') { if (mountedRef.current) setSt({ iframeUrl: null, nonce: null, error: null }); return; }
-    if (!client || engineStatus !== 'online') { if (mountedRef.current) setSt({ iframeUrl: null, nonce: null, error: 'Review engine is offline. Cannot acquire review ticket.' }); return; }
-    setSt((s) => (projChanged ? { iframeUrl: null, nonce: null, error: null } : { ...s, error: null }));
-    try {
-      const res = await client.get<{ ticket_id: string; nonce?: string; url: string }>('/api/v1/review/tool-ticket', { record_id: recordId, model_version: modelVersion || undefined, round_id: roundId || undefined, scores_visible: scoresVisRef.current, ...(queueSource ? { queue_source: queueSource } : {}), ...(bridgeId ? { bridge_id: bridgeId } : {}) });
-      if (mountedRef.current && seq === seqRef.current && useUIStore.getState().currentProjectId === reqProject) setSt({ iframeUrl: client.buildUrl(res.url), nonce: res.nonce ?? null, error: null });
-    } catch (err: unknown) {
-      if (mountedRef.current && seq === seqRef.current && useUIStore.getState().currentProjectId === reqProject) setSt({ iframeUrl: null, nonce: null, error: err instanceof Error && err.message ? err.message : 'Failed to acquire sandboxed review ticket.' });
-    }
-  }, [client, enabled, recordId, modelVersion, roundId, queueSource, bridgeId, currentProjectId, engineStatus]);
-  useEffect(() => { void refreshTicket(); return () => { seqRef.current += 1; }; }, [refreshTicket]);
-  return { ...st, refreshTicket };
-}
-
-// eslint-disable-next-line react-refresh/only-export-components
-export function useRetrainRound(onComplete?: () => void) {
-  const { client } = useEngine(), qc = useContext(QueryClientContext);
-  const setDrawerOpen = useJobStore((s) => s.setDrawerOpen), selectJob = useJobStore((s) => s.selectJob);
-  const [isPolling, setIsPolling] = useState(false), cancelledRef = useRef(false), seqRef = useRef(0), cbRef = useRef(onComplete), resetRef = useRef<() => void>(() => {});
-  cbRef.current = onComplete;
-  useEffect(() => {
-    cancelledRef.current = false;
-    const unsub = useUIStore.subscribe((s, p) => {
-      if (s.selectedProject !== p.selectedProject || s.currentProjectId !== p.currentProjectId) { seqRef.current += 1; setIsPolling(false); resetRef.current(); }
-    });
-    return () => { cancelledRef.current = true; seqRef.current += 1; unsub(); };
-  }, []);
-  const m = useMutation({
-    mutationFn: async (roundId: string) => {
-      if (!client) throw new Error('FUSE Engine is not connected');
-      const seq = ++seqRef.current, reqProject = useUIStore.getState().selectedProject;
-      const isStaleOrCancelled = (): boolean => cancelledRef.current || seq !== seqRef.current || useUIStore.getState().selectedProject !== reqProject;
-      let job_id: string;
-      try { ({ job_id } = await client.post<{ job_id: string }>(`/api/v1/review/rounds/${encodeURIComponent(roundId)}/retrain`)); }
-      catch (err: unknown) { if (isStaleOrCancelled()) return; throw err; }
-      if (isStaleOrCancelled()) return;
-      setDrawerOpen(true); selectJob(job_id);
-      if (!job_id) return;
-      setIsPolling(true);
-      useJobProgressStore.getState().updateProgress({ jobId: job_id, progress: 0, status: 'queued' });
-      try {
-        await waitForJob(client, job_id, isStaleOrCancelled);
-        if (isStaleOrCancelled()) return;
-        useJobProgressStore.getState().updateProgress({ jobId: job_id, progress: 1, status: 'done' });
-        setDrawerOpen(false);
-        for (const queryKey of [queryKeys.training.all, queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.predict.all, queryKeys.outputs.all]) void qc?.invalidateQueries({ queryKey });
-        await syncActiveModelMetadata(client, isStaleOrCancelled);
-        if (isStaleOrCancelled()) return;
-        markDownstreamStale('review', 'Model retrained — re-run Predict & Cluster to update clusters.');
-        showToast.success('Model retrained with clerical labels.'); cbRef.current?.();
-      } catch (err: unknown) {
-        if (isStaleOrCancelled()) return;
-        const st = (err as { status?: string } | null)?.status;
-        useJobProgressStore.getState().updateProgress({ jobId: job_id, progress: 0, status: st === 'cancelled' || st === 'interrupted' ? st : 'failed' });
-      } finally { if (!cancelledRef.current && seq === seqRef.current) setIsPolling(false); }
-    },
-    onError: (e: unknown) => { setIsPolling(false); showToast.error('Retraining failed to start', e instanceof Error ? e.message : String(e)); },
-  });
-  resetRef.current = m.reset;
-  return { ...m, isPolling };
-}
+const FOCUS_SHORTCUTS: ReadonlyArray<readonly [string, string]> = [
+  ['M', 'Match'], ['N', 'Non-match'], ['U', 'Unsure'], ['←/→', 'Prev/Next'],
+  ['B', 'Toggle scores'], ['?', 'Shortcuts'], ['Esc', 'Exit focus'],
+];
 
 export function ReviewHeaderBar(p: {
   isFocusMode: boolean; roundLabel: string | null; isHoldout: boolean; isBridgeMode: boolean; showQueueControls: boolean;
@@ -117,8 +25,15 @@ export function ReviewHeaderBar(p: {
       <Group gap="sm">
         <CheckSquare className="w-5 h-5 text-done shrink-0" />
         <div>
-          <Group gap="xs"><Title order={1} className={isFocusMode ? 'text-base font-semibold leading-6' : 'text-2xl font-semibold leading-8'}>Clerical Review Queue</Title>{roundLabel && <Badge variant="outline" size="xs">{roundLabel}</Badge>}{isHoldout && <Badge color="grape" variant="light" size="xs" data-testid="holdout-dataset-badge">Holdout Dataset (Quarantined from Training)</Badge>}{isBridgeMode && <Badge color="blue" variant="light" size="xs" data-testid="bridge-header-badge">Bridge Candidate Inspection</Badge>}</Group>
-          <Text size="xs" c="dimmed" {...(showQueueControls ? { ff: 'monospace', className: 'tabular-nums' } : {})}>{showQueueControls ? (totalPairs > 0 ? `Pair ${String(Math.min(activePairIndex + 1, totalPairs))} of ${String(totalPairs)}` : 'No pairs queued') : 'Review round convergence & model accuracy evaluation'}</Text>
+          <Group gap="xs">
+            <Title order={1} className={isFocusMode ? 'text-base font-semibold leading-6' : 'text-2xl font-semibold leading-8'}>Clerical Review Queue</Title>
+            {roundLabel && <Badge variant="outline" size="xs">{roundLabel}</Badge>}
+            {isHoldout && <Badge color="grape" variant="light" size="xs" data-testid="holdout-dataset-badge">Holdout Dataset (Quarantined from Training)</Badge>}
+            {isBridgeMode && <Badge color="blue" variant="light" size="xs" data-testid="bridge-header-badge">Bridge Candidate Inspection</Badge>}
+          </Group>
+          <Text size="xs" c="dimmed" {...(showQueueControls ? { ff: 'monospace', className: 'tabular-nums' } : {})}>
+            {showQueueControls ? (totalPairs > 0 ? `Pair ${String(Math.min(activePairIndex + 1, totalPairs))} of ${String(totalPairs)}` : 'No pairs queued') : 'Review round convergence & model accuracy evaluation'}
+          </Text>
         </div>
       </Group>
       {showQueueControls && (
@@ -224,259 +139,13 @@ export function ReviewActionsBar(p: {
   );
 }
 
-export function HoldoutSampleButton({
-  onHoldoutReady, onError, disabled = false, forceResample = false,
-}: {
-  onHoldoutReady: (roundId?: string | null) => void;
-  onError?: ((msg: string) => void) | undefined;
-  disabled?: boolean | undefined;
-  forceResample?: boolean | undefined;
-}): React.JSX.Element {
-  const { client } = useEngine(), qc = useContext(QueryClientContext);
-  const [busy, setBusy] = useState(false);
-  const [bandSize, setBandSize] = useState<'50' | '100' | '250'>('250');
-  const busyRef = useRef(false);
-  const { mountedRef, seqRef } = useProjectGuard(() => { busyRef.current = false; setBusy(false); });
-
-  const nPerBand = Number(bandSize) || 250;
-  const handleGenerate = async () => {
-    if (!client || !mountedRef.current || busyRef.current) return;
-    const seq = ++seqRef.current, reqProject = useUIStore.getState().currentProjectId;
-    const isStale = () => !mountedRef.current || seq !== seqRef.current || useUIStore.getState().currentProjectId !== reqProject;
-    busyRef.current = true; setBusy(true);
-    let jobId: string | null = null;
-    try {
-      const body: HoldoutSampleRequestSchema = { n_per_band: nPerBand, cutpoints: [-4.0, 0.0, 4.0], ...(forceResample ? { force_resample: true } : {}) };
-      const res = await client.post<HoldoutSampleResponseSchema>('/api/v1/review/holdout-sample', body);
-      if (isStale()) return;
-      if (res.status === 'queued' && res.job_id) {
-        jobId = res.job_id;
-        useJobStore.getState().selectJob(jobId);
-        useJobProgressStore.getState().updateProgress({ jobId, progress: 0, status: 'queued' });
-        await waitForJob(client, jobId, isStale);
-        if (isStale()) return;
-        useJobProgressStore.getState().updateProgress({ jobId, progress: 1, status: 'done' });
-        await syncActiveModelMetadata(client, isStale);
-        if (isStale()) return;
-      }
-      for (const k of [queryKeys.review.all, queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.training.all, queryKeys.predict.all]) void qc?.invalidateQueries({ queryKey: k });
-      showToast.success(res.message || 'Holdout 4-band measuring dataset ready.');
-      onHoldoutReady(res.round_id ?? res.round?.id ?? null);
-    } catch (e: unknown) {
-      if (isStale()) return;
-      const msg = e instanceof Error ? e.message : String(e);
-      if (jobId) {
-        const st = (e as { status?: string } | null)?.status;
-        useJobProgressStore.getState().updateProgress({ jobId, progress: 0, status: st === 'cancelled' || st === 'interrupted' ? st : 'failed' });
-      }
-      showToast.error('Failed to generate holdout dataset', msg);
-      onError?.(msg);
-    } finally {
-      if (seq === seqRef.current && useUIStore.getState().currentProjectId === reqProject) { busyRef.current = false; if (mountedRef.current) setBusy(false); }
-    }
-  };
-
-  return (
-    <Group gap={4} wrap="nowrap">
-      <NativeSelect size="xs" aria-label="Holdout sample size per band" data-testid="holdout-size-select" disabled={busy || disabled} data={[{ value: '50', label: 'Quick (4×50 = 200)' }, { value: '100', label: 'Standard (4×100 = 400)' }, { value: '250', label: 'Full (4×250 = 1,000)' }]} value={bandSize} onChange={(e) => { const v = e.currentTarget.value; setBandSize(v === '50' || v === '100' ? v : '250'); }} />
-      <Tooltip label={`Sample up to ${(nPerBand * 4).toLocaleString('en-US')} stratified pairs across 4 EM match-weight bands (${nPerBand.toLocaleString('en-US')}/band), quarantined from model training`}>
-        <Button size="xs" variant="light" color="grape" data-testid="generate-holdout-btn" loading={busy} disabled={busy || disabled} leftSection={<FlaskConical size={14} />} onClick={() => { void handleGenerate(); }}>
-          {forceResample ? 'Resample Holdout Dataset (4-band)' : 'Generate Holdout Dataset (4-band)'}
-        </Button>
-      </Tooltip>
-    </Group>
-  );
-}
-
-export function HoldoutWorksheetControls({
-  roundId, currentIndex, onImportAnnotations, onAborted,
-}: {
-  roundId: string; currentIndex?: number | undefined; onImportAnnotations: () => void; onAborted?: (() => void) | undefined;
-}): React.JSX.Element {
-  const { client } = useEngine(), qc = useContext(QueryClientContext);
-  const [format, setFormat] = useState<'xlsx' | 'csv'>('xlsx'), [exporting, setExporting] = useState(false), [aborting, setAborting] = useState(false);
-  const busyRef = useRef(false);
-  const { mountedRef, seqRef } = useProjectGuard(() => { busyRef.current = false; setExporting(false); setAborting(false); });
-
-  const handleAbortHoldout = async () => {
-    if (!client || !roundId || !onAborted || !mountedRef.current || busyRef.current) return;
-    const seq = ++seqRef.current, reqProject = useUIStore.getState().currentProjectId;
-    const isStale = () => !mountedRef.current || seq !== seqRef.current || useUIStore.getState().currentProjectId !== reqProject;
-    const st = useReviewStore.getState();
-    const curIdx = typeof currentIndex === 'number' && currentIndex >= 0 ? currentIndex : (st.activeRoundId === roundId ? st.activePairIndex : 0);
-    busyRef.current = true; setAborting(true);
-    try {
-      await client.put(`/api/v1/review/rounds/${encodeURIComponent(roundId)}/cursor`, { current_index: curIdx, status: 'aborted' });
-      if (isStale()) return;
-      for (const k of [queryKeys.review.all, queryKeys.dashboard.all, queryKeys.charts.all]) void qc?.invalidateQueries({ queryKey: k });
-      showToast.info('Holdout round aborted — blind score lock lifted.');
-      onAborted();
-    } catch (e: unknown) {
-      if (!isStale()) showToast.error('Failed to abort holdout round', e instanceof Error ? e.message : String(e));
-    } finally {
-      if (seq === seqRef.current && useUIStore.getState().currentProjectId === reqProject) { busyRef.current = false; if (mountedRef.current) setAborting(false); }
-    }
-  };
-
-  const handleExportWorksheet = async () => {
-    if (!client || !roundId || !mountedRef.current || busyRef.current) return;
-    const seq = ++seqRef.current, reqProject = useUIStore.getState().currentProjectId;
-    const isStale = () => !mountedRef.current || seq !== seqRef.current || useUIStore.getState().currentProjectId !== reqProject;
-    busyRef.current = true; setExporting(true);
-    try {
-      const safeId = roundId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 24) || 'round';
-      let destPath: string | null = null;
-      if (isTauri()) {
-        const picked = await save({ defaultPath: `holdout_worksheet_${safeId}.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] });
-        if (isStale() || !picked) return;
-        destPath = picked;
-      }
-      const req: WorksheetExportRequestSchema = { format, ...(destPath ? { destination_path: destPath } : {}) };
-      const res = await client.post<WorksheetExportResponseSchema>(`/api/v1/review/rounds/${encodeURIComponent(roundId)}/export-worksheet`, req);
-      if (isStale()) return;
-      showToast.success(`Exported blind worksheet (${res.row_count.toLocaleString('en-US')} pairs) to ${res.path}.`);
-    } catch (e: unknown) {
-      if (!isStale()) showToast.error('Worksheet export failed', e instanceof Error ? e.message : String(e));
-    } finally {
-      if (seq === seqRef.current && useUIStore.getState().currentProjectId === reqProject) { busyRef.current = false; if (mountedRef.current) setExporting(false); }
-    }
-  };
-
-  return (
-    <Group gap="xs" wrap="wrap">
-      <NativeSelect size="xs" aria-label="Worksheet export format" data-testid="worksheet-format-select" data={[{ value: 'xlsx', label: 'Excel (.xlsx)' }, { value: 'csv', label: 'CSV (.csv)' }]} value={format} onChange={(e) => setFormat(e.currentTarget.value === 'csv' ? 'csv' : 'xlsx')} />
-      <Button size="xs" variant="default" data-testid="export-worksheet-btn" loading={exporting} disabled={exporting || aborting} leftSection={<Download size={14} />} onClick={() => { void handleExportWorksheet(); }}>Export Worksheet</Button>
-      <Button size="xs" variant="default" data-testid="import-annotations-btn" disabled={aborting} leftSection={<FileUp size={14} />} onClick={onImportAnnotations}>Import Annotations</Button>
-      {onAborted && (
-        <Tooltip label="Abort this holdout round and lift the project-wide blind score lock">
-          <Button size="xs" color="orange" variant="subtle" data-testid="abort-holdout-btn" loading={aborting} disabled={exporting || aborting} leftSection={<X size={14} />} onClick={() => { void handleAbortHoldout(); }}>Abort Holdout</Button>
-        </Tooltip>
-      )}
-    </Group>
-  );
-}
-
-export function BridgeInspectionBanner({
-  bridgeId, modelVersion, scoresVisible = false, onReturn, onResolved,
-}: {
-  bridgeId?: string | null | undefined;
-  modelVersion?: string | null | undefined;
-  scoresVisible?: boolean | undefined;
-  onReturn: () => void;
-  onResolved?: ((bridgeId: string, action: BridgeResolveRequest['action']) => void) | undefined;
-}): React.JSX.Element {
-  const { client, status: engineStatus } = useEngine(), qc = useContext(QueryClientContext);
-  const [candidates, setCandidates] = useState<BridgeCandidateOption[]>([]), [selectedClusterId, setSelectedClusterId] = useState('');
-  const [resolvingAction, setResolvingAction] = useState<BridgeResolveRequest['action'] | null>(null), [resolvedAction, setResolvedAction] = useState<BridgeResolveRequest['action'] | null>(null);
-  const resolvingRef = useRef(false);
-  const { currentProjectId, mountedRef, seqRef } = useProjectGuard(() => {
-    resolvingRef.current = false; setResolvingAction(null); setResolvedAction(null); setCandidates([]); setSelectedClusterId('');
-  });
-
-  useEffect(() => {
-    resolvingRef.current = false; setResolvingAction(null); setResolvedAction(null); setCandidates([]); setSelectedClusterId('');
-    if (!client || engineStatus !== 'online' || !bridgeId) return;
-    const ctrl = new AbortController();
-    const seq = ++seqRef.current, reqProject = useUIStore.getState().currentProjectId;
-    const isStale = () => ctrl.signal.aborted || !mountedRef.current || seq !== seqRef.current || useUIStore.getState().currentProjectId !== reqProject;
-    void client
-      .get<RawBridgeItem[] | { bridges?: RawBridgeItem[]; items?: RawBridgeItem[] }>('/api/v1/outputs/bridges', modelVersion ? { model_version: modelVersion } : undefined, { signal: ctrl.signal })
-      .then((res) => {
-        if (isStale() || !res) return;
-        const list = Array.isArray(res) ? res : (res.bridges ?? res.items ?? []);
-        const found = list.find((it) => it.id === bridgeId);
-        if (!found) return;
-        const ids = Array.from(new Set((found.candidate_cluster_ids ?? []).map((c) => c.trim()).filter(Boolean)));
-        setCandidates(ids.map((id) => {
-          const w = found.match_weights?.[id];
-          return typeof w === 'number' && Number.isFinite(w) ? { id, matchWeight: w } : { id };
-        }));
-        setSelectedClusterId((prev) => (prev && ids.includes(prev) ? prev : (ids[0] ?? '')));
-      })
-      .catch(() => {});
-    return () => ctrl.abort();
-  }, [client, engineStatus, bridgeId, modelVersion, currentProjectId, mountedRef, seqRef]);
-
-  const effectiveClusterId = candidates.some((c) => c.id === selectedClusterId) ? selectedClusterId : (candidates[0]?.id ?? '');
-  const selectData = candidates.length > 0
-    ? candidates.map((c) => ({ value: c.id, label: scoresVisible && c.matchWeight !== undefined ? `Cluster ${c.id} (${c.matchWeight >= 0 ? `+${c.matchWeight.toFixed(1)}` : c.matchWeight.toFixed(1)})` : `Cluster ${c.id}` }))
-    : [{ value: '', label: 'No candidate clusters' }];
-
-  const handleResolve = async (action: BridgeResolveRequest['action']) => {
-    if (!client || !bridgeId || !mountedRef.current || resolvingRef.current || resolvedAction !== null) return;
-    if ((action === 'merge' && candidates.length < 2) || (action === 'attach' && !effectiveClusterId)) return;
-    const seq = ++seqRef.current, reqProject = useUIStore.getState().currentProjectId;
-    const isStale = () => !mountedRef.current || seq !== seqRef.current || useUIStore.getState().currentProjectId !== reqProject;
-    resolvingRef.current = true; setResolvingAction(action);
-    try {
-      const payload: BridgeResolveRequest = { action, ...(action === 'attach' ? { target_cluster_id: effectiveClusterId } : {}) };
-      await client.post(`/api/v1/outputs/bridges/${encodeURIComponent(bridgeId)}/resolve`, payload);
-      if (isStale()) return;
-      setResolvedAction(action);
-      for (const queryKey of [queryKeys.outputs.all, queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.predict.all, queryKeys.tables.all]) void qc?.invalidateQueries({ queryKey });
-      showToast.success(`Resolved bridge record ${bridgeId}.`);
-      onResolved?.(bridgeId, action);
-    } catch (e: unknown) {
-      if (!isStale()) showToast.error('Failed to resolve bridge record', e instanceof Error ? e.message : String(e));
-    } finally {
-      if (seq === seqRef.current && useUIStore.getState().currentProjectId === reqProject) { resolvingRef.current = false; if (mountedRef.current) setResolvingAction(null); }
-    }
-  };
-
-  const busy = resolvingAction !== null, done = resolvedAction !== null;
-  return (
-    <Paper withBorder p="xs" radius="md" data-testid="bridge-inspection-banner">
-      <Group justify="space-between" wrap="wrap" gap="xs">
-        <Group gap="xs" wrap="wrap">
-          <Badge color="blue" variant="light" size="xs" data-testid="bridge-inspection-badge">Bridge Candidate Inspection</Badge>
-          {bridgeId ? <Text size="xs" ff="monospace">Bridge ID: {bridgeId}</Text> : null}
-          {done ? (
-            <Badge color="teal" variant="light" size="xs" leftSection={<CheckCircle2 size={12} />} data-testid="bridge-resolved-badge">Resolved ({resolvedAction.replace('_', ' ')})</Badge>
-          ) : (
-            <Text size="xs" c="dimmed">Inspect candidate pairs and resolve clusters directly in Focus Mode.</Text>
-          )}
-        </Group>
-        <Group gap="xs" wrap="wrap">
-          {bridgeId ? (
-            <>
-              <NativeSelect size="xs" aria-label="Target cluster for bridge attachment" data-testid="bridge-attach-cluster-select" disabled={busy || done || candidates.length === 0} data={selectData} value={effectiveClusterId} onChange={(e) => setSelectedClusterId(e.currentTarget.value)} />
-              <Button size="xs" variant="default" data-testid="bridge-resolve-attach-btn" loading={resolvingAction === 'attach'} disabled={busy || done || !effectiveClusterId} onClick={() => { void handleResolve('attach'); }}>Attach to cluster</Button>
-              <Button size="xs" variant="light" color="teal" data-testid="bridge-resolve-merge-btn" loading={resolvingAction === 'merge'} disabled={busy || done || candidates.length < 2} leftSection={<GitMerge size={14} />} onClick={() => { void handleResolve('merge'); }}>Merge clusters</Button>
-              <Button size="xs" variant="default" data-testid="bridge-resolve-new-cluster-btn" loading={resolvingAction === 'new_cluster'} disabled={busy || done} leftSection={<PlusCircle size={14} />} onClick={() => { void handleResolve('new_cluster'); }}>Create new cluster</Button>
-            </>
-          ) : null}
-          <Button size="xs" variant="default" data-testid="return-to-bridge-queue-btn" leftSection={<ArrowLeft size={14} />} onClick={onReturn}>Return to Bridge Queue</Button>
-        </Group>
-      </Group>
-    </Paper>
-  );
-}
-
-export function HoldoutRoundBanner({
-  roundId, currentIndex, onImportAnnotations, onAborted,
-}: {
-  roundId: string; currentIndex?: number | undefined; onImportAnnotations: () => void; onAborted?: (() => void) | undefined;
-}): React.JSX.Element {
-  return (
-    <Paper withBorder p="xs" radius="md" data-testid="holdout-blind-banner">
-      <Group justify="space-between" wrap="wrap" gap="xs">
-        <Group gap="xs" wrap="wrap">
-          <ShieldAlert size={15} className="text-primary shrink-0" />
-          <Badge color="grape" variant="light" size="xs" data-testid="holdout-quarantine-badge">Holdout Dataset (Quarantined from Training)</Badge>
-          <Text size="xs" c="dimmed">Blind review enforced: match weights &amp; confidence scores are hidden to prevent annotator bias.</Text>
-        </Group>
-        <HoldoutWorksheetControls roundId={roundId} currentIndex={currentIndex} onImportAnnotations={onImportAnnotations} onAborted={onAborted} />
-      </Group>
-    </Paper>
-  );
-}
-
 export function RoundSummaryCard({
-  summary, onRetrain, isRetraining = false, isStartingNext = false, isApplying = false, isAlreadyApplied = false, hasFreshClusters = false,
-  isHoldout = false, roundId, onImportAnnotations, onNextRound, onApplyModel, onViewClusters, onFinishReview,
+  summary, onRetrain, isRetraining = false, isStartingNext = false, isApplying = false, isAlreadyApplied = false,
+  hasFreshClusters = false, isHoldout = false, roundId, onImportAnnotations, onNextRound, onApplyModel, onViewClusters, onFinishReview,
 }: {
   summary: { roundNumber: number; modelVersion: string; labelsAdded: number; totalLabels: number; poolPairFlips: number; poolFlipRate: number | null; prevPoolFlipRate?: number | null | undefined; thresholdWeightDrift: number; currentF1: number; f1Ci95?: number | null | undefined; ci95?: { lower: number; upper: number } | null | undefined; nPerBand?: number | undefined; deltaF1?: number | undefined; isRetrained?: boolean | undefined };
-  onRetrain?: (() => void) | undefined; isRetraining?: boolean | undefined; isStartingNext?: boolean | undefined; isApplying?: boolean | undefined; isAlreadyApplied?: boolean | undefined; hasFreshClusters?: boolean | undefined;
+  onRetrain?: (() => void) | undefined; isRetraining?: boolean | undefined; isStartingNext?: boolean | undefined;
+  isApplying?: boolean | undefined; isAlreadyApplied?: boolean | undefined; hasFreshClusters?: boolean | undefined;
   isHoldout?: boolean | undefined; roundId?: string | null | undefined; onImportAnnotations?: (() => void) | undefined;
   onNextRound: () => void; onApplyModel: () => void; onViewClusters?: (() => void) | undefined; onFinishReview: () => void;
 }): React.JSX.Element {
@@ -556,7 +225,8 @@ export function PriorRoundsTable({
   roundsList, activeRoundId, onSelectRound, onHoldoutReady, onError,
 }: {
   roundsList: ReviewRoundSchema[]; activeRoundId?: string | null | undefined;
-  onSelectRound: (roundId: string, isHoldout: boolean) => void; onHoldoutReady: (roundId?: string | null) => void; onError?: ((msg: string) => void) | undefined;
+  onSelectRound: (roundId: string, isHoldout: boolean) => void;
+  onHoldoutReady: (roundId?: string | null) => void; onError?: ((msg: string) => void) | undefined;
 }): React.JSX.Element {
   return (
     <Paper withBorder p="md" radius="md">

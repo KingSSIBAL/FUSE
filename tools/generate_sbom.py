@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import importlib.metadata as importlib_metadata
 import json
 import os
 import re
@@ -32,8 +33,6 @@ ALLOWED_SPDX_LICENSES: frozenset[str] = frozenset(
         "BSD-3-Clause",
         "BSL-1.0",
         "CC0-1.0",
-        "GPL-2.0",
-        "GPL-2.0-only",
         "GPL-2.0-or-later",
         "GPL-3.0",
         "GPL-3.0-only",
@@ -61,6 +60,32 @@ ALLOWED_SPDX_LICENSES: frozenset[str] = frozenset(
     }
 )
 
+_SPDX = license_expression.get_spdx_licensing()
+
+# Audited overrides for runtime PyPI wheels lacking valid SPDX metadata.
+_PYTHON_LICENSE_OVERRIDES: dict[str, str] = {"doublemetaphone": "Artistic-2.0", "duckdb": "MIT", "igraph": "GPL-2.0-or-later"}
+
+_PINNED_RESOURCE_LICENSES: dict[str, str] = {
+    "resources/duckdb_extensions/v1.5.6/windows_amd64/splink_udfs.duckdb_extension": "MIT",
+    "resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension": "MIT",
+    "resources/labelling_tool/slt.js": "MIT",
+    "resources/labelling_tool/d3.js": "ISC",
+    "resources/labelling_tool/stdlib.js": "ISC",
+    "resources/labelling_tool/template.html": "MIT",
+    "resources/labelling_tool/LICENSE": "BSD-3-Clause AND ISC AND MIT AND Unlicense",
+    "resources/datasets/fake_1000.parquet": "MIT",
+    "resources/datasets/fake_1000_labels.parquet": "MIT",
+    "resources/datasets/historical_50k.parquet": "CC0-1.0 AND MIT",
+    "resources/datasets/febrl3.parquet": "MIT",
+    "resources/datasets/febrl4a.parquet": "MIT",
+    "resources/datasets/febrl4b.parquet": "MIT",
+    "resources/datasets/transactions_origin.parquet": "MIT",
+    "resources/datasets/transactions_destination.parquet": "MIT",
+    "resources/libraries/seed/company_legal_forms.csv": "GPL-3.0-or-later",
+    "resources/libraries/seed/person_given_names.csv": "GPL-3.0-or-later",
+    "resources/libraries/seed/address_terms.csv": "GPL-3.0-or-later",
+}
+
 
 def _run(args: list[str], stdin: str | None = None) -> str:
     return subprocess.run(  # noqa: S603
@@ -68,14 +93,85 @@ def _run(args: list[str], stdin: str | None = None) -> str:
     ).stdout
 
 
+def _norm_pkg_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _normalize_spdx_expression(raw: str) -> str | None:
+    cleaned = " ".join(raw.replace("/", " OR ").split())
+    if not cleaned:
+        return None
+    try:
+        parsed = _SPDX.parse(cleaned, validate=True, strict=True)
+    except (license_expression.ExpressionError, AttributeError):
+        return None
+    return str(parsed) if parsed is not None else None
+
+
+def _to_cyclonedx_licenses(spdx_expr: str | None) -> list[dict[str, Any]]:
+    if not spdx_expr:
+        return []
+    if spdx_expr in ALLOWED_SPDX_LICENSES:
+        return [{"license": {"id": spdx_expr}}]
+    return [{"expression": spdx_expr}]
+
+
+def _resolve_dist_licenses(dist: importlib_metadata.Distribution) -> list[dict[str, Any]]:
+    meta = dist.metadata
+    if (expr := str(meta.get("License-Expression") or "").strip()) and (norm := _normalize_spdx_expression(expr)):
+        return _to_cyclonedx_licenses(norm)
+    raw_lic = str(meta.get("License") or "").strip()
+    if raw_lic and "\n" not in raw_lic and len(raw_lic) <= 120 and (norm := _normalize_spdx_expression(raw_lic)):
+        return _to_cyclonedx_licenses(norm)
+    pkg_key = _norm_pkg_name(str(meta.get("Name") or ""))
+    if override := _PYTHON_LICENSE_OVERRIDES.get(pkg_key):
+        return _to_cyclonedx_licenses(override)
+    return []
+
+
+def _find_python_dist_map(uv_lock_path: Path) -> dict[str, importlib_metadata.Distribution]:
+    search_paths: list[str] = []
+    venv_dir = uv_lock_path.parent / ".venv"
+    for candidate in (venv_dir / "Lib" / "site-packages", *sorted((venv_dir / "lib").glob("python*/site-packages"))):
+        if candidate.is_dir():
+            search_paths.append(str(candidate))
+    dists = importlib_metadata.distributions(path=search_paths) if search_paths else importlib_metadata.distributions()
+    dist_map: dict[str, importlib_metadata.Distribution] = {}
+    for dist in dists:
+        if name := str(dist.metadata.get("Name") or ""):
+            dist_map.setdefault(_norm_pkg_name(name), dist)
+    return dist_map
+
+
+def _resolve_npm_package_license(pkg_dir: Path | None, repo_root: Path, pkg_name: str) -> list[dict[str, Any]]:
+    candidates: list[Path] = []
+    if pkg_dir is not None:
+        candidates.append(pkg_dir / "package.json")
+    candidates.append(repo_root / "apps" / "desktop" / "node_modules" / pkg_name / "package.json")
+    candidates.append(repo_root / "node_modules" / pkg_name / "package.json")
+    pkg_json = next((p for p in candidates if p.is_file()), None)
+    if pkg_json is None:
+        return []
+    data = json.loads(pkg_json.read_text(encoding="utf-8"))
+    if isinstance(lic := data.get("license"), str):
+        return _to_cyclonedx_licenses(_normalize_spdx_expression(lic))
+    if isinstance(lic, dict) and (lic_type := str(lic.get("type") or "")):
+        return _to_cyclonedx_licenses(_normalize_spdx_expression(lic_type))
+    if isinstance(lics := data.get("licenses"), list) and lics:
+        parts = [str(item.get("type") if isinstance(item, dict) else item or "").strip() for item in lics]
+        joined = " OR ".join(p for p in parts if p)
+        return _to_cyclonedx_licenses(_normalize_spdx_expression(joined))
+    return []
+
+
 def _resolve_sbom_timestamp(repo_root: Path) -> str:
-    if (sde := os.environ.get("SOURCE_DATE_EPOCH", "").strip()).isdigit():
+    if (sde := os.environ.get("SOURCE_DATE_EPOCH", "").strip()).isascii() and sde.isdigit():
         return datetime.fromtimestamp(int(sde), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     git = shutil.which("git") or "git"
     proc = subprocess.run(  # noqa: S603
         [git, "-C", str(repo_root), "log", "-1", "--format=%ct"], capture_output=True, text=True, encoding="utf-8", check=False
     )
-    if proc.returncode == 0 and (ts := proc.stdout.strip()).isdigit():
+    if proc.returncode == 0 and (ts := proc.stdout.strip()).isascii() and ts.isdigit():
         return datetime.fromtimestamp(int(ts), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -95,9 +191,6 @@ def _select_win312_sha(pkg: dict[str, Any]) -> str:
 
 
 def _collect_python_components(uv_lock_path: Path) -> list[dict[str, Any]]:
-    def _norm(s: str) -> str:
-        return re.sub(r"[-_.]+", "-", s).lower()
-
     uv = shutil.which("uv") or "uv"
     # ponytail: uv export lacks --python-platform/--python-version; pin --python 3.12 and select win_amd64 hashes below.
     uv_flags = ["--quiet", "--frozen", "--offline", "--no-dev", "--no-hashes", "--no-emit-project", "--python", "3.12"]
@@ -106,7 +199,8 @@ def _collect_python_components(uv_lock_path: Path) -> list[dict[str, Any]]:
     cdx_out = _run([sys.executable, *cdx_args], stdin=uv_out)
     hashes: dict[tuple[str, str], str] = {}
     for p in tomllib.loads(uv_lock_path.read_text(encoding="utf-8")).get("package", []):
-        hashes[(_norm(str(p.get("name", ""))), str(p.get("version", "")))] = _select_win312_sha(p)
+        hashes[(_norm_pkg_name(str(p.get("name", ""))), str(p.get("version", "")))] = _select_win312_sha(p)
+    dist_map = _find_python_dist_map(uv_lock_path)
     out: list[dict[str, Any]] = []
     for r in json.loads(cdx_out).get("components", []):
         n = str(r.get("name", ""))
@@ -114,7 +208,9 @@ def _collect_python_components(uv_lock_path: Path) -> list[dict[str, Any]]:
         c: dict[str, Any] = {"type": str(r.get("type", "library")), "name": n, "version": v, "purl": str(r.get("purl", f"pkg:pypi/{n}@{v}"))}
         if isinstance(lics := r.get("licenses"), list) and lics:
             c["licenses"] = lics
-        if d := hashes.get((_norm(n), v)):
+        elif (dist := dist_map.get(_norm_pkg_name(n))) is not None and (resolved := _resolve_dist_licenses(dist)):
+            c["licenses"] = resolved
+        if d := hashes.get((_norm_pkg_name(n), v)):
             c["hashes"] = [{"alg": "SHA-256", "content": d}]
         out.append(c)
     return out
@@ -163,11 +259,11 @@ def _collect_rust_components(repo_root: Path) -> tuple[list[dict[str, Any]], str
             continue
         comp: dict[str, Any] = {"type": "library", "name": name, "version": ver, "purl": f"pkg:cargo/{name}@{ver}"}
         if lic := p.get("license"):
-            comp["licenses"] = [{"expression": str(lic).replace("/", " OR ")}]
+            comp["licenses"] = _to_cyclonedx_licenses(_normalize_spdx_expression(str(lic)))
         if sha := lock_hashes.get((name, ver)):
             comp["hashes"] = [{"alg": "SHA-256", "content": sha}]
         rust.append(comp)
-    app_ver = next((str(p["version"]) for p in meta.get("packages", []) if p.get("name") == "fuse-desktop"), "0.1.0")
+    app_ver = next((str(p["version"]) for p in meta.get("packages", []) if p.get("name") == "fuse-desktop"), "0.2.0")
     return rust, app_ver
 
 
@@ -199,14 +295,24 @@ def _collect_frontend_components(repo_root: Path) -> list[dict[str, Any]]:
             if not isinstance(deps := cur.get(key), dict):
                 continue
             for n, info in deps.items():
-                if isinstance(info, dict) and (v := str(info.get("version", ""))):
-                    comp: dict[str, Any] = {"type": "library", "name": n, "version": v, "purl": f"pkg:npm/{n.replace('@', '%40')}@{v}"}
-                    if sha512 := lock_hashes.get(f"{n}@{v}"):
-                        comp["hashes"] = [{"alg": "SHA-512", "content": sha512}]
-                    fe.append(comp)
-                    fe_stack.append(info)
+                if not isinstance(info, dict) or not (v := str(info.get("version", ""))):
+                    continue
+                comp: dict[str, Any] = {"type": "library", "name": n, "version": v, "purl": f"pkg:npm/{n.replace('@', '%40')}@{v}"}
+                pkg_dir = Path(str(info["path"])) if info.get("path") else None
+                if lics := _resolve_npm_package_license(pkg_dir, repo_root, n):
+                    comp["licenses"] = lics
+                if sha512 := lock_hashes.get(f"{n}@{v}"):
+                    comp["hashes"] = [{"alg": "SHA-512", "content": sha512}]
+                fe.append(comp)
+                fe_stack.append(info)
     fe.sort(key=lambda c: (str(c["name"]), str(c["version"])))
     return fe
+
+
+def _resolve_pinned_license(resource_key: str) -> list[dict[str, Any]]:
+    if expr := _PINNED_RESOURCE_LICENSES.get(resource_key):
+        return _to_cyclonedx_licenses(_normalize_spdx_expression(expr))
+    return []
 
 
 def _collect_pinned(pins_toml: Path, *, unpinned_python: bool = False) -> list[dict[str, Any]]:
@@ -222,33 +328,53 @@ def _collect_pinned(pins_toml: Path, *, unpinned_python: bool = False) -> list[d
     schema_v = str(pins.get("schema_version", "1.0.0"))
     for sec, ctype in (("duckdb_extensions", "library"), ("labelling_tool", "file"), ("datasets", "data"), ("libraries", "data")):
         ver = ext_v if sec == "duckdb_extensions" else schema_v
-        out.extend({"type": ctype, "name": k, "version": ver, "hashes": [{"alg": "SHA-256", "content": v}]} for k, v in (pins.get(sec) or {}).items() if k.startswith("resources/") and isinstance(v, str) and len(v) == 64)
+        for k, v in (pins.get(sec) or {}).items():
+            if not (k.startswith("resources/") and isinstance(v, str) and len(v) == 64):
+                continue
+            comp: dict[str, Any] = {"type": ctype, "name": k, "version": ver, "hashes": [{"alg": "SHA-256", "content": v}]}
+            if lics := _resolve_pinned_license(k):
+                comp["licenses"] = lics
+            out.append(comp)
     return out
 
 
-def _extract_license_expr(entry: dict[str, Any]) -> str:
+def _assert_allowed_spdx(expr: str, comp_name: str) -> None:
+    try:
+        parsed = _SPDX.parse(expr.replace("/", " OR "), validate=True, strict=True)
+    except (license_expression.ExpressionError, AttributeError) as exc:
+        raise ValueError(f"Invalid SPDX license expression on {comp_name} ({expr})") from exc
+    if parsed is None:
+        raise ValueError(f"Empty SPDX license expression on component {comp_name}")
+    unknown = [s.key for s in parsed.symbols if s.key not in ALLOWED_SPDX_LICENSES]
+    if unknown:
+        raise ValueError(f"Disallowed SPDX license token(s) {unknown} on {comp_name} ({expr})")
+
+
+def _validate_license_entry(entry: dict[str, Any], comp_name: str) -> None:
     if expr := entry.get("expression"):
-        return str(expr)
-    if isinstance(lic := entry.get("license"), dict):
-        return str(lic.get("id") or lic.get("name") or "")
-    return ""
+        _assert_allowed_spdx(str(expr), comp_name)
+        return
+    if not isinstance(lic := entry.get("license"), dict):
+        raise ValueError(f"Invalid license entry on component {comp_name}")
+    if lic_id := lic.get("id"):
+        _assert_allowed_spdx(str(lic_id), comp_name)
+        return
+    raise ValueError(f"Disallowed non-SPDX license.name on component {comp_name}")
 
 
 def _validate_sbom_and_licenses(sbom: dict[str, Any]) -> None:
     validator = JsonStrictValidator(SchemaVersion.V1_6)
     if err := validator.validate_str(json.dumps(sbom)):
         raise ValueError(f"CycloneDX v1.6 schema validation failed: {err}")
-    spdx = license_expression.get_spdx_licensing()
     for comp in sbom.get("components", []):
-        for entry in comp.get("licenses", []):
-            if not isinstance(entry, dict) or not (raw_expr := _extract_license_expr(entry)):
-                continue
-            parsed = spdx.parse(raw_expr.replace("/", " OR "))
-            if parsed is None:
-                raise ValueError(f"Empty SPDX license expression on component {comp.get('name')}")
-            unknown = [s.key for s in parsed.symbols if s.key not in ALLOWED_SPDX_LICENSES]
-            if unknown:
-                raise ValueError(f"Disallowed SPDX license token(s) {unknown} on {comp.get('name')} ({raw_expr})")
+        comp_name = str(comp.get("name"))
+        licenses = comp.get("licenses")
+        if not isinstance(licenses, list) or not licenses:
+            raise ValueError(f"Missing licenses on component {comp_name}")
+        for entry in licenses:
+            if not isinstance(entry, dict):
+                raise ValueError(f"Invalid license entry on component {comp_name}")
+            _validate_license_entry(entry, comp_name)
 
 
 def build_sbom(repo_root: Path = REPO_ROOT, *, unpinned_python: bool = False) -> dict[str, Any]:

@@ -42,12 +42,12 @@ def _exact(col: str) -> dict[str, Any]:
     return cast("dict[str, Any]", cast("Any", cl.ExactMatch(col).get_comparison("duckdb")).as_dict())
 
 
-def _run_job(st: ProjectStore, jid: str, kind: str, p: dict[str, Any], fn: Callable[[JobContext], None] = tr_mod.run_training_job) -> JobContext:
+def _run_job(st: ProjectStore, jid: str, kind: str, p: dict[str, Any], fn: Callable[[JobContext], None] | None = None) -> JobContext:
     with st.get_sqlite_session() as s:
         s.add(Job(id=jid, kind=kind, status="running", params_json=p))
         s.commit()
     ctx = JobContext(job_id=jid, kind=kind, params=p, store=st, cancel_flag=threading.Event())
-    fn(ctx)
+    (fn or tr_mod.run_training_job)(ctx)
     return ctx
 
 
@@ -740,3 +740,699 @@ def test_retrain_uncalibrated_parent_anchor_empty_pool_none_and_ubigint_hugeint_
     assert hg_type == "UHUGEINT"
     assert hg_val == ("20000000000000000000000000000000000001",)
     del tmp_path
+
+
+def _seed_u_retrain_store(proj_dir: Path, comp: dict[str, Any], s_json: dict[str, Any]) -> ProjectStore:
+    st = ProjectStore(proj_dir)
+    st.initialize_layout("ULearnProj")
+    con = st.get_duckdb_connection()
+    con.execute("CREATE TABLE ur_src (unique_id INT, grp VARCHAR, fn VARCHAR);")
+    rows = [(i, "g", "ada" if i <= 6 else f"name_{i}") for i in range(1, 51)]
+    con.executemany("INSERT INTO ur_src VALUES (?, ?, ?)", rows)
+    st.write_config({**st.read_config(), "sources": [{"name": "ur_src"}], "link_mode": "dedupe_only", "comparisons": [comp], "blocking": ['l."grp" = r."grp"']})
+    with st.get_sqlite_session() as s:
+        s.add_all([ModelVersion(version="v1", kind="em", blocking_hash="h_ur", applied=True, threshold_weight=2.4, settings_json=s_json), LabelSet(id="ls_ur", name="UR", kind="human")])
+        s.commit()
+    return st
+
+
+def test_retrain_u_learning_neff_gate_queue_source_and_multi_round_idempotence(tmp_path: Path) -> None:
+    """Verify run_retrain_round_job gates u-learning below n_eff=20, propagates queue_source, and stays idempotent across rounds."""
+    # Arrange
+    comp = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.85, "u_probability": 0.25},
+            {"sql_condition": "ELSE", "m_probability": 0.15, "u_probability": 0.75},
+        ],
+    }
+    s_json = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.1, "comparisons": [comp], "blocking_rules_to_generate_predictions": ['l."grp" = r."grp"']}
+    r1_lbls = [(1, 2, 1.0, "uncertain"), (2, 3, 1.0, "uncertain"), *[(7, i, 0.0, "random") for i in range(8, 18)]]
+    r2_lbls = [(3, 4, 1.0, "uncertain"), *[(7, i, 0.0, "random") for i in range(18, 38)], *[(4, i, 0.0, "uncertain") for i in range(5, 7)]]
+
+    st_seq = _seed_u_retrain_store(tmp_path / "u_seq", comp, s_json)
+    st_one = _seed_u_retrain_store(tmp_path / "u_one", comp, s_json)
+    try:
+        # Round 1: 10 negative labels (< 20 n_eff gate) -> u stays exactly at baseline [0.25, 0.75]
+        with st_seq.get_sqlite_session() as s:
+            s.add(ReviewRound(id="ur1", label_set_id="ls_ur", model_in_version="v1", status="ready_to_retrain"))
+            s.add_all([Label(id=f"u1_{i}", label_set_id="ls_ur", uid_l=str(a), uid_r=str(b), src_l="ur_src", src_r="ur_src", clerical_match_score=sc, reviewer="r", queue_source=qs) for i, (a, b, sc, qs) in enumerate(r1_lbls)])
+            s.commit()
+        _run_job(st_seq, "j_ur_1", "retrain_round", {"label_set_id": "ls_ur", "round_id": "ur1", "applied": True}, tr_mod.run_retrain_round_job)
+
+        # Round 2: cumulative 32 negative labels (30 random disagreeing + 2 uncertain agreeing) -> passes n_eff >= 20
+        with st_seq.get_sqlite_session() as s:
+            s.add(ReviewRound(id="ur2", label_set_id="ls_ur", model_in_version="v2", status="ready_to_retrain"))
+            s.add_all([Label(id=f"u2_{i}", label_set_id="ls_ur", uid_l=str(a), uid_r=str(b), src_l="ur_src", src_r="ur_src", clerical_match_score=sc, reviewer="r", queue_source=qs) for i, (a, b, sc, qs) in enumerate(r2_lbls)])
+            s.commit()
+        _run_job(st_seq, "j_ur_2", "retrain_round", {"label_set_id": "ls_ur", "round_id": "ur2"}, tr_mod.run_retrain_round_job)
+        # Round 3: re-run without new labels -> zero iterative compounding drift
+        _run_job(st_seq, "j_ur_3", "retrain_round", {"label_set_id": "ls_ur"}, tr_mod.run_retrain_round_job)
+
+        # Single-batch baseline on combined R1 + R2 labels
+        with st_one.get_sqlite_session() as s:
+            s.add_all([Label(id=f"ua_{i}", label_set_id="ls_ur", uid_l=str(a), uid_r=str(b), src_l="ur_src", src_r="ur_src", clerical_match_score=sc, reviewer="r", queue_source=qs) for i, (a, b, sc, qs) in enumerate([*r1_lbls, *r2_lbls])])
+            s.commit()
+        _run_job(st_one, "j_ur_one", "retrain_round", {"label_set_id": "ls_ur"}, tr_mod.run_retrain_round_job)
+
+        with st_seq.get_sqlite_session() as s_seq, st_one.get_sqlite_session() as s_one:
+            v2 = s_seq.get(ModelVersion, "v2")
+            v3 = s_seq.get(ModelVersion, "v3")
+            v4 = s_seq.get(ModelVersion, "v4")
+            v_single = s_one.get(ModelVersion, "v2")
+            assert v2 is not None
+            assert v3 is not None
+            assert v4 is not None
+            assert v_single is not None
+            u_v2 = [float(lv["u_probability"]) for lv in v2.settings_json["comparisons"][0]["comparison_levels"] if not lv.get("is_null_level")]
+            u_v3 = [float(lv["u_probability"]) for lv in v3.settings_json["comparisons"][0]["comparison_levels"] if not lv.get("is_null_level")]
+            u_v4 = [float(lv["u_probability"]) for lv in v4.settings_json["comparisons"][0]["comparison_levels"] if not lv.get("is_null_level")]
+            u_one = [float(lv["u_probability"]) for lv in v_single.settings_json["comparisons"][0]["comparison_levels"] if not lv.get("is_null_level")]
+            m_v3 = [float(lv["m_probability"]) for lv in v3.settings_json["comparisons"][0]["comparison_levels"] if not lv.get("is_null_level")]
+            m_one = [float(lv["m_probability"]) for lv in v_single.settings_json["comparisons"][0]["comparison_levels"] if not lv.get("is_null_level")]
+
+            # Assert
+            assert u_v2 == pytest.approx([0.25, 0.75], abs=1e-12)
+            assert u_v3[0] < 0.25
+            assert sum(u_v3) == pytest.approx(1.0, abs=1e-9)
+            _assert_levels_clamped(v3.settings_json["comparisons"][0]["comparison_levels"])
+            assert u_v3 == pytest.approx(u_one, abs=1e-9)
+            assert u_v4 == pytest.approx(u_v3, abs=1e-12)
+            assert m_v3 == pytest.approx(m_one, abs=1e-9)
+    finally:
+        st_seq.close()
+        st_one.close()
+
+
+def test_retrain_label_colon_orientation_missing_round_and_error_guards(t_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify native colon UIDs, swapped pair orientation, queue_source preservation, and missing-round/comparison guards."""
+    # Arrange
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_col (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_col VALUES ('col:raw:1', 'Ada'), ('col:raw:2', 'Bob'), ('3', 'Cam');")
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "col"}], "comparisons": [], "blocking": []})
+
+    # Act: native colon UID preservation + pair orientation swap + queue_source propagation
+    lbl_rows = [
+        {"unique_id_l": "col:raw:2", "source_dataset_l": "src_col", "unique_id_r": "col:raw:1", "source_dataset_r": "src_col", "clerical_match_score": 0.0, "queue_source": "uncertain"},
+        {"unique_id_l": "col:3", "source_dataset_l": "col", "unique_id_r": "col:raw:1", "source_dataset_r": "col", "clerical_match_score": 1.0, "queue_source": "random"},
+    ]
+    tbl = tr_mod._register_labels_table(con, {"col": "src_col"}, t_store.read_config(), None, "ls_col_or", lbl_rows)
+    try:
+        got = con.execute(f'SELECT unique_id_l, unique_id_r, clerical_match_score, queue_source FROM "{tbl}" ORDER BY clerical_match_score').fetchall()
+    finally:
+        con.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+
+    # Assert
+    assert got == [("col:raw:1", "col:raw:2", 0.0, "uncertain"), ("3", "col:raw:1", 1.0, "random")]
+
+    # Missing label_set_id / missing comparisons / missing round_id / corrupt parquet guards
+    with pytest.raises(ValueError, match="label_set_id is required"):
+        _run_job(t_store, "j_no_lsid", "retrain_round", {}, tr_mod.run_retrain_round_job)
+
+    with t_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_nocmp", name="NoCmp", kind="human"))
+        s.flush()
+        s.add(_lbl("lnc1", "ls_nocmp", "3", "col:raw:1", 1.0, "col"))
+        s.commit()
+    with pytest.raises(ValueError, match="Comparisons are required"):
+        _run_job(t_store, "j_rt_nocmp", "retrain_round", {"label_set_id": "ls_nocmp"}, tr_mod.run_retrain_round_job)
+
+    tr_mod._update_round_on_retrain(con, t_store, None, "nonexistent_round", "v2", 0.0)
+    tr_mod._persist_completed_round(t_store, "nonexistent_round", "v2", 0, 0.0)
+    tr_mod._drop_linker_only(con, None)
+    bad_pq = tmp_path / "corrupt.parquet"
+    bad_pq.write_bytes(b"not-parquet")
+    assert tr_mod._parquet_has_rows(bad_pq) is False
+    assert tr_mod._parquet_has_rows(tmp_path / "missing.parquet") is False
+    with t_store.get_sqlite_session() as s:
+        assert tr_mod._get_model_version(s, None) is None
+
+
+def test_threshold_clamping_rec_selection_and_calibration_anchor_boundaries(t_store: ProjectStore) -> None:
+    """Verify exact boundaries of _clamp_shrunk_threshold, _rec_at_threshold, _select_retrain_threshold_metrics, and _is_calibrated_threshold."""
+    # _clamp_shrunk_threshold: tp>0, f1>0 fallback, tn>0 vs no sep_rows, rounding, and lo>hi
+    recs_sep = [{"truth_threshold": -1.26, "tp": 2.0, "tn": 1.0, "f1": 0.5}, {"truth_threshold": 2.34, "tp": 1.0, "tn": 2.0, "f1": 0.8}]
+    assert tr_mod._clamp_shrunk_threshold(recs_sep, 1.0, 5.0) == pytest.approx(2.3)
+    assert tr_mod._clamp_shrunk_threshold(recs_sep, 1.0, -5.0) == pytest.approx(-1.2)
+    assert tr_mod._clamp_shrunk_threshold(recs_sep, 1.0, 0.5) == pytest.approx(0.5)
+    recs_f1_only = [{"truth_threshold": 1.5, "tp": 0.0, "tn": 0.0, "f1": 0.6}]
+    assert tr_mod._clamp_shrunk_threshold(recs_f1_only, 2.0, 0.0) == pytest.approx(1.5)
+    recs_lo_gt_hi = [{"truth_threshold": 1.24, "tp": 1.0, "tn": 0.0, "f1": 0.5}, {"truth_threshold": 1.26, "tp": 0.0, "tn": 1.0, "f1": 0.0}]
+    assert tr_mod._clamp_shrunk_threshold(recs_lo_gt_hi, 1.26, 1.2) == pytest.approx(1.2)
+
+    # _rec_at_threshold exact tolerance & fallback accuracy
+    r_at = tr_mod._rec_at_threshold([{"truth_threshold": 1.0 - 1e-6, "f1": 0.9}, {"truth_threshold": 2.0, "f1": 0.4}], 1.0)
+    assert r_at["f1"] == pytest.approx(0.9)
+    r_miss = tr_mod._rec_at_threshold([{"truth_threshold": 1.0 - 2e-5, "p": 3.0, "n": 1.0}], 1.0)
+    assert (r_miss["truth_threshold"], r_miss["f1"], r_miss["accuracy"]) == (pytest.approx(1.0), 0.0, pytest.approx(0.25))
+    r_empty = tr_mod._rec_at_threshold([], 1.5)
+    assert (r_empty["truth_threshold"], r_empty["accuracy"]) == (pytest.approx(1.5), 0.0)
+
+    # _select_retrain_threshold_metrics: has_enough boundaries, anchor shrinkage, mcc/phi, baseline_f1
+    recs_m = [
+        {"truth_threshold": -2.0, "tp": 2.0, "tn": 0.0, "fp": 2.0, "fn": 0.0, "p": 2.0, "n": 2.0, "f1": 0.66, "precision": 0.5, "recall": 1.0, "accuracy": 0.5, "phi": 0.2},
+        {"truth_threshold": 0.0, "tp": 2.0, "tn": 2.0, "fp": 0.0, "fn": 0.0, "p": 2.0, "n": 2.0, "f1": 1.0, "precision": 1.0, "recall": 1.0, "accuracy": 1.0, "mcc": 0.91, "phi": 0.5},
+        {"truth_threshold": 2.0, "tp": 1.0, "tn": 2.0, "fp": 0.0, "fn": 1.0, "p": 2.0, "n": 2.0, "f1": 0.66, "precision": 1.0, "recall": 0.5, "accuracy": 0.75, "phi": 0.4},
+    ]
+    _, thr_p1 = tr_mod._select_retrain_threshold_metrics(recs_m, pos_cnt=1, neg_cnt=2, parent_thr=2.0, thr_w=2.0, saved={})
+    _, thr_n1 = tr_mod._select_retrain_threshold_metrics(recs_m, pos_cnt=2, neg_cnt=1, parent_thr=2.0, thr_w=2.0, saved={})
+    assert thr_p1 == pytest.approx(2.0)
+    assert thr_n1 == pytest.approx(2.0)
+    m_shr, thr_shr = tr_mod._select_retrain_threshold_metrics(recs_m, pos_cnt=10, neg_cnt=15, parent_thr=2.0, thr_w=2.0, saved={"baseline_f1": 0.8}, anchor_thr=2.0)
+    assert thr_shr == pytest.approx(1.0)
+    assert m_shr["baseline_f1"] == pytest.approx(0.8)
+    m_full, thr_full = tr_mod._select_retrain_threshold_metrics(recs_m, pos_cnt=30, neg_cnt=30, parent_thr=2.0, thr_w=2.0, saved={"baseline_f1": float("nan")}, anchor_thr=2.0)
+    assert thr_full == pytest.approx(0.0)
+    assert m_full["mcc"] == pytest.approx(0.91)
+    assert "baseline_f1" not in m_full
+    m_no_anc, thr_no_anc = tr_mod._select_retrain_threshold_metrics(recs_m, pos_cnt=2, neg_cnt=2, parent_thr=2.0, thr_w=2.0, saved={})
+    assert thr_no_anc == pytest.approx(0.0)
+    assert m_no_anc["f1"] == pytest.approx(1.0)
+
+    # _is_calibrated_threshold & _resolve_parent_threshold_anchor
+    assert tr_mod._is_calibrated_threshold(None) is False
+    assert tr_mod._is_calibrated_threshold(ModelVersion(version="a", kind="em", threshold_weight=None)) is False
+    assert tr_mod._is_calibrated_threshold(ModelVersion(version="b", kind="em", threshold_weight=2.4, label_count=0, settings_json={})) is False
+    assert tr_mod._is_calibrated_threshold(ModelVersion(version="c", kind="em", threshold_weight=2.4 + 2e-9, label_count=0, settings_json={})) is True
+    assert tr_mod._is_calibrated_threshold(ModelVersion(version="d", kind="labels", threshold_weight=2.4, label_count=0, settings_json={})) is True
+    assert tr_mod._is_calibrated_threshold(ModelVersion(version="e", kind="em", threshold_weight=2.4, label_count=1, settings_json={})) is True
+    assert tr_mod._is_calibrated_threshold(ModelVersion(version="f", kind="em", threshold_weight=2.4, label_count=0, settings_json={"__fuse_threshold_calibrated": True})) is True
+    assert tr_mod._resolve_parent_threshold_anchor(t_store, None) is None
+    with t_store.get_sqlite_session() as s:
+        s.add_all([ModelVersion(version="v1", kind="em", threshold_weight=2.4, label_count=0, settings_json={}), ModelVersion(version="v2", kind="labels", parent_version="v1", threshold_weight=1.1, label_count=4, settings_json={})])
+        s.commit()
+    assert tr_mod._resolve_parent_threshold_anchor(t_store, "v1") is None
+    assert tr_mod._resolve_parent_threshold_anchor(t_store, "v2") == pytest.approx(1.1)
+
+
+def test_retrain_parent_prior_cycle_source_maps_and_stage_helpers(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _resolve_retrain_parent, _resolve_retrain_prior cycle guard, _populate_label_source_maps, _retrain_estimate_m_stage, and _retrain_evaluate_thresholds_stage."""
+    from datetime import UTC, datetime, timedelta
+
+    t0 = datetime.now(UTC)
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                ModelVersion(version="v1", kind="em", applied=True, threshold_weight=1.5, settings_json={"k": 1}, created_at=t0),
+                ModelVersion(version="v2", parent_version="v1", kind="labels", applied=False, threshold_weight=0.8, settings_json={"k": 2}, created_at=t0 + timedelta(seconds=10)),
+                LabelSet(id="ls_pp", name="PP", kind="human"),
+                LabelSet(id="ls_imp_pp", name="ImpPP", kind="imported"),
+                ReviewRound(id="rr_pp", label_set_id="ls_pp", model_in_version="v1", model_out_version="v2", status="completed", started_at=t0, finished_at=t0 + timedelta(seconds=10)),
+                ReviewRound(id="rr_ho_pp", label_set_id="ls_pp", model_in_version="v1", status="in_progress", metrics_delta_json={"kind": "holdout_4band"}),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                Label(id="lp1", label_set_id="ls_pp", uid_l="1", src_l="s", uid_r="2", src_r="s", clerical_match_score=1.0, reviewer="h", queue_source="random"),
+                Label(id="li1", label_set_id="ls_imp_pp", uid_l="1", src_l="s", uid_r="2", src_r="s", clerical_match_score=0.0, reviewer="i", queue_source="imported"),
+                Label(id="li2", label_set_id="ls_imp_pp", uid_l="3", src_l="s", uid_r="4", src_r="s", clerical_match_score=0.0, reviewer="i", queue_source="imported"),
+            ]
+        )
+        s.commit()
+
+        assert tr_mod._resolve_retrain_parent(s, "ls_pp", None) is not None
+        assert tr_mod._resolve_retrain_parent(s, "ls_pp", None).version == "v2"  # type: ignore[union-attr]
+        assert tr_mod._resolve_retrain_parent(s, "ls_pp", "rr_pp").version == "v1"  # type: ignore[union-attr]
+        with pytest.raises(FuseProblemError) as e_ho:
+            tr_mod._resolve_retrain_parent(s, "ls_pp", "rr_ho_pp")
+        assert e_ho.value.code == "HOLDOUT_RETRAIN_FORBIDDEN"
+        rows = tr_mod._query_retrain_label_rows(s, "ls_pp")
+        assert [(r["unique_id_l"], r["clerical_match_score"], r["queue_source"]) for r in rows] == [("1", 1.0, "random"), ("3", 0.0, "imported")]
+
+    # _resolve_retrain_prior walks labels chain to EM root and guards cycles
+    pr_s, pr_t = tr_mod._resolve_retrain_prior(t_store, "v2")
+    assert pr_s == {"k": 1}
+    assert pr_t == pytest.approx(1.5)
+    with t_store.get_sqlite_session() as s:
+        s.execute(text("PRAGMA foreign_keys = OFF"))
+        s.add_all([ModelVersion(version="vc1", parent_version="vc2", kind="labels", settings_json={"c": 1}), ModelVersion(version="vc2", parent_version="vc1", kind="labels", settings_json={"c": 2})])
+        s.add(Job(id="j_stg_dir", kind="retrain_round", status="running", params_json={}))
+        s.commit()
+        s.execute(text("PRAGMA foreign_keys = ON"))
+    c_s, c_t = tr_mod._resolve_retrain_prior(t_store, "vc1")
+    m_s, m_t = tr_mod._resolve_retrain_prior(t_store, "v_missing")
+    assert (c_s, m_s) == (None, None)
+    assert c_t == pytest.approx(2.4)
+    assert m_t == pytest.approx(2.4)
+
+    # _populate_label_source_maps alias mapping
+    sm, sm_lo = tr_mod._populate_label_source_maps({"crm": "norm_crm", "erp": "src_erp"}, {"sources": ["skip", {"name": "crm", "alias": "CustCRM", "table": "src_crm"}]})
+    assert sm["CustCRM"] == "crm"
+    assert sm_lo["custcrm"] == "crm"
+    assert sm_lo["src_custcrm"] == "crm"
+
+    # _retrain_estimate_m_stage & _retrain_evaluate_thresholds_stage direct branches
+    calls: list[str] = []
+    monkeypatch.setattr(tr_mod, "estimate_u_from_pairwise_labels", lambda *_a, **_kw: calls.append("u"))
+    monkeypatch.setattr(tr_mod, "estimate_m_from_pairwise_labels", lambda *_a, **_kw: calls.append("m"))
+    monkeypatch.setattr(splink_training, "evaluate_thresholds_from_labels", lambda *_a, **_kw: [{"truth_threshold": 1.5, "f1": 0.77}])
+    lnk_fake = SimpleNamespace(_settings_obj=SimpleNamespace(as_dict=lambda: {"link_type": "dedupe_only"}))
+    ctx = JobContext("j_stg_dir", "retrain_round", {}, t_store, threading.Event())
+    saved: dict[str, Any] = {}
+    ckpt = tmp_path / "stg.json"
+    tr_mod._retrain_estimate_m_stage(ctx, lnk_fake, "lbls", 5, True, "v1", 1.24, saved, ckpt, has_neg=True, baseline_fn=None)
+    assert calls == ["m", "u"]
+    assert saved["baseline_f1"] == pytest.approx(0.77)
+    assert saved["threshold_weight"] == pytest.approx(1.2)
+    monkeypatch.setattr(splink_training, "evaluate_thresholds_from_labels", lambda *_a, **_kw: [])
+    m_empty, tw_empty = tr_mod._retrain_evaluate_thresholds_stage(ctx, lnk_fake, "lbls", 5, 2, 3, 1.2, saved, ckpt)
+    assert tw_empty == pytest.approx(1.2)
+    assert m_empty["f1"] == 0.0
+
+
+def test_retrain_threshold_and_clamp_exact() -> None:
+    """Verify exact boundaries of _rec_at_threshold, _select_retrain_threshold_metrics, and _clamp_shrunk_threshold."""
+    fb0 = tr_mod._rec_at_threshold([{"truth_threshold": -5.0, "p": 2.0, "n": 0.0}], 1.0)
+    assert fb0 == {"truth_threshold": 1.0, "f1": 0.0, "precision": 0.0, "recall": 0.0, "f0_5": 0.0, "f2": 0.0, "phi": 0.0, "accuracy": 0.0}
+    assert tr_mod._rec_at_threshold([{"truth_threshold": -5.0, "p": 0.0, "n": 2.0}], 1.0)["accuracy"] == pytest.approx(1.0)
+
+    zero_f1: list[dict[str, Any]] = [{"truth_threshold": -1.0, "f1": 0.0, "accuracy": 0.5, "p": 1.0, "n": 1.0}, {"truth_threshold": None, "f1": 0.0}]
+    mz, tz = tr_mod._select_retrain_threshold_metrics(zero_f1, pos_cnt=5, neg_cnt=5, parent_thr=2.0, thr_w=2.0, saved={})
+    assert tz == pytest.approx(2.0)
+    assert all(mz[k] == 0.0 for k in ("f1", "precision", "recall", "f0_5", "f2", "mcc", "pr_auc"))
+    tie_recs: list[dict[str, Any]] = [
+        {"truth_threshold": 0.0, "tp": 2.0, "tn": 1.0, "f1": 0.8, "accuracy": 0.7, "phi": 0.3},
+        {"truth_threshold": 1.0, "tp": 2.0, "tn": 2.0, "f1": 0.8, "accuracy": 0.9, "phi": 0.6},
+        {"truth_threshold": 1.24, "tp": 2.0, "tn": 2.0, "f1": 0.9, "accuracy": 0.9, "phi": 0.7},
+        {"truth_threshold": 2.0, "tp": 1.0, "tn": 2.0, "f1": 0.7, "accuracy": 0.7, "phi": 0.4},
+    ]
+    m_tie, t_tie = tr_mod._select_retrain_threshold_metrics(tie_recs, pos_cnt=5, neg_cnt=5, parent_thr=2.0, thr_w=2.0, saved={}, anchor_thr=2.0)
+    assert t_tie == pytest.approx(1.8)
+    assert m_tie["mcc"] == pytest.approx(0.4)
+    _, t_raw = tr_mod._select_retrain_threshold_metrics(tie_recs, pos_cnt=5, neg_cnt=5, parent_thr=2.0, thr_w=2.0, saved={}, anchor_thr=None)
+    assert t_raw == pytest.approx(1.2)
+
+    assert tr_mod._clamp_shrunk_threshold([{"truth_threshold": 0.5, "tp": 0.0, "tn": 0.0, "f1": 0.0}], 1.44, 0.5) == pytest.approx(1.4)
+    assert tr_mod._clamp_shrunk_threshold([{"truth_threshold": 1.0, "tp": 1.0, "tn": 1.0, "f1": 0.5}], 1.0, 2.0) == pytest.approx(1.0)
+
+
+def test_retrain_parent_baseline_counts_and_link_type_exact(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify exact boundaries of _compute_parent_baseline_f1, _count_registered_labels, _resolve_retrain_link_type, _finish_job, and _load_retrain_state."""
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_bf (unique_id INT, fn VARCHAR); INSERT INTO src_bf VALUES (1,'Ada'),(2,'Ada'),(3,'Bob');")
+    con.execute("CREATE TABLE lbl_bf (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); INSERT INTO lbl_bf VALUES (1,2,1.0),(1,3,0.0),(2,3,0.5);")
+    assert tr_mod._count_registered_labels(con, "lbl_bf", "ls_bf") == (1, 1, 3)
+    con.execute("CREATE TABLE lbl_bf_empty (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); INSERT INTO lbl_bf_empty VALUES (1,2,0.5);")
+    with pytest.raises(FuseProblemError) as e_cnt:
+        tr_mod._count_registered_labels(con, "lbl_bf_empty", "ls_bf")
+    assert e_cnt.value.code == "EMPTY_LABEL_SET"
+
+    eval_kw: list[dict[str, Any]] = []
+
+    def _spy_eval(_lnk: Any, **kw: Any) -> list[dict[str, Any]]:
+        eval_kw.append(kw)
+        return [{"truth_threshold": 0.5, "f1": 0.88}]
+
+    monkeypatch.setattr(splink_training, "evaluate_thresholds_from_labels", _spy_eval)
+    s1 = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "comparisons": [_exact("fn")]}
+    s2 = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.2, "comparisons": [_exact("fn")]}
+    assert tr_mod._compute_parent_baseline_f1(con, t_store, {"bf": "src_bf"}, {}, {"bf": "src_bf"}, {}, SimpleNamespace(), "lbl_bf", s1, s1, 0.0) == pytest.approx(0.88)
+    assert eval_kw[-1]["match_weight_round_to_nearest"] == pytest.approx(0.1)
+    assert tr_mod._compute_parent_baseline_f1(con, t_store, {"bf": "src_bf"}, {}, {"bf": "src_bf"}, {}, SimpleNamespace(), "lbl_bf", s2, s1, 0.0) == pytest.approx(0.88)
+    monkeypatch.setattr(splink_training, "evaluate_thresholds_from_labels", lambda *_a, **_kw: [])
+    assert tr_mod._compute_parent_baseline_f1(con, t_store, {"bf": "src_bf"}, {}, {"bf": "src_bf"}, {}, SimpleNamespace(), "lbl_bf", s1, s1, 0.0) is None
+    assert tr_mod._compute_parent_baseline_f1(con, t_store, {"bf": "src_bf"}, {}, {"bf": "src_bf"}, {}, SimpleNamespace(), "lbl_bf", s2, s1, 0.0) is None
+
+    assert tr_mod._resolve_retrain_link_type({"link_mode": "link_only"}, {"a": "t1", "b": "t2"}, "dedupe_only") == "link_only"
+    assert tr_mod._resolve_retrain_link_type({"link_mode": "link_only"}, {"a": "t1", "b": "t2"}, "link_and_dedupe") == "link_and_dedupe"
+    assert tr_mod._resolve_retrain_link_type({"link_mode": "link_only"}, {"a": "t1"}, None) == "dedupe_only"
+    baks: list[int] = []
+    monkeypatch.setattr(t_store, "backup_sqlite", lambda: baks.append(1))
+    ctx_fj = JobContext("j_fj", "retrain_round", {}, t_store, threading.Event())
+    tr_mod._finish_job(ctx_fj, t_store, backup=False, applied=False)
+    assert baks == []
+    tr_mod._finish_job(ctx_fj, t_store, backup=True, applied=False)
+    assert baks == [1]
+    with t_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_ho_st", name="HOSt", kind="holdout"))
+        s.commit()
+    with pytest.raises(FuseProblemError) as e_hos:
+        tr_mod._load_retrain_state(t_store, "ls_ho_st")
+    assert e_hos.value.code == "HOLDOUT_RETRAIN_FORBIDDEN"
+
+
+def test_p4_retrain_parent_prior_quarantine_and_calibrated(t_store: ProjectStore) -> None:
+    """Kill boundary mutants in _latest_round_out_model, _resolve_retrain_parent, _resolve_retrain_prior, _is_calibrated_threshold, _load_retrain_state, and _check_training_quarantine."""
+    from datetime import UTC, datetime, timedelta
+
+    from fused_engine.storage.models import ReviewRound
+
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                ModelVersion(version="v1", kind="u", applied=False, threshold_weight=1.1, created_at=t0, settings_json={"src": "u"}),
+                ModelVersion(version="v2", kind="labels", parent_version="v1", applied=False, threshold_weight=2.4, created_at=t0 + timedelta(seconds=1), settings_json={"src": "l1"}),
+                ModelVersion(version="v3", kind="labels", parent_version="v2", applied=False, threshold_weight=2.4, created_at=t0 + timedelta(seconds=1), settings_json={"src": "l2"}),
+                ModelVersion(version="v4", kind="em", applied=False, threshold_weight=2.4, label_count=0, created_at=t0 + timedelta(seconds=2), settings_json={"src": "em"}),
+                ModelVersion(version="v5", kind="em", applied=False, threshold_weight=2.4, label_count=2, created_at=t0 + timedelta(seconds=1), settings_json={"src": "em2"}),
+                LabelSet(id="ls_a", name="A", kind="human"),
+                LabelSet(id="ls_b", name="B", kind="human"),
+                LabelSet(id="ls_z", name="Z", kind="human"),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(id="r_a_ok", label_set_id="ls_a", model_in_version="v1", model_out_version="v3", status="completed", started_at=t0, finished_at=t0 + timedelta(seconds=1)),
+                ReviewRound(id="r_a_ab", label_set_id="ls_a", model_in_version="v1", model_out_version="v4", status="aborted", started_at=t0, finished_at=t0 + timedelta(seconds=5)),
+                ReviewRound(id="r_b_ok", label_set_id="ls_b", model_in_version="v1", model_out_version="v5", status="completed", started_at=t0, finished_at=t0 + timedelta(seconds=6)),
+                ReviewRound(id="r_ho_4b", label_set_id="ls_a", model_in_version="v1", status="completed", metrics_delta_json={"kind": "holdout_4band"}),
+                ReviewRound(id="r_act", label_set_id="ls_a", model_in_version="v1", status="completed", metrics_delta_json={"kind": "active"}),
+                Label(id="lb_other", label_set_id="ls_b", uid_l="1", src_l="default", uid_r="2", src_r="default", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+            ]
+        )
+        s.commit()
+
+    with t_store.get_sqlite_session() as s:
+        m_la = tr_mod._latest_round_out_model(s, "ls_a")
+        assert m_la is not None
+        assert m_la.version == "v3"
+        m_p1 = tr_mod._resolve_retrain_parent(s, "ls_a", None)
+        assert m_p1 is not None
+        assert m_p1.version == "v4"
+        mv_v4 = s.get(ModelVersion, "v4")
+        assert mv_v4 is not None
+        mv_v4.created_at = t0 + timedelta(seconds=1)
+        s.commit()
+        m_p2 = tr_mod._resolve_retrain_parent(s, "ls_a", None)
+        assert m_p2 is not None
+        assert m_p2.version == "v5"
+        mv_v2 = s.get(ModelVersion, "v2")
+        assert mv_v2 is not None
+        mv_v2.applied = True
+        s.commit()
+        m_p3 = tr_mod._resolve_retrain_parent(s, "ls_a", None)
+        assert m_p3 is not None
+        assert m_p3.version == "v3"
+        with pytest.raises(FuseProblemError) as e_rp:
+            tr_mod._resolve_retrain_parent(s, "ls_a", "r_ho_4b")
+        assert e_rp.value.code == "HOLDOUT_RETRAIN_FORBIDDEN"
+        tr_mod._check_training_quarantine(s, "ls_a", "r_act")
+        with pytest.raises(FuseProblemError) as e_q:
+            tr_mod._check_training_quarantine(s, "ls_a", "r_ho_4b")
+        assert e_q.value.code == "HOLDOUT_RETRAIN_FORBIDDEN"
+        assert (
+            tr_mod._is_calibrated_threshold(s.get(ModelVersion, "v4")),
+            tr_mod._is_calibrated_threshold(s.get(ModelVersion, "v5")),
+            tr_mod._is_calibrated_threshold(s.get(ModelVersion, "v1")),
+            tr_mod._is_calibrated_threshold(s.get(ModelVersion, "v2")),
+        ) == (False, True, True, True)
+
+    ps, pt = tr_mod._resolve_retrain_prior(t_store, "v3")
+    assert ps == {"src": "u"}
+    assert pt == pytest.approx(1.1)
+    ps0, pt0 = tr_mod._resolve_retrain_prior(t_store, None)
+    assert ps0 is None
+    assert pt0 == pytest.approx(2.4)
+
+
+def test_p4_load_retrain_state_empty_short_circuits_query(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill _load_retrain_state count-query comparison mutants by ensuring empty label sets skip _query_retrain_label_rows."""
+    with t_store.get_sqlite_session() as s:
+        s.add_all([LabelSet(id="ls_a", name="A", kind="human"), LabelSet(id="ls_b", name="B", kind="human"), LabelSet(id="ls_z", name="Z", kind="human")])
+        s.flush()
+        s.add(Label(id="lb_mid", label_set_id="ls_b", uid_l="1", src_l="default", uid_r="2", src_r="default", clerical_match_score=1.0, reviewer="r", queue_source="al"))
+        s.commit()
+    q_calls: list[str] = []
+
+    def _spy_q(_s: Any, lsid: str) -> list[dict[str, Any]]:
+        q_calls.append(lsid)
+        return []
+
+    monkeypatch.setattr(tr_mod, "_query_retrain_label_rows", _spy_q)
+    for empty_id in ("ls_a", "ls_z"):
+        with pytest.raises(FuseProblemError) as e_lsz:
+            tr_mod._load_retrain_state(t_store, empty_id)
+        assert e_lsz.value.code == "EMPTY_LABEL_SET"
+    assert q_calls == []
+
+
+def test_p4_retrain_metrics_clamp_and_baseline_exact(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill boundary mutants in _rec_at_threshold, _clamp_shrunk_threshold, _compute_parent_baseline_f1, _count_registered_labels, and _retrain_evaluate_thresholds_stage."""
+    assert tr_mod._rec_at_threshold([], 1.0)["accuracy"] == pytest.approx(0.0)
+    assert tr_mod._rec_at_threshold([{"truth_threshold": -5.0, "p": 3.0, "n": 1.0}], 1.0)["accuracy"] == pytest.approx(0.25)
+    assert tr_mod._rec_at_threshold([{"truth_threshold": -5.0, "n": 2.0}, {"truth_threshold": -4.0, "p": 10.0, "n": 0.0}], 1.0)["accuracy"] == pytest.approx(1.0)
+    assert tr_mod._rec_at_threshold([{"truth_threshold": -5.0, "p": 2.0}, {"truth_threshold": -4.0, "p": 0.0, "n": 10.0}], 1.0)["accuracy"] == pytest.approx(0.0)
+    assert tr_mod._clamp_shrunk_threshold([{"truth_threshold": 3.0, "tp": 0.0, "f1": 0.5}, {"truth_threshold": 5.0, "tp": 0.0, "f1": -0.5}, {"truth_threshold": 6.0, "tp": 0.0}], 1.0, 4.0) == pytest.approx(3.0)
+    assert tr_mod._clamp_shrunk_threshold([{"truth_threshold": 6.0}, {"truth_threshold": 2.0, "tp": 1.0, "tn": 1.0, "f1": 0.0}, {"truth_threshold": 4.0, "tp": 0.0, "f1": 0.5}], 1.0, 3.0) == pytest.approx(2.0)
+    assert tr_mod._clamp_shrunk_threshold([{"truth_threshold": -1.0, "tp": 1.0, "tn": -1.0}, {"truth_threshold": 0.0, "tp": 1.0, "tn": 0.0}, {"truth_threshold": 1.0, "tp": 1.0, "tn": 1.0}], 2.0, 0.2) == pytest.approx(1.0)
+    assert tr_mod._clamp_shrunk_threshold([{"truth_threshold": 1.0, "tp": 1.0, "tn": 1.0}], 1.44, 0.5) == pytest.approx(1.0)
+    _, t_m1 = tr_mod._select_retrain_threshold_metrics([{"truth_threshold": 0.5}, {"truth_threshold": 1.5, "tp": 1.0, "tn": 1.0, "f1": 0.2, "accuracy": 0.2}], 5, 5, 0.0, 0.0, {}, anchor_thr=None)
+    assert t_m1 == pytest.approx(1.5)
+    _, t_m2 = tr_mod._select_retrain_threshold_metrics([{"truth_threshold": 0.5, "tp": 1.0, "tn": 1.0, "f1": 0.2}, {"truth_threshold": 1.5, "tp": 1.0, "tn": 1.0, "f1": 0.2, "accuracy": 0.1}], 5, 5, 0.0, 0.0, {}, anchor_thr=None)
+    assert t_m2 == pytest.approx(1.5)
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_p4r (unique_id INT, fn VARCHAR); INSERT INTO src_p4r VALUES (1,'Ada'),(2,'Ada'),(3,'Bob'),(4,'Cam');")
+    con.execute("CREATE TABLE lbl_p4r (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); INSERT INTO lbl_p4r VALUES (1,2,1.0),(1,3,0.0),(2,3,2.0),(3,4,-1.0);")
+    assert tr_mod._count_registered_labels(con, "lbl_p4r", "ls_p4") == (1, 1, 4)
+    none_con = SimpleNamespace(execute=lambda _sql: SimpleNamespace(fetchone=lambda: None))
+    with pytest.raises(FuseProblemError) as e_none:
+        tr_mod._count_registered_labels(none_con, "lbl_p4r", "ls_p4")
+    assert e_none.value.code == "EMPTY_LABEL_SET"
+
+    lnk_seen: list[Any] = []
+
+    def _spy_eval(lnk: Any, **_kw: Any) -> list[dict[str, Any]]:
+        lnk_seen.append(lnk)
+        return [{"truth_threshold": 0.5, "f1": 0.75}]
+
+    monkeypatch.setattr(splink_training, "evaluate_thresholds_from_labels", _spy_eval)
+    sentinel_lnk = SimpleNamespace()
+    s1 = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "comparisons": [_exact("fn")]}
+    s2 = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.2, "comparisons": [_exact("fn")]}
+    tr_mod._compute_parent_baseline_f1(con, t_store, {"p4r": "src_p4r"}, {}, {"p4r": "src_p4r"}, {}, sentinel_lnk, "lbl_p4r", None, s1, 0.0)
+    assert lnk_seen[-1] is sentinel_lnk
+    tr_mod._compute_parent_baseline_f1(con, t_store, {"p4r": "src_p4r"}, {}, {"p4r": "src_p4r"}, {}, sentinel_lnk, "lbl_p4r", s1, s1, 0.0)
+    assert lnk_seen[-1] is sentinel_lnk
+    tr_mod._compute_parent_baseline_f1(con, t_store, {"p4r": "src_p4r"}, {}, {"p4r": "src_p4r"}, {}, sentinel_lnk, "lbl_p4r", s2, s1, 0.0)
+    assert lnk_seen[-1] is not sentinel_lnk
+
+    monkeypatch.setattr(tr_mod, "_begin", lambda *_a: False)
+    m_sk, t_sk = tr_mod._retrain_evaluate_thresholds_stage(JobContext("j_sk", "retrain_round", {}, t_store, threading.Event()), sentinel_lnk, "lbl_p4r", 2, 1, 1, 1.44, {}, tmp_path / "sk.json")
+    assert m_sk == {"f1": 0.0, "precision": 0.0, "recall": 0.0}
+    assert t_sk == pytest.approx(1.4)
+
+
+def test_p4_retrain_round_pos_only_neg_only_and_progress(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill boundary mutants in run_retrain_round_job pos_cnt>0, neg_cnt>0, and progress checkpoints."""
+    from fused_engine.storage.models import ReviewRound
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_p4r (unique_id INT, fn VARCHAR); INSERT INTO src_p4r VALUES (1,'Ada'),(2,'Ada'),(3,'Bob'),(4,'Cam');")
+    s1 = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "comparisons": [_exact("fn")]}
+
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "p4r"}], "link_mode": "dedupe_only", "blocking": ["l.fn = r.fn"], "comparisons": [_exact("fn")]})
+    with t_store.get_sqlite_session() as s:
+        s.add_all([ModelVersion(version="v1", kind="em", blocking_hash="bh1", applied=True, threshold_weight=1.0, settings_json=s1), LabelSet(id="ls_pos", name="P", kind="human"), LabelSet(id="ls_neg", name="N", kind="human")])
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(id="rr_p4", label_set_id="ls_pos", model_in_version="v1", status="in_progress"),
+                Label(id="lp1", label_set_id="ls_pos", uid_l="1", src_l="p4r", uid_r="2", src_r="p4r", clerical_match_score=1.0, reviewer="r", queue_source="random"),
+                Label(id="ln1", label_set_id="ls_neg", uid_l="1", src_l="p4r", uid_r="3", src_r="p4r", clerical_match_score=0.0, reviewer="r", queue_source="random"),
+                Job(id="j_rp", kind="retrain_round", status="running", params_json={"label_set_id": "ls_pos", "round_id": "rr_p4"}),
+                Job(id="j_rn", kind="retrain_round", status="running", params_json={"label_set_id": "ls_neg"}),
+            ]
+        )
+        s.commit()
+
+    stage_calls: list[str] = []
+    prog: list[tuple[int, int]] = []
+    monkeypatch.setattr(tr_mod, "estimate_u_from_pairwise_labels", lambda *_a, **_kw: stage_calls.append("u"))
+    monkeypatch.setattr(tr_mod, "estimate_m_from_pairwise_labels", lambda *_a, **_kw: stage_calls.append("m"))
+    ctx_p = JobContext("j_rp", "retrain_round", {"label_set_id": "ls_pos", "round_id": "rr_p4"}, t_store, threading.Event())
+    monkeypatch.setattr(ctx_p, "report_progress", lambda a, b: prog.append((int(a), int(b))))
+    tr_mod.run_retrain_round_job(ctx_p)
+    assert stage_calls == ["m"]
+    assert prog == [(10, 100), (60, 100), (85, 100), (95, 100), (98, 100), (100, 100)]
+    stage_calls.clear()
+    tr_mod.run_retrain_round_job(JobContext("j_rn", "retrain_round", {"label_set_id": "ls_neg"}, t_store, threading.Event()))
+    assert stage_calls == ["u"]
+
+
+def test_p6_retrain_ver_rounds_labels_maps_and_uid_types_exact(t_store: ProjectStore) -> None:
+    """Kill final surviving mutants in _ver_num, _latest_round_out_model, _resolve_retrain_parent, _query_retrain_label_rows, _populate_label_source_maps, _query_native_colon_uids, _normalize_label_side, _is_calibrated_threshold, and _register_labels_table."""
+    from datetime import UTC, datetime, timedelta
+
+    assert tr_mod._ver_num("no_digits") == 0
+    assert tr_mod._resolve_retrain_link_type({"link_mode": "link_only"}, {"a": "t1", "b": "t2", "c": "t3"}, "dedupe_only") == "link_only"
+    assert tr_mod._resolve_retrain_link_type({"link_mode": "link_only"}, {"a": "t1"}, "dedupe_only") == "dedupe_only"
+    assert tr_mod._populate_label_source_maps({}, {}) == ({}, {})
+    sm2, _ = tr_mod._populate_label_source_maps({"a": "t1", "b": "t2"}, {})
+    assert "default" not in sm2
+    assert tr_mod._normalize_label_side("1", "  srcA  ", {"srcA": "s1"}, {}, {}, {}) == ("1", "s1")
+    assert tr_mod._normalize_label_side("1", None, {}, {}, {}, {}) == ("1", "default")
+
+    t0 = datetime(2026, 2, 1, tzinfo=UTC)
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                ModelVersion(version="v1", kind="u", applied=True, threshold_weight=2.4, label_count=0, created_at=t0, settings_json={}),
+                ModelVersion(version="v2", kind="em", applied=False, threshold_weight=2.4, label_count=-1, created_at=t0, settings_json={}),
+                ModelVersion(version="v3", kind="labels", applied=False, threshold_weight=1.0, label_count=1, created_at=t0, settings_json={}),
+                LabelSet(id="ls_a", name="A", kind="human"),
+                LabelSet(id="ls_b", name="B", kind="human"),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(id="rr_a_new", label_set_id="ls_a", model_in_version="v1", model_out_version="v3", status="completed", started_at=t0, finished_at=t0 + timedelta(seconds=9)),
+                ReviewRound(id="rr_b_low", label_set_id="ls_b", model_in_version="v1", model_out_version="v2", status="a_early", started_at=t0, finished_at=t0 + timedelta(seconds=1)),
+                ReviewRound(id="rr_b_hi", label_set_id="ls_b", model_in_version="v1", status="completed", metrics_delta_json={"kind": "zzz"}),
+                ReviewRound(id="rr_b_lo", label_set_id="ls_b", model_in_version="v1", status="completed", metrics_delta_json={"kind": "active"}),
+                Label(id="ql1", label_set_id="ls_a", uid_l="u1", src_l="srcA", uid_r="u2", src_r="srcB", clerical_match_score=1.0, reviewer="r", queue_source="random"),
+                Label(id="ql2", label_set_id="ls_a", uid_l="u3", src_l="", uid_r="u4", src_r="", clerical_match_score=0.0, reviewer="r", queue_source="random"),
+            ]
+        )
+        s.commit()
+
+    with t_store.get_sqlite_session() as s:
+        assert tr_mod._is_calibrated_threshold(s.get(ModelVersion, "v1")) is False
+        assert tr_mod._is_calibrated_threshold(s.get(ModelVersion, "v2")) is False
+        m_lb = tr_mod._latest_round_out_model(s, "ls_b")
+        assert m_lb is not None
+        assert m_lb.version == "v2"
+        assert tr_mod._resolve_retrain_parent(s, "ls_b", "rr_b_hi") is not None
+        assert tr_mod._resolve_retrain_parent(s, "ls_b", "rr_b_lo") is not None
+        qrows = tr_mod._query_retrain_label_rows(s, "ls_a")
+        assert [(r["source_dataset_l"], r["source_dataset_r"]) for r in qrows] == [("default", "default"), ("srcA", "srcB")]
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE t_col (unique_id VARCHAR, other VARCHAR); INSERT INTO t_col VALUES (NULL, 'x:y'), ('a:b', NULL);")
+    assert tr_mod._query_native_colon_uids(con, "t_col", "unique_id", ["x:y", "a:b"]) == {"a:b"}
+    con.execute("CREATE TABLE t_int (unique_id INT, fn VARCHAR); INSERT INTO t_int VALUES (1, 'A');")
+    con.execute("CREATE TABLE t_nouid (fn VARCHAR); INSERT INTO t_nouid VALUES ('B');")
+    lbl_t = tr_mod._register_labels_table(
+        con, {"a": "t_int", "b": "t_nouid"}, {}, {"unique_id_column_name": "unique_id"}, "ls_mix", [{"unique_id_l": "1", "source_dataset_l": "a", "unique_id_r": "2", "source_dataset_r": "b", "clerical_match_score": 1.0}]
+    )
+    col_types = {str(r[0]): str(r[1]) for r in con.execute(f"DESCRIBE {lbl_t}").fetchall()}
+    assert col_types["unique_id_l"] == "VARCHAR"
+
+
+def test_p6_retrain_pool_meta_link_type_tf_and_f1_guard_exact(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill final surviving mutants in _rescore_round_pool, _load_round_in_meta, _rescore_round_if_eligible, _select_retrain_threshold_metrics, _compute_parent_baseline_f1, and run_retrain_round_job TF calls."""
+    _, t_neg = tr_mod._select_retrain_threshold_metrics([{"truth_threshold": 0.5, "f1": -0.5}], 5, 5, 2.0, 2.0, {})
+    _, t_miss = tr_mod._select_retrain_threshold_metrics([{"truth_threshold": 0.5}], 5, 5, 2.0, 2.0, {})
+    assert t_neg == pytest.approx(2.0)
+    assert t_miss == pytest.approx(2.0)
+
+    seed_seen: list[int] = []
+
+    def _spy_write_pool(_c: Any, _l: Any, _p: Any, _n: Any, _rid: str, _lt: Any, _hs: bool, seed: int) -> bool:
+        seed_seen.append(seed)
+        return False
+
+    monkeypatch.setattr(tr_mod, "_write_rescored_pool", _spy_write_pool)
+    tr_mod._rescore_round_pool(None, None, tmp_path / "p.parquet", tmp_path / "n.parquet", "r1", None, False, 1.0)
+    assert seed_seen == [42]
+
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                ModelVersion(version="v1", kind="em", blocking_hash="bh1", applied=True, threshold_weight=1.7, settings_json={"comparisons": [_exact("fn")]}),
+                ModelVersion(version="v2", kind="em", blocking_hash="bh1", applied=False, threshold_weight=None, settings_json={}),
+            ]
+        )
+        s.flush()
+        s.add_all([LabelSet(id="ls_m", name="M", kind="human")])
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(id="rm_ok", label_set_id="ls_m", model_in_version="v1", status="in_progress"),
+                ReviewRound(id="rm_none", label_set_id="ls_m", model_in_version="v2", status="in_progress"),
+                Label(id="lm1", label_set_id="ls_m", uid_l="1", src_l="m", uid_r="2", src_r="m", clerical_match_score=1.0, reviewer="r", queue_source="random"),
+                Job(id="j_p6_rt", kind="retrain_round", status="running", params_json={"label_set_id": "ls_m"}),
+            ]
+        )
+        s.commit()
+
+    m_ok = tr_mod._load_round_in_meta(t_store, "rm_ok")
+    assert m_ok is not None
+    assert m_ok[3] == pytest.approx(1.7)
+    monkeypatch.setattr(tr_mod, "_get_model_version", lambda _s, _v: SimpleNamespace(blocking_hash="bh", settings_json={}, threshold_weight=None))
+    m_none = tr_mod._load_round_in_meta(t_store, "rm_none")
+    assert m_none is not None
+    assert m_none[3] is None
+    monkeypatch.setattr(tr_mod, "_get_model_version", lambda _s, _v: None)
+    m_miss_mv = tr_mod._load_round_in_meta(t_store, "rm_none")
+    assert m_miss_mv is not None
+    assert m_miss_mv[3] is None
+    monkeypatch.undo()
+    assert tr_mod._load_round_in_meta(t_store, "rm_missing") is None
+
+    t_store.pairs_dir.mkdir(parents=True, exist_ok=True)
+    in_meta_ok = ("v1", "bh1", None, 1.0)
+    in_meta_no = ("", "bh1", None, 1.0)
+    assert tr_mod._rescore_round_if_eligible(None, cast("Any", SimpleNamespace(in_memory=True, pairs_dir=t_store.pairs_dir)), object(), "r", in_meta_ok, "v2", 1.0, None, 42) == (None, None)
+    assert tr_mod._rescore_round_if_eligible(None, t_store, None, "r", in_meta_ok, "v2", 1.0, None, 42) == (None, None)
+    assert tr_mod._rescore_round_if_eligible(None, t_store, object(), "r", in_meta_no, "v2", 1.0, None, 42) == (None, None)
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_m (unique_id INT, fn VARCHAR); INSERT INTO src_m VALUES (1,'Ada'),(2,'Ada');")
+    con.execute("CREATE TABLE lbl_m (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); INSERT INTO lbl_m VALUES (1,2,1.0);")
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "m"}], "link_mode": "dedupe_only", "blocking": ["l.fn = r.fn"], "comparisons": [_exact("fn")]})
+    tf_kw: list[dict[str, Any]] = []
+    monkeypatch.setattr(tr_mod, "materialize_tf_tables", lambda *_a, **kw: tf_kw.append(kw))
+    s1 = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "comparisons": [_exact("fn")]}
+    s2 = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.2, "comparisons": [_exact("fn")]}
+    tr_mod._compute_parent_baseline_f1(con, t_store, {"m": "src_m"}, {}, {"m": "src_m"}, {}, SimpleNamespace(), "lbl_m", s2, s1, 0.0)
+    assert (tf_kw[-1]["cache_dir"], tf_kw[-1]["force"]) == (t_store.cache_dir, False)
+    tr_mod.run_retrain_round_job(JobContext("j_p6_rt", "retrain_round", {"label_set_id": "ls_m"}, t_store, threading.Event()))
+    assert (tf_kw[-1]["cache_dir"], tf_kw[-1]["force"]) == (t_store.cache_dir, False)
+
+
+def test_retrain_u_calibration_gate_accept_reject_and_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _retrain_update_u_gated accepts u only when Brier improves by >= 1e-4 without PR-AUC/F1 drop, and restores u otherwise."""
+
+    # Arrange
+    def _mk_linker() -> tuple[Any, Any, Any]:
+        lv0 = SimpleNamespace(is_null_level=False, _u_probability=0.1, _trained_u_probabilities=[], _comparison_level_dict={"u_probability": 0.1})
+        lv1 = SimpleNamespace(is_null_level=False, _u_probability=0.9, _trained_u_probabilities=[], _comparison_level_dict={"u_probability": 0.9})
+        comp = SimpleNamespace(output_column_name="city", comparison_levels=[lv0, lv1])
+        return SimpleNamespace(_settings_obj=SimpleNamespace(comparisons=[comp])), lv0, lv1
+
+    def _mutate_u(lnk: Any, **_kw: Any) -> dict[str, dict[str, float | bool]]:
+        lvs = lnk._settings_obj.comparisons[0].comparison_levels
+        lvs[0]._u_probability, lvs[1]._u_probability = 0.25, 0.75
+        lvs[0]._comparison_level_dict["u_probability"], lvs[1]._comparison_level_dict["u_probability"] = 0.25, 0.75
+        return {"city": {"n_eff": 30.0, "updated": True, "raw_count": 30.0}}
+
+    monkeypatch.setattr(tr_mod, "estimate_u_from_pairwise_labels", _mutate_u)
+
+    # Case 1: Brier improves by >= 1e-4 and PR-AUC/max-F1 hold -> accept
+    lnk_acc, lv0_acc, lv1_acc = _mk_linker()
+    seq_acc = iter([{"brier": 0.0600, "pr_auc": 0.94, "max_f1": 0.92}, {"brier": 0.0650, "pr_auc": 0.94, "max_f1": 0.92}])
+    monkeypatch.setattr(splink_training, "evaluate_labeled_calibration", lambda *_a: next(seq_acc))
+    tr_mod._retrain_update_u_gated(lnk_acc, "lbls", has_pos=True)
+    assert (lv0_acc._u_probability, lv1_acc._u_probability) == pytest.approx((0.25, 0.75))
+
+    # Case 2: Brier worsens or improves < 1e-4, or PR-AUC drops, or max-F1 drops, or has_pos=False -> restore u
+    reject_pairs = [
+        ({"brier": 0.0800, "pr_auc": 0.94, "max_f1": 0.92}, {"brier": 0.0650, "pr_auc": 0.94, "max_f1": 0.92}),
+        ({"brier": 0.06495, "pr_auc": 0.94, "max_f1": 0.92}, {"brier": 0.0650, "pr_auc": 0.94, "max_f1": 0.92}),
+        ({"brier": 0.0600, "pr_auc": 0.93, "max_f1": 0.92}, {"brier": 0.0650, "pr_auc": 0.94, "max_f1": 0.92}),
+        ({"brier": 0.0600, "pr_auc": 0.94, "max_f1": 0.91}, {"brier": 0.0650, "pr_auc": 0.94, "max_f1": 0.92}),
+        (None, {"brier": 0.0650, "pr_auc": 0.94, "max_f1": 0.92}),
+    ]
+    for after_m, before_m in reject_pairs:
+        lnk_r, lv0_r, lv1_r = _mk_linker()
+        seq_r = iter([after_m, before_m])
+        monkeypatch.setattr(splink_training, "evaluate_labeled_calibration", lambda *_a, _s=seq_r: next(_s))
+        tr_mod._retrain_update_u_gated(lnk_r, "lbls", has_pos=True)
+        assert (lv0_r._u_probability, lv1_r._u_probability) == pytest.approx((0.1, 0.9))
+
+    lnk_np, lv0_np, lv1_np = _mk_linker()
+    tr_mod._retrain_update_u_gated(lnk_np, "lbls", has_pos=False)
+    assert (lv0_np._u_probability, lv1_np._u_probability) == pytest.approx((0.1, 0.9))
+
+    # Case 3: Evaluation error restores baseline u and re-raises
+    lnk_err, lv0_err, lv1_err = _mk_linker()
+    monkeypatch.setattr(splink_training, "evaluate_labeled_calibration", lambda *_a: (_ for _ in ()).throw(RuntimeError("cal boom")))
+    with pytest.raises(RuntimeError, match="cal boom"):
+        tr_mod._retrain_update_u_gated(lnk_err, "lbls", has_pos=True)
+    assert (lv0_err._u_probability, lv1_err._u_probability) == pytest.approx((0.1, 0.9))
