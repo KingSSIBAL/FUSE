@@ -394,10 +394,11 @@ if ($RunTauriDriver) {
     $TauriDriverCmd = Get-Command tauri-driver -ErrorAction SilentlyContinue
     $EdgeDriverCmd = Get-Command msedgedriver -ErrorAction SilentlyContinue
     if (-not $TauriDriverCmd -or -not $EdgeDriverCmd) {
-        if ($env:CI -eq 'true') {
-            throw "-RunTauriDriver requested in CI, but tauri-driver or msedgedriver is missing on PATH"
-        }
-        Write-Warning "Skipping -RunTauriDriver WebDriver verification: tauri-driver or msedgedriver not found on PATH."
+        $MissingDrivers = @(
+            if (-not $TauriDriverCmd) { "tauri-driver" }
+            if (-not $EdgeDriverCmd) { "msedgedriver" }
+        ) -join ", "
+        throw "-RunTauriDriver requested, but missing on PATH: $MissingDrivers"
     } else {
         $WdSmokeDir = Join-Path $env:TEMP ("fuse-webdriver-smoke-" + [Guid]::NewGuid().ToString("N"))
         $WdLogs = Join-Path $WdSmokeDir "logs"
@@ -454,13 +455,57 @@ if ($RunTauriDriver) {
                 throw "Unexpected WebDriver document title: '$($TitleResp.value)'"
             }
 
+            $CspJs = @'
+const done = arguments[arguments.length - 1];
+(async () => {
+  const resp = await fetch(window.location.href, { cache: 'no-store' });
+  const headerCsp = resp.headers.get('content-security-policy') || '';
+  const metaCsp = document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute('content') || '';
+  const csp = headerCsp || metaCsp;
+  const deadline = Date.now() + 10000;
+  while (!(document.querySelector('#root')?.childElementCount > 0) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const rootChildren = document.querySelector('#root')?.childElementCount || 0;
+  let cspViolated = false;
+  const onViolation = (e) => {
+    const dir = e.effectiveDirective || e.violatedDirective || '';
+    if (dir.startsWith('script-src')) { cspViolated = true; }
+  };
+  document.addEventListener('securitypolicyviolation', onViolation);
+  window.__fuseCspInlineProbe = false;
+  const probe = document.createElement('script');
+  probe.textContent = 'window.__fuseCspInlineProbe = true;';
+  document.head.appendChild(probe);
+  for (let i = 0; i < 10 && !cspViolated; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  probe.remove();
+  document.removeEventListener('securitypolicyviolation', onViolation);
+  const inlineExecuted = window.__fuseCspInlineProbe === true;
+  delete window.__fuseCspInlineProbe;
+  done({ ok: true, csp, source: headerCsp ? 'header' : (metaCsp ? 'meta' : 'none'), rootChildren, inlineExecuted, cspViolated });
+})().catch((e) => done({ ok: false, error: String(e) }));
+'@
             $CspScript = @{
-                script = "const m = document.querySelector('meta[http-equiv=""Content-Security-Policy""]'); return m ? m.getAttribute('content') : '';"
+                script = $CspJs
                 args   = @()
             } | ConvertTo-Json -Compress
-            $CspResp = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$WdPort/session/$SessionId/execute/sync" -ContentType "application/json" -Body $CspScript -TimeoutSec 10
-            if ([string]$CspResp.value -notmatch "default-src\s+'self'") {
-                throw "W3C CSP check failed; expected default-src 'self', got: '$($CspResp.value)'"
+            $CspResp = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$WdPort/session/$SessionId/execute/async" -ContentType "application/json" -Body $CspScript -TimeoutSec 25
+            if (-not $CspResp.value.ok) {
+                throw "W3C CSP/mount probe failed: $($CspResp.value.error)"
+            }
+            $CspHeader = [string]$CspResp.value.csp
+            foreach ($RequiredDirective in @("default-src\s+'self'", "script-src\s+'self'", "frame-src\s+http://127\.0\.0\.1:\*")) {
+                if ($CspHeader -notmatch $RequiredDirective) {
+                    throw "W3C CSP check failed (source=$($CspResp.value.source)); missing '$RequiredDirective' in: '$CspHeader'"
+                }
+            }
+            if ([int]$CspResp.value.rootChildren -le 0) {
+                throw "W3C UI mount check failed: #root remained empty after 10s"
+            }
+            if ($CspResp.value.inlineExecuted -ne $false -or $CspResp.value.cspViolated -ne $true) {
+                throw "W3C CSP inline-script enforcement check failed: inlineExecuted=$($CspResp.value.inlineExecuted), cspViolated=$($CspResp.value.cspViolated)"
             }
 
             $IpcScript = @{
@@ -485,7 +530,7 @@ if ($RunTauriDriver) {
             $WdBundleZip = Join-Path $WdSmokeDir "wd_diagnostics_bundle.zip"
             $DiagScript = @{
                 script = "const outputPath = arguments[0]; const done = arguments[arguments.length - 1]; window.__TAURI_INTERNALS__.invoke('export_diagnostics_bundle', { outputPath }).then((savedPath) => done({ ok: true, savedPath })).catch((e) => done({ ok: false, error: String(e) }));"
-                args   = @($WdBundleZip, "zip")
+                args   = @($WdBundleZip)
             } | ConvertTo-Json -Compress
             $DiagResp = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$WdPort/session/$SessionId/execute/async" -ContentType "application/json" -Body $DiagScript -TimeoutSec 30
             if (-not $DiagResp.value.ok -or -not (Test-Path $WdBundleZip -PathType Leaf)) {
@@ -571,7 +616,7 @@ for name, body in entries.items():
                 $WdOrphanPids = ($WdOrphans | ForEach-Object { $_.Id }) -join ", "
                 throw "Restarted sidecar escaped Win32 Job Object: orphan python.exe PIDs ($WdOrphanPids) survived >2s after FUSE.exe exit"
             }
-            Write-Host "tauri-driver W3C WebDriver verified title, CSP default-src 'self', getEngineEndpoint, export_diagnostics_bundle PII scrubbing, and restart_engine Job-Object recovery."
+            Write-Host "tauri-driver W3C WebDriver verified title, CSP & #root mount, getEngineEndpoint, export_diagnostics_bundle PII scrubbing, and restart_engine Job-Object recovery."
         } finally {
             if ($SessionId) {
                 try { Invoke-RestMethod -Method Delete -Uri "http://127.0.0.1:$WdPort/session/$SessionId" -TimeoutSec 5 | Out-Null } catch {}
