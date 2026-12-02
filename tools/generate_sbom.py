@@ -263,7 +263,7 @@ def _collect_rust_components(repo_root: Path) -> tuple[list[dict[str, Any]], str
         if sha := lock_hashes.get((name, ver)):
             comp["hashes"] = [{"alg": "SHA-256", "content": sha}]
         rust.append(comp)
-    app_ver = next((str(p["version"]) for p in meta.get("packages", []) if p.get("name") == "fuse-desktop"), "0.1.0")
+    app_ver = next((str(p["version"]) for p in meta.get("packages", []) if p.get("name") == "fuse-desktop"), "0.2.0")
     return rust, app_ver
 
 
