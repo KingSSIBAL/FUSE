@@ -271,3 +271,33 @@ async def test_preview_source_post_requires_file_path_and_handles_exceptions(cli
         r_empty = await client.post("/api/v1/sources/preview", json={"file_path": "empty.csv", "limit": 5})
         assert r_empty.status_code == 422
         assert r_empty.json()["code"] == "EMPTY_FILE"
+
+
+@pytest.mark.asyncio
+async def test_mapping_refresh_uses_file_row_number_pushdown_and_colliding_fallback(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify refresh_mapped_source_views builds file_row_number+1 views without leaking file_row_number and falls back when raw Parquet has file_row_number."""
+    eff_dir = temp_project_store.sources_dir
+    eff_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"raw_id": [10, 20, 30], "raw_name": ["a", "b", "c"]}), eff_dir / "mapped_ds.parquet")
+    pq.write_table(pa.table({"file_row_number": [50, 60], "raw_name": ["x", "y"]}), eff_dir / "frn_ds.parquet")
+
+    cfg = temp_project_store.read_config()
+    cfg["sources"] = [{"name": "mapped_ds", "columns": ["raw_id", "raw_name"], "mapping": {}}, {"name": "frn_ds", "columns": ["file_row_number", "raw_name"], "mapping": {}}]
+    temp_project_store.write_config(cfg)
+
+    r1 = await client.put("/api/v1/sources/mapping", json={"source_name": "mapped_ds", "mapping": {"raw_id": "uid", "raw_name": "full_name"}})
+    assert r1.status_code == 200
+    con = temp_project_store.get_duckdb_connection()
+    desc1 = [(str(r[0]), str(r[1])) for r in con.execute('DESCRIBE "src_mapped_ds"').fetchall()]
+    assert desc1 == [("__row", "BIGINT"), ("uid", "BIGINT"), ("full_name", "VARCHAR")]
+    assert con.execute('SELECT __row, uid, full_name FROM "src_mapped_ds" ORDER BY __row').fetchall() == [(1, 10, "a"), (2, 20, "b"), (3, 30, "c")]
+    plan = str(con.execute('EXPLAIN SELECT * FROM "src_mapped_ds" WHERE uid = 20').fetchall()[0][1])
+    assert "READ_PARQUET" in plan
+    assert "WINDOW" not in plan
+    assert "raw_id=20" in plan
+
+    r2 = await client.put("/api/v1/sources/mapping", json={"source_name": "frn_ds", "mapping": {"raw_name": "full_name"}})
+    assert r2.status_code == 200
+    desc2 = [(str(r[0]), str(r[1])) for r in con.execute('DESCRIBE "src_frn_ds"').fetchall()]
+    assert desc2 == [("__row", "BIGINT"), ("file_row_number", "BIGINT"), ("full_name", "VARCHAR")]
+    assert con.execute('SELECT __row, file_row_number, full_name FROM "src_frn_ds" ORDER BY __row').fetchall() == [(1, 50, "x"), (2, 60, "y")]

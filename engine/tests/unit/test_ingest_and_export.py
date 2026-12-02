@@ -945,3 +945,38 @@ def test_get_xlsx_sheets_rejects_dtd_billion_laughs_and_spoofed_oversized_zip(tm
     monkeypatch.setattr(zipfile.ZipFile, "getinfo", _spoofed_getinfo)
     with pytest.raises(CorruptedFileError, match="exceeds 16 MiB limit"):
         get_xlsx_sheets(spoofed)
+
+
+def test_source_view_file_row_number_predicate_pushdown_and_fallback(tmp_path: Path) -> None:
+    """Verify src_<name> uses file_row_number + 1 AS __row for Parquet predicate pushdown without column leak, falling back when raw Parquet has file_row_number."""
+    with ProjectStore(tmp_path / "p_frn") as st:
+        st.initialize_layout("FRN Test")
+        con = st.get_duckdb_connection()
+
+        normal_pq = st.sources_dir / "people.parquet"
+        pq.write_table(pa.table({"id": list(range(100, 110)), "name": [f"n{i}" for i in range(10)]}), normal_pq)
+        register_source_view(st, "people", normal_pq, unique_id_col="id", con=con)
+
+        desc = [(str(r[0]), str(r[1])) for r in con.execute('DESCRIBE "src_people"').fetchall()]
+        assert desc == [("__row", "BIGINT"), ("id", "BIGINT"), ("name", "VARCHAR")]
+        assert "file_row_number" not in [c for c, _ in desc]
+        assert con.execute('SELECT __row, id FROM "src_people" ORDER BY __row').fetchall() == [(i + 1, 100 + i) for i in range(10)]
+        assert con.execute('SELECT __row, name FROM "src_people" WHERE id = 105').fetchall() == [(6, "n5")]
+
+        plan = str(con.execute('EXPLAIN SELECT * FROM "src_people" WHERE id = 105').fetchall()[0][1])
+        assert "READ_PARQUET" in plan
+        assert "WINDOW" not in plan
+        assert "id=105" in plan
+
+        colliding_pq = st.sources_dir / "legacy.parquet"
+        pq.write_table(pa.table({"file_row_number": [90, 91, 92], "label": ["a", "b", "c"]}), colliding_pq)
+        register_source_view(st, "legacy", colliding_pq, con=con)
+
+        legacy_desc = [(str(r[0]), str(r[1])) for r in con.execute('DESCRIBE "src_legacy"').fetchall()]
+        assert legacy_desc == [("__row", "BIGINT"), ("file_row_number", "BIGINT"), ("label", "VARCHAR")]
+        assert con.execute('SELECT __row, file_row_number, label FROM "src_legacy" ORDER BY __row').fetchall() == [(1, 90, "a"), (2, 91, "b"), (3, 92, "c")]
+
+        upper_pq = st.sources_dir / "legacy_up.parquet"
+        pq.write_table(pa.table({"FILE_ROW_NUMBER": [7, 8], "label": ["x", "y"]}), upper_pq)
+        register_source_view(st, "legacy_up", upper_pq, con=con)
+        assert con.execute('SELECT __row, "FILE_ROW_NUMBER" FROM "src_legacy_up" ORDER BY __row').fetchall() == [(1, 7), (2, 8)]

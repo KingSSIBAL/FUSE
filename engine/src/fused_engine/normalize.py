@@ -475,9 +475,9 @@ def _apply_pyarrow_macro(cur: Any, idx: int, m: MacroDefinition, me: str, st: st
         elif any(_step_needs_pyarrow(s, pa_ops) for s in steps):
             dt = ei(f"__dict_{idx}_{seg_i}_{abs(hash(m.id)) % 100000}")
             sq_q = f"SELECT DISTINCT {cur_d_by[1]} AS {rv} FROM {cur_d_by[0]}" if cur_d_by is not None else _distinct_source_sql("", cur_expr, st, sa, rv, jns, {})
+            drops.append(f"DROP TABLE IF EXISTS {dt};")
             _stream_pyarrow_dict(cur, dt, sq_q, steps, pa_ops)
             jns.append(f"LEFT JOIN {dt} ON ({cur_expr}) IS NOT DISTINCT FROM {dt}.{rv}")
-            drops.append(f"DROP TABLE IF EXISTS {dt};")
             cur_expr, cur_d_by = f"{dt}.{nv}", (dt, nv)
         else:
             c, t, _ = _compile_steps(cur_expr, steps)
@@ -498,9 +498,9 @@ def _plan_sql_macro(cur: Any | None, idx: int, m: MacroDefinition, me: str, st: 
         sq = f"({_distinct_source_sql(ic, me, st, sa, rv, jns, d_by)}) AS __dr"
         val_expr = ce if _has_custom_sql_step(m) else f"CASE WHEN {rv} IS NULL THEN NULL ELSE {ce} END"
         ddl = f"CREATE OR REPLACE TEMP TABLE {dt} AS SELECT DISTINCT {rv}, {val_expr} AS {nv} FROM {sq};"
+        drops.append(f"DROP TABLE IF EXISTS {dt};")
         cur.execute(ddl) if cur is not None else ddls.append(ddl)
         jns.append(f"LEFT JOIN {dt} ON ({me}) IS NOT DISTINCT FROM {dt}.{rv}")
-        drops.append(f"DROP TABLE IF EXISTS {dt};")
         d_by[oc] = (dt, nv)
         return f"{dt}.{nv}"
     if ic in d_by and _only_raw_val_col(m):
@@ -510,12 +510,51 @@ def _plan_sql_macro(cur: Any | None, idx: int, m: MacroDefinition, me: str, st: 
     return MacroCompiler.compile(m, me)
 
 
-def _materialize_or_compile(cur: Any | None, source_name: str, macros: Sequence[MacroDefinition], raw_columns: Sequence[str], syn: Any = None, rts: Mapping[str, float] | None = None, *, target_table: str | None = None) -> str:
+def _can_stream_norm_parquet(store: Any) -> bool:
+    return store is not None and not getattr(store, "in_memory", False) and callable(getattr(store, "write_parquet_atomic", None))
+
+
+def _write_norm_parquet(store: Any, cur: Any, src: str, select_sql: str, target_name: str | None = None) -> int | None:
+    if not SAFE_IDENTIFIER_REGEX.match(src):
+        raise ValueError(f"Invalid source identifier: '{src}'")
+    nt = target_name or f"norm_{src}"
+    try:
+        res = store.write_parquet_atomic(select_sql, store.cache_dir / f"{nt}.parquet", con=cur, mount_view_as=nt)
+        return res if isinstance(res, int) else None
+    except Exception as e:
+        logging.getLogger(__name__).error("Failed to persist norm cache for '%s': %s", src, e)
+        if hasattr(store, "cache_dir"):
+            for tf in store.cache_dir.glob(f"{nt}.parquet.*.tmp"):
+                with suppress(Exception):
+                    tf.unlink(missing_ok=True)
+        raise
+
+
+def _build_norm_select_sql(source_name: str, raw_columns: Sequence[str], ovw: set[str], jns: Sequence[str], drv: Mapping[str, str]) -> str:
+    ei = escape_identifier
+    st, sa, rw = ei(f"src_{source_name}"), ei("src"), ei("__row")
+    rc = f"    {sa}.{rw}" if "__row" in raw_columns else f"    row_number() OVER () AS {rw}"
+    raw_p = (f"    {sa}.{ei(c)}" for c in raw_columns if c not in {*ovw, "__row"})
+    ps, js = ",\n".join([rc, *raw_p, *drv.values()]), (f"\n{'\n'.join(jns)}" if jns else "")
+    return f"SELECT\n{ps}\nFROM {st} AS {sa}{js}"
+
+
+def _exec_norm_plan(cur: Any, source_name: str, select_sql: str, target_name: str, store: Any) -> int | None:
+    if _can_stream_norm_parquet(store):
+        return _write_norm_parquet(store, cur, source_name, select_sql, target_name=target_name)
+    cur.execute(f"CREATE OR REPLACE TABLE {escape_identifier(target_name)} AS\n{select_sql};")
+    return None
+
+
+def _run_norm_plan(
+    cur: Any | None, source_name: str, macros: Sequence[MacroDefinition], raw_columns: Sequence[str], syn: Any = None, rts: Mapping[str, float] | None = None, *, target_table: str | None = None, store: Any = None
+) -> tuple[str, int | None]:
     if not raw_columns:
         raise ValueError("raw_columns must be provided")
     ei, pa_ops = escape_identifier, (_pyarrow_ops_for_cursor(cur) if cur is not None else frozenset[str]())
     ord_m = MacroCompiler.sort_macros_topologically(list(macros))
-    ovw, st, nt, sa = {m.output_column for m in ord_m} & set(raw_columns), ei(f"src_{source_name}"), ei(target_table or f"norm_{source_name}"), ei("src")
+    nt_name = target_table or f"norm_{source_name}"
+    ovw, st, nt, sa = {m.output_column for m in ord_m} & set(raw_columns), ei(f"src_{source_name}"), ei(nt_name), ei("src")
     ddls, jns, drops, drv, c_main, d_by, syn_cache = list[str](), list[str](), list[str](), dict[str, str](), dict[str, str](), dict[str, tuple[str, str]](), dict[str, dict[str, str]]()
     try:
         for idx, raw_m in enumerate(ord_m):
@@ -532,24 +571,25 @@ def _materialize_or_compile(cur: Any | None, source_name: str, macros: Sequence[
             else:
                 ome = _plan_sql_macro(cur, idx, m, me, st, sa, (rts or {}).get(ic), ddls, jns, drops, d_by)
             drv[oce], c_main[oc] = f"    {ome} AS {oce}", ome
-        rw = ei("__row")
-        rc = f"    {sa}.{rw}" if "__row" in raw_columns else f"    row_number() OVER () AS {rw}"
-        raw_p = (f"    {sa}.{ei(c)}" for c in raw_columns if c not in {*ovw, "__row"})
-        ps, js = ",\n".join([rc, *raw_p, *drv.values()]), (f"\n{'\n'.join(jns)}" if jns else "")
-        body = f"CREATE OR REPLACE TABLE {nt} AS\nSELECT\n{ps}\nFROM {st} AS {sa}{js};"
+        select_sql = _build_norm_select_sql(source_name, raw_columns, ovw, jns, drv)
         if cur is not None:
-            cur.execute(body)
-            return ""
-        return "\n\n".join([*ddls, body, *drops])
+            return "", _exec_norm_plan(cur, source_name, select_sql, nt_name, store)
+        return "\n\n".join([*ddls, f"CREATE OR REPLACE TABLE {nt} AS\n{select_sql};", *drops]), None
     finally:
         if cur is not None:
-            for d in drops:
+            for d in reversed(drops):
                 with suppress(Exception):
                     cur.execute(d)
 
 
-def materialize_table_macros(cur: Any, source_name: str, macros: Sequence[MacroDefinition], raw_columns: Sequence[str], syn: Any = None, rts: Mapping[str, float] | None = None, *, target_table: str | None = None) -> None:
-    _materialize_or_compile(cur, source_name, macros, raw_columns, syn, rts, target_table=target_table)
+def _materialize_or_compile(cur: Any | None, source_name: str, macros: Sequence[MacroDefinition], raw_columns: Sequence[str], syn: Any = None, rts: Mapping[str, float] | None = None, *, target_table: str | None = None) -> str:
+    return _run_norm_plan(cur, source_name, macros, raw_columns, syn, rts, target_table=target_table)[0]
+
+
+def materialize_table_macros(
+    cur: Any, source_name: str, macros: Sequence[MacroDefinition], raw_columns: Sequence[str], syn: Any = None, rts: Mapping[str, float] | None = None, *, target_table: str | None = None, store: Any = None
+) -> int | None:
+    return _run_norm_plan(cur, source_name, macros, raw_columns, syn, rts, target_table=target_table, store=store)[1]
 
 
 def preview_macro_transformations(macro: MacroDefinition, sample_values: Sequence[str | None], con: Any = None, **kw: Any) -> MacroPreviewResponse:
@@ -621,25 +661,18 @@ def persist_normalized_table(store: Any, cur: Any, src: str) -> None:
         raise ValueError(f"Invalid source identifier: '{src}'")
     if getattr(store, "in_memory", False):
         return
-    nt, nte = f"norm_{src}", escape_identifier(f"norm_{src}")
-    try:
-        cols = [escape_identifier(str(d[0])) for d in cur.execute(f"DESCRIBE {nte}").fetchall()]
-        store.write_parquet_atomic(f"SELECT {', '.join(cols)} FROM {nte}", store.cache_dir / f"{nt}.parquet", con=cur, mount_view_as=nt)
-    except Exception as e:
-        logging.getLogger(__name__).error("Failed to persist norm cache for '%s': %s", src, e)
-        if hasattr(store, "cache_dir"):
-            for tf in store.cache_dir.glob(f"{nt}.parquet.*.tmp"):
-                with suppress(Exception):
-                    tf.unlink(missing_ok=True)
-        raise
+    nte = escape_identifier(f"norm_{src}")
+    cols = [escape_identifier(str(d[0])) for d in cur.execute(f"DESCRIBE {nte}").fetchall()]
+    _write_norm_parquet(store, cur, src, f"SELECT {', '.join(cols)} FROM {nte}")
 
 
 def _exec_source_norm_sql(store: Any, cur: Any, src: str, eff: Sequence[MacroDefinition], rcols: Sequence[str], syn: Any = None, rts: Mapping[str, float] | None = None) -> int:
     nt, nte = f"norm_{src}", escape_identifier(f"norm_{src}")
-    with suppress(Exception):
-        cur.execute(f"DROP VIEW IF EXISTS {nte};")
+    if not _can_stream_norm_parquet(store):
+        with suppress(Exception):
+            cur.execute(f"DROP VIEW IF EXISTS {nte};")
     try:
-        materialize_table_macros(cur, src, eff, rcols, syn, rts)
+        streamed_rows = materialize_table_macros(cur, src, eff, rcols, syn, rts, store=store)
     except Exception:
         with suppress(Exception):
             cur.execute(f"DROP TABLE IF EXISTS {nte}; DROP VIEW IF EXISTS {nte};")
@@ -647,11 +680,13 @@ def _exec_source_norm_sql(store: Any, cur: Any, src: str, eff: Sequence[MacroDef
             for (tn,) in cur.execute(qs).fetchall():
                 cur.execute(f"DROP TABLE IF EXISTS {escape_identifier(tn)};")
         raise
-    nr = cur.execute(f"SELECT COUNT(*) FROM {nte}").fetchone()
-    nc = int(nr[0]) if nr else 0
+    if isinstance(streamed_rows, int):
+        nc = streamed_rows
+    else:
+        nr = cur.execute(f"SELECT COUNT(*) FROM {nte}").fetchone()
+        nc = int(nr[0]) if nr else 0
     if callable(upd := getattr(store, "update_table_count", None)):
         upd(nt, nc)
-    persist_normalized_table(store, cur, src)
     invalidate_tf_cache(cur, None if getattr(store, "in_memory", False) else getattr(store, "cache_dir", None))
     return nc
 

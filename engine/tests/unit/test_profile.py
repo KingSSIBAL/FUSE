@@ -298,3 +298,52 @@ def test_profile_hll_clamp_float_nan_guard_and_resumed_session_eta(mem_db: duckd
             run_profile_job(ctx)
 
         assert etas[0] >= 10
+
+
+def test_profile_samples_regex_and_junk_counts_above_500k_rows() -> None:
+    """Verify run_profile_job runs regex/junk counts on the 100k sample when total_rows > 500_000 (both batched and fallback paths) and scales counts consistently."""
+    with ProjectStore(":memory:", in_memory=True) as pst:
+        pst.initialize_layout("Prof510k")
+        pcon = pst.get_duckdb_connection()
+        pcon.execute("CREATE VIEW src_large AS SELECT i AS id, CASE WHEN i % 10 = 0 THEN ' n/a ' WHEN i % 10 = 1 THEN chr(1) || 'ctrl' WHEN i % 10 = 2 THEN '\u0420aypal' ELSE 'clean' END AS text_col FROM range(510000) t(i)")
+        with pst.get_sqlite_session() as s:
+            s.add_all([Job(id="j_lg1", kind="profile", status="running"), Job(id="j_lg2", kind="profile", status="running")])
+            s.commit()
+
+        with patch("fused_engine.profile._try_rows", wraps=_try_rows) as spy_rows:
+            run_profile_job(JobContext("j_lg1", "profile", {"source_name": "large"}, pst, threading.Event()))
+
+        full_regex_q = [c.args[1] for c in spy_rows.call_args_list if '"src_large"' in c.args[1] and "REGEXP_MATCHES" in c.args[1]]
+        smp_regex_q = [c.args[1] for c in spy_rows.call_args_list if '"_fuse_prof_smp_large"' in c.args[1] and "REGEXP_MATCHES" in c.args[1]]
+        assert full_regex_q == []
+        assert len(smp_regex_q) == 1
+
+        cp = get_column_profile_cache(pcon, "large", "text_col")
+        assert cp is not None
+        assert cp.total_count == 510_000
+        assert cp.junk_stats is not None
+        assert 45_000 <= cp.junk_stats.placeholder_count <= 57_000
+        assert 45_000 <= cp.junk_stats.control_char_count <= 57_000
+        assert 45_000 <= cp.junk_stats.mixed_script_count <= 57_000
+        assert 140_000 <= cp.junk_stats.total_junk_count <= 165_000
+        assert 27.0 <= cp.junk_stats.junk_percentage <= 33.0
+        assert {"untrimmed_whitespace", "control_characters", "placeholder_values", "mixed_script_confusables"} <= set(cp.junk_stats.detected_patterns)
+
+        invalidate_profile_cache(pcon, "large")
+
+        def _fail_batch(cur: duckdb.DuckDBPyConnection, sql: str) -> list[object]:
+            if '"src_large"' in sql and sql.count("approx_count_distinct(") > 1:
+                return []
+            return _try_rows(cur, sql)
+
+        with patch("fused_engine.profile._try_rows", side_effect=_fail_batch) as spy_fb:
+            run_profile_job(JobContext("j_lg2", "profile", {"source_name": "large"}, pst, threading.Event()))
+
+        fb_full_regex = [c.args[1] for c in spy_fb.call_args_list if '"src_large"' in c.args[1] and "REGEXP_MATCHES" in c.args[1]]
+        fb_smp_regex = [c.args[1] for c in spy_fb.call_args_list if '"_fuse_prof_smp_large"' in c.args[1] and "REGEXP_MATCHES" in c.args[1]]
+        assert fb_full_regex == []
+        assert len(fb_smp_regex) == 2
+        cp_fb = get_column_profile_cache(pcon, "large", "text_col")
+        assert cp_fb is not None
+        assert cp_fb.junk_stats is not None
+        assert 140_000 <= cp_fb.junk_stats.total_junk_count <= 165_000
