@@ -3,7 +3,7 @@
  * Do not edit manually.
  * FUSE Engine API
  * FUSE record linkage, deduplication, and entity resolution engine REST API
- * OpenAPI spec version: 0.1.0
+ * OpenAPI spec version: 0.2.0
  */
 import type { GetEvaluationReportApiV1DashboardReportGetEvaluationMode } from './getEvaluationReportApiV1DashboardReportGetEvaluationMode.ts';
 import type { GetEvaluationReportApiV1DashboardReportGetFormat } from './getEvaluationReportApiV1DashboardReportGetFormat.ts';
