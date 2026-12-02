@@ -505,6 +505,21 @@ def _band0_rel_sql(con: Any, blocked_src: Any, scored_norm_sql: str, q_ho_scored
     )
 
 
+def _infer_holdout_multi_source(con: Any, q_ho: str, has_src_cols: bool, def_src: str, multi_source: bool | None) -> bool:
+    if multi_source is not None:
+        return bool(multi_source)
+    if not has_src_cols:
+        return False
+    rows = con.execute(f"SELECT DISTINCT canon_src_l FROM {q_ho} UNION SELECT DISTINCT canon_src_r FROM {q_ho}").fetchall()
+    srcs = {su.canonical_source_name(str(r[0])).lower() for r in rows if r and r[0] is not None and str(r[0]).strip()}
+    def_canon = su.canonical_source_name(def_src).lower()
+    if len(srcs) > 1:
+        return True
+    if len(srcs) == 1:
+        return next(iter(srcs)) != def_canon
+    return def_canon == "default"
+
+
 def sample_holdout_bands(
     con: Any,
     blocked_src: Any,
@@ -529,7 +544,7 @@ def sample_holdout_bands(
     band_samples: list[list[dict[str, Any]]] = [[], [], [], []]
     with _register_pair_table(con, seen_pairs) as pair_tbl:
         scored_norm, scored_cols = _holdout_norm_rel_sql(con, scored_src, preferred_uid=pref_uid, default_source=def_src, pair_tbl=pair_tbl, with_scores=True, split_join_key=bool(multi_source))
-        is_multi = bool(multi_source) if multi_source is not None else bool((scored_cols.get("source_dataset_l") or scored_cols.get("src_l")) and (scored_cols.get("source_dataset_r") or scored_cols.get("src_r")))
+        has_src_cols = bool((scored_cols.get("source_dataset_l") or scored_cols.get("src_l")) and (scored_cols.get("source_dataset_r") or scored_cols.get("src_r")))
         try:
             con.execute(
                 f"CREATE OR REPLACE TEMP TABLE {q_ho} AS "
@@ -539,6 +554,7 @@ def sample_holdout_bands(
                 f"CASE WHEN MAX(match_weight) >= {c2} THEN 3 WHEN MAX(match_weight) >= {c1} THEN 2 ELSE 1 END AS band "
                 f"FROM ({scored_norm}) WHERE match_weight >= {c0} GROUP BY pair_id"
             )
+            is_multi = _infer_holdout_multi_source(con, q_ho, has_src_cols, def_src, multi_source)
             for b_val, cnt_val in con.execute(f"SELECT band, COUNT(*) FROM {q_ho} GROUP BY band").fetchall():
                 n_h[int(b_val)] = int(cnt_val)
             for b in (1, 2, 3):

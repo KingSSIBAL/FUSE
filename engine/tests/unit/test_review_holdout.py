@@ -27,6 +27,7 @@ from fused_engine.errors import FuseProblemError
 from fused_engine.jobs.context import JobContext
 from fused_engine.jobs.manager import job_manager
 from fused_engine.review import canonical_holdout_pair_key, materialize_holdout_candidates, materialize_round_candidates, sample_holdout_bands, sample_review_batch_cte
+from fused_engine.splink_layer.training import compute_horvitz_thompson_truth_space_from_scored
 from fused_engine.storage.models import Job, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
 
@@ -698,6 +699,16 @@ def test_h3_dedupe_only_uids_with_splink_delimiter_do_not_break_band0_anti_join(
         assert sum(res["N_h"]) == 3
         uids_seen = {(p["canon_src_l"], p["uid_l"], p["canon_src_r"], p["uid_r"]) for p in res["pairs"]}
         assert uids_seen == {("people", "dept-__-101", "people", "dept-__-102"), ("people", "dept-__-201", "people", "dept-__-202"), ("people", "dept-__-301", "people", "dept-__-302")}
+
+        # Single-source scored table carrying source_dataset_l/r matching default_source must still not split '-__-' UIDs
+        con.execute(
+            "CREATE TABLE s_delim_src (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO s_delim_src VALUES ('people', 'dept-__-101', 'people', 'dept-__-102', 5.0), ('people', 'dept-__-201', 'people', 'dept-__-202', -1.5);"
+        )
+        res_src = sample_holdout_bands(con, "b_delim", "s_delim_src", cutpoints=(-4.0, 0.0, 4.0), n_per_band=10, seed=42, default_source="people")
+        assert res_src["N_h"] == [1, 1, 0, 1]
+        assert sum(res_src["N_h"]) == 3
+        assert {(p["canon_src_l"], p["uid_l"], p["canon_src_r"], p["uid_r"]) for p in res_src["pairs"]} == uids_seen
     finally:
         con.close()
 
@@ -828,20 +839,24 @@ def test_holdout_ht_linearized_variance_exact_enumeration() -> None:
     assert math.isclose(mean_v_hat, exact_var_z, rel_tol=1e-12, abs_tol=1e-12)
 
 
-def _mc_ht_totals(rows: list[dict[str, Any]], pops: list[float], threshold_w: float) -> tuple[float, float]:
-    by_b: dict[int, list[int]] = {}
-    for r in rows:
-        cell = by_b.setdefault(int(r["band_id"]), [0, 0, 0])
-        cell[0] += 1
-        y_pos = float(r["clerical_match_score"]) >= 0.5
-        p_pos = float(r["match_weight"]) >= threshold_w
-        if y_pos and p_pos:
-            cell[1] += 1
-        elif y_pos != p_pos:
-            cell[2] += 1
-    tp_hat = sum((pops[b] / c[0]) * c[1] for b, c in by_b.items())
-    err_hat = sum((pops[b] / c[0]) * c[2] for b, c in by_b.items())
-    return tp_hat, err_hat
+def _prod_ht_totals(con: duckdb.DuckDBPyConnection, rows: list[dict[str, Any]], pops: list[float], threshold_w: float) -> tuple[float, float]:
+    tbl = pa.table(
+        {
+            "clerical_match_score": pa.array([float(r["clerical_match_score"]) for r in rows], type=pa.float64()),
+            "found_by_blocking_rules": pa.array([bool(r["found_by_blocking_rules"]) for r in rows], type=pa.bool_()),
+            "match_weight": pa.array([float(r["match_weight"]) for r in rows], type=pa.float64()),
+            "band_id": pa.array([int(r["band_id"]) for r in rows], type=pa.int32()),
+        }
+    )
+    con.register("_mc_ht_in", tbl)
+    try:
+        recs = compute_horvitz_thompson_truth_space_from_scored(con, "SELECT clerical_match_score, found_by_blocking_rules, match_weight, band_id FROM _mc_ht_in", pops)
+    finally:
+        con.unregister("_mc_ht_in")
+    op = next((r for r in recs if float(r["truth_threshold"]) >= threshold_w), None)
+    if op is None:
+        return 0.0, float(recs[-1]["p"]) if recs else 0.0
+    return float(op["tp"]), float(op["fp"]) + float(op["fn"])
 
 
 def _mc_dense_and_cross_model_check(n_seeds: int) -> None:
@@ -859,23 +874,27 @@ def _mc_dense_and_cross_model_check(n_seeds: int) -> None:
 
     tp1_est, err1_est, tp2_est, err2_est = list[float](), list[float](), list[float](), list[float]()
     covered = 0
-    for sd in range(1, n_seeds + 1):
-        rng = random.Random(sd)
-        rows_v1: list[dict[str, Any]] = []
-        rows_v2: list[dict[str, Any]] = []
-        for b, _, n_s, _, _, _ in spec:
-            for y, w1, w2 in rng.sample(pop_by_band[b], n_s):
-                rows_v1.append({"band_id": b, "clerical_match_score": y, "match_weight": w1, "found_by_blocking_rules": True})
-                rows_v2.append({"band_id": b, "clerical_match_score": y, "match_weight": w2, "found_by_blocking_rules": True})
-        t1, e1 = _mc_ht_totals(rows_v1, pops, 0.0)
-        t2, e2 = _mc_ht_totals(rows_v2, pops, 0.0)
-        tp1_est.append(t1)
-        err1_est.append(e1)
-        tp2_est.append(t2)
-        err2_est.append(e2)
-        _, bnd = compute_ht_f1_ci95_bounds(rows_v1, pops, 0.0)
-        if bnd is not None and bnd[0] <= true_f1 <= bnd[1]:
-            covered += 1
+    con = duckdb.connect(":memory:")
+    try:
+        for sd in range(1, n_seeds + 1):
+            rng = random.Random(sd)
+            rows_v1: list[dict[str, Any]] = []
+            rows_v2: list[dict[str, Any]] = []
+            for b, _, n_s, _, _, _ in spec:
+                for y, w1, w2 in rng.sample(pop_by_band[b], n_s):
+                    rows_v1.append({"band_id": b, "clerical_match_score": y, "match_weight": w1, "found_by_blocking_rules": True})
+                    rows_v2.append({"band_id": b, "clerical_match_score": y, "match_weight": w2, "found_by_blocking_rules": True})
+            t1, e1 = _prod_ht_totals(con, rows_v1, pops, 0.0)
+            t2, e2 = _prod_ht_totals(con, rows_v2, pops, 0.0)
+            tp1_est.append(t1)
+            err1_est.append(e1)
+            tp2_est.append(t2)
+            err2_est.append(e2)
+            _, bnd = compute_ht_f1_ci95_bounds(rows_v1, pops, 0.0)
+            if bnd is not None and bnd[0] <= true_f1 <= bnd[1]:
+                covered += 1
+    finally:
+        con.close()
 
     for est, truth in ((tp1_est, float(true_tp1)), (err1_est, float(true_err1)), (tp2_est, float(true_tp2)), (err2_est, float(true_err2))):
         mean_v = sum(est) / n_seeds

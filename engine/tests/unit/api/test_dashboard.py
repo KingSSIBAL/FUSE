@@ -887,3 +887,70 @@ async def test_dashboard_holdout_staleness_blocking_hash_and_source_row_counts_w
     assert "row counts changed" in str(rep["kpis"]["holdout_stale_reason"])
     assert rep["holdout_metrics"]["holdout_stale"] is True
     assert rep["holdout_metrics"]["ci_95"] is not None
+
+
+@pytest.mark.asyncio
+async def test_dashboard_report_auto_prefers_older_fresh_holdout_over_newer_stale_round(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify GET /dashboard/report in auto mode agrees with /dashboard/kpis when a newer stale holdout coexists with an older fresh round."""
+    from datetime import UTC, datetime, timedelta
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_ag (unique_id VARCHAR, name VARCHAR); INSERT INTO src_ag VALUES ('1', 'Ada'), ('2', 'Ada'), ('3', 'Bob'), ('4', 'Bob')")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "ag", "unique_id_col": "unique_id"}], "link_mode": "dedupe_only"})
+    comp = {
+        "output_column_name": "name",
+        "comparison_levels": [
+            {"sql_condition": '"name_l" IS NULL OR "name_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"name_l" = "name_r"', "m_probability": 0.95, "u_probability": 0.02},
+            {"sql_condition": "ELSE", "m_probability": 0.05, "u_probability": 0.98},
+        ],
+    }
+    ag_settings = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.1, "comparisons": [comp]}
+    pb = {"ag:::1:::ag:::2": 3, "ag:::3:::ag:::4": 3}
+    t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version="v1", kind="em", blocking_hash="fresh111122223333", threshold_weight=0.0, applied=True, settings_json=ag_settings))
+        sess.add(LabelSet(id="ls_ag_fresh", name="FreshHO", kind="holdout", created_at=t0))
+        sess.add(LabelSet(id="ls_ag_stale", name="StaleHO", kind="holdout", created_at=t0 + timedelta(minutes=5)))
+        sess.flush()
+        sess.add(
+            ReviewRound(
+                id="rr_ag_fresh",
+                label_set_id="ls_ag_fresh",
+                model_in_version="v1",
+                status="completed",
+                started_at=t0,
+                record_ids_json=list(pb.keys()),
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [0, 0, 0, 2], "pair_band": pb, "blocking_hash": "fresh111122223333", "source_row_counts": {"ag": 4}},
+            )
+        )
+        sess.add(
+            ReviewRound(
+                id="rr_ag_stale",
+                label_set_id="ls_ag_stale",
+                model_in_version="v1",
+                status="completed",
+                started_at=t0 + timedelta(minutes=5),
+                record_ids_json=list(pb.keys()),
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [0, 0, 0, 2], "pair_band": pb, "blocking_hash": "stale999988887777", "source_row_counts": {"ag": 4}},
+            )
+        )
+        sess.flush()
+        sess.add_all(
+            [
+                Label(label_set_id="ls_ag_fresh", round_id="rr_ag_fresh", uid_l="1", src_l="ag", uid_r="2", src_r="ag", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_ag_fresh", round_id="rr_ag_fresh", uid_l="3", src_l="ag", uid_r="4", src_r="ag", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_ag_stale", round_id="rr_ag_stale", uid_l="1", src_l="ag", uid_r="2", src_r="ag", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_ag_stale", round_id="rr_ag_stale", uid_l="3", src_l="ag", uid_r="4", src_r="ag", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+            ]
+        )
+        sess.commit()
+
+    r_rep = await client.get("/api/v1/dashboard/report", params={"model_version": "v1"})
+    assert r_rep.status_code == 200
+    rep = r_rep.json()
+    assert rep["evaluation_source"] == "holdout"
+    assert rep["kpis"]["holdout_stale"] is False
+    assert rep["holdout_metrics"]["round_id"] == "rr_ag_fresh"
+    assert rep["holdout_metrics"]["holdout_stale"] is False
+    assert rep["total_errors"] == 1

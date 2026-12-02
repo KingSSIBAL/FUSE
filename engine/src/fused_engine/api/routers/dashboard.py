@@ -1917,6 +1917,16 @@ def _maybe_write_report_dest(destination_path: str | None, report_format: Litera
     write_safe_text_export(destination_path, allowed, md_rep if eff_fmt == "md" else html_rep, store, error_code="INVALID_REPORT_DESTINATION")
 
 
+def _resolve_report_holdout_contexts(session: Any, mode: str, rid: str | None, mv_blocking_hash: str | None, cur_row_counts: Mapping[str, int] | None) -> tuple[HoldoutEvalContext | None, HoldoutEvalContext | None]:
+    if mode == "auto" and rid is None:
+        fresh_ctx = resolve_holdout_evaluation_context(session, holdout_round_id=None, mv_blocking_hash=mv_blocking_hash, cur_row_counts=cur_row_counts, skip_stale=True)
+        ho_ctx = fresh_ctx or resolve_holdout_evaluation_context(session, holdout_round_id=None, mv_blocking_hash=mv_blocking_hash, cur_row_counts=cur_row_counts, skip_stale=False)
+        return ho_ctx, fresh_ctx
+    ho_ctx = resolve_holdout_evaluation_context(session, holdout_round_id=rid, mv_blocking_hash=mv_blocking_hash, cur_row_counts=cur_row_counts, skip_stale=False)
+    err_ctx = ho_ctx if (mode == "holdout" or (ho_ctx is not None and not ho_ctx.stale)) else None
+    return ho_ctx, err_ctx
+
+
 @router.get("/report", response_model=EvaluationReportResponse)
 def get_evaluation_report(
     model_version: Annotated[str | None, Query()] = None,
@@ -1940,8 +1950,7 @@ def get_evaluation_report(
                 "Complete or abort the active holdout review round, or request aggregate metrics without include_error_pairs.",
             )
         cur_rc = _store_source_row_counts(store)
-        holdout_ctx = resolve_holdout_evaluation_context(session, holdout_round_id=rid, mv_blocking_hash=mv.blocking_hash if mv else None, cur_row_counts=cur_rc, skip_stale=False)
-        err_ho_ctx = holdout_ctx if (mode == "holdout" or (holdout_ctx is not None and not holdout_ctx.stale)) else None
+        holdout_ctx, err_ho_ctx = _resolve_report_holdout_contexts(session, mode, rid, mv.blocking_hash if mv else None, cur_rc)
         cfg = store.read_config()
         threshold_w = float(mv.threshold_weight) if mv and mv.threshold_weight is not None else 0.0
         mv_ver = mv.version if mv else None
