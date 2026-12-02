@@ -11,6 +11,7 @@ import { useJobStore } from '@/state/useJobStore';
 import { markDownstreamStale } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
 import { normalizePath } from '../ProjectsView';
+import { PreIngestPreviewModal, type ConfirmedIngestItem, type StagedIngestItem } from './PreIngestPreviewModal';
 
 interface SourceFileItem {
   id: string;
@@ -42,6 +43,7 @@ export function FilePickerIngest(): React.JSX.Element {
   const [truthCol, setTruthCol] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [formatError, setFormatError] = useState<string | null>(null);
+  const [stagedItems, setStagedItems] = useState<StagedIngestItem[]>([]);
   const selectedSourceRef = useRef<string | null>(null);
   const sourcesRef = useRef<SourceFileItem[]>([]);
   const dirtyRef = useRef({ uid: false, truth: false });
@@ -85,7 +87,7 @@ export function FilePickerIngest(): React.JSX.Element {
     if (prevProjectRef.current !== selectedProject) {
       prevProjectRef.current = selectedProject;
       projectEpochRef.current += 1; loadSeqRef.current += 1; pendingByPathRef.current.clear();
-      sourcesRef.current = []; setSources([]); setSelectedSource(null); setUniqueIdCol('id'); setTruthCol(''); setFormatError(null); dirtyRef.current = { uid: false, truth: false };
+      sourcesRef.current = []; setSources([]); setSelectedSource(null); setUniqueIdCol('id'); setTruthCol(''); setFormatError(null); setStagedItems([]); dirtyRef.current = { uid: false, truth: false };
     }
     void loadSources();
   }, [loadSources, selectedProject]);
@@ -129,42 +131,37 @@ export function FilePickerIngest(): React.JSX.Element {
         useUIStore.getState().setStageStatus('review', 'stale', 'Ground-truth column updated');
       }
       await loadSources();
-    } catch (err: unknown) { if (!isStale()) showToast.error(`Failed to update designations: ${err instanceof Error ? err.message : String(err)}`); }
+    } catch (err: unknown) { if (!isStale()) showToast.problem('Failed to update designations', err); }
   }, [client, selectedSource, uniqueIdCol, truthCol, loadSources]);
 
   useEffect(() => { const fn = (e: Event) => { e.preventDefault(); void handleSaveDesignations(); }; window.addEventListener('fuse:save-active', fn); return () => window.removeEventListener('fuse:save-active', fn); }, [handleSaveDesignations]);
 
-  const acceptPaths = useCallback((rawPaths: string[]) => {
-    setFormatError(null);
-    const valid = rawPaths.filter((p) => ALLOWED_EXTS.some((ext) => p.toLowerCase().endsWith(ext))), rejected = rawPaths.filter((p) => !valid.includes(p));
-    if (rejected.length > 0) {
-      const xls = rejected.filter((p) => p.toLowerCase().endsWith('.xls')).map((p) => p.split(/[\\/]/).pop() ?? p);
-      const other = rejected.filter((p) => !p.toLowerCase().endsWith('.xls')).map((p) => p.split(/[\\/]/).pop() ?? p);
-      const msg = [xls.length > 0 ? `Legacy Excel format (.xls) is not supported (${xls.join(', ')}). Please open the file in Excel and Save As .xlsx before importing.` : '', other.length > 0 ? `Unsupported file format: ${other.join(', ')}. Supported formats: CSV/TSV (.csv, .tsv, .tab), Parquet (.parquet, .pq), and Excel (.xlsx).` : ''].filter(Boolean).join(' ');
-      setFormatError(msg); showToast.error(msg);
+  const confirmIngest = useCallback((confirmed: ConfirmedIngestItem[]) => {
+    setStagedItems([]);
+    if (!client || confirmed.length === 0) return;
+    for (const entry of confirmed) {
+      const k = normalizePath(entry.item.path);
+      if (!pendingByPathRef.current.get(k)?.optimistic) {
+        pendingByPathRef.current.set(k, {
+          item: { ...entry.item, uniqueIdCol: entry.uniqueIdCol, truthCol: entry.truthCol ?? '' },
+          optimistic: false,
+        });
+      }
     }
-    if (!client || valid.length === 0) return;
-    const sanitizeSourceName = (raw: string, idx: number) => raw.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_]/g, '_').replace(/^([0-9])/, 'src_$1') || `source_${String(idx + 1)}`;
-    const usedNames = new Set([...sourcesRef.current.map((s) => s.name.toLowerCase()), ...Array.from(pendingByPathRef.current.values(), (p) => p.item.name.toLowerCase())]), seenPaths = new Set<string>(), newItems: SourceFileItem[] = [];
-    for (const [i, p] of valid.entries()) {
-      const normP = normalizePath(p);
-      if (seenPaths.has(normP)) continue;
-      seenPaths.add(normP);
-      const existing = sourcesRef.current.find((s) => normalizePath(s.path) === normP), pendingName = pendingByPathRef.current.get(normP)?.item.name, stem = sanitizeSourceName(p.split(/[\\/]/).pop() || `source_${String(i + 1)}`, i);
-      let name = existing?.name ?? pendingName ?? stem, n = 2;
-      if (!existing && !pendingName && usedNames.has(name.toLowerCase())) { while (usedNames.has(`${stem}_${String(n)}`.toLowerCase())) n += 1; name = `${stem}_${String(n)}`; }
-      usedNames.add(name.toLowerCase());
-      newItems.push({ id: existing?.id ?? `src_${String(Date.now())}_${String(i)}`, name, path: p, format: inferFormat(p), sizeBytes: existing?.sizeBytes ?? 0, ...(existing?.rowCount !== undefined ? { rowCount: existing.rowCount } : {}) });
-    }
-    for (const it of newItems) { const k = normalizePath(it.path); if (!pendingByPathRef.current.get(k)?.optimistic) pendingByPathRef.current.set(k, { item: it, optimistic: false }); }
     void (async () => {
       const ep = projectEpochRef.current;
       const added: SourceFileItem[] = [], queuedJobIds: string[] = [];
       try {
-        for (const item of newItems) {
+        for (const entry of confirmed) {
+          const item: SourceFileItem = { ...entry.item, uniqueIdCol: entry.uniqueIdCol, truthCol: entry.truthCol ?? '' };
           const normP = normalizePath(item.path);
           try {
-            const res = await client.post<{ job_id?: string }>('/api/v1/sources', { name: item.name, file_path: item.path, unique_id_col: uniqueIdCol.trim() || 'id', truth_col: truthCol.trim() || null });
+            const res = await client.post<{ job_id?: string }>('/api/v1/sources', {
+              name: item.name,
+              file_path: item.path,
+              unique_id_col: entry.uniqueIdCol,
+              truth_col: entry.truthCol,
+            });
             if (ep !== projectEpochRef.current) return;
             if (res?.job_id && !isTermJob(useJobStore.getState().jobs[res.job_id]?.status)) {
               queuedJobIds.push(res.job_id);
@@ -175,7 +172,7 @@ export function FilePickerIngest(): React.JSX.Element {
           } catch (err: unknown) {
             if (ep === projectEpochRef.current) pendingByPathRef.current.delete(normP);
             if (ep !== projectEpochRef.current) return;
-            showToast.error(`Failed to ingest ${item.name}: ${err instanceof Error ? err.message : String(err)}`);
+            showToast.problem(`Failed to ingest ${item.name}`, err);
           }
         }
         if (ep !== projectEpochRef.current) return;
@@ -192,10 +189,35 @@ export function FilePickerIngest(): React.JSX.Element {
           showToast.success(`Added ${String(added.length)} source file(s) for ingestion.`);
         }
       } finally {
-        if (ep === projectEpochRef.current) for (const it of newItems) { const k = normalizePath(it.path); if (!pendingByPathRef.current.get(k)?.optimistic) pendingByPathRef.current.delete(k); }
+        if (ep === projectEpochRef.current) for (const entry of confirmed) { const k = normalizePath(entry.item.path); if (!pendingByPathRef.current.get(k)?.optimistic) pendingByPathRef.current.delete(k); }
       }
     })();
-  }, [client, uniqueIdCol, truthCol, loadSources]);
+  }, [client, loadSources]);
+
+  const acceptPaths = useCallback((rawPaths: string[]) => {
+    setFormatError(null);
+    const valid = rawPaths.filter((p) => ALLOWED_EXTS.some((ext) => p.toLowerCase().endsWith(ext))), rejected = rawPaths.filter((p) => !valid.includes(p));
+    if (rejected.length > 0) {
+      const xls = rejected.filter((p) => p.toLowerCase().endsWith('.xls')).map((p) => p.split(/[\\/]/).pop() ?? p);
+      const other = rejected.filter((p) => !p.toLowerCase().endsWith('.xls')).map((p) => p.split(/[\\/]/).pop() ?? p);
+      const msg = [xls.length > 0 ? `Legacy Excel format (.xls) is not supported (${xls.join(', ')}). Please open the file in Excel and Save As .xlsx before importing.` : '', other.length > 0 ? `Unsupported file format: ${other.join(', ')}. Supported formats: CSV/TSV (.csv, .tsv, .tab), Parquet (.parquet, .pq), and Excel (.xlsx).` : ''].filter(Boolean).join(' ');
+      setFormatError(msg); showToast.error(msg);
+    }
+    if (!client || valid.length === 0) return;
+    const sanitizeSourceName = (raw: string, idx: number) => raw.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_]/g, '_').replace(/^([0-9])/, 'src_$1') || `source_${String(idx + 1)}`;
+    const usedNames = new Set([...sourcesRef.current.map((s) => s.name.toLowerCase()), ...Array.from(pendingByPathRef.current.values(), (p) => p.item.name.toLowerCase())]), seenPaths = new Set<string>(), newItems: StagedIngestItem[] = [];
+    for (const [i, p] of valid.entries()) {
+      const normP = normalizePath(p);
+      if (seenPaths.has(normP)) continue;
+      seenPaths.add(normP);
+      const existing = sourcesRef.current.find((s) => normalizePath(s.path) === normP), pendingName = pendingByPathRef.current.get(normP)?.item.name, stem = sanitizeSourceName(p.split(/[\\/]/).pop() || `source_${String(i + 1)}`, i);
+      let name = existing?.name ?? pendingName ?? stem, n = 2;
+      if (!existing && !pendingName && usedNames.has(name.toLowerCase())) { while (usedNames.has(`${stem}_${String(n)}`.toLowerCase())) n += 1; name = `${stem}_${String(n)}`; }
+      usedNames.add(name.toLowerCase());
+      newItems.push({ id: existing?.id ?? `src_${String(Date.now())}_${String(i)}`, name, path: p, format: inferFormat(p), sizeBytes: existing?.sizeBytes ?? 0, ...(existing?.rowCount !== undefined ? { rowCount: existing.rowCount } : {}) });
+    }
+    if (newItems.length > 0) setStagedItems(newItems);
+  }, [client]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -210,7 +232,7 @@ export function FilePickerIngest(): React.JSX.Element {
 
   const handlePickNative = async () => {
     try { const sel = await open({ multiple: true, filters: [{ name: 'Supported Data', extensions: ['csv', 'tsv', 'tab', 'parquet', 'pq', 'xlsx'] }] }); if (Array.isArray(sel)) acceptPaths(sel); else if (typeof sel === 'string') acceptPaths([sel]); }
-    catch (err: unknown) { showToast.error(`Failed to open file dialog: ${err instanceof Error ? err.message : String(err)}`); }
+    catch (err: unknown) { showToast.problem('Failed to open file dialog', err); }
   };
 
   return (
@@ -242,6 +264,16 @@ export function FilePickerIngest(): React.JSX.Element {
             </Group>
           ))}</div>
         </Card>
+      )}
+      {stagedItems.length > 0 && (
+        <PreIngestPreviewModal
+          opened
+          items={stagedItems}
+          defaultUniqueIdCol={uniqueIdCol}
+          defaultTruthCol={truthCol}
+          onConfirm={confirmIngest}
+          onCancel={() => setStagedItems([])}
+        />
       )}
     </Stack>
   );
