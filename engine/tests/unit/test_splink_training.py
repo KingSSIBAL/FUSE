@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import tempfile
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
@@ -878,7 +879,87 @@ def test_h5_holdout_rejects_negative_band_id_and_nonpositive_band_population(eph
     assert len(clerical_rows) == 1
 
     # Non-positive N_h with n_decided > 0 raises ValueError instead of inventing phantom population via GREATEST
-    with pytest.raises(ValueError, match="non-positive population"):
+    with pytest.raises(ValueError, match=r"Holdout band 1 has non-positive population N_h=0\.0 for 1 decided label\(s\)\."):
         training.compute_horvitz_thompson_truth_space_from_scored(con, zero_pop_sql, [10, 0, 10, 10])
-    with pytest.raises(ValueError, match="non-positive population"):
+    with pytest.raises(ValueError, match=r"Holdout band 1 has non-positive population N_h=-5\.0 for 1 decided label\(s\)\."):
         training.compute_horvitz_thompson_truth_space_from_scored(con, zero_pop_sql, {1: -5.0})
+
+
+def test_fixed_level_validation_raw_m_and_clamp_error_names(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Kill mutants in _raw_level_m, _parse_fixed_values, _validate_fixed_levels, _clamp_comparison_levels, and estimate_m_from_pairwise_labels."""
+    con = ephemeral_duckdb_con
+    lv_dict = SimpleNamespace(_m_probability=None, _comparison_level_dict={"m_probability": 0.42})
+    lv_fallback = cl.ExactMatch("fn").get_comparison("duckdb").comparison_levels[1]
+    assert training._raw_level_m(lv_dict) == pytest.approx(0.42)
+    assert training._raw_level_m(lv_fallback) == pytest.approx(0.95)
+
+    lv_unfixed_no_attr = SimpleNamespace(_m_probability=0.4)
+    lv_fixed = SimpleNamespace(_m_probability=0.6, _fix_m_probability=True)
+    fixed, unfixed, mass = training._validate_fixed_levels([lv_unfixed_no_attr, lv_fixed], "c1")
+    assert len(fixed) == 1
+    assert len(unfixed) == 1
+    assert mass == pytest.approx(0.6)
+
+    lv_bad = SimpleNamespace(_m_probability=1.5, _fix_m_probability=True)
+    with pytest.raises(ValueError, match=r"comparison 'my_col'.*\[1e-06, 0\.999999\]"):
+        training._parse_fixed_values([lv_bad], 2, "my_col")
+
+    comp_none = SimpleNamespace(output_column_name=None, comparison_levels=[lv_bad, SimpleNamespace(_m_probability=0.2)])
+    with pytest.raises(ValueError, match=r"comparison ''"):
+        training._clamp_comparison_levels(comp_none)
+
+    con.execute(
+        "CREATE TABLE fm_src (unique_id INT, fn VARCHAR); INSERT INTO fm_src VALUES (1, 'Ada'), (2, 'Ada'); CREATE TABLE fm_lbl (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); INSERT INTO fm_lbl VALUES (1, 2, 1.0);"
+    )
+    lnk = predict.create_splink_linker(con, "fm_src", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False)
+    lnk._settings_obj.comparisons[0].output_column_name = None
+    lnk._settings_obj.comparisons[0].comparison_levels[1]._fix_m_probability = True
+    lnk._settings_obj.comparisons[0].comparison_levels[1]._m_probability = 1.5
+    with pytest.raises(ValueError, match=r"comparison ''"):
+        training.estimate_m_from_pairwise_labels(lnk, "fm_lbl")
+
+
+def test_holdout_band_coverage_defaults_and_cutpoint_boundaries(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Kill mutants in _check_ht_band_coverage, _holdout_band_select_expr, _build_holdout_band_join_sql, and score_holdout_labels_with_linker."""
+    con = ephemeral_duckdb_con
+    # Missing decided labels in a positive-population band (< 1.0) returns [] / False
+    sub_one_sql = "SELECT 0 AS band_id, 1.0::DOUBLE AS clerical_match_score, 2.0::DOUBLE AS match_weight, TRUE AS found_by_blocking_rules"
+    assert training.compute_horvitz_thompson_truth_space_from_scored(con, sub_one_sql, {0: 0.5, 1: 0.5}) == []
+
+    # Direct _holdout_band_select_expr and _build_holdout_band_join_sql default require_bands=False
+    con.execute("CREATE TABLE hb_neg (unique_id_l INT, unique_id_r INT, band_id INT); INSERT INTO hb_neg VALUES (1, 2, -1);")
+    con.execute("CREATE TABLE hb_pos (unique_id_l INT, unique_id_r INT, band_id INT); INSERT INTO hb_pos VALUES (1, 2, 2);")
+    con.execute("CREATE TABLE hb_pred (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE, match_weight DOUBLE, found_by_blocking_rules BOOLEAN); INSERT INTO hb_pred VALUES (1, 2, 1.0, 1.5, TRUE);")
+    assert training._holdout_band_select_expr(con, "hb_neg", "CP") == ("CP", False)
+    assert training._holdout_band_select_expr(con, "hb_pos", "CP") == ("MAX(bl.band_id)", True)
+    join_sql = training._build_holdout_band_join_sql(con, "hb_pred", "hb_neg", "unique_id", (-4.0, 0.0, 4.0))
+    join_row = con.sql(join_sql).fetchone()
+    assert join_row is not None
+    assert join_row[-1] == 2
+
+    # Default cutpoints (-4.0, 0.0, 4.0) boundary straddling: +4.5, +3.5, +0.5, -0.5, -3.5, -4.5
+    w_a, w_b, w_c = 2.5, 1.5, 0.5
+    m_a, u_a = 2.0**w_a / (1.0 + 2.0**w_a), 1.0 / (1.0 + 2.0**w_a)
+    m_b, u_b = 2.0**w_b / (1.0 + 2.0**w_b), 1.0 / (1.0 + 2.0**w_b)
+    m_c, u_c = 2.0**w_c / (1.0 + 2.0**w_c), 1.0 / (1.0 + 2.0**w_c)
+
+    def _comp(col: str, m: float, u: float) -> dict[str, Any]:
+        return {
+            "output_column_name": col,
+            "comparison_levels": [
+                {"sql_condition": f'"{col}_l" IS NULL OR "{col}_r" IS NULL', "is_null_level": True},
+                {"sql_condition": f'"{col}_l" = "{col}_r"', "m_probability": m, "u_probability": u},
+                {"sql_condition": "ELSE", "m_probability": u, "u_probability": m},
+            ],
+        }
+
+    con.execute(
+        "CREATE TABLE cp_src (unique_id INT, a VARCHAR, b VARCHAR, c VARCHAR); "
+        "INSERT INTO cp_src VALUES (1,'1','1','1'), (2,'1','1','1'), (3,'1','1','0'), (4,'1','0','1'), (5,'1','0','0'), (6,'0','1','1'), (7,'0','0','0'), (8,'0','0','1'); "
+        "CREATE TABLE cp_lbl (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); "
+        "INSERT INTO cp_lbl VALUES (1,2,1.0), (1,3,1.0), (1,4,1.0), (1,5,0.0), (1,6,0.0), (1,7,0.0), (1,8,0.0);"
+    )
+    lnk_cp = predict.create_splink_linker(con, "cp_src", {"link_type": "dedupe_only", "probability_two_random_records_match": 0.5, "comparisons": [_comp("a", m_a, u_a), _comp("b", m_b, u_b), _comp("c", m_c, u_c)]}, validate_settings=False)
+    scored = training.score_holdout_labels_with_linker(lnk_cp, "cp_lbl")
+    by_pair = {(int(r["uid_l"]), int(r["uid_r"])): int(r["band_id"]) for r in scored}
+    assert by_pair == {(1, 2): 3, (1, 3): 2, (1, 4): 2, (1, 5): 2, (1, 6): 1, (1, 7): 0, (1, 8): 1}
