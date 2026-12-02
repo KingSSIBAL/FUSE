@@ -1538,7 +1538,7 @@ def persist_holdout_sample_round(
 
 def _child_job_ctx(ctx: JobContext, sub_kind: str, sub_params: dict[str, Any]) -> JobContext:
     cls = type(ctx)
-    return cls(job_id=ctx.job_id, kind=sub_kind, params=sub_params, store=ctx.store, cancel_flag=ctx.cancel_flag)
+    return cls(job_id=ctx.job_id, kind=sub_kind, params=sub_params, store=ctx.store, cancel_flag=ctx.cancel_flag, _active_cursors=ctx._active_cursors, _cursor_lock=ctx._cursor_lock)
 
 
 def run_holdout_benchmark_job(ctx: JobContext) -> None:

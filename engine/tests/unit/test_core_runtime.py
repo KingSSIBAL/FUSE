@@ -447,7 +447,15 @@ def test_memory_governor_limits_low_memory_and_temp_spill(tot_gb: float, av_gb: 
         assert gov.calculate_threads() == 1
     with patch.object(gov, "get_memory_info", return_value=MemoryInfo(16 * 1024**3, 4 * 1024**3)):
         assert gov.is_low_memory() is False
-        assert gov.calculate_threads() == max(1, os.cpu_count() or 1)
+        exp_threads = min(max(1, os.cpu_count() or 1), max(1, gov.calculate_duckdb_memory_limit() // (384 << 20)))
+        assert gov.calculate_threads() == exp_threads
+    with patch("os.cpu_count", return_value=16):
+        assert MemoryGovernor(override_mem_limit=768 << 20).calculate_threads() == 2
+        assert MemoryGovernor(override_mem_limit=767 << 20).calculate_threads() == 1
+        assert MemoryGovernor(override_mem_limit=16 << 30).calculate_threads() == 16
+        assert MemoryGovernor(override_mem_limit=256 << 20, override_threads=6).calculate_threads() == 6
+    with patch("os.cpu_count", return_value=3):
+        assert MemoryGovernor(override_mem_limit=16 << 30).calculate_threads() == 3
 
     tp = tmp_path / "temp"
     fb = Path(tempfile.gettempdir()) / "fused_temp"

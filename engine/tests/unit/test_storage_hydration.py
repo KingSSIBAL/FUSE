@@ -471,3 +471,37 @@ def test_parents4_extensions_and_external_con_hydration(tmp_path: Path, monkeypa
         assert con.execute("SELECT table_name FROM information_schema.tables WHERE table_name='norm_adhoc'").fetchall() == []
     finally:
         pre_hyd.close()
+
+
+def test_hydrate_sources_uses_file_row_number_and_falls_back_when_column_exists(tmp_path: Path) -> None:
+    """Verify _hydrate_sources mounts file_row_number + 1 AS __row with explicit cols and falls back only when file_row_number exists."""
+    proj_dir = tmp_path / "frn_hydrate"
+    with ProjectStore.open_project(proj_dir, hydrate=False) as st:
+        pq.write_table(pa.table({"raw_id": ["u1", "u2"], "fn": ["Ada", "Bob"]}), st.sources_dir / "plain.parquet")
+        pq.write_table(pa.table({"id": [10, 20], "fn": ["G", "H"]}), st.sources_dir / "unmapped.parquet")
+        pq.write_table(pa.table({"file_row_number": [70, 80], "fn": ["Cat", "Dan"]}), st.sources_dir / "has_frn.parquet")
+        pq.write_table(pa.table({"File_Row_Number": [90, 95], "fn": ["Eve", "Fay"]}), st.sources_dir / "has_frn_ci.parquet")
+        st.write_config({**st.read_config(), "sources": [{"name": "plain", "mapping": {"raw_id": "unique_id"}}]})
+
+        con = st.get_duckdb_connection()
+        mounted = st.hydrate_views(con)
+        assert {"src_plain", "src_unmapped", "src_has_frn", "src_has_frn_ci"} <= set(mounted)
+
+        vdefs = dict(con.execute("SELECT view_name, sql FROM duckdb_views() WHERE view_name IN ('src_plain', 'src_unmapped', 'src_has_frn', 'src_has_frn_ci')").fetchall())
+        for vname in ("src_plain", "src_unmapped"):
+            assert "(file_row_number + 1) AS __row" in vdefs[vname]
+            assert "file_row_number =" in vdefs[vname]
+            assert "row_number() OVER ()" not in vdefs[vname]
+            assert ", * FROM" not in vdefs[vname]
+
+        plain_desc = con.execute("DESCRIBE src_plain").fetchall()
+        assert [(r[0], r[1]) for r in plain_desc] == [("__row", "BIGINT"), ("unique_id", "VARCHAR"), ("fn", "VARCHAR")]
+        assert con.execute("SELECT __row, unique_id, fn FROM src_plain ORDER BY __row").fetchall() == [(1, "u1", "Ada"), (2, "u2", "Bob")]
+        unmapped_desc = con.execute("DESCRIBE src_unmapped").fetchall()
+        assert [(r[0], r[1]) for r in unmapped_desc] == [("__row", "BIGINT"), ("id", "BIGINT"), ("fn", "VARCHAR")]
+        assert con.execute("SELECT __row, id, fn FROM src_unmapped ORDER BY __row").fetchall() == [(1, 10, "G"), (2, 20, "H")]
+
+        for vname, expected_vals in (("src_has_frn", [(1, 70, "Cat"), (2, 80, "Dan")]), ("src_has_frn_ci", [(1, 90, "Eve"), (2, 95, "Fay")])):
+            assert "row_number() OVER () AS __row" in vdefs[vname]
+            assert "file_row_number=true" not in vdefs[vname]
+            assert con.execute(f"SELECT * FROM {vname} ORDER BY __row").fetchall() == expected_vals
