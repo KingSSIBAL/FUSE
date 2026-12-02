@@ -479,7 +479,7 @@ def write_parquet_atomic(store: Any, query_sql: str, target_path: Path | str, *,
     with nullcontext(con) if con is not None else closing(store.get_duckdb_cursor()) as tc:
         rows = copy_parquet_atomic(tc, query_sql, fp)
         if mount_view_as:
-            _mount_view(tc, mount_view_as, f"SELECT * FROM read_parquet({sql_str(fp.resolve())})")
+            _mount_view(tc, mount_view_as, f"SELECT * FROM read_parquet({sql_str(fp)})")
             store.update_table_count(mount_view_as, rows)
             if hasattr(store, "_hydrated_views"):
                 store._hydrated_views.add(mount_view_as) if isinstance(store._hydrated_views, set) else store._hydrated_views.append(mount_view_as)

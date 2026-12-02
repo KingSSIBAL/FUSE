@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { z } from 'zod';
 import { Button } from '@mantine/core';
 import { Shield, RefreshCw, AlertTriangle } from 'lucide-react';
@@ -13,13 +13,28 @@ export const SltPostMessageSchema = z.union([
   z.looseObject({ type: z.string().refine((t) => t !== 'FUSE.columns' && t !== 'FUSE.hotkey').optional(), nonce: z.string().min(22), scores_visible: z.boolean() }),
 ]);
 
+export interface SltDecisionPayload {
+  uid_l: string;
+  uid_r: string;
+  src_l: string;
+  src_r: string;
+  decision: 'match' | 'non_match' | 'unsure';
+  clerical_match_score: number | null;
+  scores_visible: boolean;
+}
+
+export interface SltBridgeHandle {
+  postDecision: (payload: SltDecisionPayload) => void;
+}
+
 export function SltIframeBridge(p: {
   ticketUrl: string | null; ticketNonce: string | null; ticketError?: string | null | undefined; expectedOrigin?: string | undefined; iframeRef?: React.RefObject<HTMLIFrameElement | null> | undefined;
+  bridgeRef?: React.RefObject<SltBridgeHandle | null> | undefined;
   scoresVisible: boolean; visibleColumns?: string[] | null | undefined; activePair?: { uid_l: string; uid_r: string; src_l?: string | undefined; src_r?: string | undefined } | null | undefined;
   onRetryTicket?: (() => void) | undefined; onColumnsDiscovered?: ((all: string[], vis: string[]) => void) | undefined;
   onLabelsValidated?: ((rows: ValidatedLabelEntry[]) => void) | undefined; onMessage?: ((data: unknown) => void) | undefined; className?: string | undefined;
 }): React.JSX.Element {
-  const { ticketUrl, ticketNonce, ticketError, expectedOrigin, iframeRef: extRef, scoresVisible, visibleColumns, activePair, onRetryTicket, onColumnsDiscovered, onLabelsValidated, onMessage, className = '' } = p;
+  const { ticketUrl, ticketNonce, ticketError, expectedOrigin, iframeRef: extRef, bridgeRef, scoresVisible, visibleColumns, activePair, onRetryTicket, onColumnsDiscovered, onLabelsValidated, onMessage, className = '' } = p;
   const internalRef = useRef<HTMLIFrameElement | null>(null), iframeRef = extRef ?? internalRef;
   const [loadSeq, setLoadSeq] = useState(0), [loadError, setLoadError] = useState<string | null>(null), theme = useUIStore((s) => s.theme);
 
@@ -33,6 +48,15 @@ export function SltIframeBridge(p: {
     if (activePair) send({ type: 'FUSE.select_pair', uid_l: activePair.uid_l, uid_r: activePair.uid_r, src_l: activePair.src_l || 'default', src_r: activePair.src_r || 'default' });
     if (visibleColumns) send({ type: 'FUSE.set_visible_columns', visible_columns: visibleColumns });
   }, [theme, scoresVisible, activePair, visibleColumns, loadSeq, ticketNonce, iframeRef]);
+  useImperativeHandle(bridgeRef, () => ({
+    postDecision: (payload: SltDecisionPayload) => {
+      const cw = iframeRef.current?.contentWindow;
+      if (!cw || !ticketNonce) return;
+      try {
+        cw.postMessage({ type: 'FUSE.decision', nonce: ticketNonce, ...payload }, '*');
+      } catch { /* ignore */ }
+    },
+  }), [ticketNonce, iframeRef]);
 
   useEffect(() => {
     const onMsg = (ev: MessageEvent) => {

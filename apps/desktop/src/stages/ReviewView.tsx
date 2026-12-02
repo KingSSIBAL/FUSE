@@ -6,7 +6,7 @@ import { ArrowRight, CheckSquare, Activity, History, AlertCircle, Sparkles, Awar
 import { useUIStore } from '@/state/useUIStore';
 import { useReviewStore } from '@/state/useReviewStore';
 import { useEngine } from '@/context/EngineContext';
-import { SltIframeBridge } from '@/features/review/SltIframeBridge';
+import { SltIframeBridge, type SltBridgeHandle, type SltDecisionPayload } from '@/features/review/SltIframeBridge';
 import { BridgeInspectionBanner, HoldoutRoundBanner, HoldoutSampleButton } from '@/features/review/HoldoutAndBridgeControls';
 import { FocusReviewSplit, FocusShortcutStrip, PriorRoundsTable, ReviewActionsBar, ReviewHeaderBar, RoundSummaryCard } from '@/features/review/ReviewRoundControls';
 import { AccuracyDashboard, PairwiseLabelImportModal, WaterfallChartViewer } from '@/features/dashboard/AccuracyDashboard';
@@ -21,11 +21,13 @@ export function ReviewView(): React.JSX.Element {
   );
   const { client, endpoint, status: engineStatus } = useEngine();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const bridgeRef = useRef<SltBridgeHandle | null>(null);
   const [allCols, setAllCols] = useState<string[]>([]), [visCols, setVisCols] = useState<string[] | null>(null);
   const [importOpen, setImportOpen] = useState(false), [importKind, setImportKind] = useState<'imported' | 'holdout'>('imported');
   const [dashDefaultMode, setDashDefaultMode] = useState<'auto' | 'holdout'>('auto');
+  const handlePostDecision = useCallback((payload: SltDecisionPayload) => { bridgeRef.current?.postDecision(payload); }, []);
 
-  const s = useReviewSession({ client, endpoint, engineStatus, iframeRef, isFocusMode, currentTab });
+  const s = useReviewSession({ client, endpoint, engineStatus, onPostDecision: handlePostDecision, isFocusMode, currentTab });
   useEffect(() => { setAllCols([]); setVisCols(null); setImportKind('imported'); setDashDefaultMode('auto'); }, [s.currentProjectId]);
 
   const serverDone = s.activeRoundData?.labeled_count != null ? s.activeRoundData.labeled_count >= s.totalPairs : (s.activeRoundData?.current_index != null && s.activeRoundData.current_index >= s.totalPairs);
@@ -84,7 +86,7 @@ export function ReviewView(): React.JSX.Element {
   if (isFocusMode) {
     const blindTitle = s.isBlindLocked ? 'Blind holdout quarantine active' : s.activePair?.isClusterSynthetic ? 'Bridge cluster candidate' : 'Match scores hidden';
     const blindHint = s.isBlindLocked ? 'Match weights and waterfall charts stay hidden while a 4-band holdout dataset is in progress.' : s.activePair?.isClusterSynthetic ? 'Use the bridge resolution controls above to merge, attach, or split this record.' : 'Scores start hidden to reduce anchoring bias. Press B or toggle Blind Mode to inspect the waterfall.';
-    const sltFocusEl = <SltIframeBridge className="h-full min-h-0 flex-1" ticketUrl={s.iframeUrl} ticketNonce={s.nonce} ticketError={s.ticketError} expectedOrigin={s.expectedOrigin} iframeRef={iframeRef} scoresVisible={s.scoresVisible} visibleColumns={visCols} activePair={s.activePair} onRetryTicket={() => { void s.refreshTicket(); }} onLabelsValidated={s.handleIframeLabels} onColumnsDiscovered={handleColumnsDiscovered} />;
+    const sltFocusEl = <SltIframeBridge className="h-full min-h-0 flex-1" ticketUrl={s.iframeUrl} ticketNonce={s.nonce} ticketError={s.ticketError} expectedOrigin={s.expectedOrigin} iframeRef={iframeRef} bridgeRef={bridgeRef} scoresVisible={s.scoresVisible} visibleColumns={visCols} activePair={s.activePair} onRetryTicket={() => { void s.refreshTicket(); }} onLabelsValidated={s.handleIframeLabels} onColumnsDiscovered={handleColumnsDiscovered} />;
     const wfFocusEl = s.scoresVisible && s.activePair && !s.activePair.isClusterSynthetic ? <WaterfallChartViewer uid_l={s.activePair.uid_l} uid_r={s.activePair.uid_r} {...(s.activePair.src_l ? { src_l: s.activePair.src_l } : {})} {...(s.activePair.src_r ? { src_r: s.activePair.src_r } : {})} height={170} /> : null;
     return (
       <div className="fixed inset-0 z-40 h-screen w-screen overflow-hidden flex flex-col bg-background">
@@ -113,7 +115,7 @@ export function ReviewView(): React.JSX.Element {
             <Stack gap="sm">
               {bannersEl}
               {s.activeRoundId && s.truthCol !== null && <Paper withBorder p="xs"><Group justify="space-between" wrap="wrap" gap="xs"><Group gap="xs"><Award size={14} /><Text size="xs">Simulate oracle clerical review from ground-truth <code>{s.truthCol || 'cluster'}</code>:</Text></Group><Button size="xs" variant="default" data-testid="auto-label-round-btn" loading={s.isAutoLabeling} disabled={s.isAutoLabeling} onClick={s.handleAutoLabel}>Auto-Label Round (Answer Key)</Button></Group></Paper>}
-              <SltIframeBridge className="h-[340px]" ticketUrl={s.iframeUrl} ticketNonce={s.nonce} ticketError={s.ticketError} expectedOrigin={s.expectedOrigin} iframeRef={iframeRef} scoresVisible={s.scoresVisible} visibleColumns={visCols} activePair={s.activePair} onRetryTicket={() => { void s.refreshTicket(); }} onLabelsValidated={s.handleIframeLabels} onColumnsDiscovered={handleColumnsDiscovered} />
+              <SltIframeBridge className="h-[340px]" ticketUrl={s.iframeUrl} ticketNonce={s.nonce} ticketError={s.ticketError} expectedOrigin={s.expectedOrigin} iframeRef={iframeRef} bridgeRef={bridgeRef} scoresVisible={s.scoresVisible} visibleColumns={visCols} activePair={s.activePair} onRetryTicket={() => { void s.refreshTicket(); }} onLabelsValidated={s.handleIframeLabels} onColumnsDiscovered={handleColumnsDiscovered} />
               {s.scoresVisible && s.activePair && !s.activePair.isClusterSynthetic && <Paper withBorder p="sm"><WaterfallChartViewer uid_l={s.activePair.uid_l} uid_r={s.activePair.uid_r} {...(s.activePair.src_l ? { src_l: s.activePair.src_l } : {})} {...(s.activePair.src_r ? { src_r: s.activePair.src_r } : {})} height={190} /></Paper>}
               {actionsEl}
             </Stack>

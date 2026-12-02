@@ -113,12 +113,27 @@ def _preset_base_dir() -> Path:
     return Path(os.environ.get("APPDATA") or Path.home()) / "FUSE" / "presets"
 
 
+_WIN_DRIVE_ROOTS: tuple[str, ...] = tuple(f"{c}:\\" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def _resolve_local_abs_path(stripped: str) -> Path:
+    resolved_abs = os.path.realpath(stripped)
+    abs_norm = os.path.normcase(resolved_abs)
+    safe_root = next((os.path.normcase(r) for r in _WIN_DRIVE_ROOTS if abs_norm.startswith(os.path.normcase(r))), None) if os.name == "nt" else os.sep
+    if safe_root is None or not abs_norm.startswith(safe_root):
+        raise ValueError("Absolute project paths must reside on a local drive root.")
+    return Path(resolved_abs)
+
+
 def _resolve_project_path(raw_path: str) -> Path:
     if "\0" in raw_path or len(raw_path) > 4096:
         raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_PROJECT_PATH", "Project path contains invalid characters or exceeds maximum length.", "Provide a valid filesystem path without null bytes.")
-    p = Path(raw_path.strip())
+    stripped = raw_path.strip()
+    if stripped.startswith("\\\\"):
+        raise ValueError("UNC and Windows device paths are not permitted for project directories.")
+    p = Path(stripped)
     if p.is_absolute():
-        return p.resolve()
+        return _resolve_local_abs_path(stripped)
     if p.drive:
         raise ValueError("Relative project paths must not specify a drive letter.")
     base = _fuse_data_dir()

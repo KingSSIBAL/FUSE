@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 async def test_relative_project_path_traversal_rejected_by_endpoints(client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify relative project paths cannot escape the managed projects directory via create or open endpoints."""
     monkeypatch.setenv("FUSED_DATA_DIR", str(tmp_path))
-    for bad_path in ("../outside", "projects/../WebView2Data", "projects/..", "projects", ".", "C:relative", "a" * 35_000):
+    for bad_path in ("../outside", "projects/../WebView2Data", "projects/..", "projects", ".", "C:relative", r"\\evil-smb\share\proj", r"\\.\C:\proj", "a" * 35_000):
         r_create = await client.post("/api/v1/projects/create", json={"name": "Bad", "path": bad_path})
         assert r_create.status_code == 400, (bad_path, r_create.text)
         assert r_create.json()["code"] == "INVALID_PROJECT_PATH"

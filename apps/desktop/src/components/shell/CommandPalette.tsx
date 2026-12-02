@@ -108,7 +108,10 @@ export function CommandPalette({ isOpen: propOpen, onClose: propClose }: Command
   if (!isOpen) return null;
 
   return (
-    <Modal opened={isOpen} onClose={handleClose} withCloseButton={false} size="lg" padding={0} title="Command Palette" transitionProps={{ duration: 150, timingFunction: 'ease-out' }} styles={{ header: { display: 'none' }, content: { boxShadow: OVERLAY_SHADOW } }}>
+    <Modal.Root opened={isOpen} onClose={handleClose} size="lg" padding={0} transitionProps={{ duration: 150, timingFunction: 'ease-out' }}>
+      <Modal.Overlay />
+      <Modal.Content aria-label="Command Palette" style={{ boxShadow: OVERLAY_SHADOW }}>
+        <Modal.Body style={{ padding: 0 }}>
       <div className="bg-card text-foreground">
         <div className="p-3 border-b border-border">
           <TextInput
@@ -164,6 +167,8 @@ export function CommandPalette({ isOpen: propOpen, onClose: propClose }: Command
           })}
         </div>
       </div>
-    </Modal>
+        </Modal.Body>
+      </Modal.Content>
+    </Modal.Root>
   );
 }

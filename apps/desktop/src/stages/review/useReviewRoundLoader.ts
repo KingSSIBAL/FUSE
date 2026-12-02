@@ -1,4 +1,3 @@
-import type React from 'react';
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import { useShallow } from 'zustand/react/shallow';
@@ -13,6 +12,7 @@ import {
 } from '@/api/client';
 import { queryKeys } from '@/api/queryKeys';
 import type { EngineStatus } from '@/context/EngineContext';
+import type { SltDecisionPayload } from '@/features/review/SltIframeBridge';
 import type { ValidatedLabelEntry } from '@/features/review/labelValidator';
 import { useProjectGuard, useRetrainRound, useReviewTicket } from '@/features/review/useReviewHooks';
 import { markDownstreamStale } from '@/lib/columnUtils';
@@ -88,9 +88,10 @@ const countCompletedPairs = (pairs: readonly CandidatePair[], resumedIdx: number
 
 export function useReviewSession(p: {
   client: ApiClient | null; endpoint: EngineEndpoint | null; engineStatus: EngineStatus;
-  iframeRef: React.RefObject<HTMLIFrameElement | null>; isFocusMode: boolean; currentTab: string;
+  onPostDecision?: ((payload: SltDecisionPayload) => void) | undefined;
+  isFocusMode: boolean; currentTab: string;
 }) {
-  const { client, endpoint, engineStatus, iframeRef, isFocusMode, currentTab } = p;
+  const { client, endpoint, engineStatus, onPostDecision, isFocusMode, currentTab } = p;
   const qc = useContext(QueryClientContext);
   const { pendingAction, projMeta, outputsStatus } = useUIStore(
     useShallow((s) => ({ pendingAction: s.pendingAction, projMeta: s.projectMetadata, outputsStatus: s.stageStatuses.outputs.status })),
@@ -450,11 +451,15 @@ export function useReviewSession(p: {
     const normalizedSt = rawDraftNote !== undefined && (!trimmedNote || trimmedNote.length === 0) ? { ...st, note: null } : st;
     const syncedCount = countCompletedPairs(useReviewStore.getState().candidatePairs, resumedIdxRef.current, priorLabeledRef.current ?? activeRoundData?.labeled_count ?? null, decidedIdxRef.current);
     useReviewStore.setState({ labelledCount: syncedCount });
-    if (iframeRef.current?.contentWindow && nonce) {
-      try {
-        iframeRef.current.contentWindow.postMessage({ type: 'FUSE.decision', nonce, uid_l: pair.uid_l, uid_r: pair.uid_r, src_l: pair.src_l || 'default', src_r: pair.src_r || 'default', decision: dec, clerical_match_score: normalizedSt.clerical_match_score, scores_visible: isBlindLocked ? false : (normalizedSt.scores_visible ?? !hideScores) }, '*');
-      } catch { /* ignore */ }
-    }
+    onPostDecision?.({
+      uid_l: pair.uid_l,
+      uid_r: pair.uid_r,
+      src_l: pair.src_l || 'default',
+      src_r: pair.src_r || 'default',
+      decision: dec,
+      clerical_match_score: normalizedSt.clerical_match_score,
+      scores_visible: isBlindLocked ? false : (normalizedSt.scores_visible ?? !hideScores),
+    });
     const persistPromise = persistEntry(normalizedSt, normalizedSt.timestamp);
     if (syncedCount >= totalPairs) useReviewStore.getState().nextPair();
     else advanceNext();
