@@ -890,3 +890,80 @@ describe('PredictClusterSlider wide [-60, 60] thresholds and TrainingOptionsPane
     expect(maxPairsInput.placeholder).toContain('5M');
   });
 });
+
+describe('PredictClusterSlider Re-cluster Only action and -4.0 prune floor', () => {
+  beforeEach(resetPanelEnv);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('hides Re-cluster Only when unscored, skips POST /api/v1/predict when clicked, updates auto threshold, and disables below -4.0', async () => {
+    const user = userEvent.setup();
+    let predictPosts = 0;
+    const clusterPayloads: Array<Record<string, unknown>> = [];
+    let isScored = false;
+    const successSpy = vi.spyOn(showToast, 'success');
+
+    server.use(
+      http.post('*/api/v1/predict/preflight', () =>
+        HttpResponse.json(
+          isScored
+            ? { estimated_pairs: 12, estimated_clusters: 4, estimated_singletons: 2 }
+            : { estimated_pairs: 40, estimated_clusters: null, pairs_above_threshold: null },
+        ),
+      ),
+      http.post('*/api/v1/predict', () => {
+        predictPosts += 1;
+        return HttpResponse.json({ job_id: 'job_should_not_run' });
+      }),
+      http.post('*/api/v1/predict/cluster', async ({ request }) => {
+        clusterPayloads.push((await request.json()) as Record<string, unknown>);
+        return HttpResponse.json({ job_id: 'job_recluster_only' });
+      }),
+      http.get('*/api/v1/jobs/:id', () => HttpResponse.json({ status: 'done' })),
+      http.get('*/api/v1/training/models', () =>
+        HttpResponse.json({ rows: [{ version: 'v1', applied: true, threshold_weight: 5.6 }] }),
+      ),
+    );
+
+    const first = renderWithProviders(<PredictClusterSlider />);
+    await screen.findByText('40 pairs');
+    await waitFor(() => expect(screen.queryByTestId('recluster-only-btn')).toBeNull());
+    first.unmount();
+
+    isScored = true;
+    useUIStore.getState().updateProjectMetadata({ hasPredictions: true });
+    renderWithProviders(<PredictClusterSlider />);
+    const reclusterBtn = (await screen.findByTestId('recluster-only-btn')) as HTMLButtonElement;
+    expect(reclusterBtn.disabled).toBe(false);
+
+    const numInput = screen.getByLabelText('Match weight cutoff threshold') as HTMLInputElement;
+    fireEvent.change(numInput, { target: { value: '-4.1' } });
+    expect(reclusterBtn.disabled).toBe(true);
+
+    fireEvent.change(numInput, { target: { value: '-4.0' } });
+    expect(reclusterBtn.disabled).toBe(false);
+
+    await user.click(screen.getByLabelText('Auto threshold'));
+    await user.click(reclusterBtn);
+
+    await waitFor(() => {
+      expect(predictPosts).toBe(0);
+      expect(clusterPayloads).toEqual([
+        {
+          model_version: 'v1',
+          threshold_match_weight: -4,
+          auto_threshold: true,
+          method: 'connected_components',
+          ties_method: 'lowest_id',
+          hairball_node_cutoff: 500,
+        },
+      ]);
+      expect(useUIStore.getState().projectMetadata?.hasClusters).toBe(true);
+      expect(useUIStore.getState().projectMetadata?.decisionThreshold).toBe(5.6);
+      expect(useUIStore.getState().stageStatuses.matching.status).toBe('done');
+      expect(successSpy).toHaveBeenCalledWith('Graph re-clustering complete.');
+    });
+    successSpy.mockRestore();
+  });
+});

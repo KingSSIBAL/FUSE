@@ -9,7 +9,7 @@ import { queryKeys } from '@/api/queryKeys';
 import { useUIStore } from '@/state/useUIStore';
 import { useReviewStore } from '@/state/useReviewStore';
 import { BridgeInspectionBanner } from './HoldoutAndBridgeControls';
-import { PriorRoundsTable, ReviewActionsBar, RoundSummaryCard } from './ReviewRoundControls';
+import { FocusShortcutStrip, PriorRoundsTable, ReviewActionsBar, ReviewHeaderBar, RoundSummaryCard } from './ReviewRoundControls';
 
 describe('ReviewActionsBar semantic tokens & PriorRoundsTable numeric formatting', () => {
   beforeEach(() => {
@@ -274,5 +274,71 @@ describe('RoundSummaryCard 2-consecutive-round stabilization gate', () => {
     );
     expect(screen.getByText('[0.875, 1.000] (approx. 95% CI, delta method)')).toBeInstanceOf(HTMLElement);
     expect(screen.getByText('Estimated HT F1')).toBeInstanceOf(HTMLElement);
+  });
+});
+
+describe('ReviewHeaderBar Focus Mode progress, queue_source & FocusShortcutStrip', () => {
+  beforeEach(() => {
+    useUIStore.getState().resetUIStore();
+    useReviewStore.getState().resetReviewStore();
+  });
+
+  it('renders Focus Mode progress, queue_source badge, and R Retrain shortcut cleanly with axe compliance', async () => {
+    const { container, rerender } = renderWithProviders(
+      <>
+        <ReviewHeaderBar
+          isFocusMode={true}
+          roundLabel="Round 4"
+          isHoldout={false}
+          isBridgeMode={false}
+          showQueueControls={true}
+          totalPairs={10}
+          activePairIndex={2}
+          labelledCount={3}
+          queueSource="suspicious"
+          allCols={[]}
+          visCols={null}
+          onToggleCol={() => {}}
+          isBlindLocked={false}
+          hideScores={true}
+          onToggleScores={() => {}}
+          onToggleFocus={() => {}}
+          onHoldoutReady={() => {}}
+          onError={() => {}}
+        />
+        <FocusShortcutStrip />
+      </>,
+    );
+
+    expect(screen.getByTestId('focus-progress-group').textContent).toContain('Labeled 3 / 10');
+    expect(screen.getByRole('progressbar', { name: 'Review round labeling progress' }).getAttribute('aria-valuenow')).toBe('30');
+    expect(screen.getByTestId('focus-queue-source-badge').textContent).toBe('source: suspicious');
+    expect(screen.getByTestId('focus-shortcut-strip').textContent).toContain('Retrain');
+    expect(await axe(container)).toHaveNoViolations();
+
+    rerender(
+      <ReviewHeaderBar
+        isFocusMode={false}
+        roundLabel="Round 4"
+        isHoldout={false}
+        isBridgeMode={false}
+        showQueueControls={true}
+        totalPairs={10}
+        activePairIndex={2}
+        labelledCount={3}
+        queueSource="suspicious"
+        allCols={[]}
+        visCols={null}
+        onToggleCol={() => {}}
+        isBlindLocked={false}
+        hideScores={true}
+        onToggleScores={() => {}}
+        onToggleFocus={() => {}}
+        onHoldoutReady={() => {}}
+        onError={() => {}}
+      />,
+    );
+    expect(screen.queryByTestId('focus-progress-group')).toBeNull();
+    expect(screen.queryByTestId('focus-queue-source-badge')).toBeNull();
   });
 });

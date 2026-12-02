@@ -30,9 +30,20 @@ export function ReviewView(): React.JSX.Element {
   const s = useReviewSession({ client, endpoint, engineStatus, onPostDecision: handlePostDecision, isFocusMode, currentTab });
   useEffect(() => { setAllCols([]); setVisCols(null); setImportKind('imported'); setDashDefaultMode('auto'); }, [s.currentProjectId]);
 
+  const targetRoundId = s.activeRoundId || s.activeRoundData?.id || null;
+  const storeQueueSource = useReviewStore((st) => st.queueSource);
+  const activePairQueueSource = (s.activePair as { queue_source?: string | null } | null)?.queue_source ?? (storeQueueSource || null);
   const serverDone = s.activeRoundData?.labeled_count != null ? s.activeRoundData.labeled_count >= s.totalPairs : (s.activeRoundData?.current_index != null && s.activeRoundData.current_index >= s.totalPairs);
   const isFinished = !s.isBridgeMode && s.totalPairs > 0 && (s.activeRoundData?.status === 'ready_to_retrain' || s.activeRoundData?.status === 'completed' || serverDone || s.labelledCount >= s.totalPairs) && !s.hasPendingSubmissions;
   const hotkeysActive = (isFocusMode || currentTab === 'queue') && s.totalPairs > 0 && !isFinished && !importOpen;
+  const canRetrainHotkey =
+    (isFocusMode || currentTab === 'queue') &&
+    !importOpen &&
+    !s.isHoldout &&
+    Boolean(targetRoundId) &&
+    !s.activeRoundData?.model_out_version &&
+    !(s.retrain.isPending || s.retrain.isPolling || s.isRetrainJob) &&
+    (isFinished || s.labelledCount > 0);
   const hk = (fn: () => void) => () => { if (!hotkeysActive || useUIStore.getState().activeModal !== null) return; fn(); };
   useHotkeys([
     ['m', hk(() => s.handleDecision('match'))], ['y', hk(() => s.handleDecision('match'))], ['1', hk(() => s.handleDecision('match'))],
@@ -40,10 +51,14 @@ export function ReviewView(): React.JSX.Element {
     ['u', hk(() => s.handleDecision('unsure'))], ['3', hk(() => s.handleDecision('unsure'))],
     ['ArrowRight', hk(s.advanceNext)], ['ArrowLeft', hk(s.advancePrev)], ['Backspace', hk(s.advancePrev)], ['mod+z', hk(s.advancePrev)],
     ['b', hk(() => { if (!s.isBlindLocked) s.toggleHideScores(); })],
+    ['r', () => {
+      if (canRetrainHotkey && targetRoundId && useUIStore.getState().activeModal === null) {
+        s.retrain.mutate(targetRoundId);
+      }
+    }],
   ]);
 
   const roundLabel = s.activeRoundData?.round_number != null ? `Round ${String(s.activeRoundData.round_number)}` : s.activeRoundId ? (/^[0-9a-f-]{20,}$/i.test(s.activeRoundId) ? 'Round 1' : `Round ${s.activeRoundId}`) : null;
-  const targetRoundId = s.activeRoundId || s.activeRoundData?.id || null;
   const cleanVer = (s.activeModelVer ?? '1').replace(/^v/i, '') || '1';
   const openHoldoutReady = (rid?: string | null) => { s.selectRound(rid ?? null, true); setActiveSubStep('review', 'queue'); };
   const openHoldoutImport = () => { setImportKind('holdout'); setImportOpen(true); };
@@ -68,7 +83,7 @@ export function ReviewView(): React.JSX.Element {
 
   const toggleCol = useCallback((c: string) => setVisCols((p) => { const cur = p ?? allCols; return cur.includes(c) ? cur.filter((x) => x !== c) : [...cur, c]; }), [allCols]);
   const headerInner = (
-    <ReviewHeaderBar isFocusMode={isFocusMode} roundLabel={roundLabel} isHoldout={s.isHoldout} isBridgeMode={s.isBridgeMode} showQueueControls={showQueueControls} totalPairs={s.totalPairs} activePairIndex={s.activePairIndex} allCols={allCols} visCols={visCols} onToggleCol={toggleCol} isBlindLocked={s.isBlindLocked} hideScores={s.hideScores} onToggleScores={s.toggleHideScores} onToggleFocus={() => setFocusMode(!isFocusMode)} onHoldoutReady={openHoldoutReady} onError={s.setRoundsError} />
+    <ReviewHeaderBar isFocusMode={isFocusMode} roundLabel={roundLabel} isHoldout={s.isHoldout} isBridgeMode={s.isBridgeMode} showQueueControls={showQueueControls} totalPairs={s.totalPairs} activePairIndex={s.activePairIndex} labelledCount={s.labelledCount} queueSource={activePairQueueSource} allCols={allCols} visCols={visCols} onToggleCol={toggleCol} isBlindLocked={s.isBlindLocked} hideScores={s.hideScores} onToggleScores={s.toggleHideScores} onToggleFocus={() => setFocusMode(!isFocusMode)} onHoldoutReady={openHoldoutReady} onError={s.setRoundsError} />
   );
 
   const alertsEl = (
@@ -114,7 +129,7 @@ export function ReviewView(): React.JSX.Element {
           {s.totalPairs === 0 ? emptyQueueEl : isFinished ? summaryEl(() => { void s.handleStartRound(); }) : (
             <Stack gap="sm">
               {bannersEl}
-              {s.activeRoundId && s.truthCol !== null && <Paper withBorder p="xs"><Group justify="space-between" wrap="wrap" gap="xs"><Group gap="xs"><Award size={14} /><Text size="xs">Simulate oracle clerical review from ground-truth <code>{s.truthCol || 'cluster'}</code>:</Text></Group><Button size="xs" variant="default" data-testid="auto-label-round-btn" loading={s.isAutoLabeling} disabled={s.isAutoLabeling} onClick={s.handleAutoLabel}>Auto-Label Round (Answer Key)</Button></Group></Paper>}
+              {s.activeRoundId && Boolean(s.truthCol) && <Paper withBorder p="xs"><Group justify="space-between" wrap="wrap" gap="xs"><Group gap="xs"><Award size={14} /><Text size="xs">Simulate oracle clerical review from ground-truth <code>{s.truthCol}</code>:</Text></Group><Button size="xs" variant="default" data-testid="auto-label-round-btn" loading={s.isAutoLabeling} disabled={s.isAutoLabeling} onClick={s.handleAutoLabel}>Auto-Label Round (Answer Key)</Button></Group></Paper>}
               <SltIframeBridge className="h-[340px]" ticketUrl={s.iframeUrl} ticketNonce={s.nonce} ticketError={s.ticketError} expectedOrigin={s.expectedOrigin} iframeRef={iframeRef} bridgeRef={bridgeRef} scoresVisible={s.scoresVisible} visibleColumns={visCols} activePair={s.activePair} onRetryTicket={() => { void s.refreshTicket(); }} onLabelsValidated={s.handleIframeLabels} onColumnsDiscovered={handleColumnsDiscovered} />
               {s.scoresVisible && s.activePair && !s.activePair.isClusterSynthetic && <Paper withBorder p="sm"><WaterfallChartViewer uid_l={s.activePair.uid_l} uid_r={s.activePair.uid_r} {...(s.activePair.src_l ? { src_l: s.activePair.src_l } : {})} {...(s.activePair.src_r ? { src_r: s.activePair.src_r } : {})} height={190} /></Paper>}
               {actionsEl}

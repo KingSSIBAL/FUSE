@@ -79,6 +79,8 @@ const parseSuspiciousClusters = (rawList: Array<Record<string, unknown>> | undef
   return out;
 };
 
+const PAGE_SIZE = 20;
+
 export function ClusterExplorer({
   modelVersion, clusterMetrics,
 }: {
@@ -88,10 +90,18 @@ export function ClusterExplorer({
   const [density, setDensity] = useState(0), [pageIdx, setPageIdx] = useState(0), [selCluster, setSelCluster] = useState<string | null>(null);
   const mParams = modelVersion ? { model_version: modelVersion } : undefined;
   useEffect(() => { setSelCluster(null); setPageIdx(0); }, [selectedProject]);
+  useEffect(() => { setPageIdx(0); }, [modelVersion]);
 
+  const clusterQueryParams = useMemo(
+    () =>
+      density === 0
+        ? { ...(modelVersion ? { model_version: modelVersion } : {}), limit: PAGE_SIZE, offset: pageIdx * PAGE_SIZE }
+        : { ...(modelVersion ? { model_version: modelVersion } : {}), limit: PAGE_SIZE + 1, offset: pageIdx * PAGE_SIZE, min_density: density },
+    [density, modelVersion, pageIdx],
+  );
   const { data: clusterListData, error: clErr } = useQuery({
-    queryKey: queryKeys.outputs.clusters(modelVersion, selectedProject),
-    queryFn: async () => (client ? client.get<ClusterSummaryRow[]>('/api/v1/outputs/clusters', mParams) : []),
+    queryKey: [...queryKeys.outputs.clusters(modelVersion, selectedProject), pageIdx, PAGE_SIZE, density],
+    queryFn: async () => (client ? client.get<ClusterSummaryRow[]>('/api/v1/outputs/clusters', clusterQueryParams) : []),
     enabled: Boolean(client), retry: false,
   });
   const { data: detail, isLoading: detailLoading, error: detailErr } = useQuery({
@@ -102,17 +112,34 @@ export function ClusterExplorer({
 
   const clusterList = useMemo(() => (Array.isArray(clusterListData) ? clusterListData : []), [clusterListData]);
   const error = clErr && !(clErr instanceof ApiError && (clErr.status === 404 || clErr.status === 409)) ? (clErr instanceof Error ? clErr.message : 'Failed to load clusters') : null;
-  const oversizedCount = useMemo(() => clusterList.filter((c) => isHairballCluster(c.is_oversized_hairball, c.size ?? 0)).length, [clusterList]);
-  const filtered = useMemo(() => clusterList.filter((c) => (typeof c.density === 'number' && Number.isFinite(c.density) ? c.density : 0) >= density), [clusterList, density]);
   const suspiciousList = useMemo(() => parseSuspiciousClusters(clusterMetrics?.suspicious_clusters), [clusterMetrics?.suspicious_clusters]);
   const suspiciousById = useMemo(() => new Map(suspiciousList.map((s) => [s.clusterId, s])), [suspiciousList]);
   const totalBridgeEdges = useMemo(() => suspiciousList.reduce((acc, s) => acc + s.bridgeEdges.length, 0), [suspiciousList]);
 
-  const total = clusterMetrics?.total_clusters ?? clusterList.length, singletons = clusterMetrics?.singletons ?? 0;
-  const isTruncated = clusterList.length > 0 && total > clusterList.length;
+  const { displayRows, totalRows } = useMemo(() => {
+    if (density === 0) {
+      const isUnpaginatedMock = clusterList.length > PAGE_SIZE;
+      const pageRows = isUnpaginatedMock ? clusterList.slice(pageIdx * PAGE_SIZE, (pageIdx + 1) * PAGE_SIZE) : clusterList;
+      const rowsTotal = Math.max(clusterMetrics?.total_clusters ?? 0, isUnpaginatedMock ? clusterList.length : pageIdx * PAGE_SIZE + pageRows.length);
+      return { displayRows: pageRows, totalRows: rowsTotal };
+    }
+    const filteredRaw = clusterList.filter((c) => (typeof c.density === 'number' && Number.isFinite(c.density) ? c.density : 0) >= density);
+    const isUnpaginatedMock = clusterList.length > PAGE_SIZE + 1;
+    const pageRows = isUnpaginatedMock ? filteredRaw.slice(pageIdx * PAGE_SIZE, (pageIdx + 1) * PAGE_SIZE) : filteredRaw.slice(0, PAGE_SIZE);
+    const hasMore = isUnpaginatedMock ? filteredRaw.length > (pageIdx + 1) * PAGE_SIZE : filteredRaw.length > PAGE_SIZE;
+    const rowsTotal = hasMore ? (pageIdx + 2) * PAGE_SIZE : pageIdx * PAGE_SIZE + pageRows.length;
+    return { displayRows: pageRows, totalRows: rowsTotal };
+  }, [clusterList, clusterMetrics?.total_clusters, density, pageIdx]);
+
+  const oversizedCount = useMemo(
+    () => Math.max(suspiciousList.filter((s) => s.isOversizedHairball).length, displayRows.filter((c) => isHairballCluster(c.is_oversized_hairball, c.size ?? 0)).length),
+    [displayRows, suspiciousList],
+  );
+
+  const total = clusterMetrics?.total_clusters ?? totalRows, singletons = clusterMetrics?.singletons ?? 0;
   const ratio = total > 0 ? `${((singletons / total) * 100).toFixed(1)}%` : '0.0%';
   const summaryMean = clusterMetrics?.density_summary?.mean_density;
-  const mean = typeof summaryMean === 'number' && Number.isFinite(summaryMean) ? formatProb(summaryMean) : (clusterList.length > 0 ? formatProb(clusterList.reduce((a, c) => a + (typeof c.density === 'number' && Number.isFinite(c.density) ? c.density : 0), 0) / clusterList.length) : '0.000');
+  const mean = typeof summaryMean === 'number' && Number.isFinite(summaryMean) ? formatProb(summaryMean) : (displayRows.length > 0 ? formatProb(displayRows.reduce((a, c) => a + (typeof c.density === 'number' && Number.isFinite(c.density) ? c.density : 0), 0) / displayRows.length) : '0.000');
 
   const columns = useMemo<ColumnDef<ClusterSummaryRow>[]>(() => [
     { accessorKey: 'cluster_id', header: 'Cluster ID' },
@@ -177,7 +204,7 @@ export function ClusterExplorer({
         {([
           ['Total Resolved Clusters', formatInt(total), false, null],
           ['Singleton Ratio', ratio, false, null],
-          ['Mean Cluster Density', mean, false, isTruncated ? `Top ${formatInt(clusterList.length)} largest clusters` : null],
+          ['Mean Cluster Density', mean, false, null],
           ['Oversized Clusters (> 500 nodes)', formatInt(oversizedCount), oversizedCount > 0, null],
         ] as const).map(([label, val, badge, sub]) => (
           <Paper key={label} withBorder p="sm">
@@ -192,7 +219,6 @@ export function ClusterExplorer({
           <Group gap="xs">
             <Sliders size={14} aria-hidden="true" />
             <Text size="xs" fw={600}>Minimum cluster density filter</Text>
-            {isTruncated && <Text size="xs" c="dimmed">(top {formatInt(clusterList.length)} largest clusters)</Text>}
           </Group>
           <Text size="xs" fw={700} ff="monospace" className="tabular-nums">{density.toFixed(2)}</Text>
         </Group>
@@ -261,7 +287,7 @@ export function ClusterExplorer({
           </Table>
         </Paper>
       )}
-      <DataGrid data={filtered} columns={columns} pageSize={20} pageIndex={pageIdx} onPageChange={setPageIdx} onRowClick={(r) => setSelCluster(r.cluster_id)} />
+      <DataGrid data={displayRows} columns={columns} totalRows={totalRows} pageSize={PAGE_SIZE} pageIndex={pageIdx} onPageChange={setPageIdx} onRowClick={(r) => setSelCluster(r.cluster_id)} />
       <Modal opened={selCluster !== null} onClose={() => setSelCluster(null)} title={`Cluster ${selCluster ?? ''} Member Records`} size="xl" closeButtonProps={{ 'aria-label': 'Close cluster member records modal' }}>
         {detailLoading ? <Text size="xs" c="dimmed" p="md">Loading member records...</Text> : detailErr ? <Alert color="orange" icon={<AlertTriangle size={16} />} role="alert">Failed to load cluster member records: {detailErr instanceof Error ? detailErr.message : String(detailErr)}</Alert> : (
           <Stack gap="md">

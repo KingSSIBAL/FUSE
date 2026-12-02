@@ -151,9 +151,10 @@ describe('ClusterExplorer version scoping, hairballs, filters & bridge edges', (
     const qc = createTestQueryClient();
     const { unmount } = renderWithProviders(<ClusterExplorer clusterMetrics={{ total_clusters: 1200, singletons: 400 }} />, { queryClient: qc });
 
-    expect(await screen.findByText('Top 30 largest clusters')).toBeInstanceOf(HTMLElement);
+    expect(await screen.findByText('CL_HI_1')).toBeInstanceOf(HTMLElement);
+    expect(screen.queryByText(/largest clusters/i)).toBeNull();
     await user.click(screen.getByRole('button', { name: 'Next page' }));
-    expect(screen.getByText('Page 2 of 2')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('Page 2 of 60')).toBeInstanceOf(HTMLElement);
     await user.click(screen.getByText('CL_HI_21'));
     expect((await screen.findByRole('alert')).textContent).toContain('Failed to load cluster member records');
 
@@ -793,5 +794,69 @@ describe('ClusterExplorer & AccuracyDashboard math and parity fixes (#18-UI, #20
     const scope = (await screen.findByTestId('holdout-estimator-scope')).textContent ?? '';
     expect(scope).toContain('unit weights');
     expect(scope).toContain('unknown sampling scope');
+  });
+});
+
+describe('ClusterExplorer >500 server pagination and min_density pagination', () => {
+  beforeEach(resetDashboardEnv);
+
+  it('paginates past 500 clusters via limit=20/offset, uses limit=21+min_density for density>0, and preserves oversizedCount across pages', async () => {
+    const user = userEvent.setup();
+    const requests: Array<{ limit: string | null; offset: string | null; minDensity: string | null }> = [];
+    const allClusters = Array.from({ length: 650 }, (_, i) =>
+      buildClusterItem({
+        cluster_id: `CL_${String(i + 1).padStart(4, '0')}`,
+        size: i === 0 ? 620 : 4,
+        density: i < 25 ? 0.9 : 0.2,
+        is_oversized_hairball: i === 0,
+      }),
+    );
+
+    server.use(
+      http.get('*/api/v1/outputs/clusters', ({ request }) => {
+        const sp = new URL(request.url).searchParams;
+        const limit = Number(sp.get('limit') ?? '20');
+        const offset = Number(sp.get('offset') ?? '0');
+        const minDensityRaw = sp.get('min_density');
+        requests.push({ limit: sp.get('limit'), offset: sp.get('offset'), minDensity: minDensityRaw });
+        const minD = minDensityRaw != null ? Number(minDensityRaw) : 0;
+        const pool = minD > 0 ? allClusters.filter((c) => c.density >= minD) : allClusters;
+        return HttpResponse.json(pool.slice(offset, offset + limit));
+      }),
+    );
+
+    const { container } = renderWithProviders(
+      <ClusterExplorer
+        clusterMetrics={{
+          total_clusters: 650,
+          singletons: 100,
+          suspicious_clusters: [{ cluster_id: 'CL_0001', size: 620, density: 0.9, reason: 'Oversized hairball', bridge_edges: [], is_oversized_hairball: true }],
+        }}
+      />,
+    );
+
+    expect(await screen.findByText('CL_0002')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('Page 1 of 33')).toBeInstanceOf(HTMLElement);
+    expect(screen.queryByText(/largest clusters/i)).toBeNull();
+    expect(requests[0]).toEqual({ limit: '20', offset: '0', minDensity: null });
+
+    await user.click(screen.getByRole('button', { name: 'Next page' }));
+    expect(await screen.findByText('CL_0021')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('Page 2 of 33')).toBeInstanceOf(HTMLElement);
+    expect(requests[1]).toEqual({ limit: '20', offset: '20', minDensity: null });
+    expect(screen.getByText('Large')).toBeInstanceOf(HTMLElement);
+
+    const densitySlider = screen.getByRole('slider', { name: 'Minimum cluster density filter' });
+    densitySlider.focus();
+    await user.keyboard('{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}');
+
+    expect(await screen.findByText('Page 1 of 2')).toBeInstanceOf(HTMLElement);
+    expect(requests.at(-1)).toEqual({ limit: '21', offset: '0', minDensity: '0.5' });
+
+    await user.click(screen.getByRole('button', { name: 'Next page' }));
+    expect(await screen.findByText('CL_0021')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('Page 2 of 2')).toBeInstanceOf(HTMLElement);
+    expect(requests.at(-1)).toEqual({ limit: '21', offset: '20', minDensity: '0.5' });
+    expect(await axe(container)).toHaveNoViolations();
   });
 });

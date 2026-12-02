@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Badge, Button, Group, Menu, Paper, SimpleGrid, Stack, Table, Text, TextInput, Title, Tooltip } from '@mantine/core';
+import { Alert, Badge, Button, Group, Menu, Paper, Progress, SimpleGrid, Stack, Table, Text, TextInput, Title, Tooltip } from '@mantine/core';
 import {
   AlertTriangle, ArrowLeft, ArrowRight, Check, CheckCircle2, CheckSquare, Columns, Eye, EyeOff,
   HelpCircle, Maximize2, Minimize2, RefreshCw, RotateCcw, Sparkles, X,
@@ -10,16 +10,18 @@ import { HoldoutSampleButton, HoldoutWorksheetControls } from './HoldoutAndBridg
 
 const FOCUS_SHORTCUTS: ReadonlyArray<readonly [string, string]> = [
   ['M', 'Match'], ['N', 'Non-match'], ['U', 'Unsure'], ['←/→', 'Prev/Next'],
-  ['B', 'Toggle scores'], ['?', 'Shortcuts'], ['Esc', 'Exit focus'],
+  ['B', 'Toggle scores'], ['R', 'Retrain'], ['?', 'Shortcuts'], ['Esc', 'Exit focus'],
 ];
 
 export function ReviewHeaderBar(p: {
   isFocusMode: boolean; roundLabel: string | null; isHoldout: boolean; isBridgeMode: boolean; showQueueControls: boolean;
-  totalPairs: number; activePairIndex: number; allCols: string[]; visCols: string[] | null;
+  totalPairs: number; activePairIndex: number; labelledCount?: number | undefined; queueSource?: string | null | undefined;
+  allCols: string[]; visCols: string[] | null;
   onToggleCol: (col: string) => void; isBlindLocked: boolean; hideScores: boolean;
   onToggleScores: () => void; onToggleFocus: () => void; onHoldoutReady: (rid?: string | null) => void; onError: (msg: string) => void;
 }): React.JSX.Element {
-  const { isFocusMode, roundLabel, isHoldout, isBridgeMode, showQueueControls, totalPairs, activePairIndex, allCols, visCols, onToggleCol, isBlindLocked, hideScores, onToggleScores, onToggleFocus, onHoldoutReady, onError } = p;
+  const { isFocusMode, roundLabel, isHoldout, isBridgeMode, showQueueControls, totalPairs, activePairIndex, labelledCount = 0, queueSource, allCols, visCols, onToggleCol, isBlindLocked, hideScores, onToggleScores, onToggleFocus, onHoldoutReady, onError } = p;
+  const safeLabeled = Math.min(Math.max(0, labelledCount), Math.max(0, totalPairs));
   return (
     <Group justify="space-between" wrap="wrap" gap="sm" className="w-full">
       <Group gap="sm">
@@ -30,10 +32,28 @@ export function ReviewHeaderBar(p: {
             {roundLabel && <Badge variant="outline" size="xs">{roundLabel}</Badge>}
             {isHoldout && <Badge color="grape" variant="light" size="xs" data-testid="holdout-dataset-badge">Holdout Dataset (Quarantined from Training)</Badge>}
             {isBridgeMode && <Badge color="blue" variant="light" size="xs" data-testid="bridge-header-badge">Bridge Candidate Inspection</Badge>}
+            {isFocusMode && showQueueControls && totalPairs > 0 && queueSource && (
+              <Badge variant="light" color="gray" size="xs" data-testid="focus-queue-source-badge">source: {queueSource}</Badge>
+            )}
           </Group>
-          <Text size="xs" c="dimmed" {...(showQueueControls ? { ff: 'monospace', className: 'tabular-nums' } : {})}>
-            {showQueueControls ? (totalPairs > 0 ? `Pair ${String(Math.min(activePairIndex + 1, totalPairs))} of ${String(totalPairs)}` : 'No pairs queued') : 'Review round convergence & model accuracy evaluation'}
-          </Text>
+          <Group gap="xs" wrap="wrap" align="center">
+            <Text size="xs" c="dimmed" {...(showQueueControls ? { ff: 'monospace', className: 'tabular-nums' } : {})}>
+              {showQueueControls ? (totalPairs > 0 ? `Pair ${String(Math.min(activePairIndex + 1, totalPairs))} of ${String(totalPairs)}` : 'No pairs queued') : 'Review round convergence & model accuracy evaluation'}
+            </Text>
+            {isFocusMode && showQueueControls && totalPairs > 0 && (
+              <Group gap={6} align="center" data-testid="focus-progress-group">
+                <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">
+                  Labeled {String(safeLabeled)} / {String(totalPairs)}
+                </Text>
+                <Progress
+                  value={Math.round((safeLabeled / totalPairs) * 100)}
+                  size="sm"
+                  w={88}
+                  aria-label="Review round labeling progress"
+                />
+              </Group>
+            )}
+          </Group>
         </div>
       </Group>
       {showQueueControls && (

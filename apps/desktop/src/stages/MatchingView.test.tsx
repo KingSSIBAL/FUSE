@@ -1788,3 +1788,101 @@ describe('TrainingPanel training and predict ABA race handling', () => {
     expect(onRun).not.toHaveBeenCalled();
   });
 });
+
+describe('MatchingView config soft-lock UI during matching-affecting heavy jobs', () => {
+  beforeEach(resetMatchingStore);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('soft-locks blocking, comparisons, training, and predict while keeping tabs, diagnostics, and View Clusters interactive, then unlocks on completion', async () => {
+    const user = userEvent.setup();
+    useUIStore.getState().updateProjectMetadata({ hasPredictions: true, hasClusters: true });
+    useJobStore.setState({
+      jobs: {
+        job_lock_1: {
+          id: 'job_lock_1',
+          kind: 'score_full',
+          status: 'running',
+          progress: 0.4,
+          currentStep: 'scoring',
+          step: 'scoring',
+          message: 'Scoring',
+          error: null,
+          eta_s: 5,
+          createdAt: '2026-01-01T00:00:00Z',
+          startedAt: '2026-01-01T00:00:00Z',
+          finishedAt: null,
+        },
+      },
+      activeJobId: 'job_lock_1',
+      activeJobIds: ['job_lock_1'],
+      recentJobIds: [],
+    });
+
+    server.use(
+      http.get('*/api/v1/projects/config', () =>
+        HttpResponse.json(buildProjectConfig({ sources: [{ name: 's1', columns: ['first_name'] }] })),
+      ),
+      http.get('*/api/v1/tables', () => HttpResponse.json([{ name: 's1' }])),
+      http.get('*/api/v1/tables/:t/schema', () => HttpResponse.json({ columns: [{ name: 'first_name' }] })),
+      http.get('*/api/v1/blocking/rules', () => HttpResponse.json([])),
+      http.get('*/api/v1/comparisons', () => HttpResponse.json([])),
+      http.get('*/api/v1/training/models', () => HttpResponse.json({ rows: [{ version: 'v1', applied: true }] })),
+      http.get('*/api/v1/predict/status', () => HttpResponse.json({ scored_pairs_count: 10 })),
+      http.post('*/api/v1/predict/preflight', () => HttpResponse.json({ estimated_pairs: 10, estimated_clusters: 4, estimated_singletons: 2 })),
+      http.get('*/api/v1/charts/:kind', () => HttpResponse.json({ spec: null })),
+      http.get('*/api/v1/dashboard/compare-models', () => HttpResponse.json({ models: [] })),
+      http.get('*/api/v1/dashboard/errors', () => HttpResponse.json({ false_positives: [], false_negatives: [] })),
+    );
+
+    const { container } = renderWithProviders(<MatchingView />);
+    const banner = await screen.findByTestId('config-soft-lock-banner');
+    expect(banner.getAttribute('role')).toBe('alert');
+    expect(banner.textContent).toContain("Configuration is read-only while 'score_full' job is in progress. Editing resumes automatically when the job finishes.");
+    const addRuleBtn = screen.getByRole('button', { name: 'Add Anchored Rule' }) as HTMLButtonElement;
+    expect(addRuleBtn.closest('fieldset')?.disabled).toBe(true);
+    expect(await axe(container, { rules: { 'label-title-only': { enabled: false } } })).toHaveNoViolations();
+
+    await user.click(screen.getByRole('tab', { name: /Comparison Levels/i }));
+    expect(screen.getByTestId('config-soft-lock-banner').textContent).toContain("'score_full'");
+    expect((await screen.findByRole('button', { name: 'Compile Comparator' })).closest('fieldset')?.disabled).toBe(true);
+
+    await user.click(screen.getByRole('tab', { name: /Training/i }));
+    expect((await screen.findByTestId('start-training-btn')).closest('fieldset')?.disabled).toBe(true);
+
+    await user.click(screen.getByRole('tab', { name: /Predict & Cluster/i }));
+    expect((screen.getByTestId('run-predict-btn') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId('recluster-only-btn') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByLabelText('Match weight cutoff threshold') as HTMLInputElement).disabled).toBe(true);
+    const viewClustersBtn = screen.getByTestId('view-clusters-btn') as HTMLButtonElement;
+    expect(viewClustersBtn.disabled).toBe(false);
+
+    await user.click(screen.getByRole('tab', { name: 'Diagnostics' }));
+    expect(screen.queryByTestId('config-soft-lock-banner')).toBeNull();
+
+    await user.click(screen.getByRole('tab', { name: /Predict & Cluster/i }));
+    act(() => {
+      useJobStore.getState().handleJobEvent({
+        event_type: 'job.done',
+        job_id: 'job_lock_1',
+        kind: 'score_full',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('config-soft-lock-banner')).toBeNull();
+      expect((screen.getByTestId('run-predict-btn') as HTMLButtonElement).disabled).toBe(false);
+      expect((screen.getByTestId('recluster-only-btn') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    act(() => {
+      useJobStore.getState().handleJobEvent({
+        event_type: 'job.started',
+        job_id: 'job_exp_1',
+        kind: 'export',
+      });
+    });
+    expect(screen.queryByTestId('config-soft-lock-banner')).toBeNull();
+  });
+});
