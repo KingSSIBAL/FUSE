@@ -637,3 +637,14 @@ def test_cluster_pipeline_streams_parquet_views_without_base_table_materializati
             assert inc_res["assigned"] == [{"unique_id": "inc_1", "cluster_id": c1, "status": "joined"}]
         finally:
             con.close()
+
+
+def test_apply_bridge_resolution_preserves_null_source_dataset(tmp_path: Path) -> None:
+    """Verify streaming bridge resolution inserts SQL NULL (not empty string) when br_src is None."""
+    with ProjectStore(tmp_path / "bridge_null_src") as st:
+        st.initialize_layout("BridgeNullSrc")
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            st.write_parquet_atomic("SELECT 'c1' AS cluster_id, 'u1' AS unique_id, 'a' AS source_dataset", st.cache_dir / "clusters_v2.parquet", con=con, mount_view_as="clusters_v2")
+            fin_null = runner.apply_bridge_resolution_to_clusters(st, "u_new", ["c1"], "attach", "c1", br_src=None, model_version="v2")
+            fin_null(True)
+            assert con.execute("SELECT cluster_id, source_dataset FROM clusters_v2 WHERE unique_id = 'u_new'").fetchone() == ("c1", None)

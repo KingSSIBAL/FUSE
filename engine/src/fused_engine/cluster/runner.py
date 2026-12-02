@@ -1116,7 +1116,8 @@ def _build_bridge_resolution_sql(con: duckdb.DuckDBPyConnection, tbl: str, br_ui
     other_sel = f", {', '.join(other_cols)}" if other_cols else ""
     ins_cols = [f"CAST({su.sql_str(target_cid)} AS VARCHAR) AS cluster_id", f"TRY_CAST({su.sql_str(ins_uid)} AS {uid_type}) AS {q_uid}"]
     if q_src is not None:
-        ins_cols.append(f"CAST({su.sql_str(ins_src)} AS VARCHAR) AS {q_src}")
+        src_lit = "NULL" if ins_src is None else su.sql_str(ins_src)
+        ins_cols.append(f"CAST({src_lit} AS VARCHAR) AS {q_src}")
     return (
         f"SELECT CASE WHEN {row_pred} THEN CAST({su.sql_str(target_cid)} AS VARCHAR) ELSE CAST(cluster_id AS VARCHAR) END AS cluster_id{other_sel} FROM {q_tbl} "
         f"UNION ALL BY NAME SELECT {', '.join(ins_cols)} WHERE NOT EXISTS (SELECT 1 FROM {q_tbl} WHERE {uid_pred})"
