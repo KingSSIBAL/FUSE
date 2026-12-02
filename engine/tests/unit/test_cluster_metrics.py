@@ -9,6 +9,9 @@ from unittest.mock import patch
 
 import duckdb
 import pytest
+from hypothesis import given
+from hypothesis import settings as hyp_settings
+from hypothesis import strategies as st
 
 from fused_engine import sqlutil
 from fused_engine.api.routers import dashboard
@@ -22,6 +25,7 @@ from fused_engine.storage.models import Job, ModelVersion
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
 
@@ -1165,5 +1169,109 @@ def test_graph_metrics_caps_non_clique_candidates_and_batches_igraph(monkeypatch
         assert len(b_bridges) == 24
         assert len(b_dens) == 6
         assert [r[0] for r in con.execute("SHOW TABLES").fetchall() if str(r[0]).startswith(("_fused_gm_", "__splink__"))] == []
+    finally:
+        con.close()
+
+
+def test_sbl_mixed_case_prefixes_and_single_source_dedupe_colon_guard() -> None:
+    """Verify I5b: SBL lowercases source prefixes consistently and skips colon splitting in single-source dedupe_only mode."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE n_case (unique_id VARCHAR); INSERT INTO n_case VALUES ('A:1'), ('a:2'), ('B:1'); "
+            "CREATE TABLE e_case (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO e_case VALUES ('A:1', 'a:2', 9.0), ('A:1', 'B:1', 5.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "n_case", "e_case", "o_case")
+        cm = dict(con.execute("SELECT unique_id, cluster_id FROM o_case").fetchall())
+        assert cm["A:1"] == cm["B:1"]
+        assert cm["a:2"] != cm["A:1"]
+
+        con.execute(
+            "CREATE TABLE n_ded (unique_id VARCHAR); INSERT INTO n_ded VALUES ('ns1:1'), ('ns1:2'), ('ns2:1'); "
+            "CREATE TABLE e_ded (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO e_ded VALUES ('ns1:1', 'ns1:2', 9.0), ('ns1:1', 'ns2:1', 5.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "n_ded", "e_ded", "o_ded", link_type="dedupe_only")
+        dm = dict(con.execute("SELECT unique_id, cluster_id FROM o_ded").fetchall())
+        assert dm["ns1:1"] == dm["ns1:2"]
+        assert dm["ns2:1"] != dm["ns1:1"]
+    finally:
+        con.close()
+
+
+def _naive_bcubed(truth: Sequence[str | None], pred: Sequence[str | None]) -> dict[str, float]:
+    n = len(truth)
+    if n == 0:
+        return {"b3_precision": 0.0, "b3_recall": 0.0, "b3_f1": 0.0}
+    t_eff = [f"t:{v}" if v is not None else f"t_s:{i}" for i, v in enumerate(truth)]
+    p_eff = [f"p:{v}" if v is not None else f"p_s:{i}" for i, v in enumerate(pred)]
+    prec = sum(sum(1 for j in range(n) if p_eff[j] == p_eff[i] and t_eff[j] == t_eff[i]) / sum(1 for j in range(n) if p_eff[j] == p_eff[i]) for i in range(n)) / n
+    rec = sum(sum(1 for j in range(n) if t_eff[j] == t_eff[i] and p_eff[j] == p_eff[i]) / sum(1 for j in range(n) if t_eff[j] == t_eff[i]) for i in range(n)) / n
+    f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+    return {"b3_precision": round(prec, 6), "b3_recall": round(rec, 6), "b3_f1": round(f1, 6)}
+
+
+def _run_bcubed_lists(con: duckdb.DuckDBPyConnection, truth: Sequence[str | None], pred: Sequence[str | None]) -> dict[str, float]:
+    con.execute("CREATE OR REPLACE TABLE _b3_t (unique_id VARCHAR, cluster VARCHAR); CREATE OR REPLACE TABLE _b3_p (unique_id VARCHAR, cluster_id VARCHAR);")
+    if truth:
+        con.executemany("INSERT INTO _b3_t VALUES (?, ?)", [(f"u{i}", v) for i, v in enumerate(truth)])
+    pred_rows = [(f"u{i}", v) for i, v in enumerate(pred) if v is not None]
+    if pred_rows:
+        con.executemany("INSERT INTO _b3_p VALUES (?, ?)", pred_rows)
+    return runner.compute_bcubed_metrics(con, "_b3_p", "_b3_t", "cluster")
+
+
+@hyp_settings(max_examples=50, deadline=None)
+@given(pairs=st.lists(st.tuples(st.one_of(st.none(), st.sampled_from(["t0", "t1", "t2", "t3", "t4"])), st.one_of(st.none(), st.sampled_from(["p0", "p1", "p2", "p3", "p4"]))), min_size=1, max_size=18))
+def test_hypothesis_bcubed_matches_naive_o_n2_reference(pairs: list[tuple[str | None, str | None]]) -> None:
+    """Phase 2 Oracle: compute_bcubed_metrics matches the O(N^2) Python reference identically across arbitrary partitions and NULL singletons."""
+    truth = [t for t, _ in pairs]
+    pred = [p for _, p in pairs]
+    con = duckdb.connect(":memory:")
+    try:
+        got = _run_bcubed_lists(con, truth, pred)
+        exp = _naive_bcubed(truth, pred)
+        assert got == exp
+        assert 0.0 <= got["b3_precision"] <= 1.0
+        assert 0.0 <= got["b3_recall"] <= 1.0
+        assert 0.0 <= got["b3_f1"] <= 1.0
+        assert _run_bcubed_lists(con, truth, truth) == {"b3_precision": 1.0, "b3_recall": 1.0, "b3_f1": 1.0}
+    finally:
+        con.close()
+
+
+@hyp_settings(max_examples=30, deadline=None)
+@given(k_big=st.integers(min_value=4, max_value=8), k_other=st.integers(min_value=2, max_value=5))
+def test_hypothesis_bcubed_amigo_2009_axioms(k_big: int, k_other: int) -> None:
+    """Phase 2 Oracle: compute_bcubed_metrics satisfies Amigo et al. (2009) Homogeneity, Completeness, Rag Bag, and Size-vs-Quantity axioms."""
+    con = duckdb.connect(":memory:")
+    try:
+        # 1. Homogeneity: mixing another truth class into a pure cluster strictly lowers precision (and F1)
+        truth_hom = ["A"] * k_big + ["B"] * k_other
+        pure = ["c1"] * k_big + ["c2"] * k_other
+        impure = ["c1"] * (k_big + 1) + ["c2"] * (k_other - 1)
+        m_pure, m_impure = _run_bcubed_lists(con, truth_hom, pure), _run_bcubed_lists(con, truth_hom, impure)
+        assert m_impure["b3_precision"] < m_pure["b3_precision"]
+        assert m_impure["b3_f1"] < m_pure["b3_f1"]
+
+        # 2. Completeness: splitting a truth class across two predicted clusters strictly lowers recall (and F1)
+        split = ["c1a"] * (k_big // 2) + ["c1b"] * (k_big - k_big // 2) + ["c2"] * k_other
+        m_split = _run_bcubed_lists(con, truth_hom, split)
+        assert m_split["b3_precision"] == pytest.approx(1.0)
+        assert m_split["b3_recall"] < m_pure["b3_recall"]
+        assert m_split["b3_f1"] < m_pure["b3_f1"]
+
+        # 3. Rag Bag: placing 1 noise item into a diverse rag-bag cluster beats placing it into a pure cluster
+        truth_rb = ["A"] * k_big + [f"N{i}" for i in range(k_other)] + ["X"]
+        into_rag = ["pure"] * k_big + ["rag"] * (k_other + 1)
+        into_pure = ["pure"] * k_big + ["rag"] * k_other + ["pure"]
+        assert _run_bcubed_lists(con, truth_rb, into_rag)["b3_f1"] > _run_bcubed_lists(con, truth_rb, into_pure)["b3_f1"]
+
+        # 4. Size vs Quantity: one split on a big cluster hurts strictly less than splitting two small pairs
+        truth_svq = ["BIG"] * k_big + ["S1", "S1", "S2", "S2"]
+        split_big = ["b1"] * (k_big - 1) + ["b2", "s1", "s1", "s2", "s2"]
+        split_smalls = ["b1"] * k_big + ["s1a", "s1b", "s2a", "s2b"]
+        assert _run_bcubed_lists(con, truth_svq, split_big)["b3_f1"] > _run_bcubed_lists(con, truth_svq, split_smalls)["b3_f1"]
     finally:
         con.close()

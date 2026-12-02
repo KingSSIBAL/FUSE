@@ -12,12 +12,16 @@ from unittest.mock import patch
 import duckdb
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import given
+from hypothesis import settings as hyp_settings
+from hypothesis import strategies as st
 
 from fused_engine import sqlutil
 from fused_engine.api.routers import outputs
 from fused_engine.cluster import incremental, runner
 from fused_engine.jobs.context import CancellableCursor, JobCancelledException, JobContext
 from fused_engine.schemas import BridgeResolveRequest, IncrementalMatchRequest
+from fused_engine.splink_layer import cluster as splink_cluster
 from fused_engine.storage.store import ProjectStore, write_parquet_atomic
 
 if TYPE_CHECKING:
@@ -853,3 +857,361 @@ def test_incremental_match_executes_phone_e164_and_nfkc_macros_via_unified_mater
             assert by_uid["d1"]["cluster_id"] == "c_p1"
         finally:
             con.close()
+
+
+def _partition_sets(cmap: dict[str, str]) -> set[frozenset[str]]:
+    groups: dict[str, set[str]] = {}
+    for uid, cid in cmap.items():
+        groups.setdefault(cid, set()).add(uid)
+    return {frozenset(members) for members in groups.values()}
+
+
+def _bfs_connected_components(nodes: set[str], edges: set[tuple[str, str]]) -> set[frozenset[str]]:
+    adj: dict[str, set[str]] = {n: set() for n in nodes}
+    for u, v in edges:
+        if u in adj and v in adj and u != v:
+            adj[u].add(v)
+            adj[v].add(u)
+    seen: set[str] = set()
+    comps: set[frozenset[str]] = set()
+    for start in nodes:
+        if start in seen:
+            continue
+        comp: set[str] = set()
+        stack = [start]
+        seen.add(start)
+        while stack:
+            cur = stack.pop()
+            comp.add(cur)
+            for nbr in adj[cur]:
+                if nbr not in seen:
+                    seen.add(nbr)
+                    stack.append(nbr)
+        comps.add(frozenset(comp))
+    return comps
+
+
+def test_force_rescore_rebuilds_cut_vertex_triangle_and_star_fallback(tmp_path: Path) -> None:
+    """Verify I1: force_rescore rebuilds rescored prior clusters from real remaining scored_pairs edges (or star minus rescored_uids)."""
+    with ProjectStore(tmp_path / "i1_cut") as st:
+        st.initialize_layout("I1Cut")
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('u1', 'u1'), ('u1', 'u2'), ('u1', 'u3'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('u1', 'u2', 5.0), ('u1', 'u3', 5.0);"
+            )
+            incremental.match_incremental_subgraph(con, st, [{"unique_id": "u1", "candidate_links": []}], clusters_table="clusters", threshold_weight=0.0, persist=True, force_rescore=True)
+            cut_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert _partition_sets(cut_map) == {frozenset({"u1"}), frozenset({"u2"}), frozenset({"u3"})}
+
+            sqlutil.drop_rel(con, "clusters")
+            sqlutil.drop_rel(con, "scored_pairs")
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('u1', 'u1'), ('u1', 'u2'), ('u1', 'u3'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('u1', 'u2', 5.0), ('u1', 'u3', 5.0), ('u2', 'u3', 5.0);"
+            )
+            incremental.match_incremental_subgraph(con, st, [{"unique_id": "u1", "candidate_links": []}], clusters_table="clusters", threshold_weight=0.0, persist=True, force_rescore=True)
+            tri_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert _partition_sets(tri_map) == {frozenset({"u1"}), frozenset({"u2", "u3"})}
+
+            sqlutil.drop_rel(con, "scored_pairs")
+            sqlutil.drop_rel(con, "clusters")
+            con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('u1', 'u1'), ('u1', 'u2'), ('u1', 'u3');")
+            incremental.match_incremental_subgraph(con, st, [{"unique_id": "u1", "candidate_links": []}], clusters_table="clusters", threshold_weight=0.0, persist=True, force_rescore=True)
+            fb_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert _partition_sets(fb_map) == {frozenset({"u1"}), frozenset({"u2", "u3"})}
+
+            # Rescoring u1 -> [v1] (dropping u1-u2) and u3 -> [u1] must not use stale existing_cl[u1]=c1 to create false bridges merging u2
+            sqlutil.drop_rel(con, "clusters")
+            sqlutil.drop_rel(con, "scored_pairs")
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c1', 'u1'), ('c1', 'u2'), ('c2', 'v1'), ('c3', 'u3'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('u1', 'u2', 5.0);"
+            )
+            res_move = incremental.match_incremental_subgraph(con, st, [_lnk("u1", ("v1", 5.0)), _lnk("u3", ("u1", 5.0))], clusters_table="clusters", threshold_weight=0.0, persist=True, force_rescore=True)
+            assert res_move["bridges_queued"] == []
+            move_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert _partition_sets(move_map) == {frozenset({"u2"}), frozenset({"u1", "u3", "v1"})}
+        finally:
+            con.close()
+
+
+def test_map_components_and_incremental_avoid_same_and_cross_batch_cid_collisions(tmp_path: Path) -> None:
+    """Verify I2: _map_components_to_cids and incremental matching prevent same-batch and untouched cross-batch cluster_id collisions."""
+    comp_to_nodes = {"m1": ["x", "z"], "m3": ["a", "g"], "m2": ["b", "e"]}
+    node_to_orig = {"x": "x", "z": "x", "a": "b", "g": "b", "b": "x", "e": "x"}
+    mapped = incremental._map_components_to_cids(comp_to_nodes, node_to_orig, reserved_cids={"e"})
+    assert len(set(mapped.values())) == 3
+    assert "e" not in set(mapped.values())
+
+    with ProjectStore(tmp_path / "i2_cross") as st:
+        st.initialize_layout("I2Cross")
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('u1', 'u1'), ('u1', 'u2'), ('u2', 'z1'), ('u2', 'z2'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('u1', 'u2', 5.0), ('z1', 'z2', 5.0);"
+            )
+            incremental.match_incremental_subgraph(con, st, [{"unique_id": "u1", "candidate_links": []}], clusters_table="clusters", threshold_weight=0.0, persist=True, force_rescore=True)
+            cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert _partition_sets(cmap) == {frozenset({"u1"}), frozenset({"u2"}), frozenset({"z1", "z2"})}
+        finally:
+            con.close()
+
+
+def test_link_only_sbl_preserves_touched_inter_cluster_edges_even_when_singletons(tmp_path: Path) -> None:
+    """Verify I4: incremental 1:1 SBL drops orig_cid equality filter and intra_edges short-circuit so touched inter-cluster edges re-pair evicted nodes."""
+    with ProjectStore(tmp_path / "i4_sbl") as st:
+        st.initialize_layout("I4Sbl")
+        st.write_config({**st.read_config(), "link_mode": "link_only", "sources": [{"name": "A"}, {"name": "B"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c_ab', 'A:1'), ('c_ab', 'B:1'), ('B:2', 'B:2'); "
+                "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('A', '1', 'B', '1', 8.0), ('A', '1', 'B', '2', 6.0);"
+            )
+            batch = [
+                {"unique_id": "2", "source_dataset": "A", "candidate_links": [{"target_uid": "1", "target_source_dataset": "B", "match_weight": 10.0}]},
+                {"unique_id": "3", "source_dataset": "A", "candidate_links": [{"target_uid": "2", "target_source_dataset": "B", "match_weight": 4.0}]},
+            ]
+            incremental.match_incremental_subgraph(con, st, batch, clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, model_version="v1", persist=True)
+            cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert cmap["A:2"] == cmap["B:1"]
+            assert cmap["A:1"] == cmap["B:2"]
+            assert cmap["A:3"] not in {cmap["A:2"], cmap["A:1"]}
+        finally:
+            con.close()
+
+
+def test_multi_chunk_in_job_new_cids_do_not_trigger_false_bridges(tmp_path: Path) -> None:
+    """Verify I5a: in-job newly created CIDs across persist=False chunks merge cleanly without false bridges, while pre-existing cluster pairs still bridge."""
+    with ProjectStore(tmp_path / "i5_chunks") as st:
+        st.initialize_layout("I5Chunks")
+        con = st.get_duckdb_cursor()
+        try:
+            write_parquet_atomic(st, "SELECT 'c1' AS cluster_id, 'p1' AS unique_id UNION ALL SELECT 'c2', 'p2'", st.cache_dir / "clusters_v1.parquet", con=con, mount_view_as="clusters")
+            r1 = incremental.match_incremental_subgraph(con, st, [_lnk("d1"), _lnk("d2"), _lnk("d_mid")], clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=False)
+            assert r1["bridges_queued"] == []
+            r2 = incremental.match_incremental_subgraph(con, st, [_lnk("d3", ("d1", 6.0), ("d2", 6.0))], clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=False)
+            assert r2["bridges_queued"] == []
+            r3 = incremental.match_incremental_subgraph(con, st, [_lnk("d4", ("d3", 6.0), ("p1", 6.0))], clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=False)
+            assert r3["bridges_queued"] == []
+            r4 = incremental.match_incremental_subgraph(con, st, [_lnk("d5", ("p1", 6.0), ("d_mid", 6.0)), _lnk("d6", ("p2", 6.0), ("d_mid", 6.0))], clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=False)
+            assert len(r4["bridges_queued"]) == 2
+            incremental.persist_incremental_results(con, st, [], r4["bridges_queued"], clusters_table="clusters", model_version="v1", total_records=7)
+            assert not sqlutil.table_exists(con, "_fused_inc_new_cids")
+            cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert cmap["d1"] == cmap["d2"] == cmap["d3"] == cmap["d4"] == cmap["p1"] == "c1"
+            assert cmap["p2"] == "c2"
+        finally:
+            con.close()
+
+
+@hyp_settings(max_examples=50, deadline=None)
+@given(
+    n_nodes=st.integers(min_value=1, max_value=14),
+    comp_assign=st.lists(st.integers(min_value=0, max_value=7), min_size=1, max_size=14),
+    orig_cids=st.lists(st.integers(min_value=0, max_value=9), min_size=1, max_size=14),
+    reserved_idxs=st.sets(st.integers(min_value=0, max_value=15), max_size=8),
+)
+def test_hypothesis_map_components_to_cids_bijection_and_disjoint_from_reserved(n_nodes: int, comp_assign: list[int], orig_cids: list[int], reserved_idxs: set[int]) -> None:
+    """Phase 2 Oracle: _map_components_to_cids is always a strict bijection disjoint from untouched reserved_cids."""
+    k = min(n_nodes, len(comp_assign), len(orig_cids))
+    nodes = [f"n{i}" for i in range(k)]
+    comp_to_nodes: dict[str, list[str]] = {}
+    node_to_orig: dict[str, str] = {}
+    for i, node in enumerate(nodes):
+        comp_to_nodes.setdefault(f"comp_{comp_assign[i]}", []).append(node)
+        node_to_orig[node] = f"n{orig_cids[i]}"
+    reserved = {f"n{i}" for i in reserved_idxs} | {f"n{i}__s1" for i in reserved_idxs if i % 2 == 0}
+    res = incremental._map_components_to_cids(comp_to_nodes, node_to_orig, reserved_cids=reserved)
+    assert set(res) == set(comp_to_nodes)
+    assert len(set(res.values())) == len(comp_to_nodes)
+    assert set(res.values()).isdisjoint(reserved)
+
+
+def _norm_edge(u: str, v: str) -> tuple[str, str]:
+    return (u, v) if u < v else (v, u)
+
+
+def _seed_oracle_graph(con: duckdb.DuckDBPyConnection, nodes: set[str], edges: set[tuple[str, str]]) -> None:
+    con.execute("CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);")
+    cl_rows = [(min(comp), u) for comp in _bfs_connected_components(nodes, edges) for u in comp]
+    con.executemany("INSERT INTO clusters VALUES (?, ?)", cl_rows)
+    if edges:
+        con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", [(u, v, 5.0) for u, v in sorted(edges)])
+
+
+def _build_rescore_batch(nodes: set[str], edges: set[tuple[str, str]], raw_ops: list[tuple[int, list[int]]]) -> list[dict[str, Any]]:
+    existing_sorted = sorted(nodes)
+    targets = list(dict.fromkeys(existing_sorted[idx % len(existing_sorted)] for idx, _ in raw_ops))
+    target_set = set(targets)
+    edges.difference_update({e for e in edges if e[0] in target_set or e[1] in target_set})
+    batch_recs: list[dict[str, Any]] = []
+    for idx, nbr_idxs in raw_ops:
+        u = existing_sorted[idx % len(existing_sorted)]
+        if u not in target_set:
+            continue
+        target_set.remove(u)
+        nbrs = sorted({existing_sorted[j % len(existing_sorted)] for j in nbr_idxs if existing_sorted[j % len(existing_sorted)] != u})
+        for v in nbrs:
+            edges.add(_norm_edge(u, v))
+        batch_recs.append(_lnk(u, *((v, 5.0) for v in nbrs)))
+    return batch_recs
+
+
+def _build_append_batch(nodes: set[str], edges: set[tuple[str, str]], raw_ops: list[tuple[int, list[int]]], next_id: int) -> tuple[list[dict[str, Any]], list[tuple[str, str]], int]:
+    existing_sorted = sorted(nodes)
+    batch_uids = [f"n{next_id + k}" for k in range(len(raw_ops))]
+    pool = existing_sorted + batch_uids
+    nodes.update(batch_uids)
+    batch_recs: list[dict[str, Any]] = []
+    new_edges: list[tuple[str, str]] = []
+    for u, (_, nbr_idxs) in zip(batch_uids, raw_ops, strict=True):
+        nbrs = sorted({pool[j % len(pool)] for j in nbr_idxs if pool[j % len(pool)] != u})
+        for v in nbrs:
+            edges.add(_norm_edge(u, v))
+            new_edges.append(_norm_edge(u, v))
+        batch_recs.append(_lnk(u, *((v, 5.0) for v in nbrs)))
+    return batch_recs, new_edges, next_id + len(raw_ops)
+
+
+def _apply_oracle_batch(con: duckdb.DuckDBPyConnection, st: ProjectStore, nodes: set[str], edges: set[tuple[str, str]], is_rescore: bool, raw_ops: list[tuple[int, list[int]]], next_id: int) -> int:
+    pre_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+    new_append_edges: list[tuple[str, str]] = []
+    if is_rescore and nodes:
+        batch_recs = _build_rescore_batch(nodes, edges, raw_ops)
+    else:
+        batch_recs, new_append_edges, next_id = _build_append_batch(nodes, edges, raw_ops, next_id)
+    res = incremental.match_incremental_subgraph(con, st, batch_recs, clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, model_version="v1", persist=True, force_rescore=is_rescore)
+    if not is_rescore and new_append_edges:
+        con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", [(u, v, 5.0) for u, v in set(new_append_edges)])
+    pre_merge_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+    for br in res["bridges_queued"]:
+        valid_reps = [u for cid in br["candidate_cluster_ids"] if (u := next((k for k, c in pre_map.items() if c == cid and pre_merge_map.get(k) == cid), None)) is not None]
+        assert len({pre_merge_map[u] for u in valid_reps}) == len(valid_reps)
+    for item in outputs.list_bridge_items(store=st):
+        outputs.resolve_bridge(bridge_id=item.id, req=BridgeResolveRequest(action="merge"), store=st)
+    post_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+    assert _partition_sets(post_map) == _bfs_connected_components(nodes, edges)
+    return next_id
+
+
+@hyp_settings(max_examples=25, deadline=None)
+@given(
+    n_init=st.integers(min_value=3, max_value=7),
+    init_edges_idx=st.lists(st.tuples(st.integers(0, 6), st.integers(0, 6)), max_size=8),
+    batches=st.lists(st.tuples(st.booleans(), st.lists(st.tuples(st.integers(0, 10), st.lists(st.integers(0, 12), max_size=3)), min_size=1, max_size=3)), min_size=1, max_size=3),
+)
+def test_hypothesis_differential_cc_incremental_oracle(n_init: int, init_edges_idx: list[tuple[int, int]], batches: list[tuple[bool, list[tuple[int, list[int]]]]]) -> None:
+    """Phase 2 Oracle: random graphs + 1..3 append/force_rescore batches match batch CC exactly after bridge merges, with zero false merges before."""
+    nodes = {f"n{i}" for i in range(n_init)}
+    edges = {_norm_edge(f"n{a % n_init}", f"n{b % n_init}") for a, b in init_edges_idx if (a % n_init) != (b % n_init)}
+    with ProjectStore(":memory:") as st:
+        st.initialize_layout("cc_oracle")
+        con = st.get_duckdb_cursor()
+        try:
+            _seed_oracle_graph(con, nodes, edges)
+            next_id = n_init
+            for is_rescore, raw_ops in batches:
+                next_id = _apply_oracle_batch(con, st, nodes, edges, is_rescore, raw_ops, next_id)
+        finally:
+            con.close()
+
+
+def _naive_single_source_sbl(nodes: list[str], raw_edges: list[tuple[str, str, float]]) -> set[frozenset[str]]:
+    best_e: dict[tuple[str, str], float] = {}
+    for u, v, w in raw_edges:
+        if u == v:
+            continue
+        k = (u, v) if u < v else (v, u)
+        best_e[k] = max(best_e.get(k, float("-inf")), w)
+    rem = dict(best_e)
+    matched: list[frozenset[str]] = []
+    used: set[str] = set()
+    while rem:
+        adj: dict[str, list[tuple[float, str]]] = {}
+        for (u, v), w in rem.items():
+            adj.setdefault(u, []).append((-w, v))
+            adj.setdefault(v, []).append((-w, u))
+        top = {a: min(nbrs)[1] for a, nbrs in adj.items()}
+        pairs = [(u, top[u]) for u in sorted(top) if top.get(top[u]) == u and u < top[u]]
+        if not pairs:
+            break
+        for u, v in pairs:
+            matched.append(frozenset({u, v}))
+            used.update((u, v))
+        rem = {k: w for k, w in rem.items() if k[0] not in used and k[1] not in used}
+    return set(matched) | {frozenset({n}) for n in nodes if n not in used}
+
+
+@hyp_settings(max_examples=30, deadline=None)
+@given(n_nodes=st.integers(min_value=2, max_value=8), raw_edges=st.lists(st.tuples(st.integers(0, 7), st.integers(0, 7), st.integers(1, 20)), max_size=14), use_colon_uids=st.booleans())
+def test_hypothesis_sbl_single_source_mutual_best_oracle(n_nodes: int, raw_edges: list[tuple[int, int, int]], use_colon_uids: bool) -> None:
+    """Phase 2 Oracle + I5b: single-source dedupe_only SBL (including colon UIDs) matches naive greedy mutual-best matching exactly."""
+    nodes = [f"ns{i % 3}:u{i}" if use_colon_uids else f"u{i}" for i in range(n_nodes)]
+    edges = [(nodes[a % n_nodes], nodes[b % n_nodes], float(w)) for a, b, w in raw_edges if (a % n_nodes) != (b % n_nodes)]
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE sbl_n (unique_id VARCHAR); CREATE TABLE sbl_e (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);")
+        con.executemany("INSERT INTO sbl_n VALUES (?)", [(n,) for n in nodes])
+        if edges:
+            con.executemany("INSERT INTO sbl_e VALUES (?, ?, ?)", edges)
+        splink_cluster.cluster_single_best_links_standalone(con, "sbl_n", "sbl_e", "sbl_out", ties_method="lowest_id", link_type="dedupe_only")
+        got = dict(con.execute("SELECT unique_id, cluster_id FROM sbl_out").fetchall())
+        assert _partition_sets(got) == _naive_single_source_sbl(nodes, edges)
+    finally:
+        con.close()
+
+
+def _assert_sbl_multisource_invariants(rows: list[tuple[str, str, str]], edges: list[tuple[tuple[str, str], tuple[str, str], float]], *, n_nodes: int, n_sources: int, ties_method: str) -> None:
+    assert len(rows) == n_nodes
+    by_cid: dict[str, list[tuple[str, str]]] = {}
+    for s, u, c in rows:
+        by_cid.setdefault(c, []).append((s.lower(), u))
+    for members in by_cid.values():
+        assert len({s for s, _ in members}) == len(members)
+    cross_edges = {((u[0].lower(), u[1]), (v[0].lower(), v[1])) for u, v, _ in edges if u[0].lower() != v[0].lower()}
+    cross_undir = cross_edges | {(v, u) for u, v in cross_edges}
+    for members in by_cid.values():
+        if len(members) > 1:
+            assert all(any((m, o) in cross_undir for o in members if o != m) for m in members)
+    if n_sources == 2 and ties_method == "lowest_id":
+        singletons = {members[0] for members in by_cid.values() if len(members) == 1}
+        assert not any(u in singletons and v in singletons for u, v in cross_edges)
+
+
+@hyp_settings(max_examples=30, deadline=None)
+@given(
+    n_sources=st.integers(min_value=2, max_value=3),
+    per_src=st.integers(min_value=2, max_value=4),
+    raw_edges=st.lists(st.tuples(st.integers(0, 11), st.integers(0, 11), st.integers(1, 30)), max_size=18),
+    ties_method=st.sampled_from(["lowest_id", "drop"]),
+)
+def test_hypothesis_sbl_multisource_invariants(n_sources: int, per_src: int, raw_edges: list[tuple[int, int, int]], ties_method: str) -> None:
+    """Phase 2 Oracle + I5b: 2/3-source SBL enforces <=1 node per source (case-insensitive), edge-backed clusters, and 2-source maximality."""
+    src_labels = ["SrcA", "srcb", "SrcC"][:n_sources]
+    nodes = [(src_labels[s], f"r{i}") for s in range(n_sources) for i in range(per_src)]
+    edges = [(nodes[a % len(nodes)], nodes[b % len(nodes)], float(w)) for a, b, w in raw_edges]
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE ms_n (source_dataset VARCHAR, unique_id VARCHAR); CREATE TABLE ms_e (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);")
+        con.executemany("INSERT INTO ms_n VALUES (?, ?)", nodes)
+        if edges:
+            con.executemany("INSERT INTO ms_e VALUES (?, ?, ?, ?, ?)", [(u[0], u[1], v[0], v[1], w) for u, v, w in edges])
+        splink_cluster.cluster_single_best_links_standalone(con, "ms_n", "ms_e", "ms_out", ties_method=ties_method)
+        rows = [(str(s), str(u), str(c)) for s, u, c in con.execute("SELECT source_dataset, unique_id, cluster_id FROM ms_out").fetchall()]
+        _assert_sbl_multisource_invariants(rows, edges, n_nodes=len(nodes), n_sources=n_sources, ties_method=ties_method)
+    finally:
+        con.close()

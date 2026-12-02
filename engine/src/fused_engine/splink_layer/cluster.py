@@ -91,19 +91,11 @@ def _sbl_mode_clauses(ties: str, seed: int = 42) -> tuple[str, str, str]:
 _SBL_SAFE_SRC_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
-def _resolve_sbl_sources(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str, e_ur: str, *, hs: bool) -> tuple[list[str], str]:
-    if hs:
-        q = (
-            f"SELECT DISTINCT s FROM ("
-            f"SELECT TRIM(CAST(source_dataset AS VARCHAR)) AS s FROM {nt_q} "
-            f"UNION SELECT TRIM(CAST(source_dataset_l AS VARCHAR)) AS s FROM {et_q} "
-            f"UNION SELECT TRIM(CAST(source_dataset_r AS VARCHAR)) AS s FROM {et_q}"
-            f") WHERE s IS NOT NULL AND s != ''"
-        )
-        srcs = sorted(str(r[0]) for r in con.execute(q).fetchall())
-        if len(srcs) >= 2:
-            return srcs, "TRIM(CAST(source_dataset AS VARCHAR))"
-        return [], ""
+def _resolve_sbl_colon_sources(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str, e_ur: str, *, node_has_src: bool) -> tuple[list[str], str]:
+    if node_has_src:
+        n_src_row = con.execute(f"SELECT COUNT(DISTINCT LOWER(TRIM(CAST(source_dataset AS VARCHAR)))) FROM {nt_q} WHERE source_dataset IS NOT NULL AND TRIM(CAST(source_dataset AS VARCHAR)) != ''").fetchone()
+        if n_src_row and int(n_src_row[0]) == 1:
+            return [], ""
     bad_colon = con.execute(
         f"SELECT 1 FROM {nt_q} WHERE {n_uid} IS NOT NULL AND strpos(CAST({n_uid} AS VARCHAR), ':') <= 1 "
         f"UNION ALL SELECT 1 FROM {et_q} WHERE {e_ul} != {e_ur} AND ("
@@ -114,15 +106,31 @@ def _resolve_sbl_sources(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str,
         return [], ""
     pq = (
         f"SELECT DISTINCT p FROM ("
-        f"SELECT split_part(CAST({n_uid} AS VARCHAR), ':', 1) AS p FROM {nt_q} WHERE {n_uid} IS NOT NULL "
-        f"UNION SELECT split_part(CAST({e_ul} AS VARCHAR), ':', 1) AS p FROM {et_q} WHERE {e_ul} IS NOT NULL "
-        f"UNION SELECT split_part(CAST({e_ur} AS VARCHAR), ':', 1) AS p FROM {et_q} WHERE {e_ur} IS NOT NULL"
+        f"SELECT LOWER(split_part(CAST({n_uid} AS VARCHAR), ':', 1)) AS p FROM {nt_q} WHERE {n_uid} IS NOT NULL "
+        f"UNION SELECT LOWER(split_part(CAST({e_ul} AS VARCHAR), ':', 1)) AS p FROM {et_q} WHERE {e_ul} IS NOT NULL "
+        f"UNION SELECT LOWER(split_part(CAST({e_ur} AS VARCHAR), ':', 1)) AS p FROM {et_q} WHERE {e_ur} IS NOT NULL"
         f") WHERE p IS NOT NULL AND p != ''"
     )
     psrcs = sorted(str(r[0]) for r in con.execute(pq).fetchall())
     if len(psrcs) >= 2:
-        return psrcs, f"split_part(CAST({n_uid} AS VARCHAR), ':', 1)"
+        return psrcs, f"LOWER(split_part(CAST({n_uid} AS VARCHAR), ':', 1))"
     return [], ""
+
+
+def _resolve_sbl_sources(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str, e_ur: str, *, hs: bool, is_single_dedupe: bool = False, node_has_src: bool = False) -> tuple[list[str], str]:
+    if is_single_dedupe:
+        return [], ""
+    if hs:
+        q = (
+            f"SELECT DISTINCT s FROM ("
+            f"SELECT LOWER(TRIM(CAST(source_dataset AS VARCHAR))) AS s FROM {nt_q} "
+            f"UNION SELECT LOWER(TRIM(CAST(source_dataset_l AS VARCHAR))) AS s FROM {et_q} "
+            f"UNION SELECT LOWER(TRIM(CAST(source_dataset_r AS VARCHAR))) AS s FROM {et_q}"
+            f") WHERE s IS NOT NULL AND s != ''"
+        )
+        srcs = sorted(str(r[0]) for r in con.execute(q).fetchall())
+        return (srcs, "LOWER(TRIM(CAST(source_dataset AS VARCHAR)))") if len(srcs) >= 2 else ([], "")
+    return _resolve_sbl_colon_sources(con, nt_q, et_q, n_uid, e_ul, e_ur, node_has_src=node_has_src)
 
 
 def _sanitize_sbl_sources(srcs: list[str], src_sql: str) -> tuple[list[str], str]:
@@ -195,7 +203,8 @@ def cluster_single_best_links_standalone(con: _Con, nodes_table: str, edges_tabl
     if not cnt or int(cnt[0]) == 0:
         con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({n_uid} AS VARCHAR) AS cluster_id, {_cols_sql(con, nt_q)} FROM {nt_q}")
         return
-    raw_srcs, raw_src_sql = _resolve_sbl_sources(con, nt_q, et_q, n_uid, e_ul, e_ur, hs=hs)
+    is_single_dedupe = kw.get("is_multisource") is False or str(kw.get("link_type") or "").strip().lower() in ("dedupe", "dedupe_only")
+    raw_srcs, raw_src_sql = _resolve_sbl_sources(con, nt_q, et_q, n_uid, e_ul, e_ur, hs=hs, is_single_dedupe=is_single_dedupe, node_has_src=("source_dataset" in nc))
     sbl_srcs, src_sql = _sanitize_sbl_sources(raw_srcs, raw_src_sql) if raw_srcs else (["0", "1"], "")
     tok = uuid.uuid4().hex[:8]
     ns: Any = None

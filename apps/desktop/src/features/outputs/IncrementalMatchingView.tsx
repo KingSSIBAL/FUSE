@@ -470,6 +470,9 @@ export function IncrementalMatchingView(): React.JSX.Element {
             </Button>
           </Group>
         </Group>
+        <Text size="xs" c="dimmed" mt="xs">
+          Incremental 1:1 (Single Best Links) is a touched-neighborhood greedy approximation; run full Re-cluster for global 1:1 exactness.
+        </Text>
       </Paper>
       <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="sm">
         {[['New Records Ingested', stats.newRecordsIngested.toLocaleString()], ['Directly Attached', stats.directlyAttached.toLocaleString()], ['New Singletons', stats.newSingletons.toLocaleString()], ['Ambiguous Bridges', String(pendingCount)]].map(([l, v]) => (
