@@ -12,13 +12,13 @@ from fused_engine.api.deps import get_current_store, prob, require_col, require_
 from fused_engine.api.responses import CustomORJSONResponse
 from fused_engine.cache import invalidate_cache_sync
 from fused_engine.errors import FuseProblemError
-from fused_engine.ingest import IngestReaderError, _validate_source_file, get_effective_sources_dir, get_source_preview, run_ingest_job
+from fused_engine.ingest import IngestReaderError, _validate_source_file, build_source_view_select_sql, get_effective_sources_dir, get_source_preview, run_ingest_job
 from fused_engine.jobs.manager import job_manager
 from fused_engine.logging import _format_utc_z
 from fused_engine.profile import invalidate_profile_cache
 from fused_engine.schemas import JobSubmitResponse, SourceIngestRequest, SourceMappingRequest, SourcePreviewRequest, SourcePreviewResponse, SourceTruthColumnRequest, SourceUniqueIdRequest
 from fused_engine.schemas.ingest_projects import SourceMappingUpdateResponse, SourceTruthColumnUpdateResponse, SourceUniqueIdUpdateResponse
-from fused_engine.sqlutil import describe_cols, drop_rel, escape_identifier, format_mapped_select_cols, invalidate_tf_cache, resolve_source_column_mapping, sql_str
+from fused_engine.sqlutil import describe_cols, drop_rel, escape_identifier, invalidate_tf_cache, resolve_source_column_mapping
 from fused_engine.storage.models import Meta, _utc_now
 from fused_engine.storage.store import ProjectStore, StalenessGraph
 
@@ -87,7 +87,8 @@ def refresh_mapped_source_views(store: ProjectStore, sources: list[Any]) -> None
         for s in cfg_s:
             if not (s_name := str(s.get("name") or "")) or not (pq_file := eff_dir / f"{s_name}.parquet").is_file():
                 continue
-            if not (other_cols := [c for c in cur.read_parquet(str(pq_file)).columns if c != "__row"]):
+            existing_cols = cur.read_parquet(str(pq_file)).columns
+            if not (other_cols := [c for c in existing_cols if c != "__row"]):
                 continue
             mapped = resolve_source_column_mapping(cfg_s, s_name, other_cols)
             view_name, q_view = f"src_{s_name}", escape_identifier(f"src_{s_name}")
@@ -96,9 +97,9 @@ def refresh_mapped_source_views(store: ProjectStore, sources: list[Any]) -> None
                 old_cols = describe_cols(cur, view_name)
             if not mapped and old_cols == ["__row", *other_cols]:
                 continue
-            cols_sql = ", ".join(format_mapped_select_cols(other_cols, mapped))
+            select_sql = build_source_view_select_sql(pq_file, existing_cols, mapped)
             drop_rel(cur, view_name)
-            cur.execute(f"CREATE OR REPLACE VIEW {q_view} AS SELECT row_number() OVER () AS __row, {cols_sql} FROM read_parquet({sql_str(pq_file.resolve().as_posix())});")
+            cur.execute(f"CREATE OR REPLACE VIEW {q_view} AS {select_sql};")
             cur.execute(f"SELECT 1 FROM {q_view} LIMIT 0").fetchall()
             invalidate_profile_cache(cur, s_name, project_store=store)
             invalidate_profile_cache(cur, view_name, project_store=store)

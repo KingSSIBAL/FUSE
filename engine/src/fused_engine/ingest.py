@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 from xml.parsers import expat
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import charset_normalizer
 import duckdb
@@ -342,16 +342,24 @@ def resolve_unique_id_col(uid: str | None, cols: list[str]) -> str:
     return uid if uid and uid != "__row" and uid in cols else "__row"
 
 
+def build_source_view_select_sql(parquet_path: Path | str, existing_cols: Sequence[str], col_map: Mapping[str, str]) -> str:
+    other_cols = [c for c in existing_cols if c != "__row"]
+    cols_sql = ", ".join(su.format_mapped_select_cols(other_cols, col_map))
+    pq_ref = _pq_sql(parquet_path)
+    if any(c.lower() == "file_row_number" for c in existing_cols):
+        return f"SELECT row_number() OVER () AS __row, {cols_sql} FROM read_parquet({pq_ref})"
+    return f"SELECT file_row_number + 1 AS __row, {cols_sql} FROM read_parquet({pq_ref}, file_row_number=true)"
+
+
 def _describe_source_select(store: Any, cur: Any, source_name: str, p_path: Path) -> tuple[str, dict[str, str], dict[str, str]]:
     try:
         existing_cols = cur.read_parquet(str(p_path)).columns
-        if not (other_cols := [c for c in existing_cols if c != "__row"]):
+        if not [c for c in existing_cols if c != "__row"]:
             raise ValueError(f"Cannot build view 'src_{source_name}': no columns (C-07).")
         raw_s = store.read_config().get("sources", []) if hasattr(store, "read_config") else []
         cfg_s = [s for s in raw_s if isinstance(s, dict)] if isinstance(raw_s, list) else []
         col_map = su.resolve_source_column_mapping(cfg_s, source_name, existing_cols)
-        cols_sql = ", ".join(su.format_mapped_select_cols(other_cols, col_map))
-        select_sql = f"SELECT row_number() OVER () AS __row, {cols_sql} FROM read_parquet({_pq_sql(p_path)})"
+        select_sql = build_source_view_select_sql(p_path, existing_cols, col_map)
         schema = {str(r[0]): str(r[1]) for r in cur.execute(f"DESCRIBE {select_sql}").fetchall()}
         return select_sql, col_map, schema
     except duckdb.InterruptException:

@@ -649,3 +649,39 @@ def test_streaming_pyarrow_batching_empty_table_and_nfkc_synonym_single_lookup(t
         assert desc["txt_dm"] == "VARCHAR[]"
     finally:
         con.close()
+
+
+def test_normalize_streams_directly_to_parquet_view_and_drops_temp_dicts(temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify materialize_source_norm streams directly via write_parquet_atomic without creating an in-memory BASE TABLE and drops __dict_* temp tables on success and error."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE VIEW src_direct AS SELECT 1 AS __row, '  Smith  ' AS sn, '\ufb01le' AS txt UNION ALL SELECT 2, '  Smyth  ', 'ok'")
+    macros = [_macro("m_sn_dm", "DM", "sn", "sn_dm", ["trim", "double_metaphone"]), _macro("m_txt_nf", "NF", "txt", "txt_nf", ["nfkc"])]
+
+    seen_queries: list[str] = []
+    orig_write = temp_project_store.write_parquet_atomic
+
+    def _spy_write(query_sql: str, target_path: Any, *, con: Any = None, mount_view_as: str | None = None) -> int:
+        seen_queries.append(query_sql)
+        return orig_write(query_sql, target_path, con=con, mount_view_as=mount_view_as)
+
+    monkeypatch.setattr(temp_project_store, "write_parquet_atomic", _spy_write)
+
+    cnt = materialize_source_norm(temp_project_store, con, "direct", macros)
+
+    assert cnt == 2
+    assert len(seen_queries) == 1
+    assert '"src_direct"' in seen_queries[0]
+    assert '"norm_direct"' not in seen_queries[0]
+    t_row = con.execute("SELECT table_type FROM information_schema.tables WHERE table_name = 'norm_direct'").fetchone()
+    assert t_row == ("VIEW",)
+    assert (temp_project_store.cache_dir / "norm_direct.parquet").is_file()
+    assert con.execute("SELECT sn_dm, txt_nf FROM norm_direct ORDER BY __row").fetchall() == [(["SM0", "XMT"], "file"), (["SM0", "XMT"], "ok")]
+    assert con.execute("SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__dict_')").fetchall() == []
+
+    def _fail_write(*_args: Any, **_kwargs: Any) -> int:
+        raise OSError("simulated stream write failure")
+
+    monkeypatch.setattr(temp_project_store, "write_parquet_atomic", _fail_write)
+    with pytest.raises(OSError, match="simulated stream write failure"):
+        materialize_source_norm(temp_project_store, con, "direct", macros)
+    assert con.execute("SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__dict_')").fetchall() == []
