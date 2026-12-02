@@ -54,6 +54,7 @@ dev = [
     "license-expression>=30.4",
     "rust-just>=1.36.0",
     "pytest-cov>=5.0",
+    "pytest-xdist>=3.6.0",
     "cosmic-ray>=8.9.0",
     "pip-audit>=2.7.3",
 ]

@@ -30,7 +30,7 @@ py-fast: py-lint
     uv run --frozen --directory engine pytest tests/unit --tb=short -q
 
 py: py-lint
-    uv run --frozen --directory engine pytest tests/unit tests/integration -m "not lowmem and not accuracy and not contract" --cov=fused_engine --cov-branch --cov-fail-under=90 --tb=short -q
+    uv run --frozen --directory engine pytest -n auto tests/unit tests/integration -m "not lowmem and not accuracy and not contract" --cov=fused_engine --cov-branch --cov-fail-under=90 --tb=short -q
     uv run --frozen --directory engine pytest tests/contract -m "contract" --tb=short -q
 
 drift:
