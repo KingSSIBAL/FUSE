@@ -25,6 +25,22 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 
 pub const MAX_HANDSHAKE_STDERR_LINES: usize = 50;
+/// Graceful shutdown wait on `Supervisor::drop` (exceeds Python `JobManager` 2s cancel window).
+pub const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
+
+/// Lightweight summary of an active (`running` or `queued`) Python engine job.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ActiveJobSummary {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ActiveJobsPage {
+    #[serde(default)]
+    items: Vec<ActiveJobSummary>,
+}
 
 /// Typed errors emitted by the sidecar supervisor and diagnostics subsystem.
 #[derive(Debug, thiserror::Error)]
@@ -350,6 +366,81 @@ pub fn check_health(port: u16) -> bool {
         .is_ok_and(|resp| resp.status().as_u16() == 200)
 }
 
+fn fetch_jobs_by_status(
+    agent: &ureq::Agent,
+    endpoint: &EngineEndpoint,
+    status_filter: &str,
+) -> Option<Vec<ActiveJobSummary>> {
+    let mut resp = agent
+        .get(&format!(
+            "{}/jobs?status={status_filter}&limit=50",
+            endpoint.base_url
+        ))
+        .header("Authorization", &format!("Bearer {}", endpoint.token))
+        .call()
+        .ok()?;
+    if resp.status().as_u16() != 200 {
+        return None;
+    }
+    resp.body_mut()
+        .read_json::<ActiveJobsPage>()
+        .ok()
+        .map(|page| page.items)
+}
+
+/// Query active (`running` and `queued`) jobs from the local Python sidecar.
+/// Returns an empty list if no project is open or the sidecar is unreachable.
+#[must_use]
+pub fn fetch_active_jobs(endpoint: &EngineEndpoint, timeout: Duration) -> Vec<ActiveJobSummary> {
+    let agent = loopback_agent(timeout);
+    let Some(mut jobs) = fetch_jobs_by_status(&agent, endpoint, "running") else {
+        return Vec::new();
+    };
+    if let Some(queued) = fetch_jobs_by_status(&agent, endpoint, "queued") {
+        for job in queued {
+            if !jobs.iter().any(|existing| existing.id == job.id) {
+                jobs.push(job);
+            }
+        }
+    }
+    jobs
+}
+
+/// Request cancellation for all `jobs` and wait up to `drain_timeout` for them to finish cleanly.
+/// Returns `true` when no active jobs remain before the deadline.
+#[must_use]
+pub fn cancel_and_drain_jobs(
+    endpoint: &EngineEndpoint,
+    jobs: &[ActiveJobSummary],
+    drain_timeout: Duration,
+) -> bool {
+    if jobs.is_empty() {
+        return true;
+    }
+    let cancel_agent = loopback_agent(Duration::from_millis(500));
+    // Cancel queued jobs before running jobs so the FIFO worker cannot dequeue another job mid-drain.
+    for job in jobs
+        .iter()
+        .filter(|j| j.status != "running")
+        .chain(jobs.iter().filter(|j| j.status == "running"))
+    {
+        let _ = cancel_agent
+            .post(&format!("{}/jobs/{}/cancel", endpoint.base_url, job.id))
+            .header("Authorization", &format!("Bearer {}", endpoint.token))
+            .send_empty();
+    }
+    let deadline = Instant::now() + drain_timeout;
+    loop {
+        if fetch_active_jobs(endpoint, Duration::from_millis(500)).is_empty() {
+            return true;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        std::thread::sleep(rem.min(Duration::from_millis(100)));
+    }
+}
+
 fn kill_and_wait(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
@@ -503,6 +594,13 @@ impl Supervisor {
         })
     }
 
+    /// Returns `true` if the managed sidecar child process is still running (`try_wait() == Ok(None)`).
+    pub fn is_child_alive(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    }
+
     fn await_handshake(
         child: &mut Child,
         stdout_rx: &Receiver<String>,
@@ -578,7 +676,7 @@ impl Drop for Supervisor {
                 .send_empty();
 
             if child
-                .wait_timeout(Duration::from_secs(1))
+                .wait_timeout(GRACEFUL_SHUTDOWN_WAIT)
                 .ok()
                 .flatten()
                 .is_none()

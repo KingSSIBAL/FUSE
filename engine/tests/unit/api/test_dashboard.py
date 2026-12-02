@@ -732,3 +732,75 @@ async def test_clerical_labels_outside_pool_band_scored_via_unfloored_linker(cli
     r_errs = await client.get("/api/v1/dashboard/errors", params={"model_version": "v1", "evaluation_mode": "training"})
     assert r_errs.status_code == 200
     assert r_errs.json()["total_errors"] == 0
+
+
+@pytest.mark.asyncio
+async def test_cluster_metrics_cache_hit_persist_and_invalidation(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify /dashboard/cluster-metrics serves cached ModelVersion.metrics_json on hit and invalidates on threshold, artifact, or version change."""
+    from unittest.mock import patch
+
+    con = temp_project_store.get_duckdb_connection()
+    pq_v1 = temp_project_store.cache_dir / "clusters_v0001.parquet"
+    temp_project_store.write_parquet_atomic("SELECT 'c1' AS cluster_id, 1 AS unique_id UNION ALL SELECT 'c1', 2 UNION ALL SELECT 'c2', 3", pq_v1, con=con, mount_view_as="clusters_v0001")
+    con.execute('CREATE OR REPLACE VIEW clusters AS SELECT cluster_id, unique_id FROM "clusters_v0001"')
+
+    seed_cm = {"density_summary": {"mean_density": 0.9, "min_density": 0.8, "max_density": 1.0}, "suspicious_clusters": [{"cluster_id": "c1", "size": 99, "reason": "low_density"}, {"cluster_id": "c_gone", "size": 4, "reason": "dissolved"}]}
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, threshold_weight=1.5, applied=True, metrics_json={"cluster_metrics": seed_cm}))
+        sess.commit()
+
+    # 1. Cold/unstamped call recomputes, filters live suspicious clusters, and persists fresh cache.
+    r1 = await client.get("/api/v1/dashboard/cluster-metrics")
+    assert r1.status_code == 200
+    expected_v1 = {
+        "total_clusters": 2,
+        "singletons": 1,
+        "multi_record_clusters": 1,
+        "max_cluster_size": 2,
+        "size_histogram": {"1": 1, "2": 1},
+        "suspicious_clusters": [{"cluster_id": "c1", "size": 2, "reason": "low_density"}],
+        "density_summary": {"mean_density": 0.9, "min_density": 0.8, "max_density": 1.0},
+    }
+    assert r1.json() == expected_v1
+
+    # 2. Warm hit must NOT call summarize_cluster_sizes in DuckDB.
+    with patch("fused_engine.api.routers.dashboard.summarize_cluster_sizes", side_effect=AssertionError("expected cache hit")):
+        r2 = await client.get("/api/v1/dashboard/cluster-metrics")
+    assert r2.status_code == 200
+    assert r2.json() == expected_v1
+
+    # 3. Threshold change invalidates cache and recomputes once, then hits cache again.
+    with temp_project_store.get_sqlite_session() as sess:
+        mv = sess.get(ModelVersion, "v0001")
+        assert mv is not None
+        mv.threshold_weight = 3.0
+        sess.add(mv)
+        sess.commit()
+    from fused_engine.cluster.runner import summarize_cluster_sizes
+
+    with patch("fused_engine.api.routers.dashboard.summarize_cluster_sizes", wraps=summarize_cluster_sizes) as spy_sum:
+        r3 = await client.get("/api/v1/dashboard/cluster-metrics")
+        assert r3.status_code == 200
+        assert spy_sum.call_count == 1
+    with patch("fused_engine.api.routers.dashboard.summarize_cluster_sizes", side_effect=AssertionError("expected cache hit after threshold refresh")):
+        r4 = await client.get("/api/v1/dashboard/cluster-metrics")
+        assert r4.status_code == 200
+
+    # 4. Atomic Parquet replacement with identical row count (3 rows -> 1 cluster of 3) invalidates cache.
+    temp_project_store.write_parquet_atomic("SELECT 'c1' AS cluster_id, 1 AS unique_id UNION ALL SELECT 'c1', 2 UNION ALL SELECT 'c1', 3", pq_v1, con=con, mount_view_as="clusters_v0001")
+    r5 = await client.get("/api/v1/dashboard/cluster-metrics")
+    assert r5.status_code == 200
+    assert r5.json()["total_clusters"] == 1
+    assert r5.json()["max_cluster_size"] == 3
+    assert r5.json()["suspicious_clusters"] == [{"cluster_id": "c1", "size": 3, "reason": "low_density"}]
+
+    # 5. Distinct model version does not reuse v0001 cache.
+    pq_v2 = temp_project_store.cache_dir / "clusters_v0002.parquet"
+    temp_project_store.write_parquet_atomic("SELECT 'a' AS cluster_id, 1 AS unique_id UNION ALL SELECT 'b', 2 UNION ALL SELECT 'c', 3 UNION ALL SELECT 'd', 4", pq_v2, con=con, mount_view_as="clusters_v0002")
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version="v0002", kind="em", blocking_hash="0" * 16, threshold_weight=1.5, applied=False))
+        sess.commit()
+    r_v2 = await client.get("/api/v1/dashboard/cluster-metrics", params={"model_version": "v0002"})
+    assert r_v2.status_code == 200
+    assert r_v2.json()["total_clusters"] == 4
+    assert r_v2.json()["singletons"] == 4

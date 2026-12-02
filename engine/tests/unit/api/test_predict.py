@@ -517,3 +517,53 @@ def test_get_predict_status_checkpoint_fallback_avoids_double_count(tmp_path: Pa
 
         st_legacy = predict_router.get_predict_status(store=store)
         assert (st_legacy.scored_pairs_count, st_legacy.model_version, st_legacy.full_ready) == (10, "v0001", True)
+
+
+def test_get_predict_status_uses_cached_cluster_metrics_and_invalidates_on_change(temp_project_store: ProjectStore) -> None:
+    """Verify get_predict_status serves cached cluster_metrics without scanning clusters and invalidates on Parquet or version changes."""
+    con = temp_project_store.get_duckdb_connection()
+    pq_v1 = temp_project_store.cache_dir / "clusters_v0001.parquet"
+    temp_project_store.write_parquet_atomic("SELECT 'c1' AS cluster_id, 1 AS unique_id UNION ALL SELECT 'c1', 2 UNION ALL SELECT 'c2', 3", pq_v1, con=con, mount_view_as="clusters_v0001")
+    con.execute('CREATE OR REPLACE VIEW clusters AS SELECT cluster_id, unique_id FROM "clusters_v0001"')
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, threshold_weight=0.5, applied=True))
+        sess.commit()
+
+    # 1. Cold call computes & persists cached cluster_metrics.
+    st1 = get_predict_status(store=temp_project_store)
+    assert (st1.clusters_model_version, st1.clusters_count) == ("v0001", 2)
+
+    # 2. Warm call must not execute COUNT(DISTINCT cluster_id) or GROUP BY cluster_id.
+    executed_sql: list[str] = []
+    real_get_cursor = temp_project_store.get_duckdb_cursor
+
+    class _SpyCursor:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            executed_sql.append(sql)
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def close(self) -> None:
+            self._inner.close()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    with patch.object(temp_project_store, "get_duckdb_cursor", side_effect=lambda: _SpyCursor(real_get_cursor())):
+        st2 = get_predict_status(store=temp_project_store)
+    assert (st2.clusters_model_version, st2.clusters_count) == ("v0001", 2)
+    assert not any("COUNT(DISTINCT cluster_id)" in q or "GROUP BY cluster_id" in q for q in executed_sql)
+
+    # 3. Overwriting clusters_v0001.parquet invalidates cache immediately.
+    temp_project_store.write_parquet_atomic("SELECT 'c1' AS cluster_id, 1 AS unique_id UNION ALL SELECT 'c1', 2 UNION ALL SELECT 'c1', 3", pq_v1, con=con, mount_view_as="clusters_v0001")
+    st3 = get_predict_status(store=temp_project_store)
+    assert (st3.clusters_model_version, st3.clusters_count) == ("v0001", 1)
+
+    # 4. Active clusters_v0002 must not reuse v0001's cached clusters_count.
+    pq_v2 = temp_project_store.cache_dir / "clusters_v0002.parquet"
+    temp_project_store.write_parquet_atomic("SELECT 'a' AS cluster_id, 1 AS unique_id UNION ALL SELECT 'b', 2 UNION ALL SELECT 'c', 3 UNION ALL SELECT 'd', 4", pq_v2, con=con, mount_view_as="clusters_v0002")
+    con.execute('CREATE OR REPLACE VIEW clusters AS SELECT cluster_id, unique_id FROM "clusters_v0002"')
+    st4 = get_predict_status(store=temp_project_store)
+    assert (st4.clusters_model_version, st4.clusters_count) == ("v0002", 4)
