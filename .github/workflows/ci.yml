@@ -210,6 +210,16 @@ jobs:
             }
           }
 
+  verify:
+    name: Verify (Windows x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [verify-py, verify-ui, verify-rust]
+    permissions: {}
+    steps:
+      - name: Confirm parallel verification gates succeeded
+        run: echo "verify-py, verify-ui, and verify-rust passed"
+
   verify-e2e:
     name: Verify E2E & Accuracy (Windows x64)
     runs-on: windows-latest
