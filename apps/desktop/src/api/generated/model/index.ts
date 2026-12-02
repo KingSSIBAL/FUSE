@@ -31,6 +31,7 @@ export * from './clusterMetricsDetailResponse.ts';
 export * from './clusterMetricsDetailResponseSizeHistogram.ts';
 export * from './clusterMetricsDetailResponseSuspiciousClustersItem.ts';
 export * from './clusterRequest.ts';
+export * from './clusterRequestMethod.ts';
 export * from './clusterRequestTiesMethod.ts';
 export * from './clusterSummaryItem.ts';
 export * from './columnSchema.ts';

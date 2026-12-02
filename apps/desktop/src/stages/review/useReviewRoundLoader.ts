@@ -33,13 +33,6 @@ import { invalidateMatchingCaches, useUIStore } from '@/state/useUIStore';
 
 type ReviewRoundItem = ReviewRoundSchema & { round_number?: number | undefined; current_f1?: number | undefined };
 interface CiBounds { lower: number; upper: number; half_width?: number | undefined; }
-type DashboardMetricsWithManski = DashboardMetricsSchema & {
-  n_unsure?: number | undefined;
-  f1_manski_lower?: number | null | undefined;
-  f1_manski_upper?: number | null | undefined;
-  precision_ci_95?: CiBounds | null | undefined;
-  recall_ci_95?: CiBounds | null | undefined;
-};
 const parseCiBounds = (raw: CiBounds | null | undefined): { lower: number; upper: number } | null => (
   raw && typeof raw.lower === 'number' && Number.isFinite(raw.lower) && typeof raw.upper === 'number' && Number.isFinite(raw.upper)
     ? { lower: raw.lower, upper: raw.upper }
@@ -250,12 +243,11 @@ export function useReviewSession(p: {
           if (isStale() || !k) return;
           if ('truth_col' in k) setTruthCol(typeof k.truth_col === 'string' && k.truth_col ? k.truth_col : null);
           if (typeof k.f1 === 'number' && Number.isFinite(k.f1)) {
-            const ext: DashboardMetricsWithManski = k;
             const kF1 = k.f1, kCi = typeof k.f1_ci95 === 'number' && Number.isFinite(k.f1_ci95) ? k.f1_ci95 : null, kCi95 = parseCiBounds(k.ci_95);
-            const kUnsure = typeof ext.n_unsure === 'number' && Number.isFinite(ext.n_unsure) ? ext.n_unsure : 0;
-            const kMLo = typeof ext.f1_manski_lower === 'number' && Number.isFinite(ext.f1_manski_lower) ? ext.f1_manski_lower : null;
-            const kMHi = typeof ext.f1_manski_upper === 'number' && Number.isFinite(ext.f1_manski_upper) ? ext.f1_manski_upper : null;
-            const kPrecCi = parseCiBounds(ext.precision_ci_95), kRecCi = parseCiBounds(ext.recall_ci_95);
+            const kUnsure = typeof k.n_unsure === 'number' && Number.isFinite(k.n_unsure) ? k.n_unsure : 0;
+            const kMLo = typeof k.f1_manski_lower === 'number' && Number.isFinite(k.f1_manski_lower) ? k.f1_manski_lower : null;
+            const kMHi = typeof k.f1_manski_upper === 'number' && Number.isFinite(k.f1_manski_upper) ? k.f1_manski_upper : null;
+            const kPrecCi = parseCiBounds(k.precision_ci_95), kRecCi = parseCiBounds(k.recall_ci_95);
             setActiveRoundData((prev) => (prev && prev.id === active.id && (kF1 > 0 || (prev.current_f1 ?? -1) < 0)
               ? { ...prev, current_f1: kF1, f1_ci95: kCi, ci_95: kCi95, n_unsure: kUnsure, f1_manski_lower: kMLo, f1_manski_upper: kMHi, precision_ci_95: kPrecCi, recall_ci_95: kRecCi }
               : prev));

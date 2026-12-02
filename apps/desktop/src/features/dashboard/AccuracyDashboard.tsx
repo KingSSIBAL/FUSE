@@ -25,7 +25,6 @@ export { WaterfallChartViewer };
 type EvalDatasetMode = 'auto' | 'holdout' | 'training';
 
 interface CiBounds { lower: number; upper: number; half_width?: number | undefined; }
-type DashboardKpisWithManski = DashboardKpisResponse & { f1_manski_lower?: number | null | undefined; f1_manski_upper?: number | null | undefined; precision_ci_95?: CiBounds | null | undefined; recall_ci_95?: CiBounds | null | undefined };
 
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 const finOpt = (v: number | null | undefined): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
@@ -227,16 +226,15 @@ function useAccuracyKPIs(client: ApiClient | null, evalMode: EvalDatasetMode) {
   });
   const metrics = useMemo(() => {
     if (!res) return null;
-    const ext: DashboardKpisWithManski = res;
     const dist = res.clusters_distribution && typeof res.clusters_distribution === 'object' ? (res.clusters_distribution as Record<string, unknown>) : {};
     return {
       pairwisePrecision: num(res.precision), pairwiseRecall: num(res.recall), pairwiseF1: num(res.f1), pairwiseF05: num(res.f0_5), pairwiseF2: num(res.f2),
       f1Ci95: typeof res.f1_ci95 === 'number' && Number.isFinite(res.f1_ci95) ? res.f1_ci95 : null,
       ci95: parseCi(res.ci_95),
-      f1ManskiLower: finOpt(ext.f1_manski_lower),
-      f1ManskiUpper: finOpt(ext.f1_manski_upper),
-      precisionCi95: parseCi(ext.precision_ci_95),
-      recallCi95: parseCi(ext.recall_ci_95),
+      f1ManskiLower: finOpt(res.f1_manski_lower),
+      f1ManskiUpper: finOpt(res.f1_manski_upper),
+      precisionCi95: parseCi(res.precision_ci_95),
+      recallCi95: parseCi(res.recall_ci_95),
       evaluationSource: typeof res.evaluation_source === 'string' ? res.evaluation_source : null,
       effectiveSampleSize: typeof res.effective_sample_size === 'number' && Number.isFinite(res.effective_sample_size) ? res.effective_sample_size : null,
       responseRate: typeof res.response_rate === 'number' && Number.isFinite(res.response_rate) ? res.response_rate : null,

@@ -88,6 +88,10 @@ export interface DashboardKpisResponse {
   response_rate?: number | null;
   /** @minimum 0 */
   n_unsure?: number;
+  f1_manski_lower?: number | null;
+  f1_manski_upper?: number | null;
+  precision_ci_95?: ConfidenceInterval95 | null;
+  recall_ci_95?: ConfidenceInterval95 | null;
   holdout_stale?: boolean;
   holdout_stale_reason?: string | null;
 }

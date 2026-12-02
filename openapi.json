@@ -7287,7 +7287,12 @@
           "method": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "enum": [
+                  "connected_components",
+                  "single_best_links",
+                  "correlation_clustering"
+                ]
               },
               {
                 "type": "null"
@@ -8111,6 +8116,52 @@
             "title": "N Unsure",
             "default": 0
           },
+          "f1_manski_lower": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "F1 Manski Lower"
+          },
+          "f1_manski_upper": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "F1 Manski Upper"
+          },
+          "precision_ci_95": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfidenceInterval95"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recall_ci_95": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfidenceInterval95"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "holdout_stale": {
             "type": "boolean",
             "title": "Holdout Stale",
@@ -8773,6 +8824,52 @@
             "minimum": 0.0,
             "title": "N Unsure",
             "default": 0
+          },
+          "f1_manski_lower": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "F1 Manski Lower"
+          },
+          "f1_manski_upper": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "F1 Manski Upper"
+          },
+          "precision_ci_95": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfidenceInterval95"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recall_ci_95": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfidenceInterval95"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "holdout_stale": {
             "type": "boolean",
