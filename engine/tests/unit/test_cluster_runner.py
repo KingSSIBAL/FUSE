@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import duckdb
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from fused_engine import predict as pred_mod
@@ -22,6 +23,7 @@ from fused_engine.api.routers import blocking as blk_router
 from fused_engine.api.routers import projects as proj_router
 from fused_engine.cluster import incremental, runner
 from fused_engine.jobs.context import CancellableCursor, JobCancelledException, JobContext
+from fused_engine.schemas import ClusterRequest
 from fused_engine.splink_layer import training as splink_training
 from fused_engine.splink_layer.tf import materialize_tf_tables
 from fused_engine.storage.models import BridgeResolution, Job, Label, LabelSet, ModelVersion, ReviewRound
@@ -819,3 +821,69 @@ def test_mlcl_quarantines_unsure_and_unannotated_holdout_and_dominates_high_weig
         assert mdom["a:1"] == mdom["b:1"]
         assert mdom["a:2"] != mdom["a:1"]
         assert mdom["b:2"] != mdom["a:1"]
+
+
+def test_cluster_predictions_correlation_clustering_mlcl_negative_edges_and_x1(tmp_path: Path) -> None:
+    """Verify correlation_clustering dispatch preserves negative edges (< -2.0), enforces non-holdout ML/CL, quarantines holdout (X1), and validates ClusterRequest."""
+    assert ClusterRequest(method="correlation_clustering").method == "correlation_clustering"
+    with pytest.raises(ValidationError):
+        ClusterRequest.model_validate({"method": "invalid_method"})
+
+    with ProjectStore(tmp_path / "corr_e2e") as st:
+        st.initialize_layout("CorrE2E")
+        with st.uow() as s:
+            s.add_all(
+                [
+                    Job(id="j_corr", kind="cluster", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={}),
+                    LabelSet(id="ls_h", name="human", kind="human"),
+                    LabelSet(id="ls_ho", name="holdout", kind="holdout"),
+                ]
+            )
+            s.flush()
+            s.add(ReviewRound(id="rr_ho", label_set_id="ls_h", model_in_version="v1", status="completed", metrics_delta_json={"kind": "holdout_4band"}))
+            s.flush()
+            s.add_all(
+                [
+                    # Non-holdout CL splits (1, 2) inside clique A; non-holdout ML merges unblocked (7, 8).
+                    Label(id="lc_cl12", label_set_id="ls_h", uid_l="1", uid_r="2", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="lc_ml78", label_set_id="ls_h", uid_l="7", uid_r="8", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    # Holdout CL on (4, 5) (even echoed in human set) and holdout_4band ML on (8, 9) MUST be quarantined (X1).
+                    Label(id="lc_ho_cl45", label_set_id="ls_ho", uid_l="4", uid_r="5", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="lc_dup_cl45", label_set_id="ls_h", uid_l="4", uid_r="5", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="lc_rr_ml89", label_set_id="ls_h", round_id="rr_ho", uid_l="8", uid_r="9", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                ]
+            )
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "active_blocking_hash": "bh1", "active_model_version": "v1", "sources": [{"name": "a"}]})
+        spq = st.pairs_dir / "bh1" / "scored" / "v1" / "part_0.parquet"
+        spq.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            st.write_parquet_atomic("SELECT i::BIGINT AS unique_id FROM range(1, 11) t(i)", st.sources_dir / "src_a.parquet", con=con, mount_view_as="src_a")
+            con.execute(
+                f"COPY (SELECT * FROM (VALUES "
+                "(1::BIGINT, 2::BIGINT, 6.0::DOUBLE), (1, 3, 6.0), (2, 3, 6.0), "
+                "(4, 5, 6.0), (4, 6, 6.0), (5, 6, 6.0), "
+                "(3, 4, 1.0), (1, 4, -5.0), (1, 5, -5.0), (2, 4, -5.0), (2, 5, -5.0)"
+                f") t(unique_id_l, unique_id_r, match_weight)) TO '{spq.as_posix()}' (FORMAT PARQUET)"
+            )
+            ctx = JobContext("j_corr", "cluster", {"threshold_match_weight": 0.0, "method": "correlation_clustering", "model_version": "v1"}, st, threading.Event())
+            summ = runner.cluster_predictions(con=con, scored_dir=[spq], threshold_match_weight=0.0, output_table="clusters", method="correlation_clustering", input_tables=["src_a"], ctx=ctx)
+            cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert summ.method == "correlation_clustering"
+            assert summ.total_records == 10
+            assert not list(st.cache_dir.glob("edges_*_above_min.parquet"))
+            # Bridge (3, 4) cut by negative cross-edges (< -2.0); clique B {4,5,6} stays intact despite holdout CL (4,5).
+            assert cmap[4] == cmap[5] == cmap[6]
+            assert cmap[3] != cmap[4]
+            # Non-holdout CL splits (1, 2); non-holdout ML merges (7, 8); holdout_4band ML (8, 9) ignored; 10 singleton.
+            assert cmap[1] != cmap[2]
+            assert cmap[7] == cmap[8]
+            assert cmap[9] != cmap[8]
+            assert cmap[10] not in {cmap[u] for u in range(1, 10)}
+
+        runner.run_cluster_job(JobContext("j_corr", "cluster", {"threshold_match_weight": 0.0, "method": "correlation_clustering", "model_version": "v1"}, st, threading.Event()))
+        assert (st.cache_dir / "clusters_v1.parquet").is_file()
+        with st.get_sqlite_session() as s:
+            mv = s.get(ModelVersion, "v1")
+            assert mv is not None
+            assert (mv.metrics_json or {}).get("cluster_metrics", {}).get("total_clusters", 0) >= 5

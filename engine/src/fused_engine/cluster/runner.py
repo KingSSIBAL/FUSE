@@ -25,6 +25,7 @@ from fused_engine.splink_layer.training import compute_splink_pairwise_truth_spa
 from fused_engine.storage.database import retriable_uow
 from fused_engine.storage.models import LabelSet, ModelVersion, ReviewRound, canonical_model_version_id
 
+from .correlation import cluster_correlation_leiden
 from .incremental import _canon_src_sql, _check_con_cancelled, _configured_source_canon_map, _qualify_uid_sql, _should_mount_active_clusters, _strip_src_pfx, _table_exists
 from .incremental import _model_version_variants as _model_version_variants
 from .incremental import match_incremental_subgraph as match_incremental_subgraph
@@ -843,14 +844,18 @@ def _split_mlcl_pairs(rows: Sequence[tuple[str, str, str, str, float, bool]], ef
     return cl_pairs, ml_pairs
 
 
+def _resolve_human_mlcl_pairs(ctx: JobContext | None, eff_canon: Mapping[str, str], *, has_ms: bool, use_sbl: bool, eff_cfg: Mapping[str, Any] | None) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    known_srcs = {k.lower() for k in eff_canon} | {v.lower() for v in eff_canon.values()} | {"default"}
+    if ctx is None or not (rows := _load_mlcl_label_rows(ctx.store, known_srcs)):
+        return [], []
+    require_cross = has_ms and (use_sbl or su.normalize_link_mode((eff_cfg or {}).get("link_mode"), default="") in ("link", "link_only"))
+    return _split_mlcl_pairs(rows, eff_canon, has_ms=has_ms, require_cross_src=require_cross)
+
+
 def _apply_human_mlcl_constraints(
     con: duckdb.DuckDBPyConnection, ctx: JobContext | None, all_nodes_sql: str | None, eff_canon: Mapping[str, str], threshold_match_weight: float, *, has_ms: bool, use_sbl: bool, eff_cfg: Mapping[str, Any] | None
 ) -> None:
-    known_srcs = {k.lower() for k in eff_canon} | {v.lower() for v in eff_canon.values()} | {"default"}
-    if ctx is None or not (rows := _load_mlcl_label_rows(ctx.store, known_srcs)):
-        return
-    require_cross = has_ms and (use_sbl or su.normalize_link_mode((eff_cfg or {}).get("link_mode"), default="") in ("link", "link_only"))
-    cl_pairs, ml_pairs = _split_mlcl_pairs(rows, eff_canon, has_ms=has_ms, require_cross_src=require_cross)
+    cl_pairs, ml_pairs = _resolve_human_mlcl_pairs(ctx, eff_canon, has_ms=has_ms, use_sbl=use_sbl, eff_cfg=eff_cfg)
     del_pairs = cl_pairs + ml_pairs
     if not del_pairs:
         return
@@ -885,6 +890,26 @@ def _apply_human_mlcl_constraints(
         if ml_pairs and all_nodes_sql:
             with contextlib.suppress(Exception):
                 raw_con.unregister(ml_tbl)
+
+
+def _execute_correlation_clustering(
+    con: duckdb.DuckDBPyConnection, output_table: str, all_nodes_sql: str | None, ctx: JobContext | None, *, threshold_match_weight: float, cl_pairs: Sequence[tuple[str, str]], ml_pairs: Sequence[tuple[str, str]], seed: int
+) -> None:
+    stream_corr = ctx is not None and not getattr(ctx.store, "in_memory", True) and not output_table.startswith("_fused_")
+    corr_target = "_fused_corr_out" if stream_corr else output_table
+    su.drop_rel(con, corr_target)
+    nodes_sql = all_nodes_sql or "SELECT unique_id_l AS unique_id FROM _fused_clustering_edges UNION SELECT unique_id_r AS unique_id FROM _fused_clustering_edges"
+    con.execute(f"CREATE OR REPLACE TEMP TABLE _fused_corr_all_nodes AS {nodes_sql}")
+    try:
+        cluster_correlation_leiden(
+            con=con, nodes_table="_fused_corr_all_nodes", edges_table="_fused_clustering_edges", output_table=corr_target, threshold_match_weight=threshold_match_weight, cannot_link_pairs=cl_pairs, must_link_pairs=ml_pairs, seed=seed
+        )
+        if stream_corr:
+            _materialize_cluster_output(con, output_table, 'SELECT cluster_id, unique_id FROM "_fused_corr_out"', ctx)
+    finally:
+        su.drop_rel(con, "_fused_corr_all_nodes")
+        if stream_corr:
+            su.drop_rel(con, "_fused_corr_out")
 
 
 def _execute_clustering_mode(
@@ -923,6 +948,33 @@ def _execute_clustering_mode(
     _materialize_cluster_output(con, output_table, select_sql, ctx)
 
 
+def _dispatch_clustering_method(
+    con: duckdb.DuckDBPyConnection,
+    output_table: str,
+    all_nodes_sql: str | None,
+    eff_canon: Mapping[str, str],
+    eff_cfg: Mapping[str, Any] | None,
+    ctx: JobContext | None,
+    *,
+    use_corr: bool,
+    use_sbl: bool,
+    ties_method: str,
+    threshold_match_weight: float,
+    has_ms: bool,
+) -> None:
+    seed = su.resolve_project_seed(eff_cfg, (ctx.params or {}).get("seed") if ctx is not None and ctx.params else None)
+    if use_corr:
+        cl_pairs, ml_pairs = _resolve_human_mlcl_pairs(ctx, eff_canon, has_ms=has_ms, use_sbl=False, eff_cfg=eff_cfg)
+        if ctx is not None:
+            ctx.check_cancelled()
+        _execute_correlation_clustering(con, output_table, all_nodes_sql, ctx, threshold_match_weight=threshold_match_weight, cl_pairs=cl_pairs, ml_pairs=ml_pairs, seed=seed)
+        return
+    _apply_human_mlcl_constraints(con, ctx, all_nodes_sql, eff_canon, threshold_match_weight, has_ms=has_ms, use_sbl=use_sbl, eff_cfg=eff_cfg)
+    if ctx is not None:
+        ctx.check_cancelled()
+    _execute_clustering_mode(con, output_table, all_nodes_sql, use_sbl, ties_method, ctx, seed=seed, threshold_match_weight=threshold_match_weight)
+
+
 def cluster_predictions(
     con: duckdb.DuckDBPyConnection,
     scored_dir: Path | Sequence[Path | str] | str | None = None,
@@ -940,9 +992,10 @@ def cluster_predictions(
         ctx.check_cancelled()
     eff_cfg = cfg if cfg is not None else (ctx.store.read_config() if (ctx is not None and hasattr(ctx.store, "read_config")) else None)
     use_sbl = single_best_links or method.lower() == "single_best_links"
-    method_label = "single_best_links" if use_sbl else "connected_components"
+    use_corr = not use_sbl and method.lower() == "correlation_clustering"
+    method_label = "single_best_links" if use_sbl else ("correlation_clustering" if use_corr else "connected_components")
     edge_sql, p_paths = _resolve_edge_source(con, scored_dir, scored_table)
-    if edge_sql is not None and p_paths:
+    if edge_sql is not None and p_paths and not use_corr:
         edge_sql = _maybe_cache_edges_above_min(con, edge_sql, p_paths, threshold_match_weight, ctx)
     cand_tbls = _discover_entity_input_tables(con, input_tables, ctx, cfg=eff_cfg)
     all_nodes_sql, has_ms, edge_has_src = _build_all_nodes_sql(con, cand_tbls, edge_sql, cfg=eff_cfg)
@@ -963,17 +1016,12 @@ def cluster_predictions(
     ul, ur = (_qualify_uid_sql(q_el, "source_dataset_l", eff_canon), _qualify_uid_sql(q_er, "source_dataset_r", eff_canon)) if (has_ms and edge_has_src) else (q_el, q_er)
     sbl_cross = f" AND LOWER({_canon_src_sql('source_dataset_l', eff_canon)}) != LOWER({_canon_src_sql('source_dataset_r', eff_canon)})" if (use_sbl and has_ms and edge_has_src) else ""
     mp_sel = "COALESCE(match_probability, 1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0))))" if "match_probability" in {c.lower() for c in edge_cols} else "1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0)))"
+    where_sql = "" if use_corr else f" WHERE COALESCE(match_weight, 0.0) >= {float(threshold_match_weight)}{sbl_cross}"
     con.execute(
-        f"CREATE OR REPLACE TEMP TABLE _fused_clustering_edges AS WITH se AS ({edge_sql}) "
-        f"SELECT {ul} AS unique_id_l, {ur} AS unique_id_r, COALESCE(match_weight, 0.0) AS match_weight, {mp_sel} AS match_probability "
-        f"FROM se WHERE COALESCE(match_weight, 0.0) >= {float(threshold_match_weight)}{sbl_cross}"
+        f"CREATE OR REPLACE TEMP TABLE _fused_clustering_edges AS WITH se AS ({edge_sql}) SELECT {ul} AS unique_id_l, {ur} AS unique_id_r, COALESCE(match_weight, 0.0) AS match_weight, {mp_sel} AS match_probability FROM se{where_sql}"
     )
     try:
-        _apply_human_mlcl_constraints(con, ctx, all_nodes_sql, eff_canon, threshold_match_weight, has_ms=has_ms, use_sbl=use_sbl, eff_cfg=eff_cfg)
-        if ctx is not None:
-            ctx.check_cancelled()
-        seed = su.resolve_project_seed(eff_cfg, (ctx.params or {}).get("seed") if ctx is not None and ctx.params else None)
-        _execute_clustering_mode(con, output_table, all_nodes_sql, use_sbl, ties_method, ctx, seed=seed, threshold_match_weight=threshold_match_weight)
+        _dispatch_clustering_method(con, output_table, all_nodes_sql, eff_canon, eff_cfg, ctx, use_corr=use_corr, use_sbl=use_sbl, ties_method=ties_method, threshold_match_weight=threshold_match_weight, has_ms=has_ms)
     finally:
         for t in ("_fused_clustering_edges", "_fused_active_edges_noself", "_fused_active_nodes", "_fused_cc_nodes"):
             su.drop_rel(con, t)
