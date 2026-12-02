@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import shutil
+import tempfile
 import threading
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -15,6 +16,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import splink.comparison_library as cl
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from splink import SettingsCreator, block_on
 from sqlalchemy import select
 
@@ -949,3 +952,50 @@ def test_write_slice_partitions_bounds_arrow_batches_to_250k_rows(tmp_path: Path
             pred_mod._write_slice_partitions(src_cancel, out_dir, slice_idx=2, psize=5, ctx=ctx)
     assert not src_cancel.exists()
     assert list(out_dir.glob("blocked_slice_2_*")) == []
+
+
+def _read_pair_tuples(paths: list[Path]) -> list[tuple[int, int]]:
+    pairs: list[tuple[int, int]] = []
+    for p in paths:
+        tbl = pq.read_table(p)
+        pairs.extend(zip(tbl.column("join_key_l").to_pylist(), tbl.column("join_key_r").to_pylist(), strict=True))
+    return pairs
+
+
+@given(records=st.lists(st.tuples(st.integers(min_value=0, max_value=4), st.integers(min_value=0, max_value=3)), min_size=4, max_size=24), num_chunks=st.integers(min_value=1, max_value=5), chunk_size=st.integers(min_value=2, max_value=12))
+@settings(deadline=None)
+def test_prop_1d_slice_partitioning_exact_disjoint_union(records: list[tuple[int, int]], num_chunks: int, chunk_size: int) -> None:
+    """Property: 1D slice blocking (B=1..5) partitions unpartitioned blocked pairs with exact union and zero duplicates."""
+    with tempfile.TemporaryDirectory() as td, duckdb.connect(":memory:") as con:
+        tmp_dir = Path(td)
+        con.execute("CREATE TABLE prop_people (unique_id BIGINT, k1 VARCHAR, k2 VARCHAR)")
+        con.executemany("INSERT INTO prop_people VALUES (?, ?, ?)", [(idx, f"a_{k1}", f"b_{k2}") for idx, (k1, k2) in enumerate(records, start=1)])
+        sc = SettingsCreator(link_type="dedupe_only", probability_two_random_records_match=0.05, comparisons=[cl.ExactMatch("k1"), cl.ExactMatch("k2")], blocking_rules_to_generate_predictions=[block_on("k1"), block_on("k2")])
+        linker = create_splink_linker(con, {"prop_people": "prop_people"}, sc, tmp_dir / "splink")
+        full_pq = tmp_dir / "unpartitioned.parquet"
+        splink_predict_mod.compute_blocked_pairs_for_chunk(linker, (1, 1), (1, 1), full_pq)
+        expected_list = _read_pair_tuples([full_pq])
+        expected_set = set(expected_list)
+        assert len(expected_list) == len(expected_set)
+
+        slice_sets: list[set[tuple[int, int]]] = []
+        total_slice_rows = 0
+        for slice_idx in range(1, num_chunks + 1):
+            sp = tmp_dir / f"raw_slice_{slice_idx}.parquet"
+            splink_predict_mod.compute_blocked_pairs_for_chunk(linker, (slice_idx, num_chunks), (1, 1), sp)
+            sp_list = _read_pair_tuples([sp])
+            sp_set = set(sp_list)
+            assert len(sp_list) == len(sp_set)
+            total_slice_rows += len(sp_list)
+            slice_sets.append(sp_set)
+
+        for i, s_i in enumerate(slice_sets):
+            for s_j in slice_sets[i + 1 :]:
+                assert s_i.isdisjoint(s_j)
+        assert total_slice_rows == len(expected_set)
+        assert set().union(*slice_sets) == expected_set
+
+        part_paths = pred_mod.block_pairs_chunked(con, "prop_people", tmp_dir / "chunked", num_chunks=num_chunks, linker=linker, chunk_size=chunk_size)
+        part_list = _read_pair_tuples(part_paths)
+        assert len(part_list) == len(expected_set)
+        assert set(part_list) == expected_set

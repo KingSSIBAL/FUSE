@@ -47,6 +47,69 @@ export interface ConnectSSEConfig { baseUrl: string; token: string; onEvent: (e:
 
 class FatalSSEError extends Error {}
 
+const MAX_SEEN_SSE_IDS = 256;
+const NUMERIC_SSE_ID_RE = /^\d+$/;
+
+function createSseIdTracker() {
+  const seenQueue: string[] = [];
+  const seenSet = new Set<string>();
+  let lastNumericId: number | null = null;
+
+  const reset = (): void => {
+    seenQueue.length = 0;
+    seenSet.clear();
+    lastNumericId = null;
+  };
+
+  const record = (id: string): void => {
+    seenSet.add(id);
+    seenQueue.push(id);
+    if (seenQueue.length > MAX_SEEN_SSE_IDS) {
+      const evicted = seenQueue.shift();
+      if (evicted !== undefined) seenSet.delete(evicted);
+    }
+  };
+
+  return {
+    accepts(rawId: string | undefined, eventType: string): boolean {
+      const id = rawId?.trim() ?? '';
+      if (eventType === 'engine.restarted') {
+        reset();
+        if (id) {
+          if (NUMERIC_SSE_ID_RE.test(id)) {
+            const num = Number(id);
+            if (Number.isSafeInteger(num)) lastNumericId = num;
+          }
+          record(id);
+        }
+        return true;
+      }
+      if (!id) return true;
+      if (seenSet.has(id)) return false;
+      if (NUMERIC_SSE_ID_RE.test(id)) {
+        const num = Number(id);
+        if (Number.isSafeInteger(num)) {
+          if (lastNumericId !== null && num <= lastNumericId) return false;
+          lastNumericId = num;
+        }
+      }
+      record(id);
+      return true;
+    },
+    applyHeaderFloor(init?: RequestInit): RequestInit | undefined {
+      if (lastNumericId === null || !init?.headers) return init;
+      const hdrs = new Headers(init.headers);
+      const cur = hdrs.get('last-event-id');
+      const curNum = cur && NUMERIC_SSE_ID_RE.test(cur) ? Number(cur) : null;
+      if (curNum === null || curNum < lastNumericId) {
+        hdrs.set('last-event-id', String(lastNumericId));
+        return { ...init, headers: Object.fromEntries(hdrs.entries()) };
+      }
+      return init;
+    },
+  };
+}
+
 export function parseSSEMessage(msg: EventSourceMessage): JobEventEnvelope | null {
   if (!msg.data) return null;
   try {
@@ -94,12 +157,13 @@ export function connectSSE(
   const ctrl = new AbortController();
   const headers: Record<string, string> = { Accept: 'text/event-stream', 'Cache-Control': 'no-cache' };
   if (cfg.token) headers['Authorization'] = `Bearer ${cfg.token}`;
+  const idTracker = createSseIdTracker();
   let retries = 0;
 
   cfg.options?.onStatusChange?.('connecting');
   void fetchEventSource(url.toString(), {
     method: 'GET', headers, signal: ctrl.signal, openWhenHidden: true,
-    fetch: (input, init) => globalThis.fetch(input, init),
+    fetch: (input, init) => globalThis.fetch(input, idTracker.applyHeaderFloor(init)),
     async onopen(res) {
       if (res.status === 401 || res.status === 403) throw new FatalSSEError(`SSE HTTP Error ${res.status}`);
       if (!res.ok) throw new Error(`SSE HTTP Error ${res.status}`);
@@ -114,7 +178,7 @@ export function connectSSE(
     },
     onmessage(msg) {
       const ev = parseSSEMessage(msg);
-      if (ev) cfg.onEvent(ev);
+      if (ev && idTracker.accepts(msg.id, ev.event_type)) cfg.onEvent(ev);
     },
     onclose() {
       if (!ctrl.signal.aborted) throw new Error('SSE stream closed unexpectedly');

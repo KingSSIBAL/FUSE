@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import inspect
 import os
+import tempfile
 import threading
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import duckdb
@@ -15,6 +17,8 @@ import pytest
 import splink.comparison_library as cl
 import splink.exploratory as splink_expl
 from fastapi import HTTPException
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from splink import SettingsCreator, block_on
 
 import fused_engine.api.routers.training as training_router
@@ -26,9 +30,6 @@ from fused_engine.splink_layer import training as splink_tr
 from fused_engine.splink_layer.predict import compute_pool_flip_rate, create_splink_linker, score_pool_pairs
 from fused_engine.storage.models import Job, ModelVersion
 from fused_engine.storage.store import ProjectStore
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def _sn_cmp() -> dict[str, Any]:
@@ -1007,3 +1008,40 @@ def test_model_resolution_link_type_seed_and_prior_pool_ordering(ephemeral_duckd
     con.execute("CREATE TABLE s_t3 (unique_id BIGINT, surname VARCHAR)")
     s3 = pred_mod._build_predict_settings(con, ModelVersion(version="v1", kind="em", settings_json={"comparisons": [_sn_cmp()], "link_type": "link_only"}), {}, "s_t3", "link_only", ["l.surname = r.surname"], num_tables=3)
     assert s3["link_type"] == "link_only"
+
+
+_FINITE_MW_STRAT = st.floats(min_value=-20.0, max_value=20.0, allow_nan=False, allow_infinity=False, width=64)
+
+
+@given(weights=st.lists(st.tuples(_FINITE_MW_STRAT, _FINITE_MW_STRAT), min_size=1, max_size=40), tau_old=_FINITE_MW_STRAT, tau_new=_FINITE_MW_STRAT)
+@example(weights=[(0.0, 0.0), (-1.5, -1.5), (2.5, 2.5)], tau_old=0.0, tau_new=0.0)
+@example(weights=[(1.0, 0.999999), (-2.0, -2.0)], tau_old=1.0, tau_new=1.0)
+@settings(deadline=None)
+def test_prop_compute_pool_flip_rate_invariants(weights: list[tuple[float, float]], tau_old: float, tau_new: float) -> None:
+    """Property: dual-threshold compute_pool_flip_rate satisfies [0, 1] bounds, identity, swap symmetry, and naive count."""
+    n = len(weights)
+    pair_ids = list(range(1, n + 1))
+    uid_l = list(range(1, n + 1))
+    uid_r = [i + 1000 for i in pair_ids]
+    old_mw = [w[0] for w in weights]
+    new_mw = [w[1] for w in weights]
+    expected_flips = sum(1 for o, nw in weights if (o >= tau_old) != (nw >= tau_new))
+    expected_rate = float(expected_flips) / float(n)
+
+    with tempfile.TemporaryDirectory() as td, duckdb.connect(":memory:") as con:
+        old_pq = Path(td) / "pool_old.parquet"
+        new_pq = Path(td) / "pool_new.parquet"
+        pq.write_table(pa.table({"pair_id": pa.array(pair_ids, type=pa.uint64()), "unique_id_l": uid_l, "unique_id_r": uid_r, "match_weight": old_mw}), old_pq)
+        pq.write_table(pa.table({"pair_id": pa.array(pair_ids, type=pa.uint64()), "unique_id_l": uid_l, "unique_id_r": uid_r, "match_weight": new_mw}), new_pq)
+
+        flips, rate = compute_pool_flip_rate(con, old_pq, new_pq, threshold_weight=tau_new, prev_threshold_weight=tau_old)
+        assert 0.0 <= rate <= 1.0
+        assert flips == expected_flips
+        assert rate == pytest.approx(expected_rate, abs=1e-12)
+
+        id_flips, id_rate = compute_pool_flip_rate(con, old_pq, old_pq, threshold_weight=tau_old, prev_threshold_weight=tau_old)
+        assert (id_flips, id_rate) == (0, 0.0)
+
+        swap_flips, swap_rate = compute_pool_flip_rate(con, new_pq, old_pq, threshold_weight=tau_old, prev_threshold_weight=tau_new)
+        assert swap_flips == flips
+        assert swap_rate == pytest.approx(rate, abs=1e-12)
