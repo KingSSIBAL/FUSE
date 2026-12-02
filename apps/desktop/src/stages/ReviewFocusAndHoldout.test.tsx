@@ -1448,3 +1448,51 @@ describe('ReviewFocusAndHoldout Focus Mode blind holdout quarantine & in-place b
   });
 });
 
+describe('ReviewView completed holdout summary wires Manski Unsure bounds & P/R 95% CIs end-to-end', () => {
+  beforeEach(() => {
+    resetReviewFocusTestState();
+  });
+
+  it('forwards n_unsure, f1_manski_lower/upper, precision_ci_95, and recall_ci_95 from /dashboard/kpis to RoundSummaryCard', async () => {
+    server.use(
+      http.get('*/api/v1/review/rounds', () =>
+        HttpResponse.json([
+          {
+            id: 'r_ho_manski',
+            round_number: 2,
+            label_set_id: 'ls_ho_m',
+            label_set_kind: 'holdout',
+            status: 'completed',
+            current_index: 4,
+            labeled_count: 4,
+            record_ids: ['s:::1:::s:::2', 's:::3:::s:::4', 's:::5:::s:::6', 's:::7:::s:::8'],
+            model_in_version: 'v1',
+            metrics_delta: { kind: 'holdout_4band', n_per_band: 1 },
+          },
+        ]),
+      ),
+      http.get('*/api/v1/dashboard/kpis', () =>
+        HttpResponse.json({
+          f1: 0.84,
+          precision: 0.8,
+          recall: 0.884,
+          labels_count: 3,
+          f1_ci95: null,
+          ci_95: { lower: 0.72, upper: 0.94, half_width: 0.11 },
+          n_unsure: 1,
+          f1_manski_lower: 0.65,
+          f1_manski_upper: 0.92,
+          precision_ci_95: { lower: 0.71, upper: 0.89, half_width: 0.09 },
+          recall_ci_95: { lower: 0.42, upper: 1.0, half_width: 0.29 },
+        }),
+      ),
+    );
+
+    const { container } = renderWithProviders(<ReviewView />);
+    expect((await screen.findByTestId('holdout-manski-bounds')).textContent).toBe('Manski Unsure bounds: [0.650, 0.920]');
+    expect((await screen.findByTestId('round-precision-ci95')).textContent).toBe('P 95% CI: [0.710, 0.890]');
+    expect((await screen.findByTestId('round-recall-ci95')).textContent).toBe('R 95% CI: [0.420, 1.000]');
+    expect(await axe(container)).toHaveNoViolations();
+  });
+});
+

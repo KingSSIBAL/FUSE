@@ -1050,7 +1050,7 @@ def _compute_recall_ci95(pops: Mapping[int, float], counts: Mapping[int, list[in
     else:
         var_r = ht_linearized_recall_variance(pops, counts, tp_hat, fn_hat)
         wald_hw = None if var_r <= 0.0 else min(1.0, 1.959964 * math.sqrt(var_r))
-    e_zero = _ht_zero_hit_fn_upper_95(pops, {b: [c[0], c[1], c[2] + c[3]] for b, c in counts.items()})
+    e_zero = _ht_zero_hit_fn_upper_95(pops, {b: [c[0], c[1], c[3]] for b, c in counts.items() if (c[0] - c[1] - c[2] - c[3]) > 0})
     return _combine_recall_wald_and_cp(r_hat, tp_hat, denom_r, wald_hw, e_zero, pops, counts)
 
 
@@ -1135,9 +1135,12 @@ def _expected_unsure_by_band(holdout_ctx: HoldoutEvalContext, single_src: str | 
     return out
 
 
-def _missing_unsure_counts(expected: Mapping[int, int] | None, scored_unsure: Sequence[Mapping[str, Any]]) -> dict[int, int]:
+def _missing_unsure_counts(expected: Mapping[int, int] | None, scored_unsure: Sequence[Mapping[str, Any]], *, stratified_bands: bool = True) -> dict[int, int]:
     if not expected:
         return {}
+    if not stratified_bands:
+        rem = sum(expected.values()) - len(scored_unsure)
+        return {0: rem} if rem > 0 else {}
     seen: dict[int, int] = {}
     for r in scored_unsure:
         bk = int(r.get("band_id", 0))
@@ -1155,6 +1158,7 @@ def _attach_holdout_intervals(
     has_recs: bool,
     n_unsure: int,
     expected_unsure_by_band: Mapping[int, int] | None,
+    stratified_bands: bool = True,
 ) -> None:
     if has_recs:
         ci95, ci_bounds = compute_ht_f1_ci95_bounds(decided_rows, band_populations, threshold_w)
@@ -1168,14 +1172,22 @@ def _attach_holdout_intervals(
         if r_ci is not None:
             metrics["recall_ci_95_lower"], metrics["recall_ci_95_upper"], metrics["recall_ci_95_half_width"] = r_ci
     if n_unsure > 0:
-        missing = _missing_unsure_counts(expected_unsure_by_band, unsure_rows)
+        missing = _missing_unsure_counts(expected_unsure_by_band, unsure_rows, stratified_bands=stratified_bands)
         m_lo, m_hi = compute_ht_manski_f1_bounds(decided_rows, unsure_rows, band_populations, threshold_w, missing_unsure_by_band=missing)
         if m_lo is not None and m_hi is not None:
             metrics["f1_manski_lower"], metrics["f1_manski_upper"] = m_lo, m_hi
 
 
 def _eval_from_scored_holdout_rows(
-    con: Any, scored_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float, include_errors: bool, *, n_unsure: int = 0, expected_unsure_by_band: Mapping[int, int] | None = None
+    con: Any,
+    scored_rows: Sequence[Mapping[str, Any]],
+    band_populations: Sequence[float],
+    threshold_w: float,
+    include_errors: bool,
+    *,
+    n_unsure: int = 0,
+    expected_unsure_by_band: Mapping[int, int] | None = None,
+    stratified_bands: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, float], list[BenchmarkErrorPair], int]:
     decided_rows = [r for r in scored_rows if r.get("clerical_match_score") is not None and float(r["clerical_match_score"]) >= 0.0]
     unsure_rows = [r for r in scored_rows if r.get("clerical_match_score") is None or float(r["clerical_match_score"]) < 0.0]
@@ -1188,7 +1200,7 @@ def _eval_from_scored_holdout_rows(
         q_sc = escape_identifier(tbl_alias)
         recs = compute_horvitz_thompson_truth_space_from_scored(con, f"SELECT clerical_match_score, found_by_blocking_rules, match_weight, band_id FROM {q_sc}", band_populations)
         metrics = extract_truth_space_metrics_at_threshold(recs, threshold_weight=threshold_w)
-        _attach_holdout_intervals(metrics, decided_rows, unsure_rows, band_populations, threshold_w, has_recs=bool(recs), n_unsure=n_unsure, expected_unsure_by_band=expected_unsure_by_band)
+        _attach_holdout_intervals(metrics, decided_rows, unsure_rows, band_populations, threshold_w, has_recs=bool(recs), n_unsure=n_unsure, expected_unsure_by_band=expected_unsure_by_band, stratified_bands=stratified_bands)
     finally:
         with contextlib.suppress(Exception):
             con.unregister(tbl_alias)
@@ -1248,7 +1260,8 @@ def _evaluate_holdout_via_scored(
         with contextlib.suppress(Exception):
             con.unregister(tbl_alias)
     exp_uns = _expected_unsure_by_band(holdout_ctx, single_src)
-    return _eval_from_scored_holdout_rows(con, scored_rows, holdout_ctx.band_populations, threshold_w, include_errors, n_unsure=holdout_ctx.n_unsure, expected_unsure_by_band=exp_uns)
+    strat_bands = bool(holdout_ctx.band_populations) and bool(holdout_ctx.pair_band_ci)
+    return _eval_from_scored_holdout_rows(con, scored_rows, holdout_ctx.band_populations, threshold_w, include_errors, n_unsure=holdout_ctx.n_unsure, expected_unsure_by_band=exp_uns, stratified_bands=strat_bands)
 
 
 def _holdout_cache_key(store: ProjectStore, mv: ModelVersion | None, clean_settings: Mapping[str, Any], input_tables: Mapping[str, str], eff_lt: str, holdout_ctx: HoldoutEvalContext) -> tuple[Any, ...]:
@@ -1278,6 +1291,7 @@ def compute_holdout_evaluation(
     input_tables = resolve_input_tables(con, dict(cfg))
     single_src = canonical_source_name(next(iter(input_tables)).lower()) if len(input_tables) == 1 else None
     exp_uns = _expected_unsure_by_band(holdout_ctx, single_src)
+    strat_bands = bool(holdout_ctx.band_populations) and bool(holdout_ctx.pair_band_ci)
     clean_settings = {k: v for k, v in (mv.settings_json or {}).items() if not str(k).startswith("__fuse_")} if mv is not None else {}
     if clean_settings and input_tables:
         eff_lt = reconcile_link_type(clean_settings, cfg, len(input_tables))
@@ -1285,7 +1299,7 @@ def compute_holdout_evaluation(
         with _HOLDOUT_CACHE_LOCK:
             cached_rows = _HOLDOUT_SCORED_CACHE.get(ckey)
         if cached_rows is not None:
-            return _eval_from_scored_holdout_rows(con, cached_rows, holdout_ctx.band_populations, threshold_w, include_errors, n_unsure=holdout_ctx.n_unsure, expected_unsure_by_band=exp_uns)
+            return _eval_from_scored_holdout_rows(con, cached_rows, holdout_ctx.band_populations, threshold_w, include_errors, n_unsure=holdout_ctx.n_unsure, expected_unsure_by_band=exp_uns, stratified_bands=strat_bands)
         try:
             with _holdout_linker_and_labels(con, store, clean_settings, cfg, input_tables, holdout_ctx, single_src) as (linker, lbl_tbl):
                 scored_rows = score_holdout_labels_with_linker(linker, lbl_tbl, cutpoints=holdout_ctx.cutpoints, require_bands=bool(holdout_ctx.band_populations))
@@ -1293,7 +1307,7 @@ def compute_holdout_evaluation(
                 if len(_HOLDOUT_SCORED_CACHE) >= 16:
                     _HOLDOUT_SCORED_CACHE.pop(next(iter(_HOLDOUT_SCORED_CACHE)))
                 _HOLDOUT_SCORED_CACHE[ckey] = scored_rows
-            return _eval_from_scored_holdout_rows(con, scored_rows, holdout_ctx.band_populations, threshold_w, include_errors, n_unsure=holdout_ctx.n_unsure, expected_unsure_by_band=exp_uns)
+            return _eval_from_scored_holdout_rows(con, scored_rows, holdout_ctx.band_populations, threshold_w, include_errors, n_unsure=holdout_ctx.n_unsure, expected_unsure_by_band=exp_uns, stratified_bands=strat_bands)
         except (KeyboardInterrupt, SystemExit, duckdb.InterruptException):
             raise
         except Exception as e:

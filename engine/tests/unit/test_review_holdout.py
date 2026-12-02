@@ -1092,6 +1092,25 @@ def test_holdout_ht_precision_recall_mc_coverage_dense_and_rare_band0() -> None:
     assert r_rare >= 0.90
 
 
+def test_recall_band0_clopper_pearson_with_fp_and_all_fp_strata() -> None:
+    """Verify Recall Band-0 Clopper-Pearson triggers for [100, 0, 1, 0] (99 TN + 1 FP) and skips all-FP [100, 0, 100, 0] (0 TN)."""
+    b3_rows = [{"band_id": 3, "clerical_match_score": 1.0, "match_weight": 6.0, "found_by_blocking_rules": True}] * 80 + [{"band_id": 3, "clerical_match_score": 0.0, "match_weight": 6.0, "found_by_blocking_rules": True}] * 20
+    # [100, 0, 1, 0]: 99 TNs + 1 FP + 0 TP + 0 FN in incomplete Band 0 -> triggers hidden-FN CP lower bound on Recall
+    b0_tn_fp = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True}] * 99 + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 1.0, "found_by_blocking_rules": True}]
+    p_ci, r_ci = compute_ht_precision_recall_ci95(b0_tn_fp + b3_rows, [5000.0, 0.0, 0.0, 400.0], 0.0)
+    assert p_ci is not None
+    assert r_ci is not None
+    e_zero = (5000.0 - 100.0) * (-math.expm1(math.log(0.05) / 100.0))
+    exp_lo = round(320.0 / (320.0 + e_zero), 4)
+    assert r_ci[0] == pytest.approx(exp_lo, abs=1e-4)
+    assert r_ci[1] == pytest.approx(1.0, abs=1e-4)
+
+    # [100, 0, 100, 0]: 0 TNs, all 100 sampled pairs are FP -> no TN pool for hidden FNs, must NOT trigger CP
+    b0_all_fp = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 1.0, "found_by_blocking_rules": True}] * 100
+    _, r_ci_all_fp = compute_ht_precision_recall_ci95(b0_all_fp + b3_rows, [5000.0, 0.0, 0.0, 400.0], 0.0)
+    assert r_ci_all_fp is None
+
+
 def test_compute_ht_manski_f1_bounds_exact_arithmetic_and_invariants() -> None:
     """Verify Manski Unsure bounds: n_unsure==0 -> None, exact HT arithmetic, conservative missing/unblocked pred0, and lo <= f1_dec <= hi."""
     decided = [
