@@ -13,4 +13,10 @@ export type ListClustersApiV1OutputsClustersGetParams = {
    */
   limit?: number;
   model_version?: string | null;
+  /**
+   * @minimum 0
+   * @maximum 1000000
+   */
+  offset?: number;
+  min_density?: number | null;
 };
