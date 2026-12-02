@@ -1,0 +1,830 @@
+"""Unit tests for fused_engine.sqlutil SQL guards, identifiers, caching, and metadata helpers."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import tenacity
+
+from fused_engine import sqlutil as su
+
+
+def test_explain_prefix_trivia_and_analyze_variants() -> None:
+    """Verify explain_prefix handles leading trivia, nested comments, ANALYZE, and non-matching prefixes."""
+    assert su.explain_prefix("SELECT 1") is None
+    assert su.explain_prefix("EXPLAIN") is None
+    assert su.explain_prefix("EXPLAIN   ") is None
+    assert su.explain_prefix("EXPLAIN_FOO SELECT 1") is None
+    assert su.explain_prefix("EXPLAIN ANALYZE   ") is None
+    assert su.explain_prefix("  -- note\n/* a /* b */ c */ explain select 1") == 36
+    assert su.explain_prefix("EXPLAIN /* c */ ANALYZE /* c2 */ SELECT 1") == 33
+    assert su.explain_prefix("EXPLAIN ANALYZE_X SELECT 1") == 8
+    assert su.explain_prefix("/* unclosed comment") is None
+
+
+def test_identifier_escaping_unquoting_and_sql_literals() -> None:
+    """Verify unquote_identifier, canonical_source_name, escape_identifier, and sql_str."""
+    assert su.unquote_identifier("  plain  ") == "plain"
+    assert su.unquote_identifier('"a""b"') == 'a"b'
+    assert su.unquote_identifier("`a``b`") == "a`b"
+    assert su.unquote_identifier("[col]") == "col"
+    assert su.unquote_identifier('"mismatched') == '"mismatched'
+    assert su.unquote_identifier("x") == "x"
+    assert su.unquote_identifier(123) == ""  # type: ignore[arg-type]
+
+    assert su.canonical_source_name('"norm_src_people"') == "people"
+    assert su.canonical_source_name("src_orders") == "orders"
+    assert su.canonical_source_name("norm_orders") == "orders"
+
+    assert su.escape_identifier('u"c') == '"u""c"'
+    assert su.escape_identifier("  valid_col  ") == '"valid_col"'
+    with pytest.raises(TypeError, match="Identifier must be a string"):
+        su.escape_identifier(42)  # type: ignore[arg-type]
+    for bad in ("", "   ", '""', "bad\x00id"):
+        with pytest.raises(ValueError, match="Invalid SQL identifier"):
+            su.escape_identifier(bad)
+
+    assert su.sql_str(None) == "NULL"
+    assert su.sql_str("O'Connor") == "'O''Connor'"
+    assert su.sql_str(Path("dir/file.parquet")) == "'dir/file.parquet'"
+    with pytest.raises(ValueError, match="NUL"):
+        su.sql_str("abc\x00def")
+
+
+def test_qualify_uid_sql_executes_all_prefix_branches() -> None:
+    """Verify canon_src_sql and qualify_uid_sql handle blank, prefixed, and raw unique IDs in DuckDB."""
+    con = duckdb.connect(":memory:")
+    try:
+        q_uid = su.qualify_uid_sql("uid", "src")
+        c_src = su.canon_src_sql("src")
+        rows = con.execute(
+            f"""
+            SELECT {c_src}, {q_uid}
+            FROM (VALUES
+                (10, NULL),
+                (11, '   '),
+                (12, 'src_people'),
+                (13, 'norm_people')
+            ) AS t(uid, src)
+            UNION ALL
+            SELECT {c_src}, {q_uid}
+            FROM (VALUES
+                ('people:14', 'people'),
+                ('src_people:15', 'src_people'),
+                ('norm_people:16', 'norm_people')
+            ) AS s(uid, src)
+            """
+        ).fetchall()
+        assert rows == [(None, "10"), ("   ", "11"), ("people", "people:12"), ("people", "people:13"), ("people", "people:14"), ("people", "people:15"), ("people", "people:16")]
+    finally:
+        con.close()
+
+
+def test_is_valid_parquet_and_resolve_resources_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify is_valid_parquet filtering and resolve_resources_dir env/tree/executable fallbacks."""
+    assert su.is_valid_parquet("data.parquet") is True
+    assert su.is_valid_parquet(tmp_path / "chunk_01.parquet") is True
+    assert su.is_valid_parquet("data.tmp_1234.parquet") is False
+    assert su.is_valid_parquet("data.tmp.parquet") is False
+    assert su.is_valid_parquet("data.part.parquet") is False
+    assert su.is_valid_parquet("data.csv") is False
+
+    custom_res = tmp_path / "custom_res"
+    monkeypatch.setenv("FUSE_RESOURCES_DIR", str(custom_res))
+    assert su.resolve_resources_dir() == custom_res
+
+    monkeypatch.delenv("FUSE_RESOURCES_DIR", raising=False)
+    assert su.resolve_resources_dir().name == "resources"
+
+    fake_pkg = tmp_path / "a" / "b" / "c" / "d" / "sqlutil.py"
+    fake_pkg.parent.mkdir(parents=True)
+    fake_exe_dir = tmp_path / "exe_bin"
+    (fake_exe_dir / "resources").mkdir(parents=True)
+    monkeypatch.setattr(su, "__file__", str(fake_pkg))
+    monkeypatch.setattr(sys, "executable", str(fake_exe_dir / "python.exe"))
+    assert su.resolve_resources_dir() == (fake_exe_dir / "resources").resolve()
+
+    monkeypatch.setattr(sys, "executable", "")
+    assert su.resolve_resources_dir() == fake_pkg.resolve().parents[3] / "resources"
+
+
+def test_replace_atomic_and_copy_parquet_atomic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify replace_atomic retry/parent creation and copy_parquet_atomic write, fallback count, and cleanup."""
+    src = tmp_path / "src.txt"
+    dst = tmp_path / "nested" / "dst.txt"
+    src.write_text("payload", encoding="utf-8")
+
+    attempts = {"n": 0}
+    orig_replace = Path.replace
+
+    def _flaky_replace(self: Path, target: Path) -> Path:
+        attempts["n"] += 1
+        if attempts["n"] < 2:
+            raise PermissionError("locked")
+        return orig_replace(self, target)
+
+    monkeypatch.setattr(su.replace_atomic.retry, "wait", tenacity.wait_none())
+    monkeypatch.setattr(Path, "replace", _flaky_replace)
+    su.replace_atomic(src, dst)
+    assert attempts["n"] == 2
+    assert dst.read_text(encoding="utf-8") == "payload"
+
+    con = duckdb.connect(":memory:")
+    try:
+        out_pq = tmp_path / "out" / "rows.parquet"
+        cnt = su.copy_parquet_atomic(con, "SELECT 1 AS id UNION ALL SELECT 2", out_pq)
+        assert cnt == 2
+        assert pq.read_metadata(out_pq).num_rows == 2
+
+        monkeypatch.setattr(pq, "read_metadata", lambda _p: (_ for _ in ()).throw(RuntimeError("meta fail")))
+        cnt_fb = su.copy_parquet_atomic(con, "SELECT 10 AS id UNION ALL SELECT 20 UNION ALL SELECT 30", out_pq)
+        assert cnt_fb == 3
+
+        monkeypatch.setattr(su, "replace_atomic", lambda *_a: (_ for _ in ()).throw(OSError("swap fail")))
+        fail_pq = tmp_path / "out" / "failed.parquet"
+        with pytest.raises(OSError, match="swap fail"):
+            su.copy_parquet_atomic(con, "SELECT 1 AS id", fail_pq)
+        assert list((tmp_path / "out").glob("*.tmp_*.parquet")) == []
+    finally:
+        con.close()
+
+
+def test_drop_rel_table_exists_describe_project_and_tf_cache(tmp_path: Path) -> None:
+    """Verify drop_rel, table_exists, describe_cols, project_select_sql, and invalidate_tf_cache."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE items (id INT, label VARCHAR); INSERT INTO items VALUES (1, 'a')")
+        con.execute("CREATE VIEW items_v AS SELECT id, label FROM items")
+        con.execute("CREATE TABLE tf_name (name VARCHAR, tf_name DOUBLE)")
+        con.execute("CREATE TABLE tf_keep_extra (name VARCHAR, tf_keep_extra DOUBLE, extra INT)")
+        con.execute("CREATE TABLE tf_keep_mismatch (name VARCHAR, other DOUBLE)")
+
+        assert su.table_exists(con, "items") is True
+        assert su.table_exists(con, '"items_v"') is True
+        assert su.table_exists(con, "missing_tbl") is False
+        assert su.table_exists(SimpleNamespace(execute=lambda *_a: (_ for _ in ()).throw(RuntimeError("boom"))), "items") is False
+
+        assert su.describe_cols(con, "items") == ["id", "label"]
+        assert su.describe_cols(con, "(SELECT 1 AS x, 2 AS y)", is_table=False) == ["x", "y"]
+        assert su.project_select_sql(con, "items") == 'SELECT "id", "label" FROM "items"'
+        assert su.project_select_sql(con, "items", alias="i") == 'SELECT "i"."id", "i"."label" FROM "items" AS "i"'
+        assert su.project_select_sql(con, "(SELECT 1 AS x)", is_table=False) == 'SELECT "x" FROM (SELECT 1 AS x)'
+
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        tf_pq = cache_dir / "tf_name.parquet"
+        other_pq = cache_dir / "norm_items.parquet"
+        tf_pq.write_bytes(b"tf")
+        other_pq.write_bytes(b"keep")
+
+        su.invalidate_tf_cache(con, cache_dir)
+        assert su.table_exists(con, "tf_name") is False
+        assert su.table_exists(con, "tf_keep_extra") is True
+        assert su.table_exists(con, "tf_keep_mismatch") is True
+        assert not tf_pq.exists()
+        assert other_pq.exists()
+
+        su.drop_rel(con, None)
+        su.drop_rel(con, "items_v")
+        su.drop_rel(SimpleNamespace(_cursor=con), "items")
+        assert su.table_exists(con, "items") is False
+        assert su.table_exists(con, "items_v") is False
+    finally:
+        con.close()
+
+
+def test_count_table_rows_cache_and_fallback() -> None:
+    """Verify count_table_rows consults/updates store cache and skips _fuse temp tables."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE people (id INT); INSERT INTO people VALUES (1), (2), (3)")
+        con.execute("CREATE TEMP TABLE _fuse_tmp (id INT); INSERT INTO _fuse_tmp VALUES (9)")
+
+        cache: dict[str, int] = {"people_alias": 99, "neg_key": -1}
+        store = MagicMock()
+        store.get_table_count.side_effect = cache.get
+
+        assert su.count_table_rows(con, "people", store, "neg_key", "people_alias") == 99
+        store.update_table_count.assert_not_called()
+
+        cache.clear()
+        assert su.count_table_rows(con, "people", store) == 3
+        store.update_table_count.assert_called_once_with("people", 3)
+
+        assert su.count_table_rows(con, "_fuse_tmp", store) == 1
+        assert store.update_table_count.call_count == 1
+
+        failing_store = MagicMock()
+        failing_store.get_table_count.return_value = None
+        failing_store.update_table_count.side_effect = RuntimeError("sqlite busy")
+        assert su.count_table_rows(con, "people", failing_store) == 3
+    finally:
+        con.close()
+
+
+def test_link_modes_column_mappings_and_format_mapped_select_cols() -> None:
+    """Verify normalize_link_mode, resolve_link_type, resolve_source_column_mapping, and format_mapped_select_cols."""
+    assert su.normalize_link_mode(None) == "dedupe_only"
+    assert su.normalize_link_mode("  ", default="link_only") == "link_only"
+    assert su.normalize_link_mode("LINK_DEDUPE") == "link_and_dedupe"
+    assert su.normalize_link_mode("link_only") == "link_only"
+
+    assert su.resolve_link_type({"link_mode": "link_only"}, 1) == "dedupe_only"
+    assert su.resolve_link_type({"link_mode": "dedupe"}, 2) == "dedupe_only"
+    assert su.resolve_link_type({"link_mode": "link"}, 2) == "link_only"
+    assert su.resolve_link_type({"link_mode": "link_dedupe"}, 2) == "link_and_dedupe"
+    assert su.resolve_link_type(None, 2) == "dedupe_only"
+
+    assert su.resolve_source_column_mapping([], "a", ["id"]) == {}
+    assert su.resolve_source_column_mapping([{"name": "a"}], "", ["id"]) == {}
+
+    sources = [
+        {"name": "primary", "mapping": {"raw_id": "unique_id", "fname": "first_name", "same": "same", "only_p": "unique_p", "bad": None}},
+        {"name": "secondary", "columns": ["sec_id", "given_name", "unique_p"], "mapping": {"given_name": "first_name", "sec_id": "unique_id", "keep_same": "keep_same", "bad_k": None}},
+    ]
+    p_map = su.resolve_source_column_mapping(sources, "src_primary", ["raw_id", "fname", "same", "only_p"])
+    assert p_map == {"raw_id": "unique_id", "fname": "first_name"}
+
+    s_map = su.resolve_source_column_mapping(sources, "norm_secondary", ["sec_id", "given_name", "first_name", "unique_p"])
+    assert s_map == {"sec_id": "unique_id", "given_name": "first_name", "unique_p": "only_p"}
+
+    single_src = [{"name": "solo", "mapping": {"a": "b", "c": "c"}}]
+    assert su.resolve_source_column_mapping(single_src, "solo", ["a", "c"]) == {"a": "b"}
+
+    cols = su.format_mapped_select_cols(["raw_id", "unique_id", "fname", "first_name", "extra", ""], {"raw_id": "unique_id", "fname": "first_name", "dup": "first_name"})
+    assert cols == ['"raw_id" AS "unique_id"', '"fname" AS "first_name"', '"extra"']
+
+
+def test_register_sql_macros_and_resolve_input_tables() -> None:
+    """Verify token_sort/initcap SQL macros and resolve_input_tables priority, discovery, dedupe, and mixed norm fallback."""
+    con = duckdb.connect(":memory:")
+    try:
+        su.register_sql_macros(con)
+        assert con.execute("SELECT token_sort(NULL), token_sort('   '), token_sort('  zeta   alpha  beta ')").fetchone() == (None, "", "alpha beta zeta")
+        assert con.execute("SELECT initcap(NULL), initcap(''), initcap('jOHN dOE')").fetchone() == (None, "", "John Doe")
+
+        con.execute("CREATE TABLE src_a (id INT, name VARCHAR); INSERT INTO src_a VALUES (1, 'A')")
+        con.execute("CREATE TABLE norm_a (id INT, name VARCHAR); INSERT INTO norm_a VALUES (1, 'A_NORM')")
+        con.execute("CREATE TABLE src_b (id INT, name VARCHAR); INSERT INTO src_b VALUES (2, 'B')")
+        con.execute("CREATE TABLE clusters_v1 (cluster_id VARCHAR)")
+        con.execute("CREATE TABLE __internal (x INT)")
+
+        assert su.resolve_input_tables(con) == {"a": "norm_a"}
+        assert su.resolve_input_tables(con, {"link_mode": "link_only"}) == {"a": "src_a", "b": "src_b"}
+        cfg_link = {"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]}
+        assert su.resolve_input_tables(con, cfg_link) == {"a": "src_a", "b": "src_b"}
+
+        con.execute("CREATE TABLE norm_b (id INT, name VARCHAR); INSERT INTO norm_b VALUES (2, 'B_NORM')")
+        assert su.resolve_input_tables(con, cfg_link) == {"a": "norm_a", "b": "norm_b"}
+
+        cfg_dedupe = {"link_mode": "dedupe_only", "sources": [{"name": "a"}, {"name": "b"}]}
+        assert su.resolve_input_tables(con, cfg_dedupe) == {"a": "norm_a"}
+
+        cfg_inc = {"link_mode": "dedupe_only", "sources": [{"name": "a"}, {"name": "b", "incremental_delta": True}]}
+        assert su.resolve_input_tables(con, cfg_inc) == {"a": "_fuse_dedupe_all"}
+        assert con.execute('SELECT COUNT(*) FROM "_fuse_dedupe_all"').fetchone() == (2,)
+
+        cfg_skip = {**cfg_inc, "_skip_delta_union": True}
+        assert su.resolve_input_tables(con, cfg_skip) == {"a": "norm_a"}
+    finally:
+        con.close()
+
+
+def test_resolve_pair_id_col_and_unique_id_col() -> None:
+    """Verify resolve_pair_id_col priority tiers and resolve_unique_id_col config/schema resolution."""
+    assert su.resolve_pair_id_col(["custom_l", "unique_id_l", "unique_id_r"], "l", preferred_uid="custom") == "custom_l"
+    assert su.resolve_pair_id_col(["id_r", "unique_id_r"], "r") == "unique_id_r"
+    assert su.resolve_pair_id_col(["tf_name_l", "tf_name_r", "cust_id_l", "cust_id_r", "pk_l", "pk_r"], "l") == "cust_id_l"
+    assert su.resolve_pair_id_col(["source_dataset_l", "source_dataset_r", "pk_l", "pk_r"], "r") == "pk_r"
+    assert su.resolve_pair_id_col(["join_key_l", "join_key_r", "foo_l", "foo_r"], "l") == "join_key_l"
+    assert su.resolve_pair_id_col(["alpha_l", "alpha_r"], "r") == "alpha_r"
+    assert su.resolve_pair_id_col(["only_one_side_l"], "l", default="fallback_l") == "fallback_l"
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE src_users (row_num INT, cust_id VARCHAR, id INT, unique_id INT)")
+        con.execute("CREATE TABLE src_other (first_col INT, id INT)")
+        con.execute("CREATE TABLE src_raw (first_col INT)")
+
+        cfg = {"unique_id_column_name": "id", "sources": [{"name": "users", "alias": "u_alias", "unique_id_col": "cust_id"}, {"name": "other"}]}
+        assert su.resolve_unique_id_col(con, "src_users", cfg) == "cust_id"
+        assert su.resolve_unique_id_col(con, "src_users", cfg, source_name="u_alias") == "cust_id"
+        assert su.resolve_unique_id_col(con, "src_other", cfg) == "id"
+        assert su.resolve_unique_id_col(con, "src_users") == "unique_id"
+        assert su.resolve_unique_id_col(con, "src_raw") == "first_col"
+        assert su.resolve_unique_id_col(con, "missing_tbl", {"unique_id_column_name": "global_uid"}) == "global_uid"
+        assert su.resolve_unique_id_col(con, "missing_tbl") == "unique_id"
+
+        shared_cfg = {"sources": [{"name": "a", "unique_id_col": "cust_id"}, {"name": "b", "unique_id_col": "cust_id"}]}
+        assert su.resolve_unique_id_col(con, "src_users", shared_cfg, source_name="unlisted") == "cust_id"
+    finally:
+        con.close()
+
+
+def test_resolve_active_clusters_table_and_readonly_sql_guards() -> None:
+    """Verify resolve_active_clusters_table ordering and validate_read_only_sql / validate_where_clause rejection paths."""
+    con = duckdb.connect(":memory:")
+    try:
+        assert su.resolve_active_clusters_table(con) is None
+        con.execute("CREATE TABLE clusters_v2 (id INT); CREATE TABLE clusters_v10 (id INT); CREATE TABLE custom_cl (id INT)")
+        assert su.resolve_active_clusters_table(con) == "clusters_v10"
+        assert su.resolve_active_clusters_table(con, "custom_cl") == "custom_cl"
+        assert su.resolve_active_clusters_table(con, "   ") == "clusters_v10"
+        con.execute("CREATE TABLE clusters (id INT)")
+        assert su.resolve_active_clusters_table(con) == "clusters"
+    finally:
+        con.close()
+
+    for ok_sql in ("SELECT 1", "EXPLAIN ANALYZE SELECT 1", "WITH c AS (VALUES (1)) SELECT * FROM c", "DESCRIBE (SELECT 1)", "SUMMARIZE (SELECT 1)", r"SELECT e'a\'b' FROM t WHERE col_e = 'x'"):
+        assert su.validate_read_only_sql(ok_sql) is not None
+
+    for bad_sql in (
+        "",
+        "   ;  ",
+        123,
+        "EXPLAIN",
+        "SELECT 1; DROP TABLE t",
+        "SET threads=1",
+        "CALL checkpoint()",
+        "LOAD httpfs",
+        "SELECT * FROM 'secret.parquet'",
+        "SELECT * FROM folder.sub/tbl",
+        'SELECT * FROM "a.b"',
+        "SELECT * FROM table",
+        "SELECT table FROM t",
+        "WITH c AS (DROP TABLE t) SELECT * FROM c",
+        "DESCRIBE 'x.parquet'",
+        "SELECT read_parquet('x.parquet')",
+        "SELECT 'unterminated",
+        'SELECT "unterminated',
+        "SELECT $t$unterminated",
+        "SELECT 1 /* unclosed",
+        "SELECT 1\x00",
+        "SELECT ( FROM",
+    ):
+        with pytest.raises(su.ReadOnlySQLViolationError):
+            su.validate_read_only_sql(bad_sql)  # type: ignore[arg-type]
+
+    su.validate_where_clause("a = 1 AND b = $tag$; --$tag$")
+    for bad_where in ("", 99, "1=1; SELECT 2", "1=1 -- trailing", "1=1 ORDER BY a", "1=1 LIMIT 5"):
+        with pytest.raises(su.ReadOnlySQLViolationError):
+            su.validate_where_clause(bad_where)  # type: ignore[arg-type]
+
+
+def test_fetch_arrow_page_intervals_decimals_and_cursor_fallback() -> None:
+    """Verify fetch_arrow_page handles empty queries, params, DECIMAL/HUGEINT/INTERVAL formatting, and non-Arrow fallback."""
+    with pytest.raises(ValueError, match="Query cannot be empty"):
+        su.fetch_arrow_page(MagicMock(), "   ")
+
+    con = duckdb.connect(":memory:")
+    try:
+        cols, rows = su.fetch_arrow_page(
+            con,
+            "SELECT ?::INT AS p, 42::DECIMAL(18,0) AS d0, 12.50::DECIMAL(18,2) AS d2, "
+            "12345678901234567890123456789::DECIMAL(38,0) AS big_d, "
+            "INTERVAL 1 YEAR + INTERVAL 2 MONTH + INTERVAL 1 DAY + INTERVAL 3 SECOND + INTERVAL 500 MILLISECOND AS iv1, "
+            "INTERVAL 0 SECOND AS iv0, -(INTERVAL 2 DAY + INTERVAL 1 HOUR) AS iv_neg, NULL::INTERVAL AS iv_null",
+            [7],
+        )
+        assert cols == ["p", "d0", "d2", "big_d", "iv1", "iv0", "iv_neg", "iv_null"]
+        assert rows == [{"p": 7, "d0": 42, "d2": 12.5, "big_d": "12345678901234567890123456789", "iv1": "1 year 2 months 1 day 00:00:03.5", "iv0": "00:00:00", "iv_neg": "-2 days -01:00:00", "iv_null": None}]
+    finally:
+        con.close()
+
+    plain_res = SimpleNamespace(fetchall=lambda: [(1, "x")])
+    plain_cur = SimpleNamespace(description=[("id",), ("name",)], execute=lambda *_a: plain_res)
+    fb_cols, fb_rows = su.fetch_arrow_page(plain_cur, "SELECT id, name FROM t")
+    assert fb_cols == ["id", "name"]
+    assert fb_rows == [{"id": 1, "name": "x"}]
+
+
+def test_seeds_provenance_or_split_and_arrays_to_explode() -> None:
+    """Verify resolve_project_seed, apply_deterministic_seed, build_uk_rap_provenance, split_top_level_or_rules, and validate_arrays_to_explode."""
+    assert su.resolve_project_seed() == 42
+    assert su.resolve_project_seed({"seed": -17}, step_offset=5) == 22
+    assert su.resolve_project_seed({"seed": True}, override_seed=False, step_offset="bad") == 42
+    assert su.resolve_project_seed(override_seed=2_147_483_640, step_offset=100) == 2_147_483_647
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert su.apply_deterministic_seed(con, -9) == 9
+    finally:
+        con.close()
+
+    p1 = su.build_uk_rap_provenance({"seed": 42, "active_model_version": "v1", "calibration": {"a": 1}})
+    p2 = su.build_uk_rap_provenance({"seed": 42, "active_model_version": "v2", "calibration": {"a": 2}})
+    assert p1["standard"] == "GUILD / UK-RAP-AQUA"
+    assert p1["duckdb_version"] == "1.5.6"
+    assert p1["settings_hash16"] == p2["settings_hash16"]
+    assert len(p1["settings_hash16"]) == 16
+
+    assert su.split_top_level_or_rules("") == []
+    assert su.split_top_level_or_rules(123) == []  # type: ignore[arg-type]
+    assert su.split_top_level_or_rules("((l.a = r.a) OR (l.b = r.b));") == ["l.a = r.a", "l.b = r.b"]
+    assert su.split_top_level_or_rules("l.a = r.a AND l.b = r.b") == ["l.a = r.a AND l.b = r.b"]
+    assert su.split_top_level_or_rules("((unclosed") == ["((unclosed"]
+
+    assert su.validate_arrays_to_explode(None) is None
+    assert su.validate_arrays_to_explode(["emails", '"my col"', "emails", "select"]) == ["emails", '"my col"', '"select"']
+    for bad_list in ("emails", 123):
+        with pytest.raises(ValueError, match="must be a list"):
+            su.validate_arrays_to_explode(bad_list)
+    for bad_item in ([""], [123], ["a;b"], ["a--b"], ["read_parquet(x)"], ["a(b)"], ['""']):
+        with pytest.raises(ValueError, match="arrays_to_explode"):
+            su.validate_arrays_to_explode(bad_item)
+
+
+def test_sqlutil_edge_cases_and_masking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify SQL quote masking edge cases, secondary forward mappings, norm fallback, and empty projection guard."""
+    import random
+
+    for ok_sql in (
+        "SELECT 'a''b', \"c\"\"d\", E'x\\\\\\'y', date'2024-01-01' FROM t",
+        "SELECT 'ok' -- inline\nFROM t",
+        "SELECT $1",
+        "DESCRIBE tbl_only",
+        "SHOW TABLES",
+        "SELECT 1 UNION ALL SELECT 2",
+        "SELECT 1 INTERSECT SELECT 1",
+        "SELECT 1 EXCEPT SELECT 2",
+    ):
+        assert su.validate_read_only_sql(ok_sql) is not None
+
+    for bad_sql in ("SELECT * FROM a.b.csv.gz", 'SELECT * FROM "read_parquet"(1)', "SELECT getenv('X')", "SELECT 1 INTO out_t", "MERGE INTO a USING b ON a.id=b.id WHEN MATCHED THEN DELETE", r"SELECT date'2024-01-01\'; DROP TABLE t'"):
+        with pytest.raises(su.ReadOnlySQLViolationError):
+            su.validate_read_only_sql(bad_sql)
+
+    sources = [{"name": "p", "mapping": {"a": "p_only_target"}}, {"name": "s", "columns": ["other_col"], "mapping": {"raw_x": "canon_x", "same": "same"}}]
+    assert su.resolve_source_column_mapping(sources, "p", ["a"]) == {"a": "p_only_target"}
+    assert su.resolve_source_column_mapping(sources, "s", ["raw_x", "same"]) == {"raw_x": "canon_x"}
+    assert su.resolve_source_column_mapping("bad", "p", ["a"]) == {}
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE norm_only (id INT); CREATE TABLE src_two (id INT)")
+        assert su.resolve_input_tables(con, {"link_mode": "link_only", "sources": [{"name": "only"}, {"name": "two"}]}) == {"only": "norm_only", "two": "src_two"}
+        assert su.resolve_input_tables(con, {"link_mode": "dedupe_only", "sources": [{"name": "only"}, {"name": "missing", "incremental_delta": True}]}) == {"only": "norm_only"}
+
+        diff_uid_cfg = {"unique_id_column_name": "id", "sources": [{"name": "a", "unique_id_col": "u1"}, {"name": "b", "unique_id_col": "u2"}]}
+        con.execute("CREATE TABLE src_z (id INT, u1 INT, u2 INT)")
+        assert su.resolve_unique_id_col(con, "src_z", diff_uid_cfg, source_name="other") == "id"
+
+        monkeypatch.setattr(su, "describe_cols", lambda *_a, **_kw: [])
+        with pytest.raises(ValueError, match="no columns"):
+            su.project_select_sql(con, "src_z")
+
+        _, rows = su.fetch_arrow_page(con, "SELECT INTERVAL 2 YEAR + INTERVAL 1 MONTH + INTERVAL 2 DAY AS iv")
+        assert rows == [{"iv": "2 years 1 month 2 days"}]
+
+        su.apply_deterministic_seed(con, 77)
+        first = random.randint(0, 1_000_000)
+        su.apply_deterministic_seed(con, 77)
+        assert random.randint(0, 1_000_000) == first
+    finally:
+        con.close()
+
+    assert su.validate_arrays_to_explode(("a", '"b(1)"', "my-col")) == ["a", '"b(1)"', '"my-col"']
+
+
+def test_sqlutil_mutant_kills_lexer_and_mappings() -> None:
+    """Kill lexer, unquoting, and column mapping boundary mutants."""
+    assert su.explain_prefix("EXPLAIN  ANALYZE SELECT 1") == 17
+    assert su.unquote_identifier("[a[[b]") == "a[b"
+    assert su.unquote_identifier("[ab]") == "ab"
+    assert su.unquote_identifier('""') == ""
+
+    assert su.validate_read_only_sql("SELECT '''a' FROM t") is not None
+    assert su.validate_read_only_sql("SELECT '''' FROM t") is not None
+    su.validate_where_clause(r"E'a\'' = 'a'''")
+    su.validate_where_clause("a = '1' -- inline comment\nAND b = 2")
+    with pytest.raises(su.ReadOnlySQLViolationError):
+        su.validate_where_clause(r"1=0 OR a = _e'\'; DROP TABLE t'")
+    with pytest.raises(su.ReadOnlySQLViolationError):
+        su.validate_read_only_sql(r"SELECT _e'\'; DROP TABLE t'")
+
+    sources_mixed: list[object] = [{"name": "p", "mapping": {"a": "b"}}, "not_a_dict"]
+    assert su.resolve_source_column_mapping(sources_mixed, "p", ["a"]) == {"a": "b"}
+
+    sources_order = [{"name": "z_primary", "mapping": {"shared_raw": "shared_canon", "": "skip1", "skip2": "", "eq": "".join(["e", "q"])}}, {"name": "a_secondary", "mapping": {"raw_s": "canon_s", "": "x", "y": ""}}]
+    assert su.resolve_source_column_mapping(sources_order, "a_secondary", ["shared_raw", "raw_s"]) == {"raw_s": "canon_s"}
+
+
+def test_sqlutil_mutant_kills_tables_intervals_and_rules() -> None:
+    """Kill table resolution, describe_cols, pair_id, interval, provenance, and split_top_level_or_rules mutants."""
+    assert su.resolve_pair_id_col(["pk_r", "id_r"], "r", default="d") == "id_r"
+    assert su.resolve_pair_id_col(["pk_r"], "r", default="d") == "d"
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert su.resolve_input_tables(con) == {}
+        con.execute('CREATE TABLE "my weird tbl" (a INT)')
+        assert su.describe_cols(con, "my weird tbl") == ["a"]
+
+        con.execute("CREATE TABLE a (id INT); CREATE TABLE src_a (id INT); CREATE TABLE norm_a (id INT); CREATE TABLE zzz (id INT)")
+        assert su.resolve_input_tables(con, {"link_mode": "link_only"}) == {"a": "src_a", "my weird tbl": "my weird tbl", "zzz": "zzz"}
+        assert su.resolve_input_tables(con, {"sources": ["not_a_dict", {"name": "a"}]}) == {"a": "norm_a"}
+
+        con.execute("CREATE TABLE src_uid_t (id INT, cust_id INT)")
+        bad_uid_cfg = {"unique_id_column_name": "id", "sources": [{"name": "uid_t", "unique_id_col": 123}]}
+        assert su.resolve_unique_id_col(con, "src_uid_t", bad_uid_cfg) == "id"
+
+        _, iv_rows = su.fetch_arrow_page(con, "SELECT -(INTERVAL 1 MONTH) AS neg_mo, INTERVAL 4 MINUTE AS mins")
+        assert iv_rows == [{"neg_mo": "-1 month", "mins": "00:04:00"}]
+    finally:
+        con.close()
+
+    p_a = su.build_uk_rap_provenance({"seed": 42, "project": "one"})
+    p_b = su.build_uk_rap_provenance({"seed": 42, "project": "two"})
+    assert p_a["settings_hash16"] != p_b["settings_hash16"]
+    assert su.split_top_level_or_rules("  l.a=r.a  ") == ["l.a=r.a"]
+    assert su.split_top_level_or_rules(";") == [";"]
+
+
+def test_sqlutil_kills_lexer_unquote_and_ast_guards() -> None:
+    """Kill lexer, explain_prefix, unquoting, and AST replacement-scan mutants."""
+    long_pfx = f"/* {'a' * 300} */ "
+    assert su.explain_prefix(f"{long_pfx}EXPLAIN_FOO") is None
+    assert su.explain_prefix(f"{long_pfx}EXPLAIN SELECT 1") == len(long_pfx) + 8
+    assert su.explain_prefix("ANALYZE SELECT 1") is None
+    assert su.explain_prefix("EXPLAIN A SELECT 1") == 8
+    assert su.explain_prefix("EXPLAIN " + "ana" + "lyze SELECT 1") == 16
+
+    assert su.unquote_identifier('"a`') == '"a`'
+    assert su.unquote_identifier('"`') == '"`'
+    assert su.unquote_identifier("[a") == "[a"
+    assert su.unquote_identifier("a]") == "a]"
+
+    for ok_sql in ("SELECT e", "SELECT 1 -- cr\r", "SELECT /* outer /* inner */ */ 1", "SELECT $tag$a$tag$ FROM t", 'SELECT "table" FROM "table"'):
+        assert su.validate_read_only_sql(ok_sql) is not None
+
+    su.validate_where_clause(r"E'a\'' = col1")
+    su.validate_where_clause(r"a=e'x\''")
+    su.validate_where_clause(r"E'a\\' = col1")
+
+    for bad_sql in ("SELECT 1; SELECT 2", 'SELECT * FROM "dir/tbl"', r'SELECT * FROM "dir\tbl"', 'SELECT * FROM "a..b".c', 'SELECT * FROM "foo.parquet".bar', "SELECT * FROM foo.csv.gz"):
+        with pytest.raises(su.ReadOnlySQLViolationError):
+            su.validate_read_only_sql(bad_sql)
+
+
+def test_sqlutil_kills_mapping_link_and_table_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill link mode, column mapping, TF cache, count cache, and input discovery mutants."""
+    assert su.resolve_link_type({"link_mode": "link_only"}, 2) == "link_only"
+    assert su.resolve_link_type({"link_mode": "link_only"}, 0) == "dedupe_only"
+    assert su.resolve_link_type({"link_mode": "invalid_early_a"}, 2) == "invalid_early_a"
+
+    sources = [
+        {"name": "p", "mapping": {None: "x", "a": None, "".join(["eq"]): "eq", "b": "c"}},
+        {"name": "a_other", "mapping": {"x": "y"}},
+        {"name": "mid_target", "mapping": {None: "x", "d": None, "e": "f", "g": "c"}},
+        {"name": "z_other", "mapping": {"p": "q"}},
+    ]
+    assert su.resolve_source_column_mapping(sources, "p", ["a", "eq", "b"]) == {"b": "c"}
+    assert su.resolve_source_column_mapping(sources, "mid_target", ["d", "e"]) == {"e": "f"}
+
+    sources_bad_m0: list[dict[str, Any]] = [{"name": "p", "mapping": "not_a_dict"}, {"name": "s", "mapping": {"e": "f"}}]
+    assert su.resolve_source_column_mapping(sources_bad_m0, "s", ["e"]) == {"e": "f"}
+
+    assert su.format_mapped_select_cols(["a", "b"], {None: "x", "a": ""}) == ['"a"', '"b"']
+    assert su.format_mapped_select_cols(["a", "b"], {"a": "a", "missing": "b"}) == ['"a"', '"b"']
+    assert su.format_mapped_select_cols(["col_x"], {"col_x": "".join(["col_", "x"])}) == ['"col_x"']
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE tf_one_col (tf_one_col VARCHAR); CREATE TABLE aa_tbl (id INT); CREATE TABLE norm_aa_tbl (id INT); CREATE TABLE src_cc (id INT); CREATE TABLE cc (id INT); CREATE TABLE __skip (id INT)")
+        su.invalidate_tf_cache(con, tmp_path / "missing_cache_dir")
+        assert su.table_exists(con, "tf_one_col") is True
+
+        assert su.resolve_input_tables(con, {"link_mode": "link_only", "sources": [{"name": ""}, {"name": "aa_tbl"}, {"name": "cc"}]}) == {"aa_tbl": "norm_aa_tbl", "cc": "src_cc"}
+        assert su.resolve_input_tables(con, {"link_mode": "link_only"}) == {"aa_tbl": "norm_aa_tbl", "cc": "src_cc"}
+        assert su.resolve_active_clusters_table(con, "missing_clusters") is None
+
+        con.execute("CREATE TABLE zero_tbl (id INT); CREATE TABLE src_case (cust_id INT)")
+        zero_store = MagicMock()
+        zero_store.get_table_count.return_value = 0
+        assert su.count_table_rows(con, "zero_tbl", zero_store) == 0
+        zero_store.update_table_count.assert_not_called()
+
+        assert su.resolve_unique_id_col(con, "src_case", {"sources": [{"name": "case", "unique_id_col": "CUST_ID"}]}) == "cust_id"
+        monkeypatch.setattr(pq, "read_metadata", lambda _p: (_ for _ in ()).throw(RuntimeError("meta fail")))
+        monkeypatch.setattr(su, "replace_atomic", lambda *_a: None)
+        fake_con = SimpleNamespace(execute=lambda *_a: SimpleNamespace(fetchone=lambda: (None,)))
+        assert su.copy_parquet_atomic(fake_con, "SELECT 1", tmp_path / "deep" / "dir" / "x.parquet") == 0
+        assert (tmp_path / "deep" / "dir").is_dir()
+    finally:
+        con.close()
+
+
+def test_sqlutil_kills_arrow_intervals_seed_and_explode() -> None:
+    """Kill _fmt_interval int/2-tuple/3-tuple, non-Arrow fallback, apply_deterministic_seed, provenance sort_keys, and explode quote mutants."""
+    iv_field = pa.field("iv", pa.month_day_nano_interval())
+
+    class _FakeTable:
+        schema = pa.schema([iv_field])
+
+        def __init__(self, vals: list[Any]) -> None:
+            self._vals = vals
+            self.column_names = ["iv"]
+
+        def column(self, _idx: int) -> Any:
+            return SimpleNamespace(to_pylist=lambda: self._vals)
+
+        def set_column(self, _idx: int, _name: str, arr: Any) -> Any:
+            return _FakeTable(arr.to_pylist())
+
+        def to_pylist(self) -> list[dict[str, Any]]:
+            return [{"iv": v} for v in self._vals]
+
+    fake_cur = SimpleNamespace(execute=lambda *_a: SimpleNamespace(to_arrow_table=lambda: _FakeTable([14, (3, 500), (0, 0, -500_000_000), (1, 0, 123_000_000), None])))
+    iv_cols, iv_rows = su.fetch_arrow_page(fake_cur, "SELECT iv")
+    assert iv_cols == ["iv"]
+    assert iv_rows == [{"iv": "1 year 2 months"}, {"iv": "3 days 00:00:00.5"}, {"iv": "-00:00:00.5"}, {"iv": "1 month 00:00:00.123"}, {"iv": None}]
+
+    short_cur = SimpleNamespace(description=[("id",), ("name",)], execute=lambda *_a: SimpleNamespace(fetchall=lambda: [(1,)]))
+    assert su.fetch_arrow_page(short_cur, "SELECT id, name") == (["id", "name"], [{"id": 1}])
+
+    spy_con = MagicMock()
+    assert su.apply_deterministic_seed(spy_con) == 42
+    spy_con.execute.assert_called_once_with("SELECT setseed(?)", [pytest.approx(42 / float(0x7FFFFFFF))])
+
+    p1 = su.build_uk_rap_provenance({"a": 1, "b": 2})
+    p2 = su.build_uk_rap_provenance({"b": 2, "a": 1})
+    assert p1["settings_hash16"] == p2["settings_hash16"]
+    assert su.split_top_level_or_rules("l.a = r.a OR l.b = r.b", dialect=None) == ["l.a = r.a", "l.b = r.b"]
+
+    for bad_q in ('"(', '( "'):
+        with pytest.raises(ValueError, match="Invalid SQL expression"):
+            su.validate_arrays_to_explode([bad_q])
+
+
+def test_sqlutil_kills_final_wave() -> None:
+    """Kill remaining scanner, explain_prefix, unquote, cache, mapping, table-resolution, and interval mutants."""
+    assert su.explain_prefix(f"/* {'a' * 300} */ EXPLAIN_FOO") is None
+    assert su.explain_prefix("EXPLAIN A       SELECT 1") == 8
+    assert su.explain_prefix("EXPLAIN SELECT  1") == 8
+    assert su.unquote_identifier('"') == '"'
+    assert su.unquote_identifier("`") == "`"
+    assert su.unquote_identifier('`a"') == '`a"'
+    assert su.unquote_identifier('[a"') == '[a"'
+
+    for ok_sql in ("SELECT user_id, zip_code FROM t", "SELECT /**/ 1", "SELECT /*a*/ 1", "SELECT /*/*a*/ */ 1", "SELECT /*/**/*/ 1", "SELECT 'a'FROM t", "EXPLAIN SELECT  1"):
+        assert su.validate_read_only_sql(ok_sql) is not None
+    su.validate_where_clause(r"E'' = col1")
+    su.validate_where_clause("a='x'''")
+
+    for bad_sql in ("SELECT 1 --\n; DROP TABLE t", "SELECT $tag$a$tag$; DROP TABLE t"):
+        with pytest.raises(su.ReadOnlySQLViolationError):
+            su.validate_read_only_sql(bad_sql)
+
+    assert su.resolve_link_type({"link_mode": "link_only"}, 3) == "link_only"
+    assert su.resolve_source_column_mapping([{"name": "p", "mapping": {"".join(["eq"]): "eq", "b": "c"}}], "p", ["eq", "b"]) == {"b": "c"}
+    assert su.resolve_source_column_mapping([{"name": "p", "mapping": {}}, {"name": "s", "mapping": {"x": "".join(["x"])}}], "s", ["x"]) == {}
+
+    con = duckdb.connect(":memory:")
+    try:
+        su.invalidate_tf_cache(con, None)
+        con.execute("CREATE TABLE aa (id INT); CREATE TABLE norm_bb (id INT); CREATE TABLE src_bb (id INT); CREATE TABLE zz (id INT); CREATE TABLE src_zz (id INT); CREATE TABLE clusters_v2 (id INT)")
+        assert su.resolve_input_tables(con, {"link_mode": "link_only", "sources": [{"name": "aa"}, {"name": "bb"}, {"name": "zz"}]}) == {"aa": "aa", "bb": "src_bb", "zz": "src_zz"}
+        assert su.resolve_active_clusters_table(con, "a_missing") is None
+        assert su.resolve_active_clusters_table(con, "z_missing") is None
+        assert su.resolve_active_clusters_table(con, "".join(["clu", "sters"])) == "clusters_v2"
+        _, iv_r = su.fetch_arrow_page(con, "SELECT INTERVAL '1 year 1 day' AS a, INTERVAL '2 days' AS b, INTERVAL '00:00:00.100000000' AS c")
+        assert iv_r == [{"a": "1 year 1 day", "b": "2 days", "c": "00:00:00.1"}]
+    finally:
+        con.close()
+
+
+def test_sqlutil_kills_round4() -> None:
+    """Kill remaining seed, interval, pair_id, unique_id, mapping, discovery, and where-comment mutants."""
+    spy_con = MagicMock()
+    su.apply_deterministic_seed(spy_con, 0x7FFFFFFF)
+    assert spy_con.execute.call_args.args[1][0] == 1.0
+    spy_con.reset_mock()
+    su.apply_deterministic_seed(spy_con, 42)
+    assert spy_con.execute.call_args.args[1][0] == 42 / float(0x7FFFFFFF)
+
+    assert su.resolve_pair_id_col(["other_l", "other_r", "pk_l", "pk_r"], "l") == "pk_l"
+    assert su.resolve_pair_id_col(["other_l", "other_r", "key_l", "key_r"], "r") == "key_r"
+    assert su.resolve_pair_id_col(["other_l", "other_r", "pk_l"], "l") == "other_l"
+    assert su.resolve_pair_id_col(["alpha_l", "alpha_r", "beta_l", "beta_r"], "r") == "alpha_r"
+
+    assert su.resolve_source_column_mapping([{"name": "p", "mapping": {None: "x", "a": None, "b": "c"}}], "p", ["None", "a", "b"]) == {"b": "c"}
+    assert su.resolve_source_column_mapping([{"name": "p", "mapping": {}}, {"name": "s", "mapping": {None: "x", "d": None, "": "t", "u": "", "e": "f"}}], "s", ["None", "d", "", "u", "e"]) == {"e": "f"}
+    assert su.format_mapped_select_cols(["None", "a"], {None: "x", "a": ""}) == ['"None"', '"a"']
+
+    for bad_w in ("a = $tag$x$tag$ -- eof", "a = 'x'-- eof", "a = ''''-- eof"):
+        with pytest.raises(su.ReadOnlySQLViolationError):
+            su.validate_where_clause(bad_w)
+    with pytest.raises(su.ReadOnlySQLViolationError):
+        su.validate_read_only_sql("SELECT * FROM foo.parquet")
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE src_raw2 (first_col INT, second_col INT)")
+        assert su.resolve_unique_id_col(con, "src_raw2") == "first_col"
+        su.drop_rel(con, "src_raw2")
+        _, iv2 = su.fetch_arrow_page(con, "SELECT INTERVAL '11 months' AS m11, INTERVAL '12 months' AS m12")
+        assert iv2 == [{"m11": "11 months", "m12": "1 year"}]
+        con.execute("CREATE TABLE aa (id INT); CREATE TABLE norm_bb (id INT); CREATE TABLE src_bb (id INT)")
+        assert su.resolve_input_tables(con, {"link_mode": "link_only"}) == {"aa": "aa", "bb": "src_bb"}
+        con.execute("CREATE TABLE zz (id INT); CREATE TABLE src_zz (id INT)")
+        assert su.resolve_input_tables(con, {"link_mode": "link_only"}) == {"aa": "aa", "bb": "src_bb", "zz": "src_zz"}
+    finally:
+        con.close()
+
+
+def test_sqlutil_kills_round5_sql_and_explode(tmp_path: Any) -> None:
+    """Kill remaining SQL-masking, unquote, mapping, provenance, OR-split, and explode-quote mutants."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    parsed_date = su.validate_read_only_sql(r"SELECT date'2024-01-01\'")
+    assert parsed_date is not None
+    assert su.unquote_identifier('"a""b"') == 'a"b'
+    assert su.unquote_identifier("A]") == "A]"
+
+    existing_dst = Path(tmp_path) / "existing_dir" / "dst.txt"
+    existing_dst.parent.mkdir(parents=True, exist_ok=True)
+    src_file = Path(tmp_path) / "src.txt"
+    src_file.write_text("ok", encoding="utf-8")
+    su.replace_atomic(src_file, existing_dst)
+    assert existing_dst.read_text(encoding="utf-8") == "ok"
+
+    none_cur = SimpleNamespace(execute=lambda *_a: SimpleNamespace(fetchone=lambda: None))
+    null_cur = SimpleNamespace(execute=lambda *_a: SimpleNamespace(fetchone=lambda: (None,)))
+    assert su.count_table_rows(none_cur, "t") == 0
+    assert su.count_table_rows(null_cur, "t") == 0
+
+    def _copy_none_execute(sql: str, *_a: Any) -> Any:
+        if sql.startswith("COPY "):
+            tmp_path_str = sql.split(" TO '", 1)[1].split("'", 1)[0]
+            Path(tmp_path_str).write_bytes(b"not-parquet")
+        return SimpleNamespace(fetchone=lambda: None)
+
+    pq_none_cur = SimpleNamespace(execute=_copy_none_execute)
+    assert su.copy_parquet_atomic(pq_none_cur, "SELECT 1", Path(tmp_path) / "empty.parquet") == 0
+
+    assert su.resolve_source_column_mapping([{"name": "p", "mapping": None}, {"name": "s", "mapping": {"a": "b"}}], "s", ["a"]) == {"a": "b"}
+    assert su.format_mapped_select_cols(["a", "b"], {"b": "a"}) == ['"b" AS "a"']
+    assert su.format_mapped_select_cols(["b", "a"], {"a": "b"}) == ['"a" AS "b"']
+    assert su.resolve_pair_id_col(cols=["col_a", "col_l"], side="a") == "col_a"
+    assert su.build_uk_rap_provenance(cfg={"x": 1})["seed"] == 42
+
+    assert su.split_top_level_or_rules("l.a::VARCHAR = r.a::VARCHAR OR l.b = r.b", dialect=None) == ["CAST(l.a AS TEXT) = CAST(r.a AS TEXT)", "l.b = r.b"]
+    assert su.split_top_level_or_rules("l.a::BYTEA = r.a::BYTEA OR l.b = r.b", dialect="postgres") == ["CAST(l.a AS BYTEA) = CAST(r.a AS BYTEA)", "l.b = r.b"]
+    assert su.split_top_level_or_rules("()") == ["()"]
+    for bad_col in ('!a=b"', '"a=b!'):
+        with pytest.raises(ValueError, match="Invalid SQL expression"):
+            su.validate_arrays_to_explode([bad_col])
+
+
+def test_sqlutil_kills_round5_discovery_and_pages() -> None:
+    """Kill remaining DuckDB table discovery, unique_id, clusters, and Arrow/DBAPI page mutants."""
+    from types import SimpleNamespace
+
+    import pyarrow as pa
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE norm_a (id INT, cust_id INT); CREATE TABLE norm_b (id INT, cust_id INT)")
+        assert su.describe_cols(con=con, table="norm_a") == ["id", "cust_id"]
+        assert su.project_select_sql(con=con, table="norm_a") == 'SELECT "id", "cust_id" FROM "norm_a"'
+        assert su.resolve_input_tables(con, {"link_mode": "link_only", "sources": [{"name": "a"}]}) == {"a": "norm_a"}
+        assert su.resolve_input_tables(con, {"link_mode": "dedupe_only"}) == {"a": "norm_a"}
+        dedupe_inc = su.resolve_input_tables(con, {"link_mode": "dedupe_only", "sources": [{"name": "a"}, {"name": "b", "incremental_delta": True}]})
+        assert dedupe_inc == {"a": "_fuse_dedupe_all"}
+        assert su.resolve_unique_id_col(con, "norm_a", {"sources": [{"name": "other", "unique_id_col": "cust_id"}]}) == "cust_id"
+        uid_cfg = {"sources": [{"name": "other", "unique_id_col": 123}, {"name": "a", "unique_id_col": "cust_id"}]}
+        assert su.resolve_unique_id_col(con, "norm_a", uid_cfg, source_name="a") == "cust_id"
+
+        con.execute("CREATE TABLE oo (id INT); CREATE TABLE src_oo (id INT); CREATE TABLE aa (id INT); CREATE TABLE src_aa (id INT)")
+        assert su.resolve_input_tables(con, {"link_mode": "link_only"}) == {"a": "norm_a", "b": "norm_b", "aa": "src_aa", "oo": "src_oo"}
+
+        con.execute("CREATE TABLE clusters_v2 (unique_id INT, cluster_id INT)")
+        assert su.resolve_active_clusters_table(con) == "clusters_v2"
+        assert su.resolve_active_clusters_table(con, "missing_t") is None
+        con.execute("CREATE TABLE clusters (unique_id INT, cluster_id INT)")
+        assert su.resolve_active_clusters_table(con) == "clusters"
+
+        _, z_rows = su.fetch_arrow_page(con, "SELECT INTERVAL '0 seconds' AS z")
+        assert z_rows == [{"z": "00:00:00"}]
+    finally:
+        con.close()
+
+    neg_tbl = pa.table({"d": pa.array([100], type=pa.decimal128(10, -2))})
+    arrow_cur = SimpleNamespace(execute=lambda *_a: SimpleNamespace(to_arrow_table=lambda: neg_tbl))
+    _, arrow_rows = su.fetch_arrow_page(arrow_cur, "SELECT d FROM t")
+    assert type(arrow_rows[0]["d"]) is float
+
+    dbapi_res = SimpleNamespace(fetchall=lambda: [(7,)])
+    dbapi_cur = SimpleNamespace(description=[("id", "INT", None, None, None, None, None)], execute=lambda *_a: dbapi_res)
+    cols, rows = su.fetch_arrow_page(dbapi_cur, "SELECT id FROM t")
+    assert cols == ["id"]
+    assert rows == [{"id": 7}]
