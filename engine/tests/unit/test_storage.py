@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+import random
 import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import uuid
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -22,11 +25,12 @@ import tenacity
 from httpx import ASGITransport, AsyncClient
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from sqlalchemy import URL, select, text
+from sqlalchemy import URL, event, select, text
 from sqlalchemy import create_engine as sa_create_engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.exc import OperationalError as SAOperationalError
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import QueuePool
+from sqlalchemy.pool import QueuePool, StaticPool
 
 import fused_engine.sqlutil as su
 import fused_engine.storage.database as sdb
@@ -54,6 +58,7 @@ def test_memory_governor_hysteresis_and_monotonic_bounds_properties(samples: lis
     proj_tmp = Path("/virtual_proj/temp")
     fallback_tmp = Path(tempfile.gettempdir()) / "fused_temp"
     cpu_cnt = max(1, os.cpu_count() or 1)
+    prev_total: int | None = None
     prev_avail: int | None = None
     prev_limit: int | None = None
 
@@ -71,8 +76,9 @@ def test_memory_governor_hysteresis_and_monotonic_bounds_properties(samples: lis
         assert max_spill >= MIN_DUCKDB_MEMORY_BYTES
         expected_dir = fallback_tmp if (proj_free < est_spill + (2 << 30) and proj_free < 32 * 1024**3) else proj_tmp
         assert chosen_dir == expected_dir
-        if prev_avail is not None and prev_limit is not None and total_b == samples[0][0] and raw_avail >= prev_avail:
+        if prev_total is not None and prev_avail is not None and prev_limit is not None and total_b == prev_total and raw_avail >= prev_avail:
             assert limit_b >= prev_limit
+        prev_total = total_b
         prev_avail = raw_avail
         prev_limit = limit_b
 
@@ -511,7 +517,633 @@ def test_initialize_layout_failure_releases_lock_and_mapped_sources_and_temp_fal
         bad_spill = tmp_path / "not_a_dir"
         bad_spill.write_bytes(b"blocker")
         monkeypatch.setattr(s2.governor, "resolve_temp_directory", lambda *_a, **_kw: (bad_spill, 1024**3))
+        monkeypatch.setattr(s2.governor, "get_disk_free_bytes", lambda *_a, **_kw: 9 * 1024**3)
         s2.apply_governor_limits(con)
         cur_tmp = con.execute("SELECT current_setting('temp_directory')").fetchone()
+        cur_max = con.execute("SELECT current_setting('max_temp_directory_size')").fetchone()
         assert cur_tmp is not None
         assert Path(str(cur_tmp[0])).resolve() == s2.temp_dir.resolve()
+        assert cur_max is not None
+        assert "7.0" in str(cur_max[0])
+
+
+def test_sqlite_engine_memory_timeout_clamp_and_session_factory(tmp_path: Path) -> None:
+    """Verify :memory: engine, timeout pragma clamping, expire_on_commit=False, and :memory: backup no-op."""
+    mem_eng = sdb.create_sqlite_engine(":memory:", timeout=0.0)
+    try:
+        sdb.init_db(mem_eng)
+        sf = sdb.create_session_factory(mem_eng)
+        assert (sf.kw["autoflush"], sf.kw["autocommit"], sf.kw["expire_on_commit"]) == (False, False, False)
+        with mem_eng.connect() as c:
+            assert c.execute(text("PRAGMA busy_timeout")).scalar() == 1
+        with sf() as s:
+            ls = mdl.LabelSet(name="InMem", kind="human")
+            s.add(ls)
+            s.commit()
+            assert ls.name == "InMem"
+        sdb.backup_sqlite(mem_eng, ":memory:")
+    finally:
+        mem_eng.dispose()
+
+    disk_eng = sdb.create_sqlite_engine(tmp_path / "t2500.sqlite", timeout=2.5)
+    try:
+        with disk_eng.connect() as c:
+            assert c.execute(text("PRAGMA busy_timeout")).scalar() == 2500
+    finally:
+        disk_eng.dispose()
+
+
+def test_sqlite_lock_contention_error_codes() -> None:
+    """Verify sqlite_errorname, sqlite_errorcode, and retry_sqlite max_retries validation."""
+    with pytest.raises(ValueError, match="max_retries must be at least 1"):
+        sdb.retry_sqlite(max_retries=0)
+
+    class _ErrName:
+        sqlite_errorname = "SQLITE_LOCKED"
+
+    class _ErrCode:
+        sqlite_errorcode = 5
+
+    class _Other:
+        sqlite_errorname = "SQLITE_CONSTRAINT"
+        sqlite_errorcode = 19
+
+    assert sdb._is_sqlite_lock_contention(SAOperationalError("Q", {}, _ErrName())) is True  # type: ignore[arg-type]
+    assert sdb._is_sqlite_lock_contention(SAOperationalError("Q", {}, _ErrCode())) is True  # type: ignore[arg-type]
+    assert sdb._is_sqlite_lock_contention(SAOperationalError("Q", {}, _Other())) is False  # type: ignore[arg-type]
+    assert sdb._is_sqlite_lock_contention(sqlite3.OperationalError("temporarily unavailable")) is True
+
+
+def test_retry_sqlite_backoff_and_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify retry_sqlite exponential backoff cap and session rollback on contention."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    class _FakeSess:
+        def __init__(self, fail_rollback: bool = False) -> None:
+            self.rollbacks = 0
+            self.fail_rollback = fail_rollback
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+            if self.fail_rollback:
+                raise RuntimeError("rb_err")
+
+    class _Holder:
+        def __init__(self, session: _FakeSess) -> None:
+            self.session = session
+
+    sess_direct, sess_held = _FakeSess(), _FakeSess(fail_rollback=True)
+    calls = 0
+
+    @sdb.retry_sqlite(max_retries=3, base_delay=0.1, max_delay=0.15, backoff_factor=2.0, jitter=False, rollback_on_retry=True)
+    def _step(_s: _FakeSess, _h: _Holder) -> str:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise sqlite3.OperationalError("database is locked")
+        return "ok"
+
+    assert _step(sess_direct, _Holder(sess_held)) == "ok"
+    assert (sess_direct.rollbacks, sess_held.rollbacks) == (2, 2)
+    assert sleeps == [pytest.approx(0.1), pytest.approx(0.15)]
+
+
+def test_retry_sqlite_jitter_and_max_retries_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify retry_sqlite jitter scaling, max_retries=1 boundary, and rollback_on_retry=False."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    monkeypatch.setattr(random, "uniform", lambda _a, _b: 1.25)
+
+    @sdb.retry_sqlite(max_retries=1, base_delay=0.2, jitter=True, rollback_on_retry=False)
+    def _once() -> None:
+        raise sqlite3.OperationalError("database is busy")
+
+    with pytest.raises(sqlite3.OperationalError, match="database is busy"):
+        _once()
+    assert sleeps == []
+
+    class _NoRollbackSess:
+        def __init__(self) -> None:
+            self.rollbacks = 0
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+
+    @sdb.retry_sqlite(max_retries=2, base_delay=0.2, max_delay=1.0, backoff_factor=2.0, jitter=True, rollback_on_retry=False)
+    def _jitter_fail(s: _NoRollbackSess) -> None:
+        del s
+        raise sqlite3.OperationalError("database is locked")
+
+    no_rb = _NoRollbackSess()
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        _jitter_fail(no_rb)
+    assert no_rb.rollbacks == 0
+    assert sleeps == [pytest.approx(0.25)]
+
+
+def test_run_migrations_versions_and_backup_failure_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify run_migrations skips <=current versions on 1.1.0->1.2.0 upgrade, tolerates backup failure, and cleans tmp on backup error."""
+    db_v11 = tmp_path / "v11.sqlite"
+    raw = sqlite3.connect(db_v11)
+    raw.executescript(
+        "CREATE TABLE meta (id INT PRIMARY KEY, schema_version VARCHAR NOT NULL, fused_version VARCHAR NOT NULL, draft_config_json JSON NOT NULL, stage_state_json JSON NOT NULL DEFAULT '{}', created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL); "
+        "INSERT INTO meta VALUES (1,'1.1.0','0.1.0','{}','{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'); "
+        "CREATE TABLE model_versions (version VARCHAR PRIMARY KEY, parent_version VARCHAR, kind VARCHAR NOT NULL, settings_json JSON NOT NULL, blocking_hash VARCHAR NOT NULL, seed INT NOT NULL DEFAULT 42, label_set_id VARCHAR, label_count INT NOT NULL, threshold_weight FLOAT NOT NULL, metrics_json JSON NOT NULL, lineage_json JSON NOT NULL DEFAULT '{}', applied BOOLEAN NOT NULL, created_at DATETIME NOT NULL); "
+        "INSERT INTO model_versions VALUES ('v1', NULL, 'em', '{}', '0000000000000000', 42, NULL, 0, 0.0, '{}', '{}', 1, '2026-01-01T00:00:00Z'); "
+        "CREATE TABLE labels (id VARCHAR PRIMARY KEY, label_set_id VARCHAR NOT NULL, uid_l VARCHAR NOT NULL, src_l VARCHAR NOT NULL, uid_r VARCHAR NOT NULL, src_r VARCHAR NOT NULL, clerical_match_score FLOAT, reviewer VARCHAR NOT NULL, model_version VARCHAR, queue_source VARCHAR NOT NULL, scores_visible BOOLEAN NOT NULL DEFAULT 0, round_id VARCHAR, note TEXT, created_at DATETIME NOT NULL);"
+    )
+    raw.close()
+
+    m11_calls = 0
+    orig_m11 = sdb.MIGRATIONS["1.1.0"]
+
+    def _spy_m11(conn: Any) -> None:
+        nonlocal m11_calls
+        m11_calls += 1
+        orig_m11(conn)
+
+    monkeypatch.setitem(sdb.MIGRATIONS, "1.1.0", _spy_m11)
+    monkeypatch.setattr(sdb, "backup_sqlite", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk_full")))
+    eng = sdb.create_sqlite_engine(db_v11)
+    try:
+        assert sdb.run_migrations(eng, db_v11) == sdb.CURRENT_SCHEMA_VERSION
+        assert m11_calls == 0
+        assert sdb.run_migrations(eng, db_v11) == sdb.CURRENT_SCHEMA_VERSION
+    finally:
+        eng.dispose()
+
+    monkeypatch.undo()
+    bak_fail_eng = sdb.create_sqlite_engine(tmp_path / "bak_src.sqlite")
+    try:
+        sdb.init_db(bak_fail_eng)
+        with patch.object(sdb, "replace_atomic", side_effect=RuntimeError("swap_boom")), pytest.raises(RuntimeError, match="swap_boom"):
+            sdb.backup_sqlite(bak_fail_eng, tmp_path / "bak_dst.sqlite")
+        assert list(tmp_path.glob("*.tmp")) == []
+    finally:
+        bak_fail_eng.dispose()
+
+
+def test_orm_models_utc_constraints_cascade_and_labels_current_view() -> None:
+    """Verify UTCDateTime conversion, DB check/unique/cascade constraints, canonical version IDs, and labels_current canonicalization."""
+    assert (mdl.canonical_model_version_id("1"), mdl.canonical_model_version_id("v2")) == ("v1", "v2")
+    eng = sdb.create_sqlite_engine(":memory:")
+    try:
+        sdb.init_db(eng)
+        sf = sdb.create_session_factory(eng)
+        with sf() as s:
+            s.add(mdl.Meta(id=1, draft_config_json={"name": "M"}))
+            job = mdl.Job(id="j1", kind="predict", progress=1.0)
+            s.add(job)
+            s.flush()
+            s.add(mdl.JobCheckpoint(job_id="j1", step="score", chunk_key="c0", status="done", output_path="p.parquet", row_count=5, duration_ms=12))
+            s.add(mdl.BridgeResolution(incremental_job_id="j1", uid="u1", src="crm"))
+            s.add(mdl.LabelSet(id="ls1", name="R1", kind="human"))
+            s.add(mdl.Synonym(category="fn", term="bob", canonical="robert", scope="global"))
+            s.flush()
+            t_plus2 = timezone(timedelta(hours=2))
+            s.add(mdl.Label(id="l_a", label_set_id="ls1", uid_l="20", src_l="erp", uid_r="10", src_r="crm", clerical_match_score=0.0, reviewer="r", queue_source="q", created_at=datetime(2026, 1, 1, 12, 0, tzinfo=t_plus2)))
+            s.add(mdl.Label(id="l_b", label_set_id="ls1", uid_l="10", src_l="crm", uid_r="20", src_r="erp", clerical_match_score=1.0, reviewer="r", queue_source="q", created_at=datetime(2026, 1, 1, 13, 0, tzinfo=UTC)))
+            s.commit()
+
+        with sf() as s:
+            latest = s.execute(text("SELECT id, unique_id_l, source_dataset_l, unique_id_r, source_dataset_r, clerical_match_score FROM labels_current")).mappings().one()
+            assert (latest["id"], latest["unique_id_l"], latest["source_dataset_l"], latest["unique_id_r"], latest["source_dataset_r"], latest["clerical_match_score"]) == ("l_b", "10", "crm", "20", "erp", 1.0)
+            lbl_a = s.get(mdl.Label, "l_a")
+            assert lbl_a is not None
+            assert lbl_a.created_at == datetime(2026, 1, 1, 10, 0, tzinfo=UTC)
+            s.delete(s.get(mdl.Job, "j1"))
+            s.commit()
+            assert s.scalars(select(mdl.JobCheckpoint)).all() == []
+            assert s.scalars(select(mdl.BridgeResolution)).all() == []
+
+        with sf() as s:
+            s.add(mdl.Job(kind="bad", progress=1.2))
+            with pytest.raises(IntegrityError):
+                s.flush()
+        with sf() as s:
+            s.add(mdl.Synonym(category="fn", term="bob", canonical="robert", scope="bad_scope"))
+            with pytest.raises(IntegrityError):
+                s.flush()
+    finally:
+        eng.dispose()
+
+
+def test_staleness_graph_unlocking_and_in_memory_store() -> None:
+    """Verify StalenessGraph transitions and in-memory ProjectStore lock/uow/run_in_transaction/model lookup."""
+    st_init = StalenessGraph.ensure_initialized({"ingest": "ignored", "custom": {"status": "done"}})
+    assert (st_init["ingest"]["status"], st_init["custom"]["status"]) == ("ready", "done")
+    s1 = StalenessGraph.mark_stage_done(st_init, "ingest")
+    assert (s1["normalize"]["status"], s1["blocking"]["status"], s1["comparisons"]["status"]) == ("ready", "ready", "ready")
+    s2 = StalenessGraph.mark_stage_done(s1, "blocking")
+    assert s2["training"]["status"] == "locked"
+    s3 = StalenessGraph.mark_stage_done(s2, "comparisons")
+    assert s3["training"]["status"] == "ready"
+    s4 = StalenessGraph.mark_stage_done(s3, "training")
+    assert (s4["predict"]["status"], s4["outputs"]["status"], s4["export"]["status"]) == ("ready", "ready", "ready")
+    s5 = StalenessGraph.mark_stage_done(s4, "predict", invalidate_downstream=True, reason="Re-scored")
+    assert (s5["review"]["status"], s5["dashboard"]["status"]) == ("ready", "ready")
+    assert StalenessGraph.invalidate_downstream(s5, "ingest", reason="Reload")["training"]["status"] == "stale"
+
+    mem_store = ProjectStore(":memory:", in_memory=True)
+    try:
+        assert mem_store.is_closed is True
+        mem_store.acquire_lock(allow_reentrant=False)
+        assert mem_store.holds_lock is False
+        mem_store.initialize_layout("MemProj")
+        assert mem_store.is_closed is False
+        assert mem_store.backup_sqlite() is None
+        assert mem_store.run_in_transaction(lambda sess, v: (sess.add(mdl.LabelSet(id="ls_tx", name=v, kind="human")), v)[1], "TxName") == "TxName"
+
+        def _abort_uow() -> None:
+            with mem_store.uow() as sess:
+                sess.add(mdl.LabelSet(id="ls_abort", name="Abort", kind="human"))
+                raise RuntimeError("uow_abort")
+
+        with pytest.raises(RuntimeError, match="uow_abort"):
+            _abort_uow()
+        with mem_store.get_sqlite_session() as s:
+            assert s.get(mdl.LabelSet, "ls_tx") is not None
+            assert s.get(mdl.LabelSet, "ls_abort") is None
+            s.add(mdl.ModelVersion(version="v1", kind="em", applied=False))
+            s.add(mdl.ModelVersion(version="v2", kind="retrained", applied=True))
+        mv1 = mem_store.get_active_or_latest_model("1")
+        mv_act = mem_store.get_active_or_latest_model()
+        assert mv1 is not None
+        assert mv1.version == "v1"
+        assert mv_act is not None
+        assert mv_act.version == "v2"
+    finally:
+        mem_store.close()
+        assert mem_store.is_closed is True
+
+
+def test_project_store_lock_table_counts_and_stage_persistence(tmp_path: Path) -> None:
+    """Verify ProjectStore lock reentrancy, table_counts SQLite persistence, stage updates, and write_config Meta recreation."""
+    disk_dir = tmp_path / "store_ops"
+    with ProjectStore.open_project(disk_dir) as st:
+        st.acquire_lock(allow_reentrant=True)
+        with pytest.raises(ProjectLockError):
+            st.acquire_lock(allow_reentrant=False)
+        st.set_table_count("src_a", 42)
+        st.set_table_count("src_a", 42)
+        st.update_table_count("src_b", 7)
+        st.clear_table_counts()
+        assert st.get_table_counts() == {"src_a": 42, "src_b": 7}
+        st.clear_table_counts("src_b")
+        assert st.get_table_count("src_b") is None
+        st.mark_stage_done("ingest", invalidate_downstream=True, reason="Fresh")
+        assert st.get_stage_state()["ingest"]["status"] == "done"
+        assert st.invalidate_downstream_stages("ingest")["ingest"]["status"] == "done"
+    assert (disk_dir / ".fuse.lock").read_text(encoding="utf-8").strip().isdigit()
+    with ProjectStore.open_project(disk_dir, hydrate=False) as reopened:
+        assert reopened.get_table_count("src_a") == 42
+        with reopened.get_sqlite_session() as s:
+            s.delete(s.get(mdl.Meta, 1))
+        reopened.write_config({"name": "RecreatedMeta"})
+        assert reopened.read_config()["name"] == "RecreatedMeta"
+
+
+def test_phonetic_helpers_and_yaml_ro_config_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _format_phone_e164, double_metaphone, soundex, YAML/SQLite RO loaders, and governor OSError handling."""
+    assert store_mod._format_phone_e164(None, "US") is None
+    assert store_mod._format_phone_e164("   ", "US") is None
+    assert store_mod._format_phone_e164("020 7946 0958", "uk") == "+442079460958"
+    assert store_mod.double_metaphone(None) is None
+    assert store_mod.double_metaphone("   ") == []
+    assert store_mod.double_metaphone(12345) == []
+    assert store_mod.double_metaphone("Ada") == ["AT"]
+    assert store_mod.double_metaphone("Smith") == ["SM0", "XMT"]
+    assert store_mod.soundex(None) is None
+    assert store_mod.soundex("123") == ""
+    assert (store_mod.soundex("Robert"), store_mod.soundex("Ashcraft"), store_mod.soundex("Honeyman")) == ("R163", "A261", "H555")
+    assert (store_mod.soundex("Zack"), store_mod.soundex("Pfister"), store_mod.soundex("Tymczak"), store_mod.soundex("Lloyd"), store_mod.soundex("A1B")) == ("Z200", "P236", "T522", "L300", "A100")
+
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_yaml.write_text(": [unclosed", encoding="utf-8")
+    assert store_mod._read_yaml_dict(bad_yaml) is None
+    bad_yaml.write_text("- item1\n- item2\n", encoding="utf-8")
+    assert store_mod._read_yaml_dict(bad_yaml) is None
+    assert store_mod._read_sqlite_config_ro(tmp_path / "missing.sqlite") is None
+
+    yaml_gov_dir = tmp_path / "yaml_gov"
+    yaml_gov_dir.mkdir()
+    (yaml_gov_dir / "project.yaml").write_text("name: YamlGov\ngovernor_memory_limit_mb: 512\ngovernor_threads: 2\n", encoding="utf-8")
+    gov_st = ProjectStore(yaml_gov_dir)
+    assert (gov_st.governor.override_mem_limit, gov_st.governor.override_threads) == (512 * 1024**2, 2)
+
+    monkeypatch.setattr(gov_st.governor, "calibrate_hardware", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("cal_err")))
+    cfg_cal: dict[str, Any] = {}
+    assert store_mod._ensure_calibration(gov_st, cfg_cal) is False
+    assert "calibration" not in cfg_cal
+
+
+def test_sqlite_pool_defaults_and_backup_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify QueuePool/StaticPool defaults and backup_sqlite nested parent mkdir + retry on SQLITE_BUSY."""
+    mem_eng = sdb.create_sqlite_engine(":memory:")
+    disk_eng = sdb.create_sqlite_engine(tmp_path / "pool_def.sqlite")
+    try:
+        assert isinstance(mem_eng.pool, StaticPool)
+        assert isinstance(disk_eng.pool, QueuePool)
+        assert disk_eng.pool.size() == 5
+        assert getattr(disk_eng.pool, "_max_overflow", None) == 10
+        sdb.init_db(disk_eng)
+        nested_bak = tmp_path / "nested_bak" / "sub" / "bak.sqlite"
+        bak_attempts = 0
+        orig_replace = sdb.replace_atomic
+
+        def _flaky_bak(src: Path, dst: Path) -> None:
+            nonlocal bak_attempts
+            bak_attempts += 1
+            if bak_attempts == 1:
+                raise sqlite3.OperationalError("database is locked")
+            orig_replace(src, dst)
+
+        monkeypatch.setattr(sdb, "replace_atomic", _flaky_bak)
+        monkeypatch.setattr(time, "sleep", lambda _s: None)
+        sdb.backup_sqlite(disk_eng, nested_bak)
+        assert bak_attempts == 2
+        assert nested_bak.is_file()
+    finally:
+        mem_eng.dispose()
+        disk_eng.dispose()
+
+
+def test_retry_sqlite_default_params_and_exponential_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify retry_sqlite default max_retries/delays/jitter bounds and multi-attempt exponential backoff."""
+    sleeps: list[float] = []
+    uni_calls: list[tuple[float, float]] = []
+
+    def _rec_uni(a: float, b: float) -> float:
+        uni_calls.append((a, b))
+        return 1.0
+
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    monkeypatch.setattr(random, "uniform", _rec_uni)
+
+    def_attempts = 0
+
+    @sdb.retry_sqlite()
+    def _default_retry() -> str:
+        nonlocal def_attempts
+        def_attempts += 1
+        raise sqlite3.OperationalError("database is locked")
+
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        _default_retry()
+    assert def_attempts == 5
+    assert uni_calls == [(0.5, 1.5)] * 5
+    assert sleeps == [pytest.approx(0.05), pytest.approx(0.1), pytest.approx(0.2), pytest.approx(0.4)]
+
+    @sdb.retry_sqlite(max_retries=7, base_delay=0.5, jitter=False)
+    def _cap_retry() -> str:
+        raise sqlite3.OperationalError("database is locked")
+
+    cap_sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", cap_sleeps.append)
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        _cap_retry()
+    assert cap_sleeps == [pytest.approx(0.5), pytest.approx(1.0), pytest.approx(1.0), pytest.approx(1.0), pytest.approx(1.0), pytest.approx(1.0)]
+
+    exp_sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", exp_sleeps.append)
+    exp_calls = 0
+
+    @sdb.retry_sqlite(max_retries=4, base_delay=0.1, max_delay=1.0, backoff_factor=2.0, jitter=False)
+    def _exp_retry() -> str:
+        nonlocal exp_calls
+        exp_calls += 1
+        if exp_calls < 4:
+            raise sqlite3.OperationalError("database is locked")
+        return "done"
+
+    assert _exp_retry() == "done"
+    assert exp_sleeps == [pytest.approx(0.1), pytest.approx(0.2), pytest.approx(0.4)]
+
+
+def test_run_migrations_pre_backup_file_none_and_patch_version(tmp_path: Path) -> None:
+    """Verify run_migrations writes pre_migrate.bak for 1.0.0 on disk, skips backup for None/:memory:, and skips <=1.1.5."""
+    db_v10 = tmp_path / "v10_prebak.sqlite"
+    raw = sqlite3.connect(db_v10)
+    raw.executescript(
+        "CREATE TABLE meta (id INT PRIMARY KEY, schema_version VARCHAR NOT NULL, fused_version VARCHAR NOT NULL, draft_config_json JSON NOT NULL, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL); "
+        "INSERT INTO meta VALUES (1,'1.0.0','0.1.0','{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');"
+    )
+    raw.close()
+    eng = sdb.create_sqlite_engine(db_v10)
+    try:
+        assert sdb.run_migrations(eng, db_v10) == sdb.CURRENT_SCHEMA_VERSION
+        assert db_v10.with_name("project.sqlite.pre_migrate.bak").is_file()
+    finally:
+        eng.dispose()
+
+    sub_none = tmp_path / "sub_none"
+    sub_none.mkdir()
+    db_v115 = sub_none / "v115.sqlite"
+    raw2 = sqlite3.connect(db_v115)
+    raw2.executescript(
+        "CREATE TABLE meta (id INT PRIMARY KEY, schema_version VARCHAR NOT NULL, fused_version VARCHAR NOT NULL, draft_config_json JSON NOT NULL, stage_state_json JSON NOT NULL DEFAULT '{}', created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL); "
+        "INSERT INTO meta VALUES (1,'1.1.5','0.1.0','{}','{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'); "
+        "CREATE TABLE model_versions (version VARCHAR PRIMARY KEY, parent_version VARCHAR, kind VARCHAR NOT NULL, settings_json JSON NOT NULL, blocking_hash VARCHAR NOT NULL, seed INT NOT NULL DEFAULT 42, label_set_id VARCHAR, label_count INT NOT NULL, threshold_weight FLOAT NOT NULL, metrics_json JSON NOT NULL, lineage_json JSON NOT NULL DEFAULT '{}', applied BOOLEAN NOT NULL, created_at DATETIME NOT NULL); "
+        "CREATE TABLE labels (id VARCHAR PRIMARY KEY, label_set_id VARCHAR NOT NULL, uid_l VARCHAR NOT NULL, src_l VARCHAR NOT NULL, uid_r VARCHAR NOT NULL, src_r VARCHAR NOT NULL, clerical_match_score FLOAT, reviewer VARCHAR NOT NULL, model_version VARCHAR, queue_source VARCHAR NOT NULL, scores_visible BOOLEAN NOT NULL DEFAULT 0, round_id VARCHAR, note TEXT, created_at DATETIME NOT NULL);"
+    )
+    raw2.close()
+    eng2 = sdb.create_sqlite_engine(db_v115)
+    m11_calls = 0
+    orig_m11 = sdb.MIGRATIONS["1.1.0"]
+
+    def _spy_m11(conn: Any) -> None:
+        nonlocal m11_calls
+        m11_calls += 1
+        orig_m11(conn)
+
+    try:
+        with patch.dict(sdb.MIGRATIONS, {"1.1.0": _spy_m11}):
+            assert sdb.run_migrations(eng2, None) == sdb.CURRENT_SCHEMA_VERSION
+        assert m11_calls == 0
+        assert not db_v115.with_name("project.sqlite.pre_migrate.bak").exists()
+    finally:
+        eng2.dispose()
+
+
+def test_orm_column_defaults_and_staleness_graph_non_invalidating_done() -> None:
+    """Verify all ORM default column values and StalenessGraph mark_stage_done default non-invalidation."""
+    eng = sdb.create_sqlite_engine(":memory:")
+    try:
+        sdb.init_db(eng)
+        sf = sdb.create_session_factory(eng)
+        with sf() as s:
+            meta = mdl.Meta(draft_config_json={})
+            bc = mdl.BlockingCache(rule_hash="h0", input_fingerprint="fp0")
+            job = mdl.Job(kind="em")
+            ls = mdl.LabelSet(id="ls_d", name="Defaults", kind="human")
+            mv = mdl.ModelVersion(version="v_def", kind="em")
+            s.add_all([meta, bc, job, ls, mv])
+            s.flush()
+            rr = mdl.ReviewRound(label_set_id="ls_d", model_in_version="v_def")
+            lbl = mdl.Label(label_set_id="ls_d", uid_l="1", src_l="a", uid_r="2", src_r="b", reviewer="r", queue_source="q")
+            s.add_all([rr, lbl])
+            s.commit()
+            assert (meta.id, bc.est_pairs, job.progress, mv.seed, mv.label_count, mv.threshold_weight, mv.applied, rr.current_index, lbl.scores_visible) == (1, 0, 0.0, 42, 0, 0.0, False, 0, False)
+    finally:
+        eng.dispose()
+
+    st = StalenessGraph.ensure_initialized(None)
+    for sg in ("ingest", "blocking", "comparisons", "training", "predict"):
+        st = StalenessGraph.mark_stage_done(st, sg)
+    kept = StalenessGraph.mark_stage_done(st, "blocking")
+    assert kept["predict"]["status"] == "done"
+    inv = StalenessGraph.mark_stage_done(kept, "blocking", invalidate_downstream=True)
+    assert inv["predict"]["status"] == "stale"
+    assert inv["predict"]["stale_reason"] == store_mod.DEFAULT_STALE_REASONS["blocking"]
+
+
+def test_project_store_sqlite_retry_decorators(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify @with_db_retry decorators on ProjectStore methods and table_counts no-op guard for ints > 256."""
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    proj_dir = tmp_path / "retry_proj"
+    with ProjectStore.open_project(proj_dir, hydrate=False) as st:
+        st.initialize_layout("RetryProj")
+        eng = st.get_sqlite_engine()
+        fail_next = False
+
+        def _inject_busy(*_a: Any, **_kw: Any) -> None:
+            nonlocal fail_next
+            if fail_next:
+                fail_next = False
+                raise sqlite3.OperationalError("database is locked")
+
+        event.listen(eng, "before_cursor_execute", _inject_busy)
+        try:
+            fail_next = True
+            assert st.run_in_transaction(lambda _s: "tx_ok") == "tx_ok"
+            fail_next = True
+            st.update_table_count("big_tbl", 1000)
+            with st.get_sqlite_session() as s:
+                m = s.get(mdl.Meta, 1)
+                assert m is not None
+                ts_before = m.updated_at
+            st.update_table_count("big_tbl", 1000)
+            with st.get_sqlite_session() as s:
+                m = s.get(mdl.Meta, 1)
+                assert m is not None
+                assert m.updated_at == ts_before
+            fail_next = True
+            st.clear_table_counts("big_tbl")
+            assert st.get_table_count("big_tbl") is None
+            fail_next = True
+            assert st.mark_stage_done("ingest")["ingest"]["status"] == "done"
+            fail_next = True
+            st.write_config({**st.read_config(), "name": "RetriedName"})
+            st._config_cache = None
+            fail_next = True
+            assert st.read_config()["name"] == "RetriedName"
+        finally:
+            event.remove(eng, "before_cursor_execute", _inject_busy)
+
+
+def test_project_store_edge_lifecycle_calibration_and_ro_sqlite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify relative path in_memory=False, lazy session/uow init, calibration persistence, close(), and RO SQLite invalid JSON."""
+    monkeypatch.chdir(tmp_path)
+    rel_st = ProjectStore("0_rel_proj")
+    assert rel_st.in_memory is False
+
+    ro_db = tmp_path / "ro_bad.sqlite"
+    raw = sqlite3.connect(ro_db)
+    raw.executescript("CREATE TABLE meta (id INT PRIMARY KEY, draft_config_json TEXT); INSERT INTO meta VALUES (1, '{bad_json');")
+    raw.close()
+    assert store_mod._read_sqlite_config_ro(ro_db) is None
+
+    proj_dir = tmp_path / "cal_persist"
+    with ProjectStore.open_project(proj_dir, hydrate=False) as st, st.get_sqlite_session() as s:
+        m = s.get(mdl.Meta, 1)
+        assert m is not None
+        m.draft_config_json = {"name": "NoCal"}
+        m.stage_state_json = {}
+        s.add(m)
+
+    with ProjectStore.open_project(proj_dir) as reop:
+        con = reop.get_duckdb_connection()
+        with reop.get_sqlite_session() as s:
+            m = s.get(mdl.Meta, 1)
+            assert m is not None
+            assert "calibration" in m.draft_config_json
+            assert m.stage_state_json["ingest"]["status"] == "ready"
+        reop.close()
+        with pytest.raises(duckdb.ConnectionException):
+            con.execute("SELECT 1")
+
+    raw_st = ProjectStore(tmp_path / "lazy_sess")
+    try:
+        raw_st.project_dir.mkdir(parents=True, exist_ok=True)
+
+        def _boom_sess() -> None:
+            with raw_st.get_sqlite_session() as sess:
+                sess.execute(text("SELECT 1"))
+                raise RuntimeError("sess_boom")
+
+        with pytest.raises(RuntimeError, match="sess_boom"):
+            _boom_sess()
+        with raw_st.uow() as s:
+            s.execute(text("SELECT 1"))
+    finally:
+        raw_st.close()
+
+
+def test_storage_ver_key_meta_noop_and_reinit_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _ver_key suffix/digit edge cases, default apply_governor_limits spill=0, clean_orphan_spills idempotency, and empty Meta read_config."""
+    assert store_mod._ver_key(Path("v1.0")) == (0, 0, "v1.0")
+    assert store_mod._ver_key(Path("v1.zz")) == (0, 0, "v1.zz")
+    assert store_mod._ver_key(Path("clusters_v12.parquet")) == (1, 12, "clusters_v12")
+    assert store_mod._ver_key(Path("v3")) == (1, 3, "v3")
+    assert store_mod._ver_key(Path("alpha")) == (0, 0, "alpha")
+
+    proj_dir = tmp_path / "reinit_guard"
+    with ProjectStore.open_project(proj_dir) as st:
+        assert st._duckdb_con is not None
+        store_mod.acquire_project_lock(st)
+        cal_calls = 0
+
+        def _count_cal(*_a: Any, **_kw: Any) -> int:
+            nonlocal cal_calls
+            cal_calls += 1
+            return cal_calls
+
+        monkeypatch.setattr(st.governor, "calibrate_hardware", _count_cal)
+        assert store_mod._ensure_calibration(st, {"calibration": {"ok": 1}}) is False
+        assert cal_calls == 0
+
+        est_seen: list[int] = []
+        orig_res = st.governor.resolve_temp_directory
+
+        def _rec_res(p: Path, est: int = 0) -> Any:
+            est_seen.append(est)
+            return orig_res(p, est)
+
+        monkeypatch.setattr(st.governor, "resolve_temp_directory", _rec_res)
+        st.apply_governor_limits(st.get_duckdb_connection())
+        assert est_seen == [0]
+
+        sweep_calls = 0
+
+        def _count_sweep() -> None:
+            nonlocal sweep_calls
+            sweep_calls += 1
+
+        monkeypatch.setattr(st, "clean_orphan_spills", _count_sweep)
+        st.initialize_layout("Reinit")
+        assert sweep_calls == 0
+
+        with st.get_sqlite_session() as s:
+            m = s.get(mdl.Meta, 1)
+            assert m is not None
+            ts_orig = m.updated_at
+
+    with ProjectStore.open_project(proj_dir) as st2:
+        with st2.get_sqlite_session() as s:
+            m2 = s.get(mdl.Meta, 1)
+            assert m2 is not None
+            assert m2.updated_at == ts_orig
+            s.delete(m2)
+        st2._config_cache = None
+        assert st2.read_config() == {}
