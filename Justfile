@@ -143,20 +143,21 @@ mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $te
             $testArg = $rawTest \
         } elseif ($modMap.ContainsKey($mod)) { $testArg = $modMap[$mod] } else { $testArg = "tests/unit" }; \
         $id = [guid]::NewGuid().ToString("N").Substring(0, 8); \
-        $tmp = if ($wCount -gt 1) { Join-Path (Get-Location).Path ".cr-tmp-$id" } else { Join-Path $env:TEMP "cr-$id" }; \
+        $tmp = Join-Path $env:TEMP "cr-$id"; \
         New-Item -ItemType Directory -Path $tmp -Force | Out-Null; \
         $procs = [System.Collections.Generic.List[System.Diagnostics.Process]]::new(); \
+        $wDirs = [System.Collections.Generic.List[string]]::new(); \
         try { \
             $cfg = Join-Path $tmp "cr.toml"; $db = Join-Path $tmp "cr.sqlite"; \
             if ($wCount -eq 1) { \
-                $lines = @("[cosmic-ray]", "module-path = `"$modPath`"", "timeout = 30.0", "excluded-modules = []", "test-command = `".venv/Scripts/python.exe -m pytest $testArg -x -q --tb=no -p no:cov`"", "", "[cosmic-ray.distributor]", 'name = "local"') \
+                $lines = @("[cosmic-ray]", "module-path = `"$modPath`"", "timeout = 120.0", "excluded-modules = []", "test-command = `".venv/Scripts/python.exe -m pytest $testArg -x -q --tb=no -p no:cov`"", "", "[cosmic-ray.distributor]", 'name = "local"') \
             } else { \
                 $venvPy = ((Resolve-Path "engine/.venv/Scripts/python.exe").Path -replace '\\', '/'); \
                 $crExe = (Resolve-Path "engine/.venv/Scripts/cosmic-ray.exe").Path; \
-                $testAbs = (@($testArg.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { ((Resolve-Path "engine/$_").Path -replace '\\', '/') }) -join ' '); \
+                $testAbs = (@($testArg.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { "'" + ((Resolve-Path "engine/$_").Path -replace '\\', '/') + "'" }) -join ' '); \
                 $urls = [System.Collections.Generic.List[string]]::new(); \
                 for ($i = 0; $i -lt $wCount; $i++) { \
-                    $wDir = Join-Path $tmp "w$i"; New-Item -ItemType Directory -Path $wDir -Force | Out-Null; \
+                    $wDir = Join-Path (Get-Location).Path ".cr-tmp-$id-w$i"; New-Item -ItemType Directory -Path $wDir -Force | Out-Null; $wDirs.Add($wDir); \
                     Copy-Item -LiteralPath "engine/src" -Destination (Join-Path $wDir "src") -Recurse -Force; \
                     Get-ChildItem -Path (Join-Path $wDir "src") -Directory -Filter "__pycache__" -Recurse | Remove-Item -Recurse -Force; \
                     Copy-Item -LiteralPath "engine/pyproject.toml" -Destination (Join-Path $wDir "pyproject.toml") -Force; \
@@ -175,7 +176,7 @@ mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $te
                     $urls.Add("`"http://127.0.0.1:$port`"") \
                 }; \
                 $urlList = $urls -join ", "; \
-                $lines = @("[cosmic-ray]", "module-path = `"$modPath`"", "timeout = 30.0", "excluded-modules = []", "test-command = `"$venvPy -m pytest -c pyproject.toml --rootdir=. $testAbs -x -q --tb=no -p no:cov`"", "", "[cosmic-ray.distributor]", 'name = "http"', "", "[cosmic-ray.distributor.http]", "worker-urls = [$urlList]") \
+                $lines = @("[cosmic-ray]", "module-path = `"$modPath`"", "timeout = 120.0", "excluded-modules = []", "test-command = `"'$venvPy' -m pytest -c pyproject.toml --rootdir=. $testAbs -x -q --tb=no -p no:cov`"", "", "[cosmic-ray.distributor]", 'name = "http"', "", "[cosmic-ray.distributor.http]", "worker-urls = [$urlList]") \
             }; \
             [System.IO.File]::WriteAllLines($cfg, $lines, [System.Text.UTF8Encoding]::new($false)); \
             uv run --frozen --directory engine cosmic-ray baseline $cfg; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
@@ -185,7 +186,8 @@ mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $te
             uv run --frozen --directory engine cr-report $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
             uv run --frozen --directory engine cr-rate --fail-over 10 $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } \
         } finally { \
-            foreach ($p in $procs) { try { if (-not $p.HasExited) { $p.Kill(); $null = $p.WaitForExit(2000) } } catch {} finally { $p.Dispose() } }; \
+            foreach ($p in $procs) { try { if (-not $p.HasExited) { & taskkill /PID $p.Id /T /F 2>$null | Out-Null; $null = $p.WaitForExit(2000) } } catch {} finally { $p.Dispose() } }; \
+            foreach ($wd in $wDirs) { Remove-Item -Recurse -Force $wd -ErrorAction SilentlyContinue }; \
             Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue \
         } \
     }

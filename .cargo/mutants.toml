@@ -12,4 +12,3 @@ exclude_re = [
 
 timeout_multiplier = 3.0
 minimum_test_timeout = 30
-jobs = 2
