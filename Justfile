@@ -114,11 +114,107 @@ verify-py +paths:
 verify-ui +paths:
     $items = @('{{paths}}'.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { ($_ -replace '^[.][/\\]', '') -replace '^apps[/\\]desktop[/\\]', '' -replace '\\', '/' }); pnpm --dir apps/desktop typecheck; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; pnpm --dir apps/desktop exec eslint @items --max-warnings=0 --no-warn-ignored; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; pnpm --dir apps/desktop exec vitest related --run --passWithNoTests @items; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $test="":
-    $rawMods = $env:modules; $rawTest = $env:test; if ([string]::IsNullOrWhiteSpace($rawMods)) { Write-Error "No modules provided"; exit 1 }; $modMap = @{ "comparisons" = "tests/unit/test_matching_rules.py"; "blocking" = "tests/unit/test_blocking_rules.py tests/unit/test_blocking_skew_and_cache.py"; "normalize" = "tests/unit/test_normalize.py"; "cluster" = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_incremental.py tests/unit/test_cluster_runner.py tests/unit/test_cluster_hairball_types.py"; "review" = "tests/unit/test_review_queue.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py tests/unit/test_review_slt.py"; "splink_layer" = "tests/unit/test_splink_settings.py tests/unit/test_splink_training.py tests/unit/test_splink_slt.py tests/unit/test_splink_predict_tf.py" }; foreach ($entry in $rawMods.Split(',')) { $rawMod = $entry.Trim(); if ([string]::IsNullOrWhiteSpace($rawMod) -or $rawMod -cnotmatch '^[A-Za-z0-9_./-]+$' -or $rawMod.Contains('..') -or $rawMod.StartsWith('/')) { Write-Error "Invalid module path: $rawMod"; exit 1 }; $mod = $rawMod -replace '\.py$', ''; if (Test-Path "engine/src/fused_engine/$mod" -PathType Container) { $modPath = "src/fused_engine/$mod" } elseif (Test-Path "engine/src/fused_engine/$mod.py" -PathType Leaf) { $modPath = "src/fused_engine/$mod.py" } else { Write-Error "Module not found: $mod"; exit 1 }; if (-not [string]::IsNullOrWhiteSpace($rawTest)) { foreach ($tok in $rawTest.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) { if ($tok -cnotmatch '^[A-Za-z0-9_./-]+$' -or $tok.Contains('..') -or $tok.StartsWith('/') -or -not (Test-Path "engine/$tok")) { Write-Error "Invalid or missing test path: $tok"; exit 1 } }; $testArg = $rawTest } elseif ($modMap.ContainsKey($mod)) { $testArg = $modMap[$mod] } else { $testArg = "tests/unit" }; $tmp = Join-Path $env:TEMP ("cr-" + [guid]::NewGuid().ToString("N").Substring(0, 8)); New-Item -ItemType Directory -Path $tmp -Force | Out-Null; try { $cfg = Join-Path $tmp "cr.toml"; $db = Join-Path $tmp "cr.sqlite"; $lines = @("[cosmic-ray]", "module-path = `"$modPath`"", "timeout = 30.0", "excluded-modules = []", "test-command = `".venv/Scripts/python.exe -m pytest $testArg -x -q --tb=no`"", "", "[cosmic-ray.distributor]", 'name = "local"'); [System.IO.File]::WriteAllLines($cfg, $lines, [System.Text.UTF8Encoding]::new($false)); uv run --frozen --directory engine cosmic-ray baseline $cfg; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --frozen --directory engine cosmic-ray init $cfg $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --frozen --directory engine python ../tools/cr_filter_annotations.py $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --frozen --directory engine cosmic-ray exec $cfg $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --frozen --directory engine cr-report $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --frozen --directory engine cr-rate --fail-over 10 $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } } finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue } }
+mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $test="" $workers="4":
+    $rawMods = $env:modules; $rawTest = $env:test; $wCount = 0; \
+    if ([string]::IsNullOrWhiteSpace($rawMods)) { Write-Error "No modules provided"; exit 1 }; \
+    if (-not [int]::TryParse($env:workers, [ref]$wCount) -or $wCount -lt 1 -or $wCount -gt 16) { Write-Error "Invalid workers count (must be 1..16): $($env:workers)"; exit 1 }; \
+    $modMap = @{ \
+        "comparisons" = "tests/unit/test_matching_rules.py"; \
+        "blocking" = "tests/unit/test_blocking_rules.py tests/unit/test_blocking_skew_and_cache.py"; \
+        "normalize" = "tests/unit/test_normalize.py"; \
+        "cluster" = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_incremental.py tests/unit/test_cluster_runner.py tests/unit/test_cluster_hairball_types.py"; \
+        "review" = "tests/unit/test_review_queue.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py tests/unit/test_review_slt.py"; \
+        "splink_layer" = "tests/unit/test_splink_settings.py tests/unit/test_splink_training.py tests/unit/test_splink_slt.py tests/unit/test_splink_predict_tf.py"; \
+        "training" = "tests/unit/test_training.py tests/unit/test_training_retrain.py"; \
+        "predict" = "tests/unit/test_predict_blocking.py tests/unit/test_predict_scoring.py tests/unit/test_predict_runner.py"; \
+        "export" = "tests/unit/test_ingest_and_export.py"; \
+        "sqlutil" = "tests/unit/test_sqlutil.py"; \
+        "storage" = "tests/unit/test_storage.py tests/unit/test_storage_hydration.py" \
+    }; \
+    foreach ($entry in $rawMods.Split(',')) { \
+        $rawMod = $entry.Trim(); \
+        if ([string]::IsNullOrWhiteSpace($rawMod) -or $rawMod -cnotmatch '^[A-Za-z0-9_./-]+$' -or $rawMod.Contains('..') -or $rawMod.StartsWith('/')) { Write-Error "Invalid module path: $rawMod"; exit 1 }; \
+        $mod = $rawMod -replace '\.py$', ''; \
+        if (Test-Path "engine/src/fused_engine/$mod" -PathType Container) { $modPath = "src/fused_engine/$mod" } elseif (Test-Path "engine/src/fused_engine/$mod.py" -PathType Leaf) { $modPath = "src/fused_engine/$mod.py" } else { Write-Error "Module not found: $mod"; exit 1 }; \
+        if (-not [string]::IsNullOrWhiteSpace($rawTest)) { \
+            foreach ($tok in $rawTest.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) { \
+                if ($tok -cnotmatch '^[A-Za-z0-9_./-]+$' -or $tok.Contains('..') -or $tok.StartsWith('/') -or -not (Test-Path "engine/$tok")) { Write-Error "Invalid or missing test path: $tok"; exit 1 } \
+            }; \
+            $testArg = $rawTest \
+        } elseif ($modMap.ContainsKey($mod)) { $testArg = $modMap[$mod] } else { $testArg = "tests/unit" }; \
+        $id = [guid]::NewGuid().ToString("N").Substring(0, 8); \
+        $tmp = if ($wCount -gt 1) { Join-Path (Get-Location).Path ".cr-tmp-$id" } else { Join-Path $env:TEMP "cr-$id" }; \
+        New-Item -ItemType Directory -Path $tmp -Force | Out-Null; \
+        $procs = [System.Collections.Generic.List[System.Diagnostics.Process]]::new(); \
+        try { \
+            $cfg = Join-Path $tmp "cr.toml"; $db = Join-Path $tmp "cr.sqlite"; \
+            if ($wCount -eq 1) { \
+                $lines = @("[cosmic-ray]", "module-path = `"$modPath`"", "timeout = 30.0", "excluded-modules = []", "test-command = `".venv/Scripts/python.exe -m pytest $testArg -x -q --tb=no -p no:cov`"", "", "[cosmic-ray.distributor]", 'name = "local"') \
+            } else { \
+                $venvPy = ((Resolve-Path "engine/.venv/Scripts/python.exe").Path -replace '\\', '/'); \
+                $crExe = (Resolve-Path "engine/.venv/Scripts/cosmic-ray.exe").Path; \
+                $testAbs = (@($testArg.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { ((Resolve-Path "engine/$_").Path -replace '\\', '/') }) -join ' '); \
+                $urls = [System.Collections.Generic.List[string]]::new(); \
+                for ($i = 0; $i -lt $wCount; $i++) { \
+                    $wDir = Join-Path $tmp "w$i"; New-Item -ItemType Directory -Path $wDir -Force | Out-Null; \
+                    Copy-Item -LiteralPath "engine/src" -Destination (Join-Path $wDir "src") -Recurse -Force; \
+                    Get-ChildItem -Path (Join-Path $wDir "src") -Directory -Filter "__pycache__" -Recurse | Remove-Item -Recurse -Force; \
+                    Copy-Item -LiteralPath "engine/pyproject.toml" -Destination (Join-Path $wDir "pyproject.toml") -Force; \
+                    $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $l.Start(); $port = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port; $l.Stop(); \
+                    $psi = [System.Diagnostics.ProcessStartInfo]::new($crExe, "http-worker --port $port"); \
+                    $psi.WorkingDirectory = $wDir; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; \
+                    $psi.Environment["PYTHONPATH"] = (Join-Path $wDir "src"); $psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1"; \
+                    $proc = [System.Diagnostics.Process]::Start($psi); $procs.Add($proc); \
+                    $ready = $false; for ($t = 0; $t -lt 300; $t++) { \
+                        if ($proc.HasExited) { Write-Error "cosmic-ray http-worker exited early (code $($proc.ExitCode))"; exit 1 }; \
+                        $c = [System.Net.Sockets.TcpClient]::new(); \
+                        try { $c.Connect([System.Net.IPAddress]::Loopback, $port); $ready = $true; break } catch {} finally { $c.Dispose() }; \
+                        Start-Sleep -Milliseconds 50 \
+                    }; \
+                    if (-not $ready) { Write-Error "Timed out waiting for cosmic-ray http-worker on port $port"; exit 1 }; \
+                    $urls.Add("`"http://127.0.0.1:$port`"") \
+                }; \
+                $urlList = $urls -join ", "; \
+                $lines = @("[cosmic-ray]", "module-path = `"$modPath`"", "timeout = 30.0", "excluded-modules = []", "test-command = `"$venvPy -m pytest -c pyproject.toml --rootdir=. $testAbs -x -q --tb=no -p no:cov`"", "", "[cosmic-ray.distributor]", 'name = "http"', "", "[cosmic-ray.distributor.http]", "worker-urls = [$urlList]") \
+            }; \
+            [System.IO.File]::WriteAllLines($cfg, $lines, [System.Text.UTF8Encoding]::new($false)); \
+            uv run --frozen --directory engine cosmic-ray baseline $cfg; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+            uv run --frozen --directory engine cosmic-ray init $cfg $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+            uv run --frozen --directory engine python ../tools/cr_filter_annotations.py $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+            uv run --frozen --directory engine cosmic-ray exec $cfg $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+            uv run --frozen --directory engine cr-report $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+            uv run --frozen --directory engine cr-rate --fail-over 10 $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } \
+        } finally { \
+            foreach ($p in $procs) { try { if (-not $p.HasExited) { $p.Kill(); $null = $p.WaitForExit(2000) } } catch {} finally { $p.Dispose() } }; \
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue \
+        } \
+    }
 
 mutate-ui $files="":
     if ([string]::IsNullOrWhiteSpace($env:files)) { pnpm --dir apps/desktop exec stryker run } else { $mutateList = (@($env:files -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { ($_ -replace '^[.][/\\]', '') -replace '^apps[/\\]desktop[/\\]', '' -replace '\\', '/' })) -join ','; pnpm --dir apps/desktop exec stryker run --mutate $mutateList }
 
-mutate-rust:
-    cargo mutants --manifest-path apps/desktop/src-tauri/Cargo.toml -- --locked
+mutate-rust $diff="":
+    $rawDiff = $env:diff; $prevCases = $env:PROPTEST_CASES; $hadPrev = Test-Path Env:PROPTEST_CASES; \
+    $hadDist = Test-Path "apps/desktop/dist"; \
+    if (-not $hadDist) { powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/swarm_worktree.ps1 -Slice rust; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; \
+    $isStub = (-not $hadDist) -and (-not (Test-Path "apps/desktop/dist/assets")); \
+    $tmpDiff = $null; \
+    try { \
+        $env:PROPTEST_CASES = "32"; \
+        $argsList = @("mutants", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "-j", "2"); \
+        if (-not [string]::IsNullOrWhiteSpace($rawDiff)) { \
+            if ($rawDiff -cnotmatch '^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$') { Write-Error "Invalid diff ref or path: $rawDiff"; exit 1 }; \
+            if (-not $rawDiff.Contains('..') -and (Test-Path -LiteralPath $rawDiff -PathType Leaf)) { $argsList += @("--in-diff", $rawDiff) } else { \
+                $tmpDiff = Join-Path $env:TEMP ("mutants-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".diff"); \
+                $diffLines = & git diff $rawDiff; if ($LASTEXITCODE -ne 0) { Write-Error "git diff failed for ref: $rawDiff"; exit 1 }; \
+                [System.IO.File]::WriteAllLines($tmpDiff, @($diffLines), [System.Text.UTF8Encoding]::new($false)); \
+                $argsList += @("--in-diff", $tmpDiff) \
+            } \
+        }; \
+        $argsList += @("--", "--locked"); \
+        & cargo @argsList; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } \
+    } finally { \
+        if ($hadPrev) { $env:PROPTEST_CASES = $prevCases } else { Remove-Item Env:PROPTEST_CASES -ErrorAction SilentlyContinue }; \
+        if ($tmpDiff) { Remove-Item -LiteralPath $tmpDiff -Force -ErrorAction SilentlyContinue }; \
+        if ($isStub) { Remove-Item -Recurse -Force "apps/desktop/dist" -ErrorAction SilentlyContinue } \
+    }

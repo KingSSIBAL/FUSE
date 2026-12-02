@@ -29,6 +29,8 @@ export default {
   timeoutMS: 5000,
   timeoutFactor: 1.5,
   cleanTempDir: 'always',
+  incremental: true,
+  incrementalFile: 'reports/stryker-incremental.json',
   reporters: ['clear-text', 'progress'],
   thresholds: {
     high: 90,
