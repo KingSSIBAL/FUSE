@@ -1,0 +1,318 @@
+"""Signed Bayesian log-odds correlation clustering via igraph Leiden CPM."""
+
+from __future__ import annotations
+
+import logging
+import math
+import random
+from collections import defaultdict
+from itertools import groupby
+from typing import TYPE_CHECKING
+
+import igraph as ig  # type: ignore[import-untyped]
+import pyarrow as pa
+
+from fused_engine import sqlutil as su
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import duckdb
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["cluster_correlation_leiden"]
+
+_DEFAULT_RESOLUTION = 0.25
+_DEFAULT_ITERATIONS = 5
+_DEFAULT_MAX_NODES = 50_000
+_DEFAULT_MAX_EDGES = 500_000
+_MIN_CONSTRAINT_WEIGHT = 10_000.0
+
+
+def _canon_pair(u: str, v: str) -> tuple[str, str]:
+    return (u, v) if u <= v else (v, u)
+
+
+def _normalize_constraints(pairs: Sequence[tuple[str, str]] | None, valid_nodes: set[str]) -> set[tuple[str, str]]:
+    if not pairs:
+        return set()
+    out: set[tuple[str, str]] = set()
+    for raw_u, raw_v in pairs:
+        u, v = str(raw_u), str(raw_v)
+        if u != v and u in valid_nodes and v in valid_nodes:
+            out.add(_canon_pair(u, v))
+    return out
+
+
+def _detect_multisource(con: duckdb.DuckDBPyConnection, nt_q: str, et_q: str) -> bool:
+    n_cols = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {nt_q}").fetchall()}
+    e_cols = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {et_q}").fetchall()}
+    return "source_dataset" in n_cols and "source_dataset_l" in e_cols and "source_dataset_r" in e_cols
+
+
+def _node_key_sql(uid_col: str, src_col: str | None) -> str:
+    if src_col is None:
+        return f"CAST({uid_col} AS VARCHAR)"
+    return f"(LOWER(TRIM(CAST({src_col} AS VARCHAR))) || ':' || CAST({uid_col} AS VARCHAR))"
+
+
+def _build_dedup_edges(con: duckdb.DuckDBPyConnection, et_q: str, *, has_src: bool) -> None:
+    ul = _node_key_sql("unique_id_l", "source_dataset_l" if has_src else None)
+    ur = _node_key_sql("unique_id_r", "source_dataset_r" if has_src else None)
+    con.execute(
+        f"CREATE OR REPLACE TEMP TABLE _fused_corr_edges AS "
+        f"SELECT LEAST({ul}, {ur}) AS u, GREATEST({ul}, {ur}) AS v, "
+        f"MAX(CASE WHEN match_weight IS NOT NULL AND isfinite(match_weight) THEN match_weight ELSE 0.0 END)::DOUBLE AS w "
+        f"FROM {et_q} WHERE {ul} IS NOT NULL AND {ur} IS NOT NULL AND {ul} != {ur} "
+        f"GROUP BY 1, 2"
+    )
+
+
+def _positive_components(pos_edges: list[tuple[str, str]], ml_pairs: set[tuple[str, str]], cl_pairs: set[tuple[str, str]]) -> list[list[str]]:
+    merged_edges: set[tuple[str, str]] = {_canon_pair(u, v) for u, v in pos_edges}
+    merged_edges.update(ml_pairs)
+    merged_edges.difference_update(cl_pairs)
+    if not merged_edges:
+        return []
+    nodes = sorted({x for e in merged_edges for x in e})
+    idx = {u: i for i, u in enumerate(nodes)}
+    idx_edges = sorted((idx[u], idx[v]) for u, v in merged_edges)
+    g = ig.Graph(n=len(nodes), edges=idx_edges, directed=False)
+    comps = [sorted(nodes[i] for i in comp) for comp in g.connected_components()]
+    comps.sort(key=lambda c: c[0])
+    return comps
+
+
+def _leiden_partition(nodes: list[str], edges: list[tuple[str, str, float]], ml_in: set[tuple[str, str]], cl_in: set[tuple[str, str]], *, resolution: float, n_iterations: int, seed: int) -> list[list[str]]:
+    idx = {u: i for i, u in enumerate(nodes)}
+    edge_map: dict[tuple[int, int], float] = {}
+    abs_sum = 0.0
+    for u, v, w in edges:
+        iu, iv = idx[u], idx[v]
+        key = (iu, iv) if iu < iv else (iv, iu)
+        edge_map[key] = w
+        abs_sum += abs(w)
+
+    n_nodes = len(nodes)
+    c_weight = max(_MIN_CONSTRAINT_WEIGHT, float(n_nodes * n_nodes) * max(1.0, resolution) + abs_sum + 1.0)
+    for u, v in ml_in:
+        if (u, v) not in cl_in:
+            iu, iv = idx[u], idx[v]
+            edge_map[(iu, iv) if iu < iv else (iv, iu)] = c_weight
+    for u, v in cl_in:
+        iu, iv = idx[u], idx[v]
+        edge_map[(iu, iv) if iu < iv else (iv, iu)] = -c_weight
+
+    if not edge_map:
+        return [[u] for u in nodes]
+
+    sorted_keys = sorted(edge_map)
+    weights = [edge_map[k] + resolution for k in sorted_keys]
+    ig.set_random_number_generator(random.Random(seed))
+    g = ig.Graph(n=n_nodes, edges=sorted_keys, directed=False)
+    cl = g.community_leiden(objective_function="CPM", weights=weights, resolution=resolution, n_iterations=n_iterations)
+    return [sorted(nodes[i] for i in grp) for grp in cl]
+
+
+def _clusters_conflict(a: set[str], b: set[str], cl_adj: dict[str, set[str]]) -> bool:
+    return any(cl_adj.get(u, set()) & b for u in a)
+
+
+def _enforce_must_links(clusters: list[list[str]], ml_in: set[tuple[str, str]], cl_adj: dict[str, set[str]]) -> list[list[str]]:
+    if not ml_in:
+        return clusters
+    groups = [set(c) for c in clusters]
+    for u, v in sorted(ml_in):
+        if v in cl_adj.get(u, set()):
+            continue
+        iu = next((i for i, g in enumerate(groups) if u in g), None)
+        iv = next((i for i, g in enumerate(groups) if v in g), None)
+        if iu is not None and iv is not None and iu != iv and not _clusters_conflict(groups[iu], groups[iv], cl_adj):
+            lo, hi = (iu, iv) if iu < iv else (iv, iu)
+            groups[lo].update(groups.pop(hi))
+    return [sorted(g) for g in groups]
+
+
+def _split_conflicting_cluster(members: list[str], u: str, v: str, w_adj: dict[str, dict[str, float]]) -> tuple[list[str], list[str]]:
+    side_u = [u]
+    side_v = [v]
+    for node in members:
+        if node in (u, v):
+            continue
+        su_w = w_adj.get(node, {}).get(u, 0.0)
+        sv_w = w_adj.get(node, {}).get(v, 0.0)
+        if su_w > sv_w or (su_w == sv_w and node < v):
+            side_u.append(node)
+        else:
+            side_v.append(node)
+    return sorted(side_u), sorted(side_v)
+
+
+def _enforce_cannot_links(clusters: list[list[str]], cl_in: set[tuple[str, str]], edges: list[tuple[str, str, float]]) -> list[list[str]]:
+    if not cl_in:
+        return clusters
+    w_adj: dict[str, dict[str, float]] = defaultdict(dict)
+    for a, b, w in edges:
+        w_adj[a][b] = w
+        w_adj[b][a] = w
+
+    queue = list(clusters)
+    result: list[list[str]] = []
+    while queue:
+        grp = queue.pop(0)
+        mset = set(grp)
+        violation = next(((u, v) for u, v in sorted(cl_in) if u in mset and v in mset), None)
+        if violation is None:
+            result.append(grp)
+        else:
+            part_a, part_b = _split_conflicting_cluster(grp, violation[0], violation[1], w_adj)
+            queue.append(part_a)
+            queue.append(part_b)
+    return result
+
+
+def _fetch_component_edges(con: duckdb.DuckDBPyConnection, eligible_comps: dict[int, list[str]]) -> dict[int, list[tuple[str, str, float]]]:
+    if not eligible_comps:
+        return {}
+    uids: list[str] = []
+    cids: list[int] = []
+    for cid, members in eligible_comps.items():
+        uids.extend(members)
+        cids.extend([cid] * len(members))
+
+    raw_con = getattr(con, "_raw", con)
+    raw_con.register("_fused_corr_elig", pa.table({"uid": pa.array(uids, type=pa.string()), "cc_id": pa.array(cids, type=pa.int32())}))
+    try:
+        rows = con.execute("SELECT c1.cc_id, e.u, e.v, e.w FROM _fused_corr_edges e JOIN _fused_corr_elig c1 ON e.u = c1.uid JOIN _fused_corr_elig c2 ON e.v = c2.uid AND c1.cc_id = c2.cc_id ORDER BY c1.cc_id, e.u, e.v").fetchall()
+    finally:
+        raw_con.unregister("_fused_corr_elig")
+
+    out: dict[int, list[tuple[str, str, float]]] = {}
+    for cc_id, grp in groupby(rows, key=lambda r: int(r[0])):
+        out[cc_id] = [(str(r[1]), str(r[2]), float(r[3])) for r in grp]
+    return out
+
+
+def _constraints_in_component(members: list[str], pairs: set[tuple[str, str]]) -> set[tuple[str, str]]:
+    if not pairs:
+        return set()
+    mset = set(members)
+    return {(u, v) for u, v in pairs if u in mset and v in mset}
+
+
+def _partition_single_component(
+    members: list[str], cc_edges: list[tuple[str, str, float]], ml_in: set[tuple[str, str]], cl_in: set[tuple[str, str]], *, resolution: float, n_iterations: int, max_component_edges: int, seed: int
+) -> list[list[str]]:
+    if len(cc_edges) > max_component_edges:
+        logger.warning("Correlation clustering component (%d nodes, %d edges) exceeds max_component_edges=%d; falling back to CC", len(members), len(cc_edges), max_component_edges)
+        sub_clusters = [members]
+    else:
+        sub_clusters = _leiden_partition(members, cc_edges, ml_in, cl_in, resolution=resolution, n_iterations=n_iterations, seed=seed)
+    cl_adj: dict[str, set[str]] = defaultdict(set)
+    for u, v in cl_in:
+        cl_adj[u].add(v)
+        cl_adj[v].add(u)
+    sub_clusters = _enforce_cannot_links(sub_clusters, cl_in, cc_edges)
+    return _enforce_must_links(sub_clusters, ml_in, cl_adj)
+
+
+def _materialize_output(con: duckdb.DuckDBPyConnection, *, nt_q: str, out_q: str, has_src: bool, active_uids: list[str], active_cids: list[str]) -> None:
+    node_key = _node_key_sql("n.unique_id", "n.source_dataset" if has_src else None)
+    src_col = ", n.source_dataset" if has_src else ""
+    if not active_uids:
+        con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({node_key} AS VARCHAR) AS cluster_id, n.unique_id{src_col} FROM {nt_q} n")
+        return
+
+    raw_con = getattr(con, "_raw", con)
+    raw_con.register("_fused_corr_active", pa.table({"node_key": pa.array(active_uids, type=pa.string()), "cluster_id": pa.array(active_cids, type=pa.string())}))
+    try:
+        con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT COALESCE(a.cluster_id, CAST({node_key} AS VARCHAR)) AS cluster_id, n.unique_id{src_col} FROM {nt_q} n LEFT JOIN _fused_corr_active a ON {node_key} = a.node_key")
+    finally:
+        raw_con.unregister("_fused_corr_active")
+
+
+def _validate_params(threshold_match_weight: float, resolution: float, n_iterations: int, max_component_nodes: int, max_component_edges: int) -> None:
+    if not math.isfinite(threshold_match_weight):
+        raise ValueError(f"threshold_match_weight must be finite, got {threshold_match_weight!r}")
+    if not math.isfinite(resolution) or resolution < 0.0:
+        raise ValueError(f"resolution must be finite and >= 0.0, got {resolution!r}")
+    if n_iterations < 1:
+        raise ValueError(f"n_iterations must be >= 1, got {n_iterations!r}")
+    if max_component_nodes < 1 or max_component_edges < 1:
+        raise ValueError("max_component_nodes and max_component_edges must be >= 1")
+
+
+def _partition_all_components(
+    con: duckdb.DuckDBPyConnection, comps: list[list[str]], ml_pairs: set[tuple[str, str]], cl_pairs: set[tuple[str, str]], *, resolution: float, n_iterations: int, max_component_nodes: int, max_component_edges: int, seed: int
+) -> tuple[list[str], list[str]]:
+    out_uids: list[str] = []
+    out_cids: list[str] = []
+    eligible: dict[int, list[str]] = {}
+
+    for cc_id, members in enumerate(comps):
+        cl_in = _constraints_in_component(members, cl_pairs)
+        if len(members) <= 2 and not cl_in:
+            cid = members[0]
+            out_uids.extend(members)
+            out_cids.extend([cid] * len(members))
+        elif len(members) > max_component_nodes:
+            logger.warning("Correlation clustering component (%d nodes) exceeds max_component_nodes=%d; falling back to CC", len(members), max_component_nodes)
+            for grp in _enforce_cannot_links([members], cl_in, []):
+                out_uids.extend(grp)
+                out_cids.extend([grp[0]] * len(grp))
+        else:
+            eligible[cc_id] = members
+
+    edges_by_cc = _fetch_component_edges(con, eligible)
+    for cc_id, members in eligible.items():
+        sub_clusters = _partition_single_component(
+            members,
+            edges_by_cc.get(cc_id, []),
+            _constraints_in_component(members, ml_pairs),
+            _constraints_in_component(members, cl_pairs),
+            resolution=resolution,
+            n_iterations=n_iterations,
+            max_component_edges=max_component_edges,
+            seed=seed,
+        )
+        for grp in sub_clusters:
+            cid = grp[0]
+            out_uids.extend(grp)
+            out_cids.extend([cid] * len(grp))
+    return out_uids, out_cids
+
+
+def cluster_correlation_leiden(
+    con: duckdb.DuckDBPyConnection,
+    nodes_table: str,
+    edges_table: str,
+    *,
+    output_table: str,
+    threshold_match_weight: float = 0.0,
+    resolution: float = _DEFAULT_RESOLUTION,
+    n_iterations: int = _DEFAULT_ITERATIONS,
+    cannot_link_pairs: Sequence[tuple[str, str]] | None = None,
+    must_link_pairs: Sequence[tuple[str, str]] | None = None,
+    max_component_nodes: int = _DEFAULT_MAX_NODES,
+    max_component_edges: int = _DEFAULT_MAX_EDGES,
+    seed: int = 42,
+) -> None:
+    """Partition candidate connected components via Bayesian log-odds igraph Leiden CPM."""
+    _validate_params(threshold_match_weight, resolution, n_iterations, max_component_nodes, max_component_edges)
+    nt_q, et_q, out_q = map(su.escape_identifier, (nodes_table, edges_table, output_table))
+    has_src = _detect_multisource(con, nt_q, et_q)
+    node_key = _node_key_sql("unique_id", "source_dataset" if has_src else None)
+    valid_nodes = {str(r[0]) for r in con.execute(f"SELECT DISTINCT {node_key} FROM {nt_q} WHERE unique_id IS NOT NULL").fetchall()}
+    cl_pairs = _normalize_constraints(cannot_link_pairs, valid_nodes)
+    ml_pairs = _normalize_constraints(must_link_pairs, valid_nodes) - cl_pairs
+
+    try:
+        _build_dedup_edges(con, et_q, has_src=has_src)
+        pos_rows = con.execute(f"SELECT u, v FROM _fused_corr_edges WHERE w >= {float(threshold_match_weight)}").fetchall()
+        pos_edges = [(str(u), str(v)) for u, v in pos_rows if str(u) in valid_nodes and str(v) in valid_nodes]
+        comps = _positive_components(pos_edges, ml_pairs, cl_pairs)
+        out_uids, out_cids = _partition_all_components(con, comps, ml_pairs, cl_pairs, resolution=resolution, n_iterations=n_iterations, max_component_nodes=max_component_nodes, max_component_edges=max_component_edges, seed=seed)
+        _materialize_output(con, nt_q=nt_q, out_q=out_q, has_src=has_src, active_uids=out_uids, active_cids=out_cids)
+    finally:
+        su.drop_rel(con, "_fused_corr_edges")
