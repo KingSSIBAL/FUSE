@@ -783,3 +783,129 @@ def test_splink_graph_metrics_chunked_fetchmany_and_singleton_exclusion(monkeypa
             splink_cluster._drop_tbls(con, *drops_s)
     finally:
         con.close()
+
+
+def _spy_igraph_batches(monkeypatch: pytest.MonkeyPatch, con: duckdb.DuckDBPyConnection) -> list[tuple[set[str], int]]:
+    from fused_engine.splink_layer.predict import create_splink_linker as orig_create
+
+    batches: list[tuple[set[str], int]] = []
+
+    def _wrapped_create(*args: Any, **kwargs: Any) -> Any:
+        lnk: Any = orig_create(*args, **kwargs)
+        orig_gm = lnk.clustering.compute_graph_metrics
+
+        def _wrapped_gm(dp: Any, dc: Any, **gkw: Any) -> Any:
+            cids = {str(r[0]) for r in con.execute(f'SELECT DISTINCT cluster_id FROM "{dc.physical_name}"').fetchall()}
+            ec_row = con.execute(f'SELECT COUNT(*) FROM "{dp.physical_name}"').fetchone()
+            batches.append((cids, int(ec_row[0]) if ec_row else 0))
+            return orig_gm(dp, dc, **gkw)
+
+        monkeypatch.setattr(lnk.clustering, "compute_graph_metrics", _wrapped_gm)
+        return lnk
+
+    monkeypatch.setattr(splink_cluster, "create_splink_linker", _wrapped_create)
+    return batches
+
+
+def test_graph_metrics_skips_complete_cliques_and_preserves_exact_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify complete cliques (N >= 3, E == N*(N-1)/2) bypass igraph while preserving exact density, centrality, and bridges."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_mix AS "
+            "SELECT 'k3' AS cluster_id, i::BIGINT AS unique_id FROM range(1, 4) t(i) "
+            "UNION ALL SELECT 'k5', (10 + i)::BIGINT FROM range(1, 6) t(i) "
+            "UNION ALL SELECT 'chain4', (100 + i)::BIGINT FROM range(1, 5) t(i) "
+            "UNION ALL SELECT 'pair2', (200 + i)::BIGINT FROM range(1, 3) t(i); "
+            "CREATE TABLE ed_mix AS "
+            "SELECT a.i::BIGINT AS unique_id_l, b.i::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(1, 4) a(i) JOIN range(1, 4) b(i) ON a.i < b.i "
+            "UNION ALL SELECT (10 + a.i)::BIGINT, (10 + b.i)::BIGINT, 5.0::DOUBLE FROM range(1, 6) a(i) JOIN range(1, 6) b(i) ON a.i < b.i "
+            "UNION ALL SELECT (100 + i)::BIGINT, (101 + i)::BIGINT, 5.0::DOUBLE FROM range(1, 4) t(i) "
+            "UNION ALL SELECT 201::BIGINT, 202::BIGINT, 5.0::DOUBLE; "
+            "CREATE TABLE cl_only_cq AS SELECT cluster_id, unique_id FROM cl_mix WHERE cluster_id IN ('k3', 'k5'); "
+            "CREATE TABLE ed_only_cq AS SELECT unique_id_l, unique_id_r, match_weight FROM ed_mix WHERE unique_id_l < 100;"
+        )
+        batches = _spy_igraph_batches(monkeypatch, con)
+        cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(con, "cl_mix", "ed_mix")
+        seen_cids = {cid for cset, _ in batches for cid in cset}
+        assert seen_cids == {"chain4", "pair2"}
+        assert dens["k3"] == 1.0
+        assert dens["k5"] == 1.0
+        assert dens["pair2"] == 1.0
+        assert dens["chain4"] == pytest.approx(0.5, abs=1e-4)
+        assert all(cent[uid] == 1.0 for uid in (1, 2, 3, 11, 12, 13, 14, 15, 201, 202))
+        assert set(bridges) == {(101, 102), (102, 103), (103, 104), (201, 202)}
+
+        batches.clear()
+        cq_cent, cq_br, cq_dens = splink_cluster.compute_splink_graph_metrics(con, "cl_only_cq", "ed_only_cq")
+        assert batches == []
+        assert cq_br == []
+        assert cq_dens == {"k3": 1.0, "k5": 1.0}
+        assert all(cq_cent[uid] == 1.0 for uid in (1, 2, 3, 11, 12, 13, 14, 15))
+
+        batches.clear()
+        gm = runner.compute_cluster_graph_metrics(con, "cl_mix", scored_table="ed_mix", threshold_match_weight=0.0)
+        assert {cid for cset, _ in batches for cid in cset} == {"chain4", "pair2"}
+        assert all(gm.node_centrality[uid] == 1.0 for uid in (1, 2, 3, 11, 12, 13, 14, 15, 201, 202))
+        assert set(gm.bridge_edges) == {(101, 102), (102, 103), (103, 104), (201, 202)}
+        assert gm.density_summary["min_density"] == pytest.approx(0.5, abs=1e-4)
+        assert gm.density_summary["max_density"] == 1.0
+    finally:
+        con.close()
+
+
+def test_graph_metrics_caps_non_clique_candidates_and_batches_igraph(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify non-clique >cap ranking to top-K and <=batch_limit igraph batching while keeping hairball gate intact."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_cap AS "
+            "SELECT 'hb' AS cluster_id, i::BIGINT AS unique_id FROM range(1, 506) t(i) "
+            "UNION ALL SELECT 'cq_' || g::VARCHAR, (10000 + g * 10 + k)::BIGINT FROM range(1, 4) g(g), range(1, 5) k(k) "
+            "UNION ALL SELECT 'hi_' || g::VARCHAR, (20000 + g * 100 + k)::BIGINT FROM range(1, 4) g(g), range(1, 23) k(k) "
+            "UNION ALL SELECT 'lo_' || g::VARCHAR, (30000 + g * 10 + k)::BIGINT FROM range(1, 11) g(g), range(1, 5) k(k); "
+            "CREATE TABLE ed_cap AS "
+            "SELECT i::BIGINT AS unique_id_l, (i + 1)::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(1, 505) t(i) "
+            "UNION ALL SELECT (10000 + g * 10 + a.k)::BIGINT, (10000 + g * 10 + b.k)::BIGINT, 5.0::DOUBLE FROM range(1, 4) g(g), range(1, 5) a(k) JOIN range(1, 5) b(k) ON a.k < b.k "
+            "UNION ALL SELECT (20000 + g * 100 + k)::BIGINT, (20000 + g * 100 + k + 1)::BIGINT, 5.0::DOUBLE FROM range(1, 4) g(g), range(1, 22) k(k) "
+            "UNION ALL SELECT (30000 + g * 10 + k)::BIGINT, (30000 + g * 10 + k + 1)::BIGINT, 5.0::DOUBLE FROM range(1, 11) g(g), range(1, 4) k(k); "
+            "CREATE TABLE cl_batch AS SELECT 'ch_' || g::VARCHAR AS cluster_id, (g * 10 + k)::BIGINT AS unique_id FROM range(1, 7) g(g), range(1, 6) k(k); "
+            "CREATE TABLE ed_batch AS SELECT (g * 10 + k)::BIGINT AS unique_id_l, (g * 10 + k + 1)::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(1, 7) g(g), range(1, 5) k(k);"
+        )
+        monkeypatch.setattr(splink_cluster, "GM_MAX_NON_CLIQUE_EDGES", 30)
+        monkeypatch.setattr(splink_cluster, "GM_TOP_CANDIDATE_CLUSTERS", 5)
+        monkeypatch.setattr(splink_cluster, "GM_BATCH_EDGE_LIMIT", 10)
+
+        batches = _spy_igraph_batches(monkeypatch, con)
+        _cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(con, "cl_cap", "ed_cap", hairball_node_cutoff=500)
+        seen = {cid for cset, _ in batches for cid in cset}
+        assert len(seen) == 5
+        assert {"hi_1", "hi_2", "hi_3"} <= seen
+        assert "hb" not in seen
+        assert seen.isdisjoint({"cq_1", "cq_2", "cq_3"})
+        assert "hb" in dens
+        assert all(f"cq_{g}" in dens and dens[f"cq_{g}"] == 1.0 for g in range(1, 4))
+        assert all(f"lo_{g}" in dens for g in range(1, 11))
+        assert len(bridges) >= 63
+
+        batches.clear()
+        gm = runner.compute_cluster_graph_metrics(con, "cl_cap", scored_table="ed_cap", threshold_match_weight=0.0, hairball_node_cutoff=500)
+        seen_gm = {cid for cset, _ in batches for cid in cset}
+        assert len(seen_gm) == 5
+        assert {"hi_1", "hi_2", "hi_3"} <= seen_gm
+        assert "hb" not in seen_gm
+        hb_items = [c for c in gm.suspicious_clusters if c["cluster_id"] == "hb"]
+        assert len(hb_items) == 1
+        assert hb_items[0]["is_oversized_hairball"] is True
+        assert all(not c["is_oversized_hairball"] for c in gm.suspicious_clusters if c["cluster_id"] != "hb")
+
+        batches.clear()
+        monkeypatch.setattr(splink_cluster, "_GM_FETCH_CHUNK_SIZE", 2)
+        _bc, b_bridges, b_dens = splink_cluster.compute_splink_graph_metrics(con, "cl_batch", "ed_batch")
+        assert len(batches) == 3
+        assert all(ec <= 10 for _, ec in batches)
+        assert len(b_bridges) == 24
+        assert len(b_dens) == 6
+        assert [r[0] for r in con.execute("SHOW TABLES").fetchall() if str(r[0]).startswith(("_fused_gm_", "__splink__"))] == []
+    finally:
+        con.close()
