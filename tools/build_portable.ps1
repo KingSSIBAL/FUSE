@@ -196,7 +196,7 @@ if (Test-Path $CompilerPy) {
 
 if (-not $SkipCargo) {
     Push-Location "$ProjectRoot\apps\desktop"
-    try { & pnpm tauri build --no-bundle -- --locked; if ($LASTEXITCODE -ne 0) { throw "tauri build failed" } }
+    try { & pnpm exec -- tauri build --no-bundle -- --locked; if ($LASTEXITCODE -ne 0) { throw "tauri build failed" } }
     finally { Pop-Location }
 }
 $StagedExe = Join-Path $StageDir "FUSE.exe"
