@@ -795,6 +795,38 @@ describe('ClusterExplorer & AccuracyDashboard math and parity fixes (#18-UI, #20
     expect(scope).toContain('unit weights');
     expect(scope).toContain('unknown sampling scope');
   });
+
+  it('renders asymmetric ci_95 when f1_ci95 is null, holdout-stale-alert when holdout_stale is true, and response_rate with n_unsure', async () => {
+    setProject('proj_holdout_h1_h4', 2);
+    server.use(
+      http.get('*/api/v1/dashboard/kpis', () =>
+        HttpResponse.json({
+          ...buildDashboardMetricsResponse({
+            evaluation_source: 'holdout',
+            labels_count: 8,
+            f1: 0.8889,
+            precision: 0.8,
+            recall: 1.0,
+            f1_ci95: null,
+            ci_95: { lower: 0.3826, upper: 0.9139, half_width: 0.2657 },
+          }),
+          response_rate: 0.8,
+          n_unsure: 2,
+          holdout_stale: true,
+          holdout_stale_reason: 'Holdout sample is stale: blocking rules changed (holdout 11112222 vs model 99998888). Resample a fresh holdout set.',
+        }),
+      ),
+    );
+    const { container } = renderWithProviders(<AccuracyDashboard defaultEvalMode="holdout" />);
+    const ciEl = await screen.findByTestId('ht-f1-ci95');
+    expect(ciEl.textContent).toBe('[0.383, 0.914] (approx. 95% CI)');
+    const staleAlert = await screen.findByTestId('holdout-stale-alert');
+    expect(staleAlert).toBeInstanceOf(HTMLElement);
+    expect(staleAlert.textContent).toContain('blocking rules changed');
+    const respRate = await screen.findByTestId('holdout-response-rate');
+    expect(respRate.textContent).toBe('Response rate: 80.0% (2 unsure)');
+    expect(await axe(container)).toHaveNoViolations();
+  });
 });
 
 describe('ClusterExplorer >500 server pagination and min_density pagination', () => {

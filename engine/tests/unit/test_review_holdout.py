@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import itertools
+import math
+import random
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -19,7 +22,7 @@ from sqlalchemy import text
 
 import fused_engine.predict as pred_mod
 import fused_engine.training as tr_mod
-from fused_engine.api.routers.dashboard import compute_ht_f1_ci95
+from fused_engine.api.routers.dashboard import compute_ht_f1_ci95, compute_ht_f1_ci95_bounds, ht_linearized_f1_variance
 from fused_engine.errors import FuseProblemError
 from fused_engine.jobs.context import JobContext
 from fused_engine.jobs.manager import job_manager
@@ -384,6 +387,16 @@ async def test_sync_holdout_sample_gates_score_pair_waterfall_chart(client: Asyn
     assert r_locked.status_code == 409
     assert r_locked.json()["code"] == "HOLDOUT_BLIND_LOCKED"
 
+    # H4: premature completion without annotating sampled pairs is blocked with 409 HOLDOUT_INCOMPLETE
+    r_premature = await client.put(f"/api/v1/review/rounds/{ho_rid}/cursor", json={"current_index": 2, "status": "completed"})
+    assert r_premature.status_code == 409
+    assert r_premature.json()["code"] == "HOLDOUT_INCOMPLETE"
+
+    ho_ls_id = str(r_ho.json()["label_set_id"])
+    for uid_l, uid_r, score in (("1", "2", 1.0), ("3", "4", 0.0)):
+        r_lbl = await client.post("/api/v1/review/labels", json={"label_set_id": ho_ls_id, "round_id": ho_rid, "uid_l": uid_l, "src_l": "wf", "uid_r": uid_r, "src_r": "wf", "clerical_match_score": score, "queue_source": "holdout"})
+        assert r_lbl.status_code == 200
+
     r_cur = await client.put(f"/api/v1/review/rounds/{ho_rid}/cursor", json={"current_index": 2, "status": "completed"})
     assert r_cur.status_code == 200
     assert r_cur.json()["status"] == "completed"
@@ -632,3 +645,295 @@ def test_review_source_meta_validation_empty_generators_and_batch_strata(tmp_pat
         assert len(neg_mix) == 5
     finally:
         con.close()
+
+
+def test_h1_zero_hit_band0_guards_var_zero_and_folds_clopper_pearson_lower_bound() -> None:
+    """Verify H1: var_f1 <= 0 on incomplete strata returns None (not 0.0) and folds 95% Clopper-Pearson zero-hit FN bound into ci_95.lower."""
+    b0_tn = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True} for _ in range(250)]
+    b3_tp = [{"band_id": 3, "clerical_match_score": 1.0, "match_weight": 6.0, "found_by_blocking_rules": True} for _ in range(40)]
+    b3_fp = [{"band_id": 3, "clerical_match_score": 0.0, "match_weight": 5.0, "found_by_blocking_rules": True} for _ in range(10)]
+    rows_exhausted = b0_tn + b3_tp + b3_fp
+
+    # Exhausted Band 3 (FPC=0) + 0/250 hits in Band 0 (N0=100250): var_f1 == 0 with incomplete sampling -> f1_ci95 is None, ci_95 carries CP bound
+    sym, bounds = compute_ht_f1_ci95_bounds(rows_exhausted, [100_250.0, 0.0, 0.0, 50.0], 0.0)
+    assert sym is None
+    assert compute_ht_f1_ci95(rows_exhausted, [100_250.0, 0.0, 0.0, 50.0], 0.0) is None
+    assert bounds is not None
+    e_zero = 100_000.0 * (1.0 - math.pow(0.05, 1.0 / 250.0))
+    exp_lo = round(80.0 / (90.0 + e_zero), 4)
+    exp_hi = round(80.0 / 90.0, 4)
+    assert bounds[0] == pytest.approx(exp_lo, abs=1e-4)
+    assert bounds[1] == pytest.approx(exp_hi, abs=1e-4)
+
+    # Incomplete Band 3 (positive Wald var) + huge Band 0 zero-hit tail > Wald hw -> f1_ci95 nulled, ci_95 keeps asymmetric [cp_lower, f1 + wald_hw]
+    sym_rare, bounds_rare = compute_ht_f1_ci95_bounds(rows_exhausted, [100_250.0, 0.0, 0.0, 500.0], 0.0)
+    assert sym_rare is None
+    assert bounds_rare is not None
+    assert bounds_rare[0] < 0.8889 - 0.1
+    assert bounds_rare[1] > 0.8889
+
+    # Small Band 0 unsampled tail <= Wald hw -> preserves symmetric f1_ci95
+    sym_small, bounds_small = compute_ht_f1_ci95_bounds(rows_exhausted, [260.0, 0.0, 0.0, 500.0], 0.0)
+    assert sym_small is not None
+    assert sym_small > 0.0
+    assert bounds_small is not None
+    assert bounds_small[2] == pytest.approx(sym_small, abs=1e-4)
+
+
+def test_h3_dedupe_only_uids_with_splink_delimiter_do_not_break_band0_anti_join() -> None:
+    """Verify H3: dedupe_only UIDs containing '-__-' stay intact in Band-0 ANTI JOIN without double-counting."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE b_delim (match_key VARCHAR, join_key_l VARCHAR, join_key_r VARCHAR); "
+            "INSERT INTO b_delim VALUES "
+            "('0', 'dept-__-101', 'dept-__-102'), "
+            "('0', 'dept-__-201', 'dept-__-202'), "
+            "('0', 'dept-__-301', 'dept-__-302'); "
+            "CREATE TABLE s_delim (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO s_delim VALUES ('dept-__-101', 'dept-__-102', 5.0), ('dept-__-201', 'dept-__-202', -1.5);"
+        )
+        res = sample_holdout_bands(con, "b_delim", "s_delim", cutpoints=(-4.0, 0.0, 4.0), n_per_band=10, seed=42, default_source="people")
+        assert res["N_h"] == [1, 1, 0, 1]
+        assert sum(res["N_h"]) == 3
+        uids_seen = {(p["canon_src_l"], p["uid_l"], p["canon_src_r"], p["uid_r"]) for p in res["pairs"]}
+        assert uids_seen == {("people", "dept-__-101", "people", "dept-__-102"), ("people", "dept-__-201", "people", "dept-__-202"), ("people", "dept-__-301", "people", "dept-__-302")}
+    finally:
+        con.close()
+
+
+@pytest.mark.asyncio
+async def test_h2_x3_holdout_sample_rejects_reuse_on_source_row_count_drift_and_h4_guards(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify H2/X3 holdout-sample resamples when source_row_counts drift, and H4 blocks all-Unsure cursor completion & partial NULL-truth auto-label."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_h4 (unique_id VARCHAR, fn VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_h4 VALUES ('1','Alice','c1'),('2','Alice','c1'),('3','Bob',NULL),('4','Bob','c2');"
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('1','2',4.0,0.94),('3','4',1.0,0.66);"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "h4", "truth_col": "cluster"}], "link_mode": "dedupe_only", "comparisons": [_exact("fn")], "seed": 42})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="aaaa1111bbbb2222", applied=True, settings_json={"link_type": "dedupe_only", "comparisons": [_exact("fn")]}))
+        s.add(LabelSet(id="ls_stale_rc", name="StaleRC", kind="holdout"))
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_stale_rc",
+                label_set_id="ls_stale_rc",
+                model_in_version="v1",
+                status="completed",
+                record_ids_json=["h4:::1:::h4:::2"],
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "n_per_band": 2, "seed": 42, "blocking_hash": "aaaa1111bbbb2222", "source_row_counts": {"h4": 999}},
+            )
+        )
+        s.commit()
+
+    # X3: row count in DB is 4 != 999 -> must NOT reuse rr_stale_rc
+    r_ho = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 2, "seed": 42})
+    assert r_ho.status_code == 200
+    assert r_ho.json()["round_id"] != "rr_stale_rc"
+    rid = str(r_ho.json()["round_id"])
+    lsid = str(r_ho.json()["label_set_id"])
+
+    # H4: auto-label on holdout with NULL truth pair (3, 4) skips NULL truth and must NOT mark round completed
+    r_al = await client.post(f"/api/v1/review/rounds/{rid}/auto-label")
+    assert r_al.status_code == 200
+    assert r_al.json()["status"] == "in_progress"
+    assert r_al.json()["finished_at"] is None
+    assert r_al.json()["labeled_count"] == 1
+
+    # H4: completing with only 1 of 2 pairs annotated still returns 409 HOLDOUT_INCOMPLETE
+    r_inc = await client.put(f"/api/v1/review/rounds/{rid}/cursor", json={"current_index": 2, "status": "completed"})
+    assert r_inc.status_code == 409
+    assert r_inc.json()["code"] == "HOLDOUT_INCOMPLETE"
+
+    # H4: marking all pairs Unsure (0 decided) also returns 409 HOLDOUT_INCOMPLETE
+    for ul, ur in (("1", "2"), ("3", "4")):
+        r_u = await client.post("/api/v1/review/labels", json={"label_set_id": lsid, "round_id": rid, "uid_l": ul, "src_l": "h4", "uid_r": ur, "src_r": "h4", "clerical_match_score": None, "queue_source": "holdout"})
+        assert r_u.status_code == 200
+    r_all_u = await client.put(f"/api/v1/review/rounds/{rid}/cursor", json={"current_index": 2, "status": "completed"})
+    assert r_all_u.status_code == 409
+    assert r_all_u.json()["code"] == "HOLDOUT_INCOMPLETE"
+
+    # Deciding pair (1,2) while leaving (3,4) Unsure -> 2/2 annotated, 1 decided -> completes & reports response_rate=0.5, n_unsure=1
+    r_dec = await client.post("/api/v1/review/labels", json={"label_set_id": lsid, "round_id": rid, "uid_l": "1", "src_l": "h4", "uid_r": "2", "src_r": "h4", "clerical_match_score": 1.0, "queue_source": "holdout"})
+    assert r_dec.status_code == 200
+    r_ok = await client.put(f"/api/v1/review/rounds/{rid}/cursor", json={"current_index": 2, "status": "completed"})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["status"] == "completed"
+
+    r_kpi = await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout"})
+    assert r_kpi.status_code == 200
+    assert r_kpi.json()["response_rate"] == pytest.approx(0.5)
+    assert r_kpi.json()["n_unsure"] == 1
+
+
+def _textbook_woodruff_var(pops: dict[int, float], sample_units: dict[int, list[tuple[int, int]]], g_tp: float, g_err: float) -> float:
+    total = 0.0
+    for b, units in sample_units.items():
+        n_h, n_pop = len(units), pops[b]
+        if n_pop > n_h:
+            zs = [g_tp * a + g_err * m for a, m in units]
+            mean_z = sum(zs) / n_h
+            s2_z = sum((z - mean_z) ** 2 for z in zs) / (n_h - 1)
+            total += (n_pop * n_pop) * (1.0 - n_h / n_pop) * (s2_z / n_h)
+    return total
+
+
+def test_holdout_ht_linearized_variance_exact_enumeration() -> None:
+    """Phase 2 Oracle: Exact enumeration over all prod_h C(N_h, n_h) = 900 stratified samples checks ht_linearized_f1_variance to 1e-12."""
+    # Each unit is (a_i=is_TP, m_i=is_err) with a_i*m_i == 0
+    strata: dict[int, list[tuple[int, int]]] = {
+        0: [(0, 0), (0, 0), (0, 0), (0, 0), (0, 1), (0, 1)],  # N0=6, n0=2 -> 15
+        1: [(1, 0), (1, 0), (0, 1), (0, 1), (0, 0)],  # N1=5, n1=2 -> 10
+        2: [(1, 0), (1, 0), (1, 0), (0, 1)],  # N2=4, n2=2 -> 6
+    }
+    n_sizes = {0: 2, 1: 2, 2: 2}
+    pops = {b: float(len(u)) for b, u in strata.items()}
+    true_a = float(sum(a for u in strata.values() for a, _ in u))
+    true_m = float(sum(m for u in strata.values() for _, m in u))
+    true_d = 2.0 * true_a + true_m
+    g_tp_true, g_err_true = (2.0 * true_m) / (true_d * true_d), (-2.0 * true_a) / (true_d * true_d)
+
+    all_combos = list(itertools.product(*(itertools.combinations(strata[b], n_sizes[b]) for b in (0, 1, 2))))
+    assert len(all_combos) == 900
+    tp_hats: list[float] = []
+    err_hats: list[float] = []
+    z_hats: list[float] = []
+    v_hats_true_g: list[float] = []
+
+    for s0, s1, s2 in all_combos:
+        s_map = {0: list(s0), 1: list(s1), 2: list(s2)}
+        counts = {b: [len(u), sum(a for a, _ in u), sum(m for _, m in u)] for b, u in s_map.items()}
+        tp_hat = sum((pops[b] / c[0]) * c[1] for b, c in counts.items())
+        err_hat = sum((pops[b] / c[0]) * c[2] for b, c in counts.items())
+        tp_hats.append(tp_hat)
+        err_hats.append(err_hat)
+        z_hats.append(g_tp_true * tp_hat + g_err_true * err_hat)
+        v_hats_true_g.append(ht_linearized_f1_variance(pops, counts, true_a, true_m, true_d))
+
+        denom = 2.0 * tp_hat + err_hat
+        if denom > 0.0:
+            g_tp_s, g_err_s = (2.0 * err_hat) / (denom * denom), (-2.0 * tp_hat) / (denom * denom)
+            actual_v = ht_linearized_f1_variance(pops, counts, tp_hat, err_hat, denom)
+            ref_v = _textbook_woodruff_var(pops, s_map, g_tp_s, g_err_s)
+            assert math.isclose(actual_v, ref_v, rel_tol=1e-12, abs_tol=1e-12)
+
+    assert math.isclose(sum(tp_hats) / len(tp_hats), true_a, rel_tol=1e-12, abs_tol=1e-12)
+    assert math.isclose(sum(err_hats) / len(err_hats), true_m, rel_tol=1e-12, abs_tol=1e-12)
+    mean_z = sum(z_hats) / len(z_hats)
+    exact_var_z = sum((z - mean_z) ** 2 for z in z_hats) / len(z_hats)
+    mean_v_hat = sum(v_hats_true_g) / len(v_hats_true_g)
+    assert math.isclose(mean_v_hat, exact_var_z, rel_tol=1e-12, abs_tol=1e-12)
+
+
+def _mc_ht_totals(rows: list[dict[str, Any]], pops: list[float], threshold_w: float) -> tuple[float, float]:
+    by_b: dict[int, list[int]] = {}
+    for r in rows:
+        cell = by_b.setdefault(int(r["band_id"]), [0, 0, 0])
+        cell[0] += 1
+        y_pos = float(r["clerical_match_score"]) >= 0.5
+        p_pos = float(r["match_weight"]) >= threshold_w
+        if y_pos and p_pos:
+            cell[1] += 1
+        elif y_pos != p_pos:
+            cell[2] += 1
+    tp_hat = sum((pops[b] / c[0]) * c[1] for b, c in by_b.items())
+    err_hat = sum((pops[b] / c[0]) * c[2] for b, c in by_b.items())
+    return tp_hat, err_hat
+
+
+def _mc_dense_and_cross_model_check(n_seeds: int) -> None:
+    # 4-band finite population: v1 scores define strata; v2 shifts weights across cutpoints
+    spec = [(0, 800, 100, 24, -6.0, -2.0), (1, 400, 80, 40, -2.0, 1.5), (2, 300, 80, 210, 1.5, -1.0), (3, 300, 80, 285, 6.0, 5.0)]
+    pops = [float(s[1]) for s in spec]
+    pop_by_band: dict[int, list[tuple[float, float, float]]] = {}
+    for b, n_pop, _, n_pos, w1, w2 in spec:
+        pop_by_band[b] = [(1.0 if i < n_pos else 0.0, w1, w2) for i in range(n_pop)]
+    true_tp1 = sum(1 for units in pop_by_band.values() for y, w1, _ in units if y >= 0.5 and w1 >= 0.0)
+    true_err1 = sum(1 for units in pop_by_band.values() for y, w1, _ in units if (y >= 0.5) != (w1 >= 0.0))
+    true_f1 = (2.0 * true_tp1) / (2.0 * true_tp1 + true_err1)
+    true_tp2 = sum(1 for units in pop_by_band.values() for y, _, w2 in units if y >= 0.5 and w2 >= 0.0)
+    true_err2 = sum(1 for units in pop_by_band.values() for y, _, w2 in units if (y >= 0.5) != (w2 >= 0.0))
+
+    tp1_est, err1_est, tp2_est, err2_est = list[float](), list[float](), list[float](), list[float]()
+    covered = 0
+    for sd in range(1, n_seeds + 1):
+        rng = random.Random(sd)
+        rows_v1: list[dict[str, Any]] = []
+        rows_v2: list[dict[str, Any]] = []
+        for b, _, n_s, _, _, _ in spec:
+            for y, w1, w2 in rng.sample(pop_by_band[b], n_s):
+                rows_v1.append({"band_id": b, "clerical_match_score": y, "match_weight": w1, "found_by_blocking_rules": True})
+                rows_v2.append({"band_id": b, "clerical_match_score": y, "match_weight": w2, "found_by_blocking_rules": True})
+        t1, e1 = _mc_ht_totals(rows_v1, pops, 0.0)
+        t2, e2 = _mc_ht_totals(rows_v2, pops, 0.0)
+        tp1_est.append(t1)
+        err1_est.append(e1)
+        tp2_est.append(t2)
+        err2_est.append(e2)
+        _, bnd = compute_ht_f1_ci95_bounds(rows_v1, pops, 0.0)
+        if bnd is not None and bnd[0] <= true_f1 <= bnd[1]:
+            covered += 1
+
+    for est, truth in ((tp1_est, float(true_tp1)), (err1_est, float(true_err1)), (tp2_est, float(true_tp2)), (err2_est, float(true_err2))):
+        mean_v = sum(est) / n_seeds
+        se = math.sqrt(sum((x - mean_v) ** 2 for x in est) / (n_seeds - 1) / n_seeds)
+        assert abs(mean_v - truth) <= 3.0 * se
+    assert covered / n_seeds >= 0.89
+
+
+def _mc_rare_event_and_hash_inclusion_check(n_seeds: int) -> None:
+    # Rare-event Band-0 regime: N0=5000 with 5 hidden FNs (n0=100 -> ~90% zero-hit draws); Band 3 exhausted (45 TP, 5 FP)
+    b0_pop = [(1.0 if i < 5 else 0.0, -6.0) for i in range(5000)]
+    b3_pop = [(1.0 if i < 45 else 0.0, 6.0) for i in range(50)]
+    true_f1_rare = 90.0 / 100.0
+    rare_covered = 0
+    zero_hit_draws = 0
+    for sd in range(1, n_seeds + 1):
+        rng = random.Random(1000 + sd)
+        sample_b0 = rng.sample(b0_pop, 100)
+        if all(y == 0.0 for y, _ in sample_b0):
+            zero_hit_draws += 1
+        rows = [{"band_id": 0, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for y, w in sample_b0] + [
+            {"band_id": 3, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for y, w in b3_pop
+        ]
+        sym, bnd = compute_ht_f1_ci95_bounds(rows, [5000.0, 0.0, 0.0, 50.0], 0.0)
+        assert bnd is not None
+        if all(y == 0.0 for y, _ in sample_b0):
+            assert sym is None
+        if bnd[0] <= true_f1_rare <= bnd[1]:
+            rare_covered += 1
+    assert zero_hit_draws > n_seeds * 0.75
+    assert rare_covered / n_seeds >= 0.90
+
+    # Empirical hash inclusion rates via DuckDB sample_holdout_bands
+    con = duckdb.connect(":memory:")
+    try:
+        b_rows = [(str(i), str(i + 100)) for i in range(1, 51)]
+        s_rows = [(str(i), str(i + 100), -2.0 if i <= 20 else (2.0 if i <= 35 else 6.0)) for i in range(1, 36)]
+        con.register("mc_blk", pa.table({"join_key_l": [r[0] for r in b_rows], "join_key_r": [r[1] for r in b_rows]}))
+        con.register("mc_scr", pa.table({"unique_id_l": [r[0] for r in s_rows], "unique_id_r": [r[1] for r in s_rows], "match_weight": [r[2] for r in s_rows]}))
+        hits: dict[str, int] = {}
+        band_of: dict[str, int] = {}
+        nh_ref = [15, 20, 15, 0]
+        for sd in range(1, n_seeds + 1):
+            res = sample_holdout_bands(con, "mc_blk", "mc_scr", cutpoints=(-4.0, 0.0, 4.0), n_per_band=5, seed=sd)
+            nh_ref = list(res["N_h"])
+            for pid, b in res["pair_band"].items():
+                hits[pid] = hits.get(pid, 0) + 1
+                band_of[pid] = int(b)
+        assert len(hits) == 50
+        for pid, cnt in hits.items():
+            p_exp = 5.0 / nh_ref[band_of[pid]]
+            se = math.sqrt(p_exp * (1.0 - p_exp) / n_seeds)
+            assert abs((cnt / n_seeds) - p_exp) <= 4.0 * se
+    finally:
+        con.close()
+
+
+def test_holdout_ht_monte_carlo_coverage_inclusion_and_cross_model_invariance() -> None:
+    """Phase 2 Oracle: R=200-seed Monte Carlo verifies HT unbiasedness, dense + rare-event coverage, hash inclusion rates, and v1->v2 fixed-stratum invariance."""
+    _mc_dense_and_cross_model_check(200)
+    _mc_rare_event_and_hash_inclusion_check(200)

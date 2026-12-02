@@ -74,6 +74,10 @@ class DashboardKpisResponse(DashboardMetricsResponse):
     optimal_threshold_weight: float | None = None
     optimal_threshold_probability: float | None = Field(default=None, ge=0.0, le=1.0)
     round_history: list[ReviewRoundHistoryItem] = Field(default_factory=list)
+    response_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    n_unsure: int = Field(default=0, ge=0)
+    holdout_stale: bool = False
+    holdout_stale_reason: str | None = None
 
 
 class ClusterDensitySummary(FuseBaseModel):
@@ -160,6 +164,10 @@ class HoldoutMetricsSummary(FuseBaseModel):
     ci_95: ConfidenceInterval95 | None = None
     cutpoints: list[float] = Field(default_factory=list)
     band_populations: list[int] = Field(default_factory=list)
+    response_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    n_unsure: int = Field(default=0, ge=0)
+    holdout_stale: bool = False
+    holdout_stale_reason: str | None = None
 
 
 class EvaluationLineageSummary(FuseBaseModel):

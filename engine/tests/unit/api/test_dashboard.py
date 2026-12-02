@@ -804,3 +804,86 @@ async def test_cluster_metrics_cache_hit_persist_and_invalidation(client: AsyncC
     assert r_v2.status_code == 200
     assert r_v2.json()["total_clusters"] == 4
     assert r_v2.json()["singletons"] == 4
+
+
+@pytest.mark.asyncio
+async def test_dashboard_holdout_staleness_blocking_hash_and_source_row_counts_with_h1_ci(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify H2+X3 skip stale holdout in auto mode, flag holdout_stale in explicit holdout/report, and surface H1 asymmetric ci_95."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_st (unique_id VARCHAR, name VARCHAR); INSERT INTO src_st VALUES ('1', 'Ada'), ('2', 'Ada'), ('3', 'Bob'), ('4', 'Bob'), ('5', 'Cara'), ('6', 'Dan')")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "st", "unique_id_col": "unique_id"}], "link_mode": "dedupe_only"})
+    comp = {
+        "output_column_name": "name",
+        "comparison_levels": [
+            {"sql_condition": '"name_l" IS NULL OR "name_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"name_l" = "name_r"', "m_probability": 0.95, "u_probability": 0.02},
+            {"sql_condition": "ELSE", "m_probability": 0.05, "u_probability": 0.98},
+        ],
+    }
+    st_settings = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.1, "comparisons": [comp]}
+    pb = {"st:::1:::st:::2": 3, "st:::3:::st:::4": 3, "st:::5:::st:::6": 0, "st:::1:::st:::5": 0}
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version="v1", kind="em", blocking_hash="aaaa1111bbbb2222", threshold_weight=0.0, applied=True, settings_json=st_settings))
+        sess.add(ModelVersion(version="v2", kind="em", blocking_hash="cccc3333dddd4444", threshold_weight=0.0, applied=False, settings_json=st_settings))
+        sess.add(LabelSet(id="ls_st", name="HoldoutStale", kind="holdout"))
+        sess.flush()
+        sess.add(
+            ReviewRound(
+                id="rr_st",
+                label_set_id="ls_st",
+                model_in_version="v1",
+                status="completed",
+                record_ids_json=list(pb.keys()),
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [10_000, 0, 0, 2], "pair_band": pb, "blocking_hash": "aaaa1111bbbb2222", "source_row_counts": {"st": 6}},
+            )
+        )
+        sess.flush()
+        sess.add_all(
+            [
+                Label(label_set_id="ls_st", round_id="rr_st", uid_l="1", src_l="st", uid_r="2", src_r="st", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_st", round_id="rr_st", uid_l="3", src_l="st", uid_r="4", src_r="st", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_st", round_id="rr_st", uid_l="5", src_l="st", uid_r="6", src_r="st", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_st", round_id="rr_st", uid_l="1", src_l="st", uid_r="5", src_r="st", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+            ]
+        )
+        sess.commit()
+
+    # Fresh model v1: auto selects holdout, holdout_stale=False, H1 returns f1_ci95=None with asymmetric ci_95
+    r_fresh = await client.get("/api/v1/dashboard/kpis", params={"model_version": "v1"})
+    assert r_fresh.status_code == 200
+    bf = r_fresh.json()
+    assert bf["evaluation_source"] == "holdout"
+    assert bf["holdout_stale"] is False
+    assert bf["holdout_stale_reason"] is None
+    assert bf["response_rate"] == pytest.approx(1.0)
+    assert bf["n_unsure"] == 0
+    assert bf["f1_ci95"] is None
+    assert bf["ci_95"] is not None
+    assert bf["ci_95"]["lower"] < bf["f1"]
+
+    # H2: model v2 has different blocking_hash -> auto skips stale holdout; explicit holdout flags holdout_stale=True
+    r_auto_v2 = await client.get("/api/v1/dashboard/kpis", params={"model_version": "v2"})
+    assert r_auto_v2.status_code == 200
+    assert r_auto_v2.json()["evaluation_source"] != "holdout"
+
+    r_exp_v2 = await client.get("/api/v1/dashboard/kpis", params={"model_version": "v2", "evaluation_mode": "holdout"})
+    assert r_exp_v2.status_code == 200
+    b2 = r_exp_v2.json()
+    assert b2["evaluation_source"] == "holdout"
+    assert b2["holdout_stale"] is True
+    assert "blocking rules changed" in str(b2["holdout_stale_reason"])
+
+    # X3: mutating source row count invalidates holdout even for v1 (matching blocking_hash)
+    con.execute("INSERT INTO src_st VALUES ('7', 'Eve')")
+    temp_project_store.set_table_count("src_st", 7)
+    r_auto_rc = await client.get("/api/v1/dashboard/kpis", params={"model_version": "v1"})
+    assert r_auto_rc.status_code == 200
+    assert r_auto_rc.json()["evaluation_source"] != "holdout"
+
+    r_rep_rc = await client.get("/api/v1/dashboard/report", params={"model_version": "v1", "evaluation_mode": "holdout"})
+    assert r_rep_rc.status_code == 200
+    rep = r_rep_rc.json()
+    assert rep["kpis"]["holdout_stale"] is True
+    assert "row counts changed" in str(rep["kpis"]["holdout_stale_reason"])
+    assert rep["holdout_metrics"]["holdout_stale"] is True
+    assert rep["holdout_metrics"]["ci_95"] is not None
