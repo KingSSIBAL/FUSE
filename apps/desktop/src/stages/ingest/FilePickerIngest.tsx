@@ -77,8 +77,8 @@ export function FilePickerIngest(): React.JSX.Element {
       }
       sourcesRef.current = merged; setSources(merged);
       const active = (selectedSourceRef.current && merged.find((s) => s.name === selectedSourceRef.current)) || merged[0];
-      setUniqueIdCol(active?.uniqueIdCol || 'id'); setTruthCol(active?.truthCol || '');
-      dirtyRef.current = { uid: false, truth: false };
+      if (!dirtyRef.current.uid) setUniqueIdCol(active?.uniqueIdCol || 'id');
+      if (!dirtyRef.current.truth) setTruthCol(active?.truthCol || '');
       useUIStore.getState().updateProjectMetadata({ hasSources: merged.length > 0, totalRows: merged.reduce((acc, s) => acc + (s.rowCount ?? 0), 0) });
     } catch { /* ignore */ }
   }, [client]);
@@ -130,6 +130,8 @@ export function FilePickerIngest(): React.JSX.Element {
       } else if (useUIStore.getState().isStageUnlocked('review')) {
         useUIStore.getState().setStageStatus('review', 'stale', 'Ground-truth column updated');
       }
+      if (sendUid) dirtyRef.current.uid = false;
+      if (sendTruth) dirtyRef.current.truth = false;
       await loadSources();
     } catch (err: unknown) { if (!isStale()) showToast.problem('Failed to update designations', err); }
   }, [client, selectedSource, uniqueIdCol, truthCol, loadSources]);
