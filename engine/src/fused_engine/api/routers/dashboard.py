@@ -408,7 +408,11 @@ def _cast_uid(expr: str, col_type: str) -> str:
     return f"TRY_CAST({expr} AS {col_type})" if col_type in _INT_TYPES else expr
 
 
-def _build_scored_labels_join_sql(con: Any, scored_src: str, q_tbl: str, preferred_uid: str | None, *, include_band: bool = False, include_ids: bool = False, cutpoints: Sequence[float] = ()) -> str:
+def _holdout_band_col_sql(mw_expr: str, cutpoints: Sequence[float], strict_bands: bool) -> str:
+    return "l.band_id" if strict_bands else f"CASE WHEN l.band_id >= 0 THEN l.band_id ELSE {cutpoint_band_case_sql(mw_expr, cutpoints)} END"
+
+
+def _build_scored_labels_join_sql(con: Any, scored_src: str, q_tbl: str, preferred_uid: str | None, *, include_band: bool = False, include_ids: bool = False, cutpoints: Sequence[float] = (), strict_bands: bool = False) -> str:
     is_tbl = not scored_src.lstrip().lower().startswith("read_parquet")
     desc_q = f"DESCRIBE {escape_identifier(scored_src.strip(chr(34)))}" if is_tbl else f"DESCRIBE FROM {scored_src}"
     desc_rows = con.execute(desc_q).fetchall()
@@ -438,11 +442,11 @@ def _build_scored_labels_join_sql(con: Any, scored_src: str, q_tbl: str, preferr
             f"COALESCE(BOOL_OR(m.match_weight IS NOT NULL), FALSE) AS found_by_blocking_rules, {mw_expr} AS match_weight "
             f"FROM {q_tbl} l LEFT JOIN matched m ON l._lbl_id = m._lbl_id GROUP BY l._lbl_id, l.clerical_match_score{grp_ids}"
         )
-    cp_case = cutpoint_band_case_sql(mw_expr, cutpoints)
+    band_col = _holdout_band_col_sql(mw_expr, cutpoints, strict_bands)
     return (
         f"{cte}SELECT l.uid_l, l.uid_r, l.src_l, l.src_r, CAST(l.clerical_match_score AS DOUBLE) AS clerical_match_score, "
         f"COALESCE(BOOL_OR(m.match_weight IS NOT NULL), FALSE) AS found_by_blocking_rules, {mw_expr} AS match_weight, "
-        f"CASE WHEN l.band_id >= 0 THEN l.band_id ELSE {cp_case} END AS band_id "
+        f"{band_col} AS band_id "
         f"FROM {q_tbl} l LEFT JOIN matched m ON l._lbl_id = m._lbl_id "
         f"GROUP BY l._lbl_id, l.uid_l, l.uid_r, l.src_l, l.src_r, l.clerical_match_score, l.band_id"
     )
@@ -951,15 +955,33 @@ def _eval_from_scored_holdout_rows(
     return recs, metrics, err_pairs, err_total
 
 
+def _is_holdout_band_error(exc: ValueError) -> bool:
+    msg = str(exc)
+    return "HOLDOUT_INVALID_BANDS" in msg or ("holdout" in msg.lower() and ("band_id" in msg or "non-positive population" in msg))
+
+
+def _rethrow_if_holdout_band_error(exc: Exception) -> None:
+    if isinstance(exc, ValueError) and _is_holdout_band_error(exc):
+        raise exc
+
+
+def _resolve_scored_holdout_bands(holdout_ctx: HoldoutEvalContext, single_src: str | None) -> tuple[list[int], bool]:
+    bands = [_lookup_holdout_band(holdout_ctx.pair_band_ci, r[3], r[0], r[4], r[1], single_src) for r in holdout_ctx.rows]
+    strict_bands = bool(holdout_ctx.band_populations) or any(b >= 0 for b in bands)
+    if strict_bands and any(b < 0 for b in bands):
+        raise ValueError("HOLDOUT_INVALID_BANDS: Holdout labels contain missing or negative band_id while band metadata is present; refusing to re-bin by current match_weight.")
+    return bands, strict_bands
+
+
 def _evaluate_holdout_via_scored(
     con: Any, store: ProjectStore, mv: ModelVersion | None, cfg: Mapping[str, Any], holdout_ctx: HoldoutEvalContext, single_src: str | None, threshold_w: float, include_errors: bool
 ) -> tuple[list[dict[str, Any]], dict[str, float], list[BenchmarkErrorPair], int]:
+    bands, strict_bands = _resolve_scored_holdout_bands(holdout_ctx, single_src)
     mv_ver = mv.version if mv is not None else None
     scored_src = find_scored_source(store, mv_ver, fallback_any=mv_ver is None, include_pool=True)
     if scored_src is None:
         return [], extract_truth_space_metrics_at_threshold([], threshold_weight=threshold_w), [], 0
     tbl_alias = f"_fuse_ho_fb_{uuid.uuid4().hex[:8]}"
-    bands = [_lookup_holdout_band(holdout_ctx.pair_band_ci, r[3], r[0], r[4], r[1], single_src) for r in holdout_ctx.rows]
     con.register(
         tbl_alias,
         pa.table(
@@ -975,7 +997,7 @@ def _evaluate_holdout_via_scored(
         ),
     )
     try:
-        base_sql = _build_scored_labels_join_sql(con, scored_src, escape_identifier(tbl_alias), preferred_uid_from_cfg(cfg), include_band=True, cutpoints=holdout_ctx.cutpoints)
+        base_sql = _build_scored_labels_join_sql(con, scored_src, escape_identifier(tbl_alias), preferred_uid_from_cfg(cfg), include_band=True, cutpoints=holdout_ctx.cutpoints, strict_bands=strict_bands)
         scored_rows = con.sql(base_sql).to_arrow_table().to_pylist()
     finally:
         with contextlib.suppress(Exception):
@@ -995,6 +1017,7 @@ def _holdout_cache_key(store: ProjectStore, mv: ModelVersion | None, clean_setti
         settings_sig,
         holdout_ctx.round_id or holdout_ctx.label_set_id,
         tuple(holdout_ctx.cutpoints),
+        bool(holdout_ctx.band_populations),
         tuple(holdout_ctx.rows),
         tuple(sorted(holdout_ctx.pair_band_ci.items())),
     )
@@ -1017,7 +1040,7 @@ def compute_holdout_evaluation(
             return _eval_from_scored_holdout_rows(con, cached_rows, holdout_ctx.band_populations, threshold_w, include_errors)
         try:
             with _holdout_linker_and_labels(con, store, clean_settings, cfg, input_tables, holdout_ctx, single_src) as (linker, lbl_tbl):
-                scored_rows = score_holdout_labels_with_linker(linker, lbl_tbl, cutpoints=holdout_ctx.cutpoints)
+                scored_rows = score_holdout_labels_with_linker(linker, lbl_tbl, cutpoints=holdout_ctx.cutpoints, require_bands=bool(holdout_ctx.band_populations))
             with _HOLDOUT_CACHE_LOCK:
                 if len(_HOLDOUT_SCORED_CACHE) >= 16:
                     _HOLDOUT_SCORED_CACHE.pop(next(iter(_HOLDOUT_SCORED_CACHE)))
@@ -1025,7 +1048,8 @@ def compute_holdout_evaluation(
             return _eval_from_scored_holdout_rows(con, scored_rows, holdout_ctx.band_populations, threshold_w, include_errors)
         except (KeyboardInterrupt, SystemExit, duckdb.InterruptException):
             raise
-        except Exception:
+        except Exception as e:
+            _rethrow_if_holdout_band_error(e)
             logger.warning("Unfloored Linker holdout evaluation failed; falling back to scored pairs.", exc_info=True)
     return _evaluate_holdout_via_scored(con, store, mv, cfg, holdout_ctx, single_src, threshold_w, include_errors)
 
@@ -1300,6 +1324,10 @@ def _raise_known_truth_error(exc: ValueError) -> None:
         raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "TRUTH_CLUSTER_EXPLOSION", msg, "Sanitize placeholder values or choose a higher-cardinality ground-truth entity column.") from exc
     if "BCUBED_INVALID_UIDS" in msg:
         raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "BCUBED_INVALID_UIDS", msg, "Ensure unique_id values are non-null and unique across clustered and ground-truth tables.") from exc
+    if _is_holdout_band_error(exc):
+        raise prob(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "HOLDOUT_INVALID_BANDS", msg, "Re-sample the stratified holdout round so every decided pair carries its original sampling stratum (band_id) and positive stratum population (N_h)."
+        ) from exc
 
 
 def _query_kpis_duckdb(
@@ -1431,6 +1459,15 @@ def _curves_from_truth_space_records(recs: Sequence[Mapping[str, Any]]) -> Dashb
     return DashboardCurvesResponse(precision_recall=pr_pts, roc=roc_pts, threshold_selection=thr_pts)
 
 
+def _run_holdout_eval_or_422(con: Any, store: ProjectStore, mv: ModelVersion | None, cfg: Mapping[str, Any], holdout_ctx: HoldoutEvalContext, threshold_w: float) -> list[dict[str, Any]]:
+    try:
+        recs, _, _, _ = compute_holdout_evaluation(con, store, mv, cfg, holdout_ctx, threshold_w=threshold_w)
+        return recs
+    except ValueError as e:
+        _raise_known_truth_error(e)
+        raise
+
+
 def _holdout_curves(store: ProjectStore, mv: ModelVersion | None, holdout_ctx: HoldoutEvalContext | None, mode: str) -> DashboardCurvesResponse | None:
     if holdout_ctx is None or not holdout_ctx.rows:
         return DashboardCurvesResponse() if mode == "holdout" else None
@@ -1439,7 +1476,7 @@ def _holdout_curves(store: ProjectStore, mv: ModelVersion | None, holdout_ctx: H
         if mode != "holdout" and resolve_truth_table_and_col(con, store, cfg=cfg) is not None:
             return None
         tw = float(mv.threshold_weight) if mv and mv.threshold_weight is not None else 0.0
-        recs, _, _, _ = compute_holdout_evaluation(con, store, mv, cfg, holdout_ctx, threshold_w=tw)
+        recs = _run_holdout_eval_or_422(con, store, mv, cfg, holdout_ctx, tw)
         return _curves_from_truth_space_records(recs)
 
 
@@ -1777,8 +1814,7 @@ def get_dashboard_errors(
         except (FuseProblemError, HTTPException):
             raise
         except ValueError as e:
-            if "TRUTH_CLUSTER_EXPLOSION" in str(e):
-                raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "TRUTH_CLUSTER_EXPLOSION", str(e), "Sanitize placeholder values or choose a higher-cardinality ground-truth entity column.") from e
+            _raise_known_truth_error(e)
             logger.debug("Failed computing ground-truth error pairs: %s", e)
         except Exception as e:
             logger.debug("Failed computing ground-truth error pairs: %s", e)

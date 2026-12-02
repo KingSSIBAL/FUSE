@@ -24,13 +24,6 @@ export { WaterfallChartViewer };
 
 type EvalDatasetMode = 'auto' | 'holdout' | 'training';
 
-type HoldoutExtendedKpisResponse = DashboardKpisResponse & {
-  response_rate?: number | null | undefined;
-  n_unsure?: number | undefined;
-  holdout_stale?: boolean | undefined;
-  holdout_stale_reason?: string | null | undefined;
-};
-
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 const fmt = (ok: boolean, v: number | undefined): string => (ok ? formatProb(v) : '—');
 const normModelKey = (v: unknown): string => (typeof v === 'string' || typeof v === 'number' ? String(v).trim().replace(/^v?0*/i, '') || '0' : '');
@@ -230,7 +223,6 @@ function useAccuracyKPIs(client: ApiClient | null, evalMode: EvalDatasetMode) {
   });
   const metrics = useMemo(() => {
     if (!res) return null;
-    const extRes = res as HoldoutExtendedKpisResponse;
     const dist = res.clusters_distribution && typeof res.clusters_distribution === 'object' ? (res.clusters_distribution as Record<string, unknown>) : {};
     return {
       pairwisePrecision: num(res.precision), pairwiseRecall: num(res.recall), pairwiseF1: num(res.f1), pairwiseF05: num(res.f0_5), pairwiseF2: num(res.f2),
@@ -238,10 +230,10 @@ function useAccuracyKPIs(client: ApiClient | null, evalMode: EvalDatasetMode) {
       ci95: res.ci_95 && typeof res.ci_95.lower === 'number' && typeof res.ci_95.upper === 'number' ? { lower: res.ci_95.lower, upper: res.ci_95.upper } : null,
       evaluationSource: typeof res.evaluation_source === 'string' ? res.evaluation_source : null,
       effectiveSampleSize: typeof res.effective_sample_size === 'number' && Number.isFinite(res.effective_sample_size) ? res.effective_sample_size : null,
-      responseRate: typeof extRes.response_rate === 'number' && Number.isFinite(extRes.response_rate) ? extRes.response_rate : null,
-      nUnsure: typeof extRes.n_unsure === 'number' && Number.isFinite(extRes.n_unsure) ? extRes.n_unsure : 0,
-      holdoutStale: Boolean(extRes.holdout_stale),
-      holdoutStaleReason: typeof extRes.holdout_stale_reason === 'string' && extRes.holdout_stale_reason.trim() ? extRes.holdout_stale_reason : null,
+      responseRate: typeof res.response_rate === 'number' && Number.isFinite(res.response_rate) ? res.response_rate : null,
+      nUnsure: typeof res.n_unsure === 'number' && Number.isFinite(res.n_unsure) ? res.n_unsure : 0,
+      holdoutStale: Boolean(res.holdout_stale),
+      holdoutStaleReason: typeof res.holdout_stale_reason === 'string' && res.holdout_stale_reason.trim() ? res.holdout_stale_reason : null,
       hasHoldoutRound: Array.isArray(res.round_history) && res.round_history.some((r) => Boolean(r?.is_holdout) && r?.status !== 'aborted' && (r?.labeled_count == null || r.labeled_count > 0)),
       mcc: num(res.mcc), prAuc: num(res.pr_auc), b3Precision: num(res.b3_precision), b3Recall: num(res.b3_recall), b3F1: num(res.b3_f1),
       totalClusters: num(res.clusters_count), totalSingletons: num(dist['1']), labelsCount: num(res.labels_count),

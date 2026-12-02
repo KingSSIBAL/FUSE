@@ -360,8 +360,8 @@ def test_dashboard_curves_from_clerical_labels_and_error_srcs(temp_project_store
                 label_set_id="ls_ho_src",
                 model_in_version="v1",
                 status="completed",
-                record_ids_json=["alpha:::1:::beta:::1", "alpha:::2:::beta:::2"],
-                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [0, 1, 0, 1], "pair_band": {"alpha:::1:::beta:::1": 3, "alpha:::2:::beta:::2": 1}},
+                record_ids_json=["alpha:::1:::beta:::1", "default:::2:::default:::2"],
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [0, 1, 0, 1], "pair_band": {"alpha:::1:::beta:::1": 3, "default:::2:::default:::2": 1}},
             )
         )
         sess.flush()
@@ -954,3 +954,96 @@ async def test_dashboard_report_auto_prefers_older_fresh_holdout_over_newer_stal
     assert rep["holdout_metrics"]["round_id"] == "rr_ag_fresh"
     assert rep["holdout_metrics"]["holdout_stale"] is False
     assert rep["total_errors"] == 1
+
+
+def _seed_h5_holdout_project(store: ProjectStore, *, settings_json: dict[str, Any], n_h: list[int], pair_band: dict[str, int], tag: str) -> str:
+    con = store.get_duckdb_connection()
+    con.execute(
+        f"CREATE OR REPLACE TABLE src_{tag} (unique_id VARCHAR, name VARCHAR); "
+        f"INSERT INTO src_{tag} VALUES ('1', 'Ada'), ('2', 'Ada'), ('3', 'Bob'), ('4', 'Cara'); "
+        f"CREATE OR REPLACE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        f"INSERT INTO scored_pairs VALUES ('{tag}', '1', '{tag}', '2', 5.0, 0.96), ('{tag}', '3', '{tag}', '4', -5.0, 0.03);"
+    )
+    store.write_config({**store.read_config(), "sources": [{"name": tag, "unique_id_col": "unique_id"}], "link_mode": "dedupe_only"})
+    rid = f"rr_h5_{tag}"
+    lsid = f"ls_h5_{tag}"
+    with store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version=f"v_{tag}", kind="em", blocking_hash="h555111122223333", threshold_weight=0.0, applied=True, settings_json=settings_json))
+        sess.add(LabelSet(id=lsid, name=f"HO_{tag}", kind="holdout"))
+        sess.flush()
+        sess.add(
+            ReviewRound(
+                id=rid,
+                label_set_id=lsid,
+                model_in_version=f"v_{tag}",
+                status="completed",
+                record_ids_json=[f"{tag}:::1:::{tag}:::2", f"{tag}:::3:::{tag}:::4"],
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": n_h, "pair_band": pair_band, "blocking_hash": "h555111122223333", "source_row_counts": {tag: 4}},
+            )
+        )
+        sess.flush()
+        sess.add_all(
+            [
+                Label(label_set_id=lsid, round_id=rid, uid_l="1", src_l=tag, uid_r="2", src_r=tag, clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id=lsid, round_id=rid, uid_l="3", src_l=tag, uid_r="4", src_r=tag, clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+            ]
+        )
+        sess.commit()
+    return rid
+
+
+_H5_LINKER_SETTINGS: dict[str, Any] = {
+    "link_type": "dedupe_only",
+    "unique_id_column_name": "unique_id",
+    "probability_two_random_records_match": 0.1,
+    "comparisons": [
+        {
+            "output_column_name": "name",
+            "comparison_levels": [
+                {"sql_condition": '"name_l" IS NULL OR "name_r" IS NULL', "is_null_level": True},
+                {"sql_condition": '"name_l" = "name_r"', "m_probability": 0.95, "u_probability": 0.02},
+                {"sql_condition": "ELSE", "m_probability": 0.05, "u_probability": 0.98},
+            ],
+        }
+    ],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case_tag", "settings_json", "n_h", "pair_band"),
+    [
+        ("lnk_partial", _H5_LINKER_SETTINGS, [10, 0, 0, 10], {"lnk_partial:::1:::lnk_partial:::2": 3}),
+        ("lnk_empty", _H5_LINKER_SETTINGS, [10, 0, 0, 10], {}),
+        ("fb_partial", {}, [10, 0, 0, 10], {"fb_partial:::1:::fb_partial:::2": 3}),
+        ("fb_empty", {}, [10, 0, 0, 10], {}),
+        ("lnk_zero_nh", _H5_LINKER_SETTINGS, [10, 0, 0, 0], {"lnk_zero_nh:::1:::lnk_zero_nh:::2": 3, "lnk_zero_nh:::3:::lnk_zero_nh:::4": 0}),
+        ("fb_zero_nh", {}, [10, 0, 0, 0], {"fb_zero_nh:::1:::fb_zero_nh:::2": 3, "fb_zero_nh:::3:::fb_zero_nh:::4": 0}),
+    ],
+)
+async def test_dashboard_h5_invalid_holdout_bands_returns_422_across_all_endpoints(client: AsyncClient, temp_project_store: ProjectStore, case_tag: str, settings_json: dict[str, Any], n_h: list[int], pair_band: dict[str, int]) -> None:
+    """Verify H5 rejects missing/partial pair_band or non-positive N_h with 422 HOLDOUT_INVALID_BANDS across /kpis, /curves, /errors, and /report on both Linker and scored-fallback paths."""
+    rid = _seed_h5_holdout_project(temp_project_store, settings_json=settings_json, n_h=n_h, pair_band=pair_band, tag=case_tag)
+    params = {"model_version": f"v_{case_tag}", "evaluation_mode": "holdout", "holdout_round_id": rid}
+    for ep in ("/api/v1/dashboard/kpis", "/api/v1/dashboard/curves", "/api/v1/dashboard/errors", "/api/v1/dashboard/report"):
+        resp = await client.get(ep, params=params)
+        assert resp.status_code == 422, f"{ep} ({case_tag}) returned {resp.status_code}: {resp.text}"
+        assert resp.json()["code"] == "HOLDOUT_INVALID_BANDS"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("case_tag", "settings_json"), [("imp_lnk", _H5_LINKER_SETTINGS), ("imp_fb", {})])
+async def test_dashboard_h5_unstratified_imported_holdout_remains_valid(client: AsyncClient, temp_project_store: ProjectStore, case_tag: str, settings_json: dict[str, Any]) -> None:
+    """Verify unstratified imported holdout (empty N_h and empty pair_band) still evaluates cleanly with 200 OK on both Linker and scored-fallback paths."""
+    rid = _seed_h5_holdout_project(temp_project_store, settings_json=settings_json, n_h=[], pair_band={}, tag=case_tag)
+    params = {"model_version": f"v_{case_tag}", "evaluation_mode": "holdout", "holdout_round_id": rid}
+    r_kpi = await client.get("/api/v1/dashboard/kpis", params=params)
+    assert r_kpi.status_code == 200
+    assert r_kpi.json()["evaluation_source"] == "holdout"
+    assert r_kpi.json()["f1"] == pytest.approx(1.0)
+    r_curves = await client.get("/api/v1/dashboard/curves", params=params)
+    assert r_curves.status_code == 200
+    assert len(r_curves.json()["precision_recall"]) >= 1
+    r_errs = await client.get("/api/v1/dashboard/errors", params=params)
+    assert r_errs.status_code == 200
+    assert r_errs.json()["total_errors"] == 0
