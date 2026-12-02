@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
+import shutil
 import threading
+from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import duckdb
@@ -27,9 +30,6 @@ from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.storage.models import Job, JobCheckpoint, ModelVersion
 from fused_engine.storage.store import ProjectStore
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
 
 def _sn_cmp() -> dict[str, Any]:
     return {
@@ -40,6 +40,304 @@ def _sn_cmp() -> dict[str, Any]:
             {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
         ],
     }
+
+
+def test_normalize_rule_and_input_tables_variants(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify _rule_arrays, _normalize_rule id/sql precedence, and _normalize_input_tables sequence/error paths."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE t1 (unique_id INT, sn VARCHAR); INSERT INTO t1 VALUES (1, 'A'); CREATE TABLE t2 (unique_id INT, sn VARCHAR); INSERT INTO t2 VALUES (2, 'B');")
+
+    # Act & Assert: _rule_arrays and _normalize_rule
+    assert pred_mod._rule_arrays({"arrays_to_explode": "tags"}) is None
+    assert pred_mod._rule_arrays({"arrays_to_explode": b"tags"}) is None
+    assert pred_mod._rule_arrays({"arrays_to_explode": ["tags", "", None, "city"]}) == ["tags", "city"]
+    assert pred_mod._normalize_rule("l.sn = r.sn", 1) == {"id": "rule_2", "rule_sql": "l.sn = r.sn"}
+    assert pred_mod._normalize_rule({"id": "r1", "sql": "l.a = r.a"}, 0) == {"id": "r1", "rule_sql": "l.a = r.a"}
+    assert pred_mod._normalize_rule({"id": "r_rs", "rule_sql": "l.a = r.a"}, 0) == {"id": "r_rs", "rule_sql": "l.a = r.a"}
+    assert pred_mod._normalize_rule(SimpleNamespace(id=None, _engine_sql="l.b = r.b"), 2) == {"id": "rule_3", "rule_sql": "l.b = r.b"}
+    assert pred_mod._normalize_rule(SimpleNamespace(id="r_ns", sql_condition=None, rule_sql="l.c = r.c"), 0) == {"id": "r_ns", "rule_sql": "l.c = r.c"}
+
+    # Act & Assert: _normalize_input_tables
+    norm_seq, tvs_seq = pred_mod._normalize_input_tables(con, ["t1", "t2"])
+    assert norm_seq == {"table_0": "t1", "table_1": "t2"}
+    assert tvs_seq == []
+
+    rel_items: list[Any] = [con.table("t1")]
+    norm_rel, tvs_rel = pred_mod._normalize_input_tables(con, rel_items)
+    assert list(norm_rel) == ["table_0"]
+    assert len(tvs_rel) == 1
+    con.unregister(tvs_rel[0])
+
+    with pytest.raises(ValueError, match="missing_tbl"):
+        pred_mod._normalize_input_tables(con, ["missing_tbl"])
+    with pytest.raises(TypeError, match="Unsupported input_tables"):
+        pred_mod._normalize_input_tables(con, 123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="Unsupported table reference"):
+        pred_mod._normalize_input_tables(con, {"a": 123})  # type: ignore[dict-item]
+
+
+def test_estimate_predict_resources_empty_rules_disk_fallbacks_and_bounds(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify empty rules, disk_usage fallbacks, sample_fraction bounds, and non-raising disk warnings."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE p1 (unique_id INT, sn VARCHAR); INSERT INTO p1 VALUES (1,'S'),(2,'S'),(3,'S'); CREATE TABLE p2 (unique_id INT, sn VARCHAR); INSERT INTO p2 VALUES (4,'S');")
+
+    # Act & Assert: empty / disabled rules
+    empty_est = pred_mod.estimate_predict_resources(con, "p1", [{"sql": "l.sn = r.sn", "enabled": False}], disk_free_bytes=5 * 1024**3)
+    assert empty_est.estimated_pairs == 0
+    assert empty_est.projected_disk_bytes == 0
+    assert empty_est.estimated_disk_bytes == 0
+    assert empty_est.estimated_duration_s == 0.1
+    assert empty_est.is_feasible is True
+    assert empty_est.warning is None
+
+    # Act & Assert: _resolve_avail_disk paths
+    seen_paths: list[Path] = []
+
+    def _spy_du(p: Any) -> Any:
+        seen_paths.append(Path(p))
+        return SimpleNamespace(free=123_456)
+
+    monkeypatch.setattr(shutil, "disk_usage", _spy_du)
+    assert pred_mod._resolve_avail_disk(None, None) == 123_456
+    assert seen_paths == [Path.cwd()]
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: (_ for _ in ()).throw(OSError("no stat")))
+    assert pred_mod._resolve_avail_disk(None, None) == 10 * 1024**3
+
+    # Act & Assert: sample_fraction bounds and empty count_comparisons result
+    seen_sprop: list[float | None] = []
+
+    def _spy_cc(**kw: Any) -> list[Any]:
+        seen_sprop.append(kw["record_sample_proportion"])
+        return []
+
+    monkeypatch.setattr(bc, "count_comparisons", _spy_cc)
+    est_neg = pred_mod.estimate_predict_resources(con, "p1", ["l.sn = r.sn"], sample_fraction=-0.5, disk_free_bytes=5 * 1024**3)
+    assert est_neg.estimated_pairs == 0
+    assert seen_sprop == [None]
+
+    # Act & Assert: fallback dedupe uses only first table & warning/duration formatting
+    monkeypatch.setattr(bc, "count_comparisons", lambda **_kw: (_ for _ in ()).throw(RuntimeError("err")))
+    est_dedupe = pred_mod.estimate_predict_resources(con, {"a": "p1", "b": "p2"}, ["l.sn = r.sn"], link_type="dedupe_only", disk_free_bytes=5 * 1024**3)
+    assert est_dedupe.estimated_pairs == 3
+
+    monkeypatch.setattr(bc, "count_comparisons", lambda **_kw: [SimpleNamespace(cumulative_pair_count=1560)])
+    exact_req = 1560 * 80 + 2 * 1024**3
+    ok_boundary = pred_mod.estimate_predict_resources(con, "p1", ["l.sn = r.sn"], disk_free_bytes=exact_req)
+    assert ok_boundary.is_feasible is True
+    assert ok_boundary.estimated_duration_s == 0.16
+
+    low_est = pred_mod.estimate_predict_resources(con, "p1", ["l.sn = r.sn"], disk_free_bytes=1024**3, buffer_bytes=2 * 1024**3, bytes_per_pair=1024**3 // 10)
+    assert low_est.is_feasible is False
+    assert low_est.warning is not None
+    assert "available 1.00 GB" in low_est.warning
+    assert "safety buffer" in low_est.warning
+    assert "2.00 GB safety buffer" in low_est.warning
+
+
+def test_blocking_hash_fingerprint_and_cache_dir_variants(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify logical_name fingerprint, sequence/relation/disabled-rule hashing, hash_len=0, and cache dirs."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE tbl_fp (unique_id INT, sn VARCHAR); INSERT INTO tbl_fp VALUES (1,'S')")
+
+    # Act & Assert: fingerprint & blocking hash
+    assert pred_mod.compute_table_fingerprint(con, '"tbl_fp"', logical_name='"logical_fp"').startswith("logical_fp:1:")
+    h_full = pred_mod.compute_blocking_hash(con, ["tbl_fp"], ["l.sn = r.sn", {"sql": "l.unique_id = r.unique_id", "enabled": False}], hash_len=0)
+    h_en = pred_mod.compute_blocking_hash(con, ["tbl_fp"], ["l.sn = r.sn"], hash_len=0)
+    assert len(h_full) == 64
+    assert h_full == h_en
+
+    h_rel = pred_mod.compute_blocking_hash(con, {"a": con.table("tbl_fp")}, ["l.sn = r.sn"], hash_len=8)
+    assert len(h_rel) == 8
+    assert con.execute("SELECT table_name FROM information_schema.tables WHERE table_name = '_input_view_a'").fetchall() == []
+
+    with pytest.raises(TypeError, match="Unsupported input_tables"):
+        pred_mod.compute_blocking_hash(con, 123, ["l.sn = r.sn"])  # type: ignore[arg-type]
+
+    # Act & Assert: cache dir helpers with pairs suffix and int/str versions
+    pairs_root = tmp_path / "pairs"
+    assert pred_mod.get_blocking_cache_dir(pairs_root, "abc") == pairs_root.resolve() / "abc" / "blocked"
+    assert pred_mod.get_scored_cache_dir(tmp_path, "abc", 3) == tmp_path.resolve() / "pairs" / "abc" / "scored" / "v3"
+    assert pred_mod.get_scored_cache_dir(pairs_root, "abc", "2") == pairs_root.resolve() / "abc" / "scored" / "v2"
+
+
+def test_block_pairs_chunked_2d_grid_progress_and_error_guards(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify linker guard, 2D block grid/caching, chunk_size clamp, and _report_stage_progress bounds."""
+    # Arrange & Assert: missing linker
+    with pytest.raises(ValueError, match="Splink Linker is required"):
+        pred_mod.block_pairs_chunked(ephemeral_duckdb_con, "d", tmp_path / "no_lnk", linker=None)
+
+    # Arrange & Assert: _block_grid variants
+    assert pred_mod._block_grid(0, None, None) == ([(1, 1, 1, 1)], True)
+    assert pred_mod._block_grid(4, (2, 3), None) == ([(2, 3, 1, 1)], False)
+    assert pred_mod._block_grid(4, (1, 2), (2, 2)) == ([(1, 2, 2, 2)], False)
+
+    # Arrange: 2D chunk caching must NOT return leftover 1D parts or delete them
+    with ProjectStore(tmp_path / "proj_2d") as st:
+        st.initialize_layout("Block2D")
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j2d", kind="score_full", status="running"))
+            s.commit()
+        ctx = JobContext("j2d", "score_full", {}, st, threading.Event())
+        bdir = tmp_path / "b2d"
+        bdir.mkdir(parents=True)
+        part1 = bdir / "blocked_slice_1_part_1.parquet"
+        t2 = pa.table({"unique_id_l": [1, 2], "unique_id_r": [3, 4], "match_weight": [1.0, 2.0]})
+        pq.write_table(t2, part1)
+
+        calls = 0
+
+        def _fake_2d(**kw: Any) -> None:
+            nonlocal calls
+            calls += 1
+            pq.write_table(t2, kw["output_path"])
+
+        monkeypatch.setattr(splink_predict_mod, "compute_blocked_pairs_for_chunk", _fake_2d)
+
+        # Act
+        out1 = pred_mod.block_pairs_chunked(ephemeral_duckdb_con, "d", bdir, left_chunk=(1, 2), right_chunk=(2, 2), linker=MagicMock(), ctx=ctx, progress_range=None)
+        out2 = pred_mod.block_pairs_chunked(ephemeral_duckdb_con, "d", bdir, left_chunk=(1, 2), right_chunk=(2, 2), linker=MagicMock(), ctx=ctx, progress_range=(100, 500))
+
+        # Assert
+        assert calls == 1
+        assert out1 == [bdir / "blocked_1_2.parquet"]
+        assert out2 == out1
+        assert part1.is_file()
+        assert not ctx.is_checkpoint_done("block_slice", "slice_1_of_2")
+        assert ctx.is_checkpoint_done("block", "1_2")
+
+        reported: list[tuple[int, int]] = []
+        monkeypatch.setattr(ctx, "report_progress", lambda u, t, **_kw: reported.append((u, t)))
+        pred_mod._report_stage_progress(ctx, 1, 0, (100, 500))
+        pred_mod._report_stage_progress(ctx, 5, 2, (-10, 1200))
+        assert reported == [(1000, 1000)]
+
+        # chunk_size <= 0 clamps to 1 partition per row
+        p_clamp = pred_mod.block_pairs_chunked(ephemeral_duckdb_con, "d", tmp_path / "b_clamp", num_chunks=1, linker=MagicMock(), chunk_size=0)
+        assert len(p_clamp) == 2
+
+
+def test_predict_resource_estimate_frozen_disk_tuples_and_frac_bounds(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify frozen PredictResourceEstimate, disk_usage tuple lengths, sample_fraction bounds, and GB warning math."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE p50 (unique_id INT, sn VARCHAR); INSERT INTO p50 SELECT i, 'S' FROM range(1, 51) t(i);")
+    est0 = pred_mod.PredictResourceEstimate(1, 2, 0.3, 4, True)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        est0.estimated_pairs = 9  # type: ignore[misc]
+    assert est0.estimated_disk_bytes == 2
+    assert est0.is_feasible is True
+
+    # Act & Assert: _resolve_avail_disk 4-tuple, 2-tuple fallback, and non-tuple int
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: (100, 20, 777, 999))
+    assert pred_mod._resolve_avail_disk(None, None) == 777
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: (100, 20))
+    assert pred_mod._resolve_avail_disk(None, None) == 10 * 1024**3
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: 555)
+    assert pred_mod._resolve_avail_disk(None, None) == 555
+
+    # Act & Assert: _fallback_est_pairs 50 * 20 = 1000 < 1225
+    monkeypatch.setattr(bc, "count_comparisons", lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert pred_mod._fallback_est_pairs(con, {"p50": "p50"}, None, "dedupe_only") == 1000
+
+    # Act & Assert: sample_fraction 0.0, 1.0, 1.5, default 0.05, and multi-result cumulative [-1]
+    seen_sprop: list[float | None] = []
+
+    def _spy_cc(**kw: Any) -> list[Any]:
+        seen_sprop.append(kw["record_sample_proportion"])
+        return [SimpleNamespace(cumulative_pair_count=10), SimpleNamespace(cumulative_pair_count=50_005_000)]
+
+    monkeypatch.setattr(bc, "count_comparisons", _spy_cc)
+    for sf in (0.0, 1.0, 1.5):
+        pred_mod.estimate_predict_resources(con, {"r": con.table("p50")}, ["l.sn = r.sn"], sample_fraction=sf, disk_free_bytes=10**12)
+    est_def = pred_mod.estimate_predict_resources(con, "p50", ["l.sn = r.sn"], disk_free_bytes=10**12)
+    assert seen_sprop == [None, None, None, 0.05]
+    assert est_def.estimated_pairs == 50_005_000
+    assert est_def.estimated_duration_s == 5000.5
+    assert con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '_fuse_preflight_rel_%'").fetchall() == []
+
+    # Fractional GB warning kills all / gb operator mutants and default buffer_bytes=2GiB
+    monkeypatch.setattr(bc, "count_comparisons", lambda **_kw: [SimpleNamespace(cumulative_pair_count=3)])
+    gib = 1024**3
+    warn_est = pred_mod.estimate_predict_resources(con, "p50", ["l.sn = r.sn"], disk_free_bytes=int(1.5 * gib), buffer_bytes=int(1.2 * gib), bytes_per_pair=int(0.2 * gib))
+    assert warn_est.warning is not None
+    assert "available 1.50 GB, required 1.80 GB (projected 0.60 GB + 1.20 GB safety buffer)." in warn_est.warning
+    assert pred_mod.estimate_predict_resources(con, "p50", ["l.sn = r.sn"], disk_free_bytes=2 * gib + 100, bytes_per_pair=100).is_feasible is False
+
+
+def test_blocking_hash_fingerprint_exact_and_cache_dir_comparisons(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify full fingerprint string, _rsql fallbacks, hash_len=1, and non-interned pairs dir checks."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE tbl_ex (unique_id INTEGER, sn VARCHAR); INSERT INTO tbl_ex VALUES (1, 'S')")
+
+    # Act & Assert
+    assert pred_mod.compute_table_fingerprint(con, '"tbl_ex"', logical_name='"log_ex"') == "log_ex:1:unique_id:INTEGER;sn:VARCHAR"
+    h_dict_rs = pred_mod.compute_blocking_hash(con, ["tbl_ex"], [{"rule_sql": "l.sn = r.sn"}], hash_len=1)
+    h_obj_eng = pred_mod.compute_blocking_hash(con, ["tbl_ex"], [SimpleNamespace(_engine_sql="l.sn = r.sn", sql_condition="l.unique_id = r.unique_id")], hash_len=1)
+    assert len(h_dict_rs) == 1
+    assert h_dict_rs == h_obj_eng
+
+    non_interned_pairs = tmp_path / "".join(["pa", "irs"])
+    assert pred_mod.get_blocking_cache_dir(non_interned_pairs, "h1") == non_interned_pairs.resolve() / "h1" / "blocked"
+    assert pred_mod.get_blocking_cache_dir(tmp_path / "aaa", "h1") == tmp_path.resolve() / "aaa" / "pairs" / "h1" / "blocked"
+    assert pred_mod.get_blocking_cache_dir(tmp_path / "zzz", "h1") == tmp_path.resolve() / "zzz" / "pairs" / "h1" / "blocked"
+    assert pred_mod.get_scored_cache_dir(non_interned_pairs, "h1", "v1") == non_interned_pairs.resolve() / "h1" / "scored" / "v1"
+
+
+def test_block_slice_caching_grid_and_progress_exact(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _cached_block_files edge cases, _block_grid 2D indexing, _report_stage_progress math, and exact slice counts."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    assert pred_mod._block_grid(2, (1, 2), (2, 3)) == ([(1, 2, 2, 3)], False)
+
+    with ProjectStore(tmp_path / "proj_blk_ex") as st:
+        st.initialize_layout("BlkEx")
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="jb_ex", kind="score_full", status="running"))
+            s.commit()
+        ctx = JobContext("jb_ex", "score_full", {}, st, threading.Event())
+
+        bdir = tmp_path / "b_ex"
+        bdir.mkdir()
+        target = bdir / "blocked_1_2.parquet"
+        part = bdir / "blocked_slice_1_part_1.parquet"
+        part.write_bytes(b"")
+        ctx.record_checkpoint("block", "1_2", str(bdir), 1, 1)
+        assert pred_mod._cached_block_files(ctx, False, 2, "slice_1_of_1", "1_2", target, [part]) is None
+        part.write_bytes(b"x")
+        assert pred_mod._cached_block_files(ctx, False, 2, "slice_1_of_1", "1_2", target, [part]) == [part]
+        target.write_bytes(b"x")
+        assert pred_mod._cached_block_files(ctx, False, 2, "slice_1_of_1", "1_2", target, [part]) == [target]
+
+        # _report_stage_progress clamping and linear interpolation
+        events: list[tuple[int, int]] = []
+        monkeypatch.setattr(ctx, "report_progress", lambda u, t, **_kw: events.append((u, t)))
+        pred_mod._report_stage_progress(ctx, -1, 10, (-20, 500))
+        pred_mod._report_stage_progress(ctx, 5, 10, (100, 500))
+        assert events == [(0, 1000), (300, 1000)]
+
+        # 2-slice default progress_range=(100, 500), overwrite=True, and num_rows == chunk_size skips partitioning
+        t2 = pa.table({"unique_id_l": [1, 2], "unique_id_r": [3, 4], "match_weight": [1.0, 2.0]})
+        seen_ow: list[bool] = []
+
+        def _fake_blk(**kw: Any) -> None:
+            seen_ow.append(bool(kw["overwrite"]))
+            pq.write_table(t2, kw["output_path"])
+
+        monkeypatch.setattr(splink_predict_mod, "compute_blocked_pairs_for_chunk", _fake_blk)
+        monkeypatch.setattr(pred_mod, "_write_slice_partitions", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not partition when num_rows == chunk_size")))
+        events.clear()
+        out = pred_mod.block_pairs_chunked(con, "d", tmp_path / "b_exact_ps", num_chunks=2, linker=MagicMock(), ctx=ctx, chunk_size=2)
+        assert [p.name for p in out] == ["blocked_slice_1_part_1.parquet", "blocked_slice_2_part_1.parquet"]
+        assert seen_ow == [True, True]
+        assert events == [(300, 1000), (500, 1000)]
+
+        # Default num_chunks=1
+        out_def = pred_mod.block_pairs_chunked(con, "d", tmp_path / "b_def_nc", linker=MagicMock())
+        assert [p.name for p in out_def] == ["blocked_slice_1_part_1.parquet"]
 
 
 def test_block_pairs_chunked_1d_slice_and_uniform_partitioning(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
