@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import shutil
+import threading
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
+import fused_engine.predict as pred_mod
 from fused_engine.api.deps import find_pool_parquets, find_scored_parquets, find_scored_source
 from fused_engine.api.routers.predict import get_predict_status, predict_preflight, preview_scored_pairs, submit_clustering, submit_predict
 from fused_engine.errors import FuseProblemError
@@ -15,8 +22,6 @@ from fused_engine.storage.models import Job, JobCheckpoint, ModelVersion
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from httpx import AsyncClient
 
 
@@ -316,7 +321,12 @@ async def test_submit_predict_and_cluster_threshold_conversion_and_validation_gu
 
     for bad_pred, code in (
         (PredictRequest.model_construct(model_version="v1", mode="pool", threshold_match_weight=float("nan")), "INVALID_THRESHOLD_WEIGHT"),
+        (PredictRequest.model_construct(model_version="v1", mode="pool", threshold_match_weight=float("inf")), "INVALID_THRESHOLD_WEIGHT"),
         (PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=float("inf")), "INVALID_SAMPLE_FRACTION"),
+        (PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=float("nan")), "INVALID_SAMPLE_FRACTION"),
+        (PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=0.0), "INVALID_SAMPLE_FRACTION"),
+        (PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=-0.5), "INVALID_SAMPLE_FRACTION"),
+        (PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=1.01), "INVALID_SAMPLE_FRACTION"),
         (PredictRequest.model_construct(model_version="v1", mode="pool", pool_size=0), "INVALID_POOL_SIZE"),
     ):
         with pytest.raises(FuseProblemError) as exc_info:
@@ -388,7 +398,7 @@ def test_scan_scored_parquet_rows_ignores_v_prefixed_ancestor_dir(tmp_path: Path
         unver_pq = scored_base / "part_0.parquet"
         pq.write_table(pq_tbl, unver_pq)
         status_unver = get_predict_status(store=store)
-        assert (status_unver.scored_pairs_count, status_unver.model_version) == (1, None)
+        assert (status_unver.scored_pairs_count, status_unver.model_version, status_unver.full_ready) == (1, None, True)
 
         unver_pq.unlink()
         ver_pq = scored_base / "v0001" / "part_0.parquet"
@@ -567,3 +577,291 @@ def test_get_predict_status_uses_cached_cluster_metrics_and_invalidates_on_chang
     con.execute('CREATE OR REPLACE VIEW clusters AS SELECT cluster_id, unique_id FROM "clusters_v0002"')
     st4 = get_predict_status(store=temp_project_store)
     assert (st4.clusters_model_version, st4.clusters_count) == ("v0002", 4)
+
+
+def test_predict_preflight_guards_fast_mode_source_datasets_and_superseded_cursor(temp_project_store: ProjectStore) -> None:
+    """Verify preflight 409/422 guards, disk_usage fallbacks, multi-source endpoints, fast approx path, -4.0 warning boundary, and cursor interruption."""
+    with pytest.raises(FuseProblemError) as exc_no_in:
+        predict_preflight(PreflightRequest(), store=temp_project_store)
+    assert (exc_no_in.value.status_code, exc_no_in.value.code) == (409, "NO_INPUT_TABLES")
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id INT, fn VARCHAR); CREATE TABLE src_b (unique_id INT, fn VARCHAR)")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "a"}, {"name": "b"}], "link_mode": "link_and_dedupe", "blocking": []})
+
+    with pytest.raises(FuseProblemError) as exc_no_blk:
+        predict_preflight(PreflightRequest(), store=temp_project_store)
+    assert (exc_no_blk.value.status_code, exc_no_blk.value.code) == (422, "NO_BLOCKING_RULES")
+
+    con.execute(
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l INT, source_dataset_r VARCHAR, unique_id_r INT, match_weight DOUBLE);"
+        "INSERT INTO scored_pairs VALUES ('a', 1, 'b', 1, 3.0), ('a', 2, 'b', 2, 3.0), (NULL, 3, 'b', 3, 2.5), ('a', 4, 'b', 4, -4.5)"
+    )
+    res_at_floor = predict_preflight(PreflightRequest(threshold_match_weight=-4.0), store=temp_project_store)
+    assert res_at_floor.warning is None
+    assert (res_at_floor.pairs_above_threshold, res_at_floor.estimated_clusters) == (3, 3)
+
+    res_below_floor = predict_preflight(PreflightRequest(threshold_match_weight=-4.01), store=temp_project_store)
+    assert res_below_floor.warning is not None
+    assert "-4.0" in res_below_floor.warning
+
+    with patch("fused_engine.api.routers.predict._PREFLIGHT_EXACT_EDGE_LIMIT", 1), patch("fused_engine.api.routers.predict.shutil.disk_usage", side_effect=OSError("no-stat")):
+        res_fast_empty = predict_preflight(PreflightRequest(threshold_match_weight=0.0), store=temp_project_store)
+        assert res_fast_empty.disk_available_bytes == 10 * 1024 * 1024 * 1024
+        assert res_fast_empty.estimated_pairs == 3
+        assert res_fast_empty.estimated_clusters == 3
+        assert res_fast_empty.is_feasible is True
+
+        con.execute("INSERT INTO src_a VALUES (1, 'A'); INSERT INTO src_b VALUES (1, 'A')")
+        temp_project_store.clear_table_counts("src_a", "src_b")
+        res_fast_capped = predict_preflight(PreflightRequest(threshold_match_weight=0.0), store=temp_project_store)
+        assert (res_fast_capped.estimated_clusters, res_fast_capped.estimated_singletons) == (1, 0)
+
+        con.execute("INSERT INTO src_a VALUES (2, 'B'), (3, 'C'), (4, 'D'); INSERT INTO src_b VALUES (2, 'B'), (3, 'C'), (4, 'D')")
+        temp_project_store.clear_table_counts("src_a", "src_b")
+        res_more_nodes = predict_preflight(PreflightRequest(threshold_match_weight=0.0), store=temp_project_store)
+        assert res_more_nodes.estimated_singletons == 2
+
+    with patch("fused_engine.api.routers.predict.shutil.disk_usage", return_value=(100, 200)) as mock_du:
+        res_2tup = predict_preflight(PreflightRequest(threshold_match_weight=0.0), store=temp_project_store)
+        assert res_2tup.disk_available_bytes == 10 * 1024 * 1024 * 1024
+        assert mock_du.call_args.args[0] == temp_project_store.project_dir
+
+    temp_project_store.write_config({**temp_project_store.read_config(), "blocking": ["l.fn = r.fn"]})
+    with (
+        patch("fused_engine.api.routers.predict.shutil.disk_usage", return_value=(20 << 30, 10 << 30, 10 << 30, 99)),
+        patch("fused_engine.api.routers.predict.estimate_predict_resources", wraps=pred_mod.estimate_predict_resources) as spy_est,
+    ):
+        res_blk = predict_preflight(PreflightRequest(), store=temp_project_store)
+        assert res_blk.disk_available_bytes == (10 << 30)
+        assert res_blk.is_feasible is True
+        assert spy_est.call_args.kwargs["project_dir"] == temp_project_store.project_dir
+
+
+class _SlowPreflightCursor:
+    def __init__(self, inner: Any, entered: threading.Event, interrupted: threading.Event, *, slow: bool) -> None:
+        self._inner, self._entered, self._interrupted, self._slow = inner, entered, interrupted, slow
+
+    def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+        if self._slow and "scored_pairs" in sql:
+            self._entered.set()
+            self._interrupted.wait(timeout=2.0)
+            raise duckdb.InterruptException("superseded")
+        return self._inner.execute(sql, *args, **kwargs)
+
+    def interrupt(self) -> None:
+        self._interrupted.set()
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def test_predict_preflight_superseded_cursor_interrupts_prior_request(temp_project_store: ProjectStore) -> None:
+    """Verify concurrent predict_preflight supersedes prior cursor via interrupt() and raises 409 PREFLIGHT_SUPERSEDED."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id INT, fn VARCHAR); INSERT INTO src_a VALUES (1, 'A'), (2, 'B')")
+    con.execute("CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (1, 2, 3.0)")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "a"}], "blocking": ["l.fn = r.fn"]})
+
+    entered, interrupted, calls = threading.Event(), threading.Event(), 0
+    real_cursor = temp_project_store.get_duckdb_cursor
+
+    def _next_cursor() -> Any:
+        nonlocal calls
+        calls += 1
+        return _SlowPreflightCursor(real_cursor(), entered, interrupted, slow=(calls == 1))
+
+    def _run_superseded() -> None:
+        with pytest.raises(FuseProblemError) as exc_sup:
+            predict_preflight(PreflightRequest(threshold_match_weight=1.0), store=temp_project_store)
+        assert exc_sup.value.code == "PREFLIGHT_SUPERSEDED"
+
+    with patch.object(temp_project_store, "get_duckdb_cursor", side_effect=_next_cursor):
+        t = threading.Thread(target=_run_superseded)
+        t.start()
+        assert entered.wait(timeout=2.0)
+        res_win = predict_preflight(PreflightRequest(threshold_match_weight=1.0), store=temp_project_store)
+        t.join(timeout=2.0)
+    assert interrupted.is_set()
+    assert res_win.pairs_above_threshold == 1
+
+
+@pytest.mark.asyncio
+async def test_submit_predict_boundary_values_and_pairs_preview_edge_cases(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify submit_predict/cluster inclusive bounds, no-threshold passthrough, and preview_scored_pairs Parquet/fallback/error paths."""
+    with patch("fused_engine.api.routers.predict.job_manager.submit_job", return_value="job_bnd") as mock_job:
+        for url, payload in (
+            ("/api/v1/predict", {"model_version": "v1", "chunk_size": 1, "num_chunks": 1, "sample_fraction": 1.0, "pool_size": 1}),
+            ("/api/v1/predict", {"model_version": "v1", "chunk_size": 10_000_000, "num_chunks": 10_000}),
+            ("/api/v1/predict/cluster", {"hairball_node_cutoff": 1}),
+        ):
+            r_ok = await client.post(url, json=payload)
+            assert r_ok.status_code == 202
+        assert mock_job.call_args.kwargs["params"]["threshold"] is None
+
+    empty_res = preview_scored_pairs(store=temp_project_store)
+    assert (empty_res.total, empty_res.rows) == (0, [])
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE scored_pairs (foo VARCHAR, bar VARCHAR); INSERT INTO scored_pairs VALUES ('x', 'y')")
+    no_id_res = preview_scored_pairs(store=temp_project_store)
+    assert (no_id_res.total, no_id_res.rows) == (0, [])
+
+    con.execute("DROP TABLE scored_pairs; CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, probability DOUBLE); INSERT INTO scored_pairs VALUES (10, 20, 0.75)")
+    prob_res = preview_scored_pairs(offset=10_000, store=temp_project_store)
+    assert prob_res.total == 1
+    assert prob_res.offset == 10_000
+
+    prob_p0 = preview_scored_pairs(store=temp_project_store)
+    assert len(prob_p0.rows) == 1
+    assert (prob_p0.rows[0].match_weight, prob_p0.rows[0].match_probability) == (0.0, 0.75)
+
+    pq_dir = temp_project_store.project_dir / "pairs" / "0123456789abcdef" / "scored" / "v0001"
+    pq_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "source_dataset_l": ["s1"], "source_dataset_r": ["s2"], "match_weight": [4.2], "match_probability": [0.95]}), pq_dir / "part_0.parquet")
+    pq_res = preview_scored_pairs(model_version="v0001", store=temp_project_store)
+    assert pq_res.total == 1
+    assert (pq_res.rows[0].source_dataset_l, pq_res.rows[0].source_dataset_r) == ("s1", "s2")
+
+    (pq_dir / "part_0.parquet").write_bytes(b"corrupt")
+    with pytest.raises(FuseProblemError) as exc_pq:
+        preview_scored_pairs(model_version="v0001", store=temp_project_store)
+    assert (exc_pq.value.status_code, exc_pq.value.code) == (500, "SCORED_PAIRS_QUERY_FAILED")
+
+
+def test_predict_status_pool_gating_empty_scored_and_cluster_snapshot_fallback(tmp_path: Path) -> None:
+    """Verify get_predict_status handles pool version gating, missing project_dir, failing in-memory cursor, 0-row scored parquet, and unmatched clusters version."""
+    with ProjectStore(":memory:", in_memory=True) as mem_err:
+        mem_err.initialize_layout("Mem Err")
+        with patch("fused_engine.api.routers.predict.table_exists", side_effect=RuntimeError("table-check-down")):
+            st_err = get_predict_status(store=mem_err)
+            assert (st_err.pool_ready, st_err.clusters_count) == (False, 0)
+
+    with ProjectStore(tmp_path / "proj_status") as store:
+        store.initialize_layout("Status Edge")
+        with store.get_sqlite_session() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="a" * 16, settings_json={}, applied=True))
+            sess.commit()
+        store.write_config({**store.read_config(), "active_blocking_hash": "a" * 16})
+
+        pool_dir = store.project_dir / "pairs" / ("a" * 16) / "pool"
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), pool_dir / "review_pool_v0002.parquet")
+        assert get_predict_status(store=store).pool_ready is False
+
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), pool_dir / "review_pool_v0001.parquet")
+        scored_dir = store.project_dir / "pairs" / ("a" * 16) / "scored" / "v0001"
+        scored_dir.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({"unique_id_l": pa.array([], type=pa.string()), "unique_id_r": pa.array([], type=pa.string()), "match_weight": pa.array([], type=pa.float64())}), scored_dir / "empty.parquet")
+        con = store.get_duckdb_connection()
+        con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters VALUES ('c1', 1)")
+        st1 = get_predict_status(store=store)
+        assert (st1.pool_ready, st1.full_ready, st1.scored_pairs_count, st1.clusters_model_version, st1.clusters_count) == (True, False, 0, None, 1)
+
+        con.execute("DROP TABLE clusters; CREATE TABLE clusters_v0099 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0099 VALUES ('c1', 1), ('c2', 2)")
+        st2 = get_predict_status(store=store)
+        assert (st2.clusters_model_version, st2.clusters_count) == ("v0099", 2)
+
+        shutil.rmtree(store.project_dir, ignore_errors=True)
+        assert get_predict_status(store=store).pool_ready is False
+
+
+def test_predict_multi_parquet_status_unversioned_pool_and_in_memory_preflight(tmp_path: Path) -> None:
+    """Verify multi-file scored row summing, unversioned pool globbing, cached table_counts fallback, and in-memory preflight."""
+    with ProjectStore(":memory:", in_memory=True) as mem_store:
+        mem_store.initialize_layout("Mem Preflight")
+        con = mem_store.get_duckdb_connection()
+        con.execute("CREATE TABLE src_m (unique_id INT, fn VARCHAR); INSERT INTO src_m VALUES (1, 'A')")
+        con.execute("CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (1, 1, 2.0)")
+        mem_store.write_config({**mem_store.read_config(), "sources": [{"name": "m"}], "blocking": ["l.fn = r.fn"]})
+        with patch("fused_engine.api.routers.predict._PREFLIGHT_EXACT_EDGE_LIMIT", 0):
+            res_loop = predict_preflight(PreflightRequest(threshold_match_weight=1.0), store=mem_store)
+            assert (res_loop.estimated_pairs, res_loop.estimated_clusters) == (1, 0)
+
+    with ProjectStore(tmp_path / "proj_multi") as store:
+        store.initialize_layout("Multi Parquet")
+        scored_dir = store.project_dir / "pairs" / ("b" * 16) / "scored" / "v0001"
+        pool_dir = store.project_dir / "pairs" / ("b" * 16) / "pool"
+        scored_dir.mkdir(parents=True, exist_ok=True)
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [3.0]}), scored_dir / "p0.parquet")
+        pq.write_table(pa.table({"unique_id_l": ["3", "5"], "unique_id_r": ["4", "6"], "match_weight": [4.0, 5.0]}), scored_dir / "p1.parquet")
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), pool_dir / "pool.parquet")
+        with store.get_sqlite_session() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="b" * 16, settings_json={}, applied=True))
+            sess.commit()
+        store.get_duckdb_connection()
+        st = get_predict_status(store=store)
+        assert (st.scored_pairs_count, st.pool_ready, st.full_ready) == (3, True, True)
+        assert store.get_table_counts().get("scored_pairs") == 3
+
+        prev = preview_scored_pairs(limit=1, offset=1, store=store)
+        assert (prev.total, len(prev.rows), prev.rows[0].match_weight) == (3, 1, 4.0)
+
+        with ProjectStore(tmp_path / "proj_cached") as c_store:
+            c_store.initialize_layout("Cached Count")
+            c_store.set_table_count("scored_pairs", 42)
+            assert get_predict_status(store=c_store).scored_pairs_count == 42
+
+
+@pytest.mark.asyncio
+async def test_predict_http_routes_checkpoint_filters_and_cluster_empty_guards(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify HTTP /predict/preflight & /predict/pairs routes, checkpoint status/version filters, active_blocking_hash gating, and empty clusters."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_x (unique_id INT, fn VARCHAR); INSERT INTO src_x VALUES (1, 'A'), (2, 'A'), (3, 'B'), (4, 'C'), (5, 'D')")
+    con.execute("CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (1, 2, 5.0), (1, 1, 5.0)")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "x"}], "blocking": ["l.fn = r.fn"]})
+
+    r_pf = await client.post("/api/v1/predict/preflight", json={"threshold_match_weight": 1.0})
+    assert r_pf.status_code == 200
+    assert (r_pf.json()["estimated_pairs"], r_pf.json()["estimated_clusters"], r_pf.json()["estimated_singletons"]) == (2, 1, 3)
+
+    r_pairs = await client.get("/api/v1/predict/pairs")
+    assert r_pairs.status_code == 200
+    assert r_pairs.json()["limit"] == 50
+
+    pq_dir = temp_project_store.project_dir / "pairs" / ("c" * 16) / "scored" / "v0001"
+    pq_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [3.0]}), pq_dir / "p0.parquet")
+    pq.write_table(pa.table({"unique_id_l": ["3"], "unique_id_r": ["4"], "source_dataset_l": ["x"], "match_weight": [4.0]}), pq_dir / "p1.parquet")
+    assert preview_scored_pairs(model_version="v0099", store=temp_project_store).total == 0
+    assert preview_scored_pairs(model_version="v0001", store=temp_project_store).total == 2
+
+    with ProjectStore(tmp_path / "proj_ckpt_edge") as st_ck:
+        st_ck.initialize_layout("Ckpt Edge")
+        other_pool = st_ck.project_dir / "pairs" / ("d" * 16) / "pool"
+        other_pool.mkdir(parents=True, exist_ok=True)
+        (st_ck.project_dir / "pairs" / ("e" * 16)).mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), other_pool / "pool.parquet")
+        st_ck.write_config({**st_ck.read_config(), "active_blocking_hash": "e" * 16})
+        assert get_predict_status(store=st_ck).pool_ready is False
+
+        with st_ck.get_sqlite_session() as sess:
+            sess.add_all(
+                [
+                    Job(id="j_done", kind="score_pool", params_json={"model_version": "v0001"}, status="done"),
+                    Job(id="j_fail", kind="score_full", params_json={"model_version": "v0001"}, status="failed"),
+                    JobCheckpoint(job_id="j_done", step="score", chunk_key="c0", status="done", output_path="p0", row_count=9, duration_ms=1),
+                    JobCheckpoint(job_id="j_done", step="validate", chunk_key="v0", status="done", output_path="v0", row_count=99, duration_ms=1),
+                    JobCheckpoint(job_id="j_done", step="score", chunk_key="c1", status="failed", output_path="p1", row_count=77, duration_ms=1),
+                ]
+            )
+            sess.commit()
+        assert get_predict_status(store=st_ck).scored_pairs_count == 9
+
+        with st_ck.get_sqlite_session() as sess:
+            sess.add(ModelVersion(version="v0002", kind="em", blocking_hash="e" * 16, settings_json={}, applied=True))
+            sess.commit()
+        assert get_predict_status(store=st_ck).scored_pairs_count == 0
+
+        st_ck.get_duckdb_connection().execute("CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id INT)")
+        st_cl = get_predict_status(store=st_ck)
+        assert (st_cl.clusters_model_version, st_cl.clusters_count) == ("v0001", 0)
+
+    with ProjectStore(tmp_path / "proj_gone_dir") as st_gone:
+        st_gone.initialize_layout("Gone")
+        with patch.object(Path, "exists", return_value=False):
+            assert get_predict_status(store=st_gone).pool_ready is False
