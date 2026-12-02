@@ -1157,16 +1157,20 @@ def test_h5_holdout_rejects_negative_band_id_and_nonpositive_band_population(eph
     lnk = predict.create_splink_linker(con, "h5_src", {"link_type": "dedupe_only", "probability_two_random_records_match": 0.2, "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False)
     zero_pop_sql = "SELECT 1 AS band_id, 1.0::DOUBLE AS clerical_match_score, 2.0::DOUBLE AS match_weight, TRUE AS found_by_blocking_rules"
 
-    # Act & Assert: negative band_id rejected when holdout cutpoints or valid band metadata exist
+    # Act & Assert: negative band_id rejected when valid band metadata exists or require_bands/band_populations is provided
     with pytest.raises(ValueError, match="band_id"):
         training.score_holdout_labels_with_linker(lnk, "h5_lbl_neg", cutpoints=(-4.0, 0.0, 4.0))
     with pytest.raises(ValueError, match="band_id"):
-        training.score_holdout_labels_with_linker(lnk, "h5_lbl_all_neg", cutpoints=(-4.0, 0.0, 4.0))
+        training.score_holdout_labels_with_linker(lnk, "h5_lbl_all_neg", cutpoints=(-4.0, 0.0, 4.0), require_bands=True)
     with pytest.raises(ValueError, match="band_id"):
         training.evaluate_holdout_with_linker(lnk, "h5_lbl_neg", [10, 10, 10, 10], cutpoints=(-4.0, 0.0, 4.0))
+    with pytest.raises(ValueError, match="band_id"):
+        training.evaluate_holdout_with_linker(lnk, "h5_lbl_all_neg", [10, 10, 10, 10], cutpoints=(-4.0, 0.0, 4.0))
 
-    # Clerical unfloored mode (cutpoints=[], all band_id=-1) remains allowed
+    # Imported holdout (no pair_band metadata, all band_id=-1) and clerical unfloored mode remain allowed
+    imported_rows = training.score_holdout_labels_with_linker(lnk, "h5_lbl_all_neg", cutpoints=(-4.0, 0.0, 4.0))
     clerical_rows = training.score_holdout_labels_with_linker(lnk, "h5_lbl_all_neg", cutpoints=[])
+    assert len(imported_rows) == 1
     assert len(clerical_rows) == 1
 
     # Non-positive N_h with n_decided > 0 raises ValueError instead of inventing phantom population via GREATEST

@@ -967,13 +967,13 @@ describe('derivePairsFromRecordIds cross-source colon UID parsing', () => {
       convergedFlipRate: null,
     });
 
-    // R5: Minimum label floor requires pos >= 5 and neg >= 5
+    // R5: Minimum label floor requires pos >= 5 and neg >= 5 (gates both prevPoolFlipRate and convergedFlipRate)
     const lowPos = [
       { id: 'lp_2', label_set_id: 'set_1', round_number: 2, status: 'completed', model_out_version: 'v3', pool_flip_rate: 0.002, started_at: '2026-01-02T00:00:00Z', metrics_delta: { positive_labels: 4, negative_labels: 8 } },
       { id: 'lp_1', label_set_id: 'set_1', round_number: 1, status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.003, started_at: '2026-01-01T00:00:00Z', metrics_delta: { positive_labels: 4, negative_labels: 5 } },
     ];
     expect(resolveRoundStabilization(lowPos, 'lp_2', 0.002, false, false, 'set_1')).toEqual({
-      prevPoolFlipRate: 0.003,
+      prevPoolFlipRate: null,
       convergedFlipRate: null,
     });
     const lowNeg = [
@@ -981,7 +981,7 @@ describe('derivePairsFromRecordIds cross-source colon UID parsing', () => {
       { id: 'ln_1', label_set_id: 'set_1', round_number: 1, status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.003, started_at: '2026-01-01T00:00:00Z', metrics_delta: { positive_labels: 5, negative_labels: 4 } },
     ];
     expect(resolveRoundStabilization(lowNeg, 'ln_2', 0.002, false, false, 'set_1')).toEqual({
-      prevPoolFlipRate: 0.003,
+      prevPoolFlipRate: null,
       convergedFlipRate: null,
     });
     expect(resolveRoundStabilization(lowNeg, 'ln_2', 0.002, false, false, 'set_1', { positive: 5, negative: 5 })).toEqual({
