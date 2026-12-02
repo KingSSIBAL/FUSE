@@ -1036,7 +1036,7 @@ describe('useJobEventSync failed-only hydration, non-ISO sort, offline engine & 
   });
 });
 
-describe('useJobEventSync pass-3 precision kills: fallback kind, TZ sort, activeId & reconnect cleanup', () => {
+describe('useJobEventSync train metadata, fallback kind & active-job progress guards', () => {
   beforeEach(resetAll);
   afterEach(() => {
     vi.useRealTimers();
@@ -1044,7 +1044,7 @@ describe('useJobEventSync pass-3 precision kills: fallback kind, TZ sort, active
     resetAll();
   });
 
-  it('kills train setMeta, outputs stale guard, unknown-kind fallback, job.started/progress routing, and activeId terminal guards', async () => {
+  it('updates model flags on train, preserves stale outputs on score_full, handles unknown kinds, and guards active progress across jobs', async () => {
     useUIStore.getState().setSelectedProject('p_p3', {
       id: 'p_p3', name: 'P3', path: 'C:/p3', linkMode: 'dedupe_only',
       activeModelVersion: null, isModelApplied: false, hasSources: true, isProfiled: true,
@@ -1111,7 +1111,7 @@ describe('useJobEventSync pass-3 precision kills: fallback kind, TZ sort, active
   });
 });
 
-describe('useJobEventSync pass-3 precision kills: TZ sort, profile-only & reconnect cleanup', () => {
+describe('useJobEventSync timezone chronological sort, profile-only hydration & reconnect cleanup', () => {
   beforeEach(resetAll);
   afterEach(() => {
     vi.useRealTimers();
@@ -1119,7 +1119,7 @@ describe('useJobEventSync pass-3 precision kills: TZ sort, profile-only & reconn
     resetAll();
   });
 
-  it('kills TZ-offset chronological sort, profile-only hydration, engine.restarted switch guard, connected no-reconnect, and unmount timer clear', async () => {
+  it('sorts timezone-offset timestamps chronologically, skips model sync on profile-only hydration, guards project switch on restart, and clears reconnect timer on unmount', async () => {
     useUIStore.getState().setSelectedProject('p_tz', {
       id: 'p_tz', name: 'TZ', path: 'C:/tz', linkMode: 'dedupe_only',
       activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: false,

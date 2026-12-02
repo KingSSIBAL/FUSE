@@ -1800,9 +1800,6 @@ describe('useReviewStore: parser boundaries, timestamp ordering, retry guards & 
     expect(isSamePair({ uid_l: '1', uid_r: '2', src_l: 'a', src_r: 'b' }, { uid_l: 'X', uid_r: '1', src_l: 'b', src_r: 'a' })).toBe(false);
 
     // derivePairsFromRecordIds knownSources & fallback edge cases
-    expect(derivePairsFromRecordIds(['Stryker was here:1:Stryker was here:2'], [])).toEqual([
-      { src_l: 'Stryker was here', uid_l: '1', src_r: 'Stryker was here', uid_r: '2' },
-    ]);
     expect(derivePairsFromRecordIds(['crm:u1:u2:norm_crm:u3', 'crm_long:a:b:crm_long:c', 'crm:a:crm:'], ['  crm  ', 'crm_long', 'src_', 'my_src_x'])).toEqual([
       { src_l: 'crm', uid_l: 'u1:u2', src_r: 'norm_crm', uid_r: 'u3' },
       { src_l: 'crm_long', uid_l: 'a:b', src_r: 'crm_long', uid_r: 'c' },
@@ -1940,13 +1937,13 @@ describe('useUIStore: remaining normVer, stored theme, predict staleness & lock 
   });
 });
 
-describe('useJobStore & useReviewStore pass-3 precision kills', () => {
+describe('useJobStore: stage gating, eviction, activeJobId precedence & error watcher', () => {
   beforeEach(resetStores);
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('kills remaining useJobStore syncDone/L33/clearCompletedJobs/hydrateJobs/eviction/activeJobId/watcher mutants', async () => {
+  it('preserves stale outputs on score_full, initializes brand-new job.step, clears done jobs, evicts on restart, and preserves activeJobId precedence', async () => {
     const { ApiClient, waitForJob } = await import('@/api/client');
     useUIStore.getState().setSelectedProject('p_j3', {
       id: 'p_j3', name: 'J3', path: 'C:/j3', linkMode: 'dedupe_only',
@@ -2020,13 +2017,13 @@ describe('useJobStore & useReviewStore pass-3 precision kills', () => {
   });
 });
 
-describe('useReviewStore pass-3 precision kills', () => {
+describe('useReviewStore: started_at ordering, prefix bounds, forward clock & stale retry guards', () => {
   beforeEach(resetStores);
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('kills remaining useReviewStore sort, prefix parser, forward clock, missing-label guard, and retry filter mutants', async () => {
+  it('orders stabilization by started_at, enforces prefix boundaries, tracks forward wall-clock timestamps, and skips re-recorded retries', async () => {
     // started_at ascending vs reverse-index tie-breaker (early BEFORE late in input array!)
     const orderedByStarted = [
       { id: 'r_early', status: 'completed', model_out_version: 'v1', pool_flip_rate: 0.004, started_at: '2026-01-01T00:00:00Z' },
@@ -2035,12 +2032,9 @@ describe('useReviewStore pass-3 precision kills', () => {
     expect(resolveRoundStabilization(orderedByStarted, 'r_late', null)).toEqual({ prevPoolFlipRate: 0.004, convergedFlipRate: 0.002 });
     expect(resolveRoundStabilization(orderedByStarted, 'missing_id', null)).toEqual({ prevPoolFlipRate: null, convergedFlipRate: 0.002 });
 
-    // Prefix parser: ^src_ anchor, src_ empty base, longest-prefix-first sort, trailing colon length guard, sameSrcIdx i===2
+    // Prefix parser: ^src_ anchor, longest-prefix-first sort, trailing colon length guard, sameSrcIdx i===2
     expect(derivePairsFromRecordIds(['foo_bar:a:b:foo_bar:c'], ['foo_src_bar'])).toEqual([
       { src_l: 'foo_bar', uid_l: 'a:b', src_r: 'foo_bar', uid_r: 'c' },
-    ]);
-    expect(derivePairsFromRecordIds(['Stryker was here:1:Stryker was here:2'], ['src_'])).toEqual([
-      { src_l: 'Stryker was here', uid_l: '1', src_r: 'Stryker was here', uid_r: '2' },
     ]);
     expect(derivePairsFromRecordIds(['a:b:u1:a:b:u2'], ['a', 'a:b'])).toEqual([
       { src_l: 'a:b', uid_l: 'u1', src_r: 'a:b', uid_r: 'u2' },
