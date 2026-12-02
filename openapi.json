@@ -8091,6 +8091,41 @@
             },
             "type": "array",
             "title": "Round History"
+          },
+          "response_rate": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Response Rate"
+          },
+          "n_unsure": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "N Unsure",
+            "default": 0
+          },
+          "holdout_stale": {
+            "type": "boolean",
+            "title": "Holdout Stale",
+            "default": false
+          },
+          "holdout_stale_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Holdout Stale Reason"
           }
         },
         "additionalProperties": false,
@@ -8719,6 +8754,41 @@
             },
             "type": "array",
             "title": "Band Populations"
+          },
+          "response_rate": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Response Rate"
+          },
+          "n_unsure": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "N Unsure",
+            "default": 0
+          },
+          "holdout_stale": {
+            "type": "boolean",
+            "title": "Holdout Stale",
+            "default": false
+          },
+          "holdout_stale_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Holdout Stale Reason"
           }
         },
         "additionalProperties": false,

@@ -32,4 +32,9 @@ export interface HoldoutMetricsSummary {
   ci_95?: ConfidenceInterval95 | null;
   cutpoints?: number[];
   band_populations?: number[];
+  response_rate?: number | null;
+  /** @minimum 0 */
+  n_unsure?: number;
+  holdout_stale?: boolean;
+  holdout_stale_reason?: string | null;
 }

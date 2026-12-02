@@ -85,4 +85,9 @@ export interface DashboardKpisResponse {
   optimal_threshold_weight?: number | null;
   optimal_threshold_probability?: number | null;
   round_history?: ReviewRoundHistoryItem[];
+  response_rate?: number | null;
+  /** @minimum 0 */
+  n_unsure?: number;
+  holdout_stale?: boolean;
+  holdout_stale_reason?: string | null;
 }
