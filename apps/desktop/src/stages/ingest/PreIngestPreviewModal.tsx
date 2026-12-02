@@ -245,9 +245,8 @@ export function PreIngestPreviewModal({
       withinPortal={false}
       transitionProps={{ duration: 0 }}
       closeButtonProps={{ 'aria-label': 'Close source import preview modal' }}
-      data-testid="pre-ingest-preview-modal"
     >
-      <Stack gap="sm">
+      <Stack gap="sm" data-testid="pre-ingest-preview-modal">
         {items.length > 1 && (
           <Group gap="xs" role="group" aria-label="Selected files to preview">
             {items.map((item, idx) => {
