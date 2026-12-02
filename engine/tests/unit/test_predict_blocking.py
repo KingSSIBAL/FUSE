@@ -896,3 +896,56 @@ def test_block_slice_checkpoint_row_count_numeric_part_sort_and_link_only_fallba
     monkeypatch.setattr(bc, "count_comparisons", lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
     est_lo = pred_mod.estimate_predict_resources(con, {"a": "lo_big", "b": "lo_one"}, ["l.sn = r.sn"], link_type="link_only")
     assert est_lo.estimated_pairs == 100
+
+
+def test_write_slice_partitions_bounds_arrow_batches_to_250k_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _write_slice_partitions caps iter_batches to 250_000 rows while preserving exact partition sizes and cleanup on error."""
+    assert pred_mod.PARTITION_ARROW_BATCH_SIZE == 250_000
+    seen_batch_sizes: list[int] = []
+    orig_iter = pq.ParquetFile.iter_batches
+
+    def _spy_iter(self: pq.ParquetFile, batch_size: int = 65536, **kwargs: Any) -> Any:
+        seen_batch_sizes.append(int(batch_size))
+        return orig_iter(self, batch_size=batch_size, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "iter_batches", _spy_iter)
+    monkeypatch.setattr(pred_mod, "PARTITION_ARROW_BATCH_SIZE", 2)
+
+    out_dir = tmp_path / "part_bound"
+    out_dir.mkdir()
+    src_pq = out_dir / "blocked_1_1.parquet"
+    t11 = pa.table({"unique_id_l": list(range(11)), "unique_id_r": list(range(100, 111)), "match_weight": [1.5] * 11})
+    pq.write_table(t11, src_pq)
+
+    parts = pred_mod._write_slice_partitions(src_pq, out_dir, slice_idx=1, psize=5, ctx=None)
+    assert seen_batch_sizes == [2]
+    assert [p.name for p in parts] == ["blocked_slice_1_part_1.parquet", "blocked_slice_1_part_2.parquet", "blocked_slice_1_part_3.parquet"]
+    assert [pq.read_metadata(p).num_rows for p in parts] == [5, 5, 1]
+    assert not src_pq.exists()
+    assert list(out_dir.glob("*.tmp*")) == []
+    combined = pa.concat_tables([pq.read_table(p) for p in parts])
+    assert combined.column("unique_id_l").to_pylist() == list(range(11))
+    assert pq.read_metadata(parts[0]).row_group(0).column(0).compression == "ZSTD"
+
+    # Cancellation mid-partition closes the ParquetWriter and unlinks .tmp_* cleanly on Windows
+    src_cancel = out_dir / "blocked_2_1.parquet"
+    pq.write_table(t11, src_cancel)
+    can_ev = threading.Event()
+    with ProjectStore(tmp_path / "proj_part_can") as st:
+        st.initialize_layout("PartCan")
+        ctx = JobContext("j_pc", "score_full", {}, st, can_ev)
+        checks = 0
+        orig_check = ctx.check_cancelled
+
+        def _cancel_on_second_batch() -> None:
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                can_ev.set()
+            orig_check()
+
+        monkeypatch.setattr(ctx, "check_cancelled", _cancel_on_second_batch)
+        with pytest.raises(JobCancelledException):
+            pred_mod._write_slice_partitions(src_cancel, out_dir, slice_idx=2, psize=5, ctx=ctx)
+    assert not src_cancel.exists()
+    assert list(out_dir.glob("blocked_slice_2_*")) == []

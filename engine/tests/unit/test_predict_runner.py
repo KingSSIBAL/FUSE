@@ -967,3 +967,31 @@ def test_pool_fast_path_hash_sync_and_three_source_predict_ranges(tmp_path: Path
         pred_mod._run_pool_rescore_fast_path(con, ctx_fin, None, {"active_blocking_hash": "zzz"}, st.project_dir, bhash, prev, pfile, "link_only", MagicMock())
         assert sync_calls == [bhash]
         assert seen_ow == [True, True]
+
+
+def test_resolve_num_chunks_wires_projected_disk_bytes_into_governor_spill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _resolve_num_chunks forwards est.projected_disk_bytes into store.apply_governor_limits(estimated_spill_bytes=...)."""
+    with ProjectStore(tmp_path / "proj_spill_wire") as st:
+        st.initialize_layout("SpillWire")
+        con = st.get_duckdb_connection()
+        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith')")
+        ctx = JobContext("j_sw", "score_full", {}, st, threading.Event())
+        seen_spills: list[int] = []
+        orig_apply = st.apply_governor_limits
+
+        def _spy_apply(c: Any = None, estimated_spill_bytes: int = 0) -> None:
+            seen_spills.append(int(estimated_spill_bytes))
+            orig_apply(c, estimated_spill_bytes=estimated_spill_bytes)
+
+        proj_bytes = 5 * 1024**3
+        monkeypatch.setattr(st, "apply_governor_limits", _spy_apply)
+        monkeypatch.setattr(pred_mod, "estimate_predict_resources", lambda **_kw: pred_mod.PredictResourceEstimate(62_500_000, proj_bytes, 10.0, 20 * 1024**3, True))
+        alt_tmp = tmp_path / "alt_spill_drive"
+        monkeypatch.setattr(st.governor, "resolve_temp_directory", lambda _pt, spill=0: (alt_tmp, 12 * 1024**3) if spill >= proj_bytes else (st.temp_dir, 4 * 1024**3))
+
+        nchunks = pred_mod._resolve_num_chunks(con, ctx, {"num_chunks": 2, "sample_fraction": 1.0}, {"c": "norm_c"}, ["l.surname = r.surname"], st.project_dir, "dedupe_only")
+        assert nchunks == 2
+        assert seen_spills == [proj_bytes]
+        cur_tmp = con.execute("SELECT current_setting('temp_directory')").fetchone()
+        assert cur_tmp is not None
+        assert alt_tmp.resolve() in Path(str(cur_tmp[0])).resolve().parents

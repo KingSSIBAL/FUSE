@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import duckdb
-import pyarrow as pa
 import pyarrow.parquet as pq
 
 from fused_engine import blocking as bc
@@ -37,6 +36,7 @@ if TYPE_CHECKING:
     from fused_engine.splink_layer.predict import Linker
 
 BLOCKING_PARTITION_SIZE: int = 2_000_000
+PARTITION_ARROW_BATCH_SIZE: int = 250_000
 MAX_AUTO_BLOCK_SLICES: int = 256
 _PROGRESS_TOTAL: int = 1000
 _BASE_EMPTY = (
@@ -385,24 +385,72 @@ def _cached_block_files(ctx: JobContext | None, is_1d: bool, tot_r: int, skey: s
     return parts if (is_1d and has_parts) else ([target] if t_ok else (parts if has_parts else None))
 
 
-def _write_slice_partitions(target: Path, out_path: Path, slice_idx: int, psize: int, ctx: JobContext | None) -> list[Path]:
-    pfiles: list[Path] = []
+@dataclass
+class _PartitionWriterState:
+    out_path: Path
+    slice_idx: int
+    psize: int
+    schema: Any
+    pfiles: list[Path]
+    writer: pq.ParquetWriter | None = None
     pt: Path | None = None
-    try:
-        with pq.ParquetFile(target) as pf:
-            for k, batch in enumerate(pf.iter_batches(batch_size=psize), start=1):
-                if ctx is not None:
-                    ctx.check_cancelled()
-                pp = out_path / f"blocked_slice_{slice_idx}_part_{k}.parquet"
-                pt = out_path / f"blocked_slice_{slice_idx}_part_{k}.tmp_{uuid.uuid4().hex[:8]}.parquet"
-                pq.write_table(pa.Table.from_batches([batch]), pt, compression="ZSTD", row_group_size=122880)
-                su.replace_atomic(pt, pp)
-                pt = None
-                pfiles.append(pp)
-    except Exception:
-        for f in [pt, *pfiles, target] if pt is not None else [*pfiles, target]:
+    pp: Path | None = None
+    part_idx: int = 0
+    written: int = 0
+
+    def write_slice(self, batch: Any) -> None:
+        if self.writer is None:
+            self.part_idx += 1
+            self.written = 0
+            self.pp = self.out_path / f"blocked_slice_{self.slice_idx}_part_{self.part_idx}.parquet"
+            self.pt = self.out_path / f"blocked_slice_{self.slice_idx}_part_{self.part_idx}.tmp_{uuid.uuid4().hex[:8]}.parquet"
+            self.writer = pq.ParquetWriter(self.pt, self.schema, compression="ZSTD")
+        self.writer.write_batch(batch, row_group_size=122880)
+        self.written += int(batch.num_rows)
+        if self.written >= self.psize:
+            self.flush()
+
+    def flush(self) -> None:
+        if self.writer is None or self.pt is None or self.pp is None:
+            return
+        self.writer.close()
+        self.writer = None
+        su.replace_atomic(self.pt, self.pp)
+        self.pfiles.append(self.pp)
+        self.pt = self.pp = None
+
+    def abort(self, target: Path) -> None:
+        if self.writer is not None:
+            with contextlib.suppress(Exception):
+                self.writer.close()
+            self.writer = None
+        for f in [self.pt, *self.pfiles, target] if self.pt is not None else [*self.pfiles, target]:
             with contextlib.suppress(OSError):
                 f.unlink(missing_ok=True)
+
+
+def _write_slice_partitions(target: Path, out_path: Path, slice_idx: int, psize: int, ctx: JobContext | None) -> list[Path]:
+    pfiles: list[Path] = []
+    state: _PartitionWriterState | None = None
+    batch_cap = max(1, min(psize, PARTITION_ARROW_BATCH_SIZE))
+    try:
+        with pq.ParquetFile(target) as pf:
+            state = _PartitionWriterState(out_path, slice_idx, psize, pf.schema_arrow, pfiles)
+            for batch in pf.iter_batches(batch_size=batch_cap):
+                offset = 0
+                while offset < batch.num_rows:
+                    if ctx is not None:
+                        ctx.check_cancelled()
+                    take = min(batch.num_rows - offset, psize - (state.written if state.writer is not None else 0))
+                    state.write_slice(batch.slice(offset, take))
+                    offset += take
+            state.flush()
+    except Exception:
+        if state is not None:
+            state.abort(target)
+        else:
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
         raise
     with contextlib.suppress(OSError):
         target.unlink(missing_ok=True)
@@ -711,6 +759,9 @@ def _resolve_num_chunks(con: duckdb.DuckDBPyConnection, ctx: JobContext, params:
         tot_r = sum(su.count_table_rows(con, t, ctx.store) for t in tbl_map.values())
         sfrac = 1.0 if tot_r <= 100_000 else (0.20 if tot_r <= 1_000_000 else 0.05)
     est = estimate_predict_resources(con=con, input_tables=tbl_map, rules=rules, sample_fraction=sfrac, project_dir=None if ctx.store.in_memory else base_dir, raise_if_insufficient=True, store=ctx.store, link_type=link_mode)
+    with contextlib.suppress(Exception):
+        ctx.store.apply_governor_limits(con, estimated_spill_bytes=est.projected_disk_bytes)
+    ctx.check_cancelled()
     if (rc := params.get("num_chunks")) is not None:
         return max(1, int(rc))
     try:

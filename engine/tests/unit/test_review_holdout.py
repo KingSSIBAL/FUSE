@@ -523,3 +523,41 @@ async def test_holdout_worksheet_owasp_sanitizes_source_and_uid_and_aligns_reimp
         assert rr.status == "completed"
         lc = s.execute(text("SELECT source_dataset_l, unique_id_l, source_dataset_r, unique_id_r FROM labels_current WHERE round_id = 'rr_cwe'")).fetchone()
         assert lc == ("-ext", "+99", "-ext", "=CMD|1") or lc == ("-ext", "=CMD|1", "-ext", "+99")
+
+
+def test_sample_holdout_bands_separates_count_and_uses_pair_id_hash(tmp_path: Path) -> None:
+    """Verify holdout 4-band sampler separates COUNT(*) from ORDER BY LIMIT and groups/anti-joins on 64-bit UBIGINT pair_id."""
+    b_pq, s_pq, total_blocked = _write_synthetic_holdout_parquets(tmp_path)
+    raw_con = duckdb.connect(":memory:")
+    executed_sql: list[str] = []
+
+    class _SpyCon:
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            executed_sql.append(sql)
+            return raw_con.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(raw_con, name)
+
+    try:
+        spy: Any = _SpyCon()
+        res = sample_holdout_bands(spy, [b_pq], [s_pq], n_per_band=50, seed=42)
+        assert res["N_h"] == [600, 400, 80, 300]
+        assert sum(res["N_h"]) == total_blocked
+        assert res["n_sampled"] == [50, 50, 50, 50]
+
+        assert all("COUNT(*) OVER ()" not in q for q in executed_sql)
+        assert any("GROUP BY pair_id" in q and "::UBIGINT AS pair_id" in q for q in executed_sql)
+        assert any("ANTI JOIN" in q and "b.pair_id = s.pair_id" in q and "GROUP BY b.pair_id" in q for q in executed_sql)
+        assert all("GROUP BY canon_src_l, uid_l, canon_src_r, uid_r" not in q for q in executed_sql)
+        assert all("GROUP BY b.canon_src_l, b.uid_l, b.canon_src_r, b.uid_r" not in q for q in executed_sql)
+
+        # Fallback without blocked_src also groups on pair_id and returns exact counts
+        executed_sql.clear()
+        res_no_blk = sample_holdout_bands(spy, None, [s_pq], n_per_band=25, seed=42)
+        assert res_no_blk["N_h"] == [50, 400, 80, 300]
+        assert res_no_blk["n_sampled"] == [25, 25, 25, 25]
+        assert all("COUNT(*) OVER ()" not in q for q in executed_sql)
+        assert all("GROUP BY canon_src_l, uid_l, canon_src_r, uid_r" not in q for q in executed_sql)
+    finally:
+        raw_con.close()

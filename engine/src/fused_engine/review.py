@@ -428,6 +428,8 @@ def _holdout_norm_rel_sql(con: Any, src: Any, *, preferred_uid: str | None, defa
     mp_expr = f"CAST({mp} AS DOUBLE)" if with_scores and mw.lower() in cols else "NULL::DOUBLE"
     pair_excl = _pair_excl_sql(pair_tbl, u_l, s_l, u_r, s_r)
     return (
+        "SELECT hash(canon_src_l, uid_l, canon_src_r, uid_r)::UBIGINT AS pair_id, "
+        "canon_src_l, uid_l, canon_src_r, uid_r, match_weight, match_probability FROM ("
         "SELECT CASE WHEN is_canon THEN raw_src_l ELSE raw_src_r END AS canon_src_l, "
         "CASE WHEN is_canon THEN raw_uid_l ELSE raw_uid_r END AS uid_l, "
         "CASE WHEN is_canon THEN raw_src_r ELSE raw_src_l END AS canon_src_r, "
@@ -437,7 +439,7 @@ def _holdout_norm_rel_sql(con: Any, src: Any, *, preferred_uid: str | None, defa
         "(raw_src_l < raw_src_r OR (raw_src_l = raw_src_r AND raw_uid_l <= raw_uid_r)) AS is_canon "
         f"FROM (SELECT {s_l} AS raw_src_l, {u_l} AS raw_uid_l, {s_r} AS raw_src_r, {u_r} AS raw_uid_r, "
         f"{mw_expr} AS match_weight, {mp_expr} AS match_probability FROM {src_sql} "
-        f"WHERE ({u_l} != {u_r} OR {s_l} != {s_r}){pair_excl}))"
+        f"WHERE ({u_l} != {u_r} OR {s_l} != {s_r}){pair_excl})))"
     )
 
 
@@ -466,18 +468,10 @@ def _sample_band_rows(con: Any, rel_sql: str, band: int, limit_k: int, seed: int
 
 
 def _sample_band0_count_and_rows(con: Any, b0_sql: str, limit_k: int, seed: int, *, default_mw: float) -> tuple[int, list[dict[str, Any]]]:
-    if limit_k <= 0:
-        return int((con.execute(f"SELECT COUNT(*) FROM ({b0_sql})").fetchone() or (0,))[0]), []
-    q = (
-        f"WITH b0 AS ({b0_sql}) "
-        "SELECT canon_src_l, uid_l, canon_src_r, uid_r, match_weight, match_probability, COUNT(*) OVER () AS __fuse_b0_cnt "
-        "FROM b0 "
-        f"ORDER BY hash(canon_src_l, uid_l, canon_src_r, uid_r, {int(seed)}) ASC, canon_src_l ASC, uid_l ASC, canon_src_r ASC, uid_r ASC "
-        f"LIMIT {int(limit_k)}"
-    )
-    if not (fetched := con.execute(q).fetchall()):
-        return 0, []
-    return int(fetched[0][6]), _format_band_sample_rows(fetched, 0, seed, default_mw=default_mw)
+    cnt = int((con.execute(f"SELECT COUNT(*) FROM ({b0_sql})").fetchone() or (0,))[0])
+    if cnt <= 0 or limit_k <= 0:
+        return cnt, []
+    return cnt, _sample_band_rows(con, b0_sql, 0, limit_k, seed, default_mw=default_mw)
 
 
 def _interleave_holdout_bands(band_samples: list[list[dict[str, Any]]]) -> tuple[list[dict[str, Any]], list[str], dict[str, int]]:
@@ -497,12 +491,18 @@ def _band0_rel_sql(con: Any, blocked_src: Any, scored_norm_sql: str, q_ho_scored
     if has_blocked:
         blocked_norm = _holdout_norm_rel_sql(con, blocked_src, preferred_uid=preferred_uid, default_source=default_source, pair_tbl=pair_tbl, with_scores=False)
         return (
-            "SELECT b.canon_src_l, b.uid_l, b.canon_src_r, b.uid_r, MAX(b.match_weight) AS match_weight, MAX(b.match_probability) AS match_probability "
-            f"FROM ({blocked_norm}) b ANTI JOIN {q_ho_scored} s "
-            "ON b.canon_src_l = s.canon_src_l AND b.uid_l = s.uid_l AND b.canon_src_r = s.canon_src_r AND b.uid_r = s.uid_r "
-            "GROUP BY b.canon_src_l, b.uid_l, b.canon_src_r, b.uid_r"
+            "SELECT b.pair_id, ANY_VALUE(b.canon_src_l) AS canon_src_l, ANY_VALUE(b.uid_l) AS uid_l, "
+            "ANY_VALUE(b.canon_src_r) AS canon_src_r, ANY_VALUE(b.uid_r) AS uid_r, "
+            "MAX(b.match_weight) AS match_weight, MAX(b.match_probability) AS match_probability "
+            f"FROM ({blocked_norm}) b ANTI JOIN {q_ho_scored} s ON b.pair_id = s.pair_id "
+            "GROUP BY b.pair_id"
         )
-    return f"SELECT canon_src_l, uid_l, canon_src_r, uid_r, MAX(match_weight) AS match_weight, MAX(match_probability) AS match_probability FROM ({scored_norm_sql}) WHERE match_weight < {c0} GROUP BY canon_src_l, uid_l, canon_src_r, uid_r"
+    return (
+        "SELECT pair_id, ANY_VALUE(canon_src_l) AS canon_src_l, ANY_VALUE(uid_l) AS uid_l, "
+        "ANY_VALUE(canon_src_r) AS canon_src_r, ANY_VALUE(uid_r) AS uid_r, "
+        "MAX(match_weight) AS match_weight, MAX(match_probability) AS match_probability "
+        f"FROM ({scored_norm_sql}) WHERE match_weight < {c0} GROUP BY pair_id"
+    )
 
 
 def sample_holdout_bands(
@@ -522,10 +522,11 @@ def sample_holdout_bands(
         try:
             con.execute(
                 f"CREATE OR REPLACE TEMP TABLE {q_ho} AS "
-                "SELECT canon_src_l, uid_l, canon_src_r, uid_r, "
+                "SELECT pair_id, ANY_VALUE(canon_src_l) AS canon_src_l, ANY_VALUE(uid_l) AS uid_l, "
+                "ANY_VALUE(canon_src_r) AS canon_src_r, ANY_VALUE(uid_r) AS uid_r, "
                 "MAX(match_weight) AS match_weight, MAX(match_probability) AS match_probability, "
                 f"CASE WHEN MAX(match_weight) >= {c2} THEN 3 WHEN MAX(match_weight) >= {c1} THEN 2 ELSE 1 END AS band "
-                f"FROM ({scored_norm}) WHERE match_weight >= {c0} GROUP BY canon_src_l, uid_l, canon_src_r, uid_r"
+                f"FROM ({scored_norm}) WHERE match_weight >= {c0} GROUP BY pair_id"
             )
             for b_val, cnt_val in con.execute(f"SELECT band, COUNT(*) FROM {q_ho} GROUP BY band").fetchall():
                 n_h[int(b_val)] = int(cnt_val)

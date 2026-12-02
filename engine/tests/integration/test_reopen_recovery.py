@@ -361,7 +361,8 @@ async def test_governor_sse_replay_coalescing_and_s19_logging(temp_project_store
     assert gov.calculate_duckdb_memory_limit() >= gov_mod.MIN_DUCKDB_MEMORY_BYTES
     assert gov.get_process_rss_bytes() > 0
 
-    cases = ((8 * 1024**3, 500 * 1024**2, True, 1, "MiB"), (4 * 1024**3, 50 * 1024**2, True, 1, "256MiB"), (128 * 1024**3, 64 * 1024**3, False, max(1, os.cpu_count() or 1), "GiB"))
+    hi_thr = min(max(1, os.cpu_count() or 1), max(1, int(0.45 * 64 * 1024**3) // (384 << 20)))
+    cases = ((8 * 1024**3, 500 * 1024**2, True, 1, "MiB"), (4 * 1024**3, 50 * 1024**2, True, 1, "256MiB"), (128 * 1024**3, 64 * 1024**3, False, hi_thr, "GiB"))
     for tot, av, low, thr, unit in cases:
         with patch.object(gov, "get_memory_info", return_value=gov_mod.MemoryInfo(tot, av)):
             assert (gov.is_low_memory(), gov.calculate_threads()) == (low, thr)

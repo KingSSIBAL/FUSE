@@ -75,7 +75,7 @@ def test_memory_governor_hysteresis_and_monotonic_bounds_properties(samples: lis
             chosen_dir, max_spill = gov.resolve_temp_directory(proj_tmp, est_spill)
 
         assert low_flag is (raw_avail < LOW_MEMORY_THRESHOLD_BYTES)
-        assert threads == (1 if raw_avail < 1024**3 else cpu_cnt)
+        assert threads == min(cpu_cnt, max(1, limit_b // (384 << 20)))
         assert limit_b >= MIN_DUCKDB_MEMORY_BYTES
         assert max_spill >= MIN_DUCKDB_MEMORY_BYTES
         expected_dir = fallback_tmp if (proj_free < est_spill + (2 << 30) and proj_free < 32 * 1024**3) else proj_tmp
