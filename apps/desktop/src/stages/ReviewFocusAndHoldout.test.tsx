@@ -68,7 +68,7 @@ describe('ReviewFocusAndHoldout round numbering and dashboard invalidation', () 
       http.get('*/api/v1/review/rounds', () =>
         HttpResponse.json([{ id: 'r_inv', round_number: 1, label_set_id: 'set_1', status: 'in_progress', current_index: 0, record_ids: ['default:1:default:2', 'default:3:default:4'] }]),
       ),
-      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 0 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 0, truth_col: 'cluster' })),
       http.get('*/api/v1/review/tool-ticket', () => HttpResponse.json({ ticket_id: 'tkt_inv', nonce: 'abc', url: '/api/v1/review/tool/tkt_inv', expires_in_s: 60 })),
       http.post('*/api/v1/charts/score-pair', () => HttpResponse.json({ spec: null })),
       http.put('*/api/v1/review/rounds/:id/cursor', () => HttpResponse.json({ status: 'ok' })),
@@ -112,7 +112,7 @@ describe('ReviewFocusAndHoldout button double-click guards and retrain error han
           resolveRoundPost = r;
         });
       }),
-      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.85, labels_count: 0 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.85, labels_count: 0, truth_col: 'cluster' })),
       http.get('*/api/v1/review/tool-ticket', () => HttpResponse.json({ ticket_id: 'tkt_dbl', nonce: 'abc', url: '/api/v1/review/tool/tkt_dbl', expires_in_s: 60 })),
       http.post('*/api/v1/review/rounds/:id/auto-label', () => {
         autoPosts += 1;
@@ -208,7 +208,7 @@ describe('ReviewFocusAndHoldout auto-start pending queue and colonless pairs fal
         createdRounds += 1;
         return HttpResponse.json({ id: `r_auto_${createdRounds}` });
       }),
-      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 0 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 0, truth_col: 'cluster' })),
       http.get('*/api/v1/review/tool-ticket', () => HttpResponse.json({ ticket_id: 'tkt_pa', nonce: 'abc', url: '/api/v1/review/tool/tkt_pa', expires_in_s: 60 })),
     );
 
@@ -240,7 +240,7 @@ describe('ReviewFocusAndHoldout auto-start pending queue and colonless pairs fal
           ],
         });
       }),
-      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 0 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 0, truth_col: 'cluster' })),
       http.get('*/api/v1/review/tool-ticket', () => HttpResponse.json({ ticket_id: 'tkt_nc', nonce: 'abc', url: '/api/v1/review/tool/tkt_nc', expires_in_s: 60 })),
       http.post('*/api/v1/charts/score-pair', () => HttpResponse.json({ spec: null })),
     );
@@ -343,7 +343,7 @@ describe('ReviewFocusAndHoldout Apply Model double-click and column visibility t
       http.get('*/api/v1/review/rounds', () =>
         HttpResponse.json([{ id: 'r_cols', round_number: 1, label_set_id: 'set_1', status: 'in_progress', current_index: 0, record_ids: ['default:1:default:2'] }]),
       ),
-      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 0 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 0, truth_col: 'cluster' })),
       http.get('*/api/v1/review/tool-ticket', () => HttpResponse.json({ ticket_id: 'tkt_cols', nonce, url: '/api/v1/review/tool/tkt_cols', expires_in_s: 60 })),
       http.post('*/api/v1/charts/score-pair', () => HttpResponse.json({ spec: null })),
     );
@@ -429,7 +429,7 @@ describe('ReviewFocusAndHoldout project switch aborts and query key qualificatio
         }
         return HttpResponse.json(roundsPayload);
       }),
-      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, truth_col: 'cluster' })),
       http.get('*/api/v1/training/models', () => HttpResponse.json({ rows: [] })),
       http.get('*/api/v1/review/tool-ticket', () => HttpResponse.json({ ticket_id: 'tkt_aba', nonce: '0123456789abcdef0123456789abcdef', url: '/api/v1/review/tool/tkt_aba', expires_in_s: 60 })),
       http.post('*/api/v1/charts/score-pair', () => HttpResponse.json({ spec: null })),
@@ -530,7 +530,7 @@ describe('ReviewFocusAndHoldout query key qualification and async continuation a
       http.get('*/api/v1/review/rounds', () => HttpResponse.json(useUIStore.getState().currentProjectId === 'proj_b'
         ? [{ id: 'rb', label_set_id: 'sb', status: 'completed', current_index: 1, record_ids: ['default:1:default:2'], model_out_version: 'v2' }]
         : [{ id: 'ra', label_set_id: 'sa', status: 'in_progress', current_index: 0, record_ids: ['default:1:default:2'], model_in_version: 'v1' }])),
-      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, truth_col: 'cluster' })),
       http.get('*/api/v1/training/models', () => HttpResponse.json({ rows: [] })),
       http.get('*/api/v1/review/tool-ticket', () => {
         ticketCalls += 1;
@@ -896,7 +896,7 @@ describe('ReviewFocusAndHoldout tool-ticket scores_visible and postMessage revea
       http.get('*/api/v1/review/rounds', () =>
         HttpResponse.json([{ id: 'r_sv', round_number: 1, label_set_id: 'set_1', status: 'in_progress', current_index: 0, model_in_version: 'v0002', record_ids: ['default:1:default:2', 'default:3:default:4'] }]),
       ),
-      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 0 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 0, truth_col: 'cluster' })),
       http.get('*/api/v1/review/tool-ticket', ({ request }) => {
         const sp = new URL(request.url).searchParams;
         ticketQueries.push({ scores_visible: sp.get('scores_visible'), model_version: sp.get('model_version') });
@@ -979,7 +979,7 @@ describe('ReviewFocusAndHoldout project-wide blind holdout lock and Bridge Focus
           },
         ]),
       ),
-      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 0 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 0, truth_col: 'cluster' })),
       http.get('*/api/v1/review/tool-ticket', ({ request }) => {
         ticketScoresVis.push(new URL(request.url).searchParams.get('scores_visible'));
         return HttpResponse.json({ ticket_id: 't_lock', nonce: '0123456789abcdef0123456789abcdef', url: '/api/v1/review/tool/t_lock', expires_in_s: 60 });
@@ -1267,7 +1267,7 @@ describe('ReviewFocusAndHoldout 70/30 Focus Mode split, shortcut strip, clerical
           },
         ]),
       ),
-      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 0 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 0, truth_col: 'cluster' })),
       http.get('*/api/v1/review/tool-ticket', () =>
         HttpResponse.json({ ticket_id: 't_fm', nonce, url: '/api/v1/review/tool/t_fm', expires_in_s: 60 }),
       ),
@@ -1315,7 +1315,14 @@ describe('ReviewFocusAndHoldout 70/30 Focus Mode split, shortcut strip, clerical
     expect(shortcutStrip.textContent).toContain('Match');
     expect(shortcutStrip.textContent).toContain('Non-match');
     expect(shortcutStrip.textContent).toContain('Unsure');
+    expect(shortcutStrip.textContent).toContain('Retrain');
     expect(shortcutStrip.textContent).toContain('Exit focus');
+
+    const progressGroup = screen.getByTestId('focus-progress-group');
+    expect(progressGroup.textContent).toContain('Labeled 0 / 2');
+    const progressBar = screen.getByRole('progressbar', { name: 'Review round labeling progress' });
+    expect(progressBar.getAttribute('aria-valuenow')).toBe('0');
+    expect(screen.getByTestId('focus-queue-source-badge').textContent).toBe('source: uncertain');
 
     expect(screen.queryByText('Bayesian Evidence Breakdown')).toBeNull();
     expect(scorePairCalls).toBe(0);
@@ -1337,6 +1344,8 @@ describe('ReviewFocusAndHoldout 70/30 Focus Mode split, shortcut strip, clerical
         note: 'Confirmed middle name',
       });
     });
+    expect(screen.getByTestId('focus-progress-group').textContent).toContain('Labeled 1 / 2');
+    expect(screen.getByRole('progressbar', { name: 'Review round labeling progress' }).getAttribute('aria-valuenow')).toBe('50');
 
     expect(await axe(container)).toHaveNoViolations();
   });

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react';
-import { Activity, Cpu, Filter, GitMerge, Network, Sliders } from 'lucide-react';
-import { Group, Stack, Tabs, Text, Title } from '@mantine/core';
+import { Activity, Cpu, Filter, GitMerge, Lock, Network, Sliders } from 'lucide-react';
+import { Alert, Group, Stack, Tabs, Text, Title } from '@mantine/core';
 import { useQuery } from '@tanstack/react-query';
 import { idleOpenapiQuery, withQueryKey } from '@/api/client';
 import { useEngine } from '@/context/EngineContext';
@@ -16,6 +16,13 @@ import { DiagnosticsChartsCard } from '@/features/matching/TrainingOptionsPanel'
 import { TrainingPanel } from './matching/TrainingPanel';
 import { PredictClusterSlider } from './matching/PredictClusterSlider';
 
+const MATCHING_LOCK_TOKENS = ['import', 'normalize', 'train', 'retrain', 'predict', 'score_full', 'score_pool', 'cluster'] as const;
+
+function isMatchingLockingJobKind(kind: string): boolean {
+  const low = kind.trim().toLowerCase();
+  return MATCHING_LOCK_TOKENS.some((t) => low === t || low.startsWith(`${t}_`));
+}
+
 export function MatchingView(): React.JSX.Element {
   const matchingSubStep = useUIStore((s) => s.activeSubStep.matching);
   const setActiveSubStep = useUIStore((s) => s.setActiveSubStep);
@@ -30,6 +37,17 @@ export function MatchingView(): React.JSX.Element {
     const id = s.activeJobId ?? s.recentJobIds[0];
     return id ? (s.jobs[id]?.kind ?? null) : null;
   });
+  const lockingJob = useJobStore((s) => {
+    for (const id of s.activeJobIds) {
+      const j = s.jobs[id];
+      if (j && (j.status === 'running' || j.status === 'queued') && isMatchingLockingJobKind(j.kind)) return j;
+    }
+    for (const j of Object.values(s.jobs)) {
+      if ((j.status === 'running' || j.status === 'queued') && isMatchingLockingJobKind(j.kind)) return j;
+    }
+    return null;
+  });
+  const isMatchingLocked = Boolean(lockingJob);
   const { client } = useEngine();
   const q = client?.query ?? idleOpenapiQuery;
 
@@ -93,17 +111,29 @@ export function MatchingView(): React.JSX.Element {
             {canDiagnostics ? 'Diagnostics' : 'Diagnostics (Train or Predict first)'}
           </Tabs.Tab>
         </Tabs.List>
-        <Tabs.Panel value="blocking" pt="sm"><BlockingEditor /></Tabs.Panel>
-        <Tabs.Panel value="comparisons" pt="sm"><ComparisonBuilder /></Tabs.Panel>
+        {isMatchingLocked && lockingJob && currentTab !== 'diagnostics' && (
+          <Alert color="blue" icon={<Lock size={16} aria-hidden="true" />} role="status" data-testid="config-soft-lock-banner" mt="sm">
+            <Text size="xs">Configuration is read-only while &apos;{lockingJob.kind}&apos; job is in progress. Editing resumes automatically when the job finishes.</Text>
+          </Alert>
+        )}
+        <Tabs.Panel value="blocking" pt="sm">
+          <fieldset disabled={isMatchingLocked} className="min-w-0 border-0 p-0 m-0"><BlockingEditor /></fieldset>
+        </Tabs.Panel>
+        <Tabs.Panel value="comparisons" pt="sm">
+          <fieldset disabled={isMatchingLocked} className="min-w-0 border-0 p-0 m-0"><ComparisonBuilder /></fieldset>
+        </Tabs.Panel>
         <Tabs.Panel value="training" pt="sm" keepMounted>
-          <TrainingPanel
-            isActive={currentTab === 'training'}
-            onModelApplied={(ver) => { updateProjectMetadata({ hasModel: true, activeModelVersion: ver, isModelApplied: true }); }}
-          />
+          <fieldset disabled={isMatchingLocked} className="min-w-0 border-0 p-0 m-0">
+            <TrainingPanel
+              isActive={currentTab === 'training'}
+              onModelApplied={(ver) => { updateProjectMetadata({ hasModel: true, activeModelVersion: ver, isModelApplied: true }); }}
+            />
+          </fieldset>
         </Tabs.Panel>
         <Tabs.Panel value="predict" pt="sm" keepMounted>
           <PredictClusterSlider
             isActive={currentTab === 'predict'}
+            isLocked={isMatchingLocked}
             onRunPredict={(th) => {
               updateProjectMetadata({ hasPredictions: true, hasClusters: true, decisionThreshold: th });
               useUIStore.getState().setStageStatus('matching', 'done');

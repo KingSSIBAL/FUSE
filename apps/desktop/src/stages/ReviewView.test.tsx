@@ -54,7 +54,7 @@ describe('ReviewView Okabe-Ito styling, keyboard shortcuts, and accessibility', 
           record_ids: ['default:1:default:2', 'default:3:default:4', 'default:5:default:6', 'default:7:default:8'],
         },
       ])),
-      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.88, labels_count: 0 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.88, labels_count: 0, truth_col: 'cluster' })),
       http.get('*/api/v1/review/tool-ticket', () =>
         HttpResponse.json({ ticket_id: 'tkt_1', nonce: '0123456789abcdef0123456789abcdef', url: '/api/v1/review/tool/tkt_1', expires_in_s: 60 }),
       ),
@@ -115,7 +115,7 @@ describe('ReviewView Okabe-Ito styling, keyboard shortcuts, and accessibility', 
   it('has no accessibility violations in ReviewView', async () => {
     server.use(
       http.get('*/api/v1/review/rounds', () => HttpResponse.json([])),
-      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.88, labels_count: 0 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.88, labels_count: 0, truth_col: 'cluster' })),
       http.get('*/api/v1/review/tool-ticket', () =>
         HttpResponse.json({ ticket_id: 'tkt_axe', nonce: '0123456789abcdef0123456789abcdef', url: '/api/v1/review/tool/tkt_axe', expires_in_s: 60 }),
       ),
@@ -136,7 +136,7 @@ describe('ReviewView oracle auto-label and in-place apply', () => {
       http.get('*/api/v1/review/rounds', () =>
         HttpResponse.json([{ id: 'round_sim_1', label_set_id: 'set_1', status: 'in_progress', current_index: 0, record_ids: ['default:1:default:2'] }]),
       ),
-      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.88, labels_count: 0 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.88, labels_count: 0, truth_col: 'cluster' })),
       http.get('*/api/v1/review/tool-ticket', () =>
         HttpResponse.json({ ticket_id: 'tkt_1', nonce: '0123456789abcdef0123456789abcdef', url: '/api/v1/review/tool/tkt_1', expires_in_s: 60 }),
       ),
@@ -357,7 +357,7 @@ describe('ReviewView mid-round resume and iframe FUSE.labels', () => {
           },
         ]),
       ),
-      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.88, labels_count: 0 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.88, labels_count: 0, truth_col: 'cluster' })),
       http.get('*/api/v1/review/tool-ticket', () =>
         HttpResponse.json({ ticket_id: 'tkt_if', nonce, url: '/api/v1/review/tool/tkt_if', expires_in_s: 60 }),
       ),
@@ -986,5 +986,135 @@ describe('ReviewView cross-source colon UIDs and 2-round stabilization gate', ()
       expect(clusterBodies).toContainEqual(expect.objectContaining({ threshold_match_weight: 35.4 }));
       expect(useUIStore.getState().projectMetadata?.decisionThreshold).toBe(35.4);
     });
+  });
+});
+
+describe('ReviewView oracle banner truthCol guard and R retrain shortcut', () => {
+  beforeEach(() => {
+    resetReviewTestState();
+  });
+
+  it('hides oracle auto-label banner when truthCol is undefined/null/empty and renders truthCol code directly when set', async () => {
+    let kpiPayload: Record<string, unknown> = { f1: 0.88, labels_count: 0 };
+    server.use(
+      http.get('*/api/v1/review/rounds', () =>
+        HttpResponse.json([{ id: 'r_tc', label_set_id: 'set_1', status: 'in_progress', current_index: 0, record_ids: ['default:1:default:2'] }]),
+      ),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json(kpiPayload)),
+      http.get('*/api/v1/review/tool-ticket', () => HttpResponse.json({ ticket_id: 'tkt_tc', nonce: 'abc', url: '/api/v1/review/tool/tkt_tc', expires_in_s: 60 })),
+    );
+
+    const first = renderWithProviders(<ReviewView />);
+    await screen.findByTitle('Splink Review Framing');
+    await waitFor(() => expect(screen.queryByTestId('auto-label-round-btn')).toBeNull());
+    first.unmount();
+
+    for (const badVal of [null, '']) {
+      resetReviewTestState();
+      kpiPayload = { f1: 0.88, labels_count: 0, truth_col: badVal };
+      const view = renderWithProviders(<ReviewView />);
+      await screen.findByTitle('Splink Review Framing');
+      await waitFor(() => expect(screen.queryByTestId('auto-label-round-btn')).toBeNull());
+      view.unmount();
+    }
+
+    resetReviewTestState();
+    kpiPayload = { f1: 0.88, labels_count: 0, truth_col: 'entity_id' };
+    renderWithProviders(<ReviewView />);
+    const autoBtn = await screen.findByTestId('auto-label-round-btn');
+    expect(autoBtn).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('entity_id').tagName.toLowerCase()).toBe('code');
+  });
+
+  it('triggers retrain via R shortcut on completed Phase 1 summary and Focus Mode, while respecting modal/holdout/retrained/zero-label guards', async () => {
+    let retrainCalls = 0;
+    let roundsPayload: Array<Record<string, unknown>> = [
+      { id: 'r_hk_done', round_number: 1, label_set_id: 'set_1', status: 'ready_to_retrain', current_index: 1, labeled_count: 1, record_ids: ['default:1:default:2'], model_in_version: 'v1' },
+    ];
+
+    server.use(
+      http.get('*/api/v1/review/rounds', () => HttpResponse.json(roundsPayload)),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.91, labels_count: 1, truth_col: null })),
+      http.get('*/api/v1/review/tool-ticket', () => HttpResponse.json({ ticket_id: 'tkt_r', nonce: 'abc', url: '/api/v1/review/tool/tkt_r', expires_in_s: 60 })),
+      http.post('*/api/v1/review/rounds/:id/retrain', () => {
+        retrainCalls += 1;
+        return HttpResponse.json({ job_id: `job_rt_${String(retrainCalls)}` });
+      }),
+      http.get('*/api/v1/jobs/:id', () => HttpResponse.json({ status: 'done' })),
+    );
+
+    const view1 = renderWithProviders(<ReviewView />);
+    await screen.findByText('Review Round 1 Complete');
+
+    act(() => { useUIStore.getState().openModal('shortcuts'); });
+    fireEvent.keyDown(document.body, { key: 'r', bubbles: true });
+    expect(retrainCalls).toBe(0);
+
+    act(() => { useUIStore.getState().closeModal(); });
+    act(() => {
+      useReviewStore.setState({
+        pendingSubmissions: {
+          'default:::1:::default:::2': {
+            round_id: 'r_hk_done',
+            uid_l: '1',
+            src_l: 'default',
+            uid_r: '2',
+            src_r: 'default',
+            clerical_match_score: 1.0,
+            decision: 'match',
+            reviewer: 'reviewer',
+            queue_source: 'uncertain',
+            timestamp: 1,
+            status: 'pending',
+            retryCount: 0,
+          },
+        },
+      });
+    });
+    fireEvent.keyDown(document.body, { key: 'r', bubbles: true });
+    expect(retrainCalls).toBe(0);
+
+    act(() => { useReviewStore.setState({ pendingSubmissions: {} }); });
+    fireEvent.keyDown(document.body, { key: 'r', bubbles: true });
+    await waitFor(() => expect(retrainCalls).toBe(1));
+    view1.unmount();
+
+    resetReviewTestState();
+    act(() => { useUIStore.getState().setFocusMode(true); });
+    roundsPayload = [
+      { id: 'r_hk_fm', round_number: 1, label_set_id: 'set_1', status: 'in_progress', current_index: 0, labeled_count: 0, record_ids: ['default:1:default:2', 'default:3:default:4'], model_in_version: 'v1' },
+    ];
+    const view2 = renderWithProviders(<ReviewView />);
+    await screen.findByTitle('Splink Review Framing');
+    fireEvent.keyDown(document.body, { key: 'r', bubbles: true });
+    expect(retrainCalls).toBe(1);
+
+    act(() => { useReviewStore.setState({ labelledCount: 1, queueSource: 'bridge' }); });
+    fireEvent.keyDown(document.body, { key: 'r', bubbles: true });
+    expect(retrainCalls).toBe(1);
+
+    act(() => { useReviewStore.setState({ queueSource: 'uncertain' }); });
+    fireEvent.keyDown(document.body, { key: 'r', bubbles: true });
+    await waitFor(() => expect(retrainCalls).toBe(2));
+    view2.unmount();
+
+    resetReviewTestState();
+    roundsPayload = [
+      { id: 'r_hk_ho', round_number: 1, label_set_id: 'ls_ho', label_set_kind: 'holdout', is_holdout: true, status: 'completed', current_index: 1, labeled_count: 1, record_ids: ['default:1:default:2'] },
+    ];
+    const view3 = renderWithProviders(<ReviewView />);
+    await screen.findByTestId('holdout-quarantine-badge');
+    fireEvent.keyDown(document.body, { key: 'r', bubbles: true });
+    expect(retrainCalls).toBe(2);
+    view3.unmount();
+
+    resetReviewTestState();
+    roundsPayload = [
+      { id: 'r_hk_p2', round_number: 1, label_set_id: 'set_1', status: 'completed', current_index: 1, labeled_count: 1, record_ids: ['default:1:default:2'], model_in_version: 'v1', model_out_version: 'v2' },
+    ];
+    renderWithProviders(<ReviewView />);
+    await screen.findByTestId('apply-model-btn');
+    fireEvent.keyDown(document.body, { key: 'r', bubbles: true });
+    expect(retrainCalls).toBe(2);
   });
 });
