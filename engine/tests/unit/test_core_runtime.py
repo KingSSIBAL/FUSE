@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import duckdb
@@ -35,7 +36,7 @@ from fused_engine.__main__ import SidecarServer, build_parser, parse_port
 from fused_engine.api import responses as api_responses
 from fused_engine.api.deps import get_optional_store, set_active_store
 from fused_engine.app import create_app
-from fused_engine.governor import LOW_MEMORY_THRESHOLD_BYTES, MIN_DUCKDB_MEMORY_BYTES, MemoryGovernor, MemoryInfo
+from fused_engine.governor import LOW_MEMORY_THRESHOLD_BYTES, MIN_DUCKDB_MEMORY_BYTES, CalibrationResult, MemoryGovernor, MemoryInfo, SystemResources
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
@@ -94,6 +95,112 @@ def _boot_and_shutdown_sidecar(tmp_path: Path) -> tuple[float, dict[str, object]
             sidecar.stdout.close()
         if sidecar.stderr is not None:
             sidecar.stderr.close()
+
+
+def test_memory_governor_resources_and_limits() -> None:
+    """Verify MemoryGovernor constants, CPU/RSS/DuckDB/system resources, and thread/memory clamping."""
+    assert LOW_MEMORY_THRESHOLD_BYTES == 600 * 1024 * 1024
+    assert MIN_DUCKDB_MEMORY_BYTES == 256 * 1024 * 1024
+    sr_cls: Any = SystemResources
+    assert sr_cls(1.0, 2, 3, 4, 5, 6).process_rss_bytes == 0
+
+    gov = MemoryGovernor()
+    with patch.object(psutil, "virtual_memory", side_effect=OSError("vm fail")):
+        assert gov.get_memory_info() == MemoryInfo(8 << 30, 4 << 30)
+    with patch.object(psutil, "cpu_percent", side_effect=[-5.0, 105.0, 42.36]) as cpu_mock:
+        assert gov.get_cpu_percent() == 0.0
+        assert gov.get_cpu_percent() == 100.0
+        assert gov.get_cpu_percent() == 42.4
+        cpu_mock.assert_called_with(interval=None)
+    with patch.object(psutil, "Process", side_effect=RuntimeError("no proc")):
+        assert gov.get_process_rss_bytes() == 0
+    assert gov.get_duckdb_memory_usage(None) == 0
+
+    bad_con = MagicMock()
+    bad_con.execute.return_value.fetchone.side_effect = [None, (None,), (4096,)]
+    assert gov.get_duckdb_memory_usage(bad_con) == 0
+    assert gov.get_duckdb_memory_usage(bad_con) == 0
+    assert gov.get_duckdb_memory_usage(bad_con) == 4096
+    bad_con.execute.side_effect = RuntimeError("db err")
+    assert gov.get_duckdb_memory_usage(bad_con) == 0
+
+    with (
+        patch.object(gov, "get_memory_info", return_value=MemoryInfo(1000, 300)),
+        patch.object(gov, "get_duckdb_memory_usage", return_value=50),
+        patch.object(gov, "calculate_duckdb_memory_limit", return_value=400),
+        patch.object(gov, "get_process_rss_bytes", return_value=200),
+        patch.object(gov, "get_cpu_percent", return_value=12.5),
+    ):
+        assert gov.get_system_resources(bad_con) == sr_cls(12.5, 1000, 700, 300, 50, 400, 200)
+    with patch.object(gov, "get_memory_info", return_value=MemoryInfo(100, 300)):
+        assert gov.get_system_resources(None).ram_used_bytes == 0
+
+    with patch.object(gov, "get_memory_info", return_value=MemoryInfo(8 << 30, 512)):
+        assert gov.is_low_memory(512) is False
+        assert gov.is_low_memory(513) is True
+    assert MemoryGovernor(override_mem_limit=0).calculate_duckdb_memory_limit() == MIN_DUCKDB_MEMORY_BYTES
+    assert MemoryGovernor(override_mem_limit=512 << 20).calculate_duckdb_memory_limit() == 512 << 20
+    with patch.object(gov, "get_memory_info", return_value=MemoryInfo(2 << 30, 2 << 30)):
+        assert gov.calculate_duckdb_memory_limit() == (2 << 30) - (1536 << 20)
+    with patch("os.cpu_count", return_value=None):
+        assert MemoryGovernor(override_mem_limit=16 << 30).calculate_threads() == 1
+        assert MemoryGovernor(override_threads=0).calculate_threads() == 1
+    assert gov.format_bytes_for_duckdb((1 << 30) - 1) == "1023MiB"
+    assert gov.format_bytes_for_duckdb(3 << 29) == "1.50GiB"
+
+
+def test_memory_governor_calibration_and_disk_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify MemoryGovernor hardware calibration caching/clamping and disk spill fallback boundaries."""
+    import fused_engine.governor as gov_mod
+
+    gov = MemoryGovernor()
+    cal_cls: Any = CalibrationResult
+    monkeypatch.setattr(MemoryGovernor, "_cal", None)
+    with patch.object(gov_mod, "perf_counter", side_effect=[10.0, 10.0]):
+        c_fast: Any = gov.calibrate_hardware(sample_pairs=500)
+        assert type(c_fast) is cal_cls
+        assert (c_fast.pairs_per_sec, c_fast.bytes_per_pair, c_fast.duration_ms) == (5_000_000.0, 48.0, 0.1)
+        assert c_fast.calibrated_at.endswith("Z")
+        assert len(c_fast.calibrated_at) == 20
+        assert gov.calibrate_hardware() is c_fast
+    with patch.object(gov_mod, "perf_counter", side_effect=[10.0, 10.05]):
+        assert gov.calibrate_hardware(sample_pairs=500, force=True).pairs_per_sec == 20_000.0
+    with patch.object(gov_mod, "perf_counter", side_effect=[10.0, 20.0]):
+        c_slow: Any = gov.calibrate_hardware(sample_pairs=1000, force=True)
+        assert (c_slow.pairs_per_sec, c_slow.duration_ms) == (5000.0, 10_000.0)
+    with patch.object(gov_mod, "perf_counter", side_effect=[10.0, 11.0]):
+        assert gov.calibrate_hardware(force=True).pairs_per_sec == 10_000.0
+    with patch.object(gov_mod, "perf_counter", side_effect=[10.0, 10.001234]):
+        c_round: Any = gov.calibrate_hardware(force=True)
+        assert c_round.duration_ms == 1.23
+    cal_con = duckdb.connect(":memory:")
+    try:
+        with patch.object(gov_mod, "perf_counter", side_effect=[10.0, 11.0]):
+            c_ext: Any = gov.calibrate_hardware(con=cal_con, sample_pairs=10_000)
+            assert c_ext.pairs_per_sec == 10_000.0
+            assert MemoryGovernor._cal is c_round
+        assert cal_con.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        cal_con.close()
+
+    assert gov.get_disk_free_bytes(str(tmp_path / "missing" / "nested")) > 0
+    with patch.object(shutil, "disk_usage", side_effect=OSError("disk err")):
+        assert gov.get_disk_free_bytes(str(tmp_path)) == 10 << 30
+    tp, fb = tmp_path / "temp_dir", Path(tempfile.gettempdir()) / "fused_temp"
+    with patch.object(gov, "get_disk_free_bytes", side_effect=[3 << 30, 80 << 30]):
+        assert gov.resolve_temp_directory(tp, 1 << 30) == (tp, 1 << 30)
+    with patch.object(gov, "get_disk_free_bytes", side_effect=[1 << 30, 1 << 30]):
+        assert gov.resolve_temp_directory(tp, 1 << 30) == (tp, 256 << 20)
+    with patch.object(gov, "get_disk_free_bytes", side_effect=[1 << 30, 6 << 30]):
+        assert gov.resolve_temp_directory(tp, 1 << 30) == (fb, 4 << 30)
+    with patch.object(gov, "get_disk_free_bytes", side_effect=[3 << 29, 4 << 30]):
+        assert gov.resolve_temp_directory(tp) == (fb, 2 << 30)
+    with patch.object(gov, "get_disk_free_bytes", side_effect=[3 << 30, 80 << 30]):
+        assert gov.resolve_temp_directory(tp, 2 << 30) == (fb, 78 << 30)
+    with patch.object(gov, "get_disk_free_bytes", side_effect=[1 << 30, 512 << 20]):
+        assert gov.resolve_temp_directory(tp, 0) == (tp, 256 << 20)
+    with patch.object(gov, "get_disk_free_bytes", side_effect=[5 << 30, 8 << 30]):
+        assert gov.resolve_temp_directory(tp, 1 << 30) == (tp, 3 << 30)
 
 
 def test_p15_cold_start_fast_boot_deferred_warmup_and_rss_cap(tmp_path: Path) -> None:

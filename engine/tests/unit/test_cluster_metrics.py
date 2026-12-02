@@ -25,6 +25,264 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+def test_splink_cluster_sbl_variants_and_sources() -> None:
+    """Verify SBL score modes, source-dataset resolution/sanitization, zero-edge fallback, and multi-iter tie breaking."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE s_n (unique_id INT, label VARCHAR); INSERT INTO s_n VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'); "
+            "CREATE TABLE s_emp (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+            "CREATE TABLE s_self (unique_id_l INT, unique_id_r INT); INSERT INTO s_self VALUES (1,1); "
+            "CREATE TABLE s_mp (unique_id_l INT, unique_id_r INT, match_probability DOUBLE); INSERT INTO s_mp VALUES (1,2,0.9),(1,3,0.7); "
+            "CREATE TABLE s_unw (unique_id_l INT, unique_id_r INT); INSERT INTO s_unw VALUES (1,2); "
+            "CREATE TABLE s_hw_p (unique_id_l INT, unique_id_r INT, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO s_hw_p VALUES (1,2,5.0,0.8),(1,3,5.0,0.95); "
+            "CREATE TABLE s_ch (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO s_ch VALUES (1,2,10.0),(2,3,8.0),(3,4,6.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "s_n", "s_emp", "o_emp")
+        assert dict(con.execute("SELECT unique_id, (cluster_id, label) FROM o_emp").fetchall()) == {1: ("1", "a"), 2: ("2", "b"), 3: ("3", "c"), 4: ("4", "d")}
+
+        splink_cluster.cluster_single_best_links_standalone(con, "s_n", "s_self", "o_self")
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM o_self").fetchall()}) == 4
+
+        splink_cluster.cluster_single_best_links_standalone(con, "s_n", "s_mp", "o_mp")
+        mp_m = dict(con.execute("SELECT unique_id, cluster_id FROM o_mp").fetchall())
+        assert mp_m[1] == mp_m[2] != mp_m[3]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "s_n", "s_unw", "o_unw")
+        unw_m = dict(con.execute("SELECT unique_id, cluster_id FROM o_unw").fetchall())
+        assert unw_m[1] == unw_m[2] != unw_m[3]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "s_n", "s_hw_p", "o_hwp", ties_method="highest_weight")
+        hwp_m = dict(con.execute("SELECT unique_id, cluster_id FROM o_hwp").fetchall())
+        assert hwp_m[1] == hwp_m[3] != hwp_m[2]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "s_n", "s_ch", "o_ch")
+        ch_m = dict(con.execute("SELECT unique_id, cluster_id FROM o_ch").fetchall())
+        assert ch_m[1] == ch_m[2] != ch_m[3]
+        assert ch_m[3] == ch_m[4]
+
+        con.execute(
+            "CREATE TABLE s_star_n (unique_id INT); INSERT INTO s_star_n SELECT range FROM range(1, 11); CREATE TABLE s_star_e (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO s_star_e SELECT 1, range, 5.0 FROM range(2, 11);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "s_star_n", "s_star_e", "o_rdef", ties_method="random")
+        splink_cluster.cluster_single_best_links_standalone(con, "s_star_n", "s_star_e", "o_r42", ties_method="random", seed=42)
+        assert con.execute("SELECT unique_id, cluster_id FROM o_rdef ORDER BY 1").fetchall() == con.execute("SELECT unique_id, cluster_id FROM o_r42 ORDER BY 1").fetchall()
+
+        splink_cluster.cluster_single_best_links_standalone(con, "s_n", "s_mp", "o_drp", ties_method="".join(["dr", "op"]))
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM o_drp").fetchall()}) == 3
+    finally:
+        con.close()
+
+
+def test_splink_cluster_sbl_multisource_edge_cases() -> None:
+    """Verify SBL 1-source/2-source/special-char source resolution and colon-UID fallback guards."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE n_hs (source_dataset VARCHAR, unique_id INT); "
+            "INSERT INTO n_hs VALUES ('crm-prod',1),('crm-prod',2),('erp prod',1); "
+            "CREATE TABLE e_intra (source_dataset_l VARCHAR, unique_id_l INT, source_dataset_r VARCHAR, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO e_intra VALUES ('crm-prod',1,'crm-prod',2,9.0); "
+            "CREATE TABLE e_both (source_dataset_l VARCHAR, unique_id_l INT, source_dataset_r VARCHAR, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO e_both VALUES ('crm-prod',1,'crm-prod',2,9.0),('crm-prod',1,'erp prod',1,5.0); "
+            "CREATE TABLE n_1s (source_dataset VARCHAR, unique_id INT); INSERT INTO n_1s VALUES ('only',1),('only',2); "
+            "CREATE TABLE e_1s (source_dataset_l VARCHAR, unique_id_l INT, source_dataset_r VARCHAR, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO e_1s VALUES ('only',1,'only',2,5.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "n_hs", "e_intra", "o_intra")
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM o_intra").fetchall()}) == 3
+
+        splink_cluster.cluster_single_best_links_standalone(con, "n_hs", "e_both", "o_both")
+        bm = {f"{s}:{u}": c for s, u, c in con.execute("SELECT source_dataset, unique_id, cluster_id FROM o_both").fetchall()}
+        assert bm["crm-prod:1"] == bm["erp prod:1"] != bm["crm-prod:2"]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "n_1s", "e_1s", "o_1s")
+        m1s = dict(con.execute("SELECT unique_id, cluster_id FROM o_1s").fetchall())
+        assert m1s[1] == m1s[2]
+
+        con.execute(
+            "CREATE TABLE np2 (unique_id VARCHAR); INSERT INTO np2 VALUES ('a:1'),('a:2'),('b:1'); "
+            "CREATE TABLE ep2 (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO ep2 VALUES ('a:1','a:2',9.0),('a:1','b:1',5.0); "
+            "CREATE TABLE nb (unique_id VARCHAR); INSERT INTO nb VALUES ('a:1'),('plain'); "
+            "CREATE TABLE eb (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO eb VALUES ('a:1','plain',5.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "np2", "ep2", "o_p2")
+        p2 = dict(con.execute("SELECT unique_id, cluster_id FROM o_p2").fetchall())
+        assert p2["a:1"] == p2["b:1"] != p2["a:2"]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "nb", "eb", "o_nb")
+        nb = dict(con.execute("SELECT unique_id, cluster_id FROM o_nb").fetchall())
+        assert nb["a:1"] == nb["plain"]
+
+        con.execute(
+            "CREATE TABLE n_hs_r (source_dataset VARCHAR, unique_id INT); INSERT INTO n_hs_r VALUES ('a',1),('b',1),('b',2),('b',3),('b',4); "
+            "CREATE TABLE e_hs_r (source_dataset_l VARCHAR, unique_id_l INT, source_dataset_r VARCHAR, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO e_hs_r VALUES ('a',1,'b',1,5.0),('a',1,'b',2,5.0),('a',1,'b',3,5.0),('a',1,'b',4,5.0); "
+            "CREATE TABLE e_hs_nosrc (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO e_hs_nosrc VALUES (1,2,5.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "n_hs_r", "e_hs_r", "o_hs_r1", ties_method="random", seed=1)
+        splink_cluster.cluster_single_best_links_standalone(con, "n_hs_r", "e_hs_r", "o_hs_r7", ties_method="random", seed=7)
+        assert con.execute("SELECT unique_id, cluster_id FROM o_hs_r1 ORDER BY 1").fetchall() != con.execute("SELECT unique_id, cluster_id FROM o_hs_r7 ORDER BY 1").fetchall()
+        splink_cluster.cluster_single_best_links_standalone(con, "n_hs_r", "e_hs_r", "o_hs_drp", ties_method="drop")
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM o_hs_drp").fetchall()}) == 5
+        splink_cluster.cluster_single_best_links_standalone(con, "n_1s", "e_hs_nosrc", "o_asym")
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM o_asym").fetchall()}) == 1
+    finally:
+        con.close()
+
+
+def test_splink_cluster_active_nodes_and_graph_metrics_edges(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify cluster_active_nodes_standalone fallbacks, GM_* constants, hairball density, centrality rounding, and bridge sort."""
+    assert (splink_cluster.GM_MAX_NON_CLIQUE_EDGES, splink_cluster.GM_TOP_CANDIDATE_CLUSTERS, splink_cluster.GM_BATCH_EDGE_LIMIT) == (200_000, 2_000, 50_000)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE an_all (rec_id VARCHAR); INSERT INTO an_all VALUES ('x'),('y'),('z'); "
+            "CREATE TABLE an_self (left_id VARCHAR, right_id VARCHAR); INSERT INTO an_self VALUES ('x','x'); "
+            "CREATE TABLE an_ed (left_id VARCHAR, right_id VARCHAR); INSERT INTO an_ed VALUES ('x','y');"
+        )
+        splink_cluster.cluster_active_nodes_standalone(con, None, "", "an_e0", node_id_column_name="rec_id")
+        assert con.execute("SELECT COUNT(*) FROM an_e0").fetchone() == (0,)
+        splink_cluster.cluster_active_nodes_standalone(con, None, "", "an_e1", all_nodes_table="an_all", node_id_column_name="rec_id")
+        assert len(con.execute("SELECT DISTINCT cluster_id FROM an_e1").fetchall()) == 3
+        splink_cluster.cluster_active_nodes_standalone(con, "an_all", "an_self", "an_e2", all_nodes_table="an_all", node_id_column_name="rec_id", edge_id_column_name_left="left_id", edge_id_column_name_right="right_id")
+        assert len(con.execute("SELECT DISTINCT cluster_id FROM an_e2").fetchall()) == 3
+        splink_cluster.cluster_active_nodes_standalone(con, None, "an_ed", "an_e3", node_id_column_name="rec_id", edge_id_column_name_left="left_id", edge_id_column_name_right="right_id")
+        m3 = dict(con.execute("SELECT node_id, cluster_id FROM an_e3").fetchall())
+        assert m3 == {"x": m3["x"], "y": m3["x"]}
+
+        con.execute(
+            "CREATE TABLE gm_cl (cluster_id VARCHAR, node_id VARCHAR, source_dataset VARCHAR); "
+            "INSERT INTO gm_cl VALUES ('hb4','1','a'),('hb4','2','a'),('hb4','3','a'),('hb4','4','a'),"
+            "('p7','10','a'),('p7','11','a'),('p7','12','a'),('p7','13','a'),('p7','14','a'),('p7','15','a'),('p7','16','a'); "
+            "CREATE TABLE gm_ed (node_id_l VARCHAR, node_id_r VARCHAR); "
+            "INSERT INTO gm_ed VALUES ('1','2'),('2','3'),('3','4'),('10','11'),('11','12'),('12','13'),('13','14'),('14','15'),('15','16');"
+        )
+        _chb, _bhb, d_hb = splink_cluster.compute_splink_graph_metrics(con, "gm_cl", "gm_ed", hairball_node_cutoff=3)
+        assert d_hb["hb4"] == pytest.approx(0.5, abs=1e-4)
+        assert "1" not in _chb
+
+        cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(con, "gm_cl", "gm_ed", hairball_node_cutoff=7)
+        assert dens["p7"] == pytest.approx(2.0 / 7.0, abs=1e-4)
+        assert (cent["10"], cent["11"]) == (0.1667, 0.3333)
+        assert bridges[0] == ("1", "2")
+        assert ("10", "11") in bridges
+
+        cent_off, _br_off, _d_off = splink_cluster.compute_splink_graph_metrics(con, "gm_cl", "gm_ed", include_node_centrality=False, hairball_node_cutoff=10)
+        assert cent_off == {}
+
+        con.execute(
+            "CREATE TABLE gm_int_c (cluster_id VARCHAR, unique_id INT); INSERT INTO gm_int_c VALUES ('b',1),('b',2),('b',10),('k3',20),('k3',21),('k3',22),('z0',30),('z0',31); "
+            "CREATE TABLE gm_int_e (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO gm_int_e VALUES (1,2,5.0),(1,10,5.0),(20,21,5.0),(21,22,5.0),(20,22,5.0);"
+        )
+        _ci, br_i, di = splink_cluster.compute_splink_graph_metrics(con, "gm_int_c", "gm_int_e")
+        assert br_i == [(1, 10), (1, 2)]
+        assert di["z0"] == 0.0
+
+        monkeypatch.setattr(splink_cluster, "GM_MAX_NON_CLIQUE_EDGES", 1)
+        monkeypatch.setattr(splink_cluster, "GM_TOP_CANDIDATE_CLUSTERS", 1)
+        _cc, _bc, d_nodens = splink_cluster.compute_splink_graph_metrics(con, "gm_int_c", "gm_int_e", include_cluster_density=False)
+        assert d_nodens == {}
+    finally:
+        con.close()
+
+
+def test_splink_cluster_hairball_limits_and_bridge_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify hairball edge-limit scaling, singleton+hairball filtering, bridge ordering, and capping equality boundaries."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE c_edge (cluster_id VARCHAR, unique_id INT); "
+            "INSERT INTO c_edge SELECT 'c108', i::INT FROM range(1, 109) t(i); "
+            "CREATE TABLE e_edge AS SELECT a.i::INT AS unique_id_l, b.i::INT AS unique_id_r, 5.0::DOUBLE AS match_weight "
+            "FROM range(1, 109) a(i) JOIN range(1, 109) b(i) ON a.i < b.i;"
+        )
+        _ce, br_edge, d_edge = splink_cluster.compute_splink_graph_metrics(con, "c_edge", "e_edge", hairball_node_cutoff=600)
+        assert d_edge["c108"] == 1.0
+        assert br_edge == []
+
+        con.execute(
+            "CREATE TABLE c_edge_hi AS SELECT 'c111' AS cluster_id, i::INT AS unique_id FROM range(1, 112) t(i); "
+            "CREATE TABLE e_edge_hi AS SELECT a.i::INT AS unique_id_l, b.i::INT AS unique_id_r, 5.0::DOUBLE AS match_weight "
+            "FROM range(1, 112) a(i) JOIN range(1, 112) b(i) ON a.i < b.i;"
+        )
+        c_hi, _b_hi, d_hi = splink_cluster.compute_splink_graph_metrics(con, "c_edge_hi", "e_edge_hi", hairball_node_cutoff=600)
+        assert c_hi == {}
+        assert d_hi["c111"] == 1.0
+
+        con.execute(
+            "CREATE TABLE c_mix_hb (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO c_mix_hb SELECT 'hb7', 'h' || i::VARCHAR FROM range(1, 8) t(i) "
+            "UNION ALL VALUES ('norm', 'b'), ('norm', 'a'), ('sng', 'z'); "
+            "CREATE TABLE e_mix_hb (source_dataset_l VARCHAR, source_dataset_r VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO e_mix_hb SELECT 's1', 's1', 'h' || i::VARCHAR, 'h' || (i + 1)::VARCHAR, 5.0 FROM range(1, 7) t(i) "
+            "UNION ALL VALUES ('s1', 's1', 'b', 'a', 5.0);"
+        )
+        cmh, bmh, dmh = splink_cluster.compute_splink_graph_metrics(con, "c_mix_hb", "e_mix_hb", hairball_node_cutoff=6)
+        assert dmh["hb7"] == 0.2857
+        assert dmh["norm"] == 1.0
+        assert "sng" not in dmh
+        assert bmh == [("a", "b")]
+        assert "h1" not in cmh
+
+        con.execute(
+            "CREATE TABLE c_eq_cap (cluster_id VARCHAR, unique_id INT); "
+            "INSERT INTO c_eq_cap VALUES ('a1',1),('a1',2),('a1',3),('b1',10),('b1',11),('b1',12); "
+            "CREATE TABLE e_eq_cap (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO e_eq_cap VALUES (1,2,5.0),(2,3,5.0),(10,11,5.0),(11,12,5.0);"
+        )
+        monkeypatch.setattr(splink_cluster, "GM_MAX_NON_CLIQUE_EDGES", 4)
+        monkeypatch.setattr(splink_cluster, "GM_TOP_CANDIDATE_CLUSTERS", 1)
+        _ceq, beq, _deq = splink_cluster.compute_splink_graph_metrics(con, "c_eq_cap", "e_eq_cap")
+        assert len(beq) == 4
+    finally:
+        con.close()
+
+
+def test_splink_cluster_ranking_cutoff_and_asymmetric_columns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify hairball cutoff=0/500/501 boundaries, right-only node_id_r adaptation, and sparse candidate ranking."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE c_z (cluster_id VARCHAR, unique_id INT); INSERT INTO c_z VALUES ('c2',1),('c2',2),('s1',3); CREATE TABLE e_z (unique_id_l INT, node_id_r INT); INSERT INTO e_z VALUES (1,2);")
+        cz, _bz, dz = splink_cluster.compute_splink_graph_metrics(con, "c_z", "e_z", hairball_node_cutoff=0)
+        assert cz == {}
+        assert dz == {"c2": 1.0}
+        cz2, bz2, _dz2 = splink_cluster.compute_splink_graph_metrics(con, "c_z", "e_z", hairball_node_cutoff=5)
+        assert bz2 == [(1, 2)]
+        assert cz2 == {1: 1.0, 2: 1.0}
+
+        con.execute(
+            "CREATE TABLE c_500 AS SELECT 'n500' AS cluster_id, i::INT AS unique_id FROM range(1, 501) t(i); "
+            "CREATE TABLE e_500 AS SELECT 1::INT AS unique_id_l, i::INT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(2, 501) t(i); "
+            "CREATE TABLE c_501 AS SELECT 'n501' AS cluster_id, i::INT AS unique_id FROM range(1, 502) t(i); "
+            "CREATE TABLE e_501 AS SELECT 1::INT AS unique_id_l, i::INT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(2, 502) t(i);"
+        )
+        c500, _b500, d500 = splink_cluster.compute_splink_graph_metrics(con, "c_500", "e_500")
+        c501, _b501, d501 = splink_cluster.compute_splink_graph_metrics(con, "c_501", "e_501")
+        assert 1 in c500
+        assert d500["n500"] > 0.0
+        assert c501 == {}
+        assert "n501" in d501
+
+        con.execute(
+            "CREATE TABLE c_rk (cluster_id VARCHAR, unique_id INT); "
+            "INSERT INTO c_rk SELECT 'sp5', i::INT FROM range(1, 6) t(i) UNION ALL SELECT 'dn6', (10 + i)::INT FROM range(1, 7) t(i); "
+            "CREATE TABLE e_rk (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO e_rk SELECT i::INT, (i + 1)::INT, 5.0::DOUBLE FROM range(1, 5) t(i) "
+            "UNION ALL SELECT (10 + a.i)::INT, (10 + b.i)::INT, 5.0::DOUBLE FROM range(1, 7) a(i) JOIN range(1, 7) b(i) ON a.i < b.i AND NOT (a.i = 1 AND b.i = 2);"
+        )
+        monkeypatch.setattr(splink_cluster, "GM_MAX_NON_CLIQUE_EDGES", 1)
+        monkeypatch.setattr(splink_cluster, "GM_TOP_CANDIDATE_CLUSTERS", 1)
+        crk, brk, _drk = splink_cluster.compute_splink_graph_metrics(con, "c_rk", "e_rk")
+        assert set(crk) == {1, 2, 3, 4, 5}
+        assert len(brk) == 4
+    finally:
+        con.close()
+
+
 def test_p12_50m_truth_explosion_guard_and_null_truth_regressions() -> None:
     """Verify P-12 50M-pair truth placeholder explosion guard and NULL/placeholder truth exclusion in benchmark errors."""
     con = duckdb.connect(":memory:")
