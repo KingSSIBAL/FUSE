@@ -24,7 +24,7 @@ from fused_engine.cluster import incremental, runner
 from fused_engine.jobs.context import CancellableCursor, JobCancelledException, JobContext
 from fused_engine.splink_layer import training as splink_training
 from fused_engine.splink_layer.tf import materialize_tf_tables
-from fused_engine.storage.models import BridgeResolution, Job, Label, LabelSet, ModelVersion
+from fused_engine.storage.models import BridgeResolution, Job, Label, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
 
 
@@ -648,3 +648,108 @@ def test_apply_bridge_resolution_preserves_null_source_dataset(tmp_path: Path) -
             fin_null = runner.apply_bridge_resolution_to_clusters(st, "u_new", ["c1"], "attach", "c1", br_src=None, model_version="v2")
             fin_null(True)
             assert con.execute("SELECT cluster_id, source_dataset FROM clusters_v2 WHERE unique_id = 'u_new'").fetchone() == ("c1", None)
+
+
+def test_cluster_predictions_human_mlcl_constraints_and_holdout_quarantine(tmp_path: Path) -> None:
+    """Verify non-holdout ML/CL constraints split/merge edges while holdout LabelSet and holdout_4band ReviewRound are strictly quarantined (X1)."""
+    with ProjectStore(tmp_path / "mlcl_dedupe") as st:
+        st.initialize_layout("MlclDedupe")
+        with st.uow() as s:
+            s.add_all(
+                [
+                    Job(id="j_mlcl", kind="cluster", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={}),
+                    LabelSet(id="ls_h", name="human_main", kind="human"),
+                    LabelSet(id="ls_ho", name="holdout_main", kind="holdout"),
+                ]
+            )
+            s.flush()
+            s.add(ReviewRound(id="rr_ho", label_set_id="ls_h", model_in_version="v1", status="completed", metrics_delta_json={"kind": "holdout_4band"}))
+            s.flush()
+            s.add_all(
+                [
+                    # Non-holdout CL splits above-threshold (1, 2); non-holdout ML merges below-threshold (2, 3) and unblocked (4, 5); phantom (5, 999) ignored.
+                    Label(id="l_cl12", label_set_id="ls_h", uid_l="1", uid_r="2", src_l="src_a", src_r="src_a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l_ml23", label_set_id="ls_h", uid_l="2", uid_r="3", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    Label(id="l_ml45", label_set_id="ls_h", uid_l="a:4", uid_r="5", src_l="default", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    Label(id="l_ml_ph", label_set_id="ls_h", uid_l="5", uid_r="999", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    # Holdout LabelSet (ls_ho) CL on (6, 7) and ML on (7, 8) MUST be ignored (even when (6, 7) is echoed in human set).
+                    Label(id="l_ho_cl67", label_set_id="ls_ho", uid_l="6", uid_r="7", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l_dup_cl67", label_set_id="ls_h", uid_l="6", uid_r="7", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l_ho_ml78", label_set_id="ls_ho", uid_l="7", uid_r="8", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    # Holdout ReviewRound (rr_ho) inside human LabelSet MUST also be ignored.
+                    Label(id="l_rr_cl910", label_set_id="ls_h", round_id="rr_ho", uid_l="9", uid_r="10", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l_rr_ml1011", label_set_id="ls_h", round_id="rr_ho", uid_l="10", uid_r="11", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                ]
+            )
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "a"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE src_a (unique_id BIGINT); INSERT INTO src_a SELECT range FROM range(1, 12); "
+                "CREATE TABLE scored_pairs (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES (1, 2, 6.0), (2, 3, -4.0), (6, 7, 6.0), (9, 10, 6.0);"
+            )
+            ctx = JobContext("j_mlcl", "cluster", {}, st, threading.Event())
+            summ = runner.cluster_predictions(con, scored_table="scored_pairs", threshold_match_weight=0.0, output_table="cl_mlcl", input_tables=["src_a"], ctx=ctx)
+            cmap = dict(con.execute("SELECT unique_id, cluster_id FROM cl_mlcl").fetchall())
+        finally:
+            con.close()
+
+        assert summ.total_records == 11
+        assert 999 not in cmap
+        assert cmap[1] != cmap[2]
+        assert cmap[2] == cmap[3]
+        assert cmap[4] == cmap[5]
+        assert cmap[6] == cmap[7]
+        assert cmap[7] != cmap[8]
+        assert cmap[9] == cmap[10]
+        assert cmap[10] != cmap[11]
+
+
+def test_cluster_predictions_multisource_mlcl_and_3source_sbl_greedy(tmp_path: Path) -> None:
+    """Verify multi-source 1:1 ML/CL (prefix normalization, cross-source ML guard, boosted weight) and 3-source greedy SBL."""
+    with ProjectStore(tmp_path / "mlcl_ms") as st:
+        st.initialize_layout("MlclMs")
+        with st.uow() as s:
+            s.add_all([Job(id="j_ms", kind="cluster", status="running"), LabelSet(id="ls_ms", name="ms_human", kind="human")])
+            s.flush()
+            s.add_all(
+                [
+                    # CL splits strong (a:1, b:1), freeing a:1 to match b:2.
+                    Label(id="lm_cl", label_set_id="ls_ms", uid_l="1", uid_r="1", src_l="src_a", src_r="norm_b", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    # ML on unblocked cross-source (a:2, b:1) overrides competing edge (a:2, b:2) at w=8.0 via boosted weight.
+                    Label(id="lm_ml", label_set_id="ls_ms", uid_l="2", uid_r="1", src_l="a", src_r="b", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    # Intra-source ML (a:1, a:2) MUST be ignored in link_only / 1:1 mode.
+                    Label(id="lm_intra", label_set_id="ls_ms", uid_l="1", uid_r="2", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                ]
+            )
+        st.write_config({**st.read_config(), "link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('1'), ('2'); "
+                "CREATE TABLE src_b (unique_id VARCHAR); INSERT INTO src_b VALUES ('1'), ('2'); "
+                "CREATE TABLE sc_2 (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO sc_2 VALUES ('src_a', '1', 'src_b', '1', 10.0), ('src_a', '1', 'src_b', '2', 5.0), ('src_a', '2', 'src_b', '2', 8.0);"
+            )
+            ctx = JobContext("j_ms", "cluster", {}, st, threading.Event())
+            runner.cluster_predictions(con, scored_table="sc_2", threshold_match_weight=0.0, output_table="cl_2s", single_best_links=True, input_tables=["src_a", "src_b"], ctx=ctx)
+            m2 = dict(con.execute("SELECT unique_id, cluster_id FROM cl_2s").fetchall())
+
+            # 3-source SBL uses greedy SBL cleanly to form 3-record cross-source 1:1 cluster.
+            con.execute(
+                "CREATE TABLE src_c (unique_id VARCHAR); INSERT INTO src_c VALUES ('1'), ('2'); "
+                "CREATE TABLE sc_3 (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO sc_3 VALUES ('a', '1', 'b', '1', 9.0), ('b', '1', 'c', '1', 8.0), ('a', '1', 'c', '1', 7.0), ('b', '1', 'c', '2', 4.0);"
+            )
+            runner.cluster_predictions(con, scored_table="sc_3", threshold_match_weight=0.0, output_table="cl_3s", single_best_links=True, input_tables=["src_a", "src_b", "src_c"])
+            m3 = dict(con.execute("SELECT unique_id, cluster_id FROM cl_3s").fetchall())
+        finally:
+            con.close()
+
+        assert m2["a:1"] == m2["b:2"]
+        assert m2["a:2"] == m2["b:1"]
+        assert m2["a:1"] != m2["a:2"]
+        assert m3["a:1"] == m3["b:1"] == m3["c:1"]
+        assert m3["c:2"] != m3["a:1"]

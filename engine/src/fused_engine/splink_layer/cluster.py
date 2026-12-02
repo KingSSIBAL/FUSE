@@ -28,6 +28,7 @@ _GM_FETCH_CHUNK_SIZE: int = 10_000
 GM_MAX_NON_CLIQUE_EDGES: int = 200_000
 GM_TOP_CANDIDATE_CLUSTERS: int = 2_000
 GM_BATCH_EDGE_LIMIT: int = 50_000
+_SBL_BIPARTITE_MAX_COMP_EDGES: int = 50_000
 
 
 def _iter_rows(con: _Con, sql: str) -> Iterator[tuple[Any, ...]]:
@@ -183,6 +184,99 @@ def _prepare_sbl_tables(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str, 
     )
 
 
+def _order_bipartite_side(nodes: set[str], min_tb: dict[str, int], ties: str) -> list[str]:
+    if ties == "random":
+        return sorted(nodes, key=lambda n: (min_tb[n], n))
+    return sorted(nodes, reverse=(ties == "highest_weight"))
+
+
+def _solve_bipartite_comp(cedges: list[tuple[int, int, float, int]], all_nodes: list[str], ig_mod: Any) -> list[tuple[str, str]]:
+    if len(cedges) == 1:
+        u0, v0, _, _ = cedges[0]
+        return [(all_nodes[u0], all_nodes[v0])]
+    if len(cedges) > _SBL_BIPARTITE_MAX_COMP_EDGES:
+        used: set[int] = set()
+        picked: list[tuple[str, str]] = []
+        for u, v, _, _ in sorted(cedges, key=lambda e: (-e[2], e[3], e[0], e[1])):
+            if u not in used and v not in used:
+                used.add(u)
+                used.add(v)
+                picked.append((all_nodes[u], all_nodes[v]))
+        return picked
+    u_nodes = sorted({u for u, _, _, _ in cedges})
+    v_nodes = sorted({v for _, v, _, _ in cedges})
+    nl = len(u_nodes)
+    lm = {u: i for i, u in enumerate(u_nodes)}
+    rm = {v: nl + i for i, v in enumerate(v_nodes)}
+    local_nodes = u_nodes + v_nodes
+    sub = ig_mod.Graph.Bipartite([0] * nl + [1] * len(v_nodes), [(lm[u], rm[v]) for u, v, _, _ in cedges])
+    matching = sub.maximum_bipartite_matching(weights=[w for _, _, w, _ in cedges])
+    return [(all_nodes[local_nodes[int(e.source)]], all_nodes[local_nodes[int(e.target)]]) for e in matching.edges()]
+
+
+def _match_bipartite_exact(rows: list[tuple[str, str, float, int]], ties: str, threshold_match_weight: float | None) -> list[tuple[str, str]]:
+    import igraph  # type: ignore[import-untyped]
+
+    tau = float(threshold_match_weight) if threshold_match_weight is not None else min(0.0, min(r[2] for r in rows))
+    l_set: set[str] = set()
+    r_set: set[str] = set()
+    min_tb: dict[str, int] = {}
+    for u, v, _, tb in rows:
+        l_set.add(u)
+        r_set.add(v)
+        min_tb[u] = min(min_tb[u], tb) if u in min_tb else tb
+        min_tb[v] = min(min_tb[v], tb) if v in min_tb else tb
+    l_nodes = _order_bipartite_side(l_set, min_tb, ties)
+    r_nodes = _order_bipartite_side(r_set, min_tb, ties)
+    all_nodes = l_nodes + r_nodes
+    l_idx = {u: i for i, u in enumerate(l_nodes)}
+    r_idx = {v: len(l_nodes) + i for i, v in enumerate(r_nodes)}
+    g = igraph.Graph(n=len(all_nodes), edges=[(l_idx[u], r_idx[v]) for u, v, _, _ in rows])
+    membership: list[int] = list(g.connected_components(mode="weak").membership)
+    by_comp: dict[int, list[tuple[int, int, float, int]]] = {}
+    for u, v, w, tb in rows:
+        ui, vi = l_idx[u], r_idx[v]
+        # Shift by threshold so every above-threshold edge has strictly positive excess weight without distorting multi-edge vs single-edge trade-offs.
+        by_comp.setdefault(membership[ui], []).append((ui, vi, max(w - tau, 0.0) + 1e-6, tb))
+    matched: list[tuple[str, str]] = []
+    for cedges in by_comp.values():
+        matched.extend(_solve_bipartite_comp(cedges, all_nodes, igraph))
+    return matched
+
+
+def _cluster_sbl_bipartite_exact(con: _Con, raw: Any, out_q: str, nt_q: str, n_uid: str, uj: str, cs_u: str, s0: str, ties: str, threshold_match_weight: float | None) -> None:
+    import pyarrow as pa
+
+    drop_qual = " QUALIFY COUNT(*) OVER (PARTITION BY l_id, w) = 1 AND COUNT(*) OVER (PARTITION BY r_id, w) = 1" if ties == "drop" else ""
+    s0_lit = sql_str(s0)
+    q = (
+        f"WITH xe AS ("
+        f"SELECT CASE WHEN nl.source_dataset = {s0_lit} THEN CAST(e.u AS VARCHAR) ELSE CAST(e.v AS VARCHAR) END AS l_id, "
+        f"CASE WHEN nl.source_dataset = {s0_lit} THEN CAST(e.v AS VARCHAR) ELSE CAST(e.u AS VARCHAR) END AS r_id, "
+        f"CAST(e.w AS DOUBLE) AS w, CAST(e.tb AS UBIGINT) AS tb "
+        "FROM _fused_sbl_valid e JOIN _fused_sbl_nodes nl ON e.u = nl.unique_id JOIN _fused_sbl_nodes nr ON e.v = nr.unique_id "
+        "WHERE nl.source_dataset != nr.source_dataset"
+        f") SELECT l_id, r_id, w, tb FROM xe{drop_qual}"
+    )
+    rows = [(str(r[0]), str(r[1]), float(r[2]), int(r[3])) for r in con.execute(q).fetchall()]
+    if not rows:
+        con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({n_uid} AS VARCHAR) AS cluster_id, {_cols_sql(con, nt_q)} FROM {nt_q}")
+        return
+    matched = _match_bipartite_exact(rows, ties, threshold_match_weight)
+    uids: list[str] = []
+    cids: list[str] = []
+    for u, v in matched:
+        cid = u if u <= v else v
+        uids.extend((u, v))
+        cids.extend((cid, cid))
+    map_name = f"_fused_sbl_bmap_{uuid.uuid4().hex[:8]}"
+    raw.register(map_name, pa.table({"unique_id": pa.array(uids, type=pa.string()), "cluster_id": pa.array(cids, type=pa.string())}))
+    try:
+        con.execute(f'CREATE OR REPLACE TABLE {out_q} AS SELECT COALESCE(c.cluster_id, CAST({uj} AS VARCHAR)) AS cluster_id, {cs_u} FROM {nt_q} u LEFT JOIN "{map_name}" c ON CAST({uj} AS VARCHAR) = c.unique_id')
+    finally:
+        raw.unregister(map_name)
+
+
 def cluster_single_best_links_standalone(con: _Con, nodes_table: str, edges_table: str, output_table_name: str, *, seed: int = 42, **kw: Any) -> None:
     raw_ties = kw.get("ties_method")
     ties = "lowest_id" if raw_ties is None else str(raw_ties)
@@ -216,12 +310,16 @@ def cluster_single_best_links_standalone(con: _Con, nodes_table: str, edges_tabl
         if not ec_cnt or int(ec_cnt[0]) == 0:
             con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({n_uid} AS VARCHAR) AS cluster_id, {_cols_sql(con, nt_q)} FROM {nt_q}")
             return
+        uj = qualify_uid_sql("u.unique_id", "u.source_dataset") if hs else "u.unique_id"
+        cs_u = _cols_sql(con, nt_q, "u")
+        if len(raw_srcs) == 2:
+            raw_thr = kw.get("threshold_match_weight")
+            _cluster_sbl_bipartite_exact(con, raw, out_q, nt_q, n_uid, uj, cs_u, sbl_srcs[0], ties, None if raw_thr is None else float(raw_thr))
+            return
         ns = api.register(raw.table("_fused_sbl_nodes"), table_name=f"__splink__input_table_0_{tok}")
         es = api.register(raw.table("_fused_sbl_edges"), table_name=f"__splink__input_table_1_{tok}")
         a = ("unique_id", "source_dataset", "unique_id_l", "unique_id_r", sbl_srcs, ties, api, None)
         rt = _c.one_to_one_clustering(ns, es, *a).physical_name
-        uj = qualify_uid_sql("u.unique_id", "u.source_dataset") if hs else "u.unique_id"
-        cs_u = _cols_sql(con, nt_q, "u")
         rq = escape_identifier(rt)
         con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT COALESCE(CAST(c.cluster_id AS VARCHAR), CAST({uj} AS VARCHAR)) AS cluster_id, {cs_u} FROM {nt_q} u LEFT JOIN {rq} c ON CAST({uj} AS VARCHAR) = CAST(c.unique_id AS VARCHAR)")
     finally:
