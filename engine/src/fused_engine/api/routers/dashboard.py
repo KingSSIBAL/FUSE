@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import duckdb
 import pyarrow as pa
+import pyarrow.parquet as pq
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import case, func, select, text
 
@@ -68,7 +69,8 @@ from fused_engine.sqlutil import (
     resolve_unique_id_col,
     table_exists,
 )
-from fused_engine.storage.models import Label, LabelSet, Meta, ModelVersion, ReviewRound
+from fused_engine.storage.database import with_db_retry
+from fused_engine.storage.models import Label, LabelSet, Meta, ModelVersion, ReviewRound, canonical_model_version_id
 from fused_engine.storage.store import ProjectStore
 from fused_engine.training import compute_model_parameter_diffs
 
@@ -507,14 +509,21 @@ def query_benchmark_errors(con: Any, truth_tables: Sequence[tuple[str, str, str]
     return error_pairs, (int(rows[0][6]) if rows else 0)
 
 
-def _collect_cluster_kpis(con: Any, input_tables: dict[str, str], mv_version: str | None = None) -> tuple[int, int, float, dict[str, int]]:
+def _collect_cluster_kpis(con: Any, input_tables: dict[str, str], mv_version: str | None = None, mv_snap: ClusterModelSnapshot | None = None) -> tuple[int, int, float, dict[str, int]]:
     total_records, clusters_count, dup_rate, dist = 0, 0, 0.0, dict[str, int]()
     if clusters_tbl := _resolve_version_clusters_table(con, mv_version):
-        sz = summarize_cluster_sizes(con, clusters_tbl)
-        total_records, clusters_count = int(sz["total_records"]), int(sz["total_clusters"])
+        cached = _read_valid_cached_cluster_metrics(con, clusters_tbl, mv_snap)
+        if cached is not None:
+            hist = {str(k): int(v) for k, v in cached["size_histogram"].items()}
+            total_records = sum(int(k) * v for k, v in hist.items() if k.isdigit())
+            clusters_count = int(cached["total_clusters"])
+        else:
+            sz = summarize_cluster_sizes(con, clusters_tbl)
+            hist = dict(sz["size_histogram"])
+            total_records, clusters_count = int(sz["total_records"]), int(sz["total_clusters"])
         if total_records > 0:
             dup_rate = max(0.0, float(total_records - clusters_count) / float(total_records))
-        dist = dict(list(sz["size_histogram"].items())[:10])
+        dist = dict(list(hist.items())[:10])
     if total_records == 0:
         for tbl in input_tables.values():
             with contextlib.suppress(Exception):
@@ -1163,7 +1172,7 @@ def _query_kpis_duckdb(
             if input_tables:
                 first_src_name, first_tbl = next(iter(input_tables.items()))
                 first_src_cols = [c for c in describe_cols(con, first_tbl) if c != "__row"]
-            total_records, clusters_count, dup_rate, clusters_distribution = _collect_cluster_kpis(con, input_tables, mv_ver)
+            total_records, clusters_count, dup_rate, clusters_distribution = _collect_cluster_kpis(con, input_tables, mv_ver, snapshot_model_for_cluster_cache(mv))
             metrics, active_truth_col, label_count, eval_source = _enrich_truth_or_label_kpis(con, store, session, cfg, mv, metrics, label_count, threshold_w, has_saved_tw, mv_ver, mv_lsid, mode=mode, holdout_ctx=holdout_ctx)
     except (FuseProblemError, HTTPException):
         raise
@@ -1373,39 +1382,146 @@ def _parse_density_summary(cm: Mapping[str, Any]) -> ClusterDensitySummary:
     return ClusterDensitySummary()
 
 
-@router.get("/cluster-metrics", response_model=ClusterMetricsDetailResponse)
-def get_cluster_metrics(model_version: str | None = Query(None), store: ProjectStore = Depends(get_current_store)) -> ClusterMetricsDetailResponse:
-    with store.get_sqlite_session() as session:
-        mv = get_model_version(session, model_version)
-        raw_cm = (mv.metrics_json or {}).get("cluster_metrics") if mv else None
-        cm = dict(raw_cm) if isinstance(raw_cm, Mapping) else {}
-        mv_ver = mv.version if mv else model_version
-    suspicious = list(cm.get("suspicious_clusters", []))
-    density_summary = _parse_density_summary(cm)
-    try:
-        with contextlib.closing(store.get_duckdb_cursor()) as con:
-            if tbl_name := _resolve_version_clusters_table(con, mv_ver):
-                s = summarize_cluster_sizes(con, tbl_name)
-                return ClusterMetricsDetailResponse(
-                    total_clusters=int(s["total_clusters"]),
-                    singletons=int(s["singletons"]),
-                    multi_record_clusters=int(s["multi_record_clusters"]),
-                    max_cluster_size=int(s["max_cluster_size"]),
-                    size_histogram=dict(s["size_histogram"]),
-                    suspicious_clusters=_filter_live_suspicious(con, tbl_name, suspicious),
-                    density_summary=density_summary,
-                )
-    except Exception:
-        logger.debug("Failed to query cluster metrics from DuckDB", exc_info=True)
+_READ_PARQUET_RE = re.compile(r"read_parquet\(\s*'((?:''|[^'])+)'", re.IGNORECASE)
+_VIEW_FROM_RE = re.compile(r'\bFROM\s+(?:"?main"?\.)?"?([A-Za-z_][A-Za-z0-9_]*)"?', re.IGNORECASE)
+_REQUIRED_CLUSTER_METRIC_KEYS = ("total_clusters", "singletons", "multi_record_clusters", "max_cluster_size", "size_histogram")
+
+
+@dataclass(frozen=True, slots=True)
+class ClusterModelSnapshot:
+    version: str
+    threshold_weight: float
+    metrics_json: dict[str, Any]
+
+
+def snapshot_model_for_cluster_cache(mv: ModelVersion | None) -> ClusterModelSnapshot | None:
+    if mv is None:
+        return None
+    return ClusterModelSnapshot(version=str(mv.version), threshold_weight=float(mv.threshold_weight), metrics_json=dict(mv.metrics_json or {}))
+
+
+def _parquet_artifact_sig(pq_path: Path) -> dict[str, Any] | None:
+    if not pq_path.is_file():
+        return None
+    with contextlib.suppress(Exception):
+        st = pq_path.stat()
+        rows = int(pq.read_metadata(pq_path).num_rows)
+        return {"kind": "parquet", "name": pq_path.name, "ino": int(st.st_ino), "mtime_ns": int(st.st_mtime_ns), "size": int(st.st_size), "rows": rows}
+    return None
+
+
+def _table_artifact_sig(con: Any, tbl_name: str) -> dict[str, Any] | None:
+    with contextlib.suppress(Exception):
+        t_row = con.execute("SELECT table_oid FROM duckdb_tables() WHERE table_name = ? AND schema_name = 'main'", [tbl_name]).fetchone()
+        if t_row is None:
+            return None
+        c_row = con.execute(f"SELECT COUNT(*) FROM {escape_identifier(tbl_name)}").fetchone()
+        return {"kind": "table", "name": tbl_name, "oid": int(t_row[0]), "rows": int(c_row[0]) if c_row and c_row[0] else 0}
+    return None
+
+
+def _cluster_artifact_signature(con: Any, tbl_name: str) -> dict[str, Any] | None:
+    cur, visited = tbl_name, set[str]()
+    for _ in range(4):
+        if cur in visited:
+            return None
+        visited.add(cur)
+        v_row = con.execute("SELECT sql FROM duckdb_views() WHERE view_name = ? AND schema_name = 'main'", [cur]).fetchone()
+        if v_row is None or not v_row[0]:
+            return _table_artifact_sig(con, cur)
+        sql = str(v_row[0])
+        if m_pq := _READ_PARQUET_RE.search(sql):
+            return _parquet_artifact_sig(Path(m_pq.group(1).replace("''", "'")))
+        m_from = _VIEW_FROM_RE.search(sql)
+        if m_from is None or m_from.group(1).lower() == "read_parquet":
+            return None
+        cur = m_from.group(1)
+    return None
+
+
+def _cluster_cache_key(con: Any, tbl_name: str, mv_snap: ClusterModelSnapshot | None) -> dict[str, Any] | None:
+    if mv_snap is None or (art := _cluster_artifact_signature(con, tbl_name)) is None:
+        return None
+    return {"version": canonical_model_version_id(mv_snap.version), "threshold_weight": mv_snap.threshold_weight, "artifact": art}
+
+
+def _is_valid_cached_cluster_metrics(cm: Mapping[str, Any], cache_key: Mapping[str, Any] | None) -> bool:
+    if cache_key is None or cm.get("_cache") != cache_key:
+        return False
+    return all(k in cm for k in _REQUIRED_CLUSTER_METRIC_KEYS) and isinstance(cm.get("size_histogram"), Mapping)
+
+
+def _read_valid_cached_cluster_metrics(con: Any, tbl_name: str, mv_snap: ClusterModelSnapshot | None) -> dict[str, Any] | None:
+    if mv_snap is None:
+        return None
+    raw_cm = mv_snap.metrics_json.get("cluster_metrics")
+    if not isinstance(raw_cm, Mapping):
+        return None
+    cache_key = _cluster_cache_key(con, tbl_name, mv_snap)
+    return dict(raw_cm) if _is_valid_cached_cluster_metrics(raw_cm, cache_key) else None
+
+
+@with_db_retry()
+def _persist_cluster_metrics_cache(store: ProjectStore, mv_version: str, updated_cm: dict[str, Any]) -> None:
+    with store.uow() as session:
+        if (mv_row := session.get(ModelVersion, mv_version)) is not None:
+            mv_row.metrics_json = {**(mv_row.metrics_json or {}), "cluster_metrics": updated_cm}
+            session.add(mv_row)
+
+
+def resolve_cached_cluster_metrics(store: ProjectStore, con: Any, tbl_name: str, mv_snap: ClusterModelSnapshot | None) -> dict[str, Any]:
+    raw_cm = mv_snap.metrics_json.get("cluster_metrics") if mv_snap is not None else None
+    cm = dict(raw_cm) if isinstance(raw_cm, Mapping) else {}
+    cache_key = _cluster_cache_key(con, tbl_name, mv_snap)
+    if _is_valid_cached_cluster_metrics(cm, cache_key):
+        return cm
+    s = summarize_cluster_sizes(con, tbl_name)
+    live_susp = _filter_live_suspicious(con, tbl_name, list(cm.get("suspicious_clusters", [])))
+    updated: dict[str, Any] = {
+        **cm,
+        "total_clusters": int(s["total_clusters"]),
+        "singletons": int(s["singletons"]),
+        "multi_record_clusters": int(s["multi_record_clusters"]),
+        "max_cluster_size": int(s["max_cluster_size"]),
+        "size_histogram": dict(s["size_histogram"]),
+        "suspicious_clusters": live_susp,
+    }
+    if mv_snap is not None and cache_key is not None:
+        updated["_cache"] = cache_key
+        with contextlib.suppress(Exception):
+            _persist_cluster_metrics_cache(store, mv_snap.version, updated)
+    else:
+        updated.pop("_cache", None)
+    return updated
+
+
+def _build_cluster_metrics_response(cm: Mapping[str, Any]) -> ClusterMetricsDetailResponse:
     return ClusterMetricsDetailResponse(
         total_clusters=int(cm.get("total_clusters", 0)),
         singletons=int(cm.get("singletons", 0)),
         multi_record_clusters=int(cm.get("multi_record_clusters", 0)),
         max_cluster_size=int(cm.get("max_cluster_size", 0)),
         size_histogram=dict(cm.get("size_histogram", {})),
-        suspicious_clusters=suspicious,
-        density_summary=density_summary,
+        suspicious_clusters=list(cm.get("suspicious_clusters", [])),
+        density_summary=_parse_density_summary(cm),
     )
+
+
+@router.get("/cluster-metrics", response_model=ClusterMetricsDetailResponse)
+def get_cluster_metrics(model_version: str | None = Query(None), store: ProjectStore = Depends(get_current_store)) -> ClusterMetricsDetailResponse:
+    with store.get_sqlite_session() as session:
+        mv = get_model_version(session, model_version)
+        mv_snap = snapshot_model_for_cluster_cache(mv)
+        mv_ver = mv.version if mv else model_version
+    raw_cm = mv_snap.metrics_json.get("cluster_metrics") if mv_snap is not None else None
+    cm = dict(raw_cm) if isinstance(raw_cm, Mapping) else {}
+    try:
+        with contextlib.closing(store.get_duckdb_cursor()) as con:
+            if tbl_name := _resolve_version_clusters_table(con, mv_ver):
+                return _build_cluster_metrics_response(resolve_cached_cluster_metrics(store, con, tbl_name, mv_snap))
+    except Exception:
+        logger.debug("Failed to query cluster metrics from DuckDB", exc_info=True)
+    return _build_cluster_metrics_response(cm)
 
 
 def _paired_f1_override(left: ModelVersion, right: ModelVersion) -> tuple[float | None, float | None]:

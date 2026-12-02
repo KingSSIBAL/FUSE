@@ -5,14 +5,16 @@ use fuse_desktop_lib::diagnostics::{scrub_json_log_line, scrub_sensitive_text};
 #[cfg(windows)]
 use fuse_desktop_lib::supervisor::{assign_process_to_job, create_kill_on_close_job};
 use fuse_desktop_lib::supervisor::{
-    check_health, drain_stderr_capped, generate_secret_token, parse_handshake_line,
-    resolve_python_path, AppState, Supervisor, SupervisorError, MAX_HANDSHAKE_STDERR_LINES,
+    check_health, drain_stderr_capped, fetch_active_jobs, generate_secret_token,
+    parse_handshake_line, resolve_python_path, AppState, Supervisor, SupervisorError,
+    GRACEFUL_SHUTDOWN_WAIT, MAX_HANDSHAKE_STDERR_LINES,
 };
 use fuse_desktop_lib::{
-    build_diagnostics_bundle, build_diagnostics_bundle_with_timeout, export_ts_bindings,
-    find_drop_in_webview2_dir, format_epoch_utc, install_panic_hook, record_startup_error,
-    resolve_logs_dir, run_health_watchdog, EngineEndpoint, WatchdogExitReason,
-    ENGINE_LOG_TAIL_BYTES,
+    build_diagnostics_bundle, build_diagnostics_bundle_with_timeout, evaluate_close_guard,
+    export_ts_bindings, find_drop_in_webview2_dir, format_epoch_utc, install_panic_hook,
+    record_startup_error, resolve_logs_dir, run_health_watchdog, run_health_watchdog_with_liveness,
+    CloseGuardOutcome, EngineEndpoint, WatchdogExitReason, ENGINE_LOG_TAIL_BYTES,
+    WATCHDOG_LIVE_HANG_TIMEOUT,
 };
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -1163,4 +1165,293 @@ fn test_diagnostics_bundle_plain_text_and_http_error_snapshots() -> TestResult {
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
+}
+
+#[test]
+fn test_health_watchdog_defers_live_busy_sidecar_and_restarts_immediately_when_dead() {
+    assert!(
+        (60..=90).contains(&WATCHDOG_LIVE_HANG_TIMEOUT.as_secs()),
+        "Live hang timeout must be 60-90s, got {WATCHDOG_LIVE_HANG_TIMEOUT:?}"
+    );
+    assert!(
+        GRACEFUL_SHUTDOWN_WAIT >= Duration::from_secs(3),
+        "Graceful shutdown wait must exceed 2s JobManager cancel window, got {GRACEFUL_SHUTDOWN_WAIT:?}"
+    );
+
+    // 1. Live busy sidecar recovers before live_hang_timeout -> 0 restarts.
+    let (busy_send, busy_recv) = sync_channel::<()>(1);
+    let lock = Mutex::new(true);
+    let mut polls = 0usize;
+    let mut restarts = 0u32;
+    let exit = run_health_watchdog_with_liveness(
+        &busy_recv,
+        Duration::from_millis(5),
+        Duration::from_secs(10),
+        &lock,
+        || {
+            polls += 1;
+            if polls >= 6 {
+                let _ = busy_send.try_send(());
+                return true;
+            }
+            false
+        },
+        |alive| *alive,
+        |_| restarts += 1,
+    );
+    assert_eq!(exit, WatchdogExitReason::Stopped);
+    assert_eq!(restarts, 0, "Live busy sidecar must not be killed early");
+
+    // 2. Live sidecar crashes mid-window -> immediate restart without waiting 10s.
+    let (crash_send, crash_recv) = sync_channel::<()>(1);
+    let lock2 = Mutex::new(true);
+    let polls2 = std::cell::Cell::new(0usize);
+    let mut restarts2 = 0u32;
+    let start2 = Instant::now();
+    let exit2 = run_health_watchdog_with_liveness(
+        &crash_recv,
+        Duration::from_millis(5),
+        Duration::from_secs(10),
+        &lock2,
+        || {
+            polls2.set(polls2.get() + 1);
+            false
+        },
+        |alive| {
+            if polls2.get() >= 4 {
+                *alive = false;
+            }
+            *alive
+        },
+        |_| {
+            restarts2 += 1;
+            let _ = crash_send.try_send(());
+        },
+    );
+    assert_eq!(exit2, WatchdogExitReason::Stopped);
+    assert_eq!(restarts2, 1);
+    assert!(
+        start2.elapsed() < Duration::from_secs(2),
+        "Dead sidecar must recover immediately, took {:?}",
+        start2.elapsed()
+    );
+
+    // 3. Permanently hung live sidecar eventually restarts after live_hang_timeout.
+    let (hang_send, hang_recv) = sync_channel::<()>(1);
+    let lock3 = Mutex::new(true);
+    let mut restarts3 = 0u32;
+    let start3 = Instant::now();
+    let exit3 = run_health_watchdog_with_liveness(
+        &hang_recv,
+        Duration::from_millis(5),
+        Duration::from_millis(50),
+        &lock3,
+        || false,
+        |alive| *alive,
+        |_| {
+            restarts3 += 1;
+            let _ = hang_send.try_send(());
+        },
+    );
+    assert_eq!(exit3, WatchdogExitReason::Stopped);
+    assert_eq!(restarts3, 1);
+    assert!(start3.elapsed() >= Duration::from_millis(50));
+}
+
+fn handle_mock_jobs_request(
+    req: &str,
+    expected_token: &str,
+    job_active: &AtomicBool,
+    cancel_hits: &Mutex<u32>,
+) -> (&'static str, String) {
+    if !req.contains(&format!("Bearer {expected_token}")) {
+        return ("HTTP/1.1 401 Unauthorized", "{}".to_string());
+    }
+    if req.starts_with("POST /api/v1/jobs/job_active_1/cancel") {
+        if let Ok(mut c) = cancel_hits.lock() {
+            *c += 1;
+        }
+        job_active.store(false, Ordering::Release);
+        return (
+            "HTTP/1.1 200 OK",
+            r#"{"job_id":"job_active_1","status":"cancelled","message":"ok","cancelled":true}"#
+                .to_string(),
+        );
+    }
+    if req.starts_with("GET /api/v1/jobs?status=running") && job_active.load(Ordering::Acquire) {
+        return (
+            "HTTP/1.1 200 OK",
+            r#"{"items":[{"id":"job_active_1","kind":"score_full","status":"running"}],"total":1,"offset":0,"limit":50}"#.to_string(),
+        );
+    }
+    (
+        "HTTP/1.1 200 OK",
+        r#"{"items":[],"total":0,"offset":0,"limit":50}"#.to_string(),
+    )
+}
+
+#[test]
+fn test_close_guard_active_job_confirmation_and_cancel_drain() -> TestResult {
+    assert_eq!(
+        evaluate_close_guard(None, |_| unreachable!(), Duration::from_millis(200)),
+        CloseGuardOutcome::AllowClose
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let token = "closeguardtoken123".to_string();
+    let job_active = Arc::new(AtomicBool::new(true));
+    let cancel_hits = Arc::new(Mutex::new(0u32));
+    let shutdown_srv = Arc::new(AtomicBool::new(false));
+
+    let srv_active = Arc::clone(&job_active);
+    let srv_cancels = Arc::clone(&cancel_hits);
+    let srv_stop = Arc::clone(&shutdown_srv);
+    let srv_token = token.clone();
+    let srv = std::thread::spawn(move || {
+        while !srv_stop.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if srv_stop.load(Ordering::Acquire) {
+                break;
+            }
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let (status_line, body) =
+                handle_mock_jobs_request(&req, &srv_token, &srv_active, &srv_cancels);
+            let resp = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let ep = EngineEndpoint {
+        port,
+        token,
+        pid: 1234,
+        base_url: format!("http://127.0.0.1:{port}/api/v1"),
+        version: "0.2.0".to_string(),
+    };
+
+    let active = fetch_active_jobs(&ep, Duration::from_secs(1));
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, "job_active_1");
+    assert_eq!(active[0].kind, "score_full");
+
+    // 1. User chooses "Keep Running" -> KeepOpen, job not cancelled.
+    let keep = evaluate_close_guard(
+        Some(&ep),
+        |jobs| {
+            assert_eq!(jobs.len(), 1);
+            false
+        },
+        Duration::from_millis(500),
+    );
+    assert_eq!(keep, CloseGuardOutcome::KeepOpen);
+    assert!(job_active.load(Ordering::Acquire));
+    assert_eq!(*cancel_hits.lock().map_err(|_| "poisoned")?, 0);
+
+    // 2. User chooses "Cancel Job & Exit" -> cancels, drains, AllowClose.
+    let close = evaluate_close_guard(
+        Some(&ep),
+        |jobs| {
+            assert_eq!(jobs.len(), 1);
+            true
+        },
+        Duration::from_secs(1),
+    );
+    assert_eq!(close, CloseGuardOutcome::AllowClose);
+    assert!(!job_active.load(Ordering::Acquire));
+    assert_eq!(*cancel_hits.lock().map_err(|_| "poisoned")?, 1);
+
+    // 3. No active jobs -> AllowClose without invoking confirmation callback.
+    let idle = evaluate_close_guard(
+        Some(&ep),
+        |_| panic!("confirm_cancel must not run when no jobs are active"),
+        Duration::from_millis(200),
+    );
+    assert_eq!(idle, CloseGuardOutcome::AllowClose);
+
+    shutdown_srv.store(true, Ordering::Release);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = srv.join();
+    Ok(())
+}
+
+#[test]
+fn test_supervisor_drop_waits_for_slow_graceful_shutdown() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(real_py) = require_python_interpreter()? else {
+        return Ok(());
+    };
+    let dir = unique_temp_dir("slow_graceful_drop")?;
+    let logs_dir = dir.join("logs");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&logs_dir)?;
+    fs::create_dir_all(&data_dir)?;
+    let sentinel = dir.join("graceful_exit_ok.txt");
+    let py_script = dir.join("slow_shutdown_sidecar.py");
+    let script_src = [
+        "import http.server, json, os, pathlib, socketserver, sys, threading, time".to_string(),
+        format!("SENTINEL = pathlib.Path(r'{}')", sentinel.display()),
+        "class H(http.server.BaseHTTPRequestHandler):".to_string(),
+        "    def log_message(self, *a): pass".to_string(),
+        "    def do_POST(self):".to_string(),
+        "        self.send_response(200); self.end_headers()".to_string(),
+        "        def _slow_exit():".to_string(),
+        "            time.sleep(1.3)".to_string(),
+        "            SENTINEL.write_text('ok', encoding='utf-8')".to_string(),
+        "            srv.shutdown()".to_string(),
+        "        threading.Thread(target=_slow_exit, daemon=True).start()".to_string(),
+        "    def do_GET(self):".to_string(),
+        "        self.send_response(200); self.end_headers(); self.wfile.write(b'{\"status\":\"ok\"}')".to_string(),
+        "srv = socketserver.TCPServer(('127.0.0.1', 0), H)".to_string(),
+        "port = srv.server_address[1]".to_string(),
+        "sys.stdout.write('FUSED_READY ' + json.dumps({'port': port, 'pid': os.getpid(), 'version': '0.2.0'}) + '\\n')".to_string(),
+        "sys.stdout.flush()".to_string(),
+        "srv.serve_forever()".to_string(),
+    ]
+    .join("\n");
+    fs::write(&py_script, script_src)?;
+    let wrapper = dir.join(if cfg!(windows) {
+        "slow_sidecar.cmd"
+    } else {
+        "slow_sidecar.sh"
+    });
+    let wrapper_body = if cfg!(windows) {
+        format!(
+            "@echo off\r\n\"{}\" \"{}\"\r\n",
+            real_py.display(),
+            py_script.display()
+        )
+    } else {
+        format!(
+            "#!/bin/sh\nexec \"{}\" \"{}\"\n",
+            real_py.display(),
+            py_script.display()
+        )
+    };
+    fs::write(&wrapper, wrapper_body)?;
+
+    let res = (|| -> TestResult {
+        let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
+        let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
+        let _py_g = EnvVarGuard::set("FUSED_PYTHON_PATH", &wrapper);
+        let mut sup = Supervisor::start()?;
+        assert!(sup.is_child_alive(), "Running sidecar must report alive");
+        drop(sup);
+        assert!(
+            sentinel.is_file(),
+            "Supervisor::drop must wait >1.3s (3s cap) for graceful shutdown before kill"
+        );
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
 }

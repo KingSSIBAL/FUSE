@@ -1169,3 +1169,105 @@ fn test_ipc_real_sidecar_mid_session_kill_restart_and_watchdog_recovery() -> Tes
     let _ = fs::remove_dir_all(&dir);
     res
 }
+
+#[test]
+fn test_ipc_spawn_health_watchdog_spares_live_busy_sidecar_until_exit() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(real_py) = require_python_interpreter()? else {
+        return Ok(());
+    };
+    let dir = unique_temp_dir("live_busy_watchdog")?;
+    let logs_dir = dir.join("logs");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&logs_dir)?;
+    fs::create_dir_all(&data_dir)?;
+
+    let py_script = dir.join("busy_sidecar.py");
+    let py_src = [
+        "import http.server, json, os, socketserver, sys, threading",
+        "class H(http.server.BaseHTTPRequestHandler):",
+        "    def log_message(self, *a): pass",
+        "    def do_GET(self):",
+        "        self.send_response(503); self.end_headers()",
+        "    def do_POST(self):",
+        "        self.send_response(200); self.end_headers()",
+        "        threading.Thread(target=self.server.shutdown, daemon=True).start()",
+        "srv = socketserver.TCPServer(('127.0.0.1', 0), H)",
+        "port = srv.server_address[1]",
+        "sys.stdout.write('FUSED_READY ' + json.dumps({'port': port, 'pid': os.getpid(), 'version': '0.2.0'}) + '\\n')",
+        "sys.stdout.flush()",
+        "srv.serve_forever()",
+    ]
+    .join("\n");
+    fs::write(&py_script, py_src)?;
+    let wrapper = write_platform_script(
+        &dir,
+        "busy_sidecar",
+        &format!(
+            "@echo off\r\n\"{}\" \"{}\"\r\n",
+            real_py.display(),
+            py_script.display()
+        ),
+        &format!(
+            "#!/bin/sh\nexec \"{}\" \"{}\"\n",
+            real_py.display(),
+            py_script.display()
+        ),
+    )?;
+
+    let res = (|| -> TestResult {
+        let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
+        let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
+        let _py_g = EnvVarGuard::set("FUSED_PYTHON_PATH", &wrapper);
+
+        let (app, _webview) = build_mock_app()?;
+        let (restarted_tx, restarted_rx) = std::sync::mpsc::channel::<EngineEndpoint>();
+        let listener_id = app.listen("engine-restarted", move |ev| {
+            if let Ok(ep) = serde_json::from_str::<EngineEndpoint>(ev.payload()) {
+                let _ = restarted_tx.send(ep);
+            }
+        });
+
+        let state = app.state::<AppState>();
+        let ep1 = state.restart_sidecar()?;
+        let (watchdog_tx, watchdog_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let stop_guard = WatchdogStopGuard(watchdog_tx.clone());
+        spawn_health_watchdog(
+            app.handle().clone(),
+            &state,
+            watchdog_rx,
+            Duration::from_millis(40),
+        );
+
+        // Even though /health returns 503 on every poll (> 6 polls in 350ms), the sidecar process
+        // is alive (`child.try_wait() == Ok(None)`) so the watchdog must NOT kill/restart it.
+        assert!(
+            restarted_rx
+                .recv_timeout(Duration::from_millis(350))
+                .is_err(),
+            "Watchdog must not kill a live sidecar during the live-hang grace window"
+        );
+
+        // Once the sidecar actually exits, the watchdog detects dead child and restarts promptly.
+        let _ = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .proxy(None)
+            .build()
+            .new_agent()
+            .post(&format!("{}/system/shutdown", ep1.base_url))
+            .header("Authorization", &format!("Bearer {}", ep1.token))
+            .send_empty();
+
+        let ep2 = restarted_rx.recv_timeout(Duration::from_secs(10))?;
+        assert_ne!(ep2.pid, ep1.pid);
+
+        app.unlisten(listener_id);
+        shutdown_shell_runtime(&watchdog_tx, &state);
+        drop(stop_guard);
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}

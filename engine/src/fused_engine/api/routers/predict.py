@@ -15,8 +15,9 @@ import pyarrow.parquet as pq
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy import func, select
 
-from fused_engine.api.deps import find_scored_parquets, find_scored_source, get_current_store, preferred_uid_from_cfg, prob, verify_token
+from fused_engine.api.deps import find_scored_parquets, find_scored_source, get_current_store, lookup_model_version, preferred_uid_from_cfg, prob, verify_token
 from fused_engine.api.responses import CustomORJSONResponse
+from fused_engine.api.routers.dashboard import ClusterModelSnapshot, resolve_cached_cluster_metrics, snapshot_model_for_cluster_cache
 from fused_engine.blocking import extract_rule_sql, is_rule_enabled
 from fused_engine.cluster.runner import _model_version_variants, run_cluster_job
 from fused_engine.jobs.manager import job_manager
@@ -267,39 +268,62 @@ def _is_pool_ready(store: ProjectStore, active_ver: str | None) -> bool:
     return any(any(t in pf.relative_to(store.project_dir).parts or pf.stem == t for t in tags) for pf in pool_files) if has_ver_pool else True
 
 
-@router.get("/predict/status", response_model=PredictStatusResponse)
-def get_predict_status(store: ProjectStore = Depends(get_current_store)) -> PredictStatusResponse:  # noqa: C901  # ponytail: split when next touched
-    mv_obj = store.get_active_or_latest_model()
-    active_ver = mv_obj.version if mv_obj else None
-    model_version, pool_ready = active_ver, _is_pool_ready(store, active_ver)
-    target = find_scored_parquets(store, active_ver, fallback_any=active_ver is None)
-    if target:
-        scored_pairs_count, model_version = _scan_scored_parquet_rows(store, active_ver, target)
-    else:
-        scored_pairs_count = store.get_table_counts().get("scored_pairs", 0) if active_ver is None else 0
-        if scored_pairs_count == 0 and (src := find_scored_source(store, active_ver, fallback_any=active_ver is None)) is not None:
-            with contextlib.suppress(Exception), contextlib.closing(store.get_duckdb_cursor()) as con:
-                row = con.execute(f"SELECT COUNT(*) FROM {src}").fetchone()
-                scored_pairs_count = int(row[0]) if row and row[0] else 0
-        if scored_pairs_count == 0:
-            with contextlib.suppress(Exception), store.get_sqlite_session() as session:
-                latest_job = session.scalar(select(Job).where(Job.kind.in_(["score_full", "score_pool", "predict"]), Job.status == "done").order_by(Job.created_at.desc()).limit(1))
-                job_ver = (latest_job.params_json or {}).get("model_version") if latest_job else None
-                if latest_job and (active_ver is None or (job_ver and canonical_model_version_id(str(job_ver)) == canonical_model_version_id(active_ver))):
-                    base_q = select(func.sum(JobCheckpoint.row_count)).where(JobCheckpoint.job_id == latest_job.id, JobCheckpoint.status == "done")
-                    row_sum = session.scalar(base_q.where(JobCheckpoint.step == "score_chunk"))
-                    if row_sum is None:
-                        row_sum = session.scalar(base_q.where(JobCheckpoint.step == "score"))
-                    if row_sum:
-                        scored_pairs_count = int(row_sum)
-                    if job_ver and model_version is None:
-                        model_version = str(job_ver)
-    clusters_count, clusters_mv = 0, None
+def _resolve_checkpoint_scored_count(store: ProjectStore, active_ver: str | None) -> tuple[int, str | None]:
+    with contextlib.suppress(Exception), store.get_sqlite_session() as session:
+        latest_job = session.scalar(select(Job).where(Job.kind.in_(["score_full", "score_pool", "predict"]), Job.status == "done").order_by(Job.created_at.desc()).limit(1))
+        job_ver = (latest_job.params_json or {}).get("model_version") if latest_job else None
+        if latest_job and (active_ver is None or (job_ver and canonical_model_version_id(str(job_ver)) == canonical_model_version_id(active_ver))):
+            base_q = select(func.sum(JobCheckpoint.row_count)).where(JobCheckpoint.job_id == latest_job.id, JobCheckpoint.status == "done")
+            row_sum = session.scalar(base_q.where(JobCheckpoint.step == "score_chunk"))
+            if row_sum is None:
+                row_sum = session.scalar(base_q.where(JobCheckpoint.step == "score"))
+            return (int(row_sum) if row_sum else 0), (str(job_ver) if job_ver else active_ver)
+    return 0, active_ver
+
+
+def _resolve_scored_status(store: ProjectStore, active_ver: str | None) -> tuple[int, str | None]:
+    if target := find_scored_parquets(store, active_ver, fallback_any=active_ver is None):
+        return _scan_scored_parquet_rows(store, active_ver, target)
+    count = store.get_table_counts().get("scored_pairs", 0) if active_ver is None else 0
+    if count == 0 and (src := find_scored_source(store, active_ver, fallback_any=active_ver is None)) is not None:
+        with contextlib.suppress(Exception), contextlib.closing(store.get_duckdb_cursor()) as con:
+            row = con.execute(f"SELECT COUNT(*) FROM {src}").fetchone()
+            count = int(row[0]) if row and row[0] else 0
+    if count > 0:
+        return count, active_ver
+    return _resolve_checkpoint_scored_count(store, active_ver)
+
+
+def _match_clusters_model_snapshot(store: ProjectStore, clusters_mv: str | None, active_snap: ClusterModelSnapshot | None) -> ClusterModelSnapshot | None:
+    if not clusters_mv:
+        return active_snap
+    if active_snap is not None and canonical_model_version_id(active_snap.version) == canonical_model_version_id(clusters_mv):
+        return active_snap
+    with contextlib.suppress(Exception), store.get_sqlite_session() as session:
+        return snapshot_model_for_cluster_cache(lookup_model_version(session, clusters_mv))
+    return None
+
+
+def _resolve_clusters_status(store: ProjectStore, active_snap: ClusterModelSnapshot | None) -> tuple[int, str | None]:
     with contextlib.suppress(Exception), contextlib.closing(store.get_duckdb_cursor()) as con:
         if clusters_tbl := resolve_active_clusters_table(con):
             clusters_mv = _clusters_model_version(con, clusters_tbl)
+            if (mv_snap := _match_clusters_model_snapshot(store, clusters_mv, active_snap)) is not None:
+                cm = resolve_cached_cluster_metrics(store, con, clusters_tbl, mv_snap)
+                return int(cm.get("total_clusters", 0)), clusters_mv
             c_row = con.execute(f"SELECT COUNT(DISTINCT cluster_id) FROM {escape_identifier(clusters_tbl)}").fetchone()
-            clusters_count = int(c_row[0]) if c_row and c_row[0] else 0
+            return (int(c_row[0]) if c_row and c_row[0] else 0), clusters_mv
+    return 0, None
+
+
+@router.get("/predict/status", response_model=PredictStatusResponse)
+def get_predict_status(store: ProjectStore = Depends(get_current_store)) -> PredictStatusResponse:
+    mv_obj = store.get_active_or_latest_model()
+    active_ver = mv_obj.version if mv_obj else None
+    active_snap = snapshot_model_for_cluster_cache(mv_obj)
+    pool_ready = _is_pool_ready(store, active_ver)
+    scored_pairs_count, model_version = _resolve_scored_status(store, active_ver)
+    clusters_count, clusters_mv = _resolve_clusters_status(store, active_snap)
     return PredictStatusResponse(model_version=model_version, clusters_model_version=clusters_mv, scored_pairs_count=scored_pairs_count, clusters_count=clusters_count, pool_ready=pool_ready, full_ready=scored_pairs_count > 0)
 
 
