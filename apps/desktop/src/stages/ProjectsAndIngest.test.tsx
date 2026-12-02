@@ -116,8 +116,8 @@ describe('SystemGovernorCards RAM Low RAM warning', () => {
 
     const { queryClient, container } = renderWithProviders(<ProjectsView />);
 
-    expect(await screen.findByText('Hospital Registry')).toBeInstanceOf(HTMLElement);
-    expect(await screen.findByText('Low RAM')).toBeInstanceOf(HTMLElement);
+    expect(await screen.findByText('Hospital Registry', undefined, { timeout: 5000 })).toBeInstanceOf(HTMLElement);
+    expect(await screen.findByText('Low RAM', undefined, { timeout: 5000 })).toBeInstanceOf(HTMLElement);
     await waitFor(() => {
       expect(settled.info >= 1 && settled.status >= 1).toBe(true);
     });

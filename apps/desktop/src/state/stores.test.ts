@@ -7,11 +7,12 @@ import { buildJobResponse, getGetJobApiV1JobsJobIdGetMockHandler } from '@/test/
 import { markDownstreamStale, getRegisteredProjectId } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
 import { useJobProgressStore } from './useJobProgressStore';
-import { useUIStore, clampSeed, persistLinkModeChange, persistSeedChange } from './useUIStore';
+import { useUIStore, clampSeed, closeActiveWorkspace, detectCompactScaledScreen, invalidateMatchingCaches, persistLinkModeChange, persistSeedChange } from './useUIStore';
 import { useJobStore, selectRunningCount, selectQueuedCount, selectFilteredJobs } from './useJobStore';
 import {
   useReviewStore,
   isHoldoutRound,
+  isLowFlipRate,
   resolveRoundStabilization,
   generatePairKey,
   formatTicketRecordId,
@@ -263,7 +264,10 @@ describe('useJobProgressStore: terminal status cleanup & cross-job isolation', (
 });
 
 describe('useJobProgressStore: fast-check 4 Hz emission bound property', () => {
-  beforeEach(resetStores);
+  beforeEach(() => {
+    useJobProgressStore.getState().resetProgress();
+    useUIStore.getState().resetUIStore();
+  });
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -951,5 +955,1141 @@ describe('derivePairsFromRecordIds cross-source colon UID parsing', () => {
       prevPoolFlipRate: null,
       convergedFlipRate: null,
     });
+  });
+});
+
+describe('useUIStore: display preferences, modals, caches, workspace close & rollback', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+    document.documentElement.style.zoom = '';
+  });
+
+  it('enforces detectCompactScaledScreen bounds, stored zoom states, system theme reset, and storage persistence', () => {
+    const origScreen = Object.getOwnPropertyDescriptor(window, 'screen');
+    const origDpr = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio');
+    const origInnerW = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    const origMatchMedia = window.matchMedia;
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+
+    try {
+      Object.defineProperty(window, 'screen', { value: undefined, configurable: true });
+      expect(detectCompactScaledScreen()).toBe(false);
+
+      Object.defineProperty(window, 'screen', { value: { width: 0, height: 768 }, configurable: true });
+      Object.defineProperty(window, 'devicePixelRatio', { value: 1.2, configurable: true });
+      Object.defineProperty(window, 'innerWidth', { value: 1199, configurable: true });
+      expect(detectCompactScaledScreen()).toBe(false);
+
+      Object.defineProperty(window, 'screen', { value: { width: 1400, height: 768 }, configurable: true });
+      expect(detectCompactScaledScreen()).toBe(true);
+
+      Object.defineProperty(window, 'innerWidth', { value: 1200, configurable: true });
+      expect(detectCompactScaledScreen()).toBe(false);
+
+      Object.defineProperty(window, 'innerWidth', { value: 1199, configurable: true });
+      Object.defineProperty(window, 'devicePixelRatio', { value: 1.19, configurable: true });
+      expect(detectCompactScaledScreen()).toBe(false);
+
+      Object.defineProperty(window, 'devicePixelRatio', { value: 1.2, configurable: true });
+      Object.defineProperty(window, 'screen', { value: { width: 1401, height: 768 }, configurable: true });
+      expect(detectCompactScaledScreen()).toBe(false);
+
+      localStorage.setItem('fuse_fit_to_screen_zoom', 'true');
+      useUIStore.getState().hydrateDisplayPreferences();
+      expect(useUIStore.getState().fitToScreenZoom).toBe(true);
+      expect(useUIStore.getState().fitToScreenNoticeOpen).toBe(false);
+      expect(document.documentElement.style.zoom).toBe('0.85');
+
+      localStorage.setItem('fuse_fit_to_screen_zoom', 'false');
+      useUIStore.getState().resetUIStore();
+      expect(useUIStore.getState().fitToScreenZoom).toBe(false);
+      expect(useUIStore.getState().fitToScreenNoticeOpen).toBe(false);
+      expect(document.documentElement.style.zoom).toBe('');
+
+      localStorage.removeItem('fuse_fit_zoom_notice_dismissed');
+      useUIStore.setState({ fitToScreenNoticeOpen: true });
+      useUIStore.getState().setFitToScreenZoom(true);
+      expect(useUIStore.getState().fitToScreenNoticeOpen).toBe(true);
+      expect(localStorage.getItem('fuse_fit_zoom_notice_dismissed')).toBeNull();
+      useUIStore.getState().setFitToScreenZoom(false);
+      expect(useUIStore.getState().fitToScreenNoticeOpen).toBe(false);
+      expect(localStorage.getItem('fuse_fit_zoom_notice_dismissed')).toBe('true');
+
+      // System theme listener, reset without persisting, and missing matchMedia fallback
+      const listeners: Array<(ev: MediaQueryListEvent) => void> = [];
+      window.matchMedia = vi.fn().mockImplementation(() => ({
+        matches: true,
+        media: '(prefers-color-scheme: dark)',
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: (_t: string, cb: (ev: MediaQueryListEvent) => void) => listeners.push(cb),
+        removeEventListener: (_t: string, cb: (ev: MediaQueryListEvent) => void) => {
+          const i = listeners.indexOf(cb);
+          if (i >= 0) listeners.splice(i, 1);
+        },
+        dispatchEvent: vi.fn(),
+      }));
+
+      useUIStore.getState().setThemePreference('dark');
+      expect(localStorage.getItem('fuse_theme')).toBe('dark');
+      useUIStore.getState().toggleTheme();
+      expect(localStorage.getItem('fuse_theme')).toBe('light');
+
+      localStorage.setItem('fuse_theme', 'system');
+      setItemSpy.mockClear();
+      useUIStore.getState().resetUIStore();
+      expect(useUIStore.getState().theme).toBe('dark');
+      expect(useUIStore.getState().themePreference).toBe('system');
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect(listeners).toHaveLength(1);
+
+      useUIStore.setState({ themePreference: 'light', theme: 'light' });
+      listeners[0]?.({ matches: true } as MediaQueryListEvent);
+      expect(useUIStore.getState().theme).toBe('light');
+
+      Object.defineProperty(window, 'matchMedia', { value: undefined, configurable: true, writable: true });
+      useUIStore.getState().resetUIStore();
+      expect(useUIStore.getState().theme).toBe('light');
+    } finally {
+      if (origScreen) Object.defineProperty(window, 'screen', origScreen);
+      if (origDpr) Object.defineProperty(window, 'devicePixelRatio', origDpr);
+      if (origInnerW) Object.defineProperty(window, 'innerWidth', origInnerW);
+      window.matchMedia = origMatchMedia;
+    }
+  });
+});
+
+describe('useUIStore: modals, sidebar, subSteps, staleness & guidance flags', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('verifies modal/palette/sidebar/subStep controls, stage unlock/staleness rules, and guidance flags', () => {
+    const ui = useUIStore.getState();
+    expect(ui.isStageUnlocked('projects')).toBe(true);
+    expect(ui.isStageUnlocked('ingest')).toBe(false);
+    expect(ui.setActiveStage('ingest')).toBe(false);
+
+    ui.openModal('command_palette', { q: 'test' });
+    expect(useUIStore.getState().commandPaletteOpen).toBe(true);
+    expect(useUIStore.getState().activeModal).toBe('command_palette');
+    ui.openModal('about');
+    expect(useUIStore.getState().commandPaletteOpen).toBe(false);
+    ui.setCommandPaletteOpen(false);
+    expect(useUIStore.getState().activeModal).toBe('about');
+    ui.setCommandPaletteOpen(true);
+    expect(useUIStore.getState().activeModal).toBe('command_palette');
+    expect(useUIStore.getState().commandPaletteOpen).toBe(true);
+    ui.setCommandPaletteOpen(false);
+    expect(useUIStore.getState().activeModal).toBeNull();
+
+    ui.openModal('command_palette');
+    ui.closeModal();
+    expect(useUIStore.getState().commandPaletteOpen).toBe(false);
+    expect(useUIStore.getState().activeModal).toBeNull();
+
+    ui.openModal('command_palette');
+    ui.resetUIStore();
+    expect(useUIStore.getState().commandPaletteOpen).toBe(false);
+
+    let sidebarNotifies = 0;
+    const unsub = useUIStore.subscribe(() => {
+      sidebarNotifies += 1;
+    });
+    ui.setSidebarCollapsed(false);
+    expect(sidebarNotifies).toBe(0);
+    ui.setSidebarCollapsed(true);
+    expect(sidebarNotifies).toBe(1);
+    expect(useUIStore.getState().sidebarCollapsed).toBe(true);
+    ui.setSidebarCollapsed(false);
+    expect(sidebarNotifies).toBe(2);
+    expect(useUIStore.getState().sidebarCollapsed).toBe(false);
+    unsub();
+
+    ui.setSelectedProject('proj_meta_defaults');
+    expect(useUIStore.getState().projectMetadata).toEqual({
+      id: 'proj_meta_defaults',
+      name: 'Untitled Project',
+      path: '',
+      linkMode: 'dedupe_only',
+      seed: 42,
+      activeModelVersion: null,
+      isModelApplied: false,
+      hasSources: false,
+      isProfiled: false,
+      isNormalized: false,
+      hasModel: false,
+      hasPredictions: false,
+      hasClusters: false,
+      labelCount: 0,
+    });
+    expect(ui.isStageUnlocked('ingest')).toBe(true);
+    expect(ui.setActiveStage('ingest', 'profile')).toBe(true);
+    expect(useUIStore.getState().activeSubStep.ingest).toBe('profile');
+    ui.setActiveSubStep('outputs', 'export');
+    expect(useUIStore.getState().activeSubStep.outputs).toBe('export');
+
+    // normVer ^v anchoring + already-applied model preserves manualThresholdProject
+    ui.updateProjectMetadata({
+      hasSources: true,
+      isProfiled: true,
+      isNormalized: true,
+      hasModel: true,
+      hasPredictions: true,
+      hasClusters: false,
+      activeModelVersion: 'v2',
+      isModelApplied: true,
+    });
+    expect(ui.getNextStepGuidance()).toMatchObject({ actionLabel: 'Predict & Cluster', runsAction: true });
+
+    ui.setManualThresholdProject('proj_meta_defaults');
+    ui.updateProjectMetadata({ activeModelVersion: '2', isModelApplied: true });
+    expect(useUIStore.getState().manualThresholdProject).toBe('proj_meta_defaults');
+    ui.updateProjectMetadata({ activeModelVersion: 'rev2' });
+    expect(useUIStore.getState().manualThresholdProject).toBeNull();
+
+    // updateProjectMetadata preserves stale/running unless stage becomes locked
+    ui.updateProjectMetadata({ hasClusters: true });
+    ui.setStageStatus('matching', 'running');
+    ui.setStageStatus('review', 'stale', 'Need rescore');
+    ui.updateProjectMetadata({ labelCount: 1 });
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('running');
+    expect(useUIStore.getState().stageStatuses.review.status).toBe('stale');
+
+    // markDownstreamStale('review') marks ONLY outputs stale; 'normalize' clears isNormalized
+    ui.setStageStatus('matching', 'done');
+    ui.setStageStatus('review', 'ready');
+    ui.setStageStatus('outputs', 'ready');
+    markDownstreamStale('review', 'New labels');
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('done');
+    expect(useUIStore.getState().stageStatuses.review.status).toBe('ready');
+    expect(useUIStore.getState().stageStatuses.outputs).toEqual({ status: 'stale', reason: 'New labels', origin: 'review' });
+    expect(ui.getNextStepGuidance()).toMatchObject({ actionLabel: 'Predict & Cluster', runsAction: true });
+
+    markDownstreamStale('normalize', 'Macro edited');
+    expect(useUIStore.getState().projectMetadata?.isNormalized).toBe(false);
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('locked');
+
+    // Guidance runsAction flags on Train Model and Start Review Round
+    ui.updateProjectMetadata({ isNormalized: true, hasModel: false, hasPredictions: false, hasClusters: false, labelCount: 0 });
+    expect(ui.getNextStepGuidance()).toMatchObject({ actionLabel: 'Train Model', runsAction: true });
+    ui.updateProjectMetadata({ hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 0 });
+    ui.setStageStatus('outputs', 'ready');
+    expect(ui.getNextStepGuidance()).toMatchObject({ actionLabel: 'Start Review Round', runsAction: true });
+  });
+});
+
+describe('useUIStore: caches, closeActiveWorkspace & settings race guards', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('exercises invalidateMatchingCaches, closeActiveWorkspace, and persistLinkModeChange/persistSeedChange race guards', async () => {
+    const infoSpy = vi.spyOn(showToast, 'info').mockReturnValue('info');
+    const okSpy = vi.spyOn(showToast, 'success').mockReturnValue('ok');
+    const errSpy = vi.spyOn(showToast, 'error').mockReturnValue('err');
+
+    invalidateMatchingCaches(null);
+    const qc = new QueryClient();
+    const invSpy = vi.spyOn(qc, 'invalidateQueries');
+    invalidateMatchingCaches(qc);
+    for (const key of [queryKeys.training.all, queryKeys.charts.all, queryKeys.dashboard.all, queryKeys.outputs.all, queryKeys.predict.all]) {
+      expect(invSpy).toHaveBeenCalledWith({ queryKey: key });
+    }
+
+    // closeActiveWorkspace success (named & unnamed) + error
+    useUIStore.getState().setSelectedProject('p_close', {
+      id: 'p_close', name: 'Hospital', path: 'C:/h', linkMode: 'dedupe_only', seed: 42,
+      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true, isNormalized: true,
+      hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 2,
+    });
+    useUIStore.getState().openModal('about');
+    useReviewStore.getState().setActiveRound('r1', 'ls1', ['default:1:default:2']);
+    useJobStore.getState().handleJobEvent({ event_type: 'job.started', job_id: 'j_c', kind: 'profile', progress: 0.5 });
+    useJobProgressStore.getState().updateProgress({ jobId: 'j_c', progress: 0.5, status: 'running' });
+
+    const postSpy = vi.fn(async () => ({}));
+    invSpy.mockClear();
+    expect(await closeActiveWorkspace({ post: postSpy } as never, qc)).toBe(true);
+    expect(postSpy).toHaveBeenCalledWith('/api/v1/projects/close');
+    expect(useUIStore.getState().selectedProject).toBeNull();
+    expect(useUIStore.getState().activeModal).toBeNull();
+    expect(useReviewStore.getState().activeRoundId).toBeNull();
+    expect(useJobStore.getState().jobs).toEqual({});
+    expect(useJobProgressStore.getState().activeJobId).toBeNull();
+    expect(invSpy).toHaveBeenCalledWith({ queryKey: queryKeys.projects.list() });
+    expect(invSpy).toHaveBeenCalledWith({ queryKey: queryKeys.projects.status() });
+    expect(infoSpy).toHaveBeenCalledWith('Closed workspace "Hospital".');
+
+    expect(await closeActiveWorkspace(null, null)).toBe(true);
+    expect(infoSpy).toHaveBeenCalledWith('Closed active workspace.');
+
+    expect(await closeActiveWorkspace({ post: async () => { throw new Error('busy'); } } as never, qc)).toBe(false);
+    expect(errSpy).toHaveBeenCalledWith('Failed to close workspace: busy');
+
+    // persistLinkModeChange: verify payload, rollback restores stageStatuses, superseded success skips toast, and resetUIStore invalidates seq
+    useUIStore.getState().setSelectedProject('p_lm', {
+      id: 'p_lm', name: 'LM', path: 'C:/lm', linkMode: 'dedupe_only', seed: 42,
+      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true, isNormalized: true,
+      hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 0,
+    });
+    useUIStore.getState().setStageStatus('matching', 'done');
+    useUIStore.getState().setStageStatus('review', 'ready');
+    useUIStore.getState().setStageStatus('outputs', 'ready');
+
+    let resolveSuperseded!: () => void;
+    const putCalls: unknown[] = [];
+    const pSup = persistLinkModeChange(
+      {
+        put: (_u: string, b: unknown) => {
+          putCalls.push(b);
+          return new Promise<void>((r) => {
+            resolveSuperseded = r;
+          });
+        },
+      } as never,
+      'link_only',
+    );
+    expect(putCalls).toEqual([{ link_mode: 'link_only' }]);
+    useUIStore.getState().setSelectedProject(null);
+    resolveSuperseded();
+    await pSup;
+    expect(okSpy).not.toHaveBeenCalled();
+
+    useUIStore.getState().setSelectedProject('p_lm2', {
+      id: 'p_lm2', name: 'LM2', path: 'C:/lm2', linkMode: 'dedupe_only', seed: 42,
+      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true, isNormalized: true,
+      hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 0,
+    });
+    useUIStore.getState().setStageStatus('matching', 'done');
+    await persistLinkModeChange({ put: async () => { throw new Error('fail-lm'); } } as never, 'link_only');
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('done');
+
+    // persistSeedChange: project switch during in-flight request skips toast & invalidation
+    let resolveSeed!: () => void;
+    invSpy.mockClear();
+    okSpy.mockClear();
+    const pSeedSwitched = persistSeedChange(
+      {
+        put: () =>
+          new Promise<void>((r) => {
+            resolveSeed = r;
+          }),
+      } as never,
+      777,
+      qc,
+    );
+    useUIStore.getState().setSelectedProject('p_other');
+    resolveSeed();
+    await pSeedSwitched;
+    expect(okSpy).not.toHaveBeenCalled();
+    expect(invSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('useJobStore: drawer focus restore, hydration edge cases, terminal immutability & selectors', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('restores focus to job-bar-drawer-toggle on drawer close unless Focus Mode is active', () => {
+    const toggleBtn = document.createElement('button');
+    toggleBtn.setAttribute('data-testid', 'job-bar-drawer-toggle');
+    const drawer = document.createElement('div');
+    drawer.setAttribute('aria-label', 'Background Tasks Drawer');
+    const innerBtn = document.createElement('button');
+    drawer.appendChild(innerBtn);
+    document.body.append(toggleBtn, drawer);
+
+    const js = useJobStore.getState();
+    innerBtn.focus();
+    js.setDrawerOpen(false);
+    expect(document.activeElement).toBe(innerBtn);
+
+    js.setDrawerOpen(true);
+    innerBtn.focus();
+    js.setDrawerOpen(false);
+    expect(document.activeElement).toBe(toggleBtn);
+
+    js.toggleDrawer();
+    expect(useJobStore.getState().isDrawerOpen).toBe(true);
+    innerBtn.focus();
+    js.toggleDrawer();
+    expect(useJobStore.getState().isDrawerOpen).toBe(false);
+    expect(document.activeElement).toBe(toggleBtn);
+
+    useUIStore.getState().setFocusMode(true);
+    js.setDrawerOpen(true);
+    innerBtn.focus();
+    js.setDrawerOpen(false);
+    expect(document.activeElement).toBe(innerBtn);
+  });
+});
+
+describe('useJobStore: clamping, terminal immutability, selectors & hydration edge cases', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('covers clamping, nextItem transitions, terminal immutability, activeJobId fallback, clearCompletedJobs, and selectors', () => {
+    const js = useJobStore.getState();
+    js.handleJobEvent({ event_type: 'job.queued', job_id: 'j1', kind: 'predict', progress: -5 });
+    expect(useJobStore.getState().jobs['j1']).toMatchObject({
+      status: 'queued',
+      progress: 0,
+      startedAt: null,
+      isCancelling: false,
+      isResuming: false,
+    });
+    expect(selectQueuedCount(useJobStore.getState())).toBe(1);
+
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j1', progress: 0.7, step: 's1', eta_s: 20, units_done: 3, units_total: 10, rows_out: 100 });
+    expect(useJobStore.getState().jobs['j1']).toMatchObject({
+      status: 'running',
+      progress: 0.7,
+      isCancelling: false,
+      isResuming: false,
+    });
+    expect(useJobStore.getState().jobs['j1']?.startedAt).not.toBeNull();
+    expect(selectQueuedCount(useJobStore.getState())).toBe(0);
+
+    // Monotonic progress + preservation of telemetry when omitted + Step fallback message
+    js.handleJobEvent({ event_type: 'job.step', job_id: 'j1', progress: 0.2, step: 's2' });
+    expect(useJobStore.getState().jobs['j1']).toMatchObject({
+      progress: 0.7,
+      step: 's2',
+      message: 'Step: s2',
+      eta_s: 20,
+      unitsDone: 3,
+      unitsTotal: 10,
+      rowsOut: 100,
+    });
+
+    // Clamp > 1
+    js.handleJobEvent({ event_type: 'job.step', job_id: 'j1', progress: 2.5 });
+    expect(useJobStore.getState().jobs['j1']?.progress).toBe(1);
+
+    // Second job starts -> activeJobId becomes j2; j1 cancelled -> activeJobId stays j2
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j2', kind: 'profile', progress: 0.1 });
+    expect(useJobStore.getState().activeJobId).toBe('j2');
+    js.setJobCancelling('j1', true);
+    js.setJobResuming('j1', true);
+    js.handleJobEvent({ event_type: 'job.cancelled', job_id: 'j1' });
+    expect(useJobStore.getState().jobs['j1']).toMatchObject({
+      status: 'cancelled',
+      message: 'Job cancelled by user',
+      isCancelling: false,
+      isResuming: false,
+    });
+    expect(useJobStore.getState().activeJobId).toBe('j2');
+
+    // Terminal immutability: job.started/job.step ignored on cancelled j1, but job.queued re-queues it preserving kind
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j1', progress: 0.5 });
+    expect(useJobStore.getState().jobs['j1']?.status).toBe('cancelled');
+    js.handleJobEvent({ event_type: 'job.queued', job_id: 'j1' });
+    expect(useJobStore.getState().jobs['j1']).toMatchObject({ status: 'queued', kind: 'predict', progress: 0 });
+    expect(useJobStore.getState().recentJobIds).not.toContain('j1');
+
+    // j2 finishes -> activeJobId falls back to j1; j3 interrupted; unknown event no-op
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'j2', kind: 'profile', progress: 1 });
+    expect(useJobStore.getState().activeJobId).toBe('j1');
+    js.handleJobEvent({ event_type: 'job.interrupted', job_id: 'j3', kind: 'train' });
+    expect(useJobStore.getState().jobs['j3']).toMatchObject({ status: 'interrupted', message: 'Job interrupted' });
+    js.handleJobEvent({ event_type: 'job.failed', job_id: 'j4', kind: 'train', message: 'msg-err' });
+    expect(useJobStore.getState().jobs['j4']).toMatchObject({ status: 'failed', error: 'msg-err', isCancelling: false, isResuming: false });
+    js.handleJobEvent({ event_type: 'job.cancelled', job_id: 'j5', kind: 'export' });
+    js.handleJobEvent({ event_type: 'unknown.evt' });
+    js.handleJobEvent({ event_type: 'unknown.evt', job_id: 'j9' });
+    expect(useJobStore.getState().jobs['j9']).toBeUndefined();
+
+    // selectFilteredJobs across all 4 filters
+    js.setFilter('all');
+    expect(selectFilteredJobs(useJobStore.getState()).map((j) => j.id)).toContain('j1');
+    js.setFilter('running');
+    expect(selectFilteredJobs(useJobStore.getState()).map((j) => j.id)).toEqual(['j1']);
+    js.setFilter('completed');
+    expect(selectFilteredJobs(useJobStore.getState()).map((j) => j.id)).toEqual(['j2']);
+    js.setFilter('failed');
+    expect(selectFilteredJobs(useJobStore.getState()).map((j) => j.id).sort()).toEqual(['j3', 'j4', 'j5']);
+
+    // clearCompletedJobs removes completed & cancelled, keeps running/queued/failed/interrupted & selectedJobId
+    js.selectJob('j4');
+    js.clearCompletedJobs();
+    expect(useJobStore.getState().jobs['j2']).toBeUndefined();
+    expect(useJobStore.getState().jobs['j5']).toBeUndefined();
+    expect(useJobStore.getState().jobs['j1']).toBeDefined();
+    expect(useJobStore.getState().jobs['j3']).toBeDefined();
+    expect(useJobStore.getState().jobs['j4']).toBeDefined();
+    expect(useJobStore.getState().activeJobId).toBe('j1');
+    expect(useJobStore.getState().selectedJobId).toBe('j4');
+
+    // engine.restarted interrupts active jobs and enforces 50-item eviction cap
+    for (let i = 0; i < 52; i += 1) {
+      js.handleJobEvent({ event_type: 'job.done', job_id: `j_old_${i}`, kind: 'profile', progress: 1 });
+    }
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j_live', kind: 'predict', progress: 0.3 });
+    js.selectJob('j_live');
+    js.handleJobEvent({ event_type: 'engine.restarted' });
+    expect(useJobStore.getState().jobs['j_live']?.status).toBe('interrupted');
+    expect(useJobStore.getState().activeJobIds).toEqual([]);
+    expect(useJobStore.getState().recentJobIds).toHaveLength(50);
+    expect(useJobStore.getState().selectedJobId).toBe('j_live');
+  });
+});
+
+describe('useJobStore: hydrateJobs retention, failure sync & eviction', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('covers hydrateJobs retention, progressStore sync on failure, kind fallback, and 50-item eviction', () => {
+    const js = useJobStore.getState();
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j_keep_running', kind: 'profile', progress: 0.6 });
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j_fail_hyd', kind: 'train', progress: 0.5 });
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'j_already_done', kind: 'profile', progress: 1, message: 'KeepMe' });
+    useJobProgressStore.getState().updateProgress({ jobId: 'j_fail_hyd', progress: 0.5, status: 'running' });
+
+    const manyRecent = Array.from({ length: 52 }, (_, i) => ({
+      id: `j_hist_${i}`,
+      kind: 'profile',
+      status: 'completed',
+      progress: 1,
+      created_at: '2026-11-01T00:00:00Z',
+    }));
+
+    const terminated = js.hydrateJobs([
+      { id: 'j_already_done', kind: 'profile', status: 'completed', progress: 0.1, created_at: '2026-11-01T00:00:00Z' },
+      { id: 'j_fail_hyd', kind: '', status: 'failed', progress: 0.2, error: 'Disk full', created_at: '2026-11-01T00:00:00Z' },
+      { id: 'j_new_running', kind: 'normalize', status: 'running', progress: 0.3, created_at: '2026-11-01T00:00:00Z' },
+      { id: 'j_keep_running', kind: 'profile', status: 'running', progress: 0.2, created_at: '2026-11-01T00:00:00Z' },
+      ...manyRecent,
+    ]);
+
+    expect(terminated).toEqual([{ id: 'j_fail_hyd', kind: 'train', status: 'failed', error: 'Disk full' }]);
+    expect(useJobStore.getState().jobs['j_already_done']?.message).toBe('KeepMe');
+    expect(useJobStore.getState().jobs['j_keep_running']?.progress).toBe(0.6);
+    expect(useJobStore.getState().activeJobIds).toEqual(['j_keep_running', 'j_new_running']);
+    expect(useJobStore.getState().activeJobId).toBe('j_new_running');
+    expect(useJobStore.getState().recentJobIds).toHaveLength(50);
+    expect(useJobStore.getState().jobs['j_hist_51']).toBeUndefined();
+    expect(useJobProgressStore.getState()).toMatchObject({
+      status: 'failed',
+      activeJobId: null,
+      progress: 0,
+      message: 'Disk full',
+    });
+  });
+});
+
+describe('useReviewStore: stabilization, pair matching, bridge inspection, timestamps & submission guards', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('verifies isHoldoutRound, isLowFlipRate boundaries, resolveRoundStabilization sorting/modes, and isSamePair fields', () => {
+    expect(isHoldoutRound(null)).toBe(false);
+    expect(isHoldoutRound({ is_holdout: true })).toBe(true);
+    expect(isHoldoutRound({ is_holdout: false, metrics_delta: null })).toBe(false);
+
+    expect(isLowFlipRate(0)).toBe(true);
+    expect(isLowFlipRate(0.0099)).toBe(true);
+    expect(isLowFlipRate(0.01)).toBe(false);
+    expect(isLowFlipRate(-0.001)).toBe(false);
+    expect(isLowFlipRate(Number.NaN)).toBe(false);
+    expect(isLowFlipRate(null)).toBe(false);
+
+    const rounds = [
+      { id: 'r_hold', status: 'completed', is_holdout: true, model_out_version: 'v4', pool_flip_rate: 0.001 },
+      { id: 'r_b', status: 'retrained', model_out_version: 'v3', pool_flip_rate: 0.002, started_at: '2026-01-02T00:00:00Z' },
+      { id: 'r_a', status: 'finished', model_out_version: 'v2', pool_flip_rate: 0.003, started_at: '2026-01-01T00:00:00Z' },
+    ];
+    expect(resolveRoundStabilization(rounds, 'r_b', 0.002, true, false)).toEqual({ prevPoolFlipRate: null, convergedFlipRate: null });
+    expect(resolveRoundStabilization(rounds, 'r_b', 0.002, false, true)).toEqual({ prevPoolFlipRate: 0.003, convergedFlipRate: null });
+    expect(resolveRoundStabilization(rounds, 'r_a', 0.003, false, false)).toEqual({ prevPoolFlipRate: null, convergedFlipRate: 0.003 });
+    expect(resolveRoundStabilization(rounds, 'r_b', 0.05, false, false)).toEqual({ prevPoolFlipRate: 0.003, convergedFlipRate: null });
+    expect(resolveRoundStabilization(rounds, undefined, null, false, false)).toEqual({ prevPoolFlipRate: null, convergedFlipRate: 0.002 });
+
+    // Reverse index tie-breaker when round_number and started_at are absent
+    const tied = [
+      { id: 'newest', status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.001 },
+      { id: 'oldest', status: 'completed', model_out_version: 'v1', pool_flip_rate: 0.005 },
+    ];
+    expect(resolveRoundStabilization(tied, 'newest', null)).toEqual({ prevPoolFlipRate: 0.005, convergedFlipRate: 0.001 });
+
+    // isSamePair field-by-field checks (same order & swapped order)
+    const base = { uid_l: '1', uid_r: '2', src_l: 'a', src_r: 'b' };
+    expect(isSamePair(base, { uid_l: '1', uid_r: '2', src_l: 'a', src_r: 'b' })).toBe(true);
+    expect(isSamePair(base, { uid_l: 'X', uid_r: '2', src_l: 'a', src_r: 'b' })).toBe(false);
+    expect(isSamePair(base, { uid_l: '1', uid_r: 'X', src_l: 'a', src_r: 'b' })).toBe(false);
+    expect(isSamePair(base, { uid_l: '1', uid_r: '2', src_l: 'X', src_r: 'b' })).toBe(false);
+    expect(isSamePair(base, { uid_l: '1', uid_r: '2', src_l: 'a', src_r: 'X' })).toBe(false);
+    expect(isSamePair(base, { uid_l: '2', uid_r: '1', src_l: 'b', src_r: 'a' })).toBe(true);
+    expect(isSamePair(base, { uid_l: '2', uid_r: 'X', src_l: 'b', src_r: 'a' })).toBe(false);
+    expect(isSamePair(base, { uid_l: '2', uid_r: '1', src_l: 'X', src_r: 'a' })).toBe(false);
+    expect(isSamePair(base, { uid_l: '2', uid_r: '1', src_l: 'b', src_r: 'X' })).toBe(false);
+    expect(generatePairKey('1', '2', '', '')).toBe('default:::1:::default:::2');
+
+    // derivePairsFromRecordIds edge cases: longest known prefix first, empty source trimming, filtering empty uid_l
+    expect(
+      derivePairsFromRecordIds(
+        ['crm_v2:u1:crm:u2', 'default:a:b:crm:c', 'a::::::b:::c', 's1:u1:s2:u2:s1'],
+        ['  ', 'crm', 'crm_v2'],
+      ),
+    ).toEqual([
+      { src_l: 'crm_v2', uid_l: 'u1', src_r: 'crm', uid_r: 'u2' },
+      { src_l: 'default', uid_l: 'a:b', src_r: 'crm', uid_r: 'c' },
+      { src_l: 's1', uid_l: 'u1', src_r: 's2', uid_r: 'u2:s1' },
+    ]);
+  });
+});
+
+describe('useReviewStore: bridge inspection, monotonic timestamps & submission guards', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('covers startBridgeInspection, getActivePair, index clamping, monotonic recordDecision, and stale submission guards', async () => {
+    const rs = useReviewStore.getState();
+    expect(rs.getActivePair()).toBeNull();
+
+    rs.setActiveProjectId('proj_r');
+    rs.setActiveRound('r1', 'ls1', ['default:1:default:2', 'default:3:default:4'], 'uncertain', 99);
+    expect(useReviewStore.getState().activePairIndex).toBe(1);
+    expect(useReviewStore.getState().getActivePair()).toEqual({ src_l: 'default', uid_l: '3', src_r: 'default', uid_r: '4' });
+    expect(rs.prevPair()).toBe(true);
+    expect(useReviewStore.getState().activePairIndex).toBe(0);
+
+    rs.setCandidatePairs([{ uid_l: '10', uid_r: '20', src_l: 's', src_r: 's' }], -5);
+    expect(useReviewStore.getState().activePairIndex).toBe(0);
+    expect(useReviewStore.getState().getActivePair()).toEqual({ uid_l: '10', uid_r: '20', src_l: 's', src_r: 's' });
+
+    // Same projectId is a no-op
+    rs.setActiveProjectId('proj_r');
+    expect(useReviewStore.getState().candidatePairs).toHaveLength(1);
+
+    // Bridge inspection resets round state and preserves/overrides labelSetId
+    rs.startBridgeInspection({
+      bridgeId: 'br_1',
+      pairs: [{ uid_l: 'b1', uid_r: 'b2', src_l: 'a', src_r: 'b' }],
+    });
+    expect(useReviewStore.getState()).toMatchObject({
+      activeRoundId: null,
+      activeBridgeId: 'br_1',
+      activeLabelSetId: 'ls1',
+      queueSource: 'bridge',
+      activePairIndex: 0,
+      labelledCount: 0,
+    });
+    rs.startBridgeInspection({
+      bridgeId: 'br_2',
+      labelSetId: 'ls_bridge',
+      pairs: [{ uid_l: 'b1', uid_r: 'b2', src_l: 'a', src_r: 'b' }],
+    });
+    expect(useReviewStore.getState().activeLabelSetId).toBe('ls_bridge');
+
+    // Monotonic timestamps with frozen Date.now, localStorage reviewer, unsure score, scores_visible, and note carry-over
+    vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    localStorage.setItem('fuse_reviewer_name', 'carol');
+    const pair = { uid_l: 'b1', uid_r: 'b2', src_l: 'a', src_r: 'b' };
+    const first = useReviewStore.getState().recordDecision(pair, 'unsure', 'First note');
+    const second = useReviewStore.getState().recordDecision(pair, 'match');
+    expect(first.clerical_match_score).toBeNull();
+    expect(first.reviewer).toBe('carol');
+    expect(first.scores_visible).toBe(false);
+    expect(second.timestamp).toBeGreaterThan(first.timestamp);
+    expect(second.note).toBe('First note');
+    expect(useReviewStore.getState().labelledCount).toBe(1);
+
+    const pk = generatePairKey('b1', 'b2', 'a', 'b');
+    // Stale expectedTimestamp ignored on markSubmissionFailed and markSubmissionPersisted
+    useReviewStore.getState().markSubmissionFailed(pk, 'stale-err', first.timestamp);
+    expect(useReviewStore.getState().pendingSubmissions[pk]?.status).toBe('pending');
+    useReviewStore.getState().markSubmissionPersisted(pk, 'lbl_stale', first.timestamp);
+    expect(useReviewStore.getState().pendingSubmissions[pk]?.status).toBe('pending');
+
+    // Fail 52 times -> retryCount increments and submissionErrors capped at 50
+    for (let i = 0; i < 52; i += 1) {
+      useReviewStore.getState().markSubmissionFailed(pk, `err_${i}`, second.timestamp);
+    }
+    expect(useReviewStore.getState().pendingSubmissions[pk]?.retryCount).toBe(52);
+    expect(useReviewStore.getState().submissionErrors).toHaveLength(50);
+
+    // Persisted restores missing labelsByPairKey entry and removes only matching pairKey from submissionErrors
+    const otherPk = generatePairKey('x', 'y', 'a', 'b');
+    useReviewStore.setState((s) => ({
+      labelsByPairKey: {},
+      labelledCount: 0,
+      submissionErrors: [...s.submissionErrors.slice(-1), { pairKey: otherPk, error: 'keep', timestamp: 1 }],
+    }));
+    useReviewStore.getState().markSubmissionPersisted(pk, 'lbl_ok', second.timestamp);
+    expect(useReviewStore.getState().labelsByPairKey[pk]).toBeDefined();
+    expect(useReviewStore.getState().labelledCount).toBe(1);
+    expect(useReviewStore.getState().submissionErrors).toEqual([{ pairKey: otherPk, error: 'keep', timestamp: 1 }]);
+
+    // retryFailedSubmissions no-op when only pending submissions exist
+    useReviewStore.getState().recordDecision({ uid_l: 'p', uid_r: 'q', src_l: 'a', src_r: 'b' }, 'match');
+    const persister = vi.fn(async () => {});
+    await useReviewStore.getState().retryFailedSubmissions(persister);
+    expect(persister).not.toHaveBeenCalled();
+    expect(useReviewStore.getState().isPersisting).toBe(false);
+
+    // resetReviewStore clears state back to INITIAL
+    useReviewStore.getState().resetReviewStore();
+    expect(useReviewStore.getState().activeBridgeId).toBeNull();
+    expect(useReviewStore.getState().candidatePairs).toEqual([]);
+    expect(useReviewStore.getState().getActivePair()).toBeNull();
+  });
+});
+
+describe('useJobStore: activeJobIds/recentJobIds dedup, done hydration, focus guards & watcher fallback', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('guards focus restore when opening or outside drawer, verifies syncDone, activeJobId/recentJobIds dedup, and clearJobs arrays', () => {
+    const toggleBtn = document.createElement('button');
+    toggleBtn.setAttribute('data-testid', 'job-bar-drawer-toggle');
+    const outsideBtn = document.createElement('button');
+    const drawer = document.createElement('div');
+    drawer.setAttribute('aria-label', 'Background Tasks Drawer');
+    const insideBtn = document.createElement('button');
+    drawer.appendChild(insideBtn);
+    document.body.append(toggleBtn, outsideBtn, drawer);
+
+    const js = useJobStore.getState();
+    insideBtn.focus();
+    js.toggleDrawer();
+    expect(document.activeElement).toBe(insideBtn);
+    outsideBtn.focus();
+    js.setDrawerOpen(false);
+    expect(document.activeElement).toBe(outsideBtn);
+
+    useUIStore.getState().setSelectedProject('p_js', {
+      id: 'p_js', name: 'JS', path: 'C:/js', linkMode: 'dedupe_only',
+      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true,
+      isNormalized: true, hasModel: true, hasPredictions: false, hasClusters: false, labelCount: 0,
+    });
+
+    // Non-predict job.done and cluster job.failed must NOT trigger syncDone
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'j_prof', kind: 'profile', progress: 1 });
+    js.handleJobEvent({ event_type: 'job.failed', job_id: 'j_cl_fail', kind: 'cluster', error: 'err' });
+    expect(useUIStore.getState().projectMetadata).toMatchObject({ hasPredictions: false, hasClusters: false });
+
+    // Brand-new job.started sets startedAt != null and isCancelling/isResuming false
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j_a', kind: 'cluster', progress: 0.1 });
+    expect(useJobStore.getState().jobs['j_a']).toMatchObject({ isCancelling: false, isResuming: false });
+    expect(useJobStore.getState().jobs['j_a']?.startedAt).not.toBeNull();
+
+    // activeJobIds deduplication & activeJobId precedence (queued keeps existing activeJobId, started switches, done falls back)
+    js.handleJobEvent({ event_type: 'job.step', job_id: 'j_a', progress: 0.3 });
+    expect(useJobStore.getState().activeJobIds).toEqual(['j_a']);
+    js.handleJobEvent({ event_type: 'job.queued', job_id: 'j_b', kind: 'profile' });
+    expect(useJobStore.getState().activeJobIds).toEqual(['j_a', 'j_b']);
+    expect(useJobStore.getState().activeJobId).toBe('j_a');
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j_b', kind: 'profile', progress: 0.2 });
+    expect(useJobStore.getState().activeJobId).toBe('j_b');
+    js.setJobCancelling('j_a', true);
+    js.setJobResuming('j_a', true);
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'j_a', kind: 'cluster', progress: 1 });
+    expect(useJobStore.getState().jobs['j_a']).toMatchObject({ isCancelling: false, isResuming: false });
+    expect(useJobStore.getState().activeJobIds).toEqual(['j_b']);
+    expect(useJobStore.getState().activeJobId).toBe('j_b');
+    expect(useUIStore.getState().projectMetadata).toMatchObject({ hasPredictions: true, hasClusters: true });
+    expect(useUIStore.getState().stageStatuses.outputs.status).toBe('ready');
+
+    // Re-queue & re-complete j_a does not duplicate recentJobIds
+    js.handleJobEvent({ event_type: 'job.queued', job_id: 'j_a', kind: 'profile' });
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'j_a', kind: 'profile', progress: 1 });
+    expect(useJobStore.getState().recentJobIds.filter((id) => id === 'j_a')).toHaveLength(1);
+
+    // clearCompletedJobs clears recentJobIds entries and keeps running j_b
+    js.clearCompletedJobs();
+    expect(useJobStore.getState().activeJobIds).toEqual(['j_b']);
+    expect(useJobStore.getState().recentJobIds).toEqual(['j_cl_fail']);
+
+    // clearJobs empties both activeJobIds and recentJobIds
+    js.clearJobs();
+    expect(useJobStore.getState().activeJobIds).toEqual([]);
+    expect(useJobStore.getState().recentJobIds).toEqual([]);
+  });
+
+  it('covers empty hydrateJobs, done-status sync/progressStore, unrelated activeJobId guard, selectedJobId eviction, and watcher snap', async () => {
+    const { ApiClient, waitForJob } = await import('@/api/client');
+    useUIStore.getState().setSelectedProject('p_h2', {
+      id: 'p_h2', name: 'H2', path: 'C:/h2', linkMode: 'dedupe_only',
+      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true,
+      isNormalized: true, hasModel: true, hasPredictions: false, hasClusters: false, labelCount: 0,
+    });
+    const js = useJobStore.getState();
+    expect(js.hydrateJobs([])).toEqual([]);
+    expect(useJobStore.getState().recentJobIds).toEqual([]);
+    expect(useJobStore.getState().selectedJobId).toBeNull();
+
+    // status === 'done' in hydrateJobs updates progressStore to progress=1 without setting error message, and unlocks outputs
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j_done_h', kind: 'cluster', progress: 0.4 });
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'j_term_keep', kind: 'profile', progress: 1 });
+    js.selectJob('j_term_keep');
+    useJobProgressStore.getState().updateProgress({ jobId: 'j_done_h', progress: 0.4, status: 'running', message: 'Scoring' });
+
+    js.hydrateJobs([
+      { id: 'j_term_keep', kind: 'profile', status: 'completed', progress: 1, created_at: '2026-11-01T00:00:00Z' },
+      { id: 'j_done_h', kind: 'cluster', status: 'done', progress: 1, error: 'ignored-on-done', created_at: '2026-11-01T00:00:01Z' },
+    ]);
+    expect(useJobStore.getState().recentJobIds).toContain('j_term_keep');
+    expect(useJobStore.getState().selectedJobId).toBe('j_term_keep');
+    expect(useJobProgressStore.getState()).toMatchObject({ status: 'done', progress: 1, message: 'Scoring' });
+    expect(useUIStore.getState().stageStatuses.outputs.status).toBe('ready');
+
+    // Unrelated activeJobId in progressStore is NOT touched by hydrateJobs; evicted selectedJobId becomes null
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j_bg_done', kind: 'profile', progress: 0.3 });
+    useJobProgressStore.getState().updateProgress({ jobId: 'j_other_active', progress: 0.5, status: 'running' });
+    js.selectJob('j_term_keep');
+    js.hydrateJobs([{ id: 'j_bg_done', kind: 'profile', status: 'done', progress: 1, created_at: '2026-11-01T00:00:02Z' }]);
+    expect(useJobProgressStore.getState().activeJobId).toBe('j_other_active');
+    expect(useJobStore.getState().selectedJobId).toBeNull();
+
+    // selectFilteredJobs with status='done' + watcher immediate snap() & message fallback
+    js.setFilter('completed');
+    expect(selectFilteredJobs(useJobStore.getState()).map((j) => j.id)).toContain('j_bg_done');
+    js.handleJobEvent({ event_type: 'job.failed', job_id: 'j_msg_snap', kind: 'train', error: null, message: 'msg-only' });
+    const client = new ApiClient({ port: 8001, token: 't', baseUrl: 'http://127.0.0.1:8001/api/v1', version: '0.1.0' });
+    await expect(waitForJob(client, 'j_msg_snap')).rejects.toThrow('msg-only');
+  });
+});
+
+describe('useReviewStore: parser boundaries, timestamp ordering, retry guards & getActivePair bounds', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('covers stabilization tie-breakers, isSamePair swapped mismatch, and derivePairsFromRecordIds boundaries', () => {
+    expect(isHoldoutRound({ metrics_delta: { kind: 'other' } })).toBe(false);
+    expect(isHoldoutRound({ metrics_delta: 'text' })).toBe(false);
+
+    // Filter out in_progress & NaN; sort tie on same round_number via started_at, and missing started_at via reverse index
+    const tieRounds = [
+      { id: 'in_prog', status: 'in_progress', round_number: 3, model_out_version: 'v3', pool_flip_rate: 0.001 },
+      { id: 'nan_r', status: 'completed', round_number: 4, model_out_version: 'v4', pool_flip_rate: Number.NaN },
+      { id: 'r_late', status: 'completed', round_number: 1, model_out_version: 'v2', pool_flip_rate: 0.002, started_at: '2026-01-02T00:00:00Z' },
+      { id: 'r_early', status: 'completed', round_number: 1, model_out_version: 'v1', pool_flip_rate: 0.004, started_at: '2026-01-01T00:00:00Z' },
+    ];
+    expect(resolveRoundStabilization(tieRounds, 'r_late', null)).toEqual({ prevPoolFlipRate: 0.004, convergedFlipRate: 0.002 });
+    expect(resolveRoundStabilization(tieRounds, 'r_early', null)).toEqual({ prevPoolFlipRate: null, convergedFlipRate: 0.002 });
+    expect(resolveRoundStabilization([tieRounds[2]!], 'r_late', 0.002)).toEqual({ prevPoolFlipRate: null, convergedFlipRate: null });
+
+    const mixedStarted = [
+      { id: 'r_null_s', status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.001, started_at: null },
+      { id: 'r_has_s', status: 'completed', model_out_version: 'v1', pool_flip_rate: 0.006, started_at: '2026-01-01T00:00:00Z' },
+    ];
+    expect(resolveRoundStabilization(mixedStarted, 'r_null_s', null)).toEqual({ prevPoolFlipRate: 0.006, convergedFlipRate: 0.001 });
+
+    // Swapped uid mismatch (a.uid_l === b.uid_r but a.uid_r !== b.uid_l)
+    expect(isSamePair({ uid_l: '1', uid_r: '2', src_l: 'a', src_r: 'b' }, { uid_l: 'X', uid_r: '1', src_l: 'b', src_r: 'a' })).toBe(false);
+
+    // derivePairsFromRecordIds knownSources & fallback edge cases
+    expect(derivePairsFromRecordIds(['crm:u1:u2:norm_crm:u3', 'crm_long:a:b:crm_long:c', 'crm:a:crm:'], ['  crm  ', 'crm_long', 'src_', 'my_src_x'])).toEqual([
+      { src_l: 'crm', uid_l: 'u1:u2', src_r: 'norm_crm', uid_r: 'u3' },
+      { src_l: 'crm_long', uid_l: 'a:b', src_r: 'crm_long', uid_r: 'c' },
+      { src_l: 'crm', uid_l: 'a', src_r: 'crm', uid_r: '' },
+    ]);
+    expect(
+      derivePairsFromRecordIds([
+        'src_a:u1:src_b:u2:u3',
+        'foo:u1:src_b:u2:u3',
+        'src_a:u1:u2:u3:src_b',
+        'a:b:c:a',
+      ]),
+    ).toEqual([
+      { src_l: 'src_a', uid_l: 'u1', src_r: 'src_b', uid_r: 'u2:u3' },
+      { src_l: 'foo', uid_l: 'u1', src_r: 'src_b', uid_r: 'u2:u3' },
+      { src_l: 'src_a', uid_l: 'u1', src_r: 'u2', uid_r: 'u3:src_b' },
+      { src_l: 'a', uid_l: 'b', src_r: 'c', uid_r: 'a' },
+    ]);
+  });
+
+  it('covers backward clock monotonicity, newer-label timestamp guard, mixed pending/failed retry, project-switch throw, and getActivePair bounds', async () => {
+    const rs = useReviewStore.getState();
+    rs.setActiveRound('r0', 'ls0', [], 'uncertain', 5);
+    expect(useReviewStore.getState().activePairIndex).toBe(0);
+    rs.setCandidatePairs([], 5);
+    expect(useReviewStore.getState().activePairIndex).toBe(0);
+    rs.setCandidatePairs([{ uid_l: '1', uid_r: '2' }, { uid_l: '3', uid_r: '4' }], 99);
+    expect(useReviewStore.getState().activePairIndex).toBe(1);
+    useReviewStore.setState({ activePairIndex: -1 });
+    expect(useReviewStore.getState().getActivePair()).toBeNull();
+    useReviewStore.setState({ activePairIndex: 2 });
+    expect(useReviewStore.getState().getActivePair()).toBeNull();
+
+    // Backward wall clock keeps timestamp strictly increasing
+    const nowSpy = vi.spyOn(Date, 'now');
+    nowSpy.mockReturnValueOnce(5_000_000_000_000);
+    const p1 = { uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default' };
+    const e1 = useReviewStore.getState().recordDecision(p1, 'match');
+    nowSpy.mockReturnValueOnce(1_000);
+    const e2 = useReviewStore.getState().recordDecision(p1, 'non_match');
+    expect(e2.timestamp).toBe(e1.timestamp + 1);
+
+    // Newer label in labelsByPairKey (ex.timestamp > expectedTs) blocks markSubmissionPersisted & markSubmissionFailed
+    const pk1 = generatePairKey('1', '2');
+    useReviewStore.setState((s) => ({
+      pendingSubmissions: {
+        ...s.pendingSubmissions,
+        [pk1]: { ...s.pendingSubmissions[pk1]!, timestamp: e1.timestamp },
+      },
+    }));
+    useReviewStore.getState().markSubmissionPersisted(pk1, 'l1', e1.timestamp);
+    expect(useReviewStore.getState().pendingSubmissions[pk1]).toBeDefined();
+    useReviewStore.getState().markSubmissionFailed(pk1, 'blocked', e1.timestamp);
+    expect(useReviewStore.getState().pendingSubmissions[pk1]?.status).toBe('pending');
+
+    // Mix of pending + failed: retryFailedSubmissions only retries failed; skips entries whose status changed mid-loop
+    useUIStore.getState().setSelectedProject('p_retry_mix');
+    const p2 = { uid_l: '3', uid_r: '4', src_l: 'default', src_r: 'default' };
+    const p3 = { uid_l: '5', uid_r: '6', src_l: 'default', src_r: 'default' };
+    const d1 = useReviewStore.getState().recordDecision(p1, 'match');
+    const d2 = useReviewStore.getState().recordDecision(p2, 'match');
+    useReviewStore.getState().recordDecision(p3, 'match');
+    useReviewStore.getState().markSubmissionFailed(generatePairKey('1', '2'), 'e1', d1.timestamp);
+    useReviewStore.getState().markSubmissionFailed(generatePairKey('3', '4'), 'e2', d2.timestamp);
+
+    const seen: string[] = [];
+    await useReviewStore.getState().retryFailedSubmissions(async (entry, ts) => {
+      seen.push(entry.uid_l);
+      useReviewStore.getState().markSubmissionPersisted(generatePairKey('1', '2'), 'ok1', ts);
+      useReviewStore.getState().markSubmissionPersisted(generatePairKey('3', '4'), 'ok2', d2.timestamp);
+    });
+    expect(seen).toEqual(['1']);
+    expect(useReviewStore.getState().isPersisting).toBe(false);
+
+    // Project switch during throwing persister stops loop and skips marking failed on new project
+    const d4 = useReviewStore.getState().recordDecision(p1, 'match');
+    const d5 = useReviewStore.getState().recordDecision(p2, 'match');
+    useReviewStore.getState().markSubmissionFailed(generatePairKey('1', '2'), 'e4', d4.timestamp);
+    useReviewStore.getState().markSubmissionFailed(generatePairKey('3', '4'), 'e5', d5.timestamp);
+    const seenThrow: string[] = [];
+    await useReviewStore.getState().retryFailedSubmissions(async (entry) => {
+      seenThrow.push(entry.uid_l);
+      useUIStore.getState().setSelectedProject('p_switched_throw');
+      throw new Error('aborted');
+    });
+    expect(seenThrow).toEqual(['1']);
+    expect(useReviewStore.getState().submissionErrors).toEqual([]);
+    expect(useReviewStore.getState().isPersisting).toBe(false);
+  });
+});
+
+describe('useUIStore: remaining normVer, stored theme, predict staleness & lock transitions', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('covers 1v2 normVer anchor, dark/invalid stored theme, preserve subStep, stale->locked transition, and predict staleness', () => {
+    localStorage.setItem('fuse_theme', 'dark');
+    useUIStore.getState().resetUIStore();
+    expect(useUIStore.getState().themePreference).toBe('dark');
+    expect(useUIStore.getState().theme).toBe('dark');
+
+    localStorage.setItem('fuse_theme', 'unknown');
+    useUIStore.getState().resetUIStore();
+    expect(useUIStore.getState().themePreference).toBe('light');
+
+    const ui = useUIStore.getState();
+    ui.setSelectedProject('p_u2', {
+      id: 'p_u2', name: 'U2', path: 'C:/u2', linkMode: 'dedupe_only',
+      activeModelVersion: '1v2', isModelApplied: true, hasSources: true, isProfiled: true,
+      isNormalized: true, hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 1,
+    });
+    ui.setManualThresholdProject('p_u2');
+    ui.updateProjectMetadata({ activeModelVersion: '12' });
+    expect(useUIStore.getState().manualThresholdProject).toBeNull();
+
+    ui.setActiveSubStep('review', 'rounds');
+    expect(ui.setActiveStage('review')).toBe(true);
+    expect(useUIStore.getState().activeSubStep.review).toBe('rounds');
+
+    // markDownstreamStale('predict') marks review & outputs stale, keeping matching done
+    ui.setStageStatus('matching', 'done');
+    ui.setStageStatus('review', 'ready');
+    ui.setStageStatus('outputs', 'ready');
+    markDownstreamStale('predict', 'Predictions updated');
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('done');
+    expect(useUIStore.getState().stageStatuses.review.status).toBe('stale');
+    expect(useUIStore.getState().stageStatuses.outputs.status).toBe('stale');
+
+    // Derived 'locked' overrides existing 'stale' status
+    ui.setStageStatus('matching', 'stale', 'Edited');
+    ui.updateProjectMetadata({ hasSources: false });
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('locked');
+  });
+});
+
+describe('useJobStore: stage gating, eviction, activeJobId precedence & error watcher', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('preserves stale outputs on score_full, initializes brand-new job.step, clears done jobs, evicts on restart, and preserves activeJobId precedence', async () => {
+    const { ApiClient, waitForJob } = await import('@/api/client');
+    useUIStore.getState().setSelectedProject('p_j3', {
+      id: 'p_j3', name: 'J3', path: 'C:/j3', linkMode: 'dedupe_only',
+      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true,
+      isNormalized: true, hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 0,
+    });
+    const js = useJobStore.getState();
+
+    // score_full when outputs is unlocked & stale must keep outputs stale
+    useUIStore.getState().setStageStatus('outputs', 'stale', 'Need cluster');
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'j_sf3', kind: 'score_full', progress: 1 });
+    expect(useUIStore.getState().stageStatuses.outputs.status).toBe('stale');
+
+    // Brand-new job.step sets startedAt != null & isCancelling/isResuming false
+    js.handleJobEvent({ event_type: 'job.step', job_id: 'j_step_new', kind: 'profile', progress: 0.2, step: 's1' });
+    expect(useJobStore.getState().jobs['j_step_new']).toMatchObject({ isCancelling: false, isResuming: false });
+    expect(useJobStore.getState().jobs['j_step_new']?.startedAt).not.toBeNull();
+
+    // clearCompletedJobs removes 'done' status and clears activeJobId when only done job was active
+    useJobStore.setState((s) => ({
+      jobs: { ...s.jobs, j_done_raw: { ...s.jobs['j_step_new']!, id: 'j_done_raw', status: 'done' } },
+      activeJobId: 'j_done_raw',
+      activeJobIds: ['j_done_raw'],
+      recentJobIds: ['j_done_raw'],
+    }));
+    js.clearCompletedJobs();
+    expect(useJobStore.getState().jobs['j_done_raw']).toBeUndefined();
+    expect(useJobStore.getState().activeJobId).toBeNull();
+
+    // hydrateJobs: already-terminal job ignores running snapshot; failed cluster does NOT unlock outputs
+    useUIStore.getState().updateProjectMetadata({ hasClusters: false });
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'j_term3', kind: 'profile', progress: 1 });
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j_fail_cl3', kind: 'cluster', progress: 0.3 });
+    js.hydrateJobs([
+      { id: 'j_term3', kind: 'profile', status: 'running', progress: 0.1, created_at: '2026-11-01T00:00:00Z' },
+      { id: 'j_fail_cl3', kind: 'cluster', status: 'failed', progress: 0, error: 'boom', created_at: '2026-11-01T00:00:01Z' },
+    ]);
+    expect(useJobStore.getState().jobs['j_term3']?.status).toBe('completed');
+    expect(useUIStore.getState().projectMetadata?.hasClusters).toBe(false);
+
+    // engine.restarted evicts >50 terminal jobs and clears evicted selectedJobId
+    for (let i = 0; i < 52; i += 1) {
+      js.handleJobEvent({ event_type: 'job.done', job_id: `j_ev3_${i}`, kind: 'profile', progress: 1 });
+    }
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j_ev3_live', kind: 'profile', progress: 0.2 });
+    js.selectJob('j_ev3_2');
+    js.handleJobEvent({ event_type: 'engine.restarted' });
+    expect(useJobStore.getState().jobs['j_ev3_2']).toBeUndefined();
+    expect(useJobStore.getState().selectedJobId).toBeNull();
+
+    // activeJobId precedence & non-duplicate recentJobIds
+    js.clearJobs();
+    js.handleJobEvent({ event_type: 'job.queued', job_id: 'ja1', kind: 'profile' });
+    js.handleJobEvent({ event_type: 'job.queued', job_id: 'ja2', kind: 'profile' });
+    js.handleJobEvent({ event_type: 'job.queued', job_id: 'ja3', kind: 'profile' });
+    expect(useJobStore.getState().activeJobId).toBe('ja1');
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'ja2', kind: 'profile', progress: 1 });
+    expect(useJobStore.getState().activeJobId).toBe('ja1');
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'ja1', kind: 'profile', progress: 1 });
+    expect(useJobStore.getState().activeJobId).toBe('ja3');
+    useJobStore.setState({ activeJobId: 'ghost', activeJobIds: ['ja3'], recentJobIds: ['ja2'] });
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'ja_extra', kind: 'profile', progress: 1 });
+    expect(useJobStore.getState().activeJobId).toBe('ja3');
+
+    // Watcher error-only (message: null)
+    useJobStore.setState((s) => ({
+      jobs: { ...s.jobs, j_err_only: { ...s.jobs['ja2']!, id: 'j_err_only', status: 'failed', error: 'err-only', message: null } },
+    }));
+    const client = new ApiClient({ port: 8001, token: 't', baseUrl: 'http://127.0.0.1:8001/api/v1', version: '0.1.0' });
+    await expect(waitForJob(client, 'j_err_only')).rejects.toThrow('err-only');
+  });
+});
+
+describe('useReviewStore: started_at ordering, prefix bounds, forward clock & stale retry guards', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('orders stabilization by started_at, enforces prefix boundaries, tracks forward wall-clock timestamps, and skips re-recorded retries', async () => {
+    // started_at ascending vs reverse-index tie-breaker (early BEFORE late in input array!)
+    const orderedByStarted = [
+      { id: 'r_early', status: 'completed', model_out_version: 'v1', pool_flip_rate: 0.004, started_at: '2026-01-01T00:00:00Z' },
+      { id: 'r_late', status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.002, started_at: '2026-01-02T00:00:00Z' },
+    ];
+    expect(resolveRoundStabilization(orderedByStarted, 'r_late', null)).toEqual({ prevPoolFlipRate: 0.004, convergedFlipRate: 0.002 });
+    expect(resolveRoundStabilization(orderedByStarted, 'missing_id', null)).toEqual({ prevPoolFlipRate: null, convergedFlipRate: 0.002 });
+
+    // Prefix parser: ^src_ anchor, longest-prefix-first sort, trailing colon length guard, sameSrcIdx i===2
+    expect(derivePairsFromRecordIds(['foo_bar:a:b:foo_bar:c'], ['foo_src_bar'])).toEqual([
+      { src_l: 'foo_bar', uid_l: 'a:b', src_r: 'foo_bar', uid_r: 'c' },
+    ]);
+    expect(derivePairsFromRecordIds(['a:b:u1:a:b:u2'], ['a', 'a:b'])).toEqual([
+      { src_l: 'a:b', uid_l: 'u1', src_r: 'a:b', uid_r: 'u2' },
+    ]);
+    expect(derivePairsFromRecordIds(['crm:a:b:erp:'], ['crm', 'erp'])).toEqual([
+      { src_l: 'crm', uid_l: 'a', src_r: 'b', uid_r: 'erp:' },
+    ]);
+    expect(derivePairsFromRecordIds(['a:u1:a:u2:u3', 'a:a:b:c'])).toEqual([
+      { src_l: 'a', uid_l: 'u1', src_r: 'a', uid_r: 'u2:u3' },
+      { src_l: 'a', uid_l: 'a', src_r: 'b', uid_r: 'c' },
+    ]);
+
+    // Forward wall clock advances lastTs to Date.now()
+    vi.spyOn(Date, 'now').mockReturnValue(9_000_000_000_000);
+    const pair = { uid_l: '1', uid_r: '2', src_l: 's', src_r: 's' };
+    const rec = useReviewStore.getState().recordDecision(pair, 'match', 'KeepNote');
+    expect(rec.timestamp).toBe(9_000_000_000_000);
+    const pk = generatePairKey('1', '2', 's', 's');
+
+    // Missing labelsByPairKey + wrong expectedTs still rejected; correct expectedTs restores note
+    useReviewStore.setState({ labelsByPairKey: {}, labelledCount: 0 });
+    useReviewStore.getState().markSubmissionPersisted(pk, 'l_bad', rec.timestamp - 1);
+    expect(useReviewStore.getState().pendingSubmissions[pk]).toBeDefined();
+    useReviewStore.getState().markSubmissionFailed(pk, 'bad', rec.timestamp - 1);
+    expect(useReviewStore.getState().pendingSubmissions[pk]?.status).toBe('pending');
+    useReviewStore.getState().markSubmissionPersisted(pk, 'l_ok', rec.timestamp);
+    expect(useReviewStore.getState().labelsByPairKey[pk]?.note).toBe('KeepNote');
+
+    // markSubmissionFailed without expectedTs succeeds; retryFailedSubmissions with only pending emits 0 store writes
+    const p2 = { uid_l: '3', uid_r: '4', src_l: 's', src_r: 's' };
+    useReviewStore.getState().recordDecision(p2, 'match');
+    let writes = 0;
+    const unsub = useReviewStore.subscribe(() => { writes += 1; });
+    await useReviewStore.getState().retryFailedSubmissions(async () => {});
+    unsub();
+    expect(writes).toBe(0);
+
+    const pk2 = generatePairKey('3', '4', 's', 's');
+    useReviewStore.getState().markSubmissionFailed(pk2, 'no-ts-err');
+    expect(useReviewStore.getState().pendingSubmissions[pk2]?.status).toBe('failed');
+
+    // Re-recording & re-failing entry #2 during entry #1 retry changes timestamp -> entry #2 skipped
+    const p3 = { uid_l: '5', uid_r: '6', src_l: 's', src_r: 's' };
+    const r3 = useReviewStore.getState().recordDecision(p3, 'match');
+    const pk3 = generatePairKey('5', '6', 's', 's');
+    useReviewStore.getState().markSubmissionFailed(pk3, 'err3', r3.timestamp);
+    const retried: string[] = [];
+    await useReviewStore.getState().retryFailedSubmissions(async (entry) => {
+      retried.push(entry.uid_l);
+      if (entry.uid_l === '3') {
+        vi.spyOn(Date, 'now').mockReturnValue(9_000_000_000_500);
+        const newer = useReviewStore.getState().recordDecision(p3, 'non_match');
+        useReviewStore.getState().markSubmissionFailed(pk3, 'newer-err', newer.timestamp);
+      }
+    });
+    expect(retried).toEqual(['3']);
   });
 });
