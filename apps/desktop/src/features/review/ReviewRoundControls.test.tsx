@@ -285,6 +285,32 @@ describe('RoundSummaryCard 2-consecutive-round stabilization gate', () => {
       />,
     );
     expect(screen.getByText('[0.383, 0.914] (approx. 95% CI)')).toBeInstanceOf(HTMLElement);
+    expect(screen.queryByTestId('holdout-manski-bounds')).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+
+    rerender(
+      <RoundSummaryCard
+        isHoldout={true}
+        summary={{
+          ...baseSummary,
+          roundNumber: 4,
+          currentF1: 0.84,
+          f1Ci95: null,
+          ci95: { lower: 0.72, upper: 0.94 },
+          nUnsure: 3,
+          f1ManskiLower: 0.65,
+          f1ManskiUpper: 0.92,
+          precisionCi95: { lower: 0.71, upper: 0.89 },
+          recallCi95: { lower: 0.42, upper: 1.0 },
+        }}
+        onNextRound={() => {}}
+        onApplyModel={() => {}}
+        onFinishReview={() => {}}
+      />,
+    );
+    expect(screen.getByTestId('holdout-manski-bounds').textContent).toBe('Manski Unsure bounds: [0.650, 0.920]');
+    expect(screen.getByTestId('round-precision-ci95').textContent).toBe('P 95% CI: [0.710, 0.890]');
+    expect(screen.getByTestId('round-recall-ci95').textContent).toBe('R 95% CI: [0.420, 1.000]');
     expect(await axe(container)).toHaveNoViolations();
   });
 });

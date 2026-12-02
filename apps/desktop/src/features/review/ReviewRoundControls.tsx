@@ -169,11 +169,22 @@ function formatRoundHoldoutCi(f1: number, hw: number | null, ci95: { lower: numb
   return `±${hw.toFixed(3)} (approx. 95% CI, delta method)`;
 }
 
+function formatRoundCiPair(ci: { lower: number; upper: number } | null | undefined): string | null {
+  if (!ci || !Number.isFinite(ci.lower) || !Number.isFinite(ci.upper)) return null;
+  return `[${Math.max(0, ci.lower).toFixed(3)}, ${Math.min(1, ci.upper).toFixed(3)}]`;
+}
+
 export function RoundSummaryCard({
   summary, onRetrain, isRetraining = false, isStartingNext = false, isApplying = false, isAlreadyApplied = false,
   hasFreshClusters = false, isHoldout = false, roundId, onImportAnnotations, onNextRound, onApplyModel, onViewClusters, onFinishReview,
 }: {
-  summary: { roundNumber: number; modelVersion: string; labelsAdded: number; totalLabels: number; poolPairFlips: number; poolFlipRate: number | null; prevPoolFlipRate?: number | null | undefined; thresholdWeightDrift: number; currentF1: number; f1Ci95?: number | null | undefined; ci95?: { lower: number; upper: number } | null | undefined; nPerBand?: number | undefined; deltaF1?: number | undefined; isRetrained?: boolean | undefined };
+  summary: {
+    roundNumber: number; modelVersion: string; labelsAdded: number; totalLabels: number; poolPairFlips: number; poolFlipRate: number | null; prevPoolFlipRate?: number | null | undefined; thresholdWeightDrift: number; currentF1: number;
+    f1Ci95?: number | null | undefined; ci95?: { lower: number; upper: number } | null | undefined;
+    f1ManskiLower?: number | null | undefined; f1ManskiUpper?: number | null | undefined; nUnsure?: number | undefined;
+    precisionCi95?: { lower: number; upper: number } | null | undefined; recallCi95?: { lower: number; upper: number } | null | undefined;
+    nPerBand?: number | undefined; deltaF1?: number | undefined; isRetrained?: boolean | undefined;
+  };
   onRetrain?: (() => void) | undefined; isRetraining?: boolean | undefined; isStartingNext?: boolean | undefined;
   isApplying?: boolean | undefined; isAlreadyApplied?: boolean | undefined; hasFreshClusters?: boolean | undefined;
   isHoldout?: boolean | undefined; roundId?: string | null | undefined; onImportAnnotations?: (() => void) | undefined;
@@ -185,6 +196,11 @@ export function RoundSummaryCard({
   const hw = typeof summary.f1Ci95 === 'number' && Number.isFinite(summary.f1Ci95) ? summary.f1Ci95 : null;
   const ciObj = summary.ci95 && Number.isFinite(summary.ci95.lower) && Number.isFinite(summary.ci95.upper) ? summary.ci95 : null;
   const ciSub = isHoldout && f1Txt !== '—' ? formatRoundHoldoutCi(summary.currentF1, hw, ciObj) : undefined;
+  const manskiTxt = isHoldout && (summary.nUnsure ?? 0) > 0 && typeof summary.f1ManskiLower === 'number' && typeof summary.f1ManskiUpper === 'number'
+    ? formatRoundCiPair({ lower: summary.f1ManskiLower, upper: summary.f1ManskiUpper })
+    : null;
+  const precCiTxt = isHoldout ? formatRoundCiPair(summary.precisionCi95) : null;
+  const recCiTxt = isHoldout ? formatRoundCiPair(summary.recallCi95) : null;
   const bandN = typeof summary.nPerBand === 'number' && summary.nPerBand > 0 ? summary.nPerBand : 250;
   const df1 = !isHoldout && typeof summary.deltaF1 === 'number' && Number.isFinite(summary.deltaF1) ? summary.deltaF1 : undefined;
   const flipsTxt = isHoldout || summary.isRetrained === false || !Number.isFinite(summary.poolPairFlips) ? '—' : summary.poolPairFlips.toLocaleString('en-US');
@@ -221,6 +237,21 @@ export function RoundSummaryCard({
               <Text size="xs" c="dimmed" fw={600}>{title}</Text>
               <Text fw={700} ff="monospace" size="lg" className="tabular-nums">{val}</Text>
               {sub && <Text size="xs" ff="monospace" className="tabular-nums">{sub}</Text>}
+              {title === 'Estimated HT F1' && manskiTxt && (
+                <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums" data-testid="holdout-manski-bounds">
+                  Manski Unsure bounds: {manskiTxt}
+                </Text>
+              )}
+              {title === 'Estimated HT F1' && precCiTxt && (
+                <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums" data-testid="round-precision-ci95">
+                  P 95% CI: {precCiTxt}
+                </Text>
+              )}
+              {title === 'Estimated HT F1' && recCiTxt && (
+                <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums" data-testid="round-recall-ci95">
+                  R 95% CI: {recCiTxt}
+                </Text>
+              )}
             </Paper>
           ))}
         </SimpleGrid>
