@@ -44,7 +44,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT = 2.4
 estimate_m_from_pairwise_labels = _st.estimate_m_from_pairwise_labels
-estimate_u_from_pairwise_labels = _st.estimate_u_from_pairwise_labels
 estimate_parameters_using_expectation_maximisation = _st.estimate_parameters_using_expectation_maximisation
 estimate_u_using_random_sampling = _st.estimate_u_using_random_sampling
 _INT_TYPES = frozenset({"TINYINT", "SMALLINT", "INTEGER", "INT", "INT1", "INT2", "INT4", "INT8", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT", "INT128", "UINT128"})
@@ -1240,42 +1239,7 @@ def _compute_parent_baseline_f1(
         _drop_linker_only(con, p_linker)
 
 
-def _snapshot_linker_u(linker: Any) -> list[Any]:
-    comps = list(getattr(getattr(linker, "_settings_obj", None), "comparisons", None) or ())
-    nn_list = [[lv for lv in getattr(c, "comparison_levels", ()) if not getattr(lv, "is_null_level", False)] for c in comps]
-    saved_u, _ = _st._snapshot_level_priors(nn_list, "u")
-    return saved_u
-
-
-def _u_update_improves_calibration(before: Mapping[str, float] | None, after: Mapping[str, float] | None) -> bool:
-    if before is None or after is None:
-        return False
-    return after["brier"] <= before["brier"] - 1e-4 and after["pr_auc"] >= before["pr_auc"] - 1e-6 and after["max_f1"] >= before["max_f1"] - 1e-6
-
-
-def _retrain_update_u_gated(linker: Any, labels_tbl: str, *, has_pos: bool) -> None:
-    saved_u = _snapshot_linker_u(linker)
-    summary = estimate_u_from_pairwise_labels(linker, labels_table_name=labels_tbl, enable_u_learning=True)
-    if not summary or not any(bool(v.get("updated")) for v in summary.values()):
-        return
-    if not has_pos:
-        _st._restore_level_priors(saved_u, "u")
-        return
-    try:
-        after = _st.evaluate_labeled_calibration(linker, labels_tbl)
-        saved_after = _snapshot_linker_u(linker)
-        _st._restore_level_priors(saved_u, "u")
-        before = _st.evaluate_labeled_calibration(linker, labels_tbl)
-        if _u_update_improves_calibration(before, after):
-            _st._restore_level_priors(saved_after, "u")
-    except Exception:
-        _st._restore_level_priors(saved_u, "u")
-        raise
-
-
-def _retrain_estimate_m_stage(
-    ctx: JobContext, linker: Any, labels_tbl: str, lcnt: int, has_pos: bool, parent_ver: Any, prior_thr: float, saved: dict[str, Any], ckpt_file: Path, *, has_neg: bool = False, enable_u_learning: bool = False, baseline_fn: Any = None
-) -> None:
+def _retrain_estimate_m_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcnt: int, has_pos: bool, parent_ver: Any, prior_thr: float, saved: dict[str, Any], ckpt_file: Path, *, baseline_fn: Any = None) -> None:
     if not _begin(ctx, "estimate_m", 60):
         return
     if "baseline_f1" not in saved:
@@ -1287,8 +1251,6 @@ def _retrain_estimate_m_stage(
                 saved["baseline_f1"] = sanitize_float(_rec_at_threshold(in_recs, prior_thr).get("f1", 0.0))
     if has_pos:
         estimate_m_from_pairwise_labels(linker, labels_table_name=labels_tbl)
-    if has_neg and enable_u_learning:
-        _retrain_update_u_gated(linker, labels_tbl, has_pos=has_pos)
     saved.setdefault("parent_version", parent_ver)
     saved.setdefault("threshold_weight", round(prior_thr, 1))
     saved["settings_dict"] = _as_dict(linker)
@@ -1406,7 +1368,6 @@ def run_retrain_round_job(ctx: JobContext) -> None:
     prior_settings, prior_thr = _resolve_retrain_prior(store, parent_ver)
     eff_prior_thr = prior_thr if prior_settings is not None else parent_thr
     anchor_thr = _resolve_parent_threshold_anchor(store, parent_ver)
-    enable_u = bool(params.get("enable_u_learning", False))
     con: Any = None
     linker: Any = None
     labels_tbl: str | None = None
@@ -1424,7 +1385,7 @@ def run_retrain_round_job(ctx: JobContext) -> None:
         def _bf1() -> float | None:
             return _compute_parent_baseline_f1(con, store, aligned_tables, cfg, input_tables, params, linker, labels_tbl, parent_settings, prior_settings, parent_thr)
 
-        _retrain_estimate_m_stage(ctx, linker, labels_tbl, lcnt, pos_cnt > 0, parent_ver, eff_prior_thr, saved, ckpt_file, has_neg=neg_cnt > 0, enable_u_learning=enable_u, baseline_fn=_bf1)
+        _retrain_estimate_m_stage(ctx, linker, labels_tbl, lcnt, pos_cnt > 0, parent_ver, eff_prior_thr, saved, ckpt_file, baseline_fn=_bf1)
         metrics, thr_w = _retrain_evaluate_thresholds_stage(ctx, linker, labels_tbl, lcnt, pos_cnt, neg_cnt, eff_prior_thr, saved, ckpt_file, anchor_thr=anchor_thr)
         applied = bool(params["applied"]) if "applied" in params else not bool(rid)
         _retrain_save_model_stage(ctx, con, store, linker, input_tables, aligned_tables, cfg, settings_dict, lsid, lcnt, seed, parent_ver, thr_w, metrics, saved, ckpt_file, applied=applied)
