@@ -67,6 +67,9 @@ jobs:
           - export
           - sqlutil
           - storage
+          - governor
+          - ingest
+          - profile
     defaults:
       run:
         shell: pwsh
