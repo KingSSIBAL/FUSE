@@ -127,9 +127,13 @@ jobs:
         run: pnpm --dir apps/desktop exec stryker run
 
   mutate-rust:
-    name: Rust Mutation (cargo-mutants, Windows x64)
+    name: Rust Mutation (${{ matrix.shard }}, Windows x64)
     runs-on: windows-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["0/4", "1/4", "2/4", "3/4"]
     permissions:
       contents: read
     defaults:
@@ -175,4 +179,6 @@ jobs:
         run: pnpm --dir apps/desktop build
 
       - name: Run Rust shell mutation testing (cargo-mutants)
-        run: just mutate-rust
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: just mutate-rust "" 2 "--shard $env:SHARD"

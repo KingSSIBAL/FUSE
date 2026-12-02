@@ -710,6 +710,14 @@ fn ensure_test_exe_resources_linked() -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+fn guard_real_sidecar_python() -> Option<EnvVarGuard> {
+    let local_venv =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../engine/.venv/Scripts/python.exe");
+    local_venv
+        .is_file()
+        .then(|| EnvVarGuard::remove("FUSED_PYTHON_PATH"))
+}
+
 fn require_real_sidecar_python() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let py = resolve_python_path();
     let probe = Command::new(&py)
@@ -961,7 +969,7 @@ fn test_ipc_real_sidecar_export_diagnostics_bundle_with_open_project_and_jobs() 
     fs::create_dir_all(&data_dir)?;
 
     let res = (|| -> TestResult {
-        let _no_py_override = EnvVarGuard::remove("FUSED_PYTHON_PATH");
+        let _no_py_override = guard_real_sidecar_python();
         let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
         let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
         let _res_g = EnvVarGuard::set("FUSE_RESOURCES_DIR", repo_resources_dir());
@@ -1076,7 +1084,7 @@ fn test_ipc_real_sidecar_mid_session_kill_restart_and_watchdog_recovery() -> Tes
     fs::create_dir_all(&data_dir)?;
 
     let res = (|| -> TestResult {
-        let _no_py_override = EnvVarGuard::remove("FUSED_PYTHON_PATH");
+        let _no_py_override = guard_real_sidecar_python();
         let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
         let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
         let _res_g = EnvVarGuard::set("FUSE_RESOURCES_DIR", repo_resources_dir());
