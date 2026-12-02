@@ -854,6 +854,7 @@ def estimate_u_from_pairwise_labels(
     linker: Linker,
     labels_table_name: str | None = None,
     *,
+    enable_u_learning: bool = False,
     alpha_0_u: float = DEFAULT_U_ALPHA_0,
     min_n_eff: float = DEFAULT_U_MIN_NEFF,
     w_min: float = IPW_WEIGHT_MIN,
@@ -862,6 +863,8 @@ def estimate_u_from_pairwise_labels(
     **kw: Any,
 ) -> dict[str, dict[str, float | bool]]:
     """Update non-blocked u-probabilities from 0.0 labels via IPW-weighted Dirichlet shrinkage gated by Kish n_eff."""
+    if not enable_u_learning:
+        return {}
     a0, gate, lo_w, hi_w = _validate_u_learning_params(alpha_0_u, min_n_eff, w_min, w_max)
     tbl = labels_table_name or kw.get("labels_table")
     before = _c.splink_table_names(linker)
@@ -1151,7 +1154,8 @@ def _ht_truth_space_query_sql(pops_sql: str, fb_expr: str, band_expr: str, thres
         f"), "
         f"band_counts AS (SELECT band_id, COUNT(*)::DOUBLE AS n_decided FROM decided_obs GROUP BY band_id), "
         f"band_weights AS ("
-        f"SELECT bc.band_id, CASE WHEN bc.n_decided > 0.0 THEN GREATEST(COALESCE(bp.n_pop, bc.n_decided), bc.n_decided) / bc.n_decided ELSE 0.0::DOUBLE END AS ht_weight "
+        f"SELECT bc.band_id, CASE WHEN bc.n_decided > 0.0 AND bp.n_pop > 0.0 THEN GREATEST(bp.n_pop, bc.n_decided) / bc.n_decided "
+        f"WHEN bc.n_decided > 0.0 AND bp.n_pop IS NULL THEN 1.0::DOUBLE ELSE 0.0::DOUBLE END AS ht_weight "
         f"FROM band_counts bc LEFT JOIN band_pops bp ON bp.band_id = bc.band_id"
         f"), "
         f"weighted_obs AS ("
@@ -1198,6 +1202,29 @@ def _ht_truth_space_query_sql(pops_sql: str, fb_expr: str, band_expr: str, thres
     )
 
 
+def _check_ht_band_coverage(con: _Con, pops: Mapping[int, float], pops_sql: str, band_expr: str) -> bool:
+    if pops:
+        invalid_sql = (
+            f"SELECT bc.band_id, bp.n_pop, bc.n_decided FROM ("
+            f"SELECT {band_expr} AS band_id, COUNT(*) AS n_decided FROM __fuse_ht_labels_with_predictions "
+            f"WHERE clerical_match_score IS NOT NULL AND match_weight IS NOT NULL GROUP BY 1"
+            f") bc LEFT JOIN ({pops_sql}) bp ON bp.band_id = bc.band_id "
+            f"WHERE bc.n_decided > 0 AND (bc.band_id IS NULL OR bc.band_id < 0 OR bp.n_pop IS NULL OR bp.n_pop <= 0.0) LIMIT 1"
+        )
+        if (bad := con.execute(invalid_sql).fetchone()) is not None:
+            raise ValueError(f"Holdout band {bad[0]} has non-positive population N_h={bad[1]} for {int(bad[2])} decided label(s).")
+    if any(v > 0.0 for v in pops.values()):
+        missing_sql = (
+            f"SELECT 1 FROM ({pops_sql}) bp "
+            f"LEFT JOIN (SELECT {band_expr} AS band_id, COUNT(*) AS n_decided FROM __fuse_ht_labels_with_predictions "
+            f"WHERE clerical_match_score IS NOT NULL AND match_weight IS NOT NULL GROUP BY 1) bc "
+            f"ON bc.band_id = bp.band_id WHERE bp.n_pop > 0.0 AND COALESCE(bc.n_decided, 0) = 0 LIMIT 1"
+        )
+        if con.execute(missing_sql).fetchone() is not None:
+            return False
+    return True
+
+
 def compute_horvitz_thompson_truth_space_from_scored(con: _Con, scored_with_bands_sql: str, band_populations: Mapping[int, int | float] | Sequence[int | float], **kw: Any) -> list[_Rec]:
     pops = _normalize_band_populations(band_populations)
     if pops:
@@ -1219,15 +1246,8 @@ def compute_horvitz_thompson_truth_space_from_scored(con: _Con, scored_with_band
             cset = {str(r[0]).lower() for r in con.execute("DESCRIBE __fuse_ht_labels_with_predictions").fetchall()}
             fb_expr = "CAST(found_by_blocking_rules AS BOOLEAN)" if "found_by_blocking_rules" in cset else "TRUE"
             band_expr = "CAST(band_id AS INTEGER)" if "band_id" in cset else "0::INTEGER"
-            if any(v > 0.0 for v in pops.values()):
-                missing_sql = (
-                    f"SELECT 1 FROM ({pops_sql}) bp "
-                    f"LEFT JOIN (SELECT {band_expr} AS band_id, COUNT(*) AS n_decided FROM __fuse_ht_labels_with_predictions "
-                    f"WHERE clerical_match_score IS NOT NULL AND match_weight IS NOT NULL GROUP BY 1) bc "
-                    f"ON bc.band_id = bp.band_id WHERE bp.n_pop > 0.0 AND COALESCE(bc.n_decided, 0) = 0 LIMIT 1"
-                )
-                if con.execute(missing_sql).fetchone() is not None:
-                    return []
+            if not _check_ht_band_coverage(con, pops, pops_sql, band_expr):
+                return []
             q_sql = _ht_truth_space_query_sql(pops_sql, fb_expr, band_expr, threshold_actual, tt_adj_expr)
             return _normalize_truth_space_records(cast("list[_Rec]", con.sql(q_sql).to_arrow_table().to_pylist()))
         finally:
@@ -1470,7 +1490,17 @@ def cutpoint_band_case_sql(weight_expr: str, cutpoints: Sequence[float]) -> str:
     return f"CASE {branches} ELSE {len(cps)}::INTEGER END"
 
 
-def _build_holdout_band_join_sql(con: _Con, pred_tbl: str, lbl_tbl: str, uid_col: str, cutpoints: Sequence[float]) -> str:
+def _holdout_band_select_expr(con: _Con, le: str, cp_case: str, *, require_bands: bool = False) -> tuple[str, bool]:
+    has_valid_band = con.execute(f"SELECT 1 FROM {le} WHERE band_id IS NOT NULL AND CAST(band_id AS INTEGER) >= 0 LIMIT 1").fetchone() is not None
+    strict_band = require_bands or has_valid_band
+    if strict_band and con.execute(f"SELECT 1 FROM {le} WHERE band_id IS NULL OR CAST(band_id AS INTEGER) < 0 LIMIT 1").fetchone() is not None:
+        raise ValueError("Holdout labels contain missing or negative band_id while band metadata is present; refusing to re-bin by current match_weight.")
+    if strict_band:
+        return "MAX(bl.band_id)", True
+    return cp_case, False
+
+
+def _build_holdout_band_join_sql(con: _Con, pred_tbl: str, lbl_tbl: str, uid_col: str, cutpoints: Sequence[float], *, require_bands: bool = False) -> str:
     pe = escape_identifier(pred_tbl)
     le = escape_identifier(lbl_tbl)
     p_cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {pe}").fetchall()}
@@ -1487,6 +1517,7 @@ def _build_holdout_band_join_sql(con: _Con, pred_tbl: str, lbl_tbl: str, uid_col
             f"CAST(p.clerical_match_score AS DOUBLE) AS clerical_match_score, CAST(p.match_weight AS DOUBLE) AS match_weight, "
             f"CAST(p.found_by_blocking_rules AS BOOLEAN) AS found_by_blocking_rules, {cp_case} AS band_id FROM {pe} p"
         )
+    band_sel, _ = _holdout_band_select_expr(con, le, cp_case, require_bands=require_bands)
     lul = escape_identifier(l_cols.get(f"{uid_col.lower()}_l", "unique_id_l"))
     lur = escape_identifier(l_cols.get(f"{uid_col.lower()}_r", "unique_id_r"))
     has_src = p_has_src and "source_dataset_l" in l_cols and "source_dataset_r" in l_cols
@@ -1503,13 +1534,13 @@ def _build_holdout_band_join_sql(con: _Con, pred_tbl: str, lbl_tbl: str, uid_col
         f"SELECT CAST(p.{pul} AS VARCHAR) AS uid_l, CAST(p.{pur} AS VARCHAR) AS uid_r, {psl} AS src_l, {psr} AS src_r, "
         f"CAST(p.clerical_match_score AS DOUBLE) AS clerical_match_score, CAST(p.match_weight AS DOUBLE) AS match_weight, "
         f"CAST(p.found_by_blocking_rules AS BOOLEAN) AS found_by_blocking_rules, "
-        f"CASE WHEN MAX(bl.band_id) IS NOT NULL AND MAX(bl.band_id) >= 0 THEN MAX(bl.band_id) ELSE {cp_case} END AS band_id "
+        f"{band_sel} AS band_id "
         f"FROM {pe} p LEFT JOIN band_lookup bl ON CAST(p.{pul} AS VARCHAR) = bl.u_l AND CAST(p.{pur} AS VARCHAR) = bl.u_r{ps_cond} "
         f"GROUP BY p.{pul}, p.{pur}{ps_grp}, p.clerical_match_score, p.match_weight, p.found_by_blocking_rules"
     )
 
 
-def score_holdout_labels_with_linker(linker: Linker, labels_table_name: str, *, cutpoints: Sequence[float] = (-4.0, 0.0, 4.0)) -> list[_Rec]:
+def score_holdout_labels_with_linker(linker: Linker, labels_table_name: str, *, cutpoints: Sequence[float] = (-4.0, 0.0, 4.0), require_bands: bool = False) -> list[_Rec]:
     before = _c.splink_table_names(linker)
     con, tmp_tbl, uid_col, decided = _prepare_eval_labels_temp(linker, labels_table_name)
     sdf: _c.SplinkDataFrame | None = None
@@ -1517,8 +1548,11 @@ def score_holdout_labels_with_linker(linker: Linker, labels_table_name: str, *, 
         if decided == 0:
             return []
         sdf = _run_unfloored_labels_pipeline(linker, tmp_tbl)
-        join_sql = _build_holdout_band_join_sql(con, sdf.physical_name, tmp_tbl, uid_col, cutpoints)
-        return cast("list[_Rec]", con.sql(join_sql).to_arrow_table().to_pylist())
+        join_sql = _build_holdout_band_join_sql(con, sdf.physical_name, tmp_tbl, uid_col, cutpoints, require_bands=require_bands)
+        rows = cast("list[_Rec]", con.sql(join_sql).to_arrow_table().to_pylist())
+        if any(r.get("band_id") is None or int(r["band_id"]) < 0 for r in rows):
+            raise ValueError("Scored holdout labels are missing valid non-negative band_id assignments.")
+        return rows
     finally:
         _c.drop_sdfs(sdf)
         drop_rel(con, tmp_tbl)
@@ -1541,7 +1575,7 @@ def evaluate_holdout_with_linker(
         if decided == 0:
             return [], extract_truth_space_metrics_at_threshold([], threshold_weight=threshold_weight)
         sdf = _run_unfloored_labels_pipeline(linker, tmp_tbl)
-        join_sql = _build_holdout_band_join_sql(con, sdf.physical_name, tmp_tbl, uid_col, cutpoints)
+        join_sql = _build_holdout_band_join_sql(con, sdf.physical_name, tmp_tbl, uid_col, cutpoints, require_bands=bool(_normalize_band_populations(band_populations)))
         recs = compute_horvitz_thompson_truth_space_from_scored(con, join_sql, band_populations, match_weight_round_to_nearest=match_weight_round_to_nearest)
         return recs, extract_truth_space_metrics_at_threshold(recs, threshold_weight=threshold_weight)
     finally:

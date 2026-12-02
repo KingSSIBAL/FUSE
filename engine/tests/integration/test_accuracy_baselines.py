@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import sys
 import time
 import uuid
 from datetime import UTC, datetime
@@ -244,7 +245,7 @@ def _run_fake_1000_n_label_retrain(proj_dir: Path, *, n_labels: int, blocking_ov
             sess.add(ReviewRound(id=round_id, label_set_id=ls.id, model_in_version="v1", record_ids_json=[f"{r[0]}:{r[1]}" for r in rows], started_at=datetime.now(UTC)))
             sess.commit()
         assert auto_label_round(round_id, store=store).status == "ready_to_retrain"
-        run_retrain_round_job(_make_job_ctx(store, "u_rt", {"round_id": round_id, "label_set_id": ls.id, "kind": "retrain_round", "seed": 42}))
+        run_retrain_round_job(_make_job_ctx(store, "u_rt", {"round_id": round_id, "label_set_id": ls.id, "kind": "retrain_round", "seed": 42, "enable_u_learning": True}))
         with store.get_sqlite_session() as sess:
             v2 = sess.scalar(sa_select(ModelVersion).where(ModelVersion.version == "v2"))
             assert v2 is not None
@@ -748,3 +749,125 @@ class TestHorvitzThompsonHoldoutEvaluation:
         finally:
             store.close()
             gc.collect()
+
+
+def _eval_ablation_arm(con: duckdb.DuckDBPyConnection, scored_files: list[Path], truth_view: str, input_tables: dict[str, str], cfg: dict[str, Any], threshold_weight: float, tag: str) -> dict[str, float]:
+    pq_list = ", ".join(sql_str(p) for p in scored_files)
+    s_view = f"abl_scored_{tag}"
+    c_tbl = f"abl_clusters_{tag}"
+    con.execute(f"CREATE OR REPLACE VIEW {s_view} AS SELECT * FROM read_parquet([{pq_list}])")
+    pw = compute_pairwise_truth_metrics(con, scored_table=s_view, truth_table=truth_view, truth_col="cluster", threshold_weight=threshold_weight)
+    is_lo = cfg.get("link_mode") in ("link", "link_only")
+    cluster_predictions(con, scored_table=s_view, threshold_match_weight=threshold_weight, output_table=c_tbl, single_best_links=is_lo, input_tables=list(input_tables.values()))
+    b3 = compute_bcubed_metrics(con, clustered_table=c_tbl, truth_table=truth_view, truth_col="cluster")
+    sc_cols = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {s_view}").fetchall()}
+    has_src = "source_dataset_l" in sc_cols and "source_dataset_r" in sc_cols
+    ns_l = "LOWER(regexp_replace(CAST(s.source_dataset_l AS VARCHAR), '^(src_|norm_)', '', 'i'))"
+    ns_r = "LOWER(regexp_replace(CAST(s.source_dataset_r AS VARCHAR), '^(src_|norm_)', '', 'i'))"
+    l_cond = f"{ns_l} = LOWER(l.source_dataset) AND CAST(s.unique_id_l AS VARCHAR) = l.unique_id" if has_src else "CAST(s.unique_id_l AS VARCHAR) = l.unique_id"
+    r_cond = f"{ns_r} = LOWER(r.source_dataset) AND CAST(s.unique_id_r AS VARCHAR) = r.unique_id" if has_src else "CAST(s.unique_id_r AS VARCHAR) = r.unique_id"
+    brier_row = con.execute(
+        f"SELECT AVG(POWER(CAST(s.match_probability AS DOUBLE) - CASE WHEN l.cluster IS NOT NULL AND l.cluster = r.cluster THEN 1.0 ELSE 0.0 END, 2)) FROM {s_view} s JOIN {truth_view} l ON {l_cond} JOIN {truth_view} r ON {r_cond}"
+    ).fetchone()
+    assert brier_row is not None
+    assert brier_row[0] is not None
+    return {"pw_f1": float(pw["f1"]), "b3_f1": float(b3["b3_f1"]), "brier": float(brier_row[0]), "threshold_weight": float(threshold_weight)}
+
+
+def _run_five_round_pure_al_arm(store: ProjectStore, con: duckdb.DuckDBPyConnection, v1_files: list[Path], arm_tag: str, *, enable_u_learning: bool, seed: int) -> tuple[str, float, dict[str, Any]]:
+    with store.get_sqlite_session() as s:
+        rollback_model_version(s, store, target_version="v1")
+        v1 = s.get(ModelVersion, "v1")
+        assert v1 is not None
+        cur_thr = float(v1.threshold_weight or 0.0)
+    ls = create_label_set(LabelSetCreateRequest(name=f"AL_{arm_tag}", kind="simulation"), store=store)
+    seen_uids: list[tuple[str, str]] = []
+    seen_pairs: list[tuple[str, str, str, str]] = []
+    final_ver = "v1"
+    for r_idx in range(1, 6):
+        batch = sample_review_batch_cte(con, v1_files, batch_size=10, threshold_weight=cur_thr, seed=seed + r_idx, seen_uids=seen_uids or None, seen_pairs=seen_pairs or None, mix_uncertain=0.70, mix_random=0.20, mix_suspicious=0.10)
+        assert batch
+        pair_ids: list[str] = []
+        for rec in batch:
+            sl, ul, sr, ur = str(rec["source_dataset"]), str(rec["unique_id"]), str(rec["best_candidate_src"]), str(rec["best_candidate_id"])
+            seen_uids.append((sl, ul))
+            seen_pairs.append((sl, ul, sr, ur))
+            pair_ids.append(f"{sl}:::{ul}:::{sr}:::{ur}")
+        round_id = str(uuid.uuid4())
+        with store.get_sqlite_session() as s:
+            mv = s.scalar(sa_select(ModelVersion).where(ModelVersion.applied.is_(True)))
+            assert mv is not None
+            s.add(ReviewRound(id=round_id, label_set_id=ls.id, model_in_version=mv.version, record_ids_json=pair_ids, started_at=datetime.now(UTC)))
+            s.commit()
+        assert auto_label_round(round_id, store=store).status == "ready_to_retrain"
+        run_retrain_round_job(_make_job_ctx(store, f"abl_{arm_tag}_r{r_idx}", {"round_id": round_id, "label_set_id": ls.id, "kind": "retrain_round", "seed": seed + r_idx, "enable_u_learning": enable_u_learning}))
+        with store.get_sqlite_session() as s:
+            rr = s.get(ReviewRound, round_id)
+            assert rr is not None
+            assert rr.model_out_version is not None
+            final_ver = rr.model_out_version
+            out_mv = s.get(ModelVersion, final_ver)
+            assert out_mv is not None
+            cur_thr = float(out_mv.threshold_weight or 0.0)
+            rollback_model_version(s, store, target_version=final_ver)
+    with store.get_sqlite_session() as s:
+        fin_mv = s.get(ModelVersion, final_ver)
+        assert fin_mv is not None
+        _assert_settings_clamped(fin_mv.settings_json)
+        return final_ver, float(fin_mv.threshold_weight or 0.0), dict(fin_mv.settings_json)
+
+
+@pytest.mark.accuracy
+class TestSixPresetActiveLearningAblation:
+    @pytest.mark.parametrize("preset_name", ["fake_1000", "febrl3", "febrl3_link_and_dedupe", "febrl4", "historical_50k", "transactions_origin_destination"])
+    def test_five_round_pure_70_20_10_ablation_em_vs_m_only_vs_m_plus_u(self, tmp_path: Path, preset_name: str) -> None:
+        """Phase 2 Oracle: 5-round pure 70/20/10 active-learning ablation across all 6 presets (EM-only vs m-only vs m+u IPW)."""
+        proj_dir = tmp_path / f"abl_{preset_name}"
+        with ProjectStore.open_project(proj_dir) as store:
+            load_res = load_project_dataset(preset_name, store=store)
+            assert load_res.preset_applied is True
+            run_training_job(_make_job_ctx(store, f"abl_em_{preset_name}", {"kind": "em", "seed": 42}))
+            run_predict_job(_make_job_ctx(store, f"abl_p1_{preset_name}", {"mode": "full", "score_floor": -10.0, "seed": 42}))
+            con = store.get_duckdb_cursor()
+            cfg = store.read_config()
+            input_tables = resolve_input_tables(con, cfg)
+            v1_files = sorted(proj_dir.glob("pairs/*/scored/v1/*.parquet"))
+            assert v1_files
+            parts = [f'SELECT {sql_str(s)} AS source_dataset, CAST(unique_id AS VARCHAR) AS unique_id, CAST(cluster AS VARCHAR) AS cluster FROM "src_{s}"' for s in load_res.sources]
+            con.execute(f"CREATE OR REPLACE VIEW truth_abl AS {' UNION ALL '.join(parts)}")
+            with store.get_sqlite_session() as s:
+                v1 = s.get(ModelVersion, "v1")
+                assert v1 is not None
+                v1_thr = float(v1.threshold_weight or 0.0)
+                u_v1 = _exact_u_map(v1.settings_json)
+
+            em_m = _eval_ablation_arm(con, v1_files, "truth_abl", input_tables, cfg, v1_thr, "em")
+            m_ver, m_thr, m_settings = _run_five_round_pure_al_arm(store, con, v1_files, "m_only", enable_u_learning=False, seed=42)
+            run_predict_job(_make_job_ctx(store, f"abl_pm_{preset_name}", {"mode": "full", "model_version": m_ver, "score_floor": -10.0, "seed": 42}))
+            m_files = sorted(proj_dir.glob(f"pairs/*/scored/{m_ver}/*.parquet"))
+            assert m_files
+            m_only_m = _eval_ablation_arm(con, m_files, "truth_abl", input_tables, cfg, m_thr, "m_only")
+
+            mu_ver, mu_thr, _mu_settings = _run_five_round_pure_al_arm(store, con, v1_files, "m_plus_u", enable_u_learning=True, seed=42)
+            run_predict_job(_make_job_ctx(store, f"abl_pmu_{preset_name}", {"mode": "full", "model_version": mu_ver, "score_floor": -10.0, "seed": 42}))
+            mu_files = sorted(proj_dir.glob(f"pairs/*/scored/{mu_ver}/*.parquet"))
+            assert mu_files
+            m_plus_u_m = _eval_ablation_arm(con, mu_files, "truth_abl", input_tables, cfg, mu_thr, "m_plus_u")
+
+            # Emit compact ablation table row for -s runs (EM-only vs m-only vs m+u IPW)
+            sys.stdout.write(
+                f"\nABLATION | {preset_name:32s} | "
+                f"EM(thr={em_m['threshold_weight']:+5.1f} pwF1={em_m['pw_f1']:.4f} b3F1={em_m['b3_f1']:.4f} brier={em_m['brier']:.4f}) | "
+                f"m-only(thr={m_only_m['threshold_weight']:+5.1f} pwF1={m_only_m['pw_f1']:.4f} b3F1={m_only_m['b3_f1']:.4f} brier={m_only_m['brier']:.4f}) | "
+                f"m+u(thr={m_plus_u_m['threshold_weight']:+5.1f} pwF1={m_plus_u_m['pw_f1']:.4f} b3F1={m_plus_u_m['b3_f1']:.4f} brier={m_plus_u_m['brier']:.4f})\n"
+            )
+
+            # Assert: m-only preserves baseline random-sampling u_0 exactly; all 3 arms produce valid population metrics
+            assert _exact_u_map(m_settings) == pytest.approx(u_v1, abs=1e-12)
+            for arm in (em_m, m_only_m, m_plus_u_m):
+                assert 0.0 <= arm["pw_f1"] <= 1.0
+                assert 0.0 <= arm["b3_f1"] <= 1.0
+                assert 0.0 <= arm["brier"] <= 1.0
+            assert m_only_m["b3_f1"] >= 0.85
+            assert m_only_m["pw_f1"] >= 0.70
+        gc.collect()

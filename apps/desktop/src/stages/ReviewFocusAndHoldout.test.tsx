@@ -322,8 +322,8 @@ describe('ReviewFocusAndHoldout Apply Model double-click and column visibility t
     });
     useUIStore.getState().setActiveStage('review', 'queue');
     roundsPayload = [
-      { id: 'r_ap_prev_1', round_number: 1, label_set_id: 'set_1', status: 'completed', current_index: 1, record_ids: ['default:1:default:2'], model_in_version: 'v1', model_out_version: 'v2', pool_flip_rate: 0.007, started_at: '2026-01-01T00:00:00Z' },
-      { id: 'r_ap_prev_2', round_number: 2, label_set_id: 'set_1', status: 'completed', current_index: 1, record_ids: ['default:3:default:4'], model_in_version: 'v2', model_out_version: 'v2', pool_flip_rate: 0.005, started_at: '2026-01-02T00:00:00Z' },
+      { id: 'r_ap_prev_1', round_number: 1, label_set_id: 'set_1', status: 'completed', current_index: 1, record_ids: ['default:1:default:2'], model_in_version: 'v1', model_out_version: 'v2', pool_flip_rate: 0.007, started_at: '2026-01-01T00:00:00Z', metrics_delta: { positive_labels: 6, negative_labels: 6 } },
+      { id: 'r_ap_prev_2', round_number: 2, label_set_id: 'set_1', status: 'completed', current_index: 1, record_ids: ['default:3:default:4'], model_in_version: 'v2', model_out_version: 'v2', pool_flip_rate: 0.005, started_at: '2026-01-02T00:00:00Z', metrics_delta: { positive_labels: 6, negative_labels: 6 } },
       { id: 'r_ap_2', round_number: 3, label_set_id: 'set_1', status: 'in_progress', current_index: 0, record_ids: ['default:5:default:6'], model_in_version: 'v2', pool_flip_rate: null, started_at: '2026-01-03T00:00:00Z' },
     ];
     renderWithProviders(<ReviewView />);
@@ -404,8 +404,8 @@ describe('ReviewFocusAndHoldout project switch aborts and query key qualificatio
     let roundPosts = 0;
     let setGets = 0;
     let roundsPayload: Array<Record<string, unknown>> = [
-      { id: 'r_aba_prev_1', round_number: 1, label_set_id: 'set_1', status: 'completed', current_index: 1, record_ids: ['default:1:default:2'], model_in_version: 'v1', model_out_version: 'v2', pool_flip_rate: 0.006, started_at: '2026-01-01T00:00:00Z' },
-      { id: 'r_aba_prev_2', round_number: 2, label_set_id: 'set_1', status: 'completed', current_index: 1, record_ids: ['default:3:default:4'], model_in_version: 'v2', model_out_version: 'v2', pool_flip_rate: 0.004, started_at: '2026-01-02T00:00:00Z' },
+      { id: 'r_aba_prev_1', round_number: 1, label_set_id: 'set_1', status: 'completed', current_index: 1, record_ids: ['default:1:default:2'], model_in_version: 'v1', model_out_version: 'v2', pool_flip_rate: 0.006, started_at: '2026-01-01T00:00:00Z', metrics_delta: { positive_labels: 6, negative_labels: 6 } },
+      { id: 'r_aba_prev_2', round_number: 2, label_set_id: 'set_1', status: 'completed', current_index: 1, record_ids: ['default:3:default:4'], model_in_version: 'v2', model_out_version: 'v2', pool_flip_rate: 0.004, started_at: '2026-01-02T00:00:00Z', metrics_delta: { positive_labels: 6, negative_labels: 6 } },
       { id: 'r_aba', round_number: 3, label_set_id: 'set_1', status: 'in_progress', current_index: 0, record_ids: ['default:5:default:6'], model_in_version: 'v2', pool_flip_rate: null, started_at: '2026-01-03T00:00:00Z' },
     ];
     const switchABA = () => {
