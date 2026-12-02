@@ -174,10 +174,39 @@ def test_oom_fallback_to_connected_components_and_cl_guard() -> None:
         cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="out_edge_cap", threshold_match_weight=0.0, max_component_edges=5, seed=42)
         assert len(set(_cluster_map(con, "out_edge_cap").values())) == 1
 
-        # Node cap fallback STILL honors Cannot-Link separation
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="out_node_cap_cl", threshold_match_weight=0.0, max_component_nodes=5, cannot_link_pairs=[("a0", "b0")], seed=42)
+        # Node cap fallback STILL honors Cannot-Link separation AND non-conflicting Must-Link cohesion
+        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="out_node_cap_cl", threshold_match_weight=0.0, max_component_nodes=5, cannot_link_pairs=[("a0", "b1")], must_link_pairs=[("b0", "b1")], seed=42)
         cmap_cl = _cluster_map(con, "out_node_cap_cl")
-        assert cmap_cl["a0"] != cmap_cl["b0"]
+        assert cmap_cl["a0"] != cmap_cl["b1"]
+        assert cmap_cl["b0"] == cmap_cl["b1"]
+    finally:
+        con.close()
+
+
+def test_negative_weight_pair_at_negative_threshold_splits_unless_must_link() -> None:
+    con = duckdb.connect(":memory:")
+    try:
+        _register_graph(con, ["a", "b"], [("a", "b", -1.5)])
+        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="out_split", threshold_match_weight=-2.0, seed=42)
+        cmap_split = _cluster_map(con, "out_split")
+        assert cmap_split["a"] != cmap_split["b"]
+
+        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="out_ml", threshold_match_weight=-2.0, must_link_pairs=[("a", "b")], seed=42)
+        cmap_ml = _cluster_map(con, "out_ml")
+        assert cmap_ml["a"] == cmap_ml["b"]
+    finally:
+        con.close()
+
+
+def test_materialize_output_replaces_existing_view() -> None:
+    con = duckdb.connect(":memory:")
+    try:
+        _register_graph(con, ["n1", "n2", "n3"], [("n1", "n2", 6.0)])
+        con.execute("CREATE OR REPLACE VIEW hydrated_clusters AS SELECT 'old' AS cluster_id, 'n1' AS unique_id")
+        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="hydrated_clusters", threshold_match_weight=0.0, seed=42)
+        cmap = _cluster_map(con, "hydrated_clusters")
+        assert cmap["n1"] == cmap["n2"]
+        assert cmap["n3"] != cmap["n1"]
     finally:
         con.close()
 
