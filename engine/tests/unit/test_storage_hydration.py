@@ -505,3 +505,16 @@ def test_hydrate_sources_uses_file_row_number_and_falls_back_when_column_exists(
             assert "row_number() OVER () AS __row" in vdefs[vname]
             assert "file_row_number=true" not in vdefs[vname]
             assert con.execute(f"SELECT * FROM {vname} ORDER BY __row").fetchall() == expected_vals
+
+
+def test_hydrate_sources_applies_mapping_in_fallback_branch(tmp_path: Path) -> None:
+    """Verify _hydrate_sources preserves column mapping when falling back from file_row_number=true."""
+    proj_dir = tmp_path / "frn_mapped_fallback"
+    with ProjectStore.open_project(proj_dir, hydrate=False) as st:
+        pq.write_table(pa.table({"file_row_number": [70, 80], "raw_id": ["m1", "m2"]}), st.sources_dir / "mapped_frn.parquet")
+        st.write_config({**st.read_config(), "sources": [{"name": "mapped_frn", "mapping": {"raw_id": "unique_id"}}]})
+        con = st.get_duckdb_connection()
+        st.hydrate_views(con)
+        desc = [(r[0], r[1]) for r in con.execute("DESCRIBE src_mapped_frn").fetchall()]
+        assert desc == [("__row", "BIGINT"), ("file_row_number", "BIGINT"), ("unique_id", "VARCHAR")]
+        assert con.execute("SELECT __row, file_row_number, unique_id FROM src_mapped_frn ORDER BY __row").fetchall() == [(1, 70, "m1"), (2, 80, "m2")]
