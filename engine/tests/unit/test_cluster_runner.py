@@ -753,3 +753,69 @@ def test_cluster_predictions_multisource_mlcl_and_3source_sbl_greedy(tmp_path: P
         assert m2["a:1"] != m2["a:2"]
         assert m3["a:1"] == m3["b:1"] == m3["c:1"]
         assert m3["c:2"] != m3["a:1"]
+
+
+def test_mlcl_quarantines_unsure_and_unannotated_holdout_and_dominates_high_weight_bipartite(tmp_path: Path) -> None:
+    """Verify Unsure/unannotated holdout round pairs are quarantined (X1) and ML dominates high-weight competing 1:1 edges (60+60=120)."""
+    with ProjectStore(tmp_path / "mlcl_x1_dom") as st:
+        st.initialize_layout("MlclX1Dom")
+        with st.uow() as s:
+            s.add_all(
+                [
+                    Job(id="j_x1", kind="cluster", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={}),
+                    LabelSet(id="ls_h", name="human", kind="human"),
+                    LabelSet(id="ls_ho", name="holdout", kind="holdout"),
+                ]
+            )
+            s.flush()
+            s.add(ReviewRound(id="rr_ho_unann", label_set_id="ls_ho", model_in_version="v1", status="in_progress", record_ids_json=["a:::1:::a:::2"], metrics_delta_json={"kind": "holdout_4band", "pair_band": {"a:::3:::a:::4": 2}}))
+            s.flush()
+            s.add_all(
+                [
+                    # Unsure (NULL) in holdout set + adjudicated CL in human set -> must stay quarantined (keep (5, 6) merged).
+                    Label(id="l_ho_unsure", label_set_id="ls_ho", uid_l="5", uid_r="6", src_l="a", src_r="a", clerical_match_score=None, reviewer="r", queue_source="al"),
+                    Label(id="l_h_cl56", label_set_id="ls_h", uid_l="5", uid_r="6", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    # Unannotated holdout round tokens (1, 2) and (3, 4) echoed in human set -> must stay quarantined.
+                    Label(id="l_h_cl12", label_set_id="ls_h", uid_l="1", uid_r="2", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l_h_ml34", label_set_id="ls_h", uid_l="3", uid_r="4", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                ]
+            )
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "a"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE src_a (unique_id BIGINT); INSERT INTO src_a SELECT range FROM range(1, 7); CREATE TABLE sc_x1 (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE); INSERT INTO sc_x1 VALUES (1, 2, 6.0), (5, 6, 6.0);"
+            )
+            ctx = JobContext("j_x1", "cluster", {}, st, threading.Event())
+            runner.cluster_predictions(con, scored_table="sc_x1", threshold_match_weight=0.0, output_table="cl_x1", input_tables=["src_a"], ctx=ctx)
+            mx1 = dict(con.execute("SELECT unique_id, cluster_id FROM cl_x1").fetchall())
+        finally:
+            con.close()
+        assert mx1[1] == mx1[2]
+        assert mx1[3] != mx1[4]
+        assert mx1[5] == mx1[6]
+
+    with ProjectStore(tmp_path / "mlcl_dom_2s") as st2:
+        st2.initialize_layout("MlclDom2s")
+        with st2.uow() as s:
+            s.add_all([Job(id="j_dom", kind="cluster", status="running"), LabelSet(id="ls_dom", name="human", kind="human")])
+            s.flush()
+            s.add(Label(id="l_dom_ml", label_set_id="ls_dom", uid_l="1", uid_r="1", src_l="a", src_r="b", clerical_match_score=1.0, reviewer="r", queue_source="al"))
+        st2.write_config({**st2.read_config(), "link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]})
+        con2 = st2.get_duckdb_cursor()
+        try:
+            con2.execute(
+                "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('1'), ('2'); "
+                "CREATE TABLE src_b (unique_id VARCHAR); INSERT INTO src_b VALUES ('1'), ('2'); "
+                "CREATE TABLE sc_dom (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO sc_dom VALUES ('a', '1', 'b', '2', 60.0), ('a', '2', 'b', '1', 60.0);"
+            )
+            ctx2 = JobContext("j_dom", "cluster", {}, st2, threading.Event())
+            runner.cluster_predictions(con2, scored_table="sc_dom", threshold_match_weight=0.0, output_table="cl_dom", single_best_links=True, input_tables=["src_a", "src_b"], ctx=ctx2)
+            mdom = dict(con2.execute("SELECT unique_id, cluster_id FROM cl_dom").fetchall())
+        finally:
+            con2.close()
+        assert mdom["a:1"] == mdom["b:1"]
+        assert mdom["a:2"] != mdom["a:1"]
+        assert mdom["b:2"] != mdom["a:1"]

@@ -23,7 +23,7 @@ from fused_engine import sqlutil as su
 from fused_engine.splink_layer import cluster as sc
 from fused_engine.splink_layer.training import compute_splink_pairwise_truth_space, extract_truth_space_metrics_at_threshold
 from fused_engine.storage.database import retriable_uow
-from fused_engine.storage.models import ModelVersion, ReviewRound, canonical_model_version_id
+from fused_engine.storage.models import LabelSet, ModelVersion, ReviewRound, canonical_model_version_id
 
 from .incremental import _canon_src_sql, _check_con_cancelled, _configured_source_canon_map, _qualify_uid_sql, _should_mount_active_clusters, _strip_src_pfx, _table_exists
 from .incremental import _model_version_variants as _model_version_variants
@@ -748,7 +748,36 @@ def _materialize_cluster_output(con: duckdb.DuckDBPyConnection, output_table: st
     con.execute(f"CREATE OR REPLACE TABLE {q_out} AS {select_sql}")
 
 
-def _load_mlcl_label_rows(store: Any) -> list[tuple[str, str, str, str, float, bool]]:
+def _parse_holdout_pair_token(raw_tok: str, known_srcs: set[str]) -> tuple[str, str, str, str] | None:
+    if ":::" in raw_tok:
+        p = raw_tok.split(":::", 3)
+        return (p[0] or "default", p[1], p[2] or "default", p[3]) if len(p) == 4 and p[1] and p[3] else None
+    p_col = raw_tok.split(":")
+    if len(p_col) == 4 and p_col[1] and p_col[3]:
+        return (p_col[0] or "default", p_col[1], p_col[2] or "default", p_col[3])
+    if len(p_col) == 2 and p_col[0] and p_col[1] and p_col[0].lower() not in known_srcs:
+        return ("default", p_col[0], "default", p_col[1])
+    return None
+
+
+def _collect_holdout_round_quarantine(session: Any, ho_ls_ids: set[str], known_srcs: set[str]) -> tuple[set[str], list[tuple[str, str, str, str]]]:
+    ho_rids: set[str] = set()
+    tok_pairs: list[tuple[str, str, str, str]] = []
+    for rr in session.scalars(select(ReviewRound)).all():
+        md = rr.metrics_delta_json if isinstance(rr.metrics_delta_json, Mapping) else {}
+        if rr.label_set_id not in ho_ls_ids and md.get("kind") != "holdout_4band":
+            continue
+        ho_rids.add(str(rr.id))
+        if rr.status == "aborted":
+            continue
+        pb = md.get("pair_band")
+        for tok in [*(rr.record_ids_json or ()), *(pb.keys() if isinstance(pb, Mapping) else ())]:
+            if parsed := _parse_holdout_pair_token(str(tok), known_srcs):
+                tok_pairs.append(parsed)
+    return ho_rids, tok_pairs
+
+
+def _load_mlcl_label_rows(store: Any, known_srcs: set[str]) -> list[tuple[str, str, str, str, float, bool]]:
     if store is None or not hasattr(store, "get_sqlite_session"):
         return []
     with store.get_sqlite_session() as session:
@@ -763,9 +792,21 @@ def _load_mlcl_label_rows(store: Any) -> list[tuple[str, str, str, str, float, b
         ).all()
         if not raw_rows:
             return []
-        rids = {str(r[6]) for r in raw_rows if r[6] is not None}
-        ho_rids = {str(rr.id) for rr in session.scalars(select(ReviewRound).where(ReviewRound.id.in_(rids))).all() if isinstance(rr.metrics_delta_json, Mapping) and rr.metrics_delta_json.get("kind") == "holdout_4band"} if rids else set()
-    return [(str(sl or ""), str(ul or ""), str(sr or ""), str(ur or ""), float(sc_v), str(lk) == "holdout" or (rid is not None and str(rid) in ho_rids)) for sl, ul, sr, ur, sc_v, lk, rid in raw_rows]
+        ho_ls_ids = {str(ls_id) for ls_id in session.scalars(select(LabelSet.id).where(text("LOWER(COALESCE(kind, '')) = 'holdout'"))).all()}
+        ho_rids, tok_pairs = _collect_holdout_round_quarantine(session, ho_ls_ids, known_srcs)
+        ho_lbl_rows = session.execute(
+            text(
+                "SELECT lc.src_l, lc.uid_l, lc.src_r, lc.uid_r, lc.round_id, LOWER(COALESCE(ls.kind, '')) "
+                "FROM labels_current lc JOIN label_sets ls ON ls.id = lc.label_set_id "
+                "WHERE LOWER(COALESCE(ls.kind, '')) = 'holdout' OR lc.round_id IS NOT NULL"
+            )
+        ).all()
+    out = [(str(sl or ""), str(ul or ""), str(sr or ""), str(ur or ""), float(sc_v), str(lk) == "holdout" or (rid is not None and str(rid) in ho_rids)) for sl, ul, sr, ur, sc_v, lk, rid in raw_rows]
+    for sl, ul, sr, ur, rid, lk in ho_lbl_rows:
+        if str(lk) == "holdout" or (rid is not None and str(rid) in ho_rids):
+            out.append((str(sl or ""), str(ul or ""), str(sr or ""), str(ur or ""), -1.0, True))
+    out.extend((sl, ul, sr, ur, -1.0, True) for sl, ul, sr, ur in tok_pairs)
+    return out
 
 
 def _canon_label_endpoint(uid: str, src: str, eff_canon: Mapping[str, str], *, has_ms: bool) -> tuple[str, str]:
@@ -805,7 +846,8 @@ def _split_mlcl_pairs(rows: Sequence[tuple[str, str, str, str, float, bool]], ef
 def _apply_human_mlcl_constraints(
     con: duckdb.DuckDBPyConnection, ctx: JobContext | None, all_nodes_sql: str | None, eff_canon: Mapping[str, str], threshold_match_weight: float, *, has_ms: bool, use_sbl: bool, eff_cfg: Mapping[str, Any] | None
 ) -> None:
-    if ctx is None or not (rows := _load_mlcl_label_rows(ctx.store)):
+    known_srcs = {k.lower() for k in eff_canon} | {v.lower() for v in eff_canon.values()} | {"default"}
+    if ctx is None or not (rows := _load_mlcl_label_rows(ctx.store, known_srcs)):
         return
     require_cross = has_ms and (use_sbl or su.normalize_link_mode((eff_cfg or {}).get("link_mode"), default="") in ("link", "link_only"))
     cl_pairs, ml_pairs = _split_mlcl_pairs(rows, eff_canon, has_ms=has_ms, require_cross_src=require_cross)
@@ -827,7 +869,10 @@ def _apply_human_mlcl_constraints(
         if ml_pairs and all_nodes_sql:
             edge_types = {str(r[0]).lower(): str(r[1]) for r in con.execute("DESCRIBE _fused_clustering_edges").fetchall()}
             lt, rt = edge_types.get("unique_id_l", "VARCHAR"), edge_types.get("unique_id_r", "VARCHAR")
-            ml_w = max(float(threshold_match_weight) + 10.0, 100.0)
+            max_row = con.execute("SELECT COALESCE(MAX(match_weight), 0.0) FROM _fused_clustering_edges").fetchone()
+            max_w = float(max_row[0] or 0.0) if max_row else 0.0
+            tau = float(threshold_match_weight)
+            ml_w = max(tau, max_w * 2.0, tau + 2.0 * max(max_w - tau, 0.0), 0.0) + 1e5
             con.execute(
                 "INSERT INTO _fused_clustering_edges (unique_id_l, unique_id_r, match_weight, match_probability) "
                 f"WITH an AS ({all_nodes_sql}) SELECT TRY_CAST(al.unique_id AS {lt}), TRY_CAST(ar.unique_id AS {rt}), {ml_w}::DOUBLE, 1.0::DOUBLE "
