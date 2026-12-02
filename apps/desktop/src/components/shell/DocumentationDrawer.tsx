@@ -180,7 +180,7 @@ export function DocumentationDrawer({ opened, onClose }: DocumentationDrawerProp
     >
       <Drawer.Overlay />
       <Drawer.Content
-        aria-label="Documentation and glossary"
+        aria-label="Documentation & Splink glossary"
         style={{
           boxShadow: OVERLAY_SHADOW,
           backgroundColor: 'rgb(var(--card))',

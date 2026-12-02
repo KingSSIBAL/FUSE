@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 from collections.abc import Mapping
@@ -64,20 +65,56 @@ def _col_sql(col: str, ctype: str, san: bool) -> str:
     return e
 
 
-def resolve_export_destination(destination_path: P, store: ProjectStore | None) -> Path:
-    if not (raw := str(destination_path).strip()):
-        raise ValueError("Destination path cannot be empty.")
+_WIN_DRIVE_ROOTS: tuple[str, ...] = tuple(f"{c}:\\" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def _confine_export_path(raw_target: Path, allowed_root: str) -> str:
+    resolved = os.path.normpath(os.path.realpath(raw_target))
+    prefix = allowed_root if allowed_root.endswith(os.sep) else allowed_root + os.sep
+    if not resolved.startswith(prefix) and os.path.normcase(resolved).startswith(os.path.normcase(prefix)):
+        resolved = allowed_root + resolved[len(allowed_root) :]
+    if not resolved.startswith(prefix):
+        raise ValueError("Export destination must remain inside the project directory.")
+    return resolved
+
+
+def _resolve_local_export_abs(dest: Path) -> Path:
+    resolved_abs = os.path.normpath(os.path.realpath(dest))
+    if os.name == "nt":
+        safe_root = next((r for r in _WIN_DRIVE_ROOTS if resolved_abs.startswith(r)), None)
+        if safe_root is None or not resolved_abs.startswith(safe_root):
+            raise ValueError("Export destination must reside on a local drive root.")
+    elif not resolved_abs.startswith(os.sep):
+        raise ValueError("Export destination must reside under the local filesystem root.")
+    return Path(resolved_abs)
+
+
+def _validate_export_leaf(raw: str) -> tuple[Path, str]:
+    if raw.startswith("\\\\"):
+        raise ValueError("UNC and Windows device paths are not permitted for exports.")
     dest, leaf = Path(raw), Path(raw).name
     if not leaf or leaf in (".", "..") or _BAD_FILE_RE.search(leaf):
         raise ValueError(f"Invalid export filename: {leaf!r}")
     if _WIN_DEV_RE.match(leaf):
         raise ValueError(f"Reserved Windows device name is not allowed: {raw}")
+    return dest, leaf
+
+
+def resolve_export_destination(destination_path: P, store: ProjectStore | None) -> Path:
+    if not (raw := str(destination_path).strip()):
+        raise ValueError("Destination path cannot be empty.")
+    dest, leaf = _validate_export_leaf(raw)
     if store is not None and hasattr(store, "project_dir") and not getattr(store, "in_memory", False):
-        exp_dir, proj_dir = (store.project_dir / "exports").resolve(), store.project_dir.resolve()
-        res = dest.resolve() if dest.is_absolute() else exp_dir / leaf
-        dest = res if res.is_relative_to(proj_dir) else exp_dir / leaf
+        proj_root = os.path.normpath(os.path.realpath(store.project_dir))
+        exp_dir = Path(proj_root) / "exports"
+        cand = dest if dest.is_absolute() else exp_dir / leaf
+        try:
+            dest_str = _confine_export_path(cand, proj_root)
+        except ValueError:
+            dest_str = _confine_export_path(exp_dir / leaf, proj_root)
+        dest = Path(dest_str)
     else:
-        dest = dest.resolve()
+        dest = _resolve_local_export_abs(dest)
     if _WIN_DEV_RE.match(dest.name):
         raise ValueError(f"Reserved Windows device name is not allowed: {raw}")
     dest.parent.mkdir(parents=True, exist_ok=True)

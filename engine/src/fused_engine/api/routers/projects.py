@@ -117,11 +117,13 @@ _WIN_DRIVE_ROOTS: tuple[str, ...] = tuple(f"{c}:\\" for c in "ABCDEFGHIJKLMNOPQR
 
 
 def _resolve_local_abs_path(stripped: str) -> Path:
-    resolved_abs = os.path.realpath(stripped)
-    abs_norm = os.path.normcase(resolved_abs)
-    safe_root = next((os.path.normcase(r) for r in _WIN_DRIVE_ROOTS if abs_norm.startswith(os.path.normcase(r))), None) if os.name == "nt" else os.sep
-    if safe_root is None or not abs_norm.startswith(safe_root):
-        raise ValueError("Absolute project paths must reside on a local drive root.")
+    resolved_abs = os.path.normpath(os.path.realpath(stripped))
+    if os.name == "nt":
+        safe_root = next((r for r in _WIN_DRIVE_ROOTS if resolved_abs.startswith(r)), None)
+        if safe_root is None or not resolved_abs.startswith(safe_root):
+            raise ValueError("Absolute project paths must reside on a local drive root.")
+    elif not resolved_abs.startswith(os.sep):
+        raise ValueError("Absolute project paths must reside under the local filesystem root.")
     return Path(resolved_abs)
 
 
@@ -137,13 +139,13 @@ def _resolve_project_path(raw_path: str) -> Path:
     if p.drive:
         raise ValueError("Relative project paths must not specify a drive letter.")
     base = _fuse_data_dir()
-    projects_root = os.path.realpath(base / "projects")
+    projects_root = os.path.normpath(os.path.realpath(base / "projects"))
     rel_base = base if (p.parts and p.parts[0].lower() == "projects") else base / "projects"
-    resolved_path = os.path.realpath(rel_base / p)
-    root_for_check = os.path.normcase(projects_root)
-    path_for_check = os.path.normcase(resolved_path)
-    root_prefix = root_for_check if root_for_check.endswith(os.sep) else root_for_check + os.sep
-    if not path_for_check.startswith(root_prefix):
+    resolved_path = os.path.normpath(os.path.realpath(rel_base / p))
+    root_prefix = projects_root if projects_root.endswith(os.sep) else projects_root + os.sep
+    if not resolved_path.startswith(root_prefix) and os.path.normcase(resolved_path).startswith(os.path.normcase(root_prefix)):
+        resolved_path = projects_root + resolved_path[len(projects_root) :]
+    if not resolved_path.startswith(root_prefix):
         raise ValueError("Relative project paths must remain inside the managed projects directory.")
     return Path(resolved_path)
 
