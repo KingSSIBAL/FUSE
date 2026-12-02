@@ -75,6 +75,8 @@ export function PreIngestPreviewModal({
   const [drafts, setDrafts] = useState<Record<string, DraftFileState>>({});
   const fetchGenRef = useRef(0);
   const mountedRef = useRef(true);
+  const defaultsRef = useRef({ uniqueIdCol: defaultUniqueIdCol, truthCol: defaultTruthCol });
+  defaultsRef.current = { uniqueIdCol: defaultUniqueIdCol, truthCol: defaultTruthCol };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -107,8 +109,8 @@ export function PreIngestPreviewModal({
             status: 'ready',
             preview: res,
             error: undefined,
-            uniqueIdCol: cur.uidTouched ? cur.uniqueIdCol : resolveDefaultUniqueId(cols, defaultUniqueIdCol),
-            truthCol: cur.truthTouched ? cur.truthCol : resolveDefaultTruthCol(cols, defaultTruthCol),
+            uniqueIdCol: cur.uidTouched ? cur.uniqueIdCol : resolveDefaultUniqueId(cols, defaultsRef.current.uniqueIdCol),
+            truthCol: cur.truthTouched ? cur.truthCol : resolveDefaultTruthCol(cols, defaultsRef.current.truthCol),
           },
         };
       });
@@ -120,7 +122,7 @@ export function PreIngestPreviewModal({
       });
       showToast.problem(`Failed to preview ${item.name}`, err);
     }
-  }, [client, defaultUniqueIdCol, defaultTruthCol]);
+  }, [client]);
 
   useEffect(() => {
     const gen = ++fetchGenRef.current;
@@ -133,8 +135,8 @@ export function PreIngestPreviewModal({
     for (const item of items) {
       init[item.id] = {
         name: item.name,
-        uniqueIdCol: defaultUniqueIdCol.trim() || '__row',
-        truthCol: defaultTruthCol.trim(),
+        uniqueIdCol: defaultsRef.current.uniqueIdCol.trim() || '__row',
+        truthCol: defaultsRef.current.truthCol.trim(),
         uidTouched: false,
         truthTouched: false,
         status: 'loading',
@@ -145,7 +147,7 @@ export function PreIngestPreviewModal({
     for (const item of items) {
       void fetchPreview(item, gen);
     }
-  }, [opened, items, defaultUniqueIdCol, defaultTruthCol, fetchPreview]);
+  }, [opened, items, fetchPreview]);
 
   const safeIndex = activeIndex < items.length ? activeIndex : 0;
   const activeItem = items[safeIndex];
@@ -190,7 +192,7 @@ export function PreIngestPreviewModal({
     onConfirm(items.map((item) => {
       const d = drafts[item.id];
       const name = (d?.name ?? item.name).trim();
-      const uniqueIdCol = (d?.uniqueIdCol ?? (defaultUniqueIdCol.trim() || '__row')).trim() || '__row';
+      const uniqueIdCol = (d?.uniqueIdCol ?? (defaultsRef.current.uniqueIdCol.trim() || '__row')).trim() || '__row';
       const rawTruth = (d?.truthCol ?? '').trim();
       return {
         item: { ...item, name },

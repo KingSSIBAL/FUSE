@@ -1098,3 +1098,75 @@ describe('PreIngestPreviewModal error alert and retry handling', () => {
     expect((screen.getByTestId('preview-truth-col-select') as HTMLSelectElement).value).toBe('cluster_gt');
   });
 });
+
+describe('PreIngestPreviewModal stability across background loadSources updates', () => {
+  beforeEach(resetIngestEnv);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('preserves user edits, active tab, and preview cache when background job triggers loadSources() prop updates', async () => {
+    const user = userEvent.setup();
+    let previewCalls = 0;
+    let configPhase = 0;
+    seedProj('proj_modal_stable', { hasSources: true });
+
+    server.use(
+      http.get('*/api/v1/projects/config', () => {
+        configPhase += 1;
+        return HttpResponse.json(
+          buildProjectConfig({
+            sources: [
+              {
+                name: 'existing_src',
+                path: 'C:/data/existing.csv',
+                unique_id_col: configPhase <= 1 ? 'id' : 'bg_uid',
+                truth_col: configPhase <= 1 ? '' : 'bg_truth',
+              },
+            ],
+          }),
+        );
+      }),
+      http.post('*/api/v1/sources/preview', async ({ request }) => {
+        previewCalls += 1;
+        const body = (await request.json()) as { file_path?: string };
+        const isSecond = body.file_path?.includes('second');
+        return HttpResponse.json({
+          name: isSecond ? 'second' : 'first',
+          columns: ['id', 'custom_pk', 'truth_col'],
+          types: { id: 'BIGINT', custom_pk: 'VARCHAR', truth_col: 'VARCHAR' },
+          rows: [{ id: 1, custom_pk: 'PK_1', truth_col: 'c1' }],
+          total_rows: 1,
+        });
+      }),
+    );
+
+    vi.mocked(open).mockResolvedValueOnce(['C:/data/first.csv', 'C:/data/second.csv']);
+    renderWithProviders(<FilePickerIngest />);
+    await user.click(await screen.findByRole('button', { name: /Upload data files dropzone/i }));
+    expect(await screen.findByTestId('pre-ingest-preview-modal')).toBeInstanceOf(HTMLElement);
+    await waitFor(() => {
+      expect(previewCalls).toBe(2);
+    });
+
+    await user.click(screen.getByTestId('preview-file-tab-1'));
+    const nameInput = screen.getByTestId('preview-source-name-input');
+    await user.clear(nameInput);
+    await user.type(nameInput, 'edited_second');
+    await user.selectOptions(screen.getByTestId('preview-unique-id-select'), 'custom_pk');
+    await user.selectOptions(screen.getByTestId('preview-truth-col-select'), 'truth_col');
+
+    act(() => {
+      useJobProgressStore.getState().updateProgress({ jobId: 'bg_job_done', progress: 1, status: 'done' });
+    });
+    await waitFor(() => {
+      expect(configPhase).toBeGreaterThanOrEqual(2);
+    });
+
+    expect(previewCalls).toBe(2);
+    expect(screen.getByTestId('preview-file-tab-1').getAttribute('aria-pressed')).toBe('true');
+    expect((screen.getByTestId('preview-source-name-input') as HTMLInputElement).value).toBe('edited_second');
+    expect((screen.getByTestId('preview-unique-id-select') as HTMLSelectElement).value).toBe('custom_pk');
+    expect((screen.getByTestId('preview-truth-col-select') as HTMLSelectElement).value).toBe('truth_col');
+  });
+});
