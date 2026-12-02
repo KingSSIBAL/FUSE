@@ -5,9 +5,9 @@ use fuse_desktop_lib::diagnostics::{scrub_json_log_line, scrub_sensitive_text};
 #[cfg(windows)]
 use fuse_desktop_lib::supervisor::{assign_process_to_job, create_kill_on_close_job};
 use fuse_desktop_lib::supervisor::{
-    check_health, drain_stderr_capped, fetch_active_jobs, generate_secret_token,
-    parse_handshake_line, resolve_python_path, AppState, Supervisor, SupervisorError,
-    GRACEFUL_SHUTDOWN_WAIT, MAX_HANDSHAKE_STDERR_LINES,
+    cancel_and_drain_jobs, check_health, drain_stderr_capped, fetch_active_jobs,
+    generate_secret_token, parse_handshake_line, resolve_python_path, ActiveJobSummary, AppState,
+    Supervisor, SupervisorError, GRACEFUL_SHUTDOWN_WAIT, MAX_HANDSHAKE_STDERR_LINES,
 };
 use fuse_desktop_lib::{
     build_diagnostics_bundle, build_diagnostics_bundle_with_timeout, evaluate_close_guard,
@@ -23,7 +23,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1377,6 +1377,121 @@ fn test_close_guard_active_job_confirmation_and_cancel_drain() -> TestResult {
     assert_eq!(idle, CloseGuardOutcome::AllowClose);
 
     shutdown_srv.store(true, Ordering::Release);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = srv.join();
+    Ok(())
+}
+
+fn handle_dedup_drain_request(
+    req: &str,
+    cancelled: &AtomicBool,
+    polls_until_clear: &AtomicUsize,
+    cancel_order: &Mutex<Vec<String>>,
+) -> (&'static str, String) {
+    if let Some(rest) = req.strip_prefix("POST /api/v1/jobs/") {
+        if let Some(id) = rest.split('/').next() {
+            if let Ok(mut order) = cancel_order.lock() {
+                order.push(id.to_string());
+            }
+        }
+        cancelled.store(true, Ordering::Release);
+        return (
+            "HTTP/1.1 200 OK",
+            r#"{"status":"cancelled","cancelled":true}"#.to_string(),
+        );
+    }
+    let still_active = if cancelled.load(Ordering::Acquire) {
+        let prev = polls_until_clear.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(v.saturating_sub(1))
+        });
+        matches!(prev, Ok(v) if v > 1)
+    } else {
+        true
+    };
+    if !still_active {
+        return (
+            "HTTP/1.1 200 OK",
+            r#"{"items":[],"total":0,"offset":0,"limit":50}"#.to_string(),
+        );
+    }
+    if req.starts_with("GET /api/v1/jobs?status=running") {
+        return (
+            "HTTP/1.1 200 OK",
+            r#"{"items":[{"id":"j_run","kind":"score_full","status":"running"}],"total":1,"offset":0,"limit":50}"#.to_string(),
+        );
+    }
+    if req.starts_with("GET /api/v1/jobs?status=queued") {
+        return (
+            "HTTP/1.1 200 OK",
+            r#"{"items":[{"id":"j_run","kind":"score_full","status":"running"},{"id":"j_q","kind":"train_em","status":"queued"}],"total":2,"offset":0,"limit":50}"#.to_string(),
+        );
+    }
+    (
+        "HTTP/1.1 200 OK",
+        r#"{"items":[],"total":0,"offset":0,"limit":50}"#.to_string(),
+    )
+}
+
+#[test]
+fn test_fetch_active_jobs_deduplicates_and_cancel_waits_for_drain() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let polls_until_clear = Arc::new(AtomicUsize::new(2));
+    let cancel_order = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop_srv = Arc::new(AtomicBool::new(false));
+
+    let s_cancelled = Arc::clone(&cancelled);
+    let s_polls = Arc::clone(&polls_until_clear);
+    let s_order = Arc::clone(&cancel_order);
+    let s_stop = Arc::clone(&stop_srv);
+    let srv = std::thread::spawn(move || {
+        while !s_stop.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if s_stop.load(Ordering::Acquire) {
+                break;
+            }
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let (status_line, body) =
+                handle_dedup_drain_request(&req, &s_cancelled, &s_polls, &s_order);
+            let resp = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let ep = EngineEndpoint {
+        port,
+        token: "dedupdrain".to_string(),
+        pid: 99,
+        base_url: format!("http://127.0.0.1:{port}/api/v1"),
+        version: "0.2.0".to_string(),
+    };
+
+    let active: Vec<ActiveJobSummary> = fetch_active_jobs(&ep, Duration::from_secs(1));
+    assert_eq!(
+        active.len(),
+        2,
+        "must combine running+queued without duplicating j_run"
+    );
+    assert_eq!(active[0].id, "j_run");
+    assert_eq!(active[1].id, "j_q");
+
+    let drained = cancel_and_drain_jobs(&ep, &active, Duration::from_secs(2));
+    assert!(
+        drained,
+        "cancel_and_drain_jobs must poll until drain_timeout when jobs clear asynchronously"
+    );
+    let order = cancel_order.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(order, vec!["j_q".to_string(), "j_run".to_string()]);
+
+    stop_srv.store(true, Ordering::Release);
     let _ = TcpStream::connect(("127.0.0.1", port));
     let _ = srv.join();
     Ok(())
