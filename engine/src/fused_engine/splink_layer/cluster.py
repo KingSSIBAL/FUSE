@@ -598,26 +598,17 @@ def _execute_gm_batches(con: _Con, cs: str, es: str, sel_t: str, batch_limit: in
 
 def _run_batched_splink_gm(con: _Con, cs: str, es: str, drop_tbls: list[str], *, include_node_centrality: bool, include_cluster_density: bool, cent: dict[Any, float], dens: dict[Any, float], bridges: list[tuple[Any, Any]]) -> None:
     cstats = _build_gm_cluster_stats(con, cs, es, drop_tbls)
-    row = con.execute(
-        f"SELECT SUM(CASE WHEN is_clique THEN 1 ELSE 0 END)::BIGINT, "
-        f"SUM(CASE WHEN NOT is_clique AND n_edges > 0 THEN 1 ELSE 0 END)::BIGINT, "
-        f'COALESCE(SUM(CASE WHEN NOT is_clique AND n_edges > 0 THEN n_edges ELSE 0 END), 0)::BIGINT FROM "{cstats}"'
-    ).fetchone()
-    n_cliques, n_cand, cand_edges = (int(row[0] or 0), int(row[1] or 0), int(row[2] or 0)) if row else (0, 0, 0)
-    if n_cliques > 0:
-        _fill_clique_metrics(con, cs, cstats, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens)
-    if n_cand == 0 or cand_edges == 0:
+    row = con.execute(f'SELECT COALESCE(SUM(CASE WHEN NOT is_clique AND n_edges > 0 THEN n_edges ELSE 0 END), 0)::BIGINT FROM "{cstats}"').fetchone()
+    cand_edges = int(row[0]) if row is not None else 0
+    _fill_clique_metrics(con, cs, cstats, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens)
+    if cand_edges == 0:
         if include_cluster_density:
             _fill_uncovered_density(con, cstats, None, dens)
-        return
-    batch_limit = max(1, int(GM_BATCH_EDGE_LIMIT))
-    if n_cliques == 0 and cand_edges <= min(int(GM_MAX_NON_CLIQUE_EDGES), batch_limit):
-        _run_splink_gm(con, cs, es, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
         return
     sel_t = _select_gm_candidate_clusters(con, cstats, cand_edges, drop_tbls)
     if include_cluster_density:
         _fill_uncovered_density(con, cstats, sel_t, dens)
-    _execute_gm_batches(con, cs, es, sel_t, batch_limit, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
+    _execute_gm_batches(con, cs, es, sel_t, max(1, int(GM_BATCH_EDGE_LIMIT)), include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
 
 
 def compute_splink_graph_metrics(

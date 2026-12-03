@@ -86,23 +86,12 @@ def _positive_components(pos_edges: list[tuple[str, str]], ml_pairs: set[tuple[s
 
 def _leiden_partition(nodes: list[str], edges: list[tuple[str, str, float]], ml_in: set[tuple[str, str]], cl_in: set[tuple[str, str]], *, resolution: float, n_iterations: int, seed: int) -> list[list[str]]:
     idx = {u: i for i, u in enumerate(nodes)}
-    edge_map: dict[tuple[int, int], float] = {}
-    abs_sum = 0.0
-    for u, v, w in edges:
-        iu, iv = idx[u], idx[v]
-        key = (iu, iv) if iu < iv else (iv, iu)
-        edge_map[key] = w
-        abs_sum += abs(w)
-
-    n_nodes = len(nodes)
-    c_weight = max(_MIN_CONSTRAINT_WEIGHT, float(n_nodes * n_nodes) * max(1.0, resolution) + abs_sum + 1.0)
+    edge_map = {(idx[u], idx[v]): w for u, v, w in edges}
+    c_weight = _MIN_CONSTRAINT_WEIGHT + sum(abs(w) for _, _, w in edges)
     for u, v in ml_in:
-        if (u, v) not in cl_in:
-            iu, iv = idx[u], idx[v]
-            edge_map[(iu, iv) if iu < iv else (iv, iu)] = c_weight
+        edge_map[(idx[u], idx[v])] = c_weight
     for u, v in cl_in:
-        iu, iv = idx[u], idx[v]
-        edge_map[(iu, iv) if iu < iv else (iv, iu)] = -c_weight
+        edge_map[(idx[u], idx[v])] = -c_weight
 
     if not edge_map:
         return [[u] for u in nodes]
@@ -110,7 +99,7 @@ def _leiden_partition(nodes: list[str], edges: list[tuple[str, str, float]], ml_
     sorted_keys = sorted(edge_map)
     weights = [edge_map[k] + resolution for k in sorted_keys]
     ig.set_random_number_generator(random.Random(seed))
-    g = ig.Graph(n=n_nodes, edges=sorted_keys, directed=False)
+    g = ig.Graph(n=len(nodes), edges=sorted_keys, directed=False)
     cl = g.community_leiden(objective_function="CPM", weights=weights, resolution=resolution, n_iterations=n_iterations)
     return [sorted(nodes[i] for i in grp) for grp in cl]
 
@@ -124,23 +113,19 @@ def _enforce_must_links(clusters: list[list[str]], ml_in: set[tuple[str, str]], 
         return clusters
     groups = [set(c) for c in clusters]
     for u, v in sorted(ml_in):
-        if v in cl_adj.get(u, set()):
-            continue
         iu = next((i for i, g in enumerate(groups) if u in g), None)
         iv = next((i for i, g in enumerate(groups) if v in g), None)
         if iu is not None and iv is not None and iu != iv and not _clusters_conflict(groups[iu], groups[iv], cl_adj):
-            lo, hi = (iu, iv) if iu < iv else (iv, iu)
-            groups[lo].update(groups.pop(hi))
+            groups[iu].update(groups.pop(iv))
     return [sorted(g) for g in groups]
 
 
-def _ml_components(ml_in: set[tuple[str, str]], cl_in: set[tuple[str, str]]) -> dict[str, int]:
-    active_ml = ml_in - cl_in
-    if not active_ml:
+def _ml_components(ml_in: set[tuple[str, str]]) -> dict[str, int]:
+    if not ml_in:
         return {}
-    nodes = sorted({x for e in active_ml for x in e})
+    nodes = sorted({x for e in ml_in for x in e})
     idx = {u: i for i, u in enumerate(nodes)}
-    g = ig.Graph(n=len(nodes), edges=[(idx[u], idx[v]) for u, v in sorted(active_ml)], directed=False)
+    g = ig.Graph(n=len(nodes), edges=[(idx[u], idx[v]) for u, v in sorted(ml_in)], directed=False)
     return {nodes[i]: cid for cid, comp in enumerate(g.connected_components()) for i in comp}
 
 
@@ -196,7 +181,7 @@ def _apply_constraints(clusters: list[list[str]], ml_in: set[tuple[str, str]], c
     for u, v in cl_in:
         cl_adj[u].add(v)
         cl_adj[v].add(u)
-    ml_comp = _ml_components(ml_in, cl_in)
+    ml_comp = _ml_components(ml_in)
     separated = _enforce_cannot_links(clusters, cl_in, edges, ml_comp)
     return _enforce_must_links(separated, ml_in, cl_adj)
 
