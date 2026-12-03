@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import re
 import shutil
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
@@ -167,25 +169,34 @@ def _lookup_model_version(store: ProjectStore, target_mv: str, req_mv: str | Non
     return None, 0.0, None
 
 
-def _resolve_model_and_clusters_table(con: Any, store: ProjectStore, cfg: Mapping[str, Any], model_version: str | None) -> tuple[str | None, float, str | None, str | None, int]:
+def _has_versioned_clusters(con: Any) -> bool:
+    return con.execute("SELECT 1 FROM information_schema.tables WHERE table_schema = 'main' AND regexp_matches(table_name, '^clusters_v[0-9]+$') LIMIT 1").fetchone() is not None
+
+
+def _find_versioned_clusters_table(con: Any, ver: str) -> str | None:
+    return next((t for v in _model_version_variants(ver) if SAFE_IDENTIFIER_REGEX.match(t := f"clusters_{v}") and table_exists(con, t)), None)
+
+
+def _resolve_model_and_clusters_table(con: Any, store: ProjectStore, cfg: Mapping[str, Any], model_version: str | None, *, require_fresh: bool = False) -> tuple[str | None, float, str | None, str | None, int]:
     req_mv = model_version.strip() or None if isinstance(model_version, str) else None
     target_mv = req_mv or str(cfg.get("active_model_version") or "").strip()
     found_ver, threshold, mv_cut = _lookup_model_version(store, target_mv, req_mv)
     hb_cutoff = mv_cut or _parse_cutoff(cfg.get("hairball_node_cutoff")) or 500
-    eff_ver = found_ver or req_mv
+    eff_ver = found_ver or target_mv or None
+    ver_tbl = _find_versioned_clusters_table(con, eff_ver) if eff_ver else None
+    if require_fresh and eff_ver and ver_tbl is None and _has_versioned_clusters(con):
+        raise prob(status.HTTP_409_CONFLICT, "CLUSTERS_STALE_FOR_MODEL", f"Clusters for model version '{eff_ver}' have not been generated yet.", "Run clustering for the active model version before incremental matching.")
     if req_mv:
-        tbl = next((t for v in _model_version_variants(eff_ver or req_mv) if SAFE_IDENTIFIER_REGEX.match(t := f"clusters_{v}") and table_exists(con, t)), None)
-        if tbl is None and not con.execute("SELECT 1 FROM information_schema.tables WHERE table_schema = 'main' AND regexp_matches(table_name, '^clusters_v[0-9]+$') LIMIT 1").fetchone():
-            tbl = resolve_active_clusters_table(con)
+        tbl = ver_tbl if ver_tbl is not None else (None if _has_versioned_clusters(con) else resolve_active_clusters_table(con))
     else:
         tbl = resolve_active_clusters_table(con)
-        if tbl != "clusters" and eff_ver:
-            tbl = next((t for v in _model_version_variants(eff_ver) if SAFE_IDENTIFIER_REGEX.match(t := f"clusters_{v}") and table_exists(con, t)), tbl)
+        if tbl != "clusters" and ver_tbl is not None:
+            tbl = ver_tbl
     return found_ver, threshold, tbl, req_mv, hb_cutoff
 
 
 def _resolve_incremental_model(con: Any, store: ProjectStore, cfg: Mapping[str, Any], req_mv: str) -> tuple[str, float, str]:
-    found_ver, threshold_w, tbl, clean_req, _ = _resolve_model_and_clusters_table(con, store, cfg, req_mv)
+    found_ver, threshold_w, tbl, clean_req, _ = _resolve_model_and_clusters_table(con, store, cfg, req_mv, require_fresh=True)
     model_ver = found_ver or canonical_model_version_id(clean_req or str(cfg.get("active_model_version") or "").strip() or "v0001")
     fallback_tbl = (cand if SAFE_IDENTIFIER_REGEX.match(cand := f"clusters_{model_ver}") else "clusters") if clean_req else "clusters"
     return model_ver, threshold_w, tbl or fallback_tbl
@@ -254,6 +265,7 @@ class _DeltaSourceStage:
         self.bak_ref: str | None = None
         self.orig_view_sql: str | None = None
         self.orig_cfg: dict[str, Any] = store.read_config()
+        self.orig_counts: dict[str, int | None] = {k: store.get_table_count(k) for k in (source_name, self.tbl)}
         has_uid = "unique_id" in {c.lower() for c, _ in col_types}
         self.stage_cols = list(col_types) if has_uid else [*col_types, ("unique_id", "VARCHAR")]
         self.d_uid = uid_col if uid_col in {c for c, _ in self.stage_cols} else "unique_id"
@@ -322,7 +334,10 @@ class _DeltaSourceStage:
         cols = list(schema)
         in_mem = getattr(self.store, "in_memory", True)
         rel_pq = str(pq_target.relative_to(self.store.project_dir) if not in_mem and pq_target.is_relative_to(self.store.project_dir) else pq_target).replace("\\", "/")
+        canon_src = canonical_source_name(self.source_name)
         idx = next((i for i, s in enumerate(sources) if isinstance(s, Mapping) and str(s.get("name") or "") == self.source_name), None)
+        if idx is None:
+            idx = next((i for i, s in enumerate(sources) if isinstance(s, Mapping) and canonical_source_name(str(s.get("name") or "")) == canon_src), None)
         base = dict(sources[idx]) if idx is not None else {"name": self.source_name, "file_path": self.file_path, "unique_id_col": self.d_uid, "incremental_delta": True}
         entry = {**base, "parquet_path": rel_pq, "row_count": rows, "column_count": len(cols), "columns": cols, "schema": schema, "ingested_at": datetime.now(UTC).isoformat(), "status": "ready"}
         if not entry.get("unique_id_col"):
@@ -381,6 +396,14 @@ class _DeltaSourceStage:
             with contextlib.suppress(OSError):
                 self.pq_bak.unlink(missing_ok=True)
 
+    def _restore_orig_counts(self) -> None:
+        for k, old_cnt in self.orig_counts.items():
+            with contextlib.suppress(Exception):
+                if old_cnt is not None:
+                    self.store.set_table_count(k, old_cnt)
+                else:
+                    self.store.clear_table_counts(k)
+
     def rollback(self, con: Any) -> None:
         if self.committed:
             self.cleanup_temp(con)
@@ -388,6 +411,7 @@ class _DeltaSourceStage:
         if self.cfg_written:
             with contextlib.suppress(Exception):
                 self.store.write_config(self.orig_cfg)
+            self._restore_orig_counts()
         if self.target_pq is not None:
             if self.pq_bak is not None and self.pq_bak.is_file():
                 with contextlib.suppress(Exception):
@@ -506,6 +530,11 @@ def _execute_incremental_job(ctx: JobContext, store: ProjectStore, req: Incremen
 @router.post("/outputs/incremental", response_model=JobSubmitResponse, status_code=status.HTTP_202_ACCEPTED)
 def submit_incremental_match(req: IncrementalMatchRequest, store: ProjectStore = Depends(get_current_store)) -> JobSubmitResponse:
     req.source_name = require_ident(req.source_name.strip(), "source_name")
+    con = store.get_duckdb_cursor()
+    try:
+        _resolve_incremental_model(con, store, store.read_config(), (req.model_version or "").strip())
+    finally:
+        con.close()
     job_id = job_manager.submit_job(store=store, kind="incremental_match", params=req.model_dump(), runner=lambda ctx: _execute_incremental_job(ctx, store, req))
     return JobSubmitResponse(job_id=job_id, message=f"Incremental match job for '{req.source_name}' queued")
 
@@ -653,8 +682,36 @@ def execute_clusters_export_job(ctx: JobContext) -> Path:
                 drop_rel(dcon, view_name)
 
 
+def _build_scored_clusters_query(q_tbl: str, q_c_uid: str, m_uid: str, weights_cte: str, *, hb_cutoff: int, threshold: float, limit: int, offset: int, min_density: float | None) -> tuple[str, list[float]]:
+    hb_edge_cutoff = max(5000, hb_cutoff * 10)
+    filter_density = min_density is not None and min_density > 0.0
+    cte_limit = "" if filter_density else f" ORDER BY size DESC, cluster_id LIMIT {int(limit)} OFFSET {int(offset)}"
+    density_expr = "CASE WHEN tc.size <= 1 THEN 1.0::DOUBLE ELSE LEAST(1.0::DOUBLE, (2.0 * COALESCE(ec.edge_cnt, 0.0)) / (tc.size::DOUBLE * (tc.size - 1)::DOUBLE)) END"
+    base_ctes = (
+        f"WITH top_clusters AS (SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label FROM {q_tbl} GROUP BY cluster_id{cte_limit}), "
+        f"members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cluster_id, {m_uid} AS uid FROM {q_tbl} c JOIN top_clusters tc ON CAST(c.cluster_id AS VARCHAR) = tc.cluster_id WHERE tc.size > 1), "
+        f"{weights_cte}"
+    )
+    select_body = (
+        f"SELECT tc.cluster_id, tc.size, {density_expr} AS density, "
+        f"(tc.size > {hb_cutoff} OR COALESCE(ec.edge_cnt, 0) > {hb_edge_cutoff}) AS is_oversized_hairball, "
+        f"tc.canonical_label, ec.min_weight, ec.max_weight, ec.mean_weight "
+        f"FROM top_clusters tc LEFT JOIN edge_counts ec ON tc.cluster_id = ec.cluster_id"
+    )
+    if min_density is not None and min_density > 0.0:
+        sql = f"{base_ctes}, scored_clusters AS ({select_body}) SELECT cluster_id, size, density, is_oversized_hairball, canonical_label, min_weight, max_weight, mean_weight FROM scored_clusters WHERE density >= ? ORDER BY size DESC, cluster_id LIMIT {int(limit)} OFFSET {int(offset)}"
+        return sql, [threshold, float(min_density)]
+    return f"{base_ctes} {select_body} ORDER BY tc.size DESC, tc.cluster_id", [threshold]
+
+
 @router.get("/outputs/clusters", response_model=list[ClusterSummaryItem])
-def list_clusters(limit: Annotated[int, Query(ge=1, le=5000)] = 500, model_version: Annotated[str | None, Query()] = None, store: ProjectStore = Depends(get_current_store)) -> list[ClusterSummaryItem]:
+def list_clusters(
+    limit: Annotated[int, Query(ge=1, le=5000)] = 500,
+    model_version: Annotated[str | None, Query()] = None,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+    min_density: Annotated[float | None, Query(ge=0.0, le=1.0)] = None,
+    store: ProjectStore = Depends(get_current_store),
+) -> list[ClusterSummaryItem]:
     try:
         with contextlib.closing(store.get_duckdb_cursor()) as con:
             tbl, threshold, scored_src, cfg, hb_cutoff = _resolve_clusters_context(con, store, model_version)
@@ -669,22 +726,15 @@ def list_clusters(limit: Annotated[int, Query(ge=1, le=5000)] = 500, model_versi
             if (sp_info := _scored_pair_info(con, use_comp, scored_src=scored_src, preferred_uid=pref_uid, source_canon_map=src_canon_map)) is None:
                 raw_unscored = (
                     con.sql(
-                        f"SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, 1.0::DOUBLE AS density, (COUNT(*) > {hb_cutoff}) AS is_oversized_hairball, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label, NULL::DOUBLE AS min_weight, NULL::DOUBLE AS max_weight, NULL::DOUBLE AS mean_weight FROM {q_tbl} GROUP BY cluster_id ORDER BY size DESC, cluster_id LIMIT {int(limit)}"
+                        f"SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, 1.0::DOUBLE AS density, (COUNT(*) > {hb_cutoff}) AS is_oversized_hairball, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label, NULL::DOUBLE AS min_weight, NULL::DOUBLE AS max_weight, NULL::DOUBLE AS mean_weight FROM {q_tbl} GROUP BY cluster_id ORDER BY size DESC, cluster_id LIMIT {int(limit)} OFFSET {int(offset)}"
                     )
                     .to_arrow_table()
                     .to_pylist()
                 )
                 return [ClusterSummaryItem.model_validate(r) for r in raw_unscored]
             m_uid = _clusters_uid_sql({c.lower() for c in describe_cols(con, tbl)}, alias="c", is_ms=use_comp, source_canon_map=src_canon_map, lower_pfx=True, uid_col=c_uid_col)
-            weights_cte = _intra_cluster_weights_cte_sql(sp_info, "?")
-            hb_edge_cutoff = max(5000, hb_cutoff * 10)
-            sql = (
-                f"WITH top_clusters AS (SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label FROM {q_tbl} GROUP BY cluster_id ORDER BY size DESC, cluster_id LIMIT {int(limit)}), "
-                f"members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cluster_id, {m_uid} AS uid FROM {q_tbl} c JOIN top_clusters tc ON CAST(c.cluster_id AS VARCHAR) = tc.cluster_id WHERE tc.size > 1), "
-                f"{weights_cte} "
-                f"SELECT tc.cluster_id, tc.size, CASE WHEN tc.size <= 1 THEN 1.0::DOUBLE ELSE LEAST(1.0::DOUBLE, (2.0 * COALESCE(ec.edge_cnt, 0.0)) / (tc.size::DOUBLE * (tc.size - 1)::DOUBLE)) END AS density, (tc.size > {hb_cutoff} OR COALESCE(ec.edge_cnt, 0) > {hb_edge_cutoff}) AS is_oversized_hairball, tc.canonical_label, ec.min_weight, ec.max_weight, ec.mean_weight FROM top_clusters tc LEFT JOIN edge_counts ec ON tc.cluster_id = ec.cluster_id ORDER BY tc.size DESC, tc.cluster_id"
-            )
-            return [ClusterSummaryItem.model_validate(r) for r in con.execute(sql, [threshold]).to_arrow_table().to_pylist()]
+            sql, params = _build_scored_clusters_query(q_tbl, q_c_uid, m_uid, _intra_cluster_weights_cte_sql(sp_info, "?"), hb_cutoff=hb_cutoff, threshold=threshold, limit=limit, offset=offset, min_density=min_density)
+            return [ClusterSummaryItem.model_validate(r) for r in con.execute(sql, params).to_arrow_table().to_pylist()]
     except HTTPException:
         raise
     except Exception as exc:
@@ -945,8 +995,66 @@ def _update_parent_bridge_job_and_staleness(session: Any, br_row: BridgeResoluti
     _mark_stages_stale(session, ("export", "outputs"), "Cluster assignments updated by bridge resolution")
 
 
+def _finite_weight(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return round(float(val), 4)
+    return None
+
+
+def _merge_bridge_candidate_entry(out: list[Any], pos: dict[str, int], mapped: str, item: Any) -> bool:
+    w_in = _finite_weight(item.get("weight")) if isinstance(item, Mapping) else None
+    if mapped not in pos:
+        entry: Any = {**item, "id": mapped} if isinstance(item, Mapping) else mapped
+        pos[mapped] = len(out)
+        out.append(entry)
+        return False
+    if w_in is not None:
+        idx = pos[mapped]
+        prev = out[idx]
+        prev_w = _finite_weight(prev.get("weight")) if isinstance(prev, Mapping) else None
+        best_w = max(prev_w, w_in) if prev_w is not None else w_in
+        out[idx] = {**(dict(prev) if isinstance(prev, Mapping) else {}), "id": mapped, "weight": best_w}
+    return True
+
+
+def _rewrite_bridge_candidates(raw: Sequence[Any] | None, old_cids: AbstractSet[str], target_cid: str) -> tuple[list[Any], bool]:
+    out: list[Any] = []
+    pos: dict[str, int] = {}
+    changed = False
+    for item in raw or ():
+        cid = str(item.get("id", "")).strip() if isinstance(item, Mapping) else str(item).strip()
+        if not cid:
+            continue
+        mapped = target_cid if cid in old_cids else cid
+        if mapped != cid:
+            changed = True
+        if _merge_bridge_candidate_entry(out, pos, mapped, item):
+            changed = True
+    return out, changed
+
+
+def _rewrite_pending_bridges_after_merge(session: Any, br_row: BridgeResolution, cand_cids: Sequence[str], target_cid: str) -> None:
+    old_cids = {c for c in cand_cids if c != target_cid}
+    if not old_cids:
+        return
+    br_job = session.get(Job, br_row.incremental_job_id) if br_row.incremental_job_id else None
+    br_mv = _extract_job_model_version(br_job.params_json if br_job else None)
+    active_mv = session.scalar(select(ModelVersion.version).where(ModelVersion.applied.is_(True)))
+    active_ver = str(active_mv) if active_mv else None
+    eff_filter = br_mv or active_ver
+    rows = session.execute(select(BridgeResolution, Job.params_json).outerjoin(Job, BridgeResolution.incremental_job_id == Job.id).where(BridgeResolution.status == "pending", BridgeResolution.id != br_row.id)).all()
+    for other_br, other_params in rows:
+        if not _bridge_matches_version_filter(_extract_job_model_version(other_params), eff_filter, active_ver):
+            continue
+        rewritten, changed = _rewrite_bridge_candidates(other_br.candidate_cluster_ids_json, old_cids, target_cid)
+        if changed:
+            other_br.candidate_cluster_ids_json = rewritten
+            flag_modified(other_br, "candidate_cluster_ids_json")
+            session.add(other_br)
+
+
 @with_db_retry()
-def _commit_bridge_resolved(store: ProjectStore, bridge_id: str, action: str, target_cid: str) -> None:
+def _commit_bridge_resolved(store: ProjectStore, bridge_id: str, action: str, target_cid: str, cand_cids: Sequence[str] | None = None) -> None:
     with store.get_sqlite_session() as session:
         if (br_row := session.get(BridgeResolution, bridge_id)) is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Bridge item '{bridge_id}' not found")
@@ -954,6 +1062,9 @@ def _commit_bridge_resolved(store: ProjectStore, bridge_id: str, action: str, ta
             raise prob(status.HTTP_409_CONFLICT, "BRIDGE_ALREADY_RESOLVED", f"Bridge item '{bridge_id}' has already been resolved.", "Refresh the pending bridge items list before resolving.")
         br_row.status, br_row.resolution_action, br_row.target_cluster_id, br_row.resolved_at = "resolved", action, target_cid, datetime.now(UTC)
         session.add(br_row)
+        if action == "merge":
+            eff_cands = list(cand_cids) if cand_cids is not None else _parse_bridge_candidates(br_row.candidate_cluster_ids_json)[0]
+            _rewrite_pending_bridges_after_merge(session, br_row, eff_cands, target_cid)
         _update_parent_bridge_job_and_staleness(session, br_row, action)
         session.commit()
 
@@ -965,7 +1076,7 @@ def resolve_bridge(bridge_id: str, req: BridgeResolveRequest, store: ProjectStor
         br_uid, br_src, cand_cids, target_cid, br_mv = _load_pending_bridge(store, bridge_id, req)
         finalize_clusters = _apply_bridge_resolution_to_clusters(store, br_uid, cand_cids, req.action, target_cid, br_src=br_src, model_version=br_mv)
         try:
-            _commit_bridge_resolved(store, bridge_id, req.action, target_cid)
+            _commit_bridge_resolved(store, bridge_id, req.action, target_cid, cand_cids=cand_cids)
         except Exception:
             if callable(finalize_clusters):
                 finalize_clusters(False)

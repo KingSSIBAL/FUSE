@@ -695,7 +695,7 @@ describe('TopBar About/Docs triggers, F1 footer cross-links & CommandPalette act
     );
 
     const versionAboutBtn = screen.getByTestId('topbar-version-about-btn');
-    expect(versionAboutBtn.getAttribute('aria-label')).toBe('About FUSE v0.2.0');
+    expect(versionAboutBtn.getAttribute('aria-label')).toBe('About FUSE v0.3.0');
     expect(versionAboutBtn.className).toContain('min-h-[28px]');
     await user.click(versionAboutBtn);
     expect(useUIStore.getState().activeModal).toBe('about');
@@ -712,6 +712,7 @@ describe('TopBar About/Docs triggers, F1 footer cross-links & CommandPalette act
 
     await user.click(screen.getByRole('button', { name: 'Help and shortcuts (F1)' }));
     expect(await screen.findByText('Keyboard Shortcuts & Screen Guide')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('Retrain model from completed review round')).toBeInstanceOf(HTMLElement);
     await user.click(screen.getByRole('button', { name: 'About FUSE' }));
     expect(useUIStore.getState().activeModal).toBe('about');
 

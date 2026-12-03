@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import threading
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import duckdb
@@ -16,7 +16,13 @@ from fused_engine.jobs.context import JobContext
 from fused_engine.normalize import MacroCompiler
 from fused_engine.profile import (
     COMPILED_PATTERNS,
+    ColumnMetricsResult,
     ColumnProfile,
+    _batch_profile_metrics_and_junk,
+    _build_junk_stats,
+    _fetch_batched_profile_slices,
+    _scale_junk_counts,
+    _should_sample_junk,
     _try_rows,
     compute_histogram_buckets,
     compute_top_frequencies,
@@ -235,6 +241,10 @@ def test_run_profile_job_batches_metrics_and_samples_placeholder_breakdown() -> 
         assert cp_status.junk_stats is not None
         assert cp_status.junk_stats.placeholder_count == 72_000
         assert set(cp_status.junk_stats.placeholder_breakdown) == {"n/a", "null"}
+        cp_note = get_column_profile_cache(pcon, "batch", "note")
+        assert cp_note is not None
+        assert cp_note.junk_stats is not None
+        assert cp_note.junk_stats.placeholder_count == 40_000
 
         invalidate_profile_cache(pcon, "batch")
 
@@ -298,3 +308,143 @@ def test_profile_hll_clamp_float_nan_guard_and_resumed_session_eta(mem_db: duckd
             run_profile_job(ctx)
 
         assert etas[0] >= 10
+
+
+def test_profile_samples_regex_and_junk_counts_above_500k_rows() -> None:
+    """Verify run_profile_job runs regex/junk counts on the 100k sample when total_rows > 500_000 (both batched and fallback paths) and scales counts consistently."""
+    with ProjectStore(":memory:", in_memory=True) as pst:
+        pst.initialize_layout("Prof510k")
+        pcon = pst.get_duckdb_connection()
+        pcon.execute("CREATE VIEW src_large AS SELECT i AS id, CASE WHEN i % 10 = 0 THEN ' n/a ' WHEN i % 10 = 1 THEN chr(1) || 'ctrl' WHEN i % 10 = 2 THEN '\u0420aypal' ELSE 'clean' END AS text_col FROM range(510000) t(i)")
+        with pst.get_sqlite_session() as s:
+            s.add_all([Job(id="j_lg1", kind="profile", status="running"), Job(id="j_lg2", kind="profile", status="running")])
+            s.commit()
+
+        with patch("fused_engine.profile._try_rows", wraps=_try_rows) as spy_rows:
+            run_profile_job(JobContext("j_lg1", "profile", {"source_name": "large"}, pst, threading.Event()))
+
+        full_regex_q = [c.args[1] for c in spy_rows.call_args_list if '"src_large"' in c.args[1] and "REGEXP_MATCHES" in c.args[1]]
+        smp_regex_q = [c.args[1] for c in spy_rows.call_args_list if '"_fuse_prof_smp_large"' in c.args[1] and "REGEXP_MATCHES" in c.args[1]]
+        assert full_regex_q == []
+        assert len(smp_regex_q) == 1
+
+        cp = get_column_profile_cache(pcon, "large", "text_col")
+        assert cp is not None
+        assert cp.total_count == 510_000
+        assert cp.junk_stats is not None
+        assert 45_000 <= cp.junk_stats.placeholder_count <= 57_000
+        assert 45_000 <= cp.junk_stats.control_char_count <= 57_000
+        assert 45_000 <= cp.junk_stats.mixed_script_count <= 57_000
+        assert 140_000 <= cp.junk_stats.total_junk_count <= 165_000
+        assert 27.0 <= cp.junk_stats.junk_percentage <= 33.0
+        assert {"untrimmed_whitespace", "control_characters", "placeholder_values", "mixed_script_confusables"} <= set(cp.junk_stats.detected_patterns)
+
+        invalidate_profile_cache(pcon, "large")
+
+        def _fail_batch(cur: duckdb.DuckDBPyConnection, sql: str) -> list[object]:
+            if '"src_large"' in sql and sql.count("approx_count_distinct(") > 1:
+                return []
+            return _try_rows(cur, sql)
+
+        with patch("fused_engine.profile._try_rows", side_effect=_fail_batch) as spy_fb:
+            run_profile_job(JobContext("j_lg2", "profile", {"source_name": "large"}, pst, threading.Event()))
+
+        fb_full_regex = [c.args[1] for c in spy_fb.call_args_list if '"src_large"' in c.args[1] and "REGEXP_MATCHES" in c.args[1]]
+        fb_smp_regex = [c.args[1] for c in spy_fb.call_args_list if '"_fuse_prof_smp_large"' in c.args[1] and "REGEXP_MATCHES" in c.args[1]]
+        assert fb_full_regex == []
+        assert len(fb_smp_regex) == 2
+        cp_fb = get_column_profile_cache(pcon, "large", "text_col")
+        assert cp_fb is not None
+        assert cp_fb.junk_stats is not None
+        assert 140_000 <= cp_fb.junk_stats.total_junk_count <= 165_000
+
+
+def test_profile_sampled_junk_scaling_thresholds_and_fallbacks(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Verify 500k sampling threshold boundaries, _scale_junk_counts clamping/indexing, and sampled fallback branches."""
+    assert _should_sample_junk(500_000, "bd", 10) is False
+    assert _should_sample_junk(500_001, "bd", 10) is True
+    assert _should_sample_junk(500_001, "bd", 0) is False
+    assert _should_sample_junk(500_001, "bd", -1) is False
+    assert _should_sample_junk(500_001, None, 10) is False
+
+    assert _scale_junk_counts((1, 2, 3, 4, 5, 6, 7, 8), 100, 10, scale=False) == (1, 2, 3, 4, 5, 6, 7, 8)
+    assert _scale_junk_counts((1, 2, 3, 4, 5, 6, 7, 8), 100, 0, scale=True) == (1, 2, 3, 4, 5, 6, 7, 8)
+    assert _scale_junk_counts((1, 2, 3, 4, 5, 6, 7, 8), 100, -1, scale=True) == (1, 2, 3, 4, 5, 6, 7, 8)
+    assert _scale_junk_counts((1, 2), 100, None, scale=True) == (1, 2, 0, 0, 0, 0, 0, 0)
+    assert _scale_junk_counts((1, 2, 3, 4, 5, 6, 7, 8), 1000, 100, scale=True) == (10, 20, 30, 40, 50, 60, 70, 80)
+    assert _scale_junk_counts((0, 1, 200, None, 0, 0, 0, 0), 10, 100, scale=True) == (0, 1, 10, 0, 0, 0, 0, 0)
+
+    mem_db.execute(
+        "CREATE TABLE tp_all AS "
+        "SELECT col0 AS c, 'v' || row_number() OVER () AS d FROM (VALUES "
+        "(' l1'), (' l2'), (' l3'), (' l4'), (' l5'), "
+        "('t1 '), ('t2 '), ('t3 '), ('t4 '), ('t5 '), ('t6 '), "
+        "(chr(1)||'c1'), (''), (''), ('n/a'), "
+        "('\u0420a1'), ('\u0420a2'), ('\u0420a3'), ('\u0420a4')"
+        ") v(col0) "
+        "UNION ALL SELECT 'clean', 'c' || i FROM range(21) t(i)"
+    )
+    m_unscaled, j_unscaled = profile_column_metrics_and_junk(mem_db, "tp_all", "c", total_rows=500_000, breakdown_table="tp_all", breakdown_sample_rows=20)
+    assert (m_unscaled.total_count, m_unscaled.distinct_count) == (40, 19)
+    assert (j_unscaled.untrimmed_whitespace_count, j_unscaled.leading_whitespace_count, j_unscaled.trailing_whitespace_count) == (11, 5, 6)
+    assert (j_unscaled.control_char_count, j_unscaled.empty_string_count, j_unscaled.placeholder_count, j_unscaled.mixed_script_count, j_unscaled.total_junk_count) == (1, 2, 3, 4, 19)
+
+    m_scaled, j_scaled = profile_column_metrics_and_junk(mem_db, "tp_all", "c", total_rows=500_001, breakdown_table="tp_all", breakdown_sample_rows=20)
+    assert m_scaled.total_count == 40
+    assert m_scaled.avg_string_length is not None
+    assert m_scaled.avg_string_length > 0
+    assert (j_scaled.untrimmed_whitespace_count, j_scaled.leading_whitespace_count, j_scaled.trailing_whitespace_count) == (22, 10, 12)
+    assert (j_scaled.control_char_count, j_scaled.empty_string_count, j_scaled.placeholder_count, j_scaled.mixed_script_count, j_scaled.total_junk_count) == (2, 4, 6, 8, 38)
+
+    def _fallback_m(_cur: duckdb.DuckDBPyConnection, sql: str) -> list[Any]:
+        if "round(avg(" in sql:
+            return []
+        if "NULL, NULL, NULL FROM" in sql:
+            return [(10, 1, 8, None, None, None)]
+        return []
+
+    with patch("fused_engine.profile._try_rows", side_effect=_fallback_m):
+        m_fb, j_fb = profile_column_metrics_and_junk(mem_db, "tp_all", "c", total_rows=500_001, breakdown_table="tp_all", breakdown_sample_rows=5)
+    assert (m_fb.total_count, m_fb.null_count, m_fb.distinct_count, m_fb.min_value) == (10, 1, 8, None)
+    assert j_fb.total_junk_count == 0
+
+    with patch("fused_engine.profile._try_rows", return_value=[]):
+        m_empty, j_empty = profile_column_metrics_and_junk(mem_db, "tp_all", "c", total_rows=500_001, breakdown_table="tp_all", breakdown_sample_rows=5)
+    assert m_empty == ColumnMetricsResult("c", "VARCHAR", 0, 0, 0.0, 0, None, None, None)
+    assert j_empty.total_junk_count == 0
+
+    batched = _batch_profile_metrics_and_junk(mem_db, "tp_all", [("c", "VARCHAR"), ("d", "VARCHAR")], 500_001, "tp_all", 20)
+    assert set(batched) == {"c", "d"}
+    assert batched["c"][1].leading_whitespace_count == 10
+    assert (batched["d"][0].min_value, batched["d"][0].max_value) == ("c0", "v9")
+
+    def _no_bd_rows(_cur: duckdb.DuckDBPyConnection, sql: str) -> list[Any]:
+        return [(10, 0, 9, "a", "z", 2.0, 0, 9, "a", "j", 1.0)] if "round(avg(" in sql else []
+
+    with patch("fused_engine.profile._try_rows", side_effect=_no_bd_rows):
+        assert _fetch_batched_profile_slices(mem_db, '"tp_all"', '"tp_all"', [("c", "VARCHAR"), ("d", "VARCHAR")], 500_001, "NULL", sample_junk=True) is None
+
+
+def test_profile_distinct_fallback_sql_and_junk_default_scale(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Verify fallback SQL uses count(DISTINCT) <= 500k and approx_count_distinct > 500k, and _build_junk_stats defaults scale_junk_counts=False."""
+    mem_db.execute("CREATE TABLE tp_fb (c VARCHAR); INSERT INTO tp_fb VALUES ('a'), ('b'), ('\u0420aypal');")
+    assert _build_junk_stats(mem_db, '"c"', '"tp_fb"', 40, (1, 0, 0, 0, 0, 0, 1, 0), set(), "NULL", sample_rows=20).untrimmed_whitespace_count == 1
+
+    seen_sqls: list[str] = []
+
+    def _force_fallback(cur: duckdb.DuckDBPyConnection, sql: str) -> list[Any]:
+        seen_sqls.append(sql)
+        if "round(avg(" in sql:
+            return []
+        return _try_rows(cur, sql)
+
+    for tot_rows, expected_fn in ((None, "count(DISTINCT "), (500_000, "count(DISTINCT "), (500_001, "approx_count_distinct(")):
+        seen_sqls.clear()
+        with patch("fused_engine.profile._try_rows", side_effect=_force_fallback):
+            m_res, _ = profile_column_metrics_and_junk(mem_db, "tp_fb", "c", total_rows=tot_rows)
+        assert m_res.total_count == 3
+        assert any(expected_fn in q and "NULL, NULL, NULL" in q for q in seen_sqls)
+
+    with patch("fused_engine.profile._try_rows", side_effect=_force_fallback):
+        _, j_smp = profile_column_metrics_and_junk(mem_db, "tp_fb", "c", total_rows=500_001, breakdown_table="tp_fb", breakdown_sample_rows=3)
+    assert j_smp.mixed_script_count == 1

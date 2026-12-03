@@ -25,7 +25,7 @@ from sqlalchemy import insert, select, text
 from sqlalchemy.orm.attributes import flag_modified
 
 from fused_engine.api.deps import count_decided_labels, fetch_records_by_uids, find_pool_parquets, find_scored_parquets, get_current_store, preferred_uid_from_cfg, prob, verify_token
-from fused_engine.api.routers.dashboard import has_blind_locked_holdout_round
+from fused_engine.api.routers.dashboard import compute_source_row_counts, has_blind_locked_holdout_round
 from fused_engine.cache import invalidate_cache_sync
 from fused_engine.cluster.incremental import _parse_bridge_candidates
 from fused_engine.cluster.runner import _model_version_variants, clean_truth_expr, resolve_clusters_uid_col, verify_truth_cluster_cardinality
@@ -816,6 +816,29 @@ def create_review_round(req: ReviewRoundCreateRequest, store: ProjectStore = Dep
     return _save_round()
 
 
+def _holdout_round_annotation_counts(session: Session, rr: ReviewRound) -> tuple[int, int]:
+    row = session.execute(
+        text("SELECT COUNT(*), COALESCE(SUM(CASE WHEN clerical_match_score IS NOT NULL THEN 1 ELSE 0 END), 0) FROM labels_current WHERE label_set_id = :lsid AND round_id = :rid"), {"lsid": rr.label_set_id, "rid": rr.id}
+    ).fetchone()
+    return (int(row[0] or 0), int(row[1] or 0)) if row else (0, 0)
+
+
+def _ensure_holdout_round_completable(session: Session, rr: ReviewRound, label_set_kind: str | None) -> None:
+    if not _is_holdout_round(rr, label_set_kind):
+        return
+    total_target = len(rr.record_ids_json or [])
+    if total_target <= 0:
+        return
+    annotated, decided = _holdout_round_annotation_counts(session, rr)
+    if annotated < total_target or decided < 1:
+        raise prob(
+            status.HTTP_409_CONFLICT,
+            "HOLDOUT_INCOMPLETE",
+            f"Cannot complete holdout round: {annotated} of {total_target} pairs annotated ({decided} decided).",
+            "Annotate all sampled holdout pairs (with at least one Match or Non-Match decision) or abort the round.",
+        )
+
+
 @router.put("/review/rounds/{round_id}/cursor", response_model=ReviewRoundDetailResponse, dependencies=[Depends(verify_token)])
 def update_round_cursor(round_id: str, req: ReviewCursorUpdateRequest, store: ProjectStore = Depends(get_current_store)) -> ReviewRoundDetailResponse:
     @with_db_retry()
@@ -824,6 +847,8 @@ def update_round_cursor(round_id: str, req: ReviewCursorUpdateRequest, store: Pr
             if (rr := session.get(ReviewRound, round_id)) is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Review round '{round_id}' not found")
             ls = session.get(LabelSet, rr.label_set_id)
+            if req.status == "completed":
+                _ensure_holdout_round_completable(session, rr, ls.kind if ls else None)
             rr.current_index = req.current_index
             status_changed = bool(req.status and req.status != rr.status)
             if req.status:
@@ -883,7 +908,13 @@ def _holdout_response_from_round(rr_resp: ReviewRoundDetailResponse, cuts: list[
     return HoldoutSampleDetailResponse(status="ready", round_id=rr_resp.id, label_set_id=rr_resp.label_set_id, round=rr_resp, cutpoints=cuts, N_h=nh, n_sampled=ns, total_sampled=len(rr_resp.record_ids), message=message)
 
 
-def _holdout_round_matches(rr: ReviewRound, cuts: list[float], per_band: int, eff_seed: int, cur_bhash: str, mv_variants: set[str]) -> bool:
+def _norm_holdout_row_counts(raw: Any) -> dict[str, int]:
+    if not isinstance(raw, Mapping):
+        return {}
+    return {ck: int(v) for k, v in raw.items() if isinstance(v, (int, float)) and not isinstance(v, bool) and (ck := canonical_source_name(str(k)).lower())}
+
+
+def _holdout_round_matches(rr: ReviewRound, cuts: list[float], per_band: int, eff_seed: int, cur_bhash: str, mv_variants: set[str], cur_row_counts: Mapping[str, int] | None = None) -> bool:
     md = rr.metrics_delta_json if isinstance(rr.metrics_delta_json, Mapping) else {}
     if md.get("kind") != "holdout_4band" or not rr.record_ids_json or md.get("cutpoints") != cuts:
         return False
@@ -893,11 +924,16 @@ def _holdout_round_matches(rr: ReviewRound, cuts: list[float], per_band: int, ef
         return False
     if cur_bhash and md.get("blocking_hash") and str(md["blocking_hash"]) != cur_bhash:
         return False
+    ho_counts = _norm_holdout_row_counts(md.get("source_row_counts"))
+    if ho_counts and cur_row_counts and dict(cur_row_counts) != ho_counts:
+        return False
     return not mv_variants or rr.model_in_version in mv_variants
 
 
 @with_db_retry()
-def _find_or_create_holdout_set_and_round(store: ProjectStore, eff_req: HoldoutSampleRequest, cuts: list[float], per_band: int, cur_bhash: str, eff_seed: int) -> tuple[str, ReviewRoundDetailResponse | None]:
+def _find_or_create_holdout_set_and_round(
+    store: ProjectStore, eff_req: HoldoutSampleRequest, cuts: list[float], per_band: int, cur_bhash: str, eff_seed: int, cur_row_counts: Mapping[str, int] | None = None
+) -> tuple[str, ReviewRoundDetailResponse | None]:
     mv_variants = set(_model_version_variants(eff_req.model_version)) if eff_req.model_version else set()
     with store.get_sqlite_session() as session:
         ho_sets = list(session.scalars(select(LabelSet).where(LabelSet.kind == "holdout").order_by(LabelSet.created_at.desc())))
@@ -905,7 +941,7 @@ def _find_or_create_holdout_set_and_round(store: ProjectStore, eff_req: HoldoutS
         if not eff_req.force_resample and ho_ids:
             rounds = list(session.scalars(select(ReviewRound).where(ReviewRound.label_set_id.in_(ho_ids), ReviewRound.status != "aborted").order_by(ReviewRound.started_at.desc())))
             for rr in rounds:
-                if _holdout_round_matches(rr, cuts, per_band, eff_seed, cur_bhash, mv_variants):
+                if _holdout_round_matches(rr, cuts, per_band, eff_seed, cur_bhash, mv_variants, cur_row_counts):
                     cnt = _round_labeled_counts(session, [rr.id], store=store).get(rr.id, 0)
                     return str(rr.label_set_id), _round_to_response(rr, labeled_count=cnt, label_set_kind="holdout")
         for cand_ls in ho_sets:
@@ -959,7 +995,8 @@ def holdout_sample(req: Annotated[HoldoutSampleRequest | None, Body()] = None, s
         cur_bhash, b_src, s_src = _resolve_sync_holdout_sources(con, store, mv, cfg)
         if s_src is None or mv is None:
             _ensure_holdout_pipeline_ready(cfg, mv)
-        ls_id, existing = _find_or_create_holdout_set_and_round(store, eff_req, cuts, per_band, cur_bhash, eff_seed)
+        cur_row_counts = compute_source_row_counts(con, cfg, store)
+        ls_id, existing = _find_or_create_holdout_set_and_round(store, eff_req, cuts, per_band, cur_bhash, eff_seed, cur_row_counts)
         if existing is not None:
             return _holdout_response_from_round(existing, cuts, "Reused existing holdout measuring sample")
         if s_src is not None and mv is not None:
@@ -1454,11 +1491,16 @@ def _commit_auto_label_round(round_id: str, store: ProjectStore) -> ReviewRoundD
         labeled_count = _insert_oracle_labels(session, rr, oracle)
         if record_ids and not oracle.has_truth and labeled_count == 0:
             raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "NO_TRUTH_LABELS_MATCHED", "No ground-truth cluster values matched the pairs in this review round.", "Select a populated ground-truth column or label pairs manually.")
-        rr.current_index = len(record_ids)
+        total_target = len(record_ids)
         if is_holdout:
-            rr.status = "completed"
-            rr.finished_at = datetime.now(UTC)
+            if total_target == 0 or labeled_count >= total_target:
+                rr.current_index = total_target
+                rr.status = "completed"
+                rr.finished_at = datetime.now(UTC)
+            else:
+                rr.current_index = labeled_count
         else:
+            rr.current_index = total_target
             rr.status = "ready_to_retrain"
         session.add(rr)
         _invalidate_label_stages(session, "Simulation oracle auto-labeled pairs")

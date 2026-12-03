@@ -25,6 +25,10 @@ logger = logging.getLogger(__name__)
 type _Con = duckdb.DuckDBPyConnection
 
 _GM_FETCH_CHUNK_SIZE: int = 10_000
+GM_MAX_NON_CLIQUE_EDGES: int = 200_000
+GM_TOP_CANDIDATE_CLUSTERS: int = 2_000
+GM_BATCH_EDGE_LIMIT: int = 50_000
+_SBL_BIPARTITE_MAX_COMP_EDGES: int = 50_000
 
 
 def _iter_rows(con: _Con, sql: str) -> Iterator[tuple[Any, ...]]:
@@ -88,19 +92,11 @@ def _sbl_mode_clauses(ties: str, seed: int = 42) -> tuple[str, str, str]:
 _SBL_SAFE_SRC_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
-def _resolve_sbl_sources(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str, e_ur: str, *, hs: bool) -> tuple[list[str], str]:
-    if hs:
-        q = (
-            f"SELECT DISTINCT s FROM ("
-            f"SELECT TRIM(CAST(source_dataset AS VARCHAR)) AS s FROM {nt_q} "
-            f"UNION SELECT TRIM(CAST(source_dataset_l AS VARCHAR)) AS s FROM {et_q} "
-            f"UNION SELECT TRIM(CAST(source_dataset_r AS VARCHAR)) AS s FROM {et_q}"
-            f") WHERE s IS NOT NULL AND s != ''"
-        )
-        srcs = sorted(str(r[0]) for r in con.execute(q).fetchall())
-        if len(srcs) >= 2:
-            return srcs, "TRIM(CAST(source_dataset AS VARCHAR))"
-        return [], ""
+def _resolve_sbl_colon_sources(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str, e_ur: str, *, node_has_src: bool) -> tuple[list[str], str]:
+    if node_has_src:
+        n_src_row = con.execute(f"SELECT COUNT(DISTINCT LOWER(TRIM(CAST(source_dataset AS VARCHAR)))) FROM {nt_q} WHERE source_dataset IS NOT NULL AND TRIM(CAST(source_dataset AS VARCHAR)) != ''").fetchone()
+        if n_src_row and int(n_src_row[0]) == 1:
+            return [], ""
     bad_colon = con.execute(
         f"SELECT 1 FROM {nt_q} WHERE {n_uid} IS NOT NULL AND strpos(CAST({n_uid} AS VARCHAR), ':') <= 1 "
         f"UNION ALL SELECT 1 FROM {et_q} WHERE {e_ul} != {e_ur} AND ("
@@ -111,15 +107,31 @@ def _resolve_sbl_sources(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str,
         return [], ""
     pq = (
         f"SELECT DISTINCT p FROM ("
-        f"SELECT split_part(CAST({n_uid} AS VARCHAR), ':', 1) AS p FROM {nt_q} WHERE {n_uid} IS NOT NULL "
-        f"UNION SELECT split_part(CAST({e_ul} AS VARCHAR), ':', 1) AS p FROM {et_q} WHERE {e_ul} IS NOT NULL "
-        f"UNION SELECT split_part(CAST({e_ur} AS VARCHAR), ':', 1) AS p FROM {et_q} WHERE {e_ur} IS NOT NULL"
+        f"SELECT LOWER(split_part(CAST({n_uid} AS VARCHAR), ':', 1)) AS p FROM {nt_q} WHERE {n_uid} IS NOT NULL "
+        f"UNION SELECT LOWER(split_part(CAST({e_ul} AS VARCHAR), ':', 1)) AS p FROM {et_q} WHERE {e_ul} IS NOT NULL "
+        f"UNION SELECT LOWER(split_part(CAST({e_ur} AS VARCHAR), ':', 1)) AS p FROM {et_q} WHERE {e_ur} IS NOT NULL"
         f") WHERE p IS NOT NULL AND p != ''"
     )
     psrcs = sorted(str(r[0]) for r in con.execute(pq).fetchall())
     if len(psrcs) >= 2:
-        return psrcs, f"split_part(CAST({n_uid} AS VARCHAR), ':', 1)"
+        return psrcs, f"LOWER(split_part(CAST({n_uid} AS VARCHAR), ':', 1))"
     return [], ""
+
+
+def _resolve_sbl_sources(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str, e_ur: str, *, hs: bool, is_single_dedupe: bool = False, node_has_src: bool = False) -> tuple[list[str], str]:
+    if is_single_dedupe:
+        return [], ""
+    if hs:
+        q = (
+            f"SELECT DISTINCT s FROM ("
+            f"SELECT LOWER(TRIM(CAST(source_dataset AS VARCHAR))) AS s FROM {nt_q} "
+            f"UNION SELECT LOWER(TRIM(CAST(source_dataset_l AS VARCHAR))) AS s FROM {et_q} "
+            f"UNION SELECT LOWER(TRIM(CAST(source_dataset_r AS VARCHAR))) AS s FROM {et_q}"
+            f") WHERE s IS NOT NULL AND s != ''"
+        )
+        srcs = sorted(str(r[0]) for r in con.execute(q).fetchall())
+        return (srcs, "LOWER(TRIM(CAST(source_dataset AS VARCHAR)))") if len(srcs) >= 2 else ([], "")
+    return _resolve_sbl_colon_sources(con, nt_q, et_q, n_uid, e_ul, e_ur, node_has_src=node_has_src)
 
 
 def _sanitize_sbl_sources(srcs: list[str], src_sql: str) -> tuple[list[str], str]:
@@ -172,6 +184,99 @@ def _prepare_sbl_tables(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str, 
     )
 
 
+def _order_bipartite_side(nodes: set[str], min_tb: dict[str, int], ties: str) -> list[str]:
+    if ties == "random":
+        return sorted(nodes, key=lambda n: (min_tb[n], n))
+    return sorted(nodes, reverse=(ties == "highest_weight"))
+
+
+def _solve_bipartite_comp(cedges: list[tuple[int, int, float, int]], all_nodes: list[str], ig_mod: Any) -> list[tuple[str, str]]:
+    if len(cedges) == 1:
+        u0, v0, _, _ = cedges[0]
+        return [(all_nodes[u0], all_nodes[v0])]
+    if len(cedges) > _SBL_BIPARTITE_MAX_COMP_EDGES:
+        used: set[int] = set()
+        picked: list[tuple[str, str]] = []
+        for u, v, _, _ in sorted(cedges, key=lambda e: (-e[2], e[3], e[0], e[1])):
+            if u not in used and v not in used:
+                used.add(u)
+                used.add(v)
+                picked.append((all_nodes[u], all_nodes[v]))
+        return picked
+    u_nodes = sorted({u for u, _, _, _ in cedges})
+    v_nodes = sorted({v for _, v, _, _ in cedges})
+    nl = len(u_nodes)
+    lm = {u: i for i, u in enumerate(u_nodes)}
+    rm = {v: nl + i for i, v in enumerate(v_nodes)}
+    local_nodes = u_nodes + v_nodes
+    sub = ig_mod.Graph.Bipartite([0] * nl + [1] * len(v_nodes), [(lm[u], rm[v]) for u, v, _, _ in cedges])
+    matching = sub.maximum_bipartite_matching(weights=[w for _, _, w, _ in cedges])
+    return [(all_nodes[local_nodes[int(e.source)]], all_nodes[local_nodes[int(e.target)]]) for e in matching.edges()]
+
+
+def _match_bipartite_exact(rows: list[tuple[str, str, float, int]], ties: str, threshold_match_weight: float | None) -> list[tuple[str, str]]:
+    import igraph  # type: ignore[import-untyped]
+
+    tau = float(threshold_match_weight) if threshold_match_weight is not None else min(0.0, min(r[2] for r in rows))
+    l_set: set[str] = set()
+    r_set: set[str] = set()
+    min_tb: dict[str, int] = {}
+    for u, v, _, tb in rows:
+        l_set.add(u)
+        r_set.add(v)
+        min_tb[u] = min(min_tb[u], tb) if u in min_tb else tb
+        min_tb[v] = min(min_tb[v], tb) if v in min_tb else tb
+    l_nodes = _order_bipartite_side(l_set, min_tb, ties)
+    r_nodes = _order_bipartite_side(r_set, min_tb, ties)
+    all_nodes = l_nodes + r_nodes
+    l_idx = {u: i for i, u in enumerate(l_nodes)}
+    r_idx = {v: len(l_nodes) + i for i, v in enumerate(r_nodes)}
+    g = igraph.Graph(n=len(all_nodes), edges=[(l_idx[u], r_idx[v]) for u, v, _, _ in rows])
+    membership: list[int] = list(g.connected_components(mode="weak").membership)
+    by_comp: dict[int, list[tuple[int, int, float, int]]] = {}
+    for u, v, w, tb in rows:
+        ui, vi = l_idx[u], r_idx[v]
+        # Shift by threshold so every above-threshold edge has strictly positive excess weight without distorting multi-edge vs single-edge trade-offs.
+        by_comp.setdefault(membership[ui], []).append((ui, vi, max(w - tau, 0.0) + 1e-6, tb))
+    matched: list[tuple[str, str]] = []
+    for cedges in by_comp.values():
+        matched.extend(_solve_bipartite_comp(cedges, all_nodes, igraph))
+    return matched
+
+
+def _cluster_sbl_bipartite_exact(con: _Con, raw: Any, out_q: str, nt_q: str, n_uid: str, uj: str, cs_u: str, s0: str, ties: str, threshold_match_weight: float | None) -> None:
+    import pyarrow as pa
+
+    drop_qual = " QUALIFY COUNT(*) OVER (PARTITION BY l_id, w) = 1 AND COUNT(*) OVER (PARTITION BY r_id, w) = 1" if ties == "drop" else ""
+    s0_lit = sql_str(s0)
+    q = (
+        f"WITH xe AS ("
+        f"SELECT CASE WHEN nl.source_dataset = {s0_lit} THEN CAST(e.u AS VARCHAR) ELSE CAST(e.v AS VARCHAR) END AS l_id, "
+        f"CASE WHEN nl.source_dataset = {s0_lit} THEN CAST(e.v AS VARCHAR) ELSE CAST(e.u AS VARCHAR) END AS r_id, "
+        f"CAST(e.w AS DOUBLE) AS w, CAST(e.tb AS UBIGINT) AS tb "
+        "FROM _fused_sbl_valid e JOIN _fused_sbl_nodes nl ON e.u = nl.unique_id JOIN _fused_sbl_nodes nr ON e.v = nr.unique_id "
+        "WHERE nl.source_dataset != nr.source_dataset"
+        f") SELECT l_id, r_id, w, tb FROM xe{drop_qual}"
+    )
+    rows = [(str(r[0]), str(r[1]), float(r[2]), int(r[3])) for r in con.execute(q).fetchall()]
+    if not rows:
+        con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({n_uid} AS VARCHAR) AS cluster_id, {_cols_sql(con, nt_q)} FROM {nt_q}")
+        return
+    matched = _match_bipartite_exact(rows, ties, threshold_match_weight)
+    uids: list[str] = []
+    cids: list[str] = []
+    for u, v in matched:
+        cid = u if u <= v else v
+        uids.extend((u, v))
+        cids.extend((cid, cid))
+    map_name = f"_fused_sbl_bmap_{uuid.uuid4().hex[:8]}"
+    raw.register(map_name, pa.table({"unique_id": pa.array(uids, type=pa.string()), "cluster_id": pa.array(cids, type=pa.string())}))
+    try:
+        con.execute(f'CREATE OR REPLACE TABLE {out_q} AS SELECT COALESCE(c.cluster_id, CAST({uj} AS VARCHAR)) AS cluster_id, {cs_u} FROM {nt_q} u LEFT JOIN "{map_name}" c ON CAST({uj} AS VARCHAR) = c.unique_id')
+    finally:
+        raw.unregister(map_name)
+
+
 def cluster_single_best_links_standalone(con: _Con, nodes_table: str, edges_table: str, output_table_name: str, *, seed: int = 42, **kw: Any) -> None:
     raw_ties = kw.get("ties_method")
     ties = "lowest_id" if raw_ties is None else str(raw_ties)
@@ -192,7 +297,8 @@ def cluster_single_best_links_standalone(con: _Con, nodes_table: str, edges_tabl
     if not cnt or int(cnt[0]) == 0:
         con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({n_uid} AS VARCHAR) AS cluster_id, {_cols_sql(con, nt_q)} FROM {nt_q}")
         return
-    raw_srcs, raw_src_sql = _resolve_sbl_sources(con, nt_q, et_q, n_uid, e_ul, e_ur, hs=hs)
+    is_single_dedupe = kw.get("is_multisource") is False or str(kw.get("link_type") or "").strip().lower() in ("dedupe", "dedupe_only")
+    raw_srcs, raw_src_sql = _resolve_sbl_sources(con, nt_q, et_q, n_uid, e_ul, e_ur, hs=hs, is_single_dedupe=is_single_dedupe, node_has_src=("source_dataset" in nc))
     sbl_srcs, src_sql = _sanitize_sbl_sources(raw_srcs, raw_src_sql) if raw_srcs else (["0", "1"], "")
     tok = uuid.uuid4().hex[:8]
     ns: Any = None
@@ -204,12 +310,16 @@ def cluster_single_best_links_standalone(con: _Con, nodes_table: str, edges_tabl
         if not ec_cnt or int(ec_cnt[0]) == 0:
             con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({n_uid} AS VARCHAR) AS cluster_id, {_cols_sql(con, nt_q)} FROM {nt_q}")
             return
+        uj = qualify_uid_sql("u.unique_id", "u.source_dataset") if hs else "u.unique_id"
+        cs_u = _cols_sql(con, nt_q, "u")
+        if len(raw_srcs) == 2:
+            raw_thr = kw.get("threshold_match_weight")
+            _cluster_sbl_bipartite_exact(con, raw, out_q, nt_q, n_uid, uj, cs_u, sbl_srcs[0], ties, None if raw_thr is None else float(raw_thr))
+            return
         ns = api.register(raw.table("_fused_sbl_nodes"), table_name=f"__splink__input_table_0_{tok}")
         es = api.register(raw.table("_fused_sbl_edges"), table_name=f"__splink__input_table_1_{tok}")
         a = ("unique_id", "source_dataset", "unique_id_l", "unique_id_r", sbl_srcs, ties, api, None)
         rt = _c.one_to_one_clustering(ns, es, *a).physical_name
-        uj = qualify_uid_sql("u.unique_id", "u.source_dataset") if hs else "u.unique_id"
-        cs_u = _cols_sql(con, nt_q, "u")
         rq = escape_identifier(rt)
         con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT COALESCE(CAST(c.cluster_id AS VARCHAR), CAST({uj} AS VARCHAR)) AS cluster_id, {cs_u} FROM {nt_q} u LEFT JOIN {rq} c ON CAST({uj} AS VARCHAR) = CAST(c.unique_id AS VARCHAR)")
     finally:
@@ -401,6 +511,106 @@ def _run_splink_gm(con: _Con, cs: str, es: str, *, include_node_centrality: bool
         _c.drop_created_tables(con, lnk)
 
 
+def _build_gm_cluster_stats(con: _Con, cs: str, es: str, drop_tbls: list[str]) -> str:
+    cs_q, es_q = escape_identifier(cs), escape_identifier(es)
+    cstats = f"_fused_gm_cstats_{uuid.uuid4().hex[:8]}"
+    con.execute(
+        f'CREATE OR REPLACE TEMP TABLE "{cstats}" AS '
+        f"WITH cn AS (SELECT cluster_id AS rc, CAST(cluster_id AS VARCHAR) AS cid, COUNT(DISTINCT CAST(unique_id AS VARCHAR))::BIGINT AS n_nodes FROM {cs_q} GROUP BY cluster_id), "
+        f"de AS (SELECT CAST(cl.cluster_id AS VARCHAR) AS cid, LEAST(CAST(e.unique_id_l AS VARCHAR), CAST(e.unique_id_r AS VARCHAR)) AS u, GREATEST(CAST(e.unique_id_l AS VARCHAR), CAST(e.unique_id_r AS VARCHAR)) AS v "
+        f"FROM {es_q} e JOIN {cs_q} cl ON CAST(e.unique_id_l AS VARCHAR) = CAST(cl.unique_id AS VARCHAR) JOIN {cs_q} cr ON CAST(e.unique_id_r AS VARCHAR) = CAST(cr.unique_id AS VARCHAR) "
+        "WHERE cl.cluster_id = cr.cluster_id AND CAST(e.unique_id_l AS VARCHAR) != CAST(e.unique_id_r AS VARCHAR) GROUP BY 1, 2, 3), "
+        "ce AS (SELECT cid, COUNT(*)::BIGINT AS n_edges FROM de GROUP BY cid) "
+        "SELECT n.rc, n.cid, n.n_nodes, COALESCE(e.n_edges, 0)::BIGINT AS n_edges, "
+        "CASE WHEN n.n_nodes > 1 THEN LEAST(1.0, GREATEST(0.0, 2.0 * COALESCE(e.n_edges, 0)::DOUBLE / (n.n_nodes::DOUBLE * (n.n_nodes::DOUBLE - 1.0)))) ELSE 1.0 END AS density, "
+        "(n.n_nodes >= 3 AND COALESCE(e.n_edges, 0) = (n.n_nodes * (n.n_nodes - 1)) // 2) AS is_clique "
+        "FROM cn n LEFT JOIN ce e ON n.cid = e.cid WHERE n.n_nodes > 1"
+    )
+    drop_tbls.append(cstats)
+    return cstats
+
+
+def _fill_clique_metrics(con: _Con, cs: str, cstats: str, *, include_node_centrality: bool, include_cluster_density: bool, cent: dict[Any, float], dens: dict[Any, float]) -> None:
+    if include_cluster_density:
+        for (rc,) in _iter_rows(con, f'SELECT rc FROM "{cstats}" WHERE is_clique'):
+            dens[rc] = 1.0
+    if include_node_centrality:
+        q_nodes = f'SELECT DISTINCT c.unique_id FROM {escape_identifier(cs)} c JOIN "{cstats}" s ON CAST(c.cluster_id AS VARCHAR) = s.cid WHERE s.is_clique'
+        for (uid,) in _iter_rows(con, q_nodes):
+            cent[uid] = 1.0
+
+
+def _fill_uncovered_density(con: _Con, cstats: str, sel_t: str | None, dens: dict[Any, float]) -> None:
+    where = f'NOT is_clique AND cid NOT IN (SELECT cid FROM "{sel_t}")' if sel_t else "NOT is_clique"
+    for rc, d_val in _iter_rows(con, f'SELECT rc, density FROM "{cstats}" WHERE {where}'):
+        dens[rc] = float(d_val)
+
+
+def _select_gm_candidate_clusters(con: _Con, cstats: str, cand_edges: int, drop_tbls: list[str]) -> str:
+    sel_t = f"_fused_gm_sel_{uuid.uuid4().hex[:8]}"
+    drop_tbls.append(sel_t)
+    if cand_edges > int(GM_MAX_NON_CLIQUE_EDGES):
+        top_k = max(1, int(GM_TOP_CANDIDATE_CLUSTERS))
+        logger.info("Capping igraph graph metrics to top %d non-clique clusters (%d edges > %d limit)", top_k, cand_edges, int(GM_MAX_NON_CLIQUE_EDGES))
+        con.execute(
+            f'CREATE OR REPLACE TEMP TABLE "{sel_t}" AS SELECT cid, n_edges FROM "{cstats}" WHERE NOT is_clique AND n_edges > 0 '
+            f"ORDER BY (n_nodes > 20 OR (density < 0.5 AND n_nodes >= 3)) DESC, n_nodes DESC, density ASC, cid ASC LIMIT {top_k}"
+        )
+    else:
+        con.execute(f'CREATE OR REPLACE TEMP TABLE "{sel_t}" AS SELECT cid, n_edges FROM "{cstats}" WHERE NOT is_clique AND n_edges > 0')
+    return sel_t
+
+
+def _run_splink_gm_batch(con: _Con, cs: str, es: str, batch_cids: list[str], *, include_node_centrality: bool, include_cluster_density: bool, cent: dict[Any, float], dens: dict[Any, float], bridges: list[tuple[Any, Any]]) -> None:
+    tok = uuid.uuid4().hex[:8]
+    b_ids, b_cs, b_es = f"_fused_gm_bids_{tok}", f"_fused_gm_bcs_{tok}", f"_fused_gm_bes_{tok}"
+    cs_q, es_q = escape_identifier(cs), escape_identifier(es)
+    cs_cols, es_cols = _cols_sql(con, cs_q), _cols_sql(con, es_q, "e")
+    try:
+        con.execute(f'CREATE OR REPLACE TEMP TABLE "{b_ids}" AS SELECT UNNEST(?::VARCHAR[]) AS cid', [batch_cids])
+        con.execute(f'CREATE OR REPLACE TEMP TABLE "{b_cs}" AS SELECT {cs_cols} FROM {cs_q} WHERE CAST(cluster_id AS VARCHAR) IN (SELECT cid FROM "{b_ids}")')
+        con.execute(
+            f'CREATE OR REPLACE TEMP TABLE "{b_es}" AS SELECT {es_cols} FROM {es_q} e '
+            f'JOIN "{b_cs}" cl ON CAST(e.unique_id_l AS VARCHAR) = CAST(cl.unique_id AS VARCHAR) '
+            f'JOIN "{b_cs}" cr ON CAST(e.unique_id_r AS VARCHAR) = CAST(cr.unique_id AS VARCHAR) WHERE cl.cluster_id = cr.cluster_id'
+        )
+        _run_splink_gm(con, b_cs, b_es, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
+    finally:
+        _drop_tbls(con, b_ids, b_cs, b_es)
+
+
+def _execute_gm_batches(con: _Con, cs: str, es: str, sel_t: str, batch_limit: int, *, include_node_centrality: bool, include_cluster_density: bool, cent: dict[Any, float], dens: dict[Any, float], bridges: list[tuple[Any, Any]]) -> None:
+    batches: list[list[str]] = []
+    cur_cids: list[str] = []
+    cur_edges = 0
+    for cid, ec in _iter_rows(con, f'SELECT cid, n_edges FROM "{sel_t}" ORDER BY n_edges DESC, cid ASC'):
+        ec_i = int(ec or 0)
+        if cur_cids and cur_edges + ec_i > batch_limit:
+            batches.append(cur_cids)
+            cur_cids, cur_edges = [], 0
+        cur_cids.append(str(cid))
+        cur_edges += ec_i
+    if cur_cids:
+        batches.append(cur_cids)
+    for batch_cids in batches:
+        _run_splink_gm_batch(con, cs, es, batch_cids, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
+
+
+def _run_batched_splink_gm(con: _Con, cs: str, es: str, drop_tbls: list[str], *, include_node_centrality: bool, include_cluster_density: bool, cent: dict[Any, float], dens: dict[Any, float], bridges: list[tuple[Any, Any]]) -> None:
+    cstats = _build_gm_cluster_stats(con, cs, es, drop_tbls)
+    row = con.execute(f'SELECT COALESCE(SUM(CASE WHEN NOT is_clique AND n_edges > 0 THEN n_edges ELSE 0 END), 0)::BIGINT FROM "{cstats}"').fetchone()
+    cand_edges = int(row[0]) if row is not None else 0
+    _fill_clique_metrics(con, cs, cstats, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens)
+    if cand_edges == 0:
+        if include_cluster_density:
+            _fill_uncovered_density(con, cstats, None, dens)
+        return
+    sel_t = _select_gm_candidate_clusters(con, cstats, cand_edges, drop_tbls)
+    if include_cluster_density:
+        _fill_uncovered_density(con, cstats, sel_t, dens)
+    _execute_gm_batches(con, cs, es, sel_t, max(1, int(GM_BATCH_EDGE_LIMIT)), include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
+
+
 def compute_splink_graph_metrics(
     con: _Con, clusters_table: str, edges_table: str, *, include_node_centrality: bool = True, include_cluster_density: bool = True, hairball_node_cutoff: int = 500
 ) -> tuple[dict[Any, float], list[tuple[Any, Any]], dict[Any, float]]:
@@ -409,7 +619,7 @@ def compute_splink_graph_metrics(
     try:
         if _has_rows(con, cs) and _has_rows(con, es):
             cs, es = _adapt_gm_subtables(con, cs, es, drop_tbls)
-            _run_splink_gm(con, cs, es, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
+            _run_batched_splink_gm(con, cs, es, drop_tbls, include_node_centrality=include_node_centrality, include_cluster_density=include_cluster_density, cent=cent, dens=dens, bridges=bridges)
     finally:
         _drop_tbls(con, *drop_tbls)
     return cent, sorted(bridges, key=lambda b: (str(b[0]), str(b[1]))), dens

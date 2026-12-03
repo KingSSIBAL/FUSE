@@ -45,6 +45,7 @@ export const isHoldoutRound = (r: { is_holdout?: boolean | null | undefined; lab
 
 export interface StabilizableRound {
   id: string;
+  label_set_id?: string | null | undefined;
   status?: string | null | undefined;
   started_at?: string | null | undefined;
   round_number?: number | undefined;
@@ -54,6 +55,18 @@ export interface StabilizableRound {
   label_set_kind?: unknown;
   metrics_delta?: unknown;
 }
+export const MIN_STABILIZATION_POS_LABELS = 5;
+export const MIN_STABILIZATION_NEG_LABELS = 5;
+const readMetricCount = (delta: unknown, key: string): number | null => {
+  if (typeof delta !== 'object' || delta === null) return null;
+  const v = (delta as Record<string, unknown>)[key];
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+};
+const meetsStabilizationLabelFloor = (round: StabilizableRound | undefined, labelCounts?: { positive: number; negative: number } | null): boolean => {
+  const pos = labelCounts?.positive ?? readMetricCount(round?.metrics_delta, 'positive_labels');
+  const neg = labelCounts?.negative ?? readMetricCount(round?.metrics_delta, 'negative_labels');
+  return pos != null && neg != null && pos >= MIN_STABILIZATION_POS_LABELS && neg >= MIN_STABILIZATION_NEG_LABELS;
+};
 export const isLowFlipRate = (rate: number | null | undefined): rate is number =>
   typeof rate === 'number' && Number.isFinite(rate) && rate >= 0 && rate < 0.01;
 export function resolveRoundStabilization(
@@ -62,9 +75,11 @@ export function resolveRoundStabilization(
   activeFlipRate?: number | null,
   isHoldout = false,
   isBridgeMode = false,
+  activeLabelSetId?: string | null,
+  labelCounts?: { positive: number; negative: number } | null,
 ): { prevPoolFlipRate: number | null; convergedFlipRate: number | null } {
   if (isHoldout) return { prevPoolFlipRate: null, convergedFlipRate: null };
-  const completed = rounds
+  const allCompleted = rounds
     .filter((r) => !isHoldoutRound(r) && (r.status === 'completed' || r.status === 'finished' || r.status === 'retrained') && Boolean(r.model_out_version) && r.pool_flip_rate != null && Number.isFinite(r.pool_flip_rate))
     .map((r, idx) => ({ r, idx }))
     .sort((a, b) => {
@@ -74,10 +89,18 @@ export function resolveRoundStabilization(
       return b.idx - a.idx;
     })
     .map((x) => x.r);
+  const activeRound = activeRoundId ? rounds.find((r) => r.id === activeRoundId) : undefined;
+  const targetLabelSetId = activeLabelSetId ?? activeRound?.label_set_id ?? allCompleted[allCompleted.length - 1]?.label_set_id ?? null;
+  const completed = targetLabelSetId != null ? allCompleted.filter((r) => r.label_set_id === targetLabelSetId) : allCompleted;
   const idx = activeRoundId ? completed.findIndex((r) => r.id === activeRoundId) : -1;
-  const prevPoolFlipRate = idx > 0 ? (completed[idx - 1]?.pool_flip_rate ?? null) : null;
-  if (isBridgeMode || completed.length < 2) return { prevPoolFlipRate, convergedFlipRate: null };
-  const prev = completed[completed.length - 2]?.pool_flip_rate, last = completed[completed.length - 1]?.pool_flip_rate;
+  const lastRound = completed[completed.length - 1];
+  const floorRound = idx >= 0 ? completed[idx] : lastRound;
+  const hasMinLabels = meetsStabilizationLabelFloor(floorRound, labelCounts);
+  const prevPoolFlipRate = hasMinLabels && idx > 0 ? (completed[idx - 1]?.pool_flip_rate ?? null) : null;
+  if (isBridgeMode || completed.length < 2 || !hasMinLabels || !meetsStabilizationLabelFloor(lastRound, labelCounts)) {
+    return { prevPoolFlipRate, convergedFlipRate: null };
+  }
+  const prev = completed[completed.length - 2]?.pool_flip_rate, last = lastRound?.pool_flip_rate;
   if (!isLowFlipRate(prev) || !isLowFlipRate(last) || (activeFlipRate != null && !isLowFlipRate(activeFlipRate))) {
     return { prevPoolFlipRate, convergedFlipRate: null };
   }

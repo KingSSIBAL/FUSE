@@ -1533,3 +1533,39 @@ def test_p6_em_sessions_rules_prior_diffs_and_holdout_exact(t_store: ProjectStor
     assert tr_mod._parse_round_pair_token("s1:u1:u2", "d0", ["s1"]) is None
     assert tr_mod._parse_round_pair_token("other:u1", "d0", ["s1"]) == ("d0", "other", "d0", "u1")
     assert tr_mod._parse_round_pair_token("s1:u1:s2:u2", "d0", ["s1"]) == ("s1", "u1", "s2", "u2")
+
+
+def test_holdout_benchmark_child_context_shares_cursors_for_cancellation(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _child_job_ctx shares _active_cursors and _cursor_lock with parent so parent.cancel() interrupts child cursors."""
+    with t_store.get_sqlite_session() as s:
+        s.add(Job(id="j_ho_can", kind="holdout_benchmark", status="running", params_json={"label_set_id": "ls_ho_can"}))
+        s.add(LabelSet(id="ls_ho_can", name="Holdout Cancel", kind="holdout"))
+        s.commit()
+
+    parent_ctx = JobContext("j_ho_can", "holdout_benchmark", {"label_set_id": "ls_ho_can"}, t_store, threading.Event())
+    interrupted: list[bool] = []
+    shared_state: list[tuple[bool, bool, int]] = []
+
+    def _fake_child_train(child_ctx: JobContext) -> None:
+        cur = child_ctx.get_duckdb_cursor()
+        try:
+            orig_int = cur.interrupt
+
+            def _spy_int() -> None:
+                interrupted.append(True)
+                orig_int()
+
+            monkeypatch.setattr(cur, "interrupt", _spy_int)
+            shared_state.append((child_ctx._active_cursors is parent_ctx._active_cursors, child_ctx._cursor_lock is parent_ctx._cursor_lock, parent_ctx.active_cursor_count))
+            parent_ctx.cancel()
+            cur.execute("SELECT 1")
+        finally:
+            cur.close()
+
+    monkeypatch.setattr(tr_mod, "run_training_job", _fake_child_train)
+    with pytest.raises(JobCancelledException):
+        tr_mod.run_holdout_benchmark_job(parent_ctx)
+
+    assert shared_state == [(True, True, 1)]
+    assert interrupted == [True]
+    assert parent_ctx.active_cursor_count == 0

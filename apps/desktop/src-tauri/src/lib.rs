@@ -14,12 +14,14 @@ use std::fmt::Display;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub use supervisor::{
-    export_diagnostics_bundle, get_engine_endpoint, resolve_python_path, restart_engine, AppState,
-    EngineEndpoint, Supervisor, SupervisorError,
+    cancel_and_drain_jobs, export_diagnostics_bundle, fetch_active_jobs, get_engine_endpoint,
+    resolve_python_path, restart_engine, ActiveJobSummary, AppState, EngineEndpoint, Supervisor,
+    SupervisorError, GRACEFUL_SHUTDOWN_WAIT,
 };
 use tauri::{Emitter, Manager};
 
@@ -155,14 +157,101 @@ pub enum WatchdogExitReason {
     CircuitBreakerTripped { attempts: usize },
 }
 
-/// Poll engine health on `poll_interval`, restarting under `supervisor_lock` after 3 consecutive
-/// misses with bounded exponential backoff (`poll_interval * 2^attempt`, capped at `16x`) and
-/// tripping the circuit breaker after 5 consecutive restarts without a healthy probe.
-pub fn run_health_watchdog<S>(
+/// Poll multiplier for the live-sidecar grace window (`5s * 15 = 75s` in production).
+pub const WATCHDOG_LIVE_HANG_POLLS: u32 = 15;
+/// Grace window granted to a live sidecar (`child.try_wait() == Ok(None)`) under heavy load
+/// before the health watchdog treats persistent `/health` timeouts as a deadlock and restarts it.
+pub const WATCHDOG_LIVE_HANG_TIMEOUT: Duration = Duration::from_secs(75);
+/// Maximum time the `CloseRequested` guard waits for cancelled active jobs to drain before closing.
+pub const CLOSE_JOB_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Decision returned by [`evaluate_close_guard`] when a window close is requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseGuardOutcome {
+    AllowClose,
+    KeepOpen,
+}
+
+/// Re-entrancy and approval flags for the main window `CloseRequested` active-job guard.
+#[derive(Default)]
+pub struct CloseGuardState {
+    closing_approved: AtomicBool,
+    close_in_progress: AtomicBool,
+}
+
+/// Inspect active sidecar jobs on window close, prompting before cancelling and draining them.
+pub fn evaluate_close_guard(
+    endpoint: Option<&EngineEndpoint>,
+    confirm_cancel: impl FnOnce(&[ActiveJobSummary]) -> bool,
+    drain_timeout: Duration,
+) -> CloseGuardOutcome {
+    let Some(ep) = endpoint else {
+        return CloseGuardOutcome::AllowClose;
+    };
+    let active = fetch_active_jobs(ep, Duration::from_millis(1500));
+    if active.is_empty() {
+        return CloseGuardOutcome::AllowClose;
+    }
+    if !confirm_cancel(&active) {
+        return CloseGuardOutcome::KeepOpen;
+    }
+    let _ = cancel_and_drain_jobs(ep, &active, drain_timeout);
+    CloseGuardOutcome::AllowClose
+}
+
+/// Guard `WindowEvent::CloseRequested` off the UI thread so active jobs are confirmed and
+/// cancelled cleanly before closing without freezing the Win32 message loop.
+pub fn handle_close_requested<R: tauri::Runtime>(
+    window: &tauri::Window<R>,
+    api: &tauri::CloseRequestApi,
+    guard: &Arc<CloseGuardState>,
+    confirm_cancel: impl FnOnce(&[ActiveJobSummary]) -> bool + Send + 'static,
+) {
+    if guard.closing_approved.load(Ordering::Acquire) {
+        return;
+    }
+    api.prevent_close();
+    if guard
+        .close_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let endpoint = window
+        .app_handle()
+        .state::<AppState>()
+        .endpoint
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+    let win = window.clone();
+    let guard_bg = Arc::clone(guard);
+    std::thread::spawn(move || {
+        match evaluate_close_guard(endpoint.as_ref(), confirm_cancel, CLOSE_JOB_DRAIN_TIMEOUT) {
+            CloseGuardOutcome::AllowClose => {
+                guard_bg.closing_approved.store(true, Ordering::Release);
+                if win.close().is_err() {
+                    let _ = win.destroy();
+                }
+            }
+            CloseGuardOutcome::KeepOpen => {
+                guard_bg.close_in_progress.store(false, Ordering::Release);
+            }
+        }
+    });
+}
+
+/// Poll engine health on `poll_interval`, deferring restart up to `live_hang_timeout` when
+/// `is_alive` reports the sidecar process is still running under heavy load, while restarting
+/// immediately after 3 consecutive misses if the process has exited.
+pub fn run_health_watchdog_with_liveness<S>(
     stop_rx: &Receiver<()>,
     poll_interval: Duration,
+    live_hang_timeout: Duration,
     supervisor_lock: &Mutex<S>,
     mut is_healthy: impl FnMut() -> bool,
+    mut is_alive: impl FnMut(&mut S) -> bool,
     mut on_restart: impl FnMut(&mut S),
 ) -> WatchdogExitReason {
     const MISSES_BEFORE_RESTART: u8 = 3;
@@ -171,6 +260,7 @@ pub fn run_health_watchdog<S>(
     let max_backoff = poll_interval.saturating_mul(16);
     let mut misses: u8 = 0;
     let mut consecutive_restarts: usize = 0;
+    let mut unhealthy_since: Option<Instant> = None;
 
     while matches!(
         stop_rx.recv_timeout(poll_interval),
@@ -179,13 +269,14 @@ pub fn run_health_watchdog<S>(
         if is_healthy() {
             misses = 0;
             consecutive_restarts = 0;
+            unhealthy_since = None;
             continue;
         }
+        let first_miss_at = *unhealthy_since.get_or_insert_with(Instant::now);
         misses = misses.saturating_add(1);
         if misses < MISSES_BEFORE_RESTART {
             continue;
         }
-        misses = 0;
 
         let restarted = {
             let Ok(mut sup_guard) = supervisor_lock.lock() else {
@@ -194,10 +285,16 @@ pub fn run_health_watchdog<S>(
             if matches!(stop_rx.try_recv(), Ok(()) | Err(TryRecvError::Disconnected)) {
                 return WatchdogExitReason::Stopped;
             }
-            if is_healthy() {
+            if is_alive(&mut sup_guard) && first_miss_at.elapsed() < live_hang_timeout {
+                false
+            } else if is_healthy() {
+                misses = 0;
                 consecutive_restarts = 0;
+                unhealthy_since = None;
                 false
             } else {
+                misses = 0;
+                unhealthy_since = None;
                 if consecutive_restarts >= MAX_CONSECUTIVE_RESTARTS {
                     return WatchdogExitReason::CircuitBreakerTripped {
                         attempts: consecutive_restarts,
@@ -227,6 +324,27 @@ pub fn run_health_watchdog<S>(
     WatchdogExitReason::Stopped
 }
 
+/// Poll engine health on `poll_interval`, restarting under `supervisor_lock` after 3 consecutive
+/// misses with bounded exponential backoff (`poll_interval * 2^attempt`, capped at `16x`) and
+/// tripping the circuit breaker after 5 consecutive restarts without a healthy probe.
+pub fn run_health_watchdog<S>(
+    stop_rx: &Receiver<()>,
+    poll_interval: Duration,
+    supervisor_lock: &Mutex<S>,
+    is_healthy: impl FnMut() -> bool,
+    on_restart: impl FnMut(&mut S),
+) -> WatchdogExitReason {
+    run_health_watchdog_with_liveness(
+        stop_rx,
+        poll_interval,
+        WATCHDOG_LIVE_HANG_TIMEOUT,
+        supervisor_lock,
+        is_healthy,
+        |_| false,
+        on_restart,
+    )
+}
+
 /// Spawn the background sidecar health-check and auto-restart watchdog thread.
 pub fn spawn_health_watchdog<R: tauri::Runtime>(
     app_handle: tauri::AppHandle<R>,
@@ -244,11 +362,16 @@ pub fn spawn_health_watchdog<R: tauri::Runtime>(
                 .and_then(|g| g.as_ref().map(|ep| ep.port))
                 .is_some_and(supervisor::check_health)
         };
-        let reason = run_health_watchdog(
+        let live_hang_timeout = poll_interval
+            .saturating_mul(WATCHDOG_LIVE_HANG_POLLS)
+            .min(WATCHDOG_LIVE_HANG_TIMEOUT);
+        let reason = run_health_watchdog_with_liveness(
             &stop_rx,
             poll_interval,
+            live_hang_timeout,
             &supervisor_lock,
             is_healthy,
+            |sup_guard| sup_guard.as_mut().is_some_and(Supervisor::is_child_alive),
             |sup_guard| match AppState::restart_with_guard(sup_guard, &endpoint_lock) {
                 Ok(ep) => {
                     let _ = app_handle.emit("engine-restarted", &ep);
@@ -369,6 +492,7 @@ pub fn run() {
     let (watchdog_tx, watchdog_rx) = sync_channel::<()>(1);
     let _stop_guard = WatchdogStopGuard(watchdog_tx.clone());
     let mut rx_opt = Some(watchdog_rx);
+    let close_guard = Arc::new(CloseGuardState::default());
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -378,6 +502,37 @@ pub fn run() {
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(AppState::default())
+        .on_window_event(move |window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app_for_dialog = window.app_handle().clone();
+                handle_close_requested(window, api, &close_guard, move |jobs| {
+                    if std::env::var_os("CI").is_some() {
+                        return true;
+                    }
+                    let summary = jobs
+                        .iter()
+                        .map(|j| j.kind.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    tauri_plugin_dialog::DialogExt::dialog(&app_for_dialog)
+                        .message(format!(
+                            "A FUSE background job is still active ({summary}).\n\n\
+                             Closing now will cancel the job and wait for it to flush safely. \
+                             Do you want to cancel and exit?"
+                        ))
+                        .title("Active Job Running")
+                        .kind(tauri_plugin_dialog::MessageDialogKind::Warning)
+                        .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(
+                            "Cancel Job & Exit".to_string(),
+                            "Keep Running".to_string(),
+                        ))
+                        .blocking_show()
+                });
+            }
+        })
         .setup(move |app| {
             let app_state = app.state::<AppState>();
             if let Err(err) = initialize_shell_runtime(

@@ -3,8 +3,9 @@
  * Do not edit manually.
  * FUSE Engine API
  * FUSE record linkage, deduplication, and entity resolution engine REST API
- * OpenAPI spec version: 0.2.0
+ * OpenAPI spec version: 0.3.0
  */
+import type { ClusterRequestMethod } from './clusterRequestMethod.ts';
 import type { ClusterRequestTiesMethod } from './clusterRequestTiesMethod.ts';
 
 export interface ClusterRequest {
@@ -12,7 +13,7 @@ export interface ClusterRequest {
   threshold?: number | null;
   threshold_match_weight?: number | null;
   auto_threshold?: boolean | null;
-  method?: string | null;
+  method?: ClusterRequestMethod;
   ties_method?: ClusterRequestTiesMethod;
   hairball_node_cutoff?: number | null;
 }

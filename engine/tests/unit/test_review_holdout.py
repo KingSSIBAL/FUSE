@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import itertools
+import math
+import random
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import duckdb
@@ -18,12 +22,22 @@ from hypothesis import strategies as st
 from sqlalchemy import text
 
 import fused_engine.predict as pred_mod
+import fused_engine.review as rev_mod
 import fused_engine.training as tr_mod
-from fused_engine.api.routers.dashboard import compute_ht_f1_ci95
+from fused_engine.api.routers.dashboard import (
+    compute_ht_f1_ci95,
+    compute_ht_f1_ci95_bounds,
+    compute_ht_manski_f1_bounds,
+    compute_ht_precision_recall_ci95,
+    ht_linearized_f1_variance,
+    ht_linearized_precision_variance,
+    ht_linearized_recall_variance,
+)
 from fused_engine.errors import FuseProblemError
 from fused_engine.jobs.context import JobContext
 from fused_engine.jobs.manager import job_manager
-from fused_engine.review import sample_holdout_bands
+from fused_engine.review import canonical_holdout_pair_key, materialize_holdout_candidates, materialize_round_candidates, sample_holdout_bands, sample_review_batch_cte
+from fused_engine.splink_layer.training import compute_horvitz_thompson_truth_space_from_scored
 from fused_engine.storage.models import Job, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
 
@@ -384,6 +398,16 @@ async def test_sync_holdout_sample_gates_score_pair_waterfall_chart(client: Asyn
     assert r_locked.status_code == 409
     assert r_locked.json()["code"] == "HOLDOUT_BLIND_LOCKED"
 
+    # H4: premature completion without annotating sampled pairs is blocked with 409 HOLDOUT_INCOMPLETE
+    r_premature = await client.put(f"/api/v1/review/rounds/{ho_rid}/cursor", json={"current_index": 2, "status": "completed"})
+    assert r_premature.status_code == 409
+    assert r_premature.json()["code"] == "HOLDOUT_INCOMPLETE"
+
+    ho_ls_id = str(r_ho.json()["label_set_id"])
+    for uid_l, uid_r, score in (("1", "2", 1.0), ("3", "4", 0.0)):
+        r_lbl = await client.post("/api/v1/review/labels", json={"label_set_id": ho_ls_id, "round_id": ho_rid, "uid_l": uid_l, "src_l": "wf", "uid_r": uid_r, "src_r": "wf", "clerical_match_score": score, "queue_source": "holdout"})
+        assert r_lbl.status_code == 200
+
     r_cur = await client.put(f"/api/v1/review/rounds/{ho_rid}/cursor", json={"current_index": 2, "status": "completed"})
     assert r_cur.status_code == 200
     assert r_cur.json()["status"] == "completed"
@@ -523,3 +547,698 @@ async def test_holdout_worksheet_owasp_sanitizes_source_and_uid_and_aligns_reimp
         assert rr.status == "completed"
         lc = s.execute(text("SELECT source_dataset_l, unique_id_l, source_dataset_r, unique_id_r FROM labels_current WHERE round_id = 'rr_cwe'")).fetchone()
         assert lc == ("-ext", "+99", "-ext", "=CMD|1") or lc == ("-ext", "=CMD|1", "-ext", "+99")
+
+
+def test_sample_holdout_bands_separates_count_and_uses_pair_id_hash(tmp_path: Path) -> None:
+    """Verify holdout 4-band sampler separates COUNT(*) from ORDER BY LIMIT and groups/anti-joins on 64-bit UBIGINT pair_id."""
+    b_pq, s_pq, total_blocked = _write_synthetic_holdout_parquets(tmp_path)
+    raw_con = duckdb.connect(":memory:")
+    executed_sql: list[str] = []
+
+    class _SpyCon:
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            executed_sql.append(sql)
+            return raw_con.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(raw_con, name)
+
+    try:
+        spy: Any = _SpyCon()
+        res = sample_holdout_bands(spy, [b_pq], [s_pq], n_per_band=50, seed=42)
+        assert res["N_h"] == [600, 400, 80, 300]
+        assert sum(res["N_h"]) == total_blocked
+        assert res["n_sampled"] == [50, 50, 50, 50]
+
+        assert all("COUNT(*) OVER ()" not in q for q in executed_sql)
+        assert any("GROUP BY pair_id" in q and "::UBIGINT AS pair_id" in q for q in executed_sql)
+        assert any("ANTI JOIN" in q and "b.pair_id = s.pair_id" in q and "GROUP BY b.pair_id" in q for q in executed_sql)
+        assert all("GROUP BY canon_src_l, uid_l, canon_src_r, uid_r" not in q for q in executed_sql)
+        assert all("GROUP BY b.canon_src_l, b.uid_l, b.canon_src_r, b.uid_r" not in q for q in executed_sql)
+
+        # Fallback without blocked_src also groups on pair_id and returns exact counts
+        executed_sql.clear()
+        res_no_blk = sample_holdout_bands(spy, None, [s_pq], n_per_band=25, seed=42)
+        assert res_no_blk["N_h"] == [50, 400, 80, 300]
+        assert res_no_blk["n_sampled"] == [25, 25, 25, 25]
+        assert all("COUNT(*) OVER ()" not in q for q in executed_sql)
+        assert all("GROUP BY canon_src_l, uid_l, canon_src_r, uid_r" not in q for q in executed_sql)
+    finally:
+        raw_con.close()
+
+
+def test_review_source_meta_validation_empty_generators_and_batch_strata(tmp_path: Path) -> None:
+    """Verify review.py source path variants, validation guards, empty generators, pair dedup, strata mixes, and candidate materialization."""
+    con = duckdb.connect(":memory:")
+    try:
+        b_pq, s_pq, _ = _write_synthetic_holdout_parquets(tmp_path)
+        s_dir = tmp_path / "s_dir"
+        s_dir.mkdir()
+        pq.write_table(pq.read_table(s_pq), s_dir / "part.parquet")
+        empty_dir = tmp_path / "empty_dir"
+        empty_dir.mkdir()
+
+        res_single = sample_holdout_bands(con, b_pq, s_dir, n_per_band=5, seed=7, seen_pairs=[("bad_len",), ("src_a", "3000", "src_b", "4000"), ("src_b", "4000", "src_a", "3000")])
+        assert res_single["N_h"][0] == 599
+
+        for b_arg, s_arg, cuts, n_b, err_pat in (
+            ([tmp_path / "missing.parquet"], [s_pq], (-4.0, 0.0, 4.0), 5, "No valid Parquet"),
+            ([b_pq], empty_dir, (-4.0, 0.0, 4.0), 5, "No Parquet files"),
+            ([b_pq], None, (-4.0, 0.0, 4.0), 5, "scored_files or scored_pairs"),
+            ([b_pq], [s_pq], (-4.0, 0.0), 5, "Expected exactly 3 cutpoints"),
+            ([b_pq], [s_pq], (-4.0, float("nan"), 4.0), 5, "finite floats"),
+            ([b_pq], [s_pq], (-4.0, 0.0, float("inf")), 5, "finite floats"),
+            ([b_pq], [s_pq], (0.0, 0.0, 4.0), 5, "strictly ascending"),
+            ([b_pq], [s_pq], (-4.0, 2.0, 2.0), 5, "strictly ascending"),
+            ([b_pq], [s_pq], (-4.0, 0.0, 4.0), 0, "must be positive"),
+        ):
+            with pytest.raises(ValueError, match=err_pat):
+                sample_holdout_bands(con, b_arg, s_arg, cutpoints=cuts, n_per_band=n_b)
+
+        assert canonical_holdout_pair_key("", "2", "", "1") == ("default", "1", "default", "2", "default:::1:::default:::2")
+
+        assert sample_review_batch_cte(con, s_pq, batch_size=0) == []
+        empty_gen: tuple[str, ...] = ()
+        strat_only = sample_review_batch_cte(con, s_pq, batch_size=4, mix_uncertain=0.0, mix_random=1.0, mix_suspicious=0.0, seen_uids=iter(empty_gen), seen_pairs=iter(empty_gen))
+        assert len(strat_only) == 4
+        assert all(r["stratum"] == "stratified" for r in strat_only)
+
+        unc_only = sample_review_batch_cte(con, s_pq, batch_size=4, mix_uncertain=1.0, mix_random=0.0, mix_suspicious=0.0, dedup_pairs=True)
+        assert len(unc_only) == 4
+        assert all(r["stratum"] == "uncertain" for r in unc_only)
+
+        zero_mix = sample_review_batch_cte(con, s_pq, batch_size=3, mix_uncertain=0.0, mix_random=0.0, mix_suspicious=0.0)
+        assert len(zero_mix) == 3
+
+        empty_cands = materialize_round_candidates(con, s_pq, [], tmp_path / "empty_cands.parquet")
+        assert pq.read_table(empty_cands).num_rows == 0
+        empty_ho = materialize_holdout_candidates(con, [], tmp_path / "empty_ho.parquet")
+        assert pq.read_table(empty_ho).num_rows == 0
+
+        custom_ho = materialize_holdout_candidates(con, [{"canon_src_l": "src_a", "uid_l": "1", "canon_src_r": "src_b", "uid_r": "2", "match_weight": 1.5, "match_probability": 0.7}], tmp_path / "custom_ho.parquet", preferred_uid="cust_id")
+        custom_tbl = pq.read_table(custom_ho)
+        assert {"cust_id_l", "cust_id_r", "unique_id_l", "unique_id_r"}.issubset(set(custom_tbl.column_names))
+
+        con.execute("CREATE TABLE scored_edge (src_l VARCHAR, join_key_l VARCHAR, src_r VARCHAR, join_key_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)")
+        con.execute("INSERT INTO scored_edge VALUES ('', 'plain1', NULL, 'plain2', -8.0, NULL), ('s1', 's1-__-10', 's2', 's2-__-20', 2.0, NULL)")
+        ho_empty_blk = sample_holdout_bands(con, [], "scored_edge", n_per_band=5, seed=11, default_source="fallback_src")
+        assert ho_empty_blk["N_h"] == [1, 0, 1, 0]
+        assert ho_empty_blk["pairs"][0]["canon_src_l"] == "fallback_src"
+
+        c_neg_inf = pq.read_table(materialize_round_candidates(con, "scored_edge", ["plain1", "s1-__-10"], tmp_path / "c_ninf.parquet", min_weight=float("-inf"), top_k=1))
+        assert c_neg_inf.num_rows == 2
+        c_pos_inf = pq.read_table(materialize_round_candidates(con, "scored_edge", ["plain1"], tmp_path / "c_pinf.parquet", min_weight=float("inf")))
+        assert c_pos_inf.num_rows == 0
+        c_nan = pq.read_table(materialize_round_candidates(con, "scored_edge", ["plain1"], tmp_path / "c_nan.parquet", min_weight=float("nan")))
+        assert c_nan.num_rows == 0
+
+        neg_mix = sample_review_batch_cte(con, s_pq, batch_size=5, mix_uncertain=0.5, mix_random=-0.5, mix_suspicious=0.5)
+        assert len(neg_mix) == 5
+    finally:
+        con.close()
+
+
+def test_h1_zero_hit_band0_guards_var_zero_and_folds_clopper_pearson_lower_bound() -> None:
+    """Verify H1: var_f1 <= 0 on incomplete strata returns None (not 0.0) and folds 95% Clopper-Pearson zero-hit FN bound into ci_95.lower."""
+    b0_tn = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True} for _ in range(250)]
+    b3_tp = [{"band_id": 3, "clerical_match_score": 1.0, "match_weight": 6.0, "found_by_blocking_rules": True} for _ in range(40)]
+    b3_fp = [{"band_id": 3, "clerical_match_score": 0.0, "match_weight": 5.0, "found_by_blocking_rules": True} for _ in range(10)]
+    rows_exhausted = b0_tn + b3_tp + b3_fp
+
+    # Exhausted Band 3 (FPC=0) + 0/250 hits in Band 0 (N0=100250): var_f1 == 0 with incomplete sampling -> f1_ci95 is None, ci_95 carries CP bound
+    sym, bounds = compute_ht_f1_ci95_bounds(rows_exhausted, [100_250.0, 0.0, 0.0, 50.0], 0.0)
+    assert sym is None
+    assert compute_ht_f1_ci95(rows_exhausted, [100_250.0, 0.0, 0.0, 50.0], 0.0) is None
+    assert bounds is not None
+    e_zero = 100_000.0 * (1.0 - math.pow(0.05, 1.0 / 250.0))
+    exp_lo = round(80.0 / (90.0 + e_zero), 4)
+    exp_hi = round(80.0 / 90.0, 4)
+    assert bounds[0] == pytest.approx(exp_lo, abs=1e-4)
+    assert bounds[1] == pytest.approx(exp_hi, abs=1e-4)
+
+    # Incomplete Band 3 (positive Wald var) + huge Band 0 zero-hit tail > Wald hw -> f1_ci95 nulled, ci_95 keeps asymmetric [cp_lower, f1 + wald_hw]
+    sym_rare, bounds_rare = compute_ht_f1_ci95_bounds(rows_exhausted, [100_250.0, 0.0, 0.0, 500.0], 0.0)
+    assert sym_rare is None
+    assert bounds_rare is not None
+    assert bounds_rare[0] < 0.8889 - 0.1
+    assert bounds_rare[1] > 0.8889
+
+    # Small Band 0 unsampled tail <= Wald hw -> preserves symmetric f1_ci95
+    sym_small, bounds_small = compute_ht_f1_ci95_bounds(rows_exhausted, [260.0, 0.0, 0.0, 500.0], 0.0)
+    assert sym_small is not None
+    assert sym_small > 0.0
+    assert bounds_small is not None
+    assert bounds_small[2] == pytest.approx(sym_small, abs=1e-4)
+
+
+def test_h3_dedupe_only_uids_with_splink_delimiter_do_not_break_band0_anti_join() -> None:
+    """Verify H3: dedupe_only UIDs containing '-__-' stay intact in Band-0 ANTI JOIN without double-counting."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE b_delim (match_key VARCHAR, join_key_l VARCHAR, join_key_r VARCHAR); "
+            "INSERT INTO b_delim VALUES "
+            "('0', 'dept-__-101', 'dept-__-102'), "
+            "('0', 'dept-__-201', 'dept-__-202'), "
+            "('0', 'dept-__-301', 'dept-__-302'); "
+            "CREATE TABLE s_delim (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO s_delim VALUES ('dept-__-101', 'dept-__-102', 5.0), ('dept-__-201', 'dept-__-202', -1.5);"
+        )
+        res = sample_holdout_bands(con, "b_delim", "s_delim", cutpoints=(-4.0, 0.0, 4.0), n_per_band=10, seed=42, default_source="people")
+        assert res["N_h"] == [1, 1, 0, 1]
+        assert sum(res["N_h"]) == 3
+        uids_seen = {(p["canon_src_l"], p["uid_l"], p["canon_src_r"], p["uid_r"]) for p in res["pairs"]}
+        assert uids_seen == {("people", "dept-__-101", "people", "dept-__-102"), ("people", "dept-__-201", "people", "dept-__-202"), ("people", "dept-__-301", "people", "dept-__-302")}
+
+        # Single-source scored table carrying source_dataset_l/r matching default_source must still not split '-__-' UIDs
+        con.execute(
+            "CREATE TABLE s_delim_src (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO s_delim_src VALUES ('people', 'dept-__-101', 'people', 'dept-__-102', 5.0), ('people', 'dept-__-201', 'people', 'dept-__-202', -1.5);"
+        )
+        res_src = sample_holdout_bands(con, "b_delim", "s_delim_src", cutpoints=(-4.0, 0.0, 4.0), n_per_band=10, seed=42, default_source="people")
+        assert res_src["N_h"] == [1, 1, 0, 1]
+        assert sum(res_src["N_h"]) == 3
+        assert {(p["canon_src_l"], p["uid_l"], p["canon_src_r"], p["uid_r"]) for p in res_src["pairs"]} == uids_seen
+    finally:
+        con.close()
+
+
+@pytest.mark.asyncio
+async def test_h2_x3_holdout_sample_rejects_reuse_on_source_row_count_drift_and_h4_guards(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify H2/X3 holdout-sample resamples when source_row_counts drift, and H4 blocks all-Unsure cursor completion & partial NULL-truth auto-label."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_h4 (unique_id VARCHAR, fn VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_h4 VALUES ('1','Alice','c1'),('2','Alice','c1'),('3','Bob',NULL),('4','Bob','c2');"
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('1','2',4.0,0.94),('3','4',1.0,0.66);"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "h4", "truth_col": "cluster"}], "link_mode": "dedupe_only", "comparisons": [_exact("fn")], "seed": 42})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="aaaa1111bbbb2222", applied=True, settings_json={"link_type": "dedupe_only", "comparisons": [_exact("fn")]}))
+        s.add(LabelSet(id="ls_stale_rc", name="StaleRC", kind="holdout"))
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_stale_rc",
+                label_set_id="ls_stale_rc",
+                model_in_version="v1",
+                status="completed",
+                record_ids_json=["h4:::1:::h4:::2"],
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "n_per_band": 2, "seed": 42, "blocking_hash": "aaaa1111bbbb2222", "source_row_counts": {"h4": 999}},
+            )
+        )
+        s.commit()
+
+    # X3: row count in DB is 4 != 999 -> must NOT reuse rr_stale_rc
+    r_ho = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 2, "seed": 42})
+    assert r_ho.status_code == 200
+    assert r_ho.json()["round_id"] != "rr_stale_rc"
+    rid = str(r_ho.json()["round_id"])
+    lsid = str(r_ho.json()["label_set_id"])
+
+    # H4: auto-label on holdout with NULL truth pair (3, 4) skips NULL truth and must NOT mark round completed
+    r_al = await client.post(f"/api/v1/review/rounds/{rid}/auto-label")
+    assert r_al.status_code == 200
+    assert r_al.json()["status"] == "in_progress"
+    assert r_al.json()["finished_at"] is None
+    assert r_al.json()["labeled_count"] == 1
+
+    # H4: completing with only 1 of 2 pairs annotated still returns 409 HOLDOUT_INCOMPLETE
+    r_inc = await client.put(f"/api/v1/review/rounds/{rid}/cursor", json={"current_index": 2, "status": "completed"})
+    assert r_inc.status_code == 409
+    assert r_inc.json()["code"] == "HOLDOUT_INCOMPLETE"
+
+    # H4: marking all pairs Unsure (0 decided) also returns 409 HOLDOUT_INCOMPLETE
+    for ul, ur in (("1", "2"), ("3", "4")):
+        r_u = await client.post("/api/v1/review/labels", json={"label_set_id": lsid, "round_id": rid, "uid_l": ul, "src_l": "h4", "uid_r": ur, "src_r": "h4", "clerical_match_score": None, "queue_source": "holdout"})
+        assert r_u.status_code == 200
+    r_all_u = await client.put(f"/api/v1/review/rounds/{rid}/cursor", json={"current_index": 2, "status": "completed"})
+    assert r_all_u.status_code == 409
+    assert r_all_u.json()["code"] == "HOLDOUT_INCOMPLETE"
+
+    # Deciding pair (1,2) while leaving (3,4) Unsure -> 2/2 annotated, 1 decided -> completes & reports response_rate=0.5, n_unsure=1
+    r_dec = await client.post("/api/v1/review/labels", json={"label_set_id": lsid, "round_id": rid, "uid_l": "1", "src_l": "h4", "uid_r": "2", "src_r": "h4", "clerical_match_score": 1.0, "queue_source": "holdout"})
+    assert r_dec.status_code == 200
+    r_ok = await client.put(f"/api/v1/review/rounds/{rid}/cursor", json={"current_index": 2, "status": "completed"})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["status"] == "completed"
+
+    r_kpi = await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout"})
+    assert r_kpi.status_code == 200
+    assert r_kpi.json()["response_rate"] == pytest.approx(0.5)
+    assert r_kpi.json()["n_unsure"] == 1
+
+
+def _textbook_woodruff_var(pops: dict[int, float], sample_units: dict[int, list[tuple[int, int]]], g_tp: float, g_err: float) -> float:
+    total = 0.0
+    for b, units in sample_units.items():
+        n_h, n_pop = len(units), pops[b]
+        if n_pop > n_h:
+            zs = [g_tp * a + g_err * m for a, m in units]
+            mean_z = sum(zs) / n_h
+            s2_z = sum((z - mean_z) ** 2 for z in zs) / (n_h - 1)
+            total += (n_pop * n_pop) * (1.0 - n_h / n_pop) * (s2_z / n_h)
+    return total
+
+
+def test_holdout_ht_linearized_variance_exact_enumeration() -> None:
+    """Phase 2 Oracle: Exact enumeration over all prod_h C(N_h, n_h) = 900 stratified samples checks ht_linearized_f1_variance to 1e-12."""
+    # Each unit is (a_i=is_TP, m_i=is_err) with a_i*m_i == 0
+    strata: dict[int, list[tuple[int, int]]] = {
+        0: [(0, 0), (0, 0), (0, 0), (0, 0), (0, 1), (0, 1)],  # N0=6, n0=2 -> 15
+        1: [(1, 0), (1, 0), (0, 1), (0, 1), (0, 0)],  # N1=5, n1=2 -> 10
+        2: [(1, 0), (1, 0), (1, 0), (0, 1)],  # N2=4, n2=2 -> 6
+    }
+    n_sizes = {0: 2, 1: 2, 2: 2}
+    pops = {b: float(len(u)) for b, u in strata.items()}
+    true_a = float(sum(a for u in strata.values() for a, _ in u))
+    true_m = float(sum(m for u in strata.values() for _, m in u))
+    true_d = 2.0 * true_a + true_m
+    g_tp_true, g_err_true = (2.0 * true_m) / (true_d * true_d), (-2.0 * true_a) / (true_d * true_d)
+
+    all_combos = list(itertools.product(*(itertools.combinations(strata[b], n_sizes[b]) for b in (0, 1, 2))))
+    assert len(all_combos) == 900
+    tp_hats: list[float] = []
+    err_hats: list[float] = []
+    z_hats: list[float] = []
+    v_hats_true_g: list[float] = []
+
+    for s0, s1, s2 in all_combos:
+        s_map = {0: list(s0), 1: list(s1), 2: list(s2)}
+        counts = {b: [len(u), sum(a for a, _ in u), sum(m for _, m in u)] for b, u in s_map.items()}
+        tp_hat = sum((pops[b] / c[0]) * c[1] for b, c in counts.items())
+        err_hat = sum((pops[b] / c[0]) * c[2] for b, c in counts.items())
+        tp_hats.append(tp_hat)
+        err_hats.append(err_hat)
+        z_hats.append(g_tp_true * tp_hat + g_err_true * err_hat)
+        v_hats_true_g.append(ht_linearized_f1_variance(pops, counts, true_a, true_m, true_d))
+
+        denom = 2.0 * tp_hat + err_hat
+        if denom > 0.0:
+            g_tp_s, g_err_s = (2.0 * err_hat) / (denom * denom), (-2.0 * tp_hat) / (denom * denom)
+            actual_v = ht_linearized_f1_variance(pops, counts, tp_hat, err_hat, denom)
+            ref_v = _textbook_woodruff_var(pops, s_map, g_tp_s, g_err_s)
+            assert math.isclose(actual_v, ref_v, rel_tol=1e-12, abs_tol=1e-12)
+
+    assert math.isclose(sum(tp_hats) / len(tp_hats), true_a, rel_tol=1e-12, abs_tol=1e-12)
+    assert math.isclose(sum(err_hats) / len(err_hats), true_m, rel_tol=1e-12, abs_tol=1e-12)
+    mean_z = sum(z_hats) / len(z_hats)
+    exact_var_z = sum((z - mean_z) ** 2 for z in z_hats) / len(z_hats)
+    mean_v_hat = sum(v_hats_true_g) / len(v_hats_true_g)
+    assert math.isclose(mean_v_hat, exact_var_z, rel_tol=1e-12, abs_tol=1e-12)
+
+
+def _prod_ht_totals(con: duckdb.DuckDBPyConnection, rows: list[dict[str, Any]], pops: list[float], threshold_w: float) -> tuple[float, float]:
+    tbl = pa.table(
+        {
+            "clerical_match_score": pa.array([float(r["clerical_match_score"]) for r in rows], type=pa.float64()),
+            "found_by_blocking_rules": pa.array([bool(r["found_by_blocking_rules"]) for r in rows], type=pa.bool_()),
+            "match_weight": pa.array([float(r["match_weight"]) for r in rows], type=pa.float64()),
+            "band_id": pa.array([int(r["band_id"]) for r in rows], type=pa.int32()),
+        }
+    )
+    con.register("_mc_ht_in", tbl)
+    try:
+        recs = compute_horvitz_thompson_truth_space_from_scored(con, "SELECT clerical_match_score, found_by_blocking_rules, match_weight, band_id FROM _mc_ht_in", pops)
+    finally:
+        con.unregister("_mc_ht_in")
+    op = next((r for r in recs if float(r["truth_threshold"]) >= threshold_w), None)
+    if op is None:
+        return 0.0, float(recs[-1]["p"]) if recs else 0.0
+    return float(op["tp"]), float(op["fp"]) + float(op["fn"])
+
+
+def _mc_dense_and_cross_model_check(n_seeds: int) -> None:
+    # 4-band finite population: v1 scores define strata; v2 shifts weights across cutpoints
+    spec = [(0, 800, 100, 24, -6.0, -2.0), (1, 400, 80, 40, -2.0, 1.5), (2, 300, 80, 210, 1.5, -1.0), (3, 300, 80, 285, 6.0, 5.0)]
+    pops = [float(s[1]) for s in spec]
+    pop_by_band: dict[int, list[tuple[float, float, float]]] = {}
+    for b, n_pop, _, n_pos, w1, w2 in spec:
+        pop_by_band[b] = [(1.0 if i < n_pos else 0.0, w1, w2) for i in range(n_pop)]
+    true_tp1 = sum(1 for units in pop_by_band.values() for y, w1, _ in units if y >= 0.5 and w1 >= 0.0)
+    true_err1 = sum(1 for units in pop_by_band.values() for y, w1, _ in units if (y >= 0.5) != (w1 >= 0.0))
+    true_f1 = (2.0 * true_tp1) / (2.0 * true_tp1 + true_err1)
+    true_tp2 = sum(1 for units in pop_by_band.values() for y, _, w2 in units if y >= 0.5 and w2 >= 0.0)
+    true_err2 = sum(1 for units in pop_by_band.values() for y, _, w2 in units if (y >= 0.5) != (w2 >= 0.0))
+
+    tp1_est, err1_est, tp2_est, err2_est = list[float](), list[float](), list[float](), list[float]()
+    covered = 0
+    con = duckdb.connect(":memory:")
+    try:
+        for sd in range(1, n_seeds + 1):
+            rng = random.Random(sd)
+            rows_v1: list[dict[str, Any]] = []
+            rows_v2: list[dict[str, Any]] = []
+            for b, _, n_s, _, _, _ in spec:
+                for y, w1, w2 in rng.sample(pop_by_band[b], n_s):
+                    rows_v1.append({"band_id": b, "clerical_match_score": y, "match_weight": w1, "found_by_blocking_rules": True})
+                    rows_v2.append({"band_id": b, "clerical_match_score": y, "match_weight": w2, "found_by_blocking_rules": True})
+            t1, e1 = _prod_ht_totals(con, rows_v1, pops, 0.0)
+            t2, e2 = _prod_ht_totals(con, rows_v2, pops, 0.0)
+            tp1_est.append(t1)
+            err1_est.append(e1)
+            tp2_est.append(t2)
+            err2_est.append(e2)
+            _, bnd = compute_ht_f1_ci95_bounds(rows_v1, pops, 0.0)
+            if bnd is not None and bnd[0] <= true_f1 <= bnd[1]:
+                covered += 1
+    finally:
+        con.close()
+
+    for est, truth in ((tp1_est, float(true_tp1)), (err1_est, float(true_err1)), (tp2_est, float(true_tp2)), (err2_est, float(true_err2))):
+        mean_v = sum(est) / n_seeds
+        se = math.sqrt(sum((x - mean_v) ** 2 for x in est) / (n_seeds - 1) / n_seeds)
+        assert abs(mean_v - truth) <= 3.0 * se
+    assert covered / n_seeds >= 0.89
+
+
+def _mc_rare_event_and_hash_inclusion_check(n_seeds: int) -> None:
+    # Rare-event Band-0 regime: N0=5000 with 5 hidden FNs (n0=100 -> ~90% zero-hit draws); Band 3 exhausted (45 TP, 5 FP)
+    b0_pop = [(1.0 if i < 5 else 0.0, -6.0) for i in range(5000)]
+    b3_pop = [(1.0 if i < 45 else 0.0, 6.0) for i in range(50)]
+    true_f1_rare = 90.0 / 100.0
+    rare_covered = 0
+    zero_hit_draws = 0
+    for sd in range(1, n_seeds + 1):
+        rng = random.Random(1000 + sd)
+        sample_b0 = rng.sample(b0_pop, 100)
+        if all(y == 0.0 for y, _ in sample_b0):
+            zero_hit_draws += 1
+        rows = [{"band_id": 0, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for y, w in sample_b0] + [
+            {"band_id": 3, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for y, w in b3_pop
+        ]
+        sym, bnd = compute_ht_f1_ci95_bounds(rows, [5000.0, 0.0, 0.0, 50.0], 0.0)
+        assert bnd is not None
+        if all(y == 0.0 for y, _ in sample_b0):
+            assert sym is None
+        if bnd[0] <= true_f1_rare <= bnd[1]:
+            rare_covered += 1
+    assert zero_hit_draws > n_seeds * 0.75
+    assert rare_covered / n_seeds >= 0.90
+
+    # Empirical hash inclusion rates via DuckDB sample_holdout_bands
+    con = duckdb.connect(":memory:")
+    try:
+        b_rows = [(str(i), str(i + 100)) for i in range(1, 51)]
+        s_rows = [(str(i), str(i + 100), -2.0 if i <= 20 else (2.0 if i <= 35 else 6.0)) for i in range(1, 36)]
+        con.register("mc_blk", pa.table({"join_key_l": [r[0] for r in b_rows], "join_key_r": [r[1] for r in b_rows]}))
+        con.register("mc_scr", pa.table({"unique_id_l": [r[0] for r in s_rows], "unique_id_r": [r[1] for r in s_rows], "match_weight": [r[2] for r in s_rows]}))
+        hits: dict[str, int] = {}
+        band_of: dict[str, int] = {}
+        nh_ref = [15, 20, 15, 0]
+        for sd in range(1, n_seeds + 1):
+            res = sample_holdout_bands(con, "mc_blk", "mc_scr", cutpoints=(-4.0, 0.0, 4.0), n_per_band=5, seed=sd)
+            nh_ref = list(res["N_h"])
+            for pid, b in res["pair_band"].items():
+                hits[pid] = hits.get(pid, 0) + 1
+                band_of[pid] = int(b)
+        assert len(hits) == 50
+        for pid, cnt in hits.items():
+            p_exp = 5.0 / nh_ref[band_of[pid]]
+            se = math.sqrt(p_exp * (1.0 - p_exp) / n_seeds)
+            assert abs((cnt / n_seeds) - p_exp) <= 4.0 * se
+    finally:
+        con.close()
+
+
+def test_holdout_ht_monte_carlo_coverage_inclusion_and_cross_model_invariance() -> None:
+    """Phase 2 Oracle: R=200-seed Monte Carlo verifies HT unbiasedness, dense + rare-event coverage, hash inclusion rates, and v1->v2 fixed-stratum invariance."""
+    _mc_dense_and_cross_model_check(200)
+    _mc_rare_event_and_hash_inclusion_check(200)
+
+
+def _textbook_ratio_woodruff_var(pops: dict[int, float], sample_units: dict[int, list[tuple[int, int, int]]], ratio_hat: float, denom: float, *, kind: str) -> float:
+    total = 0.0
+    for b, units in sample_units.items():
+        n_h, n_pop = len(units), pops[b]
+        if n_pop > n_h:
+            zs = [((tp - ratio_hat * (tp + fp)) / denom) if kind == "precision" else ((tp - ratio_hat * (tp + fn)) / denom) for tp, fp, fn in units]
+            mean_z = sum(zs) / n_h
+            s2_z = sum((z - mean_z) ** 2 for z in zs) / (n_h - 1)
+            total += (n_pop * n_pop) * (1.0 - n_h / n_pop) * (s2_z / n_h)
+    return total
+
+
+def _check_pr_sample_exact_var(pops: dict[int, float], s_map: dict[int, list[tuple[int, int, int]]], counts: dict[int, list[int]]) -> None:
+    tp_hat = sum((pops[b] / c[0]) * c[1] for b, c in counts.items())
+    fp_hat = sum((pops[b] / c[0]) * c[2] for b, c in counts.items())
+    fn_hat = sum((pops[b] / c[0]) * c[3] for b, c in counts.items())
+    if (d_p := tp_hat + fp_hat) > 0.0:
+        act_p = ht_linearized_precision_variance(pops, counts, tp_hat, fp_hat)
+        ref_p = _textbook_ratio_woodruff_var(pops, s_map, tp_hat / d_p, d_p, kind="precision")
+        assert math.isclose(act_p, ref_p, rel_tol=1e-12, abs_tol=1e-12)
+    if (d_r := tp_hat + fn_hat) > 0.0:
+        act_r = ht_linearized_recall_variance(pops, counts, tp_hat, fn_hat)
+        ref_r = _textbook_ratio_woodruff_var(pops, s_map, tp_hat / d_r, d_r, kind="recall")
+        assert math.isclose(act_r, ref_r, rel_tol=1e-12, abs_tol=1e-12)
+
+
+def test_holdout_ht_precision_recall_variance_exact_enumeration() -> None:
+    """Exact enumeration over all prod_h C(N_h, n_h) = 900 stratified samples checks Precision & Recall Woodruff variances to 1e-12."""
+    # Each unit is (tp, fp, fn) with mutually exclusive 0/1 flags
+    strata: dict[int, list[tuple[int, int, int]]] = {
+        0: [(0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 1), (0, 0, 1), (0, 1, 0)],  # N0=6, n0=2 -> 15
+        1: [(1, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (0, 0, 0)],  # N1=5, n1=2 -> 10
+        2: [(1, 0, 0), (1, 0, 0), (1, 0, 0), (0, 1, 0)],  # N2=4, n2=2 -> 6
+    }
+    pops = {b: float(len(u)) for b, u in strata.items()}
+    true_tp = float(sum(u[0] for units in strata.values() for u in units))
+    true_fp = float(sum(u[1] for units in strata.values() for u in units))
+    true_fn = float(sum(u[2] for units in strata.values() for u in units))
+    true_dp, true_dr = true_tp + true_fp, true_tp + true_fn
+    true_p, true_r = true_tp / true_dp, true_tp / true_dr
+
+    all_combos = list(itertools.product(*(itertools.combinations(strata[b], 2) for b in (0, 1, 2))))
+    assert len(all_combos) == 900
+    zp_hats, zr_hats, vp_true, vr_true = list[float](), list[float](), list[float](), list[float]()
+    for s0, s1, s2 in all_combos:
+        s_map = {0: list(s0), 1: list(s1), 2: list(s2)}
+        counts = {b: [len(u), sum(x[0] for x in u), sum(x[1] for x in u), sum(x[2] for x in u)] for b, u in s_map.items()}
+        tp_hat = sum((pops[b] / c[0]) * c[1] for b, c in counts.items())
+        fp_hat = sum((pops[b] / c[0]) * c[2] for b, c in counts.items())
+        fn_hat = sum((pops[b] / c[0]) * c[3] for b, c in counts.items())
+        zp_hats.append((tp_hat - true_p * (tp_hat + fp_hat)) / true_dp)
+        zr_hats.append((tp_hat - true_r * (tp_hat + fn_hat)) / true_dr)
+        vp_true.append(ht_linearized_precision_variance(pops, counts, true_tp, true_fp))
+        vr_true.append(ht_linearized_recall_variance(pops, counts, true_tp, true_fn))
+        _check_pr_sample_exact_var(pops, s_map, counts)
+
+    for z_vals, v_vals in ((zp_hats, vp_true), (zr_hats, vr_true)):
+        mean_z = sum(z_vals) / len(z_vals)
+        exact_var_z = sum((z - mean_z) ** 2 for z in z_vals) / len(z_vals)
+        assert math.isclose(sum(v_vals) / len(v_vals), exact_var_z, rel_tol=1e-12, abs_tol=1e-12)
+
+    assert ht_linearized_precision_variance(pops, {0: [2, 0, 0, 0]}, 0.0, 0.0) == 0.0
+    assert ht_linearized_recall_variance(pops, {0: [2, 0, 0, 0]}, 0.0, 0.0) == 0.0
+    census_rows = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 3.0, "found_by_blocking_rules": True}, {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 3.0, "found_by_blocking_rules": True}]
+    p_c, r_c = compute_ht_precision_recall_ci95(census_rows, [2.0], 0.0)
+    assert p_c == (0.5, 0.5, 0.0)
+    assert r_c == (1.0, 1.0, 0.0)
+
+
+def _mc_pr_dense_coverage(n_seeds: int) -> tuple[float, float]:
+    spec = [(0, 800, 100, 24, -6.0), (1, 400, 80, 40, -2.0), (2, 300, 80, 210, 1.5), (3, 300, 80, 285, 6.0)]
+    pops = [float(s[1]) for s in spec]
+    pop_by_band = {b: [(1.0 if i < n_pos else 0.0, w) for i in range(n_pop)] for b, n_pop, _, n_pos, w in spec}
+    true_tp = sum(1 for units in pop_by_band.values() for y, w in units if y >= 0.5 and w >= 0.0)
+    true_fp = sum(1 for units in pop_by_band.values() for y, w in units if y < 0.5 and w >= 0.0)
+    true_fn = sum(1 for units in pop_by_band.values() for y, w in units if y >= 0.5 and w < 0.0)
+    true_p, true_r = true_tp / (true_tp + true_fp), true_tp / (true_tp + true_fn)
+
+    p_cov, r_cov = 0, 0
+    for sd in range(1, n_seeds + 1):
+        rng = random.Random(2000 + sd)
+        rows = [{"band_id": b, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for b, _, n_s, _, _ in spec for y, w in rng.sample(pop_by_band[b], n_s)]
+        p_ci, r_ci = compute_ht_precision_recall_ci95(rows, pops, 0.0)
+        if p_ci is not None and p_ci[0] <= true_p <= p_ci[1]:
+            p_cov += 1
+        if r_ci is not None and r_ci[0] <= true_r <= r_ci[1]:
+            r_cov += 1
+    return p_cov / n_seeds, r_cov / n_seeds
+
+
+def _mc_pr_rare_band0_coverage(n_seeds: int) -> tuple[float, float]:
+    b0_pop = [(1.0 if i < 5 else 0.0, -6.0) for i in range(5000)]
+    b3_pop = [(1.0 if i < 320 else 0.0, 6.0) for i in range(400)]
+    true_p, true_r = 320.0 / 400.0, 320.0 / 325.0
+    p_cov, r_cov, zero_hits = 0, 0, 0
+    for sd in range(1, n_seeds + 1):
+        rng = random.Random(3000 + sd)
+        s0 = rng.sample(b0_pop, 100)
+        s3 = rng.sample(b3_pop, 100)
+        rows = [{"band_id": 0, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for y, w in s0] + [{"band_id": 3, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for y, w in s3]
+        p_ci, r_ci = compute_ht_precision_recall_ci95(rows, [5000.0, 0.0, 0.0, 400.0], 0.0)
+        p_ci_no_b0, _ = compute_ht_precision_recall_ci95(rows, [100.0, 0.0, 0.0, 400.0], 0.0)
+        # Band-0 zero-hit Clopper-Pearson accounts for hidden FNs and must NOT widen Precision
+        assert p_ci == p_ci_no_b0
+        if all(y == 0.0 for y, _ in s0):
+            zero_hits += 1
+            assert r_ci is not None
+            assert r_ci[0] < 1.0
+        if p_ci is not None and p_ci[0] <= true_p <= p_ci[1]:
+            p_cov += 1
+        if r_ci is not None and r_ci[0] <= true_r <= r_ci[1]:
+            r_cov += 1
+    assert zero_hits > n_seeds * 0.75
+    return p_cov / n_seeds, r_cov / n_seeds
+
+
+def test_holdout_ht_precision_recall_mc_coverage_dense_and_rare_band0() -> None:
+    """200-seed Monte Carlo verifies Precision & Recall 95% CI coverage in dense and rare-event Band-0 regimes without widening Precision."""
+    p_dense, r_dense = _mc_pr_dense_coverage(200)
+    assert p_dense >= 0.89
+    assert r_dense >= 0.89
+    p_rare, r_rare = _mc_pr_rare_band0_coverage(200)
+    assert p_rare >= 0.89
+    assert r_rare >= 0.90
+
+
+def test_recall_band0_clopper_pearson_with_fp_and_all_fp_strata() -> None:
+    """Verify Recall Band-0 Clopper-Pearson triggers for [100, 0, 1, 0] (99 TN + 1 FP) and skips all-FP [100, 0, 100, 0] (0 TN)."""
+    b3_rows = [{"band_id": 3, "clerical_match_score": 1.0, "match_weight": 6.0, "found_by_blocking_rules": True}] * 80 + [{"band_id": 3, "clerical_match_score": 0.0, "match_weight": 6.0, "found_by_blocking_rules": True}] * 20
+    # [100, 0, 1, 0]: 99 TNs + 1 FP + 0 TP + 0 FN in incomplete Band 0 -> triggers hidden-FN CP lower bound on Recall
+    b0_tn_fp = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True}] * 99 + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 1.0, "found_by_blocking_rules": True}]
+    p_ci, r_ci = compute_ht_precision_recall_ci95(b0_tn_fp + b3_rows, [5000.0, 0.0, 0.0, 400.0], 0.0)
+    assert p_ci is not None
+    assert r_ci is not None
+    e_zero = (5000.0 - 100.0) * (-math.expm1(math.log(0.05) / 100.0))
+    exp_lo = round(320.0 / (320.0 + e_zero), 4)
+    assert r_ci[0] == pytest.approx(exp_lo, abs=1e-4)
+    assert r_ci[1] == pytest.approx(1.0, abs=1e-4)
+
+    # [100, 0, 100, 0]: 0 TNs, all 100 sampled pairs are FP -> no TN pool for hidden FNs, must NOT trigger CP
+    b0_all_fp = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 1.0, "found_by_blocking_rules": True}] * 100
+    _, r_ci_all_fp = compute_ht_precision_recall_ci95(b0_all_fp + b3_rows, [5000.0, 0.0, 0.0, 400.0], 0.0)
+    assert r_ci_all_fp is None
+
+
+def test_compute_ht_manski_f1_bounds_exact_arithmetic_and_invariants() -> None:
+    """Verify Manski Unsure bounds: n_unsure==0 -> None, exact HT arithmetic, conservative missing/unblocked pred0, and lo <= f1_dec <= hi."""
+    decided = [
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True},
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": -5.0, "found_by_blocking_rules": True},
+        {"band_id": 1, "clerical_match_score": 1.0, "match_weight": 5.0, "found_by_blocking_rules": True},
+        {"band_id": 1, "clerical_match_score": 0.0, "match_weight": 4.0, "found_by_blocking_rules": True},
+    ]
+    assert compute_ht_manski_f1_bounds(decided, [], [100.0, 50.0], 0.0) == (None, None)
+
+    # Band 0: N0=100, n_dec=2 (1 TN, 1 FN), n_unsure=2 (1 pred0, 1 unblocked -> pred0) => w0 = 100/4 = 25
+    # Band 1: N1=50,  n_dec=2 (1 TP, 1 FP), n_unsure=2 (1 pred1, 1 missing -> pred0)   => w1 = 50/4 = 12.5
+    unsure = [{"band_id": 0, "match_weight": -4.0, "found_by_blocking_rules": True}, {"band_id": 0, "match_weight": 9.0, "found_by_blocking_rules": False}, {"band_id": 1, "match_weight": 6.0, "found_by_blocking_rules": True}]
+    lo, hi = compute_ht_manski_f1_bounds(decided, unsure, [100.0, 50.0], 0.0, missing_unsure_by_band={1: 1})
+    assert lo is not None
+    assert hi is not None
+    tp_d, err_d, w_u1, w_u0 = 12.5, 25.0 + 12.5, 12.5, 50.0 + 12.5
+    f1_dec = (2.0 * tp_d) / (2.0 * tp_d + err_d)
+    assert math.isclose(lo, (2.0 * tp_d) / (2.0 * tp_d + err_d + w_u1 + w_u0), rel_tol=1e-12, abs_tol=1e-12)
+    assert math.isclose(hi, (2.0 * (tp_d + w_u1)) / (2.0 * (tp_d + w_u1) + err_d), rel_tol=1e-12, abs_tol=1e-12)
+    assert 0.0 <= lo <= f1_dec <= hi <= 1.0
+
+    # Unstratified (empty band_populations -> w_i = 1.0)
+    u_lo, u_hi = compute_ht_manski_f1_bounds(decided, [unsure[2]], [], 0.0)
+    assert u_lo == pytest.approx(2.0 / 5.0, abs=1e-12)
+    assert u_hi == pytest.approx(4.0 / 6.0, abs=1e-12)
+
+    # Zero TP + zero pred1 unsure -> (0.0, 0.0)
+    tn_only = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True}]
+    assert compute_ht_manski_f1_bounds(tn_only, [unsure[0]], [10.0], 0.0) == (0.0, 0.0)
+
+    # Property check across random stratified decided + unsure outcomes
+    @given(tp0=st.integers(0, 5), fp0=st.integers(0, 5), fn0=st.integers(0, 5), u1=st.integers(0, 5), u0=st.integers(0, 5), n_pop=st.integers(20, 200))
+    @settings(max_examples=40, deadline=None)
+    def _prop(tp0: int, fp0: int, fn0: int, u1: int, u0: int, n_pop: int) -> None:
+        if u1 + u0 == 0:
+            return
+        d_rows = (
+            [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0, "found_by_blocking_rules": True}] * tp0
+            + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0, "found_by_blocking_rules": True}] * fp0
+            + [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0, "found_by_blocking_rules": True}] * fn0
+        )
+        u_rows = [{"band_id": 0, "match_weight": 2.0, "found_by_blocking_rules": True}] * u1 + [{"band_id": 0, "match_weight": -2.0, "found_by_blocking_rules": True}] * u0
+        b_lo, b_hi = compute_ht_manski_f1_bounds(d_rows, u_rows, [float(n_pop)], 0.0)
+        assert b_lo is not None
+        assert b_hi is not None
+        f1_d = (2.0 * tp0) / (2.0 * tp0 + fp0 + fn0) if (2 * tp0 + fp0 + fn0) > 0 else 0.0
+        assert 0.0 <= b_lo <= f1_d + 1e-12
+        assert f1_d - 1e-12 <= b_hi <= 1.0
+
+    _prop()
+
+
+def test_holdout_split_join_key_band0_and_multi_source_inference_edges() -> None:
+    """Kill mutants in _holdout_endpoint_exprs, _holdout_norm_rel_sql, _band0_rel_sql, _sample_band0_count_and_rows, and _infer_holdout_multi_source."""
+    # _holdout_endpoint_exprs default split_join_key=False and exact join_key_{side} match
+    assert rev_mod._holdout_endpoint_exprs({"join_key_l": "join_key_l"}, "l", "unique_id", "'def'") == ("'def'", 'CAST("join_key_l" AS VARCHAR)')
+    assert rev_mod._holdout_endpoint_exprs({"unique_id_l": "unique_id_l"}, "l", "unique_id", "'def'", split_join_key=True) == ("'def'", 'CAST("unique_id_l" AS VARCHAR)')
+    assert rev_mod._holdout_endpoint_exprs({"aa_id_l": "aa_id_l"}, "l", "aa_id", "'def'", split_join_key=True) == ("'def'", 'CAST("aa_id_l" AS VARCHAR)')
+    assert rev_mod._holdout_endpoint_exprs({"join_key_l": "JOIN_KEY_L"}, "l", "unique_id", "'def'", split_join_key=True)[0].startswith("CASE WHEN STRPOS")
+
+    # _sample_band0_count_and_rows boundary & None/negative fetchone guards
+    class _FakeCon:
+        def __init__(self, count_row: tuple[int, ...] | None) -> None:
+            self._row = count_row
+            self.calls = 0
+
+        def execute(self, _sql: str) -> Any:
+            self.calls += 1
+            if self.calls > 1:
+                raise AssertionError("should not sample band0 rows when cnt <= 0 or limit_k <= 0")
+            return SimpleNamespace(fetchone=lambda: self._row)
+
+    assert rev_mod._sample_band0_count_and_rows(_FakeCon(None), "SELECT 1", 5, 42, default_mw=-6.0) == (0, [])
+    assert rev_mod._sample_band0_count_and_rows(_FakeCon((0,)), "SELECT 1", 5, 42, default_mw=-6.0) == (0, [])
+    assert rev_mod._sample_band0_count_and_rows(_FakeCon((-1,)), "SELECT 1", 5, 42, default_mw=-6.0) == (-1, [])
+    assert rev_mod._sample_band0_count_and_rows(_FakeCon((2,)), "SELECT 1", 0, 42, default_mw=-6.0) == (2, [])
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE b_one (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO b_one VALUES (1, 2, 9.0);")
+        cnt1, rows1 = rev_mod._sample_band0_count_and_rows(con, "SELECT 'def' AS canon_src_l, '1' AS uid_l, 'def' AS canon_src_r, '2' AS uid_r, NULL::DOUBLE AS match_weight, NULL::DOUBLE AS match_probability", 1, 42, default_mw=-6.0)
+        assert cnt1 == 1
+        assert len(rows1) == 1
+
+        # _holdout_norm_rel_sql and _band0_rel_sql defaults (split_join_key=False, with_scores=False)
+        con.execute("CREATE TABLE b_jk (join_key_l VARCHAR, join_key_r VARCHAR, match_weight DOUBLE); INSERT INTO b_jk VALUES ('src_a-__-1', 'src_b-__-2', 9.0);")
+        norm_sql, _ = rev_mod._holdout_norm_rel_sql(con, "b_jk", preferred_uid=None, default_source="def", pair_tbl=None, with_scores=False)
+        assert con.execute(f"SELECT canon_src_l FROM ({norm_sql})").fetchone() == ("def",)
+        con.execute("CREATE TABLE q_empty_ho (canon_src_l VARCHAR, uid_l VARCHAR, canon_src_r VARCHAR, uid_r VARCHAR, pair_id UBIGINT);")
+        b0_sql = rev_mod._band0_rel_sql(con, "b_jk", norm_sql, "q_empty_ho", -4.0, preferred_uid=None, default_source="def", pair_tbl=None)
+        b0_row = con.execute(f"SELECT canon_src_l, match_weight FROM ({b0_sql})").fetchone()
+        assert b0_row == ("def", None)
+
+        # _infer_holdout_multi_source branches (0, 1, 2 sources, blanks, lexicographic < and >)
+        con.execute("CREATE TABLE q_blank (canon_src_l VARCHAR, canon_src_r VARCHAR); INSERT INTO q_blank VALUES (NULL, '  ');")
+        assert rev_mod._infer_holdout_multi_source(con, "q_blank", True, "DEFAULT", None) is True
+        assert rev_mod._infer_holdout_multi_source(con, "q_blank", True, "alpha", None) is False
+        assert rev_mod._infer_holdout_multi_source(con, "q_blank", True, "zeta", None) is False
+        con.execute("CREATE TABLE q_one (canon_src_l VARCHAR, canon_src_r VARCHAR); INSERT INTO q_one VALUES ('bbb', 'bbb');")
+        assert rev_mod._infer_holdout_multi_source(con, "q_one", True, "BBB", None) is False
+        assert rev_mod._infer_holdout_multi_source(con, "q_one", True, "aaa", None) is True
+        assert rev_mod._infer_holdout_multi_source(con, "q_one", True, "ccc", None) is True
+        con.execute("CREATE TABLE q_two (canon_src_l VARCHAR, canon_src_r VARCHAR); INSERT INTO q_two VALUES ('aaa', 'bbb');")
+        assert rev_mod._infer_holdout_multi_source(con, "q_two", True, "aaa", None) is True
+    finally:
+        con.close()
+
+
+def test_sample_holdout_bands_defaults_and_partial_source_col_guard() -> None:
+    """Kill mutants in sample_holdout_bands defaults (n_per_band=250, seed=42) and partial source_dataset_l/r check."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE s_251 AS SELECT '1' AS unique_id_l, CAST(i + 1 AS VARCHAR) AS unique_id_r, 6.0::DOUBLE AS match_weight FROM range(1, 252) t(i); "
+            "CREATE TABLE s_partial_src (source_dataset_l VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO s_partial_src VALUES ('alpha', '1', '2', 5.0); "
+            "CREATE TABLE b_partial_jk (join_key_l VARCHAR, join_key_r VARCHAR); "
+            "INSERT INTO b_partial_jk VALUES ('src_a-__-10', 'src_b-__-20');"
+        )
+        res_def = sample_holdout_bands(con, None, "s_251")
+        res_exp = sample_holdout_bands(con, None, "s_251", n_per_band=250, seed=42)
+        assert res_def["n_sampled"][3] == 250
+        assert res_def["record_ids"] == res_exp["record_ids"]
+
+        res_part = sample_holdout_bands(con, "b_partial_jk", "s_partial_src", default_source="default")
+        assert res_part["pairs"][0]["canon_src_l"] == "default"
+    finally:
+        con.close()

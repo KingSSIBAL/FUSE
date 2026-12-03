@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 from xml.parsers import expat
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import charset_normalizer
 import duckdb
@@ -35,7 +35,7 @@ OLE2_MAGIC, PARQUET_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", b"PAR1"
 ALLOWED_EXTENSIONS = {".csv", ".tsv", ".tab", ".xlsx", ".parquet", ".pq"}
 _LEGACY_XLS_MSG = "Legacy Excel format (.xls) is not supported. Please open the file in Excel and Save As .xlsx before importing."
 _DUCKDB_ENC = {"ascii": "utf-8", "utf_8": "utf-8", "utf-8-sig": "utf-8", "utf-16le": "utf-16", "utf_16_le": "utf-16", "utf-16-le": "utf-16", "iso8859_1": "latin-1", "iso-8859-1": "latin-1", "latin_1": "latin-1"}
-_DUCKDB_NATIVE_ENC = ("utf-8", "utf-16", "latin-1")
+_DUCKDB_NATIVE_ENC = ("utf-8", "latin-1")
 _ALIASES = {"ascii": "utf-8", "utf_8": "utf-8", "utf-8": "utf-8", "utf_16_le": "utf-16le", "utf-16-le": "utf-16le", "utf-16le": "utf-16le", "utf_16_be": "utf-16be", "utf-16-be": "utf-16be", "utf-16be": "utf-16be"}
 _LATIN = ("cp1250", "cp1252", "cp1254", "cp1257", "cp1258", "cp775", "cp85", "iso8859_1", "iso8859_2", "iso8859_3", "iso8859_4", "iso8859_9", "latin", "mac_roman", "mac_latin2", "mac_iceland", "hp_roman8")
 _MULTIBYTE = ("utf_16", "utf-16", "utf_32", "utf-32", "gb", "big5", "shift_jis", "cp932", "cp949", "cp950", "euc_", "iso2022", "hz")
@@ -219,27 +219,44 @@ def _is_xlsx_cell_error(exc: BaseException) -> bool:
     return any(tok in msg for tok in ("could not convert", "failed to parse cell", "conversion error"))
 
 
-def sniff_csv_charset(path: Path) -> str:  # noqa: C901  # ponytail: split when next touched
+def _decode_utf8_prefix(header: bytes) -> bool:
+    try:
+        header.decode("utf-8")
+    except UnicodeDecodeError as e:
+        if e.reason != "unexpected end of data":
+            return False
+        with contextlib.suppress(UnicodeDecodeError):
+            header[: e.start].decode("utf-8")
+            return True
+        return False
+    return True
+
+
+def _sniff_with_normalizer(header: bytes, *, has_nul: bool) -> str | None:
+    if (best := (matches := charset_normalizer.from_bytes(header)).best()) is None:
+        return None
+    enc = best.encoding.lower()
+    if not has_nul and enc.startswith(("utf_16", "utf-16", "utf_32", "utf-32")):
+        return None
+    if enc in _ALIASES or enc.startswith(_MULTIBYTE):
+        return _ALIASES.get(enc, enc)
+    if not has_nul and not enc.startswith(_LATIN) and len(header) >= 64 and not any(m.encoding.lower() in ("cp1252", "latin_1", "iso8859_1") for m in matches):
+        return enc
+    return None
+
+
+def sniff_csv_charset(path: Path) -> str:
     with path.open("rb") as f:
         header = f.read(65536)
     if not header or header.startswith((OLE2_MAGIC, PARQUET_MAGIC)):
         return "utf-8"
     if b_enc := next((n for b, n in ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe", "utf-16le"), (b"\xfe\xff", "utf-16be")) if header.startswith(b)), None):
         return b_enc
-    if not (has_nul := b"\x00" in header):
-        try:
-            header.decode("utf-8")
-            return "utf-8"
-        except UnicodeDecodeError as e:
-            if e.reason == "unexpected end of data":
-                with contextlib.suppress(UnicodeDecodeError):
-                    header[: e.start].decode("utf-8")
-                    return "utf-8"
-    if (best := (matches := charset_normalizer.from_bytes(header)).best()) is not None:
-        if (enc := best.encoding.lower()) in _ALIASES or enc.startswith(_MULTIBYTE):
-            return _ALIASES.get(enc, enc)
-        if not has_nul and not enc.startswith(_LATIN) and len(header) >= 64 and not any(m.encoding.lower() in ("cp1252", "latin_1", "iso8859_1") for m in matches):
-            return enc
+    has_nul = b"\x00" in header
+    if not has_nul and _decode_utf8_prefix(header):
+        return "utf-8"
+    if norm_enc := _sniff_with_normalizer(header, has_nul=has_nul):
+        return norm_enc
     if not has_nul:
         with contextlib.suppress(UnicodeDecodeError):
             header.decode("cp1252")
@@ -342,16 +359,24 @@ def resolve_unique_id_col(uid: str | None, cols: list[str]) -> str:
     return uid if uid and uid != "__row" and uid in cols else "__row"
 
 
+def build_source_view_select_sql(parquet_path: Path | str, existing_cols: Sequence[str], col_map: Mapping[str, str]) -> str:
+    other_cols = [c for c in existing_cols if c != "__row"]
+    cols_sql = ", ".join(su.format_mapped_select_cols(other_cols, col_map))
+    pq_ref = _pq_sql(parquet_path)
+    if any(c.lower() == "file_row_number" for c in existing_cols):
+        return f"SELECT row_number() OVER () AS __row, {cols_sql} FROM read_parquet({pq_ref})"
+    return f"SELECT file_row_number + 1 AS __row, {cols_sql} FROM read_parquet({pq_ref}, file_row_number=true)"
+
+
 def _describe_source_select(store: Any, cur: Any, source_name: str, p_path: Path) -> tuple[str, dict[str, str], dict[str, str]]:
     try:
         existing_cols = cur.read_parquet(str(p_path)).columns
-        if not (other_cols := [c for c in existing_cols if c != "__row"]):
+        if not [c for c in existing_cols if c != "__row"]:
             raise ValueError(f"Cannot build view 'src_{source_name}': no columns (C-07).")
         raw_s = store.read_config().get("sources", []) if hasattr(store, "read_config") else []
         cfg_s = [s for s in raw_s if isinstance(s, dict)] if isinstance(raw_s, list) else []
         col_map = su.resolve_source_column_mapping(cfg_s, source_name, existing_cols)
-        cols_sql = ", ".join(su.format_mapped_select_cols(other_cols, col_map))
-        select_sql = f"SELECT row_number() OVER () AS __row, {cols_sql} FROM read_parquet({_pq_sql(p_path)})"
+        select_sql = build_source_view_select_sql(p_path, existing_cols, col_map)
         schema = {str(r[0]): str(r[1]) for r in cur.execute(f"DESCRIBE {select_sql}").fetchall()}
         return select_sql, col_map, schema
     except duckdb.InterruptException:

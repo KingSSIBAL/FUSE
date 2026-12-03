@@ -3,7 +3,7 @@
  * Do not edit manually.
  * FUSE Engine API
  * FUSE record linkage, deduplication, and entity resolution engine REST API
- * OpenAPI spec version: 0.2.0
+ * OpenAPI spec version: 0.3.0
  */
 import type { ConfidenceInterval95 } from './confidenceInterval95.ts';
 
@@ -32,4 +32,13 @@ export interface HoldoutMetricsSummary {
   ci_95?: ConfidenceInterval95 | null;
   cutpoints?: number[];
   band_populations?: number[];
+  response_rate?: number | null;
+  /** @minimum 0 */
+  n_unsure?: number;
+  f1_manski_lower?: number | null;
+  f1_manski_upper?: number | null;
+  precision_ci_95?: ConfidenceInterval95 | null;
+  recall_ci_95?: ConfidenceInterval95 | null;
+  holdout_stale?: boolean;
+  holdout_stale_reason?: string | null;
 }

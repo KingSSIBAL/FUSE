@@ -44,7 +44,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT = 2.4
 estimate_m_from_pairwise_labels = _st.estimate_m_from_pairwise_labels
-estimate_u_from_pairwise_labels = _st.estimate_u_from_pairwise_labels
 estimate_parameters_using_expectation_maximisation = _st.estimate_parameters_using_expectation_maximisation
 estimate_u_using_random_sampling = _st.estimate_u_using_random_sampling
 _INT_TYPES = frozenset({"TINYINT", "SMALLINT", "INTEGER", "INT", "INT1", "INT2", "INT4", "INT8", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT", "INT128", "UINT128"})
@@ -754,22 +753,72 @@ def _resolve_retrain_parent(session: Session, lsid: str, round_id: str | None) -
     return fallback
 
 
+def _find_em_root(session: Session, parent_ver: str | None) -> ModelVersion | None:
+    if not parent_ver:
+        return None
+    cur = _get_model_version(session, parent_ver)
+    seen: set[str] = set()
+    while cur is not None and cur.kind == "labels":
+        if cur.version in seen or not cur.parent_version:
+            return None
+        seen.add(cur.version)
+        cur = _get_model_version(session, cur.parent_version)
+    return cur
+
+
 def _resolve_retrain_prior(store: ProjectStore, parent_ver: str | None) -> tuple[dict[str, Any] | None, float]:
     if not parent_ver:
         return None, DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT
     with store.get_sqlite_session() as session:
-        cur = _get_model_version(session, parent_ver)
-        seen: set[str] = set()
-        while cur is not None and cur.kind == "labels":
-            if cur.version in seen or not cur.parent_version:
-                return None, DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT
-            seen.add(cur.version)
-            cur = _get_model_version(session, cur.parent_version)
+        cur = _find_em_root(session, parent_ver)
         if cur is None:
             return None, DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT
         raw_tw: float | None = cur.threshold_weight
         thr = float(raw_tw) if raw_tw is not None else DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT
         return (dict(cur.settings_json) if cur.settings_json else None), thr
+
+
+def _canon_quarantine_pair(sl: Any, ul: Any, sr: Any, ur: Any, only_src: str | None = None) -> tuple[str, str, str, str]:
+    c_sl = _strip_src_prefix(str(sl or "").strip()).lower() or "default"
+    c_sr = _strip_src_prefix(str(sr or "").strip()).lower() or "default"
+    if only_src:
+        c_sl = only_src if c_sl == "default" else c_sl
+        c_sr = only_src if c_sr == "default" else c_sr
+    ul_v, sl_v, ur_v, sr_v = _orient_label_pair(str(ul), c_sl, str(ur), c_sr)
+    return (sl_v, ul_v, sr_v, ur_v)
+
+
+def _extract_holdout_round_raw_pairs(session: Session, tok_srcs: set[str]) -> list[tuple[str, str, str, str]]:
+    ho_ls_ids = set(session.scalars(select(LabelSet.id).where(LabelSet.kind == "holdout")).all())
+    raw_pairs: list[tuple[str, str, str, str]] = []
+    for rr in session.scalars(select(ReviewRound).where(ReviewRound.status != "aborted")).all():
+        md = rr.metrics_delta_json if isinstance(rr.metrics_delta_json, Mapping) else {}
+        if rr.label_set_id not in ho_ls_ids and md.get("kind") != "holdout_4band":
+            continue
+        pb = md.get("pair_band")
+        tokens = [*(rr.record_ids_json or ()), *(pb.keys() if isinstance(pb, Mapping) else ())]
+        for tok in tokens:
+            if parsed := _parse_round_pair_token(str(tok), "default", tok_srcs):
+                raw_pairs.append(parsed)
+    return raw_pairs
+
+
+def _collect_holdout_quarantine_pairs(session: Session, cand_rows: Sequence[Mapping[str, Any]]) -> tuple[set[tuple[str, str, str, str]], str | None]:
+    ho_lbls = session.execute(text("SELECT lc.source_dataset_l, lc.unique_id_l, lc.source_dataset_r, lc.unique_id_r FROM labels_current lc JOIN label_sets ls ON ls.id = lc.label_set_id WHERE ls.kind = 'holdout'")).all()
+    tok_srcs: set[str] = {"default"}
+    for r in cand_rows:
+        tok_srcs.update((str(r["source_dataset_l"] or "default"), str(r["source_dataset_r"] or "default")))
+    raw_pairs: list[tuple[str, str, str, str]] = []
+    for sl, ul, sr, ur in ho_lbls:
+        s_a, s_b = str(sl or "default"), str(sr or "default")
+        tok_srcs.update((s_a, s_b))
+        raw_pairs.append((s_a, str(ul), s_b, str(ur)))
+    raw_pairs.extend(_extract_holdout_round_raw_pairs(session, tok_srcs))
+    if not raw_pairs:
+        return set(), None
+    non_def = {_strip_src_prefix(s).lower() for s in (*tok_srcs, *(p[0] for p in raw_pairs), *(p[2] for p in raw_pairs)) if _strip_src_prefix(s).lower() not in ("", "default")}
+    only_src = next(iter(non_def)) if len(non_def) == 1 else None
+    return {_canon_quarantine_pair(sl, ul, sr, ur, only_src) for sl, ul, sr, ur in raw_pairs}, only_src
 
 
 def _query_retrain_label_rows(session: Session, lsid: str) -> list[dict[str, Any]]:
@@ -794,6 +843,9 @@ def _query_retrain_label_rows(session: Session, lsid: str) -> list[dict[str, Any
         }
         for r in rows
     ]
+    quarantined, only_src = _collect_holdout_quarantine_pairs(session, pylist)
+    if quarantined:
+        pylist = [r for r in pylist if _canon_quarantine_pair(r["source_dataset_l"], r["unique_id_l"], r["source_dataset_r"], r["unique_id_r"], only_src) not in quarantined]
     if not any(r["clerical_match_score"] is not None for r in pylist):
         _raise_empty_label_set(lsid)
     return pylist
@@ -865,8 +917,8 @@ def _resolve_parent_threshold_anchor(store: ProjectStore, parent_ver: str | None
     if not parent_ver:
         return None
     with store.get_sqlite_session() as session:
-        mv = _get_model_version(session, parent_ver)
-        return float(mv.threshold_weight) if _is_calibrated_threshold(mv) and mv is not None else None
+        root = _find_em_root(session, parent_ver)
+        return float(root.threshold_weight) if _is_calibrated_threshold(root) and root is not None else None
 
 
 def _probe_source_uid_meta(con: Any, k: str, tbl: str, uid_low: str, cfg_src_uids: set[str], eff_cfg: Mapping[str, Any], aligned_tables: Mapping[str, str] | None, colon_cands: list[str]) -> tuple[str, set[str]]:
@@ -1059,7 +1111,7 @@ def _rescore_round_if_eligible(
     return _rescore_round_pool(con, linker, prev, nxt, round_id, lt, has_sidecar, thr_w, prev_thr=eff_prev_thr, seed=eff_seed)
 
 
-def _persist_completed_round(store: ProjectStore, round_id: str, version: str, flips: int | None, flip_rate: float | None) -> None:
+def _persist_completed_round(store: ProjectStore, round_id: str, version: str, flips: int | None, flip_rate: float | None, *, pos_cnt: int | None = None, neg_cnt: int | None = None) -> None:
     @retriable_uow()
     def _write_round() -> None:
         cm = store.uow if hasattr(store, "uow") else store.get_sqlite_session
@@ -1071,16 +1123,23 @@ def _persist_completed_round(store: ProjectStore, round_id: str, version: str, f
             obj.finished_at = datetime.now(UTC)
             obj.pool_pair_flips = flips
             obj.pool_flip_rate = flip_rate
+            if pos_cnt is not None or neg_cnt is not None:
+                cur_md = dict(obj.metrics_delta_json) if isinstance(obj.metrics_delta_json, Mapping) else {}
+                if pos_cnt is not None:
+                    cur_md["positive_labels"] = int(pos_cnt)
+                if neg_cnt is not None:
+                    cur_md["negative_labels"] = int(neg_cnt)
+                obj.metrics_delta_json = cur_md
             s.add(obj)
 
     _write_round()
 
 
-def _update_round_on_retrain(con: Any, store: ProjectStore, linker: Any, round_id: str, version: str, thr_w: float, *, prev_thr: float | None = None, seed: int | None = None) -> None:
+def _update_round_on_retrain(con: Any, store: ProjectStore, linker: Any, round_id: str, version: str, thr_w: float, *, prev_thr: float | None = None, seed: int | None = None, pos_cnt: int | None = None, neg_cnt: int | None = None) -> None:
     if (in_meta := _load_round_in_meta(store, round_id)) is None:
         return
     flips, flip_rate = _rescore_round_if_eligible(con, store, linker, round_id, in_meta, version, thr_w, prev_thr, seed)
-    _persist_completed_round(store, round_id, version, flips, flip_rate)
+    _persist_completed_round(store, round_id, version, flips, flip_rate, pos_cnt=pos_cnt, neg_cnt=neg_cnt)
 
 
 def _resolve_retrain_link_type(cfg: dict[str, Any], input_tables: dict[str, str], link_type: Any) -> Any:
@@ -1180,40 +1239,7 @@ def _compute_parent_baseline_f1(
         _drop_linker_only(con, p_linker)
 
 
-def _snapshot_linker_u(linker: Any) -> list[Any]:
-    comps = list(getattr(getattr(linker, "_settings_obj", None), "comparisons", None) or ())
-    nn_list = [[lv for lv in getattr(c, "comparison_levels", ()) if not getattr(lv, "is_null_level", False)] for c in comps]
-    saved_u, _ = _st._snapshot_level_priors(nn_list, "u")
-    return saved_u
-
-
-def _u_update_improves_calibration(before: Mapping[str, float] | None, after: Mapping[str, float] | None) -> bool:
-    if before is None or after is None:
-        return False
-    return after["brier"] <= before["brier"] - 1e-4 and after["pr_auc"] >= before["pr_auc"] - 1e-6 and after["max_f1"] >= before["max_f1"] - 1e-6
-
-
-def _retrain_update_u_gated(linker: Any, labels_tbl: str, *, has_pos: bool) -> None:
-    saved_u = _snapshot_linker_u(linker)
-    summary = estimate_u_from_pairwise_labels(linker, labels_table_name=labels_tbl)
-    if not summary or not any(bool(v.get("updated")) for v in summary.values()):
-        return
-    if not has_pos:
-        _st._restore_level_priors(saved_u, "u")
-        return
-    try:
-        after = _st.evaluate_labeled_calibration(linker, labels_tbl)
-        saved_after = _snapshot_linker_u(linker)
-        _st._restore_level_priors(saved_u, "u")
-        before = _st.evaluate_labeled_calibration(linker, labels_tbl)
-        if _u_update_improves_calibration(before, after):
-            _st._restore_level_priors(saved_after, "u")
-    except Exception:
-        _st._restore_level_priors(saved_u, "u")
-        raise
-
-
-def _retrain_estimate_m_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcnt: int, has_pos: bool, parent_ver: Any, prior_thr: float, saved: dict[str, Any], ckpt_file: Path, *, has_neg: bool = False, baseline_fn: Any = None) -> None:
+def _retrain_estimate_m_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcnt: int, has_pos: bool, parent_ver: Any, prior_thr: float, saved: dict[str, Any], ckpt_file: Path, *, baseline_fn: Any = None) -> None:
     if not _begin(ctx, "estimate_m", 60):
         return
     if "baseline_f1" not in saved:
@@ -1225,8 +1251,6 @@ def _retrain_estimate_m_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcn
                 saved["baseline_f1"] = sanitize_float(_rec_at_threshold(in_recs, prior_thr).get("f1", 0.0))
     if has_pos:
         estimate_m_from_pairwise_labels(linker, labels_table_name=labels_tbl)
-    if has_neg:
-        _retrain_update_u_gated(linker, labels_tbl, has_pos=has_pos)
     saved.setdefault("parent_version", parent_ver)
     saved.setdefault("threshold_weight", round(prior_thr, 1))
     saved["settings_dict"] = _as_dict(linker)
@@ -1341,7 +1365,8 @@ def run_retrain_round_job(ctx: JobContext) -> None:
         raise ValueError("label_set_id is required for retrain_round job.")
     rid = str(params["round_id"]) if params.get("round_id") is not None else None
     pylist, parent_settings, parent_ver, parent_thr = _load_retrain_state(store, str(lsid), round_id=rid)
-    prior_settings, _prior_thr = _resolve_retrain_prior(store, parent_ver)
+    prior_settings, prior_thr = _resolve_retrain_prior(store, parent_ver)
+    eff_prior_thr = prior_thr if prior_settings is not None else parent_thr
     anchor_thr = _resolve_parent_threshold_anchor(store, parent_ver)
     con: Any = None
     linker: Any = None
@@ -1360,14 +1385,14 @@ def run_retrain_round_job(ctx: JobContext) -> None:
         def _bf1() -> float | None:
             return _compute_parent_baseline_f1(con, store, aligned_tables, cfg, input_tables, params, linker, labels_tbl, parent_settings, prior_settings, parent_thr)
 
-        _retrain_estimate_m_stage(ctx, linker, labels_tbl, lcnt, pos_cnt > 0, parent_ver, parent_thr, saved, ckpt_file, has_neg=neg_cnt > 0, baseline_fn=_bf1)
-        metrics, thr_w = _retrain_evaluate_thresholds_stage(ctx, linker, labels_tbl, lcnt, pos_cnt, neg_cnt, parent_thr, saved, ckpt_file, anchor_thr=anchor_thr)
+        _retrain_estimate_m_stage(ctx, linker, labels_tbl, lcnt, pos_cnt > 0, parent_ver, eff_prior_thr, saved, ckpt_file, baseline_fn=_bf1)
+        metrics, thr_w = _retrain_evaluate_thresholds_stage(ctx, linker, labels_tbl, lcnt, pos_cnt, neg_cnt, eff_prior_thr, saved, ckpt_file, anchor_thr=anchor_thr)
         applied = bool(params["applied"]) if "applied" in params else not bool(rid)
         _retrain_save_model_stage(ctx, con, store, linker, input_tables, aligned_tables, cfg, settings_dict, lsid, lcnt, seed, parent_ver, thr_w, metrics, saved, ckpt_file, applied=applied)
         out_ver = str(saved.get("model_version") or parent_ver or "")
         if rid and out_ver and _begin(ctx, "update_round", 98):
             _st.clamp_linker_probabilities(linker)
-            _update_round_on_retrain(con, store, linker, rid, out_ver, thr_w, prev_thr=parent_thr, seed=seed)
+            _update_round_on_retrain(con, store, linker, rid, out_ver, thr_w, prev_thr=parent_thr, seed=seed, pos_cnt=pos_cnt, neg_cnt=neg_cnt)
             _done(ctx, "update_round", lcnt)
         _finish_job(ctx, store, backup=True, applied=applied)
         ckpt_file.unlink(missing_ok=True)
@@ -1501,6 +1526,34 @@ def _collect_non_holdout_seen_pairs(store: ProjectStore, default_src: str, *, kn
     return sorted(out)
 
 
+def _fallback_cfg_source_count(s: Mapping[str, Any], key: str, get_count: Any) -> int | None:
+    rc = s.get("row_count")
+    if isinstance(rc, (int, float)) and not isinstance(rc, bool) and int(rc) >= 0:
+        return int(rc)
+    if not callable(get_count):
+        return None
+    for cand in (str(s.get("table") or ""), f"norm_{key}", f"src_{key}", key):
+        if cand and (v := get_count(cand)) is not None and int(v) >= 0:
+            return int(v)
+    return None
+
+
+def _compute_source_row_counts(con: Any, store: ProjectStore, cfg: Mapping[str, Any], input_tables: Mapping[str, str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for src_name, tbl_name in input_tables.items():
+        if key := su.canonical_source_name(src_name).lower():
+            with contextlib.suppress(Exception):
+                counts[key] = int(su.count_table_rows(con, tbl_name, store))
+    gc = getattr(store, "get_table_count", None)
+    for s in cfg.get("sources") or ():
+        if not isinstance(s, Mapping):
+            continue
+        key = su.canonical_source_name(str(s.get("name") or s.get("table") or "").strip()).lower()
+        if key and key not in counts and (fb := _fallback_cfg_source_count(s, key, gc)) is not None:
+            counts[key] = fb
+    return counts
+
+
 def persist_holdout_sample_round(
     con: Any, store: ProjectStore, *, label_set_id: str, model_version: str, blocked_src: Any, scored_src: Any, cutpoints: Sequence[float] = (-4.0, 0.0, 4.0), n_per_band: int = 250, seed: int = 42, blocking_hash: str = ""
 ) -> tuple[ReviewRound, dict[str, Any]]:
@@ -1509,6 +1562,7 @@ def persist_holdout_sample_round(
     mv = store.get_active_or_latest_model(model_version)
     pref_uid, default_src = _resolve_holdout_uid_and_source(cfg, input_tables, mv)
     eff_bhash = blocking_hash or discover_holdout_pair_files(con, store, mv, cfg)[0]
+    source_row_counts = _compute_source_row_counts(con, store, cfg, input_tables)
     seen_pairs = _collect_non_holdout_seen_pairs(store, default_src, known_sources=_known_token_sources(cfg, input_tables, (default_src,)))
     res = sample_holdout_bands(con, blocked_src, scored_src, cutpoints=cutpoints, n_per_band=n_per_band, seed=seed, seen_pairs=seen_pairs or None, preferred_uid=pref_uid, default_source=default_src)
     if not res["record_ids"]:
@@ -1518,7 +1572,17 @@ def persist_holdout_sample_round(
     rr_id = _uuid7_str()
     if not getattr(store, "in_memory", False):
         materialize_holdout_candidates(con, res["pairs"], store.project_dir / "review" / f"round_{rr_id}_candidates.parquet", preferred_uid=pref_uid)
-    metrics_delta = {"kind": "holdout_4band", "cutpoints": res["cutpoints"], "n_per_band": int(n_per_band), "seed": int(seed), "blocking_hash": eff_bhash, "N_h": res["N_h"], "n_sampled": res["n_sampled"], "pair_band": res["pair_band"]}
+    metrics_delta = {
+        "kind": "holdout_4band",
+        "cutpoints": res["cutpoints"],
+        "n_per_band": int(n_per_band),
+        "seed": int(seed),
+        "blocking_hash": eff_bhash,
+        "source_row_counts": source_row_counts,
+        "N_h": res["N_h"],
+        "n_sampled": res["n_sampled"],
+        "pair_band": res["pair_band"],
+    }
 
     @retriable_uow()
     def _save() -> ReviewRound:
@@ -1538,7 +1602,7 @@ def persist_holdout_sample_round(
 
 def _child_job_ctx(ctx: JobContext, sub_kind: str, sub_params: dict[str, Any]) -> JobContext:
     cls = type(ctx)
-    return cls(job_id=ctx.job_id, kind=sub_kind, params=sub_params, store=ctx.store, cancel_flag=ctx.cancel_flag)
+    return cls(job_id=ctx.job_id, kind=sub_kind, params=sub_params, store=ctx.store, cancel_flag=ctx.cancel_flag, _active_cursors=ctx._active_cursors, _cursor_lock=ctx._cursor_lock)
 
 
 def run_holdout_benchmark_job(ctx: JobContext) -> None:

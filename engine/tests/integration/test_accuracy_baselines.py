@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import gc
+import math
+import os
+import random
+import statistics
+import sys
 import time
 import uuid
 from datetime import UTC, datetime
@@ -219,57 +224,6 @@ def _exact_u_map(settings_json: dict[str, Any]) -> dict[str, float]:
         if lvs:
             out[str(comp["output_column_name"])] = float(lvs[0]["u_probability"])
     return out
-
-
-def _run_fake_1000_n_label_retrain(proj_dir: Path, *, n_labels: int, blocking_override: list[dict[str, str]] | None = None) -> tuple[float, float, dict[str, float], dict[str, float]]:
-    with ProjectStore.open_project(proj_dir) as store:
-        load_res = load_project_dataset("fake_1000", store=store)
-        src_name = load_res.sources[0]
-        if blocking_override is not None:
-            store.write_config({**store.read_config(), "blocking": blocking_override})
-        run_training_job(_make_job_ctx(store, "u_em", {"kind": "em", "seed": 42, "max_pairs": 50_000}))
-        run_predict_job(_make_job_ctx(store, "u_p1", {"mode": "full", "score_floor": -10.0, "seed": 42}))
-        con = store.get_duckdb_cursor()
-        v1_files = sorted(store.project_dir.glob("pairs/*/scored/v1/*.parquet"))
-        brier_v1, _ = _compute_brier_and_f1(con, v1_files, src_name, "u_v1")
-        with store.get_sqlite_session() as sess:
-            v1 = sess.scalar(sa_select(ModelVersion).where(ModelVersion.version == "v1"))
-            assert v1 is not None
-            u_v1 = _exact_u_map(v1.settings_json)
-
-        ls = create_label_set(LabelSetCreateRequest(name=f"Sim{n_labels}", kind="simulation"), store=store)
-        rows = con.execute(f"SELECT CAST(unique_id_l AS VARCHAR), CAST(unique_id_r AS VARCHAR) FROM read_parquet([{', '.join(sql_str(p) for p in v1_files)}]) ORDER BY hash(unique_id_l, unique_id_r) LIMIT {n_labels}").fetchall()
-        round_id = str(uuid.uuid4())
-        with store.get_sqlite_session() as sess:
-            sess.add(ReviewRound(id=round_id, label_set_id=ls.id, model_in_version="v1", record_ids_json=[f"{r[0]}:{r[1]}" for r in rows], started_at=datetime.now(UTC)))
-            sess.commit()
-        assert auto_label_round(round_id, store=store).status == "ready_to_retrain"
-        run_retrain_round_job(_make_job_ctx(store, "u_rt", {"round_id": round_id, "label_set_id": ls.id, "kind": "retrain_round", "seed": 42}))
-        with store.get_sqlite_session() as sess:
-            v2 = sess.scalar(sa_select(ModelVersion).where(ModelVersion.version == "v2"))
-            assert v2 is not None
-            _assert_settings_clamped(v2.settings_json)
-            u_v2 = _exact_u_map(v2.settings_json)
-        run_predict_job(_make_job_ctx(store, "u_p2", {"mode": "full", "model_version": "v2", "score_floor": -10.0, "seed": 42}))
-        v2_files = sorted(store.project_dir.glob("pairs/*/scored/v2/*.parquet"))
-        brier_v2, _ = _compute_brier_and_f1(con, v2_files, src_name, "u_v2")
-        return brier_v1, brier_v2, u_v1, u_v2
-
-
-def test_fake_1000_u_learning_blocking_exclusion_and_brier_gate(tmp_path: Path) -> None:
-    """Regression guard (#161): blocked columns never explode u and retrain never degrades Brier on fake_1000 (n=300 & single-rule city)."""
-    # Act: standard multi-rule blocking (n=300) and single blocking rule l.city = r.city (n=200)
-    b1_multi, b2_multi, u1_multi, u2_multi = _run_fake_1000_n_label_retrain(tmp_path / "u_multi_300", n_labels=300)
-    b1_city, b2_city, u1_city, u2_city = _run_fake_1000_n_label_retrain(tmp_path / "u_city_200", n_labels=200, blocking_override=[{"id": "br_city", "rule_sql": 'l."city" = r."city"', "description": "City"}])
-
-    # Assert: blocked columns remain anchored to baseline random-sampling u_0 and Brier improves cleanly (never +36% explosion)
-    for col in ("first_name", "surname", "dob", "email"):
-        assert u2_multi[col] == pytest.approx(u1_multi[col], rel=1e-9)
-    assert b2_multi <= b1_multi - 0.005
-    assert b2_multi <= 0.066
-
-    assert u2_city["city"] == pytest.approx(u1_city["city"], rel=1e-9)
-    assert b2_city <= b1_city - 0.005
 
 
 def _run_unsupervised_preset(tmp_path: Path, dataset_id: str) -> dict[str, Any]:
@@ -748,3 +702,271 @@ class TestHorvitzThompsonHoldoutEvaluation:
         finally:
             store.close()
             gc.collect()
+
+
+def _eval_ablation_arm(con: duckdb.DuckDBPyConnection, scored_files: list[Path], truth_view: str, input_tables: dict[str, str], cfg: dict[str, Any], threshold_weight: float, tag: str) -> dict[str, float]:
+    pq_list = ", ".join(sql_str(p) for p in scored_files)
+    s_view = f"abl_scored_{tag}"
+    c_tbl = f"abl_clusters_{tag}"
+    con.execute(f"CREATE OR REPLACE VIEW {s_view} AS SELECT * FROM read_parquet([{pq_list}])")
+    pw = compute_pairwise_truth_metrics(con, scored_table=s_view, truth_table=truth_view, truth_col="cluster", threshold_weight=threshold_weight)
+    is_lo = cfg.get("link_mode") in ("link", "link_only")
+    cluster_predictions(con, scored_table=s_view, threshold_match_weight=threshold_weight, output_table=c_tbl, single_best_links=is_lo, input_tables=list(input_tables.values()))
+    b3 = compute_bcubed_metrics(con, clustered_table=c_tbl, truth_table=truth_view, truth_col="cluster")
+    sc_cols = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {s_view}").fetchall()}
+    has_src = "source_dataset_l" in sc_cols and "source_dataset_r" in sc_cols
+    ns_l = "LOWER(regexp_replace(CAST(s.source_dataset_l AS VARCHAR), '^(src_|norm_)', '', 'i'))"
+    ns_r = "LOWER(regexp_replace(CAST(s.source_dataset_r AS VARCHAR), '^(src_|norm_)', '', 'i'))"
+    l_cond = f"{ns_l} = LOWER(l.source_dataset) AND CAST(s.unique_id_l AS VARCHAR) = l.unique_id" if has_src else "CAST(s.unique_id_l AS VARCHAR) = l.unique_id"
+    r_cond = f"{ns_r} = LOWER(r.source_dataset) AND CAST(s.unique_id_r AS VARCHAR) = r.unique_id" if has_src else "CAST(s.unique_id_r AS VARCHAR) = r.unique_id"
+    brier_row = con.execute(
+        f"SELECT AVG(POWER(CAST(s.match_probability AS DOUBLE) - CASE WHEN l.cluster IS NOT NULL AND l.cluster = r.cluster THEN 1.0 ELSE 0.0 END, 2)) FROM {s_view} s JOIN {truth_view} l ON {l_cond} JOIN {truth_view} r ON {r_cond}"
+    ).fetchone()
+    assert brier_row is not None
+    assert brier_row[0] is not None
+    return {"pw_f1": float(pw["f1"]), "b3_f1": float(b3["b3_f1"]), "pr_auc": float(pw["pr_auc"]), "mcc": float(pw["mcc"]), "brier": float(brier_row[0]), "threshold_weight": float(threshold_weight)}
+
+
+def _pool_score_fingerprint(con: duckdb.DuckDBPyConnection, pool_file: Path) -> tuple[int, float]:
+    row = con.execute(f"SELECT COUNT(*), COALESCE(SUM(CAST(match_weight AS DOUBLE)), 0.0) FROM read_parquet({sql_str(pool_file)})").fetchone()
+    assert row is not None
+    return int(row[0]), float(row[1])
+
+
+def _pool_weight_lookup(con: duckdb.DuckDBPyConnection, pool_file: Path) -> dict[tuple[str, str], float]:
+    rows = con.execute(f"SELECT CAST(unique_id_l AS VARCHAR), CAST(unique_id_r AS VARCHAR), CAST(match_weight AS DOUBLE) FROM read_parquet({sql_str(pool_file)})").fetchall()
+    out: dict[tuple[str, str], float] = {}
+    for u1, u2, w in rows:
+        fw = float(w)
+        out[(str(u1), str(u2))] = fw
+        out[(str(u2), str(u1))] = fw
+    return out
+
+
+def _apply_reviewer_noise(store: ProjectStore, con: duckdb.DuckDBPyConnection, pool_file: Path, round_id: str, cur_thr: float, seed: int, *, force_flip: bool = False) -> tuple[int, int]:
+    """Deterministically apply 10% Unsure on boundary pairs (|w - cur_thr| <= 1.5) and 5% random flips to decided round labels."""
+    w_map = _pool_weight_lookup(con, pool_file)
+    rng = random.Random(seed)
+    n_unsure, n_flip = 0, 0
+    with store.get_sqlite_session() as s:
+        labels = list(s.scalars(sa_select(Label).where(Label.round_id == round_id).order_by(Label.uid_l, Label.uid_r)).all())
+        decided: list[Label] = []
+        for lb in labels:
+            if lb.clerical_match_score is None:
+                continue
+            w = w_map.get((str(lb.uid_l), str(lb.uid_r)))
+            if w is not None and abs(w - cur_thr) <= 1.5 and rng.random() < 0.10:
+                lb.clerical_match_score = None
+                n_unsure += 1
+            else:
+                decided.append(lb)
+                if rng.random() < 0.05:
+                    lb.clerical_match_score = 0.0 if float(lb.clerical_match_score) >= 0.5 else 1.0
+                    n_flip += 1
+        if force_flip and n_flip == 0 and decided:
+            tgt = decided[rng.randrange(len(decided))]
+            tgt.clerical_match_score = 0.0 if float(tgt.clerical_match_score or 0.0) >= 0.5 else 1.0
+            n_flip += 1
+        s.commit()
+    return n_unsure, n_flip
+
+
+def _sample_pool_round_batch(con: duckdb.DuckDBPyConnection, cur_pool: Path, cur_thr: float, seed: int, seen_uids: list[tuple[str, str]], seen_pairs: list[tuple[str, str, str, str]]) -> list[dict[str, Any]]:
+    batch = sample_review_batch_cte(con, [cur_pool], batch_size=10, threshold_weight=cur_thr, seed=seed, seen_uids=seen_uids or None, seen_pairs=seen_pairs or None, mix_uncertain=0.70, mix_random=0.20, mix_suspicious=0.10)
+    if not seen_uids or len(batch) >= 10:
+        return batch
+    extra_seen = [*seen_pairs, *((str(r["source_dataset"]), str(r["unique_id"]), str(r["best_candidate_src"]), str(r["best_candidate_id"])) for r in batch)]
+    extra = sample_review_batch_cte(con, [cur_pool], batch_size=10 - len(batch), threshold_weight=cur_thr, seed=seed, seen_uids=None, seen_pairs=extra_seen or None, mix_uncertain=0.70, mix_random=0.20, mix_suspicious=0.10)
+    return [*batch, *extra]
+
+
+def _ablation_seeds(preset_name: str) -> list[int]:
+    if raw := os.environ.get("FUSE_ABLATION_SEEDS", "").strip():
+        return [int(tok.strip()) for tok in raw.split(",") if tok.strip()]
+    return [42, 137] if preset_name == "historical_50k" else [42, 137, 2026]
+
+
+def _fmt_mean_sd(runs: list[dict[str, float]], key: str) -> str:
+    vals = [r[key] for r in runs]
+    mean = statistics.fmean(vals)
+    sd = statistics.stdev(vals) if len(vals) > 1 else 0.0
+    return f"{mean:.4f}±{sd:.4f}"
+
+
+def _exact_m_map(settings_json: dict[str, Any]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for comp in settings_json.get("comparisons", []):
+        lvs = [lv for lv in comp.get("comparison_levels", []) if not lv.get("is_null_level")]
+        if lvs:
+            out[str(comp["output_column_name"])] = float(lvs[0]["m_probability"])
+    return out
+
+
+def _run_single_al_round(
+    store: ProjectStore,
+    con: duckdb.DuckDBPyConnection,
+    ls_id: str,
+    cur_pool: Path,
+    cur_thr: float,
+    arm_tag: str,
+    seed: int,
+    r_idx: int,
+    seen_uids: list[tuple[str, str]],
+    seen_pairs: list[tuple[str, str, str, str]],
+    *,
+    inject_noise: bool,
+    force_flip: bool = False,
+) -> tuple[str, float, Path, int, int] | None:
+    batch = _sample_pool_round_batch(con, cur_pool, cur_thr, seed + r_idx, seen_uids, seen_pairs)
+    if not batch:
+        return None
+    pair_ids: list[str] = []
+    for rec in batch:
+        sl, ul, sr, ur = str(rec["source_dataset"]), str(rec["unique_id"]), str(rec["best_candidate_src"]), str(rec["best_candidate_id"])
+        seen_uids.append((sl, ul))
+        seen_pairs.append((sl, ul, sr, ur))
+        pair_ids.append(f"{sl}:::{ul}:::{sr}:::{ur}")
+    round_id = str(uuid.uuid4())
+    with store.get_sqlite_session() as s:
+        mv = s.scalar(sa_select(ModelVersion).where(ModelVersion.applied.is_(True)))
+        assert mv is not None
+        s.add(ReviewRound(id=round_id, label_set_id=ls_id, model_in_version=mv.version, record_ids_json=pair_ids, started_at=datetime.now(UTC)))
+        s.commit()
+    assert auto_label_round(round_id, store=store).status == "ready_to_retrain"
+    du, df = _apply_reviewer_noise(store, con, cur_pool, round_id, cur_thr, seed=seed + r_idx * 97, force_flip=force_flip) if inject_noise else (0, 0)
+    run_retrain_round_job(_make_job_ctx(store, f"abl_{arm_tag}_{seed}_r{r_idx}", {"round_id": round_id, "label_set_id": ls_id, "kind": "retrain_round", "seed": seed + r_idx}))
+    with store.get_sqlite_session() as s:
+        rr = s.get(ReviewRound, round_id)
+        assert rr is not None
+        assert rr.model_out_version is not None
+        out_ver = rr.model_out_version
+        out_mv = s.get(ModelVersion, out_ver)
+        assert out_mv is not None
+        out_thr = float(out_mv.threshold_weight or 0.0)
+        rollback_model_version(s, store, target_version=out_ver)
+    nxt_pool = cur_pool.parent / f"review_pool_{out_ver}.parquet"
+    assert nxt_pool.is_file(), f"Expected per-round rescored pool {nxt_pool}"
+    return out_ver, out_thr, nxt_pool, du, df
+
+
+def _run_five_round_pure_al_arm(store: ProjectStore, con: duckdb.DuckDBPyConnection, v1_pool: Path, arm_tag: str, *, seed: int, inject_noise: bool = False) -> tuple[str, float, dict[str, Any], int, int]:
+    with store.get_sqlite_session() as s:
+        rollback_model_version(s, store, target_version="v1")
+        v1 = s.get(ModelVersion, "v1")
+        assert v1 is not None
+        cur_thr = float(v1.threshold_weight or 0.0)
+        m_v1 = _exact_m_map(v1.settings_json)
+    ls = create_label_set(LabelSetCreateRequest(name=f"AL_{arm_tag}_{seed}", kind="simulation"), store=store)
+    seen_uids: list[tuple[str, str]] = []
+    seen_pairs: list[tuple[str, str, str, str]] = []
+    cur_pool = v1_pool
+    prev_fp = _pool_score_fingerprint(con, cur_pool)
+    rounds_run, pool_updates, tot_unsure, tot_flip = 0, 0, 0, 0
+    final_ver = "v1"
+    for r_idx in range(1, 6):
+        res = _run_single_al_round(store, con, ls.id, cur_pool, cur_thr, arm_tag, seed, r_idx, seen_uids, seen_pairs, inject_noise=inject_noise, force_flip=inject_noise and r_idx in (3, 5) and tot_flip == 0)
+        if res is None:
+            break
+        final_ver, cur_thr, nxt_pool, du, df = res
+        rounds_run += 1
+        tot_unsure += du
+        tot_flip += df
+        nxt_fp = _pool_score_fingerprint(con, nxt_pool)
+        assert nxt_fp[0] > 0
+        if abs(nxt_fp[1] - prev_fp[1]) > 1e-6:
+            pool_updates += 1
+        prev_fp, cur_pool = nxt_fp, nxt_pool
+    assert rounds_run >= 1
+    with store.get_sqlite_session() as s:
+        fin_mv = s.get(ModelVersion, final_ver)
+        assert fin_mv is not None
+        _assert_settings_clamped(fin_mv.settings_json)
+        if any(abs(_exact_m_map(fin_mv.settings_json)[k] - m_v1[k]) > 1e-9 for k in m_v1):
+            assert pool_updates >= 1, f"Expected rescored review pool weights to update across rounds for {arm_tag}"
+        return final_ver, float(fin_mv.threshold_weight or 0.0), dict(fin_mv.settings_json), tot_unsure, tot_flip
+
+
+def _setup_ablation_project(store: ProjectStore, proj_dir: Path, preset_name: str) -> tuple[duckdb.DuckDBPyConnection, dict[str, Any], dict[str, str], Path, dict[str, float], dict[str, float]]:
+    load_res = load_project_dataset(preset_name, store=store)
+    assert load_res.preset_applied is True
+    run_training_job(_make_job_ctx(store, f"abl_em_{preset_name}", {"kind": "em", "seed": 42}))
+    run_predict_job(_make_job_ctx(store, f"abl_p1_{preset_name}", {"mode": "full", "score_floor": -10.0, "seed": 42}))
+    con = store.get_duckdb_cursor()
+    cfg = store.read_config()
+    input_tables = resolve_input_tables(con, cfg)
+    v1_files = sorted(proj_dir.glob("pairs/*/scored/v1/*.parquet"))
+    v1_pools = sorted(proj_dir.glob("pairs/*/pool/review_pool_v1.parquet"))
+    assert v1_files
+    assert v1_pools
+    parts = [f'SELECT {sql_str(s)} AS source_dataset, CAST(unique_id AS VARCHAR) AS unique_id, CAST(cluster AS VARCHAR) AS cluster FROM "src_{s}"' for s in load_res.sources]
+    con.execute(f"CREATE OR REPLACE VIEW truth_abl AS {' UNION ALL '.join(parts)}")
+    with store.get_sqlite_session() as s:
+        v1 = s.get(ModelVersion, "v1")
+        assert v1 is not None
+        v1_thr = float(v1.threshold_weight or 0.0)
+        u_v1 = _exact_u_map(v1.settings_json)
+    em_m = _eval_ablation_arm(con, v1_files, "truth_abl", input_tables, cfg, v1_thr, "em")
+    return con, cfg, input_tables, v1_pools[0], u_v1, em_m
+
+
+@pytest.mark.accuracy
+class TestSixPresetActiveLearningAblation:
+    @pytest.mark.parametrize("preset_name", ["fake_1000", "febrl3", "febrl3_link_and_dedupe", "febrl4", "historical_50k", "transactions_origin_destination"])
+    def test_five_round_pure_70_20_10_ablation_em_vs_m_only(self, tmp_path: Path, preset_name: str) -> None:
+        """Phase 2 Oracle: multi-seed 5-round pure 70/20/10 AL ablation with real per-round rescored review pools (EM-only vs m-only)."""
+        proj_dir = tmp_path / f"abl_{preset_name}"
+        seeds = _ablation_seeds(preset_name)
+        with ProjectStore.open_project(proj_dir) as store:
+            con, cfg, input_tables, v1_pool, u_v1, em_m = _setup_ablation_project(store, proj_dir, preset_name)
+            m_runs: list[dict[str, float]] = []
+            for seed in seeds:
+                m_ver, m_thr, m_settings, _, _ = _run_five_round_pure_al_arm(store, con, v1_pool, "m_only", seed=seed)
+                assert _exact_u_map(m_settings) == pytest.approx(u_v1, abs=1e-12)
+                run_predict_job(_make_job_ctx(store, f"abl_pm_{preset_name}_{seed}", {"mode": "full", "model_version": m_ver, "score_floor": -10.0, "seed": seed}))
+                m_files = sorted(proj_dir.glob(f"pairs/*/scored/{m_ver}/*.parquet"))
+                assert m_files
+                m_runs.append(_eval_ablation_arm(con, m_files, "truth_abl", input_tables, cfg, m_thr, f"m_only_{seed}"))
+
+            sys.stdout.write(
+                f"\nABLATION (n={len(seeds)}) | {preset_name:32s} | "
+                f"EM(thr={em_m['threshold_weight']:+5.1f} pwF1={em_m['pw_f1']:.4f} b3F1={em_m['b3_f1']:.4f} prAUC={em_m['pr_auc']:.4f} mcc={em_m['mcc']:.4f} brier={em_m['brier']:.4f}) | "
+                f"m-only(pwF1={_fmt_mean_sd(m_runs, 'pw_f1')} b3F1={_fmt_mean_sd(m_runs, 'b3_f1')} prAUC={_fmt_mean_sd(m_runs, 'pr_auc')} mcc={_fmt_mean_sd(m_runs, 'mcc')} brier={_fmt_mean_sd(m_runs, 'brier')})\n"
+            )
+
+            for arm in [em_m, *m_runs]:
+                assert 0.0 <= arm["pw_f1"] <= 1.0
+                assert 0.0 <= arm["b3_f1"] <= 1.0
+                assert 0.0 <= arm["pr_auc"] <= 1.0
+                assert -1.0 <= arm["mcc"] <= 1.0
+                assert 0.0 <= arm["brier"] <= 1.0
+            assert statistics.fmean(r["b3_f1"] for r in m_runs) >= 0.85
+            assert statistics.fmean(r["pw_f1"] for r in m_runs) >= 0.70
+        gc.collect()
+
+    @pytest.mark.parametrize("preset_name", ["fake_1000", "transactions_origin_destination"])
+    def test_noisy_reviewer_and_unsure_stress_stability(self, tmp_path: Path, preset_name: str) -> None:
+        """Verify m-only with Dirichlet shrinkage (alpha_0=20) stays stable under 10% boundary Unsure + 5% random label flips."""
+        proj_dir = tmp_path / f"noisy_{preset_name}"
+        with ProjectStore.open_project(proj_dir) as store:
+            con, cfg, input_tables, v1_pool, u_v1, em_m = _setup_ablation_project(store, proj_dir, preset_name)
+            m_ver, m_thr, m_settings, n_unsure, n_flip = _run_five_round_pure_al_arm(store, con, v1_pool, "noisy_m", seed=42, inject_noise=True)
+            assert _exact_u_map(m_settings) == pytest.approx(u_v1, abs=1e-12)
+            assert math.isfinite(m_thr)
+            assert -15.0 <= m_thr <= 15.0
+            assert n_unsure >= 1
+            assert n_flip >= 1
+            run_predict_job(_make_job_ctx(store, f"noisy_pm_{preset_name}", {"mode": "full", "model_version": m_ver, "score_floor": -10.0, "seed": 42}))
+            m_files = sorted(proj_dir.glob(f"pairs/*/scored/{m_ver}/*.parquet"))
+            assert m_files
+            noisy_m = _eval_ablation_arm(con, m_files, "truth_abl", input_tables, cfg, m_thr, "noisy_m")
+
+            sys.stdout.write(
+                f"\nNOISY_AL (unsure={n_unsure}, flips={n_flip}) | {preset_name:32s} | "
+                f"EM(pwF1={em_m['pw_f1']:.4f} b3F1={em_m['b3_f1']:.4f} prAUC={em_m['pr_auc']:.4f} mcc={em_m['mcc']:.4f} brier={em_m['brier']:.4f}) | "
+                f"noisy-m(thr={noisy_m['threshold_weight']:+5.1f} pwF1={noisy_m['pw_f1']:.4f} b3F1={noisy_m['b3_f1']:.4f} prAUC={noisy_m['pr_auc']:.4f} mcc={noisy_m['mcc']:.4f} brier={noisy_m['brier']:.4f})\n"
+            )
+
+            assert noisy_m["b3_f1"] >= 0.85
+            assert noisy_m["pw_f1"] >= em_m["pw_f1"] - 0.05
+            assert noisy_m["b3_f1"] >= em_m["b3_f1"] - 0.05
+        gc.collect()

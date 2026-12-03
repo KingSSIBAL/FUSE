@@ -3,7 +3,7 @@
  * Do not edit manually.
  * FUSE Engine API
  * FUSE record linkage, deduplication, and entity resolution engine REST API
- * OpenAPI spec version: 0.2.0
+ * OpenAPI spec version: 0.3.0
  */
 
 export * from './benchmarkDatasetInfo.ts';
@@ -31,6 +31,7 @@ export * from './clusterMetricsDetailResponse.ts';
 export * from './clusterMetricsDetailResponseSizeHistogram.ts';
 export * from './clusterMetricsDetailResponseSuspiciousClustersItem.ts';
 export * from './clusterRequest.ts';
+export * from './clusterRequestMethod.ts';
 export * from './clusterRequestTiesMethod.ts';
 export * from './clusterSummaryItem.ts';
 export * from './columnSchema.ts';

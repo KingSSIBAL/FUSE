@@ -355,9 +355,13 @@ def _hydrate_sources(tc: duckdb.DuckDBPyConnection, sdir: Path, cfg: dict[str, A
         with suppress(Exception):
             cols = [r[0] for r in tc.execute(f"DESCRIBE SELECT * FROM read_parquet({sql_str(rpq)})").fetchall()]
             cmap = resolve_source_column_mapping(cfg_srcs, pq_f.stem, cols)
-            sel = ", ".join(format_mapped_select_cols(cols, cmap)) if cmap else "*"
-            row_expr = "" if "__row" in cols else "row_number() OVER () AS __row, "
-            _mount_view(tc, vn, f"SELECT {row_expr}{sel} FROM read_parquet({sql_str(rpq)})", mounted)
+            if "__row" not in cols and cols and "file_row_number" not in {c.lower() for c in cols}:
+                sel = ", ".join(format_mapped_select_cols(cols, cmap))
+                _mount_view(tc, vn, f"SELECT file_row_number + 1 AS __row, {sel} FROM read_parquet({sql_str(rpq)}, file_row_number=true)", mounted)
+            else:
+                sel = ", ".join(format_mapped_select_cols(cols, cmap)) if cmap else "*"
+                row_expr = "" if "__row" in cols else "row_number() OVER () AS __row, "
+                _mount_view(tc, vn, f"SELECT {row_expr}{sel} FROM read_parquet({sql_str(rpq)})", mounted)
 
 
 def _active_ver(cfg: dict[str, Any]) -> str:
@@ -487,7 +491,7 @@ def write_parquet_atomic(store: Any, query_sql: str, target_path: Path | str, *,
 
 
 def _new_meta(cfg: dict[str, Any]) -> Meta:
-    return Meta(id=1, schema_version=CURRENT_SCHEMA_VERSION, fused_version="0.2.0", draft_config_json=cfg, stage_state_json=default_stage_state(), table_counts_json={})
+    return Meta(id=1, schema_version=CURRENT_SCHEMA_VERSION, fused_version="0.3.0", draft_config_json=cfg, stage_state_json=default_stage_state(), table_counts_json={})
 
 
 def _read_yaml_dict(yaml_path: Path) -> dict[str, Any] | None:

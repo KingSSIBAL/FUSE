@@ -9,6 +9,9 @@ from unittest.mock import patch
 
 import duckdb
 import pytest
+from hypothesis import given
+from hypothesis import settings as hyp_settings
+from hypothesis import strategies as st
 
 from fused_engine import sqlutil
 from fused_engine.api.routers import dashboard
@@ -22,7 +25,266 @@ from fused_engine.storage.models import Job, ModelVersion
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
+
+
+def test_splink_cluster_sbl_variants_and_sources() -> None:
+    """Verify SBL score modes, source-dataset resolution/sanitization, zero-edge fallback, and multi-iter tie breaking."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE s_n (unique_id INT, label VARCHAR); INSERT INTO s_n VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'); "
+            "CREATE TABLE s_emp (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+            "CREATE TABLE s_self (unique_id_l INT, unique_id_r INT); INSERT INTO s_self VALUES (1,1); "
+            "CREATE TABLE s_mp (unique_id_l INT, unique_id_r INT, match_probability DOUBLE); INSERT INTO s_mp VALUES (1,2,0.9),(1,3,0.7); "
+            "CREATE TABLE s_unw (unique_id_l INT, unique_id_r INT); INSERT INTO s_unw VALUES (1,2); "
+            "CREATE TABLE s_hw_p (unique_id_l INT, unique_id_r INT, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO s_hw_p VALUES (1,2,5.0,0.8),(1,3,5.0,0.95); "
+            "CREATE TABLE s_ch (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO s_ch VALUES (1,2,10.0),(2,3,8.0),(3,4,6.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "s_n", "s_emp", "o_emp")
+        assert dict(con.execute("SELECT unique_id, (cluster_id, label) FROM o_emp").fetchall()) == {1: ("1", "a"), 2: ("2", "b"), 3: ("3", "c"), 4: ("4", "d")}
+
+        splink_cluster.cluster_single_best_links_standalone(con, "s_n", "s_self", "o_self")
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM o_self").fetchall()}) == 4
+
+        splink_cluster.cluster_single_best_links_standalone(con, "s_n", "s_mp", "o_mp")
+        mp_m = dict(con.execute("SELECT unique_id, cluster_id FROM o_mp").fetchall())
+        assert mp_m[1] == mp_m[2] != mp_m[3]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "s_n", "s_unw", "o_unw")
+        unw_m = dict(con.execute("SELECT unique_id, cluster_id FROM o_unw").fetchall())
+        assert unw_m[1] == unw_m[2] != unw_m[3]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "s_n", "s_hw_p", "o_hwp", ties_method="highest_weight")
+        hwp_m = dict(con.execute("SELECT unique_id, cluster_id FROM o_hwp").fetchall())
+        assert hwp_m[1] == hwp_m[3] != hwp_m[2]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "s_n", "s_ch", "o_ch")
+        ch_m = dict(con.execute("SELECT unique_id, cluster_id FROM o_ch").fetchall())
+        assert ch_m[1] == ch_m[2] != ch_m[3]
+        assert ch_m[3] == ch_m[4]
+
+        con.execute(
+            "CREATE TABLE s_star_n (unique_id INT); INSERT INTO s_star_n SELECT range FROM range(1, 11); CREATE TABLE s_star_e (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO s_star_e SELECT 1, range, 5.0 FROM range(2, 11);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "s_star_n", "s_star_e", "o_rdef", ties_method="random")
+        splink_cluster.cluster_single_best_links_standalone(con, "s_star_n", "s_star_e", "o_r42", ties_method="random", seed=42)
+        assert con.execute("SELECT unique_id, cluster_id FROM o_rdef ORDER BY 1").fetchall() == con.execute("SELECT unique_id, cluster_id FROM o_r42 ORDER BY 1").fetchall()
+
+        splink_cluster.cluster_single_best_links_standalone(con, "s_n", "s_mp", "o_drp", ties_method="".join(["dr", "op"]))
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM o_drp").fetchall()}) == 3
+    finally:
+        con.close()
+
+
+def test_splink_cluster_sbl_multisource_edge_cases() -> None:
+    """Verify SBL 1-source/2-source/special-char source resolution and colon-UID fallback guards."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE n_hs (source_dataset VARCHAR, unique_id INT); "
+            "INSERT INTO n_hs VALUES ('crm-prod',1),('crm-prod',2),('erp prod',1); "
+            "CREATE TABLE e_intra (source_dataset_l VARCHAR, unique_id_l INT, source_dataset_r VARCHAR, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO e_intra VALUES ('crm-prod',1,'crm-prod',2,9.0); "
+            "CREATE TABLE e_both (source_dataset_l VARCHAR, unique_id_l INT, source_dataset_r VARCHAR, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO e_both VALUES ('crm-prod',1,'crm-prod',2,9.0),('crm-prod',1,'erp prod',1,5.0); "
+            "CREATE TABLE n_1s (source_dataset VARCHAR, unique_id INT); INSERT INTO n_1s VALUES ('only',1),('only',2); "
+            "CREATE TABLE e_1s (source_dataset_l VARCHAR, unique_id_l INT, source_dataset_r VARCHAR, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO e_1s VALUES ('only',1,'only',2,5.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "n_hs", "e_intra", "o_intra")
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM o_intra").fetchall()}) == 3
+
+        splink_cluster.cluster_single_best_links_standalone(con, "n_hs", "e_both", "o_both")
+        bm = {f"{s}:{u}": c for s, u, c in con.execute("SELECT source_dataset, unique_id, cluster_id FROM o_both").fetchall()}
+        assert bm["crm-prod:1"] == bm["erp prod:1"] != bm["crm-prod:2"]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "n_1s", "e_1s", "o_1s")
+        m1s = dict(con.execute("SELECT unique_id, cluster_id FROM o_1s").fetchall())
+        assert m1s[1] == m1s[2]
+
+        con.execute(
+            "CREATE TABLE np2 (unique_id VARCHAR); INSERT INTO np2 VALUES ('a:1'),('a:2'),('b:1'); "
+            "CREATE TABLE ep2 (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO ep2 VALUES ('a:1','a:2',9.0),('a:1','b:1',5.0); "
+            "CREATE TABLE nb (unique_id VARCHAR); INSERT INTO nb VALUES ('a:1'),('plain'); "
+            "CREATE TABLE eb (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO eb VALUES ('a:1','plain',5.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "np2", "ep2", "o_p2")
+        p2 = dict(con.execute("SELECT unique_id, cluster_id FROM o_p2").fetchall())
+        assert p2["a:1"] == p2["b:1"] != p2["a:2"]
+
+        splink_cluster.cluster_single_best_links_standalone(con, "nb", "eb", "o_nb")
+        nb = dict(con.execute("SELECT unique_id, cluster_id FROM o_nb").fetchall())
+        assert nb["a:1"] == nb["plain"]
+
+        con.execute(
+            "CREATE TABLE n_hs_r (source_dataset VARCHAR, unique_id INT); INSERT INTO n_hs_r VALUES ('a',1),('b',1),('b',2),('b',3),('b',4); "
+            "CREATE TABLE e_hs_r (source_dataset_l VARCHAR, unique_id_l INT, source_dataset_r VARCHAR, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO e_hs_r VALUES ('a',1,'b',1,5.0),('a',1,'b',2,5.0),('a',1,'b',3,5.0),('a',1,'b',4,5.0); "
+            "CREATE TABLE e_hs_nosrc (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO e_hs_nosrc VALUES (1,2,5.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "n_hs_r", "e_hs_r", "o_hs_r1", ties_method="random", seed=1)
+        splink_cluster.cluster_single_best_links_standalone(con, "n_hs_r", "e_hs_r", "o_hs_r7", ties_method="random", seed=7)
+        assert con.execute("SELECT unique_id, cluster_id FROM o_hs_r1 ORDER BY 1").fetchall() != con.execute("SELECT unique_id, cluster_id FROM o_hs_r7 ORDER BY 1").fetchall()
+        splink_cluster.cluster_single_best_links_standalone(con, "n_hs_r", "e_hs_r", "o_hs_drp", ties_method="drop")
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM o_hs_drp").fetchall()}) == 5
+        splink_cluster.cluster_single_best_links_standalone(con, "n_1s", "e_hs_nosrc", "o_asym")
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM o_asym").fetchall()}) == 1
+    finally:
+        con.close()
+
+
+def test_splink_cluster_active_nodes_and_graph_metrics_edges(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify cluster_active_nodes_standalone fallbacks, GM_* constants, hairball density, centrality rounding, and bridge sort."""
+    assert (splink_cluster.GM_MAX_NON_CLIQUE_EDGES, splink_cluster.GM_TOP_CANDIDATE_CLUSTERS, splink_cluster.GM_BATCH_EDGE_LIMIT) == (200_000, 2_000, 50_000)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE an_all (rec_id VARCHAR); INSERT INTO an_all VALUES ('x'),('y'),('z'); "
+            "CREATE TABLE an_self (left_id VARCHAR, right_id VARCHAR); INSERT INTO an_self VALUES ('x','x'); "
+            "CREATE TABLE an_ed (left_id VARCHAR, right_id VARCHAR); INSERT INTO an_ed VALUES ('x','y');"
+        )
+        splink_cluster.cluster_active_nodes_standalone(con, None, "", "an_e0", node_id_column_name="rec_id")
+        assert con.execute("SELECT COUNT(*) FROM an_e0").fetchone() == (0,)
+        splink_cluster.cluster_active_nodes_standalone(con, None, "", "an_e1", all_nodes_table="an_all", node_id_column_name="rec_id")
+        assert len(con.execute("SELECT DISTINCT cluster_id FROM an_e1").fetchall()) == 3
+        splink_cluster.cluster_active_nodes_standalone(con, "an_all", "an_self", "an_e2", all_nodes_table="an_all", node_id_column_name="rec_id", edge_id_column_name_left="left_id", edge_id_column_name_right="right_id")
+        assert len(con.execute("SELECT DISTINCT cluster_id FROM an_e2").fetchall()) == 3
+        splink_cluster.cluster_active_nodes_standalone(con, None, "an_ed", "an_e3", node_id_column_name="rec_id", edge_id_column_name_left="left_id", edge_id_column_name_right="right_id")
+        m3 = dict(con.execute("SELECT node_id, cluster_id FROM an_e3").fetchall())
+        assert m3 == {"x": m3["x"], "y": m3["x"]}
+
+        con.execute(
+            "CREATE TABLE gm_cl (cluster_id VARCHAR, node_id VARCHAR, source_dataset VARCHAR); "
+            "INSERT INTO gm_cl VALUES ('hb4','1','a'),('hb4','2','a'),('hb4','3','a'),('hb4','4','a'),"
+            "('p7','10','a'),('p7','11','a'),('p7','12','a'),('p7','13','a'),('p7','14','a'),('p7','15','a'),('p7','16','a'); "
+            "CREATE TABLE gm_ed (node_id_l VARCHAR, node_id_r VARCHAR); "
+            "INSERT INTO gm_ed VALUES ('1','2'),('2','3'),('3','4'),('10','11'),('11','12'),('12','13'),('13','14'),('14','15'),('15','16');"
+        )
+        _chb, _bhb, d_hb = splink_cluster.compute_splink_graph_metrics(con, "gm_cl", "gm_ed", hairball_node_cutoff=3)
+        assert d_hb["hb4"] == pytest.approx(0.5, abs=1e-4)
+        assert "1" not in _chb
+
+        cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(con, "gm_cl", "gm_ed", hairball_node_cutoff=7)
+        assert dens["p7"] == pytest.approx(2.0 / 7.0, abs=1e-4)
+        assert (cent["10"], cent["11"]) == (0.1667, 0.3333)
+        assert bridges[0] == ("1", "2")
+        assert ("10", "11") in bridges
+
+        cent_off, _br_off, _d_off = splink_cluster.compute_splink_graph_metrics(con, "gm_cl", "gm_ed", include_node_centrality=False, hairball_node_cutoff=10)
+        assert cent_off == {}
+
+        con.execute(
+            "CREATE TABLE gm_int_c (cluster_id VARCHAR, unique_id INT); INSERT INTO gm_int_c VALUES ('b',1),('b',2),('b',10),('k3',20),('k3',21),('k3',22),('z0',30),('z0',31); "
+            "CREATE TABLE gm_int_e (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO gm_int_e VALUES (1,2,5.0),(1,10,5.0),(20,21,5.0),(21,22,5.0),(20,22,5.0);"
+        )
+        _ci, br_i, di = splink_cluster.compute_splink_graph_metrics(con, "gm_int_c", "gm_int_e")
+        assert br_i == [(1, 10), (1, 2)]
+        assert di["z0"] == 0.0
+
+        monkeypatch.setattr(splink_cluster, "GM_MAX_NON_CLIQUE_EDGES", 1)
+        monkeypatch.setattr(splink_cluster, "GM_TOP_CANDIDATE_CLUSTERS", 1)
+        _cc, _bc, d_nodens = splink_cluster.compute_splink_graph_metrics(con, "gm_int_c", "gm_int_e", include_cluster_density=False)
+        assert d_nodens == {}
+    finally:
+        con.close()
+
+
+def test_splink_cluster_hairball_limits_and_bridge_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify hairball edge-limit scaling, singleton+hairball filtering, bridge ordering, and capping equality boundaries."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE c_edge (cluster_id VARCHAR, unique_id INT); "
+            "INSERT INTO c_edge SELECT 'c108', i::INT FROM range(1, 109) t(i); "
+            "CREATE TABLE e_edge AS SELECT a.i::INT AS unique_id_l, b.i::INT AS unique_id_r, 5.0::DOUBLE AS match_weight "
+            "FROM range(1, 109) a(i) JOIN range(1, 109) b(i) ON a.i < b.i;"
+        )
+        _ce, br_edge, d_edge = splink_cluster.compute_splink_graph_metrics(con, "c_edge", "e_edge", hairball_node_cutoff=600)
+        assert d_edge["c108"] == 1.0
+        assert br_edge == []
+
+        con.execute(
+            "CREATE TABLE c_edge_hi AS SELECT 'c111' AS cluster_id, i::INT AS unique_id FROM range(1, 112) t(i); "
+            "CREATE TABLE e_edge_hi AS SELECT a.i::INT AS unique_id_l, b.i::INT AS unique_id_r, 5.0::DOUBLE AS match_weight "
+            "FROM range(1, 112) a(i) JOIN range(1, 112) b(i) ON a.i < b.i;"
+        )
+        c_hi, _b_hi, d_hi = splink_cluster.compute_splink_graph_metrics(con, "c_edge_hi", "e_edge_hi", hairball_node_cutoff=600)
+        assert c_hi == {}
+        assert d_hi["c111"] == 1.0
+
+        con.execute(
+            "CREATE TABLE c_mix_hb (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO c_mix_hb SELECT 'hb7', 'h' || i::VARCHAR FROM range(1, 8) t(i) "
+            "UNION ALL VALUES ('norm', 'b'), ('norm', 'a'), ('sng', 'z'); "
+            "CREATE TABLE e_mix_hb (source_dataset_l VARCHAR, source_dataset_r VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO e_mix_hb SELECT 's1', 's1', 'h' || i::VARCHAR, 'h' || (i + 1)::VARCHAR, 5.0 FROM range(1, 7) t(i) "
+            "UNION ALL VALUES ('s1', 's1', 'b', 'a', 5.0);"
+        )
+        cmh, bmh, dmh = splink_cluster.compute_splink_graph_metrics(con, "c_mix_hb", "e_mix_hb", hairball_node_cutoff=6)
+        assert dmh["hb7"] == 0.2857
+        assert dmh["norm"] == 1.0
+        assert "sng" not in dmh
+        assert bmh == [("a", "b")]
+        assert "h1" not in cmh
+
+        con.execute(
+            "CREATE TABLE c_eq_cap (cluster_id VARCHAR, unique_id INT); "
+            "INSERT INTO c_eq_cap VALUES ('a1',1),('a1',2),('a1',3),('b1',10),('b1',11),('b1',12); "
+            "CREATE TABLE e_eq_cap (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO e_eq_cap VALUES (1,2,5.0),(2,3,5.0),(10,11,5.0),(11,12,5.0);"
+        )
+        monkeypatch.setattr(splink_cluster, "GM_MAX_NON_CLIQUE_EDGES", 4)
+        monkeypatch.setattr(splink_cluster, "GM_TOP_CANDIDATE_CLUSTERS", 1)
+        _ceq, beq, _deq = splink_cluster.compute_splink_graph_metrics(con, "c_eq_cap", "e_eq_cap")
+        assert len(beq) == 4
+    finally:
+        con.close()
+
+
+def test_splink_cluster_ranking_cutoff_and_asymmetric_columns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify hairball cutoff=0/500/501 boundaries, right-only node_id_r adaptation, and sparse candidate ranking."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE c_z (cluster_id VARCHAR, unique_id INT); INSERT INTO c_z VALUES ('c2',1),('c2',2),('s1',3); CREATE TABLE e_z (unique_id_l INT, node_id_r INT); INSERT INTO e_z VALUES (1,2);")
+        cz, _bz, dz = splink_cluster.compute_splink_graph_metrics(con, "c_z", "e_z", hairball_node_cutoff=0)
+        assert cz == {}
+        assert dz == {"c2": 1.0}
+        cz2, bz2, _dz2 = splink_cluster.compute_splink_graph_metrics(con, "c_z", "e_z", hairball_node_cutoff=5)
+        assert bz2 == [(1, 2)]
+        assert cz2 == {1: 1.0, 2: 1.0}
+
+        con.execute(
+            "CREATE TABLE c_500 AS SELECT 'n500' AS cluster_id, i::INT AS unique_id FROM range(1, 501) t(i); "
+            "CREATE TABLE e_500 AS SELECT 1::INT AS unique_id_l, i::INT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(2, 501) t(i); "
+            "CREATE TABLE c_501 AS SELECT 'n501' AS cluster_id, i::INT AS unique_id FROM range(1, 502) t(i); "
+            "CREATE TABLE e_501 AS SELECT 1::INT AS unique_id_l, i::INT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(2, 502) t(i);"
+        )
+        c500, _b500, d500 = splink_cluster.compute_splink_graph_metrics(con, "c_500", "e_500")
+        c501, _b501, d501 = splink_cluster.compute_splink_graph_metrics(con, "c_501", "e_501")
+        assert 1 in c500
+        assert d500["n500"] > 0.0
+        assert c501 == {}
+        assert "n501" in d501
+
+        con.execute(
+            "CREATE TABLE c_rk (cluster_id VARCHAR, unique_id INT); "
+            "INSERT INTO c_rk SELECT 'sp5', i::INT FROM range(1, 6) t(i) UNION ALL SELECT 'dn6', (10 + i)::INT FROM range(1, 7) t(i); "
+            "CREATE TABLE e_rk (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO e_rk SELECT i::INT, (i + 1)::INT, 5.0::DOUBLE FROM range(1, 5) t(i) "
+            "UNION ALL SELECT (10 + a.i)::INT, (10 + b.i)::INT, 5.0::DOUBLE FROM range(1, 7) a(i) JOIN range(1, 7) b(i) ON a.i < b.i AND NOT (a.i = 1 AND b.i = 2);"
+        )
+        monkeypatch.setattr(splink_cluster, "GM_MAX_NON_CLIQUE_EDGES", 1)
+        monkeypatch.setattr(splink_cluster, "GM_TOP_CANDIDATE_CLUSTERS", 1)
+        crk, brk, _drk = splink_cluster.compute_splink_graph_metrics(con, "c_rk", "e_rk")
+        assert set(crk) == {1, 2, 3, 4, 5}
+        assert len(brk) == 4
+    finally:
+        con.close()
 
 
 def test_p12_50m_truth_explosion_guard_and_null_truth_regressions() -> None:
@@ -781,5 +1043,235 @@ def test_splink_graph_metrics_chunked_fetchmany_and_singleton_exclusion(monkeypa
             assert not hasattr(splink_cluster, "_filter_singleton_clusters")
         finally:
             splink_cluster._drop_tbls(con, *drops_s)
+    finally:
+        con.close()
+
+
+def _spy_igraph_batches(monkeypatch: pytest.MonkeyPatch, con: duckdb.DuckDBPyConnection) -> list[tuple[set[str], int]]:
+    from fused_engine.splink_layer.predict import create_splink_linker as orig_create
+
+    batches: list[tuple[set[str], int]] = []
+
+    def _wrapped_create(*args: Any, **kwargs: Any) -> Any:
+        lnk: Any = orig_create(*args, **kwargs)
+        orig_gm = lnk.clustering.compute_graph_metrics
+
+        def _wrapped_gm(dp: Any, dc: Any, **gkw: Any) -> Any:
+            cids = {str(r[0]) for r in con.execute(f'SELECT DISTINCT cluster_id FROM "{dc.physical_name}"').fetchall()}
+            ec_row = con.execute(f'SELECT COUNT(*) FROM "{dp.physical_name}"').fetchone()
+            batches.append((cids, int(ec_row[0]) if ec_row else 0))
+            return orig_gm(dp, dc, **gkw)
+
+        monkeypatch.setattr(lnk.clustering, "compute_graph_metrics", _wrapped_gm)
+        return lnk
+
+    monkeypatch.setattr(splink_cluster, "create_splink_linker", _wrapped_create)
+    return batches
+
+
+def test_graph_metrics_skips_complete_cliques_and_preserves_exact_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify complete cliques (N >= 3, E == N*(N-1)/2) bypass igraph while preserving exact density, centrality, and bridges."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_mix AS "
+            "SELECT 'k3' AS cluster_id, i::BIGINT AS unique_id FROM range(1, 4) t(i) "
+            "UNION ALL SELECT 'k5', (10 + i)::BIGINT FROM range(1, 6) t(i) "
+            "UNION ALL SELECT 'chain4', (100 + i)::BIGINT FROM range(1, 5) t(i) "
+            "UNION ALL SELECT 'pair2', (200 + i)::BIGINT FROM range(1, 3) t(i); "
+            "CREATE TABLE ed_mix AS "
+            "SELECT a.i::BIGINT AS unique_id_l, b.i::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(1, 4) a(i) JOIN range(1, 4) b(i) ON a.i < b.i "
+            "UNION ALL SELECT (10 + a.i)::BIGINT, (10 + b.i)::BIGINT, 5.0::DOUBLE FROM range(1, 6) a(i) JOIN range(1, 6) b(i) ON a.i < b.i "
+            "UNION ALL SELECT (100 + i)::BIGINT, (101 + i)::BIGINT, 5.0::DOUBLE FROM range(1, 4) t(i) "
+            "UNION ALL SELECT 201::BIGINT, 202::BIGINT, 5.0::DOUBLE; "
+            "CREATE TABLE cl_only_cq AS SELECT cluster_id, unique_id FROM cl_mix WHERE cluster_id IN ('k3', 'k5'); "
+            "CREATE TABLE ed_only_cq AS SELECT unique_id_l, unique_id_r, match_weight FROM ed_mix WHERE unique_id_l < 100;"
+        )
+        batches = _spy_igraph_batches(monkeypatch, con)
+        cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(con, "cl_mix", "ed_mix")
+        seen_cids = {cid for cset, _ in batches for cid in cset}
+        assert seen_cids == {"chain4", "pair2"}
+        assert dens["k3"] == 1.0
+        assert dens["k5"] == 1.0
+        assert dens["pair2"] == 1.0
+        assert dens["chain4"] == pytest.approx(0.5, abs=1e-4)
+        assert all(cent[uid] == 1.0 for uid in (1, 2, 3, 11, 12, 13, 14, 15, 201, 202))
+        assert set(bridges) == {(101, 102), (102, 103), (103, 104), (201, 202)}
+
+        batches.clear()
+        cq_cent, cq_br, cq_dens = splink_cluster.compute_splink_graph_metrics(con, "cl_only_cq", "ed_only_cq")
+        assert batches == []
+        assert cq_br == []
+        assert cq_dens == {"k3": 1.0, "k5": 1.0}
+        assert all(cq_cent[uid] == 1.0 for uid in (1, 2, 3, 11, 12, 13, 14, 15))
+
+        batches.clear()
+        gm = runner.compute_cluster_graph_metrics(con, "cl_mix", scored_table="ed_mix", threshold_match_weight=0.0)
+        assert {cid for cset, _ in batches for cid in cset} == {"chain4", "pair2"}
+        assert all(gm.node_centrality[uid] == 1.0 for uid in (1, 2, 3, 11, 12, 13, 14, 15, 201, 202))
+        assert set(gm.bridge_edges) == {(101, 102), (102, 103), (103, 104), (201, 202)}
+        assert gm.density_summary["min_density"] == pytest.approx(0.5, abs=1e-4)
+        assert gm.density_summary["max_density"] == 1.0
+    finally:
+        con.close()
+
+
+def test_graph_metrics_caps_non_clique_candidates_and_batches_igraph(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify non-clique >cap ranking to top-K and <=batch_limit igraph batching while keeping hairball gate intact."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_cap AS "
+            "SELECT 'hb' AS cluster_id, i::BIGINT AS unique_id FROM range(1, 506) t(i) "
+            "UNION ALL SELECT 'cq_' || g::VARCHAR, (10000 + g * 10 + k)::BIGINT FROM range(1, 4) g(g), range(1, 5) k(k) "
+            "UNION ALL SELECT 'hi_' || g::VARCHAR, (20000 + g * 100 + k)::BIGINT FROM range(1, 4) g(g), range(1, 23) k(k) "
+            "UNION ALL SELECT 'lo_' || g::VARCHAR, (30000 + g * 10 + k)::BIGINT FROM range(1, 11) g(g), range(1, 5) k(k); "
+            "CREATE TABLE ed_cap AS "
+            "SELECT i::BIGINT AS unique_id_l, (i + 1)::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(1, 505) t(i) "
+            "UNION ALL SELECT (10000 + g * 10 + a.k)::BIGINT, (10000 + g * 10 + b.k)::BIGINT, 5.0::DOUBLE FROM range(1, 4) g(g), range(1, 5) a(k) JOIN range(1, 5) b(k) ON a.k < b.k "
+            "UNION ALL SELECT (20000 + g * 100 + k)::BIGINT, (20000 + g * 100 + k + 1)::BIGINT, 5.0::DOUBLE FROM range(1, 4) g(g), range(1, 22) k(k) "
+            "UNION ALL SELECT (30000 + g * 10 + k)::BIGINT, (30000 + g * 10 + k + 1)::BIGINT, 5.0::DOUBLE FROM range(1, 11) g(g), range(1, 4) k(k); "
+            "CREATE TABLE cl_batch AS SELECT 'ch_' || g::VARCHAR AS cluster_id, (g * 10 + k)::BIGINT AS unique_id FROM range(1, 7) g(g), range(1, 6) k(k); "
+            "CREATE TABLE ed_batch AS SELECT (g * 10 + k)::BIGINT AS unique_id_l, (g * 10 + k + 1)::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(1, 7) g(g), range(1, 5) k(k);"
+        )
+        monkeypatch.setattr(splink_cluster, "GM_MAX_NON_CLIQUE_EDGES", 30)
+        monkeypatch.setattr(splink_cluster, "GM_TOP_CANDIDATE_CLUSTERS", 5)
+        monkeypatch.setattr(splink_cluster, "GM_BATCH_EDGE_LIMIT", 10)
+
+        batches = _spy_igraph_batches(monkeypatch, con)
+        _cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(con, "cl_cap", "ed_cap", hairball_node_cutoff=500)
+        seen = {cid for cset, _ in batches for cid in cset}
+        assert len(seen) == 5
+        assert {"hi_1", "hi_2", "hi_3"} <= seen
+        assert "hb" not in seen
+        assert seen.isdisjoint({"cq_1", "cq_2", "cq_3"})
+        assert "hb" in dens
+        assert all(f"cq_{g}" in dens and dens[f"cq_{g}"] == 1.0 for g in range(1, 4))
+        assert all(f"lo_{g}" in dens for g in range(1, 11))
+        assert len(bridges) >= 63
+
+        batches.clear()
+        gm = runner.compute_cluster_graph_metrics(con, "cl_cap", scored_table="ed_cap", threshold_match_weight=0.0, hairball_node_cutoff=500)
+        seen_gm = {cid for cset, _ in batches for cid in cset}
+        assert len(seen_gm) == 5
+        assert {"hi_1", "hi_2", "hi_3"} <= seen_gm
+        assert "hb" not in seen_gm
+        hb_items = [c for c in gm.suspicious_clusters if c["cluster_id"] == "hb"]
+        assert len(hb_items) == 1
+        assert hb_items[0]["is_oversized_hairball"] is True
+        assert all(not c["is_oversized_hairball"] for c in gm.suspicious_clusters if c["cluster_id"] != "hb")
+
+        batches.clear()
+        monkeypatch.setattr(splink_cluster, "_GM_FETCH_CHUNK_SIZE", 2)
+        _bc, b_bridges, b_dens = splink_cluster.compute_splink_graph_metrics(con, "cl_batch", "ed_batch")
+        assert len(batches) == 3
+        assert all(ec <= 10 for _, ec in batches)
+        assert len(b_bridges) == 24
+        assert len(b_dens) == 6
+        assert [r[0] for r in con.execute("SHOW TABLES").fetchall() if str(r[0]).startswith(("_fused_gm_", "__splink__"))] == []
+    finally:
+        con.close()
+
+
+def test_sbl_mixed_case_prefixes_and_single_source_dedupe_colon_guard() -> None:
+    """Verify I5b: SBL lowercases source prefixes consistently and skips colon splitting in single-source dedupe_only mode."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE n_case (unique_id VARCHAR); INSERT INTO n_case VALUES ('A:1'), ('a:2'), ('B:1'); "
+            "CREATE TABLE e_case (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO e_case VALUES ('A:1', 'a:2', 9.0), ('A:1', 'B:1', 5.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "n_case", "e_case", "o_case")
+        cm = dict(con.execute("SELECT unique_id, cluster_id FROM o_case").fetchall())
+        assert cm["A:1"] == cm["B:1"]
+        assert cm["a:2"] != cm["A:1"]
+
+        con.execute(
+            "CREATE TABLE n_ded (unique_id VARCHAR); INSERT INTO n_ded VALUES ('ns1:1'), ('ns1:2'), ('ns2:1'); "
+            "CREATE TABLE e_ded (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO e_ded VALUES ('ns1:1', 'ns1:2', 9.0), ('ns1:1', 'ns2:1', 5.0);"
+        )
+        splink_cluster.cluster_single_best_links_standalone(con, "n_ded", "e_ded", "o_ded", link_type="dedupe_only")
+        dm = dict(con.execute("SELECT unique_id, cluster_id FROM o_ded").fetchall())
+        assert dm["ns1:1"] == dm["ns1:2"]
+        assert dm["ns2:1"] != dm["ns1:1"]
+    finally:
+        con.close()
+
+
+def _naive_bcubed(truth: Sequence[str | None], pred: Sequence[str | None]) -> dict[str, float]:
+    n = len(truth)
+    if n == 0:
+        return {"b3_precision": 0.0, "b3_recall": 0.0, "b3_f1": 0.0}
+    t_eff = [f"t:{v}" if v is not None else f"t_s:{i}" for i, v in enumerate(truth)]
+    p_eff = [f"p:{v}" if v is not None else f"p_s:{i}" for i, v in enumerate(pred)]
+    prec = sum(sum(1 for j in range(n) if p_eff[j] == p_eff[i] and t_eff[j] == t_eff[i]) / sum(1 for j in range(n) if p_eff[j] == p_eff[i]) for i in range(n)) / n
+    rec = sum(sum(1 for j in range(n) if t_eff[j] == t_eff[i] and p_eff[j] == p_eff[i]) / sum(1 for j in range(n) if t_eff[j] == t_eff[i]) for i in range(n)) / n
+    f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+    return {"b3_precision": round(prec, 6), "b3_recall": round(rec, 6), "b3_f1": round(f1, 6)}
+
+
+def _run_bcubed_lists(con: duckdb.DuckDBPyConnection, truth: Sequence[str | None], pred: Sequence[str | None]) -> dict[str, float]:
+    con.execute("CREATE OR REPLACE TABLE _b3_t (unique_id VARCHAR, cluster VARCHAR); CREATE OR REPLACE TABLE _b3_p (unique_id VARCHAR, cluster_id VARCHAR);")
+    if truth:
+        con.executemany("INSERT INTO _b3_t VALUES (?, ?)", [(f"u{i}", v) for i, v in enumerate(truth)])
+    pred_rows = [(f"u{i}", v) for i, v in enumerate(pred) if v is not None]
+    if pred_rows:
+        con.executemany("INSERT INTO _b3_p VALUES (?, ?)", pred_rows)
+    return runner.compute_bcubed_metrics(con, "_b3_p", "_b3_t", "cluster")
+
+
+@hyp_settings(max_examples=50, deadline=None)
+@given(pairs=st.lists(st.tuples(st.one_of(st.none(), st.sampled_from(["t0", "t1", "t2", "t3", "t4"])), st.one_of(st.none(), st.sampled_from(["p0", "p1", "p2", "p3", "p4"]))), min_size=1, max_size=18))
+def test_hypothesis_bcubed_matches_naive_o_n2_reference(pairs: list[tuple[str | None, str | None]]) -> None:
+    """Phase 2 Oracle: compute_bcubed_metrics matches the O(N^2) Python reference identically across arbitrary partitions and NULL singletons."""
+    truth = [t for t, _ in pairs]
+    pred = [p for _, p in pairs]
+    con = duckdb.connect(":memory:")
+    try:
+        got = _run_bcubed_lists(con, truth, pred)
+        exp = _naive_bcubed(truth, pred)
+        assert got == exp
+        assert 0.0 <= got["b3_precision"] <= 1.0
+        assert 0.0 <= got["b3_recall"] <= 1.0
+        assert 0.0 <= got["b3_f1"] <= 1.0
+        assert _run_bcubed_lists(con, truth, truth) == {"b3_precision": 1.0, "b3_recall": 1.0, "b3_f1": 1.0}
+    finally:
+        con.close()
+
+
+@hyp_settings(max_examples=30, deadline=None)
+@given(k_big=st.integers(min_value=4, max_value=8), k_other=st.integers(min_value=2, max_value=5))
+def test_hypothesis_bcubed_amigo_2009_axioms(k_big: int, k_other: int) -> None:
+    """Phase 2 Oracle: compute_bcubed_metrics satisfies Amigo et al. (2009) Homogeneity, Completeness, Rag Bag, and Size-vs-Quantity axioms."""
+    con = duckdb.connect(":memory:")
+    try:
+        # 1. Homogeneity: mixing another truth class into a pure cluster strictly lowers precision (and F1)
+        truth_hom = ["A"] * k_big + ["B"] * k_other
+        pure = ["c1"] * k_big + ["c2"] * k_other
+        impure = ["c1"] * (k_big + 1) + ["c2"] * (k_other - 1)
+        m_pure, m_impure = _run_bcubed_lists(con, truth_hom, pure), _run_bcubed_lists(con, truth_hom, impure)
+        assert m_impure["b3_precision"] < m_pure["b3_precision"]
+        assert m_impure["b3_f1"] < m_pure["b3_f1"]
+
+        # 2. Completeness: splitting a truth class across two predicted clusters strictly lowers recall (and F1)
+        split = ["c1a"] * (k_big // 2) + ["c1b"] * (k_big - k_big // 2) + ["c2"] * k_other
+        m_split = _run_bcubed_lists(con, truth_hom, split)
+        assert m_split["b3_precision"] == pytest.approx(1.0)
+        assert m_split["b3_recall"] < m_pure["b3_recall"]
+        assert m_split["b3_f1"] < m_pure["b3_f1"]
+
+        # 3. Rag Bag: placing 1 noise item into a diverse rag-bag cluster beats placing it into a pure cluster
+        truth_rb = ["A"] * k_big + [f"N{i}" for i in range(k_other)] + ["X"]
+        into_rag = ["pure"] * k_big + ["rag"] * (k_other + 1)
+        into_pure = ["pure"] * k_big + ["rag"] * k_other + ["pure"]
+        assert _run_bcubed_lists(con, truth_rb, into_rag)["b3_f1"] > _run_bcubed_lists(con, truth_rb, into_pure)["b3_f1"]
+
+        # 4. Size vs Quantity: one split on a big cluster hurts strictly less than splitting two small pairs
+        truth_svq = ["BIG"] * k_big + ["S1", "S1", "S2", "S2"]
+        split_big = ["b1"] * (k_big - 1) + ["b2", "s1", "s1", "s2", "s2"]
+        split_smalls = ["b1"] * k_big + ["s1a", "s1b", "s2a", "s2b"]
+        assert _run_bcubed_lists(con, truth_svq, split_big)["b3_f1"] > _run_bcubed_lists(con, truth_svq, split_smalls)["b3_f1"]
     finally:
         con.close()

@@ -3,7 +3,7 @@
  * Do not edit manually.
  * FUSE Engine API
  * FUSE record linkage, deduplication, and entity resolution engine REST API
- * OpenAPI spec version: 0.2.0
+ * OpenAPI spec version: 0.3.0
  */
 import type { ConfidenceInterval95 } from './confidenceInterval95.ts';
 import type { DashboardKpisResponseClustersDistribution } from './dashboardKpisResponseClustersDistribution.ts';
@@ -85,4 +85,13 @@ export interface DashboardKpisResponse {
   optimal_threshold_weight?: number | null;
   optimal_threshold_probability?: number | null;
   round_history?: ReviewRoundHistoryItem[];
+  response_rate?: number | null;
+  /** @minimum 0 */
+  n_unsure?: number;
+  f1_manski_lower?: number | null;
+  f1_manski_upper?: number | null;
+  precision_ci_95?: ConfidenceInterval95 | null;
+  recall_ci_95?: ConfidenceInterval95 | null;
+  holdout_stale?: boolean;
+  holdout_stale_reason?: string | null;
 }

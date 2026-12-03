@@ -151,9 +151,10 @@ describe('ClusterExplorer version scoping, hairballs, filters & bridge edges', (
     const qc = createTestQueryClient();
     const { unmount } = renderWithProviders(<ClusterExplorer clusterMetrics={{ total_clusters: 1200, singletons: 400 }} />, { queryClient: qc });
 
-    expect(await screen.findByText('Top 30 largest clusters')).toBeInstanceOf(HTMLElement);
+    expect(await screen.findByText('CL_HI_1')).toBeInstanceOf(HTMLElement);
+    expect(screen.queryByText(/largest clusters/i)).toBeNull();
     await user.click(screen.getByRole('button', { name: 'Next page' }));
-    expect(screen.getByText('Page 2 of 2')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('Page 2 of 60')).toBeInstanceOf(HTMLElement);
     await user.click(screen.getByText('CL_HI_21'));
     expect((await screen.findByRole('alert')).textContent).toContain('Failed to load cluster member records');
 
@@ -793,5 +794,136 @@ describe('ClusterExplorer & AccuracyDashboard math and parity fixes (#18-UI, #20
     const scope = (await screen.findByTestId('holdout-estimator-scope')).textContent ?? '';
     expect(scope).toContain('unit weights');
     expect(scope).toContain('unknown sampling scope');
+  });
+
+  it('renders asymmetric ci_95 when f1_ci95 is null, holdout-stale-alert when holdout_stale is true, and response_rate with n_unsure', async () => {
+    setProject('proj_holdout_h1_h4', 2);
+    server.use(
+      http.get('*/api/v1/dashboard/kpis', () =>
+        HttpResponse.json({
+          ...buildDashboardMetricsResponse({
+            evaluation_source: 'holdout',
+            labels_count: 8,
+            f1: 0.8889,
+            precision: 0.8,
+            recall: 1.0,
+            f1_ci95: null,
+            ci_95: { lower: 0.3826, upper: 0.9139, half_width: 0.2657 },
+          }),
+          response_rate: 0.8,
+          n_unsure: 2,
+          holdout_stale: true,
+          holdout_stale_reason: 'Holdout sample is stale: blocking rules changed (holdout 11112222 vs model 99998888). Resample a fresh holdout set.',
+        }),
+      ),
+    );
+    const { container } = renderWithProviders(<AccuracyDashboard defaultEvalMode="holdout" />);
+    const ciEl = await screen.findByTestId('ht-f1-ci95');
+    expect(ciEl.textContent).toBe('[0.383, 0.914] (approx. 95% CI)');
+    const staleAlert = await screen.findByTestId('holdout-stale-alert');
+    expect(staleAlert).toBeInstanceOf(HTMLElement);
+    expect(staleAlert.textContent).toContain('blocking rules changed');
+    const respRate = await screen.findByTestId('holdout-response-rate');
+    expect(respRate.textContent).toBe('Response rate: 80.0% (2 unsure)');
+    expect(screen.queryByTestId('holdout-manski-bounds')).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+});
+
+describe('AccuracyDashboard Manski Unsure bounds & Precision/Recall 95% CIs', () => {
+  beforeEach(resetDashboardEnv);
+
+  it('renders Manski Unsure bounds and Precision/Recall 95% CIs in holdout mode with axe compliance', async () => {
+    setProject('proj_holdout_manski_ci', 3);
+    server.use(
+      http.get('*/api/v1/dashboard/kpis', () =>
+        HttpResponse.json({
+          ...buildDashboardMetricsResponse({
+            evaluation_source: 'holdout',
+            labels_count: 18,
+            f1: 0.84,
+            precision: 0.8,
+            recall: 0.884,
+            f1_ci95: null,
+            ci_95: { lower: 0.72, upper: 0.94, half_width: 0.11 },
+          }),
+          response_rate: 0.9,
+          n_unsure: 2,
+          f1_manski_lower: 0.65,
+          f1_manski_upper: 0.92,
+          precision_ci_95: { lower: 0.71, upper: 0.89, half_width: 0.09 },
+          recall_ci_95: { lower: 0.42, upper: 1.0, half_width: 0.29 },
+        }),
+      ),
+    );
+    const { container } = renderWithProviders(<AccuracyDashboard defaultEvalMode="holdout" />);
+    expect((await screen.findByTestId('holdout-manski-bounds')).textContent).toBe('Manski Unsure bounds: [0.650, 0.920]');
+    expect((await screen.findByTestId('ht-precision-ci95')).textContent).toBe('95% CI: [0.710, 0.890]');
+    expect((await screen.findByTestId('ht-recall-ci95')).textContent).toBe('95% CI: [0.420, 1.000]');
+    expect(await axe(container)).toHaveNoViolations();
+  });
+});
+
+describe('ClusterExplorer >500 server pagination and min_density pagination', () => {
+  beforeEach(resetDashboardEnv);
+
+  it('paginates past 500 clusters via limit=20/offset, uses limit=21+min_density for density>0, and preserves oversizedCount across pages', async () => {
+    const user = userEvent.setup();
+    const requests: Array<{ limit: string | null; offset: string | null; minDensity: string | null }> = [];
+    const allClusters = Array.from({ length: 650 }, (_, i) =>
+      buildClusterItem({
+        cluster_id: `CL_${String(i + 1).padStart(4, '0')}`,
+        size: i === 0 ? 620 : 4,
+        density: i < 25 ? 0.9 : 0.2,
+        is_oversized_hairball: i === 0,
+      }),
+    );
+
+    server.use(
+      http.get('*/api/v1/outputs/clusters', ({ request }) => {
+        const sp = new URL(request.url).searchParams;
+        const limit = Number(sp.get('limit') ?? '20');
+        const offset = Number(sp.get('offset') ?? '0');
+        const minDensityRaw = sp.get('min_density');
+        requests.push({ limit: sp.get('limit'), offset: sp.get('offset'), minDensity: minDensityRaw });
+        const minD = minDensityRaw != null ? Number(minDensityRaw) : 0;
+        const pool = minD > 0 ? allClusters.filter((c) => c.density >= minD) : allClusters;
+        return HttpResponse.json(pool.slice(offset, offset + limit));
+      }),
+    );
+
+    const { container } = renderWithProviders(
+      <ClusterExplorer
+        clusterMetrics={{
+          total_clusters: 650,
+          singletons: 100,
+          suspicious_clusters: [{ cluster_id: 'CL_0001', size: 620, density: 0.9, reason: 'Oversized hairball', bridge_edges: [], is_oversized_hairball: true }],
+        }}
+      />,
+    );
+
+    expect(await screen.findByText('CL_0002')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('Page 1 of 33')).toBeInstanceOf(HTMLElement);
+    expect(screen.queryByText(/largest clusters/i)).toBeNull();
+    expect(requests[0]).toEqual({ limit: '20', offset: '0', minDensity: null });
+
+    await user.click(screen.getByRole('button', { name: 'Next page' }));
+    expect(await screen.findByText('CL_0021')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('Page 2 of 33')).toBeInstanceOf(HTMLElement);
+    expect(requests[1]).toEqual({ limit: '20', offset: '20', minDensity: null });
+    expect(screen.getByText('Large')).toBeInstanceOf(HTMLElement);
+
+    const densitySlider = screen.getByRole('slider', { name: 'Minimum cluster density filter' });
+    densitySlider.focus();
+    await user.keyboard('{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}');
+
+    expect(await screen.findByText('Page 1 of 2')).toBeInstanceOf(HTMLElement);
+    expect(requests.at(-1)).toEqual({ limit: '21', offset: '0', minDensity: '0.5' });
+
+    await user.click(screen.getByRole('button', { name: 'Next page' }));
+    expect(await screen.findByText('CL_0021')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('Page 2 of 2')).toBeInstanceOf(HTMLElement);
+    expect(requests.at(-1)).toEqual({ limit: '21', offset: '20', minDensity: '0.5' });
+    expect(await axe(container)).toHaveNoViolations();
   });
 });

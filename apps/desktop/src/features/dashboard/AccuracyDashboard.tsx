@@ -24,11 +24,17 @@ export { WaterfallChartViewer };
 
 type EvalDatasetMode = 'auto' | 'holdout' | 'training';
 
+interface CiBounds { lower: number; upper: number; half_width?: number | undefined; }
+
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+const finOpt = (v: number | null | undefined): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const parseCi = (raw: CiBounds | null | undefined): CiBounds | null => (raw && Number.isFinite(raw.lower) && Number.isFinite(raw.upper) ? { lower: raw.lower, upper: raw.upper } : null);
+const fmtCiRange = (ci: CiBounds): string => `[${Math.max(0, ci.lower).toFixed(3)}, ${Math.min(1, ci.upper).toFixed(3)}]`;
 const fmt = (ok: boolean, v: number | undefined): string => (ok ? formatProb(v) : '—');
 const normModelKey = (v: unknown): string => (typeof v === 'string' || typeof v === 'number' ? String(v).trim().replace(/^v?0*/i, '') || '0' : '');
-function formatF1Ci95(f1: number, hw: number, ci95: { lower: number; upper: number } | null): string {
-  if (f1 - hw < 0 || f1 + hw > 1) return `[${Math.max(0, ci95 ? ci95.lower : f1 - hw).toFixed(3)}, ${Math.min(1, ci95 ? ci95.upper : f1 + hw).toFixed(3)}] (approx. 95% CI)`;
+function formatF1Ci95(f1: number, hw: number | null, ci95: CiBounds | null): string {
+  if (hw == null) return ci95 ? `${fmtCiRange(ci95)} (approx. 95% CI)` : '';
+  if (f1 - hw < 0 || f1 + hw > 1) return `${fmtCiRange(ci95 ?? { lower: f1 - hw, upper: f1 + hw })} (approx. 95% CI)`;
   return `±${formatProb(hw)} (approx. 95% CI)`;
 }
 
@@ -224,9 +230,17 @@ function useAccuracyKPIs(client: ApiClient | null, evalMode: EvalDatasetMode) {
     return {
       pairwisePrecision: num(res.precision), pairwiseRecall: num(res.recall), pairwiseF1: num(res.f1), pairwiseF05: num(res.f0_5), pairwiseF2: num(res.f2),
       f1Ci95: typeof res.f1_ci95 === 'number' && Number.isFinite(res.f1_ci95) ? res.f1_ci95 : null,
-      ci95: res.ci_95 && typeof res.ci_95.lower === 'number' && typeof res.ci_95.upper === 'number' ? { lower: res.ci_95.lower, upper: res.ci_95.upper } : null,
+      ci95: parseCi(res.ci_95),
+      f1ManskiLower: finOpt(res.f1_manski_lower),
+      f1ManskiUpper: finOpt(res.f1_manski_upper),
+      precisionCi95: parseCi(res.precision_ci_95),
+      recallCi95: parseCi(res.recall_ci_95),
       evaluationSource: typeof res.evaluation_source === 'string' ? res.evaluation_source : null,
       effectiveSampleSize: typeof res.effective_sample_size === 'number' && Number.isFinite(res.effective_sample_size) ? res.effective_sample_size : null,
+      responseRate: typeof res.response_rate === 'number' && Number.isFinite(res.response_rate) ? res.response_rate : null,
+      nUnsure: typeof res.n_unsure === 'number' && Number.isFinite(res.n_unsure) ? res.n_unsure : 0,
+      holdoutStale: Boolean(res.holdout_stale),
+      holdoutStaleReason: typeof res.holdout_stale_reason === 'string' && res.holdout_stale_reason.trim() ? res.holdout_stale_reason : null,
       hasHoldoutRound: Array.isArray(res.round_history) && res.round_history.some((r) => Boolean(r?.is_holdout) && r?.status !== 'aborted' && (r?.labeled_count == null || r.labeled_count > 0)),
       mcc: num(res.mcc), prAuc: num(res.pr_auc), b3Precision: num(res.b3_precision), b3Recall: num(res.b3_recall), b3F1: num(res.b3_f1),
       totalClusters: num(res.clusters_count), totalSingletons: num(dist['1']), labelsCount: num(res.labels_count),
@@ -368,18 +382,7 @@ export function PairwiseLabelImportModal({
     <Modal opened={open} onClose={onClose} title={targetKind === 'holdout' ? 'Import Holdout Worksheet Annotations' : 'Import External Pairwise Labels'} size="lg" withinPortal={false} transitionProps={{ duration: 0 }}>
       <Stack gap="sm">
         <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
-          <NativeSelect
-            size="xs"
-            label="Target Label Dataset"
-            aria-label="Target label dataset"
-            data-testid="import-target-kind-select"
-            data={[
-              { value: 'imported', label: 'Training / External Pairwise Labels' },
-              { value: 'holdout', label: 'Holdout Dataset (Quarantined from Training)' },
-            ]}
-            value={targetKind}
-            onChange={(e) => setTargetKind(e.currentTarget.value === 'holdout' ? 'holdout' : 'imported')}
-          />
+          <NativeSelect size="xs" label="Target Label Dataset" aria-label="Target label dataset" data-testid="import-target-kind-select" data={[{ value: 'imported', label: 'Training / External Pairwise Labels' }, { value: 'holdout', label: 'Holdout Dataset (Quarantined from Training)' }]} value={targetKind} onChange={(e) => setTargetKind(e.currentTarget.value === 'holdout' ? 'holdout' : 'imported')} />
           <TextInput size="xs" label="Label Set Name" aria-label="Import label set name" data-testid="import-label-set-name-input" value={labelSetName} onChange={(e) => setLabelSetName(e.currentTarget.value)} />
         </SimpleGrid>
         <Group align="flex-end" gap="xs">
@@ -441,12 +444,7 @@ export function AccuracyDashboard({
         if (!pickedPath) return;
       }
       const effFmt: 'html' | 'md' = pickedPath?.toLowerCase().endsWith('.md') ? 'md' : pickedPath?.toLowerCase().endsWith('.html') ? 'html' : reportFormat;
-      const reportParams: {
-        model_version?: string;
-        evaluation_mode?: GetEvaluationReportApiV1DashboardReportGetEvaluationMode;
-        destination_path?: string;
-        format?: 'html' | 'md';
-      } = {
+      const reportParams: { model_version?: string; evaluation_mode?: GetEvaluationReportApiV1DashboardReportGetEvaluationMode; destination_path?: string; format?: 'html' | 'md' } = {
         ...(modelParam ? { model_version: modelParam } : {}),
         ...(evalMode !== 'auto' ? { evaluation_mode: evalMode } : {}),
         ...(pickedPath ? { destination_path: pickedPath, format: effFmt } : {}),
@@ -501,6 +499,8 @@ export function AccuracyDashboard({
     metrics && (
       metrics.f1Ci95 != null ||
       metrics.ci95 != null ||
+      metrics.precisionCi95 != null ||
+      metrics.recallCi95 != null ||
       metrics.hasHoldoutRound ||
       (metrics.effectiveSampleSize != null && metrics.labelsCount > 0 && Math.abs(metrics.effectiveSampleSize - metrics.labelsCount) > 1e-6)
     ),
@@ -540,6 +540,11 @@ export function AccuracyDashboard({
             )}
             <NativeSelect size="xs" aria-label="Ground-truth cluster column" disabled={evalMode !== 'auto'} data={truthOpts} value={selectedTruthCol} onChange={(e) => { void handleTruthColChange(e.currentTarget.value); }} />
             <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">Labels: {formatInt(metrics?.labelsCount ?? 0)}</Text>
+            {isHtWeighted && hasEval && metrics?.responseRate != null && (
+              <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums" data-testid="holdout-response-rate">
+                Response rate: {(metrics.responseRate * 100).toFixed(1)}%{metrics.nUnsure > 0 ? ` (${formatInt(metrics.nUnsure)} unsure)` : ''}
+              </Text>
+            )}
           </Group>
           {isHtWeighted && hasEval && (
             <Text size="xs" c="dimmed" data-testid="holdout-estimator-scope">
@@ -551,12 +556,27 @@ export function AccuracyDashboard({
         </Stack>
       </Paper>
       <PairwiseLabelImportModal open={showImp} onClose={() => setShowImp(false)} client={client} defaultKind={evalMode === 'holdout' ? 'holdout' : 'imported'} onSuccess={loadKpis} />
+      {metrics?.holdoutStale && (
+        <Alert color="orange" role="status" icon={<AlertCircle size={16} />} data-testid="holdout-stale-alert">
+          {metrics.holdoutStaleReason ?? 'Holdout sample is stale because blocking rules or source datasets changed. Resample a fresh holdout set.'}
+        </Alert>
+      )}
       {metrics && !hasEval && <Alert color="gray" role="status" aria-label="No ground-truth labels available">{evalMode === 'holdout' ? 'No holdout annotations available yet. Generate and annotate a 4-band holdout dataset in Review to compute HT-weighted metric estimates.' : 'No ground-truth labels available for this project. Select a ground-truth column above or import/review pairs.'}</Alert>}
       <SimpleGrid cols={{ base: 2, lg: 4 }} spacing="sm" role="region" aria-label="Accuracy KPIs">
         <Paper withBorder p="sm" aria-label={`Pairwise F${fBeta} score: ${fmt(hasEval, activeF)}`}>
           <Group justify="space-between"><Text size="xs" c="dimmed" fw={600} tt="uppercase">Pairwise F{fBeta} Score</Text><Group gap={2} role="group" aria-label="F-beta weight selector">{(['0.5', '1', '2'] as const).map((b) => <Button key={b} size="compact-xs" variant={fBeta === b ? 'light' : 'subtle'} aria-pressed={fBeta === b} onClick={() => setFBeta(b)}>F{b}</Button>)}</Group></Group>
-          <Group gap="xs" align="baseline"><Text size="xl" fw={700} ff="monospace" className="tabular-nums">{fmt(hasEval, activeF)}</Text>{hasEval && fBeta === '1' && metrics?.f1Ci95 != null && <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums" title="Approximate delta-method interval; coverage is not guaranteed to be exactly 95%." data-testid="ht-f1-ci95">{formatF1Ci95(activeF, metrics.f1Ci95, metrics.ci95)}</Text>}</Group>
-          <Group justify="space-between"><Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">P: {fmt(hasEval, metrics?.pairwisePrecision)}</Text><Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">R: {fmt(hasEval, metrics?.pairwiseRecall)}</Text></Group>
+          <Group gap="xs" align="baseline"><Text size="xl" fw={700} ff="monospace" className="tabular-nums">{fmt(hasEval, activeF)}</Text>{hasEval && fBeta === '1' && (metrics?.f1Ci95 != null || metrics?.ci95 != null) && <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums" title="Approximate delta-method interval; coverage is not guaranteed to be exactly 95%." data-testid="ht-f1-ci95">{formatF1Ci95(activeF, metrics.f1Ci95, metrics.ci95)}</Text>}</Group>
+          {hasEval && fBeta === '1' && metrics && metrics.nUnsure > 0 && metrics.f1ManskiLower != null && metrics.f1ManskiUpper != null && (
+            <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums" data-testid="holdout-manski-bounds">Manski Unsure bounds: {fmtCiRange({ lower: metrics.f1ManskiLower, upper: metrics.f1ManskiUpper })}</Text>
+          )}
+          <Group justify="space-between" align="flex-start" gap="xs">
+            {([['P', metrics?.pairwisePrecision, metrics?.precisionCi95, 'ht-precision-ci95'], ['R', metrics?.pairwiseRecall, metrics?.recallCi95, 'ht-recall-ci95']] as const).map(([lbl, val, ci, tid]) => (
+              <div key={lbl}>
+                <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">{lbl}: {fmt(hasEval, val)}</Text>
+                {isHtWeighted && hasEval && ci && <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums" data-testid={tid}>95% CI: {fmtCiRange(ci)}</Text>}
+              </div>
+            ))}
+          </Group>
         </Paper>
         <Paper withBorder p="sm" aria-label={`Extended B-Cubed F1: ${fmt(hasB3, metrics?.b3F1)}`}>
           <Text size="xs" c="dimmed" fw={600} tt="uppercase"><GlossaryTerm term="b_cubed">B-Cubed</GlossaryTerm> F1</Text>

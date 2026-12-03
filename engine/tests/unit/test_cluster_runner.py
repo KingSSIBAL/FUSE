@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import duckdb
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from fused_engine import predict as pred_mod
@@ -22,14 +23,159 @@ from fused_engine.api.routers import blocking as blk_router
 from fused_engine.api.routers import projects as proj_router
 from fused_engine.cluster import incremental, runner
 from fused_engine.jobs.context import CancellableCursor, JobCancelledException, JobContext
+from fused_engine.schemas import ClusterRequest
 from fused_engine.splink_layer import training as splink_training
 from fused_engine.splink_layer.tf import materialize_tf_tables
-from fused_engine.storage.models import BridgeResolution, Job, Label, LabelSet, ModelVersion
+from fused_engine.storage.models import BridgeResolution, Job, Label, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
 
 
 def _lnk(uid: str, *ws: tuple[str, float]) -> dict[str, Any]:
     return {"unique_id": uid, "candidate_links": [{"target_uid": t, "match_weight": w} for t, w in ws]}
+
+
+def test_holdout_tokens_aborted_rounds_and_mlcl_canon_fast(tmp_path: Path) -> None:
+    """Cover _parse_holdout_pair_token variants, aborted holdout skip, and _canon_label_endpoint / link_only ML filtering."""
+    with ProjectStore(tmp_path / "tok_aborted") as st:
+        st.initialize_layout("TokAborted")
+        with st.uow() as s:
+            s.add_all(
+                [
+                    Job(id="j_tok", kind="cluster", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={}),
+                    LabelSet(id="ls_h", name="human", kind="human"),
+                    LabelSet(id="ls_ho", name="holdout", kind="holdout"),
+                ]
+            )
+            s.flush()
+            s.add_all(
+                [
+                    ReviewRound(id="rr_norm", label_set_id="ls_h", model_in_version="v1", status="completed", record_ids_json=["1:2"], metrics_delta_json={"kind": "active"}),
+                    ReviewRound(id="rr_abt", label_set_id="ls_ho", model_in_version="v1", status="aborted", record_ids_json=["3:4"], metrics_delta_json={"kind": "holdout_4band"}),
+                    ReviewRound(
+                        id="rr_act",
+                        label_set_id="ls_ho",
+                        model_in_version="v1",
+                        status="completed",
+                        record_ids_json=["a:5:a:6", "7:8", "a:9", ":::10:::a:", "a:::11:x:::a:::12:y"],
+                        metrics_delta_json={"kind": "holdout_4band", "pair_band": {"a:13:a:14": 1, ":15:b:16": 2, "": 0}},
+                    ),
+                ]
+            )
+            s.flush()
+            s.add_all(
+                [
+                    Label(id="l1", label_set_id="ls_h", uid_l="1", uid_r="2", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l2", label_set_id="ls_h", uid_l="3", uid_r="4", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l3", label_set_id="ls_h", uid_l="5", uid_r="6", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l4", label_set_id="ls_h", uid_l="7", uid_r="8", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l5", label_set_id="ls_h", uid_l="a", uid_r="9", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l6", label_set_id="ls_h", uid_l="10", uid_r="99", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    Label(id="l7", label_set_id="ls_h", uid_l="11:x", uid_r="12:y", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l8", label_set_id="ls_h", uid_l="13", uid_r="14", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l9", label_set_id="ls_h", uid_l="15", uid_r="16", src_l="", src_r="b", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l_uns", label_set_id="ls_h", uid_l="17", uid_r="18", src_l="a", src_r="a", clerical_match_score=0.5, reviewer="r", queue_source="al"),
+                ]
+            )
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "a"}, {"name": "b"}]})
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            con.execute(
+                "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES "
+                "('1'),('2'),('3'),('4'),('5'),('6'),('7'),('8'),('a'),('9'),('10'),('99'),('11:x'),('12:y'),('13'),('14'),('15'),('16'),('17'),('18'); "
+                "CREATE TABLE sc_tok (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO sc_tok VALUES ('1','2',6.0),('3','4',6.0),('5','6',6.0),('7','8',6.0),('a','9',6.0),('11:x','12:y',6.0),('13','14',6.0),('15','16',6.0);"
+            )
+            runner.cluster_predictions(con, scored_table="sc_tok", threshold_match_weight=0.0, output_table="cl_tok", input_tables=["src_a"], ctx=JobContext("j_tok", "cluster", {}, st, threading.Event()))
+            m = dict(con.execute("SELECT unique_id, cluster_id FROM cl_tok").fetchall())
+        assert [m["1"] != m["2"], m["3"] != m["4"], m["a"] != m["9"], m["17"] != m["18"]] == [True, True, True, True]
+        assert [(m["5"], m["7"], m["10"], m["11:x"], m["13"], m["15"])] == [(m["6"], m["8"], m["99"], m["12:y"], m["14"], m["16"])]
+
+
+def test_mlcl_canon_inferred_src_and_link_only_fast(tmp_path: Path) -> None:
+    """Cover _canon_label_endpoint inferred empty-src prefix and link_only intra-source ML rejection."""
+    with ProjectStore(tmp_path / "canon_link") as st2:
+        st2.initialize_layout("CanonLink")
+        with st2.uow() as s:
+            s.add_all([Job(id="j_cl", kind="cluster", status="running"), LabelSet(id="ls_cl", name="human", kind="human")])
+            s.flush()
+            s.add_all(
+                [
+                    Label(id="c_inf", label_set_id="ls_cl", uid_l="src_a:1", uid_r="1", src_l="", src_r="b", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    Label(id="c_int", label_set_id="ls_cl", uid_l="1", uid_r="2", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                ]
+            )
+        st2.write_config({**st2.read_config(), "link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]})
+        with contextlib.closing(st2.get_duckdb_cursor()) as con2:
+            con2.execute(
+                "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('1'),('2'); CREATE TABLE src_b (unique_id VARCHAR); INSERT INTO src_b VALUES ('1'); CREATE TABLE sc_e (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);"
+            )
+            runner.cluster_predictions(con2, scored_table="sc_e", threshold_match_weight=0.0, output_table="cl_l", single_best_links=False, input_tables=["src_a", "src_b"], ctx=JobContext("j_cl", "cluster", {}, st2, threading.Event()))
+            m2 = dict(con2.execute("SELECT unique_id, cluster_id FROM cl_l").fetchall())
+        assert m2["a:1"] == m2["b:1"] != m2["a:2"]
+
+
+def test_streaming_views_overwrite_and_gm_edge_limit_fast(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover persistent VIEW replacement + _fused_ TABLE bypass for corr/SBL, plus hairball edge multiplier and GM cap."""
+    from fused_engine.splink_layer import cluster as sc
+
+    def _rel(c: duckdb.DuckDBPyConnection, name: str) -> str | None:
+        r = c.execute("SELECT table_type FROM information_schema.tables WHERE table_schema = 'main' AND table_name = ?", [name]).fetchone()
+        return str(r[0]) if r else None
+
+    with ProjectStore(tmp_path / "stream_modes") as st:
+        st.initialize_layout("StreamModes")
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "a"}]})
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            con.execute("CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('1'),('2'),('3'); CREATE TABLE sc_m (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO sc_m VALUES ('1','2',6.0);")
+            ctx = JobContext("j_sm", "cluster", {"seed": 7}, st, threading.Event())
+            runner.cluster_predictions(con, scored_table="sc_m", threshold_match_weight=0.0, output_table="clusters", method="correlation_clustering", input_tables=["src_a"], ctx=ctx)
+            first_stage = list(st.temp_dir.glob("_fused_clusters_*.parquet"))
+            assert len(first_stage) == 1
+            assert _rel(con, "clusters") == "VIEW"
+
+            runner.cluster_predictions(con, scored_table="sc_m", threshold_match_weight=0.0, output_table="clusters", single_best_links=True, input_tables=["src_a"], ctx=ctx)
+            second_stage = list(st.temp_dir.glob("_fused_clusters_*.parquet"))
+            assert len(second_stage) == 1
+            assert second_stage[0] != first_stage[0]
+            assert not first_stage[0].exists()
+            assert _rel(con, "clusters") == "VIEW"
+
+            runner.cluster_predictions(con, scored_table="sc_m", threshold_match_weight=0.0, output_table="_fused_tmp_corr", method="correlation_clustering", input_tables=["src_a"], ctx=ctx)
+            runner.cluster_predictions(con, scored_table="sc_m", threshold_match_weight=0.0, output_table="_fused_tmp_sbl", single_best_links=True, input_tables=["src_a"], ctx=ctx)
+            assert _rel(con, "_fused_tmp_corr") == "BASE TABLE"
+            assert _rel(con, "_fused_tmp_sbl") == "BASE TABLE"
+
+    with contextlib.closing(duckdb.connect(":memory:")) as gm_con:
+        gm_con.execute(
+            "CREATE TABLE cl_hb AS SELECT 'hb' AS cluster_id, i::BIGINT AS unique_id FROM range(1, 106) t(i) "
+            "UNION ALL SELECT 'c1', 201::BIGINT UNION ALL SELECT 'c1', 202 UNION ALL SELECT 'c1', 203 "
+            "UNION ALL SELECT 'c2', 301 UNION ALL SELECT 'c2', 302 UNION ALL SELECT 'c2', 303 UNION ALL SELECT 'c2', 304; "
+            "CREATE TABLE ed_hb AS SELECT a::BIGINT AS unique_id_l, b::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight "
+            "FROM range(1, 106) t(a) JOIN range(1, 106) u(b) ON a < b QUALIFY ROW_NUMBER() OVER (ORDER BY a, b) <= 5100 "
+            "UNION ALL SELECT 201, 202, 5.0 UNION ALL SELECT 202, 203, 5.0 "
+            "UNION ALL SELECT 301, 302, 5.0 UNION ALL SELECT 302, 303, 5.0 UNION ALL SELECT 303, 304, 5.0;"
+        )
+        gm_mul = runner.compute_cluster_graph_metrics(gm_con, "cl_hb", scored_table="ed_hb", threshold_match_weight=0.0, hairball_node_cutoff=600)
+        assert len(gm_mul.node_centrality) == 112
+        assert any(c["cluster_id"] == "hb" and not c["is_oversized_hairball"] for c in gm_mul.suspicious_clusters)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sc, "GM_MAX_NON_CLIQUE_EDGES", 3)
+            mp.setattr(sc, "GM_TOP_CANDIDATE_CLUSTERS", 1)
+            gm_cap = runner.compute_cluster_graph_metrics(gm_con, "cl_hb", scored_table="ed_hb", threshold_match_weight=0.0, hairball_node_cutoff=50)
+        assert (201, 202) not in gm_cap.bridge_edges
+        assert (301, 302) in gm_cap.bridge_edges
+
+
+def test_bridge_sql_null_src_absent_uid_fast(tmp_path: Path) -> None:
+    """Verify apply_bridge_resolution_to_clusters preserves NULL source_dataset and pseudo_cid when br_uid is absent."""
+    with ProjectStore(tmp_path / "br_null_abs") as st:
+        st.initialize_layout("BrNullAbs")
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            st.write_parquet_atomic("SELECT 'c1' AS cluster_id, 'u1' AS unique_id, 'a' AS source_dataset", st.cache_dir / "clusters_v1.parquet", con=con, mount_view_as="clusters_v1")
+            fin = runner.apply_bridge_resolution_to_clusters(st, "u_missing", ["c1"], "merge", "c1", br_src=None, model_version="v1")
+            fin(True)
+            assert con.execute("SELECT cluster_id, source_dataset FROM clusters_v1 WHERE unique_id = 'u_missing'").fetchone() == ("c1", None)
 
 
 def test_auto_tune_cluster_schema_order(tmp_path: Path) -> None:
@@ -392,7 +538,8 @@ def test_run_cluster_job_omitted_version_prefers_active_model_and_stages_cleanly
         assert len(write_calls) == 1
         q_sql, out_pq, mounted_as = write_calls[0]
         assert "_fused_persist_clusters_tmp" not in q_sql
-        assert "clusters_v2__staging" in q_sql
+        assert "clusters_v2__staging" not in q_sql
+        assert "QUALIFY ROW_NUMBER()" in q_sql
         assert out_pq.name == "clusters_v2.parquet"
         assert mounted_as == "clusters_v2"
         assert not (st.cache_dir / "clusters_v0001.parquet").exists()
@@ -576,3 +723,311 @@ def test_compute_cluster_graph_metrics_excludes_2node_pairs_from_igraph_above_10
         assert any(c["cluster_id"] == "tri" and "Critical bridge edge detected" in c["reason"] for c in gm.suspicious_clusters)
     finally:
         con.close()
+
+
+def _rel_type(con: duckdb.DuckDBPyConnection, name: str) -> str | None:
+    row = con.execute("SELECT table_type FROM information_schema.tables WHERE table_schema = 'main' AND table_name = ?", [name]).fetchone()
+    return str(row[0]) if row else None
+
+
+def test_cluster_pipeline_streams_parquet_views_without_base_table_materialization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify cluster_predictions, persist_clusters, and apply_bridge_resolution_to_clusters stream directly via Parquet views."""
+    with ProjectStore(tmp_path / "stream_clusters") as st:
+        st.initialize_layout("StreamClusters")
+        with st.uow() as s:
+            s.add_all([Job(id="j_stream", kind="cluster", status="running"), ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={"link_type": "dedupe_only"})])
+        st.write_config({**st.read_config(), "active_model_version": "v1", "sources": [{"name": "a"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            st.write_parquet_atomic("SELECT i::VARCHAR AS unique_id FROM range(1, 7) t(i)", st.sources_dir / "src_a.parquet", con=con, mount_view_as="src_a")
+            spq = st.pairs_dir / "bh1" / "scored" / "v1" / "part_0.parquet"
+            spq.parent.mkdir(parents=True, exist_ok=True)
+            con.execute(f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 6.0::DOUBLE AS match_weight UNION ALL SELECT '3', '4', 6.0) TO '{spq.as_posix()}' (FORMAT PARQUET)")
+
+            ctx = JobContext("j_stream", "cluster", {"threshold_match_weight": 0.0, "model_version": "v1"}, st, threading.Event())
+            summ = runner.cluster_predictions(con=con, scored_dir=[spq], threshold_match_weight=0.0, output_table="clusters", input_tables=["src_a"], ctx=ctx)
+            assert (summ.total_records, summ.total_clusters, summ.multi_record_clusters) == (6, 4, 2)
+            assert _rel_type(con, "clusters") == "VIEW"
+            assert [r[0] for r in con.execute("DESCRIBE clusters").fetchall()] == ["cluster_id", "unique_id"]
+
+            write_sqls: list[str] = []
+            orig_wpa = st.write_parquet_atomic
+
+            def _spy_wpa(query_sql: str, target_path: Path | str, *, con: Any = None, mount_view_as: str | None = None) -> int:
+                write_sqls.append(query_sql)
+                return orig_wpa(query_sql, target_path, con=con, mount_view_as=mount_view_as)
+
+            monkeypatch.setattr(st, "write_parquet_atomic", _spy_wpa)
+            runner.persist_clusters(store=st, model_version="v1", clusters_table="clusters", con=con, threshold_weight=0.0)
+            assert len(write_sqls) == 1
+            assert "clusters_v1__staging" not in write_sqls[0]
+            assert "QUALIFY ROW_NUMBER()" in write_sqls[0]
+            assert _rel_type(con, "clusters_v1") == "VIEW"
+            assert _rel_type(con, "clusters") == "VIEW"
+            assert (st.cache_dir / "clusters_v1.parquet").is_file()
+            assert list(st.temp_dir.glob("_fused_clusters_*.parquet")) == []
+
+            cmap_before = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            c1, c2 = cmap_before["1"], cmap_before["3"]
+            write_sqls.clear()
+            finalize = runner.apply_bridge_resolution_to_clusters(st, "b_new", [c1, c2], "merge", c1, model_version="v1")
+            finalize(True)
+            assert len(write_sqls) == 1
+            assert "_fused_bridge_res" not in write_sqls[0]
+            assert _rel_type(con, "clusters_v1") == "VIEW"
+            assert _rel_type(con, "clusters") == "VIEW"
+            cmap_after = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert cmap_after["1"] == cmap_after["2"] == cmap_after["3"] == cmap_after["4"] == cmap_after["b_new"] == c1
+
+            inc_res = incremental.match_incremental_subgraph(con, st, [_lnk("inc_1", ("1", 7.0))], clusters_table="clusters", threshold_weight=0.0, model_version="v1")
+            assert inc_res["assigned"] == [{"unique_id": "inc_1", "cluster_id": c1, "status": "joined"}]
+        finally:
+            con.close()
+
+
+def test_apply_bridge_resolution_preserves_null_source_dataset(tmp_path: Path) -> None:
+    """Verify streaming bridge resolution inserts SQL NULL (not empty string) when br_src is None."""
+    with ProjectStore(tmp_path / "bridge_null_src") as st:
+        st.initialize_layout("BridgeNullSrc")
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            st.write_parquet_atomic("SELECT 'c1' AS cluster_id, 'u1' AS unique_id, 'a' AS source_dataset", st.cache_dir / "clusters_v2.parquet", con=con, mount_view_as="clusters_v2")
+            fin_null = runner.apply_bridge_resolution_to_clusters(st, "u_new", ["c1"], "attach", "c1", br_src=None, model_version="v2")
+            fin_null(True)
+            assert con.execute("SELECT cluster_id, source_dataset FROM clusters_v2 WHERE unique_id = 'u_new'").fetchone() == ("c1", None)
+
+
+def test_cluster_predictions_human_mlcl_constraints_and_holdout_quarantine(tmp_path: Path) -> None:
+    """Verify non-holdout ML/CL constraints split/merge edges while holdout LabelSet and holdout_4band ReviewRound are strictly quarantined (X1)."""
+    with ProjectStore(tmp_path / "mlcl_dedupe") as st:
+        st.initialize_layout("MlclDedupe")
+        with st.uow() as s:
+            s.add_all(
+                [
+                    Job(id="j_mlcl", kind="cluster", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={}),
+                    LabelSet(id="ls_h", name="human_main", kind="human"),
+                    LabelSet(id="ls_ho", name="holdout_main", kind="holdout"),
+                ]
+            )
+            s.flush()
+            s.add(ReviewRound(id="rr_ho", label_set_id="ls_h", model_in_version="v1", status="completed", metrics_delta_json={"kind": "holdout_4band"}))
+            s.flush()
+            s.add_all(
+                [
+                    # Non-holdout CL splits above-threshold (1, 2); non-holdout ML merges below-threshold (2, 3) and unblocked (4, 5); phantom (5, 999) ignored.
+                    Label(id="l_cl12", label_set_id="ls_h", uid_l="1", uid_r="2", src_l="src_a", src_r="src_a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l_ml23", label_set_id="ls_h", uid_l="2", uid_r="3", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    Label(id="l_ml45", label_set_id="ls_h", uid_l="a:4", uid_r="5", src_l="default", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    Label(id="l_ml_ph", label_set_id="ls_h", uid_l="5", uid_r="999", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    # Holdout LabelSet (ls_ho) CL on (6, 7) and ML on (7, 8) MUST be ignored (even when (6, 7) is echoed in human set).
+                    Label(id="l_ho_cl67", label_set_id="ls_ho", uid_l="6", uid_r="7", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l_dup_cl67", label_set_id="ls_h", uid_l="6", uid_r="7", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l_ho_ml78", label_set_id="ls_ho", uid_l="7", uid_r="8", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    # Holdout ReviewRound (rr_ho) inside human LabelSet MUST also be ignored.
+                    Label(id="l_rr_cl910", label_set_id="ls_h", round_id="rr_ho", uid_l="9", uid_r="10", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l_rr_ml1011", label_set_id="ls_h", round_id="rr_ho", uid_l="10", uid_r="11", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                ]
+            )
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "a"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE src_a (unique_id BIGINT); INSERT INTO src_a SELECT range FROM range(1, 12); "
+                "CREATE TABLE scored_pairs (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES (1, 2, 6.0), (2, 3, -4.0), (6, 7, 6.0), (9, 10, 6.0);"
+            )
+            ctx = JobContext("j_mlcl", "cluster", {}, st, threading.Event())
+            summ = runner.cluster_predictions(con, scored_table="scored_pairs", threshold_match_weight=0.0, output_table="cl_mlcl", input_tables=["src_a"], ctx=ctx)
+            cmap = dict(con.execute("SELECT unique_id, cluster_id FROM cl_mlcl").fetchall())
+        finally:
+            con.close()
+
+        assert summ.total_records == 11
+        assert 999 not in cmap
+        assert cmap[1] != cmap[2]
+        assert cmap[2] == cmap[3]
+        assert cmap[4] == cmap[5]
+        assert cmap[6] == cmap[7]
+        assert cmap[7] != cmap[8]
+        assert cmap[9] == cmap[10]
+        assert cmap[10] != cmap[11]
+
+
+def test_cluster_predictions_multisource_mlcl_and_3source_sbl_greedy(tmp_path: Path) -> None:
+    """Verify multi-source 1:1 ML/CL (prefix normalization, cross-source ML guard, boosted weight) and 3-source greedy SBL."""
+    with ProjectStore(tmp_path / "mlcl_ms") as st:
+        st.initialize_layout("MlclMs")
+        with st.uow() as s:
+            s.add_all([Job(id="j_ms", kind="cluster", status="running"), LabelSet(id="ls_ms", name="ms_human", kind="human")])
+            s.flush()
+            s.add_all(
+                [
+                    # CL splits strong (a:1, b:1), freeing a:1 to match b:2.
+                    Label(id="lm_cl", label_set_id="ls_ms", uid_l="1", uid_r="1", src_l="src_a", src_r="norm_b", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    # ML on unblocked cross-source (a:2, b:1) overrides competing edge (a:2, b:2) at w=8.0 via boosted weight.
+                    Label(id="lm_ml", label_set_id="ls_ms", uid_l="2", uid_r="1", src_l="a", src_r="b", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    # Intra-source ML (a:1, a:2) MUST be ignored in link_only / 1:1 mode.
+                    Label(id="lm_intra", label_set_id="ls_ms", uid_l="1", uid_r="2", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                ]
+            )
+        st.write_config({**st.read_config(), "link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('1'), ('2'); "
+                "CREATE TABLE src_b (unique_id VARCHAR); INSERT INTO src_b VALUES ('1'), ('2'); "
+                "CREATE TABLE sc_2 (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO sc_2 VALUES ('src_a', '1', 'src_b', '1', 10.0), ('src_a', '1', 'src_b', '2', 5.0), ('src_a', '2', 'src_b', '2', 8.0);"
+            )
+            ctx = JobContext("j_ms", "cluster", {}, st, threading.Event())
+            runner.cluster_predictions(con, scored_table="sc_2", threshold_match_weight=0.0, output_table="cl_2s", single_best_links=True, input_tables=["src_a", "src_b"], ctx=ctx)
+            m2 = dict(con.execute("SELECT unique_id, cluster_id FROM cl_2s").fetchall())
+
+            # 3-source SBL uses greedy SBL cleanly to form 3-record cross-source 1:1 cluster.
+            con.execute(
+                "CREATE TABLE src_c (unique_id VARCHAR); INSERT INTO src_c VALUES ('1'), ('2'); "
+                "CREATE TABLE sc_3 (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO sc_3 VALUES ('a', '1', 'b', '1', 9.0), ('b', '1', 'c', '1', 8.0), ('a', '1', 'c', '1', 7.0), ('b', '1', 'c', '2', 4.0);"
+            )
+            runner.cluster_predictions(con, scored_table="sc_3", threshold_match_weight=0.0, output_table="cl_3s", single_best_links=True, input_tables=["src_a", "src_b", "src_c"])
+            m3 = dict(con.execute("SELECT unique_id, cluster_id FROM cl_3s").fetchall())
+        finally:
+            con.close()
+
+        assert m2["a:1"] == m2["b:2"]
+        assert m2["a:2"] == m2["b:1"]
+        assert m2["a:1"] != m2["a:2"]
+        assert m3["a:1"] == m3["b:1"] == m3["c:1"]
+        assert m3["c:2"] != m3["a:1"]
+
+
+def test_mlcl_quarantines_unsure_and_unannotated_holdout_and_dominates_high_weight_bipartite(tmp_path: Path) -> None:
+    """Verify Unsure/unannotated holdout round pairs are quarantined (X1) and ML dominates high-weight competing 1:1 edges (60+60=120)."""
+    with ProjectStore(tmp_path / "mlcl_x1_dom") as st:
+        st.initialize_layout("MlclX1Dom")
+        with st.uow() as s:
+            s.add_all(
+                [
+                    Job(id="j_x1", kind="cluster", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={}),
+                    LabelSet(id="ls_h", name="human", kind="human"),
+                    LabelSet(id="ls_ho", name="holdout", kind="holdout"),
+                ]
+            )
+            s.flush()
+            s.add(ReviewRound(id="rr_ho_unann", label_set_id="ls_ho", model_in_version="v1", status="in_progress", record_ids_json=["a:::1:::a:::2"], metrics_delta_json={"kind": "holdout_4band", "pair_band": {"a:::3:::a:::4": 2}}))
+            s.flush()
+            s.add_all(
+                [
+                    # Unsure (NULL) in holdout set + adjudicated CL in human set -> must stay quarantined (keep (5, 6) merged).
+                    Label(id="l_ho_unsure", label_set_id="ls_ho", uid_l="5", uid_r="6", src_l="a", src_r="a", clerical_match_score=None, reviewer="r", queue_source="al"),
+                    Label(id="l_h_cl56", label_set_id="ls_h", uid_l="5", uid_r="6", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    # Unannotated holdout round tokens (1, 2) and (3, 4) echoed in human set -> must stay quarantined.
+                    Label(id="l_h_cl12", label_set_id="ls_h", uid_l="1", uid_r="2", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="l_h_ml34", label_set_id="ls_h", uid_l="3", uid_r="4", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                ]
+            )
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "a"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE src_a (unique_id BIGINT); INSERT INTO src_a SELECT range FROM range(1, 7); CREATE TABLE sc_x1 (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE); INSERT INTO sc_x1 VALUES (1, 2, 6.0), (5, 6, 6.0);"
+            )
+            ctx = JobContext("j_x1", "cluster", {}, st, threading.Event())
+            runner.cluster_predictions(con, scored_table="sc_x1", threshold_match_weight=0.0, output_table="cl_x1", input_tables=["src_a"], ctx=ctx)
+            mx1 = dict(con.execute("SELECT unique_id, cluster_id FROM cl_x1").fetchall())
+        finally:
+            con.close()
+        assert mx1[1] == mx1[2]
+        assert mx1[3] != mx1[4]
+        assert mx1[5] == mx1[6]
+
+    with ProjectStore(tmp_path / "mlcl_dom_2s") as st2:
+        st2.initialize_layout("MlclDom2s")
+        with st2.uow() as s:
+            s.add_all([Job(id="j_dom", kind="cluster", status="running"), LabelSet(id="ls_dom", name="human", kind="human")])
+            s.flush()
+            s.add(Label(id="l_dom_ml", label_set_id="ls_dom", uid_l="1", uid_r="1", src_l="a", src_r="b", clerical_match_score=1.0, reviewer="r", queue_source="al"))
+        st2.write_config({**st2.read_config(), "link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]})
+        con2 = st2.get_duckdb_cursor()
+        try:
+            con2.execute(
+                "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('1'), ('2'); "
+                "CREATE TABLE src_b (unique_id VARCHAR); INSERT INTO src_b VALUES ('1'), ('2'); "
+                "CREATE TABLE sc_dom (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO sc_dom VALUES ('a', '1', 'b', '2', 60.0), ('a', '2', 'b', '1', 60.0);"
+            )
+            ctx2 = JobContext("j_dom", "cluster", {}, st2, threading.Event())
+            runner.cluster_predictions(con2, scored_table="sc_dom", threshold_match_weight=0.0, output_table="cl_dom", single_best_links=True, input_tables=["src_a", "src_b"], ctx=ctx2)
+            mdom = dict(con2.execute("SELECT unique_id, cluster_id FROM cl_dom").fetchall())
+        finally:
+            con2.close()
+        assert mdom["a:1"] == mdom["b:1"]
+        assert mdom["a:2"] != mdom["a:1"]
+        assert mdom["b:2"] != mdom["a:1"]
+
+
+def test_cluster_predictions_correlation_clustering_mlcl_negative_edges_and_x1(tmp_path: Path) -> None:
+    """Verify correlation_clustering dispatch preserves negative edges (< -2.0), enforces non-holdout ML/CL, quarantines holdout (X1), and validates ClusterRequest."""
+    assert ClusterRequest(method="correlation_clustering").method == "correlation_clustering"
+    with pytest.raises(ValidationError):
+        ClusterRequest.model_validate({"method": "invalid_method"})
+
+    with ProjectStore(tmp_path / "corr_e2e") as st:
+        st.initialize_layout("CorrE2E")
+        with st.uow() as s:
+            s.add_all(
+                [
+                    Job(id="j_corr", kind="cluster", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={}),
+                    LabelSet(id="ls_h", name="human", kind="human"),
+                    LabelSet(id="ls_ho", name="holdout", kind="holdout"),
+                ]
+            )
+            s.flush()
+            s.add(ReviewRound(id="rr_ho", label_set_id="ls_h", model_in_version="v1", status="completed", metrics_delta_json={"kind": "holdout_4band"}))
+            s.flush()
+            s.add_all(
+                [
+                    # Non-holdout CL splits (1, 2) inside clique A; non-holdout ML merges unblocked (7, 8).
+                    Label(id="lc_cl12", label_set_id="ls_h", uid_l="1", uid_r="2", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="lc_ml78", label_set_id="ls_h", uid_l="7", uid_r="8", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    # Holdout CL on (4, 5) (even echoed in human set) and holdout_4band ML on (8, 9) MUST be quarantined (X1).
+                    Label(id="lc_ho_cl45", label_set_id="ls_ho", uid_l="4", uid_r="5", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="lc_dup_cl45", label_set_id="ls_h", uid_l="4", uid_r="5", src_l="a", src_r="a", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="lc_rr_ml89", label_set_id="ls_h", round_id="rr_ho", uid_l="8", uid_r="9", src_l="a", src_r="a", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                ]
+            )
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "active_blocking_hash": "bh1", "active_model_version": "v1", "sources": [{"name": "a"}]})
+        spq = st.pairs_dir / "bh1" / "scored" / "v1" / "part_0.parquet"
+        spq.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            st.write_parquet_atomic("SELECT i::BIGINT AS unique_id FROM range(1, 11) t(i)", st.sources_dir / "src_a.parquet", con=con, mount_view_as="src_a")
+            con.execute(
+                f"COPY (SELECT * FROM (VALUES "
+                "(1::BIGINT, 2::BIGINT, 6.0::DOUBLE), (1, 3, 6.0), (2, 3, 6.0), "
+                "(4, 5, 6.0), (4, 6, 6.0), (5, 6, 6.0), "
+                "(3, 4, 1.0), (1, 4, -5.0), (1, 5, -5.0), (2, 4, -5.0), (2, 5, -5.0)"
+                f") t(unique_id_l, unique_id_r, match_weight)) TO '{spq.as_posix()}' (FORMAT PARQUET)"
+            )
+            ctx = JobContext("j_corr", "cluster", {"threshold_match_weight": 0.0, "method": "correlation_clustering", "model_version": "v1"}, st, threading.Event())
+            summ = runner.cluster_predictions(con=con, scored_dir=[spq], threshold_match_weight=0.0, output_table="clusters", method="correlation_clustering", input_tables=["src_a"], ctx=ctx)
+            cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert summ.method == "correlation_clustering"
+            assert summ.total_records == 10
+            assert not list(st.cache_dir.glob("edges_*_above_min.parquet"))
+            # Bridge (3, 4) cut by negative cross-edges (< -2.0); clique B {4,5,6} stays intact despite holdout CL (4,5).
+            assert cmap[4] == cmap[5] == cmap[6]
+            assert cmap[3] != cmap[4]
+            # Non-holdout CL splits (1, 2); non-holdout ML merges (7, 8); holdout_4band ML (8, 9) ignored; 10 singleton.
+            assert cmap[1] != cmap[2]
+            assert cmap[7] == cmap[8]
+            assert cmap[9] != cmap[8]
+            assert cmap[10] not in {cmap[u] for u in range(1, 10)}
+
+        runner.run_cluster_job(JobContext("j_corr", "cluster", {"threshold_match_weight": 0.0, "method": "correlation_clustering", "model_version": "v1"}, st, threading.Event()))
+        assert (st.cache_dir / "clusters_v1.parquet").is_file()
+        with st.get_sqlite_session() as s:
+            mv = s.get(ModelVersion, "v1")
+            assert mv is not None
+            assert (mv.metrics_json or {}).get("cluster_metrics", {}).get("total_clusters", 0) >= 5

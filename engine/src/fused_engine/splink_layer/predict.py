@@ -291,12 +291,13 @@ def compute_pool_flip_rate(con: _Con, pool_prev_path: _P, pool_curr_path: _P, th
     ps = sql_str(pp.as_posix())
     cs = sql_str(cp.as_posix())
     q = (
-        'SELECT COUNT(*), COALESCE(SUM(CASE WHEN (p."match_weight" >= '
-        f'{ptw} AND (c."match_weight" IS NULL OR c."match_weight" < {ctw})) '
-        f'OR (p."match_weight" < {ptw} AND c."match_weight" IS NOT NULL AND c."match_weight" >= {ctw}) '
+        'SELECT COUNT(*), COALESCE(SUM(CASE WHEN (p."match_weight" >= CAST(? AS DOUBLE) '
+        'AND (c."match_weight" IS NULL OR c."match_weight" < CAST(? AS DOUBLE))) '
+        'OR (p."match_weight" < CAST(? AS DOUBLE) AND c."match_weight" IS NOT NULL '
+        'AND c."match_weight" >= CAST(? AS DOUBLE)) '
         f"THEN 1 ELSE 0 END), 0) FROM read_parquet({ps}) p LEFT JOIN read_parquet({cs}) c ON {jc}"
     )
-    if not (row := con.execute(q).fetchone()) or not row[0]:
+    if not (row := con.execute(q, [ptw, ctw, ptw, ctw]).fetchone()) or not row[0]:
         return 0, 0.0
     flips = int(row[1] or 0)
     return flips, float(flips) / float(int(row[0]))

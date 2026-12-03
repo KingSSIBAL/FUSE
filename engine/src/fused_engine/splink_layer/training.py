@@ -36,12 +36,6 @@ type _Con = duckdb.DuckDBPyConnection
 logger = logging.getLogger(__name__)
 SPLINK_BLOCKING_ANALYSIS_LOCK = threading.RLock()
 PROB_EPSILON: float = 1e-6
-DEFAULT_U_ALPHA_0: float = 200.0
-MIN_U_ALPHA_0: float = 20.0
-DEFAULT_U_MIN_NEFF: float = 20.0
-IPW_WEIGHT_MIN: float = 0.05
-IPW_WEIGHT_MAX: float = 10.0
-_QUEUE_SOURCE_PROPENSITY: dict[str, float] = {"random": 1.0, "stratified": 1.0, "uncertain": 3.5, "suspicious": 5.0, "bridge": 5.0}
 _COLORS = {"red": "#D55E00", "green": "#0072B2", "black": "#e2e8f0", "grey": "#94a3b8", "gray": "#94a3b8"}
 _ID_SKIP = {"unique_id", "id", "cluster_id", "source_dataset", "source", "created_at", "updated_at"}
 _EVAL_M = ["f1", "accuracy", "specificity", "npv"]
@@ -260,41 +254,39 @@ def _clamp(val: float) -> float:
     return max(PROB_EPSILON, min(1.0 - PROB_EPSILON, float(val)))
 
 
-def _raw_level_prob(lv: Any, kind: Literal["m", "u"] = "m") -> Any:
-    raw = getattr(lv, f"_{kind}_probability", None)
+def _raw_level_m(lv: Any) -> Any:
+    raw = getattr(lv, "_m_probability", None)
     if raw is not None:
         return raw
-    key = f"{kind}_probability"
-    if isinstance(d := getattr(lv, "_comparison_level_dict", None), Mapping) and key in d:
-        return d[key]
-    return _c.safe_level_probabilities(lv, raw=False)[0 if kind == "m" else 1]
+    if isinstance(d := getattr(lv, "_comparison_level_dict", None), Mapping) and "m_probability" in d:
+        return d["m_probability"]
+    return _c.safe_level_probabilities(lv, raw=False)[0]
 
 
-def _parse_fixed_values(fixed_lvs: Sequence[Any], total_levels: int, cname: str, kind: Literal["m", "u"] = "m") -> list[tuple[Any, float]]:
+def _parse_fixed_values(fixed_lvs: Sequence[Any], total_levels: int, cname: str) -> list[tuple[Any, float]]:
     hi = (1.0 - PROB_EPSILON) if total_levels >= 2 else (1.0 + 1e-9)
     out: list[tuple[Any, float]] = []
     for lv in fixed_lvs:
-        val = _raw_level_prob(lv, kind)
+        val = _raw_level_m(lv)
         if not _is_finite_num(val) or not (PROB_EPSILON <= float(val) <= hi):
-            raise ValueError(f"Fixed {kind} probabilities for comparison '{cname}' must be finite numbers in [{PROB_EPSILON}, {1.0 - PROB_EPSILON}].")
+            raise ValueError(f"Fixed m probabilities for comparison '{cname}' must be finite numbers in [{PROB_EPSILON}, {1.0 - PROB_EPSILON}].")
         out.append((lv, float(val)))
     return out
 
 
-def _validate_fixed_levels(nn: Sequence[Any], cname: str, kind: Literal["m", "u"] = "m") -> tuple[list[tuple[Any, float]], list[Any], float]:
-    fix_attr = f"_fix_{kind}_probability"
-    fixed_lvs = [lv for lv in nn if getattr(lv, fix_attr, False)]
-    unfixed = [lv for lv in nn if not getattr(lv, fix_attr, False)]
+def _validate_fixed_levels(nn: Sequence[Any], cname: str) -> tuple[list[tuple[Any, float]], list[Any], float]:
+    fixed_lvs = [lv for lv in nn if getattr(lv, "_fix_m_probability", False)]
+    unfixed = [lv for lv in nn if not getattr(lv, "_fix_m_probability", False)]
     if not fixed_lvs:
         return [], unfixed, 0.0
-    fixed = _parse_fixed_values(fixed_lvs, len(nn), cname, kind)
+    fixed = _parse_fixed_values(fixed_lvs, len(nn), cname)
     mass = sum(p for _, p in fixed)
     if mass > 1.0 + 1e-9:
-        raise ValueError(f"Fixed {kind} probabilities for comparison '{cname}' sum to {mass:.6f}, exceeding 1.0.")
+        raise ValueError(f"Fixed m probabilities for comparison '{cname}' sum to {mass:.6f}, exceeding 1.0.")
     if not unfixed and abs(mass - 1.0) > 1e-9:
-        raise ValueError(f"Fixed {kind} probabilities for comparison '{cname}' cover all levels and must sum to 1.0 (got {mass:.6f}).")
+        raise ValueError(f"Fixed m probabilities for comparison '{cname}' cover all levels and must sum to 1.0 (got {mass:.6f}).")
     if unfixed and mass > 1.0 - len(unfixed) * PROB_EPSILON + 1e-12:
-        raise ValueError(f"Fixed {kind} probabilities for comparison '{cname}' leave insufficient residual mass for {len(unfixed)} unfixed level(s).")
+        raise ValueError(f"Fixed m probabilities for comparison '{cname}' leave insufficient residual mass for {len(unfixed)} unfixed level(s).")
     return fixed, unfixed, mass
 
 
@@ -336,7 +328,7 @@ def _clamp_level_u(lv: Any) -> None:
 
 
 def _unfixed_clamp_m(lv: Any) -> float | None:
-    raw = _raw_level_prob(lv, "m")
+    raw = _raw_level_m(lv)
     if _is_finite_num(raw):
         return float(raw)
     if isinstance(raw, str):
@@ -352,7 +344,7 @@ def _clamp_comparison_levels(comp: Any) -> None:
         _clamp_level_u(lv)
     nn = [lv for lv in levels if not getattr(lv, "is_null_level", False)]
     if any(getattr(lv, "_fix_m_probability", False) for lv in nn):
-        _, unfixed, fixed_mass = _validate_fixed_levels(nn, str(getattr(comp, "output_column_name", None) or ""), "m")
+        _, unfixed, fixed_mass = _validate_fixed_levels(nn, str(getattr(comp, "output_column_name", None) or ""))
         m_vals = [_unfixed_clamp_m(lv) for lv in unfixed]
         if unfixed and all(v is not None for v in m_vals):
             projected = _project_bounded_simplex([v for v in m_vals if v is not None], max(len(unfixed) * PROB_EPSILON, 1.0 - fixed_mass))
@@ -527,36 +519,29 @@ def _prepare_positive_labels_target(con: _Con, tbl: str, te: str, cnames: set[st
     return pos_tbl, pos_tbl, pos_cnt
 
 
-def _snapshot_level_priors(nn_list: Sequence[Sequence[Any]], kind: Literal["m", "u"] = "m") -> tuple[list[_SavedLevelPrior], list[list[float | None]]]:
+def _snapshot_level_priors(nn_list: Sequence[Sequence[Any]]) -> tuple[list[_SavedLevelPrior], list[list[float | None]]]:
     saved: list[_SavedLevelPrior] = []
     priors: list[list[float | None]] = []
-    p_key = f"{kind}_probability"
-    raw_attr = f"_{kind}_probability"
-    tr_attr = f"_trained_{kind}_probabilities"
-    p_idx = 0 if kind == "m" else 1
     for nn in nn_list:
         comp_priors: list[float | None] = []
         for lv in nn:
-            dict_p = (getattr(lv, "_comparison_level_dict", None) or {}).get(p_key)
-            trained_p = list(getattr(lv, tr_attr, None) or ())
-            saved.append((lv, getattr(lv, raw_attr, None), dict_p, trained_p))
-            comp_priors.append(_c.safe_level_probabilities(lv, raw=False)[p_idx])
+            dict_p = (getattr(lv, "_comparison_level_dict", None) or {}).get("m_probability")
+            trained_p = list(getattr(lv, "_trained_m_probabilities", None) or ())
+            saved.append((lv, getattr(lv, "_m_probability", None), dict_p, trained_p))
+            comp_priors.append(_c.safe_level_probabilities(lv, raw=False)[0])
         priors.append(comp_priors)
     return saved, priors
 
 
-def _restore_level_priors(saved_priors: Sequence[_SavedLevelPrior], kind: Literal["m", "u"] = "m") -> None:
-    p_key = f"{kind}_probability"
-    raw_attr = f"_{kind}_probability"
-    tr_attr = f"_trained_{kind}_probabilities"
+def _restore_level_priors(saved_priors: Sequence[_SavedLevelPrior]) -> None:
     for lv, raw_p, dict_p, trained_p in saved_priors:
-        setattr(lv, raw_attr, raw_p)
-        setattr(lv, tr_attr, trained_p)
+        lv._m_probability = raw_p
+        lv._trained_m_probabilities = trained_p
         if isinstance(d := getattr(lv, "_comparison_level_dict", None), dict):
             if dict_p is not None:
-                d[p_key] = dict_p
+                d["m_probability"] = dict_p
             else:
-                d.pop(p_key, None)
+                d.pop("m_probability", None)
 
 
 def _shrink_level_m(c_k: float, n_c: float, reg: float, alpha_0: float) -> float:
@@ -570,7 +555,7 @@ def _shrink_level_m(c_k: float, n_c: float, reg: float, alpha_0: float) -> float
 def _shrink_comparison_m(comp: Any, nn: Sequence[Any], pr: Sequence[float | None], *, has_mu: bool, level_counts: Mapping[tuple[str, int], float], comp_counts: Mapping[str, float], pos_cnt: int, alpha_0: float) -> None:
     cname = str(getattr(comp, "output_column_name", None) or "")
     n_c = comp_counts.get(cname, 0.0) if has_mu else float(pos_cnt)
-    _, unfixed_lvs, sum_fixed = _validate_fixed_levels(nn, cname, "m")
+    _, unfixed_lvs, sum_fixed = _validate_fixed_levels(nn, cname)
     if not unfixed_lvs:
         return
     unfixed = [(lv, pv) for lv, pv in zip(nn, pr, strict=True) if not getattr(lv, "_fix_m_probability", False)]
@@ -603,9 +588,9 @@ def estimate_m_from_pairwise_labels(linker: Linker, labels_table_name: str | Non
     try:
         tgt, pos_tbl, pos_cnt = _prepare_positive_labels_target(con, tbl, te, cnames, ecols, pos_cnt, need_alias)
         nn_list = [[lv for lv in getattr(c, "comparison_levels", ()) if not getattr(lv, "is_null_level", False)] for c in comps]
-        saved_priors, priors = _snapshot_level_priors(nn_list, "m")
+        saved_priors, priors = _snapshot_level_priors(nn_list)
         for comp, nn in zip(comps, nn_list, strict=True):
-            _validate_fixed_levels(nn, str(getattr(comp, "output_column_name", None) or ""), "m")
+            _validate_fixed_levels(nn, str(getattr(comp, "output_column_name", None) or ""))
         try:
             cast("Any", linker.training).estimate_m_from_pairwise_labels(tgt)
             has_mu, level_counts, comp_counts = _read_mu_nonnull_counts(con, linker, before)
@@ -613,285 +598,10 @@ def estimate_m_from_pairwise_labels(linker: Linker, labels_table_name: str | Non
                 _apply_dirichlet_m_shrinkage(comps, nn_list, priors, has_mu=has_mu, level_counts=level_counts, comp_counts=comp_counts, pos_cnt=pos_cnt, alpha_0=alpha_0)
             clamp_linker_probabilities(linker)
         except Exception:
-            _restore_level_priors(saved_priors, "m")
+            _restore_level_priors(saved_priors)
             raise
     finally:
         drop_rel(con, pos_tbl)
-        _c.drop_created_tables(con, linker, before)
-
-
-def _score_band_propensity(match_weight: float | None) -> float:
-    if match_weight is None or not _is_finite_num(match_weight):
-        return 1.0
-    mw = float(match_weight)
-    if mw < -4.0:
-        return 1.0
-    if mw < 0.0:
-        return 2.0
-    return 4.0 if mw < 4.0 else 10.0
-
-
-def compute_ipw_weight(queue_source: str | None = None, match_weight: float | None = None, *, propensity: float | None = None, w_min: float = IPW_WEIGHT_MIN, w_max: float = IPW_WEIGHT_MAX) -> float:
-    """Compute winsorized inverse-propensity weight correcting active-learning and score-stratum bias."""
-    if not _is_finite_num(w_min) or not _is_finite_num(w_max) or float(w_min) <= 0.0 or float(w_min) > float(w_max):
-        raise ValueError(f"Weight bounds must satisfy 0 < w_min <= w_max, got [{w_min!r}, {w_max!r}].")
-    if propensity is not None and _is_finite_num(propensity) and float(propensity) > 0.0:
-        raw = 1.0 / float(propensity)
-    else:
-        qs = str(queue_source).strip().lower() if queue_source is not None else ""
-        q_prop = _QUEUE_SOURCE_PROPENSITY.get(qs, 1.0)
-        raw = 1.0 / (q_prop * _score_band_propensity(match_weight))
-    return max(float(w_min), min(float(w_max), raw))
-
-
-def compute_kish_neff(weights: Sequence[float]) -> float:
-    """Compute Kish effective sample size (sum w_i)^2 / sum(w_i^2) over positive finite weights."""
-    valid = [float(w) for w in weights if _is_finite_num(w) and float(w) > 0.0]
-    if not valid:
-        return 0.0
-    m = max(valid)
-    scaled = [w / m for w in valid]
-    s1 = sum(scaled)
-    s2 = sum(x * x for x in scaled)
-    return (s1 * s1) / s2 if s2 > 0.0 else 0.0
-
-
-def _validate_u_learning_params(alpha_0_u: float, min_n_eff: float, w_min: float, w_max: float) -> tuple[float, float, float, float]:
-    if not _is_finite_num(alpha_0_u) or float(alpha_0_u) < MIN_U_ALPHA_0:
-        raise ValueError(f"alpha_0_u must be a finite number >= {MIN_U_ALPHA_0}, got {alpha_0_u!r}.")
-    if not _is_finite_num(min_n_eff) or float(min_n_eff) <= 0.0:
-        raise ValueError(f"min_n_eff must be a finite number > 0, got {min_n_eff!r}.")
-    if not _is_finite_num(w_min) or not _is_finite_num(w_max) or float(w_min) <= 0.0 or float(w_min) > float(w_max):
-        raise ValueError(f"Weight bounds must satisfy 0 < w_min <= w_max, got [{w_min!r}, {w_max!r}].")
-    return float(alpha_0_u), float(min_n_eff), float(w_min), float(w_max)
-
-
-def _prepare_negative_labels_temp(linker: Linker, labels_table_name: str | None) -> tuple[_Con, str | None, str, str | None, int]:
-    if not labels_table_name:
-        raise ValueError("labels_table_name must be provided.")
-    if (con := _c.get_linker_duckdb_con(linker)) is None:
-        raise ValueError("Linker db_api does not have an active DuckDB connection.")
-    te = escape_identifier(labels_table_name)
-    try:
-        desc = con.execute(f"DESCRIBE {te}").fetchall()
-    except Exception as e:
-        raise ValueError(f"Failed to query labels table '{labels_table_name}': {e}") from e
-    cnames = {str(r[0]).lower() for r in desc}
-    so = getattr(linker, "_settings_obj", None)
-    cis = getattr(so, "column_info_settings", None)
-    uid_col = str(getattr(cis, "unique_id_column_name", None) or getattr(so, "unique_id_column_name", None) or "unique_id")
-    src_col = getattr(cis, "source_dataset_column_name", None)
-    if "clerical_match_score" not in cnames:
-        return con, None, uid_col, (str(src_col) if isinstance(src_col, str) else None), 0
-    int_sql_type = _linker_uid_int_sql_type(con, linker, uid_col)
-    alias_map = _eval_label_alias_map(cnames, uid_col, src_col)
-    uid_targets = {f"{uid_col.lower()}_l", f"{uid_col.lower()}_r"}
-    proj_parts: list[str] = []
-    for row in desc:
-        cn = str(row[0])
-        out_cn = alias_map.get(cn.lower(), cn)
-        qc, qout = escape_identifier(cn), escape_identifier(out_cn)
-        expr = f"TRY_CAST({qc} AS {int_sql_type})" if (int_sql_type is not None and out_cn.lower() in uid_targets) else qc
-        proj_parts.append(f"{expr} AS {qout}" if expr != qout else qout)
-    tmp_name = f"_fuse_neg_lbls_{uuid.uuid4().hex[:8]}"
-    con.execute(f"CREATE OR REPLACE TEMP TABLE {escape_identifier(tmp_name)} AS SELECT {', '.join(proj_parts)} FROM {te} WHERE TRY_CAST(clerical_match_score AS DOUBLE) = 0.0")
-    neg_cnt = int((con.execute(f"SELECT COUNT(*) FROM {escape_identifier(tmp_name)}").fetchone() or (0,))[0])
-    return con, tmp_name, uid_col, (str(src_col) if isinstance(src_col, str) else None), neg_cnt
-
-
-def _negative_pair_key_exprs(cols: Mapping[str, str], tbl_alias: str, uid_col: str, src_col: str | None) -> tuple[str, str, str, str, bool]:
-    ul = escape_identifier(cols.get(f"{uid_col.lower()}_l", cols.get("unique_id_l", "unique_id_l")))
-    ur = escape_identifier(cols.get(f"{uid_col.lower()}_r", cols.get("unique_id_r", "unique_id_r")))
-    sc_l_key = f"{src_col.lower()}_l" if src_col else "source_dataset_l"
-    sc_r_key = f"{src_col.lower()}_r" if src_col else "source_dataset_r"
-    sl_col = cols.get(sc_l_key) or cols.get("source_dataset_l")
-    sr_col = cols.get(sc_r_key) or cols.get("source_dataset_r")
-    has_src = sl_col is not None and sr_col is not None
-    sl_expr = f"COALESCE(CAST({tbl_alias}.{escape_identifier(sl_col)} AS VARCHAR), '')" if has_src and sl_col else "''"
-    sr_expr = f"COALESCE(CAST({tbl_alias}.{escape_identifier(sr_col)} AS VARCHAR), '')" if has_src and sr_col else "''"
-    return f"CAST({tbl_alias}.{ul} AS VARCHAR)", f"CAST({tbl_alias}.{ur} AS VARCHAR)", sl_expr, sr_expr, has_src
-
-
-def _build_negative_obs_sql(con: _Con, pred_tbl: str, neg_tbl: str, uid_col: str, src_col: str | None, comps: Sequence[Any]) -> str:
-    pe, ne = escape_identifier(pred_tbl), escape_identifier(neg_tbl)
-    p_cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {pe}").fetchall()}
-    n_cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {ne}").fetchall()}
-    gamma_parts: list[str] = []
-    for comp in comps:
-        gname = str(getattr(comp, "_gamma_column_name", None) or f"gamma_{getattr(comp, 'output_column_name', '')}")
-        actual_g = p_cols.get(gname.lower())
-        gamma_parts.append(f"CAST(p.{escape_identifier(actual_g)} AS INTEGER)" if actual_g else "NULL::INTEGER")
-    gamma_sql = ", ".join(gamma_parts)
-    qs_col = n_cols.get("queue_source")
-    pr_col = n_cols.get("sampling_propensity") or n_cols.get("propensity")
-    if qs_col is None and pr_col is None:
-        return f"SELECT CAST(p.match_weight AS DOUBLE) AS match_weight, NULL::VARCHAR AS queue_source, NULL::DOUBLE AS propensity, {gamma_sql} FROM {pe} p"
-    pul, pur, psl, psr, p_has_src = _negative_pair_key_exprs(p_cols, "p", uid_col, src_col)
-    nul, nur, nsl, nsr, n_has_src = _negative_pair_key_exprs(n_cols, "b", uid_col, src_col)
-    qs_expr = f"CAST(b.{escape_identifier(qs_col)} AS VARCHAR)" if qs_col else "NULL::VARCHAR"
-    pr_expr = f"TRY_CAST(b.{escape_identifier(pr_col)} AS DOUBLE)" if pr_col else "NULL::DOUBLE"
-    src_cond = f" AND {psl} = lm.s_l AND {psr} = lm.s_r" if (p_has_src and n_has_src) else ""
-    return (
-        f"WITH lbl_meta AS ("
-        f"SELECT u_l, s_l, u_r, s_r, MAX(queue_source) AS queue_source, MAX(propensity) AS propensity FROM ("
-        f"SELECT {nul} AS u_l, {nsl} AS s_l, {nur} AS u_r, {nsr} AS s_r, {qs_expr} AS queue_source, {pr_expr} AS propensity FROM {ne} b "
-        f"UNION ALL "
-        f"SELECT {nur} AS u_l, {nsr} AS s_l, {nul} AS u_r, {nsl} AS s_r, {qs_expr} AS queue_source, {pr_expr} AS propensity FROM {ne} b"
-        f") GROUP BY u_l, s_l, u_r, s_r"
-        f") "
-        f"SELECT CAST(p.match_weight AS DOUBLE) AS match_weight, lm.queue_source, lm.propensity, {gamma_sql} "
-        f"FROM {pe} p LEFT JOIN lbl_meta lm ON {pul} = lm.u_l AND {pur} = lm.u_r{src_cond}"
-    )
-
-
-def _collect_negative_comp_obs(rows: Sequence[tuple[Any, ...]], comp_names: Sequence[str], *, w_min: float, w_max: float) -> dict[str, list[tuple[int, float]]]:
-    obs: dict[str, list[tuple[int, float]]] = {cn: [] for cn in comp_names}
-    for row in rows:
-        w_i = compute_ipw_weight(row[1], row[0], propensity=row[2], w_min=w_min, w_max=w_max)
-        for idx, cn in enumerate(comp_names):
-            gv = row[3 + idx]
-            if gv is not None and int(gv) >= 0:
-                obs[cn].append((int(gv), w_i))
-    return obs
-
-
-def _column_base_name(cn: exp.Column, *, strip_lr: bool) -> str:
-    db, tn, nm = cn.db.strip().lower(), cn.table.strip().lower(), cn.name.strip().lower()
-    if not strip_lr:
-        return tn if db in ("l", "r") and tn else nm
-    if tn.endswith(("_l", "_r")):
-        return tn[:-2].strip()
-    return nm[:-2] if nm.endswith(("_l", "_r")) else nm
-
-
-def _sql_referenced_cols(sql: str, *, strip_lr: bool) -> set[str]:
-    cols: set[str] = set()
-    with contextlib.suppress(Exception):
-        for cn in sqlglot.parse_one(sql, read="duckdb").find_all(exp.Column):
-            if col := _column_base_name(cn, strip_lr=strip_lr):
-                cols.add(col)
-    return cols
-
-
-def _blocking_rule_columns(linker: Linker) -> set[str]:
-    rules = getattr(getattr(linker, "_settings_obj", None), "_blocking_rules_to_generate_predictions", None) or ()
-    cols: set[str] = set()
-    for br in rules:
-        sql = br.get("blocking_rule") if isinstance(br, Mapping) else (br if isinstance(br, str) else getattr(br, "blocking_rule_sql", None) or getattr(br, "sql_condition", None))
-        if isinstance(sql, str) and sql.strip():
-            cols |= _sql_referenced_cols(sql, strip_lr=False)
-        arr = br.get("arrays_to_explode") if isinstance(br, Mapping) else (getattr(br, "arrays_to_explode", None) or getattr(br, "array_columns_to_explode", None))
-        if isinstance(arr, (list, tuple)):
-            cols.update(str(c).strip().lower() for c in arr if str(c).strip())
-    return cols
-
-
-def _comparison_columns(comp: Any) -> set[str]:
-    cols: set[str] = set()
-    for lv in getattr(comp, "comparison_levels", ()) or ():
-        sql = getattr(lv, "sql_condition", None)
-        if isinstance(sql, str) and sql.strip() and sql.strip().upper() != "ELSE":
-            cols |= _sql_referenced_cols(sql, strip_lr=True)
-    if not cols and (cn := str(getattr(comp, "output_column_name", None) or "").strip().lower()):
-        cols.add(cn)
-    return cols
-
-
-def _shrink_comparison_u(comp: Any, nn: Sequence[Any], pr: Sequence[float | None], obs: Sequence[tuple[int, float]], *, alpha_0_u: float, min_n_eff: float) -> tuple[float, bool]:
-    cname = str(getattr(comp, "output_column_name", None) or "")
-    _, unfixed_lvs, sum_fixed = _validate_fixed_levels(nn, cname, "u")
-    if not unfixed_lvs:
-        return 0.0, False
-    unfixed = [(lv, pv) for lv, pv in zip(nn, pr, strict=True) if not getattr(lv, "_fix_u_probability", False)]
-    cvv_to_idx = {int(getattr(lv, "comparison_vector_value", -1)): i for i, (lv, _) in enumerate(unfixed)}
-    unfixed_obs = [(cvv_to_idx[g], w) for g, w in obs if g in cvv_to_idx]
-    n_eff = compute_kish_neff([w for _, w in unfixed_obs])
-    if not _is_finite_num(n_eff) or n_eff < min_n_eff:
-        return n_eff, False
-    w_counts = [0.0] * len(unfixed)
-    for idx, w in unfixed_obs:
-        w_counts[idx] += w
-    w_total = sum(w_counts)
-    if not _is_finite_num(w_total) or w_total <= 0.0:
-        return n_eff, False
-    raw_priors = [float(pv) if pv is not None and _is_finite_num(pv) and pv > 0.0 else (1.0 / len(unfixed)) for _, pv in unfixed]
-    pr_sum = sum(raw_priors)
-    norm_priors = [r / pr_sum for r in raw_priors] if pr_sum > 0.0 else [1.0 / len(unfixed)] * len(unfixed)
-    raw_post = [(n_eff * (wc / w_total) + alpha_0_u * u0) / (n_eff + alpha_0_u) for wc, u0 in zip(w_counts, norm_priors, strict=True)]
-    residual_mass = max(len(unfixed) * PROB_EPSILON, 1.0 - sum_fixed)
-    projected = _project_bounded_simplex(raw_post, residual_mass)
-    for (lv, _), prob in zip(unfixed, projected, strict=True):
-        _c.set_level_probability(lv, "u", prob)
-        lv._trained_u_probabilities = [{"probability": prob, "description": "estimate u from pairwise labels (IPW)", "m_or_u": "u"}]
-    return n_eff, True
-
-
-def _apply_u_shrinkage_to_comps(
-    comp_names: Sequence[str],
-    comps: Sequence[Any],
-    nn_list: Sequence[Sequence[Any]],
-    priors: Sequence[Sequence[float | None]],
-    obs_map: Mapping[str, Sequence[tuple[int, float]]],
-    blocked_cols: set[str],
-    *,
-    alpha_0_u: float,
-    min_n_eff: float,
-) -> tuple[dict[str, dict[str, float | bool]], bool]:
-    summary: dict[str, dict[str, float | bool]] = {}
-    any_updated = False
-    for cname, comp, nn, pr in zip(comp_names, comps, nn_list, priors, strict=True):
-        c_obs = obs_map[cname]
-        if blocked_cols and (_comparison_columns(comp) & blocked_cols):
-            summary[cname] = {"n_eff": 0.0, "updated": False, "raw_count": float(len(c_obs)), "skipped_blocked": True}
-            continue
-        n_eff, updated = _shrink_comparison_u(comp, nn, pr, c_obs, alpha_0_u=alpha_0_u, min_n_eff=min_n_eff)
-        summary[cname] = {"n_eff": n_eff, "updated": updated, "raw_count": float(len(c_obs))}
-        any_updated = any_updated or updated
-    return summary, any_updated
-
-
-def estimate_u_from_pairwise_labels(
-    linker: Linker,
-    labels_table_name: str | None = None,
-    *,
-    alpha_0_u: float = DEFAULT_U_ALPHA_0,
-    min_n_eff: float = DEFAULT_U_MIN_NEFF,
-    w_min: float = IPW_WEIGHT_MIN,
-    w_max: float = IPW_WEIGHT_MAX,
-    allow_blocked_comparisons: bool = False,
-    **kw: Any,
-) -> dict[str, dict[str, float | bool]]:
-    """Update non-blocked u-probabilities from 0.0 labels via IPW-weighted Dirichlet shrinkage gated by Kish n_eff."""
-    a0, gate, lo_w, hi_w = _validate_u_learning_params(alpha_0_u, min_n_eff, w_min, w_max)
-    tbl = labels_table_name or kw.get("labels_table")
-    before = _c.splink_table_names(linker)
-    con, neg_tbl, uid_col, src_col, neg_cnt = _prepare_negative_labels_temp(linker, tbl)
-    comps = list(getattr(getattr(linker, "_settings_obj", None), "comparisons", None) or ())
-    sdf: _c.SplinkDataFrame | None = None
-    try:
-        if neg_tbl is None or not comps or float(neg_cnt) < gate:
-            return {}
-        nn_list = [[lv for lv in getattr(c, "comparison_levels", ()) if not getattr(lv, "is_null_level", False)] for c in comps]
-        saved_priors, priors = _snapshot_level_priors(nn_list, "u")
-        comp_names = [str(getattr(c, "output_column_name", None) or f"comp_{i}") for i, c in enumerate(comps)]
-        for cname, nn in zip(comp_names, nn_list, strict=True):
-            _validate_fixed_levels(nn, cname, "u")
-        try:
-            sdf = _run_unfloored_labels_pipeline(linker, neg_tbl)
-            rows = con.execute(_build_negative_obs_sql(con, sdf.physical_name, neg_tbl, uid_col, src_col, comps)).fetchall()
-            has_calibrated_prop = bool(rows) and all(r[2] is not None and _is_finite_num(r[2]) and float(r[2]) > 0.0 for r in rows)
-            blocked_cols = set() if (allow_blocked_comparisons or has_calibrated_prop) else _blocking_rule_columns(linker)
-            obs_map = _collect_negative_comp_obs(rows, comp_names, w_min=lo_w, w_max=hi_w)
-            summary, any_updated = _apply_u_shrinkage_to_comps(comp_names, comps, nn_list, priors, obs_map, blocked_cols, alpha_0_u=a0, min_n_eff=gate)
-            if any_updated:
-                clamp_linker_probabilities(linker)
-            return summary
-        except Exception:
-            _restore_level_priors(saved_priors, "u")
-            raise
-    finally:
-        _c.drop_sdfs(sdf)
-        drop_rel(con, neg_tbl)
         _c.drop_created_tables(con, linker, before)
 
 
@@ -1151,7 +861,8 @@ def _ht_truth_space_query_sql(pops_sql: str, fb_expr: str, band_expr: str, thres
         f"), "
         f"band_counts AS (SELECT band_id, COUNT(*)::DOUBLE AS n_decided FROM decided_obs GROUP BY band_id), "
         f"band_weights AS ("
-        f"SELECT bc.band_id, CASE WHEN bc.n_decided > 0.0 THEN GREATEST(COALESCE(bp.n_pop, bc.n_decided), bc.n_decided) / bc.n_decided ELSE 0.0::DOUBLE END AS ht_weight "
+        f"SELECT bc.band_id, CASE WHEN bc.n_decided > 0.0 AND bp.n_pop > 0.0 THEN GREATEST(bp.n_pop, bc.n_decided) / bc.n_decided "
+        f"WHEN bc.n_decided > 0.0 AND bp.n_pop IS NULL THEN 1.0::DOUBLE ELSE 0.0::DOUBLE END AS ht_weight "
         f"FROM band_counts bc LEFT JOIN band_pops bp ON bp.band_id = bc.band_id"
         f"), "
         f"weighted_obs AS ("
@@ -1198,6 +909,29 @@ def _ht_truth_space_query_sql(pops_sql: str, fb_expr: str, band_expr: str, thres
     )
 
 
+def _check_ht_band_coverage(con: _Con, pops: Mapping[int, float], pops_sql: str, band_expr: str) -> bool:
+    if pops:
+        invalid_sql = (
+            f"SELECT bc.band_id, bp.n_pop, bc.n_decided FROM ("
+            f"SELECT {band_expr} AS band_id, COUNT(*) AS n_decided FROM __fuse_ht_labels_with_predictions "
+            f"WHERE clerical_match_score IS NOT NULL AND match_weight IS NOT NULL GROUP BY 1"
+            f") bc LEFT JOIN ({pops_sql}) bp ON bp.band_id = bc.band_id "
+            f"WHERE bc.n_decided > 0 AND (bc.band_id IS NULL OR bc.band_id < 0 OR bp.n_pop IS NULL OR bp.n_pop <= 0.0) LIMIT 1"
+        )
+        if (bad := con.execute(invalid_sql).fetchone()) is not None:
+            raise ValueError(f"Holdout band {bad[0]} has non-positive population N_h={bad[1]} for {int(bad[2])} decided label(s).")
+    if any(v > 0.0 for v in pops.values()):
+        missing_sql = (
+            f"SELECT 1 FROM ({pops_sql}) bp "
+            f"LEFT JOIN (SELECT {band_expr} AS band_id, COUNT(*) AS n_decided FROM __fuse_ht_labels_with_predictions "
+            f"WHERE clerical_match_score IS NOT NULL AND match_weight IS NOT NULL GROUP BY 1) bc "
+            f"ON bc.band_id = bp.band_id WHERE bp.n_pop > 0.0 AND COALESCE(bc.n_decided, 0) = 0 LIMIT 1"
+        )
+        if con.execute(missing_sql).fetchone() is not None:
+            return False
+    return True
+
+
 def compute_horvitz_thompson_truth_space_from_scored(con: _Con, scored_with_bands_sql: str, band_populations: Mapping[int, int | float] | Sequence[int | float], **kw: Any) -> list[_Rec]:
     pops = _normalize_band_populations(band_populations)
     if pops:
@@ -1219,15 +953,8 @@ def compute_horvitz_thompson_truth_space_from_scored(con: _Con, scored_with_band
             cset = {str(r[0]).lower() for r in con.execute("DESCRIBE __fuse_ht_labels_with_predictions").fetchall()}
             fb_expr = "CAST(found_by_blocking_rules AS BOOLEAN)" if "found_by_blocking_rules" in cset else "TRUE"
             band_expr = "CAST(band_id AS INTEGER)" if "band_id" in cset else "0::INTEGER"
-            if any(v > 0.0 for v in pops.values()):
-                missing_sql = (
-                    f"SELECT 1 FROM ({pops_sql}) bp "
-                    f"LEFT JOIN (SELECT {band_expr} AS band_id, COUNT(*) AS n_decided FROM __fuse_ht_labels_with_predictions "
-                    f"WHERE clerical_match_score IS NOT NULL AND match_weight IS NOT NULL GROUP BY 1) bc "
-                    f"ON bc.band_id = bp.band_id WHERE bp.n_pop > 0.0 AND COALESCE(bc.n_decided, 0) = 0 LIMIT 1"
-                )
-                if con.execute(missing_sql).fetchone() is not None:
-                    return []
+            if not _check_ht_band_coverage(con, pops, pops_sql, band_expr):
+                return []
             q_sql = _ht_truth_space_query_sql(pops_sql, fb_expr, band_expr, threshold_actual, tt_adj_expr)
             return _normalize_truth_space_records(cast("list[_Rec]", con.sql(q_sql).to_arrow_table().to_pylist()))
         finally:
@@ -1470,7 +1197,17 @@ def cutpoint_band_case_sql(weight_expr: str, cutpoints: Sequence[float]) -> str:
     return f"CASE {branches} ELSE {len(cps)}::INTEGER END"
 
 
-def _build_holdout_band_join_sql(con: _Con, pred_tbl: str, lbl_tbl: str, uid_col: str, cutpoints: Sequence[float]) -> str:
+def _holdout_band_select_expr(con: _Con, le: str, cp_case: str, *, require_bands: bool = False) -> tuple[str, bool]:
+    has_valid_band = con.execute(f"SELECT 1 FROM {le} WHERE band_id IS NOT NULL AND CAST(band_id AS INTEGER) >= 0 LIMIT 1").fetchone() is not None
+    strict_band = require_bands or has_valid_band
+    if strict_band and con.execute(f"SELECT 1 FROM {le} WHERE band_id IS NULL OR CAST(band_id AS INTEGER) < 0 LIMIT 1").fetchone() is not None:
+        raise ValueError("Holdout labels contain missing or negative band_id while band metadata is present; refusing to re-bin by current match_weight.")
+    if strict_band:
+        return "MAX(bl.band_id)", True
+    return cp_case, False
+
+
+def _build_holdout_band_join_sql(con: _Con, pred_tbl: str, lbl_tbl: str, uid_col: str, cutpoints: Sequence[float], *, require_bands: bool = False) -> str:
     pe = escape_identifier(pred_tbl)
     le = escape_identifier(lbl_tbl)
     p_cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {pe}").fetchall()}
@@ -1487,6 +1224,7 @@ def _build_holdout_band_join_sql(con: _Con, pred_tbl: str, lbl_tbl: str, uid_col
             f"CAST(p.clerical_match_score AS DOUBLE) AS clerical_match_score, CAST(p.match_weight AS DOUBLE) AS match_weight, "
             f"CAST(p.found_by_blocking_rules AS BOOLEAN) AS found_by_blocking_rules, {cp_case} AS band_id FROM {pe} p"
         )
+    band_sel, _ = _holdout_band_select_expr(con, le, cp_case, require_bands=require_bands)
     lul = escape_identifier(l_cols.get(f"{uid_col.lower()}_l", "unique_id_l"))
     lur = escape_identifier(l_cols.get(f"{uid_col.lower()}_r", "unique_id_r"))
     has_src = p_has_src and "source_dataset_l" in l_cols and "source_dataset_r" in l_cols
@@ -1503,13 +1241,13 @@ def _build_holdout_band_join_sql(con: _Con, pred_tbl: str, lbl_tbl: str, uid_col
         f"SELECT CAST(p.{pul} AS VARCHAR) AS uid_l, CAST(p.{pur} AS VARCHAR) AS uid_r, {psl} AS src_l, {psr} AS src_r, "
         f"CAST(p.clerical_match_score AS DOUBLE) AS clerical_match_score, CAST(p.match_weight AS DOUBLE) AS match_weight, "
         f"CAST(p.found_by_blocking_rules AS BOOLEAN) AS found_by_blocking_rules, "
-        f"CASE WHEN MAX(bl.band_id) IS NOT NULL AND MAX(bl.band_id) >= 0 THEN MAX(bl.band_id) ELSE {cp_case} END AS band_id "
+        f"{band_sel} AS band_id "
         f"FROM {pe} p LEFT JOIN band_lookup bl ON CAST(p.{pul} AS VARCHAR) = bl.u_l AND CAST(p.{pur} AS VARCHAR) = bl.u_r{ps_cond} "
         f"GROUP BY p.{pul}, p.{pur}{ps_grp}, p.clerical_match_score, p.match_weight, p.found_by_blocking_rules"
     )
 
 
-def score_holdout_labels_with_linker(linker: Linker, labels_table_name: str, *, cutpoints: Sequence[float] = (-4.0, 0.0, 4.0)) -> list[_Rec]:
+def score_holdout_labels_with_linker(linker: Linker, labels_table_name: str, *, cutpoints: Sequence[float] = (-4.0, 0.0, 4.0), require_bands: bool = False) -> list[_Rec]:
     before = _c.splink_table_names(linker)
     con, tmp_tbl, uid_col, decided = _prepare_eval_labels_temp(linker, labels_table_name)
     sdf: _c.SplinkDataFrame | None = None
@@ -1517,8 +1255,11 @@ def score_holdout_labels_with_linker(linker: Linker, labels_table_name: str, *, 
         if decided == 0:
             return []
         sdf = _run_unfloored_labels_pipeline(linker, tmp_tbl)
-        join_sql = _build_holdout_band_join_sql(con, sdf.physical_name, tmp_tbl, uid_col, cutpoints)
-        return cast("list[_Rec]", con.sql(join_sql).to_arrow_table().to_pylist())
+        join_sql = _build_holdout_band_join_sql(con, sdf.physical_name, tmp_tbl, uid_col, cutpoints, require_bands=require_bands)
+        rows = cast("list[_Rec]", con.sql(join_sql).to_arrow_table().to_pylist())
+        if any(r.get("band_id") is None or int(r["band_id"]) < 0 for r in rows):
+            raise ValueError("Scored holdout labels are missing valid non-negative band_id assignments.")
+        return rows
     finally:
         _c.drop_sdfs(sdf)
         drop_rel(con, tmp_tbl)
@@ -1541,41 +1282,9 @@ def evaluate_holdout_with_linker(
         if decided == 0:
             return [], extract_truth_space_metrics_at_threshold([], threshold_weight=threshold_weight)
         sdf = _run_unfloored_labels_pipeline(linker, tmp_tbl)
-        join_sql = _build_holdout_band_join_sql(con, sdf.physical_name, tmp_tbl, uid_col, cutpoints)
+        join_sql = _build_holdout_band_join_sql(con, sdf.physical_name, tmp_tbl, uid_col, cutpoints, require_bands=bool(_normalize_band_populations(band_populations)))
         recs = compute_horvitz_thompson_truth_space_from_scored(con, join_sql, band_populations, match_weight_round_to_nearest=match_weight_round_to_nearest)
         return recs, extract_truth_space_metrics_at_threshold(recs, threshold_weight=threshold_weight)
-    finally:
-        _c.drop_sdfs(sdf)
-        drop_rel(con, tmp_tbl)
-        _c.drop_created_tables(con, linker, before)
-
-
-def evaluate_labeled_calibration(linker: Linker, labels_table_name: str) -> dict[str, float] | None:
-    """Compute labeled Brier score, PR-AUC, and max-F1 over decided pairs with both classes present."""
-    before = _c.splink_table_names(linker)
-    con, tmp_tbl, _uid_col, decided = _prepare_eval_labels_temp(linker, labels_table_name)
-    sdf: _c.SplinkDataFrame | None = None
-    try:
-        if decided == 0:
-            return None
-        sdf = _run_unfloored_labels_pipeline(linker, tmp_tbl)
-        pe = escape_identifier(sdf.physical_name)
-        agg_sql = (
-            f"SELECT "
-            f"COUNT(*) FILTER (WHERE TRY_CAST(clerical_match_score AS DOUBLE) >= 0.5), "
-            f"COUNT(*) FILTER (WHERE TRY_CAST(clerical_match_score AS DOUBLE) < 0.5), "
-            f"AVG(POWER(CAST(match_probability AS DOUBLE) - CASE WHEN TRY_CAST(clerical_match_score AS DOUBLE) >= 0.5 THEN 1.0 ELSE 0.0 END, 2)) "
-            f"FROM {pe} WHERE clerical_match_score IS NOT NULL AND match_probability IS NOT NULL"
-        )
-        row = con.execute(agg_sql).fetchone()
-        if not row or int(row[0] or 0) == 0 or int(row[1] or 0) == 0 or not _is_finite_num(row[2]):
-            return None
-        ts_sql = (
-            f"SELECT CAST(clerical_match_score AS DOUBLE) AS clerical_match_score, TRUE AS found_by_blocking_rules, CAST(match_weight AS DOUBLE) AS match_weight FROM {pe} WHERE clerical_match_score IS NOT NULL AND match_weight IS NOT NULL"
-        )
-        recs = compute_splink_truth_space_from_scored(con, ts_sql, match_weight_round_to_nearest=0.1)
-        metrics = extract_truth_space_metrics_at_threshold(recs, threshold_weight=None)
-        return {"brier": float(row[2]), "pr_auc": float(metrics["pr_auc"]), "max_f1": float(metrics["max_f1"])}
     finally:
         _c.drop_sdfs(sdf)
         drop_rel(con, tmp_tbl)

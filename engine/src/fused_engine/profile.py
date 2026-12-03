@@ -281,14 +281,34 @@ def _resolve_placeholders(placeholders: set[str] | frozenset[str] | None) -> tup
     return active_ph, ph_sql
 
 
-def _col_agg_exprs(ce: str, ph_sql: str, total_rows: int | None, dtype: str = "VARCHAR") -> str:
-    df = f"approx_count_distinct({ce})" if total_rows is not None and total_rows > 500_000 else f"count(DISTINCT {ce})"
+_JUNK_SAMPLE_THRESHOLD = 500_000
+
+
+def _col_metric_exprs(ce: str, total_rows: int | None, dtype: str = "VARCHAR") -> str:
+    df = f"approx_count_distinct({ce})" if total_rows is not None and total_rows > _JUNK_SAMPLE_THRESHOLD else f"count(DISTINCT {ce})"
     nan_flt = f" FILTER (WHERE NOT isnan({ce}))" if is_float_type(dtype) else ""
-    return f"count(*) - count({ce}), {df}, cast(min({ce}){nan_flt} as varchar), cast(max({ce}){nan_flt} as varchar), round(avg(length(cast({ce} as varchar))), 4), {_junk_filter_sql(ce, ph_sql)}"
+    return f"count(*) - count({ce}), {df}, cast(min({ce}){nan_flt} as varchar), cast(max({ce}){nan_flt} as varchar), round(avg(length(cast({ce} as varchar))), 4)"
 
 
-def _build_junk_stats(cur: duckdb.DuckDBPyConnection, col_esc: str, tbl_esc: str, tot: int, jrow: tuple[Any, ...], active_ph: set[str], ph_sql: str, *, sample_rows: int | None = None) -> JunkStats:
-    untr, lws, tws, ctrl, emp, ph_cnt, tot_j, mix = (int(jrow[i] or 0) if i < len(jrow) else 0 for i in range(8))
+def _col_agg_exprs(ce: str, ph_sql: str, total_rows: int | None, dtype: str = "VARCHAR") -> str:
+    return f"{_col_metric_exprs(ce, total_rows, dtype)}, {_junk_filter_sql(ce, ph_sql)}"
+
+
+def _should_sample_junk(total_rows: int | None, bd_tbl: str | None, bd_sample_rows: int | None) -> bool:
+    return total_rows is not None and total_rows > _JUNK_SAMPLE_THRESHOLD and bd_tbl is not None and bd_sample_rows is not None and bd_sample_rows > 0
+
+
+def _scale_junk_counts(jrow: tuple[Any, ...], tot: int, sample_rows: int | None, *, scale: bool) -> tuple[int, int, int, int, int, int, int, int]:
+    raw = tuple(int(jrow[i] or 0) if i < len(jrow) else 0 for i in range(8))
+    if not scale or sample_rows is None or sample_rows <= 0:
+        return raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]
+    sf = tot / float(sample_rows)
+    s = tuple(0 if v == 0 else min(tot, max(1, round(v * sf))) for v in raw)
+    return s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]
+
+
+def _build_junk_stats(cur: duckdb.DuckDBPyConnection, col_esc: str, tbl_esc: str, tot: int, jrow: tuple[Any, ...], active_ph: set[str], ph_sql: str, *, sample_rows: int | None = None, scale_junk_counts: bool = False) -> JunkStats:
+    untr, lws, tws, ctrl, emp, ph_cnt, tot_j, mix = _scale_junk_counts(jrow, tot, sample_rows, scale=scale_junk_counts)
     bd: dict[str, int] = {}
     if ph_cnt > 0 and active_ph and (sample_rows is None or sample_rows > 0):
         q = f"SELECT LOWER(TRIM(CAST({col_esc} AS VARCHAR))), count(*) AS c FROM {tbl_esc} WHERE {col_esc} IS NOT NULL AND LOWER(TRIM(CAST({col_esc} AS VARCHAR))) IN ({ph_sql}) GROUP BY 1 ORDER BY c DESC LIMIT 10"
@@ -311,7 +331,7 @@ def _build_junk_stats(cur: duckdb.DuckDBPyConnection, col_esc: str, tbl_esc: str
 
 
 def _materialize_col_metrics_and_junk(
-    cur: duckdb.DuckDBPyConnection, col: str, dtype: str, tot: int, vals: tuple[Any, ...], bd_te: str, active_ph: set[str], ph_sql: str, bd_sample_rows: int | None = None
+    cur: duckdb.DuckDBPyConnection, col: str, dtype: str, tot: int, vals: tuple[Any, ...], bd_te: str, active_ph: set[str], ph_sql: str, bd_sample_rows: int | None = None, *, scale_junk_counts: bool = False
 ) -> tuple[ColumnMetricsResult, JunkStats]:
     nulls = int(vals[0] or 0)
     dist = min(max(0, tot - nulls), int(vals[1] or 0))
@@ -320,7 +340,18 @@ def _materialize_col_metrics_and_junk(
     avg_l = vals[4]
     npct = round(nulls * 100.0 / tot, 4) if tot > 0 else 0.0
     m = ColumnMetricsResult(col, dtype, tot, nulls, npct, dist, None if min_v is None else str(min_v), None if max_v is None else str(max_v), None if avg_l is None else float(avg_l))
-    return m, _build_junk_stats(cur, su.escape_identifier(col), bd_te, tot, vals[5:13], active_ph, ph_sql, sample_rows=bd_sample_rows)
+    return m, _build_junk_stats(cur, su.escape_identifier(col), bd_te, tot, vals[5:13], active_ph, ph_sql, sample_rows=bd_sample_rows, scale_junk_counts=scale_junk_counts)
+
+
+def _profile_sampled_col_metrics_and_junk(
+    cur: duckdb.DuckDBPyConnection, te: str, bd_te: str, column_name: str, dtype: str, total_rows: int | None, ce: str, df: str, jf: str, active_ph: set[str], ph_sql: str, bd_sample_rows: int | None
+) -> tuple[ColumnMetricsResult, JunkStats]:
+    m_mids = (_col_metric_exprs(ce, total_rows, dtype), f"count(*) - count({ce}), {df}, NULL, NULL, NULL")
+    if not (m_rows := next((rs for mid in m_mids if (rs := _try_rows(cur, f"SELECT count(*), {mid} FROM {te}"))), [])):
+        return ColumnMetricsResult(column_name, dtype, 0, 0, 0.0, 0, None, None, None), JunkStats()
+    j_rows = _try_rows(cur, f"SELECT {jf} FROM {bd_te}")
+    j_vals = tuple(j_rows[0][:8]) if j_rows else (0,) * 8
+    return _materialize_col_metrics_and_junk(cur, column_name, dtype, int(m_rows[0][0]), (*m_rows[0][1:6], *j_vals), bd_te, active_ph, ph_sql, bd_sample_rows, scale_junk_counts=True)
 
 
 def profile_column_metrics_and_junk(
@@ -337,13 +368,30 @@ def profile_column_metrics_and_junk(
     active_ph, ph_sql = _resolve_placeholders(placeholders)
     ce, te = su.escape_identifier(column_name), _table_ref(table_name)
     bd_te = _table_ref(breakdown_table) if breakdown_table is not None else te
-    df = f"approx_count_distinct({ce})" if total_rows is not None and total_rows > 500_000 else f"count(DISTINCT {ce})"
+    df = f"approx_count_distinct({ce})" if total_rows is not None and total_rows > _JUNK_SAMPLE_THRESHOLD else f"count(DISTINCT {ce})"
     jf = _junk_filter_sql(ce, ph_sql)
+    if _should_sample_junk(total_rows, breakdown_table, breakdown_sample_rows):
+        return _profile_sampled_col_metrics_and_junk(cur, te, bd_te, column_name, dtype, total_rows, ce, df, jf, active_ph, ph_sql, breakdown_sample_rows)
     mids = (_col_agg_exprs(ce, ph_sql, total_rows, dtype), f"count(*) - count({ce}), {df}, NULL, NULL, NULL, {jf}", f"count(*) - count({ce}), {df}, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0")
     if not (rows := next((rs for mid in mids if (rs := _try_rows(cur, f"SELECT count(*), {mid} FROM {te}"))), [])):
         return ColumnMetricsResult(column_name, dtype, 0, 0, 0.0, 0, None, None, None), JunkStats()
     row = rows[0]
     return _materialize_col_metrics_and_junk(cur, column_name, dtype, int(row[0]), row[1:14], bd_te, active_ph, ph_sql, breakdown_sample_rows)
+
+
+def _fetch_batched_profile_slices(cur: duckdb.DuckDBPyConnection, prof_te: str, bd_te: str, cols_and_dtypes: list[tuple[str, str]], total_rows: int, ph_sql: str, *, sample_junk: bool) -> tuple[int, list[tuple[Any, ...]]] | None:
+    if sample_junk:
+        m_exprs = ", ".join(_col_metric_exprs(su.escape_identifier(c), total_rows, dt) for c, dt in cols_and_dtypes)
+        j_exprs = ", ".join(_junk_filter_sql(su.escape_identifier(c), ph_sql) for c, _ in cols_and_dtypes)
+        if not (m_rows := _try_rows(cur, f"SELECT count(*), {m_exprs} FROM {prof_te}")) or not (j_rows := _try_rows(cur, f"SELECT {j_exprs} FROM {bd_te}")):
+            return None
+        mrow, jrow = m_rows[0], j_rows[0]
+        return int(mrow[0]), [(*mrow[1 + i * 5 : 1 + (i + 1) * 5], *jrow[i * 8 : (i + 1) * 8]) for i in range(len(cols_and_dtypes))]
+    exprs = ", ".join(_col_agg_exprs(su.escape_identifier(c), ph_sql, total_rows, dt) for c, dt in cols_and_dtypes)
+    if not (rows := _try_rows(cur, f"SELECT count(*), {exprs} FROM {prof_te}")):
+        return None
+    row = rows[0]
+    return int(row[0]), [tuple(row[1 + i * 13 : 1 + (i + 1) * 13]) for i in range(len(cols_and_dtypes))]
 
 
 def _batch_profile_metrics_and_junk(
@@ -353,14 +401,15 @@ def _batch_profile_metrics_and_junk(
         return {}
     active_ph, ph_sql = _resolve_placeholders(None)
     prof_te, bd_te = _table_ref(prof_tbl), _table_ref(bd_tbl)
-    exprs = ", ".join(_col_agg_exprs(su.escape_identifier(c), ph_sql, total_rows, dt) for c, dt in cols_and_dtypes)
-    if not (rows := _try_rows(cur, f"SELECT count(*), {exprs} FROM {prof_te}")):
+    sample_junk = _should_sample_junk(total_rows, bd_tbl, bd_sample_rows)
+    if (fetched := _fetch_batched_profile_slices(cur, prof_te, bd_te, cols_and_dtypes, total_rows, ph_sql, sample_junk=sample_junk)) is None:
         return {}
-    row, tot, out = rows[0], int(rows[0][0]), dict[str, tuple[ColumnMetricsResult, JunkStats]]()
-    for i, (col, dt) in enumerate(cols_and_dtypes):
+    tot, slices = fetched
+    out: dict[str, tuple[ColumnMetricsResult, JunkStats]] = {}
+    for (col, dt), vals in zip(cols_and_dtypes, slices, strict=True):
         if ctx is not None:
             ctx.check_cancelled()
-        out[col] = _materialize_col_metrics_and_junk(cur, col, dt, tot, row[1 + i * 13 : 1 + (i + 1) * 13], bd_te, active_ph, ph_sql, bd_sample_rows)
+        out[col] = _materialize_col_metrics_and_junk(cur, col, dt, tot, vals, bd_te, active_ph, ph_sql, bd_sample_rows, scale_junk_counts=sample_junk)
     return out
 
 

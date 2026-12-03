@@ -21,7 +21,7 @@ function normalizeQueueSource(raw: unknown): string {
 function normalizeScore(rawScore: unknown, rawDecision: unknown): number | null {
   if (typeof rawScore === 'boolean') return rawScore ? 1.0 : 0.0;
   if (typeof rawDecision === 'boolean') return rawDecision ? 1.0 : 0.0;
-  if (typeof rawScore === 'number' && !Number.isNaN(rawScore)) return rawScore === -1 ? null : rawScore >= 0.5 ? 1.0 : 0.0;
+  if (typeof rawScore === 'number' && Number.isFinite(rawScore)) return rawScore === -1 ? null : rawScore >= 0.5 ? 1.0 : 0.0;
   const s = typeof rawScore === 'string' ? rawScore : typeof rawDecision === 'string' ? rawDecision : null;
   if (s === null) return null;
   const d = s.trim().toLowerCase();
@@ -29,7 +29,7 @@ function normalizeScore(rawScore: unknown, rawDecision: unknown): number | null 
   if (FALSE_SET.has(d)) return 0.0;
   if (NULL_SET.has(d)) return null;
   const n = Number(d);
-  return !Number.isNaN(n) && d.length > 0 ? (n === -1 ? null : n >= 0.5 ? 1.0 : 0.0) : null;
+  return Number.isFinite(n) && d.length > 0 ? (n === -1 ? null : n >= 0.5 ? 1.0 : 0.0) : null;
 }
 
 const RowBatchSchema = z.array(
@@ -44,7 +44,7 @@ const RowBatchSchema = z.array(
       queue_source: normalizeQueueSource(r.queue_source),
       scores_visible: typeof r.scores_visible === 'boolean' ? r.scores_visible : undefined,
       note: typeof (r.note ?? r.notes) === 'string' ? String(r.note ?? r.notes).slice(0, 1000) : null,
-      confidence: typeof r.confidence === 'number' && !Number.isNaN(r.confidence) ? Math.max(0, Math.min(1, r.confidence)) : undefined,
+      confidence: typeof r.confidence === 'number' && Number.isFinite(r.confidence) ? Math.max(0, Math.min(1, r.confidence)) : undefined,
     })),
 ).min(1);
 

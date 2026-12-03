@@ -21,7 +21,7 @@ export interface EngineContextValue {
 export interface EngineProviderProps { children: React.ReactNode; }
 
 interface RawEndpointIPC { port: number; token: string; pid: number; base_url?: string; baseUrl?: string; version?: string; }
-const toEndpoint = (raw: RawEndpointIPC): EngineEndpoint => ({ port: raw.port, token: raw.token, baseUrl: raw.baseUrl || raw.base_url || `http://127.0.0.1:${raw.port}/api/v1`, pid: raw.pid, version: raw.version || '0.2.0' });
+const toEndpoint = (raw: RawEndpointIPC): EngineEndpoint => ({ port: raw.port, token: raw.token, baseUrl: raw.baseUrl || raw.base_url || `http://127.0.0.1:${raw.port}/api/v1`, pid: raw.pid, version: raw.version || '0.3.0' });
 const EngineContext = createContext<EngineContextValue | null>(null);
 
 export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
@@ -52,7 +52,7 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
           const rawUrl = (sp?.get('engine_url') || sp?.get('engineUrl') || (portParam ? `http://127.0.0.1:${portParam}` : '') || (import.meta.env.VITE_ENGINE_URL as string | undefined) || 'http://127.0.0.1:8001').replace(/\/+$/, '');
           const baseUrl = rawUrl.endsWith('/api/v1') ? rawUrl : `${rawUrl}/api/v1`;
           let port = 8001; try { const p = new URL(baseUrl).port; if (p) port = parseInt(p, 10); } catch { /* ignore */ }
-          resolved = { port, token: sp?.get('token') || (import.meta.env.VITE_ENGINE_TOKEN as string) || 'dev-token', baseUrl, version: '0.2.0-dev' };
+          resolved = { port, token: sp?.get('token') || (import.meta.env.VITE_ENGINE_TOKEN as string) || 'dev-token', baseUrl, version: '0.3.0-dev' };
         }
         await new ApiClient(resolved).get<HealthResponse>('/api/v1/health', undefined, { skipAuth: true });
       } catch (probeErr) {

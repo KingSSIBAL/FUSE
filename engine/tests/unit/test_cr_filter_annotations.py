@@ -86,3 +86,242 @@ def test_cr_filter_excludes_only_pep563_annotations_and_type_checking_body(tmp_p
     assert cr_filter.collect_unevaluated_spans(tmp_path / "does_not_exist.py") == []
     assert cr_filter.main([str(db_pep)]) == 0
     assert cr_filter.main([]) == 2
+
+
+def _seed_synthetic_db(db_path: Path, rows: list[tuple[str, str, int, int, int, int]]) -> None:
+    with closing(sqlite3.connect(db_path)) as con:
+        con.execute("CREATE TABLE work_items (job_id TEXT PRIMARY KEY)")
+        con.execute(
+            "CREATE TABLE mutation_specs (job_id TEXT, module_path TEXT, operator_name TEXT, operator_args TEXT, occurrence INTEGER, start_pos_row INTEGER, start_pos_col INTEGER, end_pos_row INTEGER, end_pos_col INTEGER, definition_name TEXT)"
+        )
+        con.execute("CREATE TABLE work_results (job_id TEXT PRIMARY KEY, worker_outcome TEXT, output TEXT, test_outcome TEXT, diff TEXT)")
+        for jid, mp, sr, sc, er, ec in rows:
+            con.execute("INSERT INTO work_items (job_id) VALUES (?)", (jid,))
+            con.execute("INSERT INTO mutation_specs VALUES (?, ?, 'core/Add', '{}', 0, ?, ?, ?, ?, NULL)", (jid, mp, sr, sc, er, ec))
+        con.commit()
+
+
+def _remaining_job_ids(db_path: Path) -> set[str]:
+    with closing(sqlite3.connect(db_path)) as con:
+        return {str(r[0]) for r in con.execute("SELECT job_id FROM work_items").fetchall()}
+
+
+def test_parse_unified_diff_hunks_and_pure_deletions() -> None:
+    """Verify unified diff parsing handles additions, single-line hunks, pure deletions, and deleted files."""
+    # Arrange
+    cr_filter = _load_filter_module()
+    diff_text = (
+        "diff --git a/engine/src/fused_engine/a.py b/engine/src/fused_engine/a.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/engine/src/fused_engine/a.py\n"
+        "+++ b/engine/src/fused_engine/a.py\n"
+        "@@ -10,0 +11,3 @@ def foo():\n"
+        "+x = 1\n"
+        "+y = 2\n"
+        "+z = 3\n"
+        "@@ -20 +23 @@ def bar():\n"
+        "-old\n"
+        "+new\n"
+        "@@ -30,2 +33,0 @@ def baz():\n"
+        "-del1\n"
+        "-del2\n"
+        "diff --git a/engine/src/fused_engine/deleted.py b/engine/src/fused_engine/deleted.py\n"
+        "deleted file mode 100644\n"
+        "--- a/engine/src/fused_engine/deleted.py\n"
+        "+++ /dev/null\n"
+        "@@ -1,4 +0,0 @@\n"
+        "-gone\n"
+        "diff --git a/engine/src/fused_engine/b.py b/engine/src/fused_engine/b.py\n"
+        "--- a/engine/src/fused_engine/b.py\n"
+        "+++ b/engine/src/fused_engine/b.py\n"
+        "@@ -1,2 +1,1 @@\n"
+        "-a\n"
+        "-b\n"
+        "+c\n"
+    )
+
+    # Act
+    parsed = cr_filter.parse_unified_diff(diff_text)
+
+    # Assert
+    assert parsed == {"engine/src/fused_engine/a.py": [(11, 13), (23, 23)], "engine/src/fused_engine/b.py": [(1, 1)]}
+
+
+def test_filter_session_db_diff_path_variants_and_interval_boundaries(tmp_path: Path) -> None:
+    """Verify module_path normalization and closed-interval [start_row, end_row] overlap boundaries."""
+    # Arrange
+    cr_filter = _load_filter_module()
+    target = tmp_path / "engine" / "src" / "fused_engine" / "foo.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("\n".join(f"x_{i} = {i}" for i in range(1, 12)) + "\n", encoding="utf-8")
+    sibling = tmp_path / "engine" / "src" / "fused_engine" / "bar.py"
+    sibling.write_text("y = 1\n", encoding="utf-8")
+
+    db = tmp_path / "session.sqlite"
+    rows = [
+        ("before", "src/fused_engine/foo.py", 4, 0, 4, 5),
+        ("after", "src/fused_engine/foo.py", 7, 0, 7, 5),
+        ("exact", "src/fused_engine/foo.py", 5, 0, 5, 5),
+        ("touch_start", "fused_engine/foo.py", 3, 0, 5, 2),
+        ("touch_end", r"src\fused_engine\foo.py", 6, 0, 8, 2),
+        ("enclosing", str(target), 3, 0, 8, 2),
+        ("other_file", str(sibling), 5, 0, 5, 5),
+    ]
+    _seed_synthetic_db(db, rows)
+    diff_ranges = {"engine/src/fused_engine/foo.py": [(5, 6)]}
+
+    # Act
+    removed = cr_filter.filter_session_db(db, diff_ranges=diff_ranges, repo_root=tmp_path)
+
+    # Assert
+    assert removed == 3
+    assert _remaining_job_ids(db) == {"exact", "touch_start", "touch_end", "enclosing"}
+
+
+def test_cr_diff_filter_preserves_cr_rate_and_handles_zero_mutants(tmp_path: Path, capsys: Any) -> None:
+    """Verify cr-rate reflects only diff mutants and zero-mutant diffs exit 0 cleanly."""
+    # Arrange
+    cr_filter = _load_filter_module()
+    mod = tmp_path / "calc.py"
+    mod.write_text("def add(a: int, b: int) -> int:\n    return a + b\n\ndef sub(a: int, b: int) -> int:\n    return a - b\n", encoding="utf-8")
+    test_file = tmp_path / "test_calc.py"
+    test_file.write_text("from calc import add\n\ndef test_add() -> None:\n    assert add(2, 3) == 5\n", encoding="utf-8")
+
+    cfg = tmp_path / "calc.toml"
+    db = tmp_path / "calc.sqlite"
+    cfg.write_text(
+        f'[cosmic-ray]\nmodule-path = "{mod.as_posix()}"\ntimeout = 30.0\nexcluded-modules = []\n'
+        f'test-command = "{Path(sys.executable).as_posix()} -m pytest {test_file.as_posix()} -x -q --tb=no -p no:cov"\n'
+        '[cosmic-ray.distributor]\nname = "local"\n',
+        encoding="utf-8",
+    )
+    cr_exe = Path(sys.executable).with_name("cosmic-ray.exe")
+    cr_cmd = str(cr_exe) if cr_exe.is_file() else "cosmic-ray"
+    subprocess.run([cr_cmd, "init", str(cfg), str(db)], check=True, capture_output=True)
+
+    diff_only_add = tmp_path / "only_add.diff"
+    diff_only_add.write_text("--- a/calc.py\n+++ b/calc.py\n@@ -2 +2 @@\n-    return a - b\n+    return a + b\n", encoding="utf-8")
+
+    # Act: filter to line 2 (tested `add`), execute, and check cr-rate
+    rc_nonzero = cr_filter.main([str(db), "--diff-file", str(diff_only_add), "--repo-root", str(tmp_path)])
+    assert rc_nonzero == 0
+    assert _remaining_job_ids(db)
+    subprocess.run([cr_cmd, "exec", str(cfg), str(db)], check=True, capture_output=True)
+    rate_exe = Path(sys.executable).with_name("cr-rate.exe")
+    rate_cmd = str(rate_exe) if rate_exe.is_file() else "cr-rate"
+    rate_proc = subprocess.run([rate_cmd, "--fail-over", "10", str(db)], check=True, capture_output=True, text=True)
+
+    # Assert: surviving rate is 0.00 (untested `sub` mutants were excluded, not counted as survivors or skipped kills)
+    assert rate_proc.stdout.strip() == "0.00"
+
+    # Zero-mutant diff (pure deletion) exits 0 cleanly and cr-rate remains 0.00
+    db_zero = tmp_path / "calc_zero.sqlite"
+    subprocess.run([cr_cmd, "init", str(cfg), str(db_zero)], check=True, capture_output=True)
+    diff_zero = tmp_path / "zero.diff"
+    diff_zero.write_text("--- a/calc.py\n+++ b/calc.py\n@@ -2,1 +2,0 @@\n-x = 1\n", encoding="utf-8")
+    rc_zero = cr_filter.main([str(db_zero), "--diff-file", str(diff_zero), "--repo-root", str(tmp_path)])
+    captured = capsys.readouterr()
+    assert rc_zero == 0
+    assert "0 remaining" in captured.out
+    assert _remaining_job_ids(db_zero) == set()
+    rate_zero = subprocess.run([rate_cmd, "--fail-over", "10", str(db_zero)], check=True, capture_output=True, text=True)
+    assert rate_zero.stdout.strip() == "0.00"
+
+
+def test_cr_filter_cli_git_ref_and_invalid_inputs(tmp_path: Path) -> None:
+    """Verify --diff accepts both a git ref and a diff file path, and rejects missing files or bad refs."""
+    # Arrange
+    cr_filter = _load_filter_module()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    mod = repo / "m.py"
+    mod.write_text("a = 1 + 2\nb = 3 + 4\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "add", "m.py"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+    mod.write_text("a = 1 + 2\nb = 3 * 4\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "m.py"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "edit line 2"], check=True, capture_output=True)
+
+    db = tmp_path / "git.sqlite"
+    _seed_synthetic_db(db, [("line1", "m.py", 1, 0, 1, 9), ("line2", "m.py", 2, 0, 2, 9)])
+    db_file_flag = tmp_path / "diff_arg_file.sqlite"
+    _seed_synthetic_db(db_file_flag, [("line1", "m.py", 1, 0, 1, 9), ("line2", "m.py", 2, 0, 2, 9)])
+    patch = tmp_path / "m.diff"
+    patch.write_text("--- a/m.py\n+++ b/m.py\n@@ -1 +1 @@\n-x\n+y\n", encoding="utf-8")
+
+    # Act
+    rc = cr_filter.main([str(db), "--diff", "HEAD~1..HEAD", "--repo-root", str(repo)])
+    rc_file_flag = cr_filter.main([str(db_file_flag), "--diff", str(patch), "--repo-root", str(repo)])
+
+    # Assert
+    assert rc == 0
+    assert _remaining_job_ids(db) == {"line2"}
+    assert rc_file_flag == 0
+    assert _remaining_job_ids(db_file_flag) == {"line1"}
+    assert cr_filter.main([str(db), "--diff-file", str(tmp_path / "missing.diff")]) == 2
+    assert cr_filter.main([str(db), "--diff", "nonexistent_ref_12345", "--repo-root", str(repo)]) != 0
+
+
+def test_cr_shard_disjoint_partition_and_deterministic_ordering(tmp_path: Path) -> None:
+    """Verify --shard 0/N..(N-1)/N partitions remaining work_items disjointly and deterministically regardless of insertion order."""
+    # Arrange
+    cr_filter = _load_filter_module()
+    rows = [("j_b2", "b.py", 2, 0, 2, 4), ("j_a1_b", "a.py", 1, 0, 1, 4), ("j_a1_a", "a.py", 1, 0, 1, 4), ("j_a2", "a.py", 2, 0, 2, 4), ("j_b1", "b.py", 1, 0, 1, 4), ("j_c1", "c.py", 1, 0, 1, 4), ("j_c2", "c.py", 2, 0, 2, 4)]
+    all_ids = {r[0] for r in rows}
+
+    # Act: partition into N=3 shards from original order and reversed insertion order
+    shards_fwd: list[set[str]] = []
+    shards_rev: list[set[str]] = []
+    for k in range(3):
+        db_fwd = tmp_path / f"fwd_{k}.sqlite"
+        db_rev = tmp_path / f"rev_{k}.sqlite"
+        _seed_synthetic_db(db_fwd, rows)
+        _seed_synthetic_db(db_rev, list(reversed(rows)))
+        assert cr_filter.main([str(db_fwd), "--shard", f"{k}/3"]) == 0
+        assert cr_filter.main([str(db_rev), "--shard", f"{k}/3"]) == 0
+        shards_fwd.append(_remaining_job_ids(db_fwd))
+        shards_rev.append(_remaining_job_ids(db_rev))
+
+    db_single = tmp_path / "single.sqlite"
+    _seed_synthetic_db(db_single, rows)
+    assert cr_filter.main([str(db_single), "--shard", "0/1"]) == 0
+
+    # Assert: exact disjoint union, balanced sizes (3, 2, 2), and identical across insertion orders
+    assert shards_fwd == shards_rev
+    assert sorted(len(s) for s in shards_fwd) == [2, 2, 3]
+    assert set().union(*shards_fwd) == all_ids
+    assert sum(len(s) for s in shards_fwd) == len(all_ids)
+    assert _remaining_job_ids(db_single) == all_ids
+
+
+def test_cr_shard_combined_with_diff_and_invalid_inputs(tmp_path: Path, capsys: Any) -> None:
+    """Verify --shard runs after --diff filtering and invalid --shard specs return exit code 2 without modifying DB."""
+    # Arrange
+    cr_filter = _load_filter_module()
+    target = tmp_path / "m.py"
+    target.write_text("from __future__ import annotations\nx: int = 1 + 2\ny = 3 + 4\nz = 5 + 6\nw = 7 + 8\n", encoding="utf-8")
+    rows = [("ann", str(target), 2, 3, 2, 6), ("d1", str(target), 2, 9, 2, 14), ("d2", str(target), 3, 4, 3, 9), ("d3", str(target), 4, 4, 4, 9), ("out_of_diff", str(target), 5, 4, 5, 9)]
+    patch = tmp_path / "m.diff"
+    patch.write_text("--- a/m.py\n+++ b/m.py\n@@ -2,3 +2,3 @@\n-a\n+b\n", encoding="utf-8")
+
+    # Act: shard the 3 post-annotation/post-diff mutants across 2 shards
+    kept: list[set[str]] = []
+    for k in range(2):
+        db = tmp_path / f"diff_shard_{k}.sqlite"
+        _seed_synthetic_db(db, rows)
+        assert cr_filter.main([str(db), "--diff-file", str(patch), "--repo-root", str(tmp_path), "--shard", f"{k}/2"]) == 0
+        kept.append(_remaining_job_ids(db))
+
+    # Assert: exact 2+1 split over {d1, d2, d3}; annotation and out_of_diff excluded first
+    assert kept == [{"d1", "d3"}, {"d2"}]
+    assert "[shard 1/2]" in capsys.readouterr().out
+
+    # Invalid --shard values all return exit code 2 and leave DB intact
+    db_bad = tmp_path / "bad.sqlite"
+    _seed_synthetic_db(db_bad, rows)
+    for bad_spec in ("3/3", "-1/2", "0/0", "1/0", "abc", "1/2/3", "", "0/2 ", "\u00b2/3"):
+        assert cr_filter.main([str(db_bad), "--shard", bad_spec]) == 2
+    assert _remaining_job_ids(db_bad) == {r[0] for r in rows}

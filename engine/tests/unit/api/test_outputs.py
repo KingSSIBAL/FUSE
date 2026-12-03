@@ -14,6 +14,7 @@ from sqlalchemy.exc import OperationalError
 from fused_engine.api.deps import set_active_store
 from fused_engine.api.routers.outputs import get_cluster_detail, get_model_package, list_clusters, submit_incremental_match
 from fused_engine.cluster.runner import apply_bridge_resolution_to_clusters as real_apply_bridge
+from fused_engine.errors import FuseProblemError
 from fused_engine.jobs.context import JobContext
 from fused_engine.schemas import IncrementalMatchRequest
 from fused_engine.sqlutil import drop_rel
@@ -279,10 +280,10 @@ def test_incremental_job_resolves_model_version_variants_and_clusters_table(temp
         assert mock_persist.call_args.kwargs["clusters_table"] == "clusters_v0002"
 
         ctx_missing = JobContext("j_inc_v3", "incremental_match", {}, temp_project_store, threading.Event())
-        _exec_inc_job(ctx_missing, temp_project_store, IncrementalMatchRequest(source_name="delta_var", model_version="v3"))
-        assert mock_match.call_args.kwargs["model_version"] == "v3"
-        assert mock_match.call_args.kwargs["threshold_weight"] == pytest.approx(0.0)
-        assert mock_match.call_args.kwargs["clusters_table"] == "clusters_v3"
+        with pytest.raises(FuseProblemError) as exc_info:
+            _exec_inc_job(ctx_missing, temp_project_store, IncrementalMatchRequest(source_name="delta_var", model_version="v3"))
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.code == "CLUSTERS_STALE_FOR_MODEL"
 
         drop_rel(con, "clusters_v0002")
         ctx_legacy = JobContext("j_inc_v3_leg", "incremental_match", {}, temp_project_store, threading.Event())
@@ -689,3 +690,461 @@ def test_incremental_job_marks_export_and_dashboard_stale(temp_project_store: Pr
     assert state["dashboard"]["status"] == "stale"
     assert state["export"]["stale_reason"] is not None
     assert state["dashboard"]["stale_reason"] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_scores", [False, True])
+async def test_list_clusters_offset_pagination_past_500_has_no_gaps_or_duplicates(client: AsyncClient, temp_project_store: ProjectStore, with_scores: bool) -> None:
+    """Verify GET /api/v1/outputs/clusters paginates deterministically past 500 clusters without gaps or duplicates."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters AS "
+        "SELECT printf('c_%03d', i) AS cluster_id, printf('u_%03d_1', i) AS unique_id FROM range(0, 625) t(i) "
+        "UNION ALL SELECT printf('c_%03d', i), printf('u_%03d_2', i) FROM range(0, 100) t(i) "
+        "UNION ALL SELECT 'c_000', 'u_000_3'"
+    )
+    if with_scores:
+        con.execute(
+            "CREATE TABLE scored_pairs AS "
+            "SELECT printf('u_%03d_1', i) AS unique_id_l, printf('u_%03d_2', i) AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(0, 100) t(i) "
+            "UNION ALL SELECT 'u_000_1', 'u_000_3', 5.0::DOUBLE "
+            "UNION ALL SELECT 'u_000_2', 'u_000_3', 5.0::DOUBLE"
+        )
+
+    pages: list[list[dict[str, Any]]] = []
+    for off in (0, 250, 500, 750):
+        resp = await client.get("/api/v1/outputs/clusters", params={"limit": 250, "offset": off})
+        assert resp.status_code == 200
+        pages.append(resp.json())
+
+    assert [len(p) for p in pages] == [250, 250, 125, 0]
+    combined = [row for page in pages for row in page]
+    ids = [str(row["cluster_id"]) for row in combined]
+    assert len(ids) == 625
+    assert len(set(ids)) == 625
+    assert set(ids) == {f"c_{i:03d}" for i in range(625)}
+    assert combined == sorted(combined, key=lambda r: (-int(r["size"]), str(r["cluster_id"])))
+    assert combined[0]["cluster_id"] == "c_000"
+    assert combined[0]["size"] == 3
+
+
+@pytest.mark.asyncio
+async def test_list_clusters_min_density_filtering_scored_and_unscored(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify min_density fast path (None/0.0) and filtered path (>0.0) across scored and unscored clusters."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id VARCHAR); "
+        "INSERT INTO clusters_v0001 VALUES "
+        "('c_full4', 'f1'), ('c_full4', 'f2'), ('c_full4', 'f3'), ('c_full4', 'f4'), "
+        "('c_half4', 'h1'), ('c_half4', 'h2'), ('c_half4', 'h3'), ('c_half4', 'h4'), "
+        "('c_tri2', 't1'), ('c_tri2', 't2'), ('c_tri2', 't3'), "
+        "('c_zero2', 'z1'), ('c_zero2', 'z2'), "
+        "('c_single', 's1'); "
+        "CREATE TABLE scored_v0001 (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_v0001 VALUES "
+        "('f1', 'f2', 5.0), ('f1', 'f3', 5.0), ('f1', 'f4', 5.0), ('f2', 'f3', 5.0), ('f2', 'f4', 5.0), ('f3', 'f4', 5.0), "
+        "('h1', 'h2', 5.0), ('h2', 'h3', 5.0), ('h3', 'h4', 5.0), "
+        "('t1', 't2', 5.0), ('t2', 't3', 5.0), "
+        "('z1', 'z2', -1.0);"
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, threshold_weight=1.0, applied=True))
+        s.commit()
+
+    r_default = await client.get("/api/v1/outputs/clusters")
+    r_zero = await client.get("/api/v1/outputs/clusters", params={"min_density": 0.0})
+    assert [c["cluster_id"] for c in r_default.json()] == ["c_full4", "c_half4", "c_tri2", "c_zero2", "c_single"]
+    assert r_zero.json() == r_default.json()
+    assert next(c["density"] for c in r_default.json() if c["cluster_id"] == "c_zero2") == pytest.approx(0.0)
+
+    r_half = await client.get("/api/v1/outputs/clusters", params={"min_density": 0.5})
+    assert [c["cluster_id"] for c in r_half.json()] == ["c_full4", "c_half4", "c_tri2", "c_single"]
+    r_half_page = await client.get("/api/v1/outputs/clusters", params={"min_density": 0.5, "limit": 2, "offset": 1})
+    assert [c["cluster_id"] for c in r_half_page.json()] == ["c_half4", "c_tri2"]
+
+    r_dense = await client.get("/api/v1/outputs/clusters", params={"min_density": 0.8})
+    assert [c["cluster_id"] for c in r_dense.json()] == ["c_full4", "c_single"]
+    r_exact1 = await client.get("/api/v1/outputs/clusters", params={"min_density": 1.0, "limit": 1, "offset": 1})
+    assert [c["cluster_id"] for c in r_exact1.json()] == ["c_single"]
+
+    drop_rel(con, "scored_v0001")
+    r_unscored = await client.get("/api/v1/outputs/clusters", params={"min_density": 1.0, "limit": 2, "offset": 2})
+    assert [(c["cluster_id"], c["density"]) for c in r_unscored.json()] == [("c_tri2", 1.0), ("c_zero2", 1.0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("params", "expected_status"),
+    [
+        ({"offset": -1}, 422),
+        ({"offset": 1_000_001}, 422),
+        ({"min_density": -0.01}, 422),
+        ({"min_density": 1.01}, 422),
+        ({"limit": 0}, 422),
+        ({"limit": 5001}, 422),
+        ({"offset": 0, "min_density": 0.0}, 200),
+        ({"offset": 1_000_000, "min_density": 1.0}, 200),
+    ],
+)
+async def test_list_clusters_query_param_boundary_validation(client: AsyncClient, params: dict[str, Any], expected_status: int) -> None:
+    """Verify offset, min_density, and limit query parameter boundaries return 422 when invalid and 200 at valid extremes."""
+    resp = await client.get("/api/v1/outputs/clusters", params=params)
+    assert resp.status_code == expected_status
+    if expected_status == 422:
+        assert "application/problem+json" in resp.headers.get("content-type", "")
+    else:
+        assert resp.json() == []
+
+
+@pytest.mark.asyncio
+async def test_incremental_rejects_stale_clusters_for_active_model_with_409(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify X2: POST /api/v1/outputs/incremental returns 409 CLUSTERS_STALE_FOR_MODEL when active v2 lacks clusters_v2 while clusters_v1 exists."""
+    con = temp_project_store.get_duckdb_connection()
+    pq_v1 = temp_project_store.cache_dir / "clusters_v0001.parquet"
+    temp_project_store.write_parquet_atomic("SELECT 'c1' AS cluster_id, 'u1' AS unique_id", pq_v1, con=con, mount_view_as="clusters_v0001")
+    drop_rel(con, "clusters")
+    con.execute("CREATE TABLE src_delta_x2 (unique_id VARCHAR, name VARCHAR); INSERT INTO src_delta_x2 VALUES ('u2', 'Alice')")
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, settings_json={}, threshold_weight=1.0, applied=False))
+        s.add(ModelVersion(version="v0002", kind="em", blocking_hash="0" * 16, settings_json={}, threshold_weight=3.0, applied=True))
+        s.commit()
+
+    resp = await client.post("/api/v1/outputs/incremental", json={"source_name": "delta_x2"})
+    assert resp.status_code == 409
+    assert "application/problem+json" in resp.headers.get("content-type", "")
+    body = resp.json()
+    assert body["code"] == "CLUSTERS_STALE_FOR_MODEL"
+    assert body["remediation"] == "Run clustering for the active model version before incremental matching."
+    assert con.execute("SELECT cluster_id, unique_id FROM clusters_v0001").fetchall() == [("c1", "u1")]
+
+
+@pytest.mark.asyncio
+async def test_sequential_bridge_merges_rewrite_pending_candidates_transitively(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify I3: merging c1+c2 rewrites pending same-model BridgeResolution rows (preserving order, deduping, max weight) without touching other models."""
+    con = temp_project_store.get_duckdb_connection()
+    pq_v1 = temp_project_store.cache_dir / "clusters_v0001.parquet"
+    temp_project_store.write_parquet_atomic("SELECT 'c1' AS cluster_id, 'u1' AS unique_id UNION ALL SELECT 'c2', 'u2' UNION ALL SELECT 'c3', 'u3'", pq_v1, con=con, mount_view_as="clusters")
+    con.execute('CREATE OR REPLACE VIEW clusters_v0001 AS SELECT cluster_id, unique_id FROM "clusters"')
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True))
+        s.add(ModelVersion(version="v0002", kind="em", blocking_hash="0" * 16, applied=False))
+        s.add(Job(id="j_br_v1", kind="incremental_match", status="done", params_json={"model_version": "v0001", "bridge_items_queued": 3}))
+        s.add(Job(id="j_br_v2", kind="incremental_match", status="done", params_json={"model_version": "v0002", "bridge_items_queued": 1}))
+        s.flush()
+        s.add(BridgeResolution(id="br_1", incremental_job_id="j_br_v1", uid="b1", src="s", candidate_cluster_ids_json=["c1", "c2"], status="pending"))
+        s.add(BridgeResolution(id="br_2", incremental_job_id="j_br_v1", uid="b2", src="s", candidate_cluster_ids_json=[{"id": "c2", "weight": 7.5}, {"id": "c3", "weight": 6.0}], status="pending"))
+        s.add(BridgeResolution(id="br_3", incremental_job_id="j_br_v1", uid="b3", src="s", candidate_cluster_ids_json=[{"id": "c1", "weight": 5.0}, {"id": "c2", "weight": 8.2}, {"id": "c3", "weight": 4.0}], status="pending"))
+        s.add(BridgeResolution(id="br_v2", incremental_job_id="j_br_v2", uid="bv2", src="s", candidate_cluster_ids_json=["c2", "c9"], status="pending"))
+        s.commit()
+
+    r1 = await client.post("/api/v1/outputs/bridges/br_1/resolve", json={"action": "merge", "target_cluster_id": "c1"})
+    assert r1.status_code == 200
+    with temp_project_store.get_sqlite_session() as s:
+        br2 = s.get(BridgeResolution, "br_2")
+        br3 = s.get(BridgeResolution, "br_3")
+        brv2 = s.get(BridgeResolution, "br_v2")
+        assert br2 is not None
+        assert br2.candidate_cluster_ids_json == [{"id": "c1", "weight": 7.5}, {"id": "c3", "weight": 6.0}]
+        assert br3 is not None
+        assert br3.candidate_cluster_ids_json == [{"id": "c1", "weight": 8.2}, {"id": "c3", "weight": 4.0}]
+        assert brv2 is not None
+        assert brv2.candidate_cluster_ids_json == ["c2", "c9"]
+
+    r2 = await client.post("/api/v1/outputs/bridges/br_2/resolve", json={"action": "merge", "target_cluster_id": "c1"})
+    assert r2.status_code == 200
+    cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+    assert cmap == {"u1": "c1", "u2": "c1", "u3": "c1", "b1": "c1", "b2": "c1"}
+
+
+def test_incremental_delta_commit_updates_source_row_count_and_table_counts(temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify X3: incremental delta commit atomically updates cfg['sources'][*]['row_count'] and store table counts immediately."""
+    con = temp_project_store.get_duckdb_connection()
+    pq_src = temp_project_store.sources_dir / "people.parquet"
+    temp_project_store.write_parquet_atomic("SELECT 'p1' AS unique_id, 'Alice' AS name UNION ALL SELECT 'p2', 'Bob'", pq_src, con=con, mount_view_as="src_people")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "people", "unique_id_col": "unique_id", "row_count": 2}]})
+    temp_project_store.set_table_count("people", 2)
+    temp_project_store.set_table_count("src_people", 2)
+    con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'p1'), ('c2', 'p2')")
+
+    delta1 = tmp_path / "delta_people_1.csv"
+    delta1.write_text("unique_id,name\np2,Bob Updated\np3,Carol\np4,Dan\n", encoding="utf-8")
+    _exec_inc_job(JobContext("j_x3_1", "incremental_match", {}, temp_project_store, threading.Event()), temp_project_store, IncrementalMatchRequest(source_name="people", file_path=str(delta1)))
+
+    src_entry = next(s for s in temp_project_store.read_config()["sources"] if s["name"] == "people")
+    assert src_entry["row_count"] == 4
+    assert temp_project_store.get_table_count("people") == 4
+    assert temp_project_store.get_table_count("src_people") == 4
+    assert con.execute("SELECT COUNT(*) FROM src_people").fetchone() == (4,)
+
+    delta_new = tmp_path / "delta_new_src.csv"
+    delta_new.write_text("unique_id,name\nn1,Eve\nn2,Frank\n", encoding="utf-8")
+    _exec_inc_job(JobContext("j_x3_2", "incremental_match", {}, temp_project_store, threading.Event()), temp_project_store, IncrementalMatchRequest(source_name="fresh_delta", file_path=str(delta_new)))
+
+    new_entry = next(s for s in temp_project_store.read_config()["sources"] if s["name"] == "fresh_delta")
+    assert new_entry["row_count"] == 2
+    assert temp_project_store.get_table_count("fresh_delta") == 2
+    assert temp_project_store.get_table_count("src_fresh_delta") == 2
+
+
+@pytest.mark.asyncio
+async def test_outputs_bridge_merge_weight_dedup_aborted_and_nojob_edges(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify bridge merge candidate rewriting handles < id ordering, bool/str/5-dec weights, aborted exclusion, and jobless active MV."""
+    con = temp_project_store.get_duckdb_connection()
+    pq_v1 = temp_project_store.cache_dir / "clusters_v0001.parquet"
+    temp_project_store.write_parquet_atomic("SELECT 'c1' AS cluster_id, 'u1' AS unique_id UNION ALL SELECT 'c2', 'u2' UNION ALL SELECT 'c3', 'u3'", pq_v1, con=con, mount_view_as="clusters")
+    con.execute('CREATE OR REPLACE VIEW clusters_v0001 AS SELECT cluster_id, unique_id FROM "clusters"')
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True))
+        s.add(Job(id="j_bw_1", kind="incremental_match", status="done", params_json={"model_version": "v0001", "bridge_items_queued": 4}))
+        s.add(Job(id="j_bw_nomv", kind="incremental_match", status="done", params_json={}))
+        s.flush()
+        s.add_all(
+            [
+                BridgeResolution(
+                    id="br_a_less",
+                    incremental_job_id="j_bw_1",
+                    uid="ba",
+                    src="s",
+                    candidate_cluster_ids_json=["", {"id": "c1", "weight": 3.12346}, {"id": "c2", "weight": 4.12346}, {"id": "c3", "weight": True}, {"id": "c4", "weight": "bad"}],
+                    status="pending",
+                ),
+                BridgeResolution(id="br_b_cur", incremental_job_id="j_bw_1", uid="bb", src="s", candidate_cluster_ids_json=["c1", "c2"], status="pending"),
+                BridgeResolution(id="br_c_nullprev", incremental_job_id="j_bw_1", uid="bc", src="s", candidate_cluster_ids_json=[{"id": "c1", "weight": True}, {"id": "c2", "weight": 5.5}], status="pending"),
+                BridgeResolution(id="br_d_str", incremental_job_id="j_bw_nomv", uid="bd", src="s", candidate_cluster_ids_json=["c2", "c1"], status="pending"),
+                BridgeResolution(id="br_e_aborted", incremental_job_id="j_bw_1", uid="be", src="s", candidate_cluster_ids_json=["c2", "c3"], status="aborted"),
+            ]
+        )
+        s.commit()
+
+    r_res = await client.post("/api/v1/outputs/bridges/br_b_cur/resolve", json={"action": "merge", "target_cluster_id": "c1"})
+    assert r_res.status_code == 200
+    with temp_project_store.get_sqlite_session() as s:
+        bra = s.get(BridgeResolution, "br_a_less")
+        brc = s.get(BridgeResolution, "br_c_nullprev")
+        brd = s.get(BridgeResolution, "br_d_str")
+        bre = s.get(BridgeResolution, "br_e_aborted")
+        assert bra is not None
+        assert bra.candidate_cluster_ids_json == [{"id": "c1", "weight": 4.1235}, {"id": "c3", "weight": True}, {"id": "c4", "weight": "bad"}]
+        assert brc is not None
+        assert brc.candidate_cluster_ids_json == [{"id": "c1", "weight": 5.5}]
+        assert brd is not None
+        assert brd.candidate_cluster_ids_json == ["c1"]
+        assert bre is not None
+        assert bre.candidate_cluster_ids_json == ["c2", "c3"]
+
+
+@pytest.mark.asyncio
+async def test_outputs_cluster_hairball_edge_cutoff_limit_and_incremental_rollback(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify hairball edge cutoff (5000 vs hb*10), list_clusters default limit=500, active version cluster precedence, and incremental count rollback."""
+    con = temp_project_store.get_duckdb_connection()
+    # 501 clusters -> default limit=500 caps response at 500
+    con.execute("CREATE TABLE clusters_v0001 AS SELECT printf('c_%03d', i) AS cluster_id, printf('u_%03d', i) AS unique_id FROM range(1, 502) t(i)")
+    # Add hairball-edge test cluster 'c_hb' (5100 edges): with hb_cutoff=500 -> hairball (>5000); with hb_cutoff=600 -> not hairball (<=6000, >5400)
+    con.execute("INSERT INTO clusters_v0001 SELECT 'c_hb', printf('h_%d', i) FROM range(1, 103) t(i)")
+    con.execute("CREATE TABLE scored_v0001 AS SELECT printf('h_%d', a.i) AS unique_id_l, printf('h_%d', b.i) AS unique_id_r, 5.0 AS match_weight FROM range(1, 103) a(i) JOIN range(1, 103) b(i) ON a.i < b.i LIMIT 5100")
+    # Also test _resolve_model_and_clusters_table prefers clusters_v0001 over higher clusters_v0002 when active_model_version='v0001'
+    con.execute("CREATE TABLE clusters_v0002 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v0002 VALUES ('c_v2', 'u_v2')")
+    temp_project_store.write_config({**temp_project_store.read_config(), "active_model_version": "v0001", "hairball_node_cutoff": 500})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, threshold_weight=1.0, applied=True))
+        s.commit()
+
+    r_500 = await client.get("/api/v1/outputs/clusters")
+    assert r_500.status_code == 200
+    assert len(r_500.json()) == 500
+    hb_500 = next(c for c in r_500.json() if c["cluster_id"] == "c_hb")
+    assert hb_500["is_oversized_hairball"] is True
+
+    temp_project_store.write_config({**temp_project_store.read_config(), "active_model_version": "v0001", "hairball_node_cutoff": 600})
+    r_600 = await client.get("/api/v1/outputs/clusters")
+    assert r_600.status_code == 200
+    hb_600 = next(c for c in r_600.json() if c["cluster_id"] == "c_hb")
+    assert hb_600["is_oversized_hairball"] is False
+
+    # Incremental canonical source lookup (with earlier lexicographic decoy) and failure rollback restoring orig_counts
+    pq_src = temp_project_store.sources_dir / "people.parquet"
+    temp_project_store.write_parquet_atomic("SELECT 'p1' AS unique_id, 'Alice' AS name", pq_src, con=con, mount_view_as="src_people")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "aaa_decoy"}, {"name": "src_people", "unique_id_col": "unique_id"}]})
+    temp_project_store.set_table_count("src_people", 1)
+    delta_f = tmp_path / "delta_rb.csv"
+    delta_f.write_text("unique_id,name\np2,Bob\n", encoding="utf-8")
+
+    def _run_on_commit(*_args: Any, **kwargs: Any) -> None:
+        if (cb := kwargs.get("on_commit")) is not None:
+            cb()
+
+    with (
+        patch("fused_engine.api.routers.outputs.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}),
+        patch("fused_engine.api.routers.outputs.persist_incremental_results", side_effect=_run_on_commit),
+        patch("fused_engine.api.routers.outputs.invalidate_profile_cache", side_effect=RuntimeError("boom")),
+    ):
+        ctx = JobContext("j_rb", "incremental_match", {}, temp_project_store, threading.Event())
+        with pytest.raises(RuntimeError, match="boom"):
+            _exec_inc_job(ctx, temp_project_store, IncrementalMatchRequest(source_name="people", file_path=str(delta_f)))
+    assert temp_project_store.get_table_count("src_people") == 1
+    assert temp_project_store.get_table_count("people") is None
+
+    with patch("fused_engine.api.routers.outputs.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}), patch("fused_engine.api.routers.outputs.persist_incremental_results", side_effect=_run_on_commit):
+        ctx_ok = JobContext("j_ok", "incremental_match", {}, temp_project_store, threading.Event())
+        _exec_inc_job(ctx_ok, temp_project_store, IncrementalMatchRequest(source_name="people", file_path=str(delta_f)))
+    matched_src = [s for s in temp_project_store.read_config()["sources"] if s.get("name") == "src_people"]
+    assert len(matched_src) == 1
+    assert matched_src[0]["row_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_outputs_hairball_exact_5000_5001_6001_edge_cutoffs(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify exact hairball edge cutoffs at 5000/5001/5500/6001 and live clusters table precedence over versioned table."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters_v0001 AS "
+        "SELECT 'c_5000' AS cluster_id, printf('a_%d', i) AS unique_id FROM range(1, 102) t(i) UNION ALL "
+        "SELECT 'c_5001', printf('b_%d', i) FROM range(1, 102) t(i) UNION ALL "
+        "SELECT 'c_5500', printf('e_%d', i) FROM range(1, 107) t(i) UNION ALL "
+        "SELECT 'c_6001', printf('d_%d', i) FROM range(1, 112) t(i)"
+    )
+    con.execute(
+        "CREATE TABLE scored_v0001 AS "
+        "SELECT unique_id_l, unique_id_r, 5.0 AS match_weight FROM ("
+        "  (SELECT printf('a_%d', x.i) AS unique_id_l, printf('a_%d', y.i) AS unique_id_r FROM range(1, 102) x(i) JOIN range(1, 102) y(i) ON x.i < y.i LIMIT 5000) UNION ALL "
+        "  (SELECT printf('b_%d', x.i), printf('b_%d', y.i) FROM range(1, 102) x(i) JOIN range(1, 102) y(i) ON x.i < y.i LIMIT 5001) UNION ALL "
+        "  (SELECT printf('e_%d', x.i), printf('e_%d', y.i) FROM range(1, 107) x(i) JOIN range(1, 107) y(i) ON x.i < y.i LIMIT 5500) UNION ALL "
+        "  (SELECT printf('d_%d', x.i), printf('d_%d', y.i) FROM range(1, 112) x(i) JOIN range(1, 112) y(i) ON x.i < y.i LIMIT 6001)"
+        ")"
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, threshold_weight=1.0, applied=True))
+        s.commit()
+
+    temp_project_store.write_config({**temp_project_store.read_config(), "active_model_version": "v0001", "hairball_node_cutoff": 400})
+    by_400 = {c["cluster_id"]: c["is_oversized_hairball"] for c in (await client.get("/api/v1/outputs/clusters")).json()}
+    assert (by_400["c_5000"], by_400["c_5001"], by_400["c_6001"]) == (False, True, True)
+
+    temp_project_store.write_config({**temp_project_store.read_config(), "active_model_version": "v0001", "hairball_node_cutoff": 600})
+    by_600 = {c["cluster_id"]: c["is_oversized_hairball"] for c in (await client.get("/api/v1/outputs/clusters")).json()}
+    assert (by_600["c_5000"], by_600["c_5001"], by_600["c_5500"], by_600["c_6001"]) == (False, False, False, True)
+
+    con.execute("CREATE TABLE clusters AS SELECT 'c_live' AS cluster_id, 'u_live' AS unique_id")
+    live_rows = (await client.get("/api/v1/outputs/clusters")).json()
+    assert [c["cluster_id"] for c in live_rows] == ["c_live"]
+
+
+@pytest.mark.asyncio
+async def test_outputs_bridge_merge_actions_directions_str_prev_and_resolved_guard(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify non-merge actions do not rewrite, single-candidate rewrites work in both sort directions, str->dict merges, and resolved rows stay frozen."""
+    con = temp_project_store.get_duckdb_connection()
+    pq_v1 = temp_project_store.cache_dir / "clusters_v0001.parquet"
+    temp_project_store.write_parquet_atomic("SELECT 'c0' AS cluster_id, 'u0' AS unique_id UNION ALL SELECT 'c1', 'u1' UNION ALL SELECT 'c2', 'u2' UNION ALL SELECT 'c3', 'u3'", pq_v1, con=con, mount_view_as="clusters")
+    con.execute('CREATE OR REPLACE VIEW clusters_v0001 AS SELECT cluster_id, unique_id FROM "clusters"')
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True))
+        s.add(Job(id="j_act", kind="incremental_match", status="done", params_json={"model_version": "v0001", "bridge_items_queued": 8}))
+        s.flush()
+        s.add_all(
+            [
+                BridgeResolution(id="br_att", incremental_job_id="j_act", uid="b1", src="s", candidate_cluster_ids_json=["c1", "c2"], status="pending"),
+                BridgeResolution(id="br_new", incremental_job_id="j_act", uid="b2", src="s", candidate_cluster_ids_json=["c1", "c2"], status="pending"),
+                BridgeResolution(id="br_watch", incremental_job_id="j_act", uid="b3", src="s", candidate_cluster_ids_json=["c2", "c3"], status="pending"),
+                BridgeResolution(id="br_strdict", incremental_job_id="j_act", uid="b4", src="s", candidate_cluster_ids_json=["c1", {"id": "c2", "weight": 4.5}], status="pending"),
+                BridgeResolution(id="br_res", incremental_job_id="j_act", uid="b5", src="s", candidate_cluster_ids_json=["c2", "c3"], status="resolved"),
+                BridgeResolution(id="br_m1", incremental_job_id="j_act", uid="b6", src="s", candidate_cluster_ids_json=["c1", "c2"], status="pending"),
+                BridgeResolution(id="br_single_c2", incremental_job_id="j_act", uid="b6s", src="s", candidate_cluster_ids_json=["c2"], status="pending"),
+                BridgeResolution(id="br_m2", incremental_job_id="j_act", uid="b7", src="s", candidate_cluster_ids_json=["c0", "c1"], status="pending"),
+                BridgeResolution(id="br_c0_watch", incremental_job_id="j_act", uid="b8", src="s", candidate_cluster_ids_json=["c0", "c9"], status="pending"),
+            ]
+        )
+        s.commit()
+
+    assert (await client.post("/api/v1/outputs/bridges/br_att/resolve", json={"action": "attach", "target_cluster_id": "c1"})).status_code == 200
+    assert (await client.post("/api/v1/outputs/bridges/br_new/resolve", json={"action": "new_cluster"})).status_code == 200
+    with temp_project_store.get_sqlite_session() as s:
+        br_w = s.get(BridgeResolution, "br_watch")
+        assert br_w is not None
+        assert br_w.candidate_cluster_ids_json == ["c2", "c3"]
+
+    assert (await client.post("/api/v1/outputs/bridges/br_m1/resolve", json={"action": "merge", "target_cluster_id": "c1"})).status_code == 200
+    assert (await client.post("/api/v1/outputs/bridges/br_m2/resolve", json={"action": "merge", "target_cluster_id": "c1"})).status_code == 200
+    with temp_project_store.get_sqlite_session() as s:
+        br_w2, br_sc2, br_sd, br_r, br_c0 = (s.get(BridgeResolution, "br_watch"), s.get(BridgeResolution, "br_single_c2"), s.get(BridgeResolution, "br_strdict"), s.get(BridgeResolution, "br_res"), s.get(BridgeResolution, "br_c0_watch"))
+        assert br_w2 is not None
+        assert br_w2.candidate_cluster_ids_json == ["c1", "c3"]
+        assert br_sc2 is not None
+        assert br_sc2.candidate_cluster_ids_json == ["c1"]
+        assert br_sd is not None
+        assert br_sd.candidate_cluster_ids_json == [{"id": "c1", "weight": 4.5}]
+        assert br_r is not None
+        assert br_r.candidate_cluster_ids_json == ["c2", "c3"]
+        assert br_c0 is not None
+        assert br_c0.candidate_cluster_ids_json == ["c1", "c9"]
+
+
+@pytest.mark.asyncio
+async def test_outputs_bridge_merge_version_filter_continue_and_dup_only_rewrite(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify pending bridge rewrite filters by job/active MV without breaking on mismatch, handles dup-only collapse, and rewrites c1->c2."""
+    con = temp_project_store.get_duckdb_connection()
+    pq_v1 = temp_project_store.cache_dir / "clusters_v0001.parquet"
+    temp_project_store.write_parquet_atomic("SELECT 'c1' AS cluster_id, 'u1' AS unique_id UNION ALL SELECT 'c2', 'u2' UNION ALL SELECT 'c3', 'u3' UNION ALL SELECT 'c4', 'u4'", pq_v1, con=con, mount_view_as="clusters")
+    con.execute('CREATE OR REPLACE VIEW clusters_v0001 AS SELECT cluster_id, unique_id FROM "clusters"')
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all([ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True), ModelVersion(version="v0002", kind="em", blocking_hash="0" * 16, applied=False)])
+        s.add_all(
+            [
+                Job(id="j_vf1", kind="incremental_match", status="done", params_json={"model_version": "v0001", "bridge_items_queued": 6}),
+                Job(id="j_vf2", kind="incremental_match", status="done", params_json={"model_version": "v0002", "bridge_items_queued": 6}),
+                Job(id="j_vf0", kind="incremental_match", status="done", params_json={}),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                BridgeResolution(id="br_0_v2", incremental_job_id="j_vf2", uid="x0", src="s", candidate_cluster_ids_json=["c1", "c2"], status="pending"),
+                BridgeResolution(id="br_1_dup", incremental_job_id="j_vf1", uid="x1", src="s", candidate_cluster_ids_json=["c3", {"id": "c3", "weight": 2.0}], status="pending"),
+                BridgeResolution(id="br_2_rev", incremental_job_id="j_vf1", uid="x2", src="s", candidate_cluster_ids_json=["c1"], status="pending"),
+                BridgeResolution(id="br_2_unchanged", incremental_job_id="j_vf1", uid="x2u", src="s", candidate_cluster_ids_json=["cluster_unchanged_99", "cluster_unchanged_100"], status="pending"),
+                BridgeResolution(id="br_3_v1m", incremental_job_id="j_vf1", uid="x3", src="s", candidate_cluster_ids_json=["c1", "c2"], status="pending"),
+                BridgeResolution(id="br_4_v2m", incremental_job_id="j_vf2", uid="x4", src="s", candidate_cluster_ids_json=["c1", "c2"], status="pending"),
+                BridgeResolution(id="br_5_nomv", incremental_job_id="j_vf0", uid="x5", src="s", candidate_cluster_ids_json=["c3", "c4"], status="pending"),
+                BridgeResolution(id="br_6_v1w", incremental_job_id="j_vf1", uid="x6", src="s", candidate_cluster_ids_json=["c3", "c4"], status="pending"),
+                BridgeResolution(id="br_7_v2w", incremental_job_id="j_vf2", uid="x7", src="s", candidate_cluster_ids_json=["c3", "c4"], status="pending"),
+            ]
+        )
+        s.commit()
+
+    from sqlalchemy.orm.attributes import flag_modified as sa_flag_modified
+
+    flagged_ids: list[str] = []
+
+    def _rec_flag(inst: Any, attr: str) -> None:
+        flagged_ids.append(str(getattr(inst, "id", "")))
+        sa_flag_modified(inst, attr)
+
+    # Merge on j_vf1 with target c2 (c1 -> c2): skips br_0_v2 without break, collapses dup c3 in br_1_dup, rewrites single [c1] -> [c2], skips unchanged row
+    with patch("fused_engine.api.routers.outputs.flag_modified", side_effect=_rec_flag):
+        assert (await client.post("/api/v1/outputs/bridges/br_3_v1m/resolve", json={"action": "merge", "target_cluster_id": "c2"})).status_code == 200
+    assert "br_2_unchanged" not in flagged_ids
+    with temp_project_store.get_sqlite_session() as s:
+        b0, b1, b2 = s.get(BridgeResolution, "br_0_v2"), s.get(BridgeResolution, "br_1_dup"), s.get(BridgeResolution, "br_2_rev")
+        assert b0 is not None
+        assert b0.candidate_cluster_ids_json == ["c1", "c2"]
+        assert b1 is not None
+        assert b1.candidate_cluster_ids_json == [{"id": "c3", "weight": 2.0}]
+        assert b2 is not None
+        assert b2.candidate_cluster_ids_json == ["c2"]
+
+    # Merge on j_vf2 (br_mv="v0002"): rewrites br_0_v2, leaves v0001 br_6_v1w untouched
+    assert (await client.post("/api/v1/outputs/bridges/br_4_v2m/resolve", json={"action": "merge", "target_cluster_id": "c1"})).status_code == 200
+    with temp_project_store.get_sqlite_session() as s:
+        b0_after, b6_after = s.get(BridgeResolution, "br_0_v2"), s.get(BridgeResolution, "br_6_v1w")
+        assert b0_after is not None
+        assert b0_after.candidate_cluster_ids_json == ["c1"]
+        assert b6_after is not None
+        assert b6_after.candidate_cluster_ids_json == ["c3", "c4"]
+
+    # Merge on j_vf0 (no job MV -> falls back to applied v0001): rewrites br_6_v1w, leaves v0002 br_7_v2w untouched
+    assert (await client.post("/api/v1/outputs/bridges/br_5_nomv/resolve", json={"action": "merge", "target_cluster_id": "c3"})).status_code == 200
+    with temp_project_store.get_sqlite_session() as s:
+        b6_final, b7_final = s.get(BridgeResolution, "br_6_v1w"), s.get(BridgeResolution, "br_7_v2w")
+        assert b6_final is not None
+        assert b6_final.candidate_cluster_ids_json == ["c3"]
+        assert b7_final is not None
+        assert b7_final.candidate_cluster_ids_json == ["c3", "c4"]

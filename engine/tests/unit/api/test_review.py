@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import sqlite3
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from fused_engine.api.deps import fetch_records_by_uids, find_scored_parquets, require_ident, set_active_store
 from fused_engine.api.routers.review import create_review_round, get_tool_page, issue_tool_ticket, split_pair_id, ticket_store
@@ -564,3 +567,225 @@ async def test_split_pair_id_and_tool_page_strip_redundant_bridge_source_prefix_
     assert pg_nat_col.status_code == 200
     assert "NativeColonB" in pg_nat_col.text
     assert "AliceSmithA" in pg_nat_col.text
+
+
+@pytest.mark.asyncio
+async def test_holdout_round_cursor_completion_guards(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify PUT /review/rounds/{id}/cursor enforces holdout completeness and at least one decided label."""
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                LabelSet(id="ls_hum_g", name="HumG", kind="human"),
+                LabelSet(id="ls_ho_g", name="HoG", kind="holdout"),
+                ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True),
+                ReviewRound(id="rr_hum_empty", label_set_id="ls_hum_g", model_in_version="v0001", status="in_progress", record_ids_json=["a:1:a:2"]),
+                ReviewRound(id="rr_ho_empty", label_set_id="ls_ho_g", model_in_version="v0001", status="in_progress", record_ids_json=[]),
+                ReviewRound(id="rr_ho_two", label_set_id="ls_ho_g", model_in_version="v0001", status="in_progress", record_ids_json=["a:1:a:2", "a:3:a:4"]),
+            ]
+        )
+        s.commit()
+
+    # Non-holdout and zero-target holdout complete without labels; non-completed cursor updates succeed (including < "completed")
+    assert (await client.put("/api/v1/review/rounds/rr_hum_empty/cursor", json={"current_index": 0, "status": "completed"})).status_code == 200
+    assert (await client.put("/api/v1/review/rounds/rr_ho_empty/cursor", json={"current_index": 0, "status": "completed"})).status_code == 200
+    assert (await client.put("/api/v1/review/rounds/rr_ho_two/cursor", json={"current_index": 1, "status": "in_progress"})).status_code == 200
+    assert (await client.put("/api/v1/review/rounds/rr_ho_two/cursor", json={"current_index": 1, "status": "aborted"})).status_code == 200
+
+    # 0 of 2 annotated -> 409 HOLDOUT_INCOMPLETE
+    r0 = await client.put("/api/v1/review/rounds/rr_ho_two/cursor", json={"current_index": 1, "status": "completed"})
+    assert (r0.status_code, r0.json()["code"]) == (409, "HOLDOUT_INCOMPLETE")
+    assert "0 of 2 pairs annotated (0 decided)" in r0.json()["detail"]
+
+    # 2 annotated but all Unsure (0 decided) -> 409 HOLDOUT_INCOMPLETE
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                Label(id="lg_1", label_set_id="ls_ho_g", round_id="rr_ho_two", uid_l="1", src_l="a", uid_r="2", src_r="a", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+                Label(id="lg_2", label_set_id="ls_ho_g", round_id="rr_ho_two", uid_l="3", src_l="a", uid_r="4", src_r="a", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+            ]
+        )
+        s.commit()
+    r_uns = await client.put("/api/v1/review/rounds/rr_ho_two/cursor", json={"current_index": 2, "status": "completed"})
+    assert (r_uns.status_code, r_uns.json()["code"]) == (409, "HOLDOUT_INCOMPLETE")
+    assert "2 of 2 pairs annotated (0 decided)" in r_uns.json()["detail"]
+
+    # Updating one label to decided (1 decided, 2 annotated) satisfies annotated >= 2 and decided >= 1
+    with temp_project_store.get_sqlite_session() as s:
+        lbl = s.get(Label, "lg_1")
+        assert lbl is not None
+        lbl.clerical_match_score = 1.0
+        s.add(lbl)
+        s.commit()
+    r_ok = await client.put("/api/v1/review/rounds/rr_ho_two/cursor", json={"current_index": 2, "status": "completed"})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_holdout_sample_reuses_matching_row_counts_and_resamples_on_change(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify POST /review/holdout-sample reuses existing holdout when normalized row counts match and resamples when counts change."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_people (unique_id VARCHAR, name VARCHAR); INSERT INTO src_people VALUES ('1', 'Ada'), ('2', 'Ada'), ('3', 'Bob')")
+    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('1', '2', 5.0), ('1', '3', -5.0)")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "people", "unique_id_col": "unique_id"}], "link_mode": "dedupe_only", "seed": 42})
+    temp_project_store.set_table_count("src_people", 3)
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="h_ho_rc", applied=True, settings_json={"link_type": "dedupe_only"}))
+        s.add(LabelSet(id="ls_ho_rc", name="HoldoutRC", kind="holdout"))
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_ho_rc_1",
+                label_set_id="ls_ho_rc",
+                model_in_version="v0001",
+                status="completed",
+                record_ids_json=["People:::1:::People:::2"],
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "n_per_band": 10, "seed": 42, "blocking_hash": "h_ho_rc", "source_row_counts": {"PEOPLE": 3, "ignored_bool": True, "ignored_str": "x", "": 9}},
+            )
+        )
+        s.commit()
+
+    r_reuse = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 10, "seed": 42})
+    assert r_reuse.status_code == 200
+    assert r_reuse.json()["round_id"] == "rr_ho_rc_1"
+    assert "Reused" in r_reuse.json()["message"]
+
+    con.execute("INSERT INTO src_people VALUES ('4', 'Cara')")
+    temp_project_store.set_table_count("src_people", 4)
+    r_new = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 10, "seed": 42})
+    assert r_new.status_code == 200
+    assert r_new.json()["round_id"] != "rr_ho_rc_1"
+    assert r_new.json()["message"] == "Holdout measuring sample ready"
+
+
+@pytest.mark.asyncio
+async def test_auto_label_holdout_partial_complete_and_empty_vs_human_round(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify POST /review/rounds/{id}/auto-label completes holdouts only when all pairs are labeled (or empty), keeping partial holdouts in_progress."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_ent (unique_id VARCHAR, name VARCHAR, cluster VARCHAR); INSERT INTO src_ent VALUES ('1', 'Ada', 'c1'), ('2', 'Ada', 'c1'), ('3', 'Bob', NULL)")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "ent", "unique_id_col": "unique_id", "truth_col": "cluster"}], "link_mode": "dedupe_only"})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all([LabelSet(id="ls_ho_al", name="HoAL", kind="holdout"), LabelSet(id="ls_hu_al", name="HuAL", kind="human"), ModelVersion(version="v0001", kind="em", blocking_hash="h_al", applied=True)])
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(id="rr_ho_part", label_set_id="ls_ho_al", model_in_version="v0001", status="in_progress", record_ids_json=["1:2", "1:3"]),
+                ReviewRound(id="rr_ho_full", label_set_id="ls_ho_al", model_in_version="v0001", status="in_progress", record_ids_json=["1:2"]),
+                ReviewRound(id="rr_ho_zero", label_set_id="ls_ho_al", model_in_version="v0001", status="in_progress", record_ids_json=[]),
+                ReviewRound(id="rr_hu_part", label_set_id="ls_hu_al", model_in_version="v0001", status="in_progress", record_ids_json=["1:2", "1:3"]),
+            ]
+        )
+        s.commit()
+
+    r_part = await client.post("/api/v1/review/rounds/rr_ho_part/auto-label")
+    assert r_part.status_code == 200
+    assert (r_part.json()["current_index"], r_part.json()["status"]) == (1, "in_progress")
+
+    r_full = await client.post("/api/v1/review/rounds/rr_ho_full/auto-label")
+    assert r_full.status_code == 200
+    assert (r_full.json()["current_index"], r_full.json()["status"]) == (1, "completed")
+
+    r_zero = await client.post("/api/v1/review/rounds/rr_ho_zero/auto-label")
+    assert r_zero.status_code == 200
+    assert (r_zero.json()["current_index"], r_zero.json()["status"]) == (0, "completed")
+
+    r_hu = await client.post("/api/v1/review/rounds/rr_hu_part/auto-label")
+    assert r_hu.status_code == 200
+    assert (r_hu.json()["current_index"], r_hu.json()["status"]) == (2, "ready_to_retrain")
+
+    with temp_project_store.get_sqlite_session() as s:
+        rr_p, rr_f, rr_z = s.get(ReviewRound, "rr_ho_part"), s.get(ReviewRound, "rr_ho_full"), s.get(ReviewRound, "rr_ho_zero")
+        assert rr_p is not None
+        assert rr_p.finished_at is None
+        assert rr_f is not None
+        assert rr_f.finished_at is not None
+        assert rr_z is not None
+        assert rr_z.finished_at is not None
+
+
+@pytest.mark.asyncio
+async def test_holdout_cursor_boundaries_norow_fallback_and_autolabel_edge_counts(client: AsyncClient, monkeypatch: pytest.MonkeyPatch, temp_project_store: ProjectStore) -> None:
+    """Verify cursor completion boundaries, count-query None fallback, holdout retry, and 1-target / over-labeled auto-label completion."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_ent (unique_id VARCHAR, name VARCHAR, cluster VARCHAR); INSERT INTO src_ent VALUES ('1', 'Ada', 'c1'), ('2', 'Ada', 'c1'), ('3', 'Bob', NULL)")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "ent", "unique_id_col": "unique_id", "truth_col": "cluster"}], "link_mode": "dedupe_only"})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all([LabelSet(id="ls_ho_b", name="HoB", kind="holdout"), ModelVersion(version="v0001", kind="em", blocking_hash="h_hb", applied=True)])
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(id="rr_1_ok", label_set_id="ls_ho_b", model_in_version="v0001", status="in_progress", record_ids_json=["a:11:a:12"]),
+                ReviewRound(id="rr_part_dec", label_set_id="ls_ho_b", model_in_version="v0001", status="in_progress", record_ids_json=["a:13:a:14", "a:15:a:16"]),
+                ReviewRound(id="rr_over_dec", label_set_id="ls_ho_b", model_in_version="v0001", status="in_progress", record_ids_json=["a:17:a:18"]),
+                ReviewRound(id="rr_norow", label_set_id="ls_ho_b", model_in_version="v0001", status="in_progress", record_ids_json=["a:21:a:22"]),
+                ReviewRound(id="rr_al_1z", label_set_id="ls_ho_b", model_in_version="v0001", status="in_progress", record_ids_json=["1:3"]),
+                ReviewRound(id="rr_al_over", label_set_id="ls_ho_b", model_in_version="v0001", status="in_progress", record_ids_json=["1:2"]),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                Label(id="lb_1", label_set_id="ls_ho_b", round_id="rr_1_ok", uid_l="11", src_l="a", uid_r="12", src_r="a", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(id="lb_pd", label_set_id="ls_ho_b", round_id="rr_part_dec", uid_l="13", src_l="a", uid_r="14", src_r="a", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(id="lb_o1", label_set_id="ls_ho_b", round_id="rr_over_dec", uid_l="17", src_l="a", uid_r="18", src_r="a", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(id="lb_o2", label_set_id="ls_ho_b", round_id="rr_over_dec", uid_l="19", src_l="a", uid_r="20", src_r="a", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(id="lb_alo", label_set_id="ls_ho_b", round_id="rr_al_over", uid_l="2", src_l="ent", uid_r="3", src_r="ent", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+            ]
+        )
+        s.commit()
+
+    assert (await client.put("/api/v1/review/rounds/rr_1_ok/cursor", json={"current_index": 1, "status": "completed"})).status_code == 200
+    assert (await client.put("/api/v1/review/rounds/rr_over_dec/cursor", json={"current_index": 1, "status": "completed"})).status_code == 200
+    r_pd = await client.put("/api/v1/review/rounds/rr_part_dec/cursor", json={"current_index": 1, "status": "completed"})
+    assert (r_pd.status_code, r_pd.json()["code"]) == (409, "HOLDOUT_INCOMPLETE")
+
+    r_1z = await client.post("/api/v1/review/rounds/rr_al_1z/auto-label")
+    assert (r_1z.status_code, r_1z.json()["current_index"], r_1z.json()["status"]) == (200, 0, "in_progress")
+    r_al_ov = await client.post("/api/v1/review/rounds/rr_al_over/auto-label")
+    assert (r_al_ov.status_code, r_al_ov.json()["status"]) == (200, "completed")
+
+    orig_exec = Session.execute
+
+    class _NoneRowResult:
+        def fetchone(self) -> None:
+            return None
+
+    def _exec_none_labels(self: Session, stmt: Any, *args: Any, **kwargs: Any) -> Any:
+        if "FROM labels_current" in str(stmt):
+            return _NoneRowResult()
+        return orig_exec(self, stmt, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Session, "execute", _exec_none_labels)
+        r_nr = await client.put("/api/v1/review/rounds/rr_norow/cursor", json={"current_index": 1, "status": "completed"})
+    assert (r_nr.status_code, r_nr.json()["code"]) == (409, "HOLDOUT_INCOMPLETE")
+    assert "0 of 1 pairs annotated (0 decided)" in r_nr.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_holdout_sample_retries_on_transient_sqlite_lock(client: AsyncClient, monkeypatch: pytest.MonkeyPatch, temp_project_store: ProjectStore) -> None:
+    """Verify POST /review/holdout-sample retries when holdout set/round creation hits a transient database lock."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_people (unique_id VARCHAR, name VARCHAR); INSERT INTO src_people VALUES ('1', 'Ada'), ('2', 'Ada')")
+    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('1', '2', 4.5)")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "people", "unique_id_col": "unique_id"}], "link_mode": "dedupe_only", "seed": 42})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="h_retry", applied=True, settings_json={"link_type": "dedupe_only"}))
+        s.commit()
+
+    orig_flush = Session.flush
+    calls = 0
+
+    def _flaky_flush(self: Session, *args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OperationalError("FLUSH", {}, sqlite3.OperationalError("database is locked"))
+        orig_flush(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Session, "flush", _flaky_flush)
+        r = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 10, "seed": 42})
+    assert r.status_code == 200
+    assert calls >= 2

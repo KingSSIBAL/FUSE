@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "0 4 * * 0"
   workflow_dispatch:
+    inputs:
+      diff_ref:
+        description: "Optional git diff ref/range (e.g. v0.2.0..HEAD) for fast diff-only mutation sweep"
+        required: false
+        default: ""
+        type: string
 
 permissions: {}
 
@@ -47,7 +53,7 @@ jobs:
         run: uv run --frozen --directory engine pytest tests/unit tests/integration tests/contract -q --tb=short
 
   mutate-py:
-    name: Python Mutation (${{ matrix.module }})
+    name: Python Mutation (${{ matrix.label }})
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
@@ -55,18 +61,65 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module:
-          - comparisons
-          - blocking
-          - normalize
-          - cluster
-          - review
-          - splink_layer
-          - training
-          - predict
-          - export
-          - sqlutil
-          - storage
+        include:
+          - { label: "cluster/incremental (0/4)", module: "cluster/incremental", shard: "0/4" }
+          - { label: "cluster/incremental (1/4)", module: "cluster/incremental", shard: "1/4" }
+          - { label: "cluster/incremental (2/4)", module: "cluster/incremental", shard: "2/4" }
+          - { label: "cluster/incremental (3/4)", module: "cluster/incremental", shard: "3/4" }
+          - { label: "api/routers/review (0/4)", module: "api/routers/review", shard: "0/4" }
+          - { label: "api/routers/review (1/4)", module: "api/routers/review", shard: "1/4" }
+          - { label: "api/routers/review (2/4)", module: "api/routers/review", shard: "2/4" }
+          - { label: "api/routers/review (3/4)", module: "api/routers/review", shard: "3/4" }
+          - { label: "api/routers/dashboard (0/4)", module: "api/routers/dashboard", shard: "0/4" }
+          - { label: "api/routers/dashboard (1/4)", module: "api/routers/dashboard", shard: "1/4" }
+          - { label: "api/routers/dashboard (2/4)", module: "api/routers/dashboard", shard: "2/4" }
+          - { label: "api/routers/dashboard (3/4)", module: "api/routers/dashboard", shard: "3/4" }
+          - { label: "training (0/3)", module: "training", shard: "0/3" }
+          - { label: "training (1/3)", module: "training", shard: "1/3" }
+          - { label: "training (2/3)", module: "training", shard: "2/3" }
+          - { label: "splink_layer/training (0/3)", module: "splink_layer/training", shard: "0/3" }
+          - { label: "splink_layer/training (1/3)", module: "splink_layer/training", shard: "1/3" }
+          - { label: "splink_layer/training (2/3)", module: "splink_layer/training", shard: "2/3" }
+          - { label: "cluster/runner (0/3)", module: "cluster/runner", shard: "0/3" }
+          - { label: "cluster/runner (1/3)", module: "cluster/runner", shard: "1/3" }
+          - { label: "cluster/runner (2/3)", module: "cluster/runner", shard: "2/3" }
+          - { label: "api/routers/outputs (0/2)", module: "api/routers/outputs", shard: "0/2" }
+          - { label: "api/routers/outputs (1/2)", module: "api/routers/outputs", shard: "1/2" }
+          - { label: "api/routers/projects (0/2)", module: "api/routers/projects", shard: "0/2" }
+          - { label: "api/routers/projects (1/2)", module: "api/routers/projects", shard: "1/2" }
+          - { label: "splink_layer/slt_scoring (0/2)", module: "splink_layer/slt_scoring", shard: "0/2" }
+          - { label: "splink_layer/slt_scoring (1/2)", module: "splink_layer/slt_scoring", shard: "1/2" }
+          - { label: "storage/store (0/2)", module: "storage/store", shard: "0/2" }
+          - { label: "storage/store (1/2)", module: "storage/store", shard: "1/2" }
+          - { label: "predict (0/2)", module: "predict", shard: "0/2" }
+          - { label: "predict (1/2)", module: "predict", shard: "1/2" }
+          - { label: "ingest (0/2)", module: "ingest", shard: "0/2" }
+          - { label: "ingest (1/2)", module: "ingest", shard: "1/2" }
+          - { label: "splink_layer/settings (0/2)", module: "splink_layer/settings", shard: "0/2" }
+          - { label: "splink_layer/settings (1/2)", module: "splink_layer/settings", shard: "1/2" }
+          - { label: "normalize (0/2)", module: "normalize", shard: "0/2" }
+          - { label: "normalize (1/2)", module: "normalize", shard: "1/2" }
+          - { label: "profile (0/2)", module: "profile", shard: "0/2" }
+          - { label: "profile (1/2)", module: "profile", shard: "1/2" }
+          - { label: "sqlutil", module: "sqlutil", shard: "" }
+          - { label: "splink_layer/cluster", module: "splink_layer/cluster", shard: "" }
+          - { label: "review", module: "review", shard: "" }
+          - { label: "blocking", module: "blocking", shard: "" }
+          - { label: "jobs/manager", module: "jobs/manager", shard: "" }
+          - { label: "api/deps", module: "api/deps", shard: "" }
+          - { label: "api/routers/charts", module: "api/routers/charts", shard: "" }
+          - { label: "api/routers/predict", module: "api/routers/predict", shard: "" }
+          - { label: "export", module: "export", shard: "" }
+          - { label: "cluster/correlation", module: "cluster/correlation", shard: "" }
+          - { label: "jobs/context,jobs/events", module: "jobs/context,jobs/events", shard: "" }
+          - { label: "libraries", module: "libraries", shard: "" }
+          - { label: "api/routers/blocking", module: "api/routers/blocking", shard: "" }
+          - { label: "api/routers/system", module: "api/routers/system", shard: "" }
+          - { label: "splink_layer/predict", module: "splink_layer/predict", shard: "" }
+          - { label: "core-small", module: "logging,app,cache,errors,presets,api/responses", shard: "" }
+          - { label: "storage-splink-small", module: "storage/models,storage/database,splink_layer/tf,splink_layer/_compat", shard: "" }
+          - { label: "rules-routers-a", module: "comparisons,governor,api/routers/ingest,api/routers/comparisons,api/routers/training", shard: "" }
+          - { label: "routers-small-b", module: "api/routers/profile,api/routers/libraries,api/routers/normalize", shard: "" }
     defaults:
       run:
         shell: pwsh
@@ -74,6 +127,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Python 3.12
@@ -87,20 +141,40 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "engine/uv.lock"
 
+      - name: Install just
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: just
+          checksum: true
+          fallback: none
+
       - name: Install Python dependencies
         run: uv sync --directory engine --frozen
 
       - name: Run Python mutation testing (cosmic-ray)
         env:
           MODULE: ${{ matrix.module }}
-        run: uv run --frozen --directory engine just --justfile ../Justfile mutate $env:MODULE
+          SHARD: ${{ matrix.shard }}
+          DIFF_REF: ${{ inputs.diff_ref }}
+        run: just mutate "$env:MODULE" "" 4 "$env:DIFF_REF" "$env:SHARD"
 
   mutate-ui:
-    name: Frontend Mutation (Stryker, Windows x64)
+    name: Frontend Mutation (${{ matrix.target }}, Windows x64)
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - "src/state/**/*.ts"
+          - "src/hooks/**/*.ts"
+          - "src/api/client.ts"
+          - "src/api/sse.ts"
+          - "src/features/review/SltIframeBridge.tsx"
+          - "src/features/review/labelValidator.ts"
+          - "src/lib/columnUtils.ts"
     defaults:
       run:
         shell: pwsh
@@ -108,6 +182,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up pnpm
@@ -124,7 +199,9 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Run frontend mutation testing (Stryker)
-        run: pnpm --dir apps/desktop exec stryker run
+        env:
+          MUTATE_TARGET: ${{ matrix.target }}
+        run: pnpm --dir apps/desktop exec stryker run --mutate "$env:MUTATE_TARGET,!src/**/*.test.ts,!src/**/*.test.tsx"
 
   mutate-rust:
     name: Rust Mutation (${{ matrix.shard }}, Windows x64)
@@ -143,6 +220,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up pnpm
@@ -159,6 +237,20 @@ jobs:
         uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
         with:
           targets: x86_64-pc-windows-msvc
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: "engine/uv.lock"
+
+      - name: Install Python dependencies
+        run: uv sync --directory engine --frozen
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -181,4 +273,5 @@ jobs:
       - name: Run Rust shell mutation testing (cargo-mutants)
         env:
           SHARD: ${{ matrix.shard }}
-        run: just mutate-rust "" 2 "--shard $env:SHARD"
+          DIFF_REF: ${{ inputs.diff_ref }}
+        run: just mutate-rust "$env:DIFF_REF" 2 "--shard $env:SHARD"

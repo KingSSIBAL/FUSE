@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
+import tempfile
 import threading
 import zipfile
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
@@ -15,6 +19,8 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from fused_engine import sqlutil as su
 from fused_engine.export import EXCEL_MAX_DATA_ROWS, export_to_csv, export_to_excel, export_to_parquet, resolve_export_destination, run_export_job, sanitize_sheet_name, write_guild_lineage_json
@@ -27,6 +33,7 @@ from fused_engine.ingest import (
     _resolve_preview_ref,
     _snapshot_existing_parquet,
     _transcode_utf16be_to_utf8,
+    build_source_view_select_sql,
     detect_file_format,
     ensure_excel_extension,
     get_source_preview,
@@ -46,7 +53,6 @@ from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
-    from pathlib import Path
 
 
 def test_bom_stripping_charset_sniffing_ole2_rejection_and_presets(tmp_path: Path) -> None:
@@ -945,3 +951,165 @@ def test_get_xlsx_sheets_rejects_dtd_billion_laughs_and_spoofed_oversized_zip(tm
     monkeypatch.setattr(zipfile.ZipFile, "getinfo", _spoofed_getinfo)
     with pytest.raises(CorruptedFileError, match="exceeds 16 MiB limit"):
         get_xlsx_sheets(spoofed)
+
+
+def test_source_view_file_row_number_predicate_pushdown_and_fallback(tmp_path: Path) -> None:
+    """Verify src_<name> uses file_row_number + 1 AS __row for Parquet predicate pushdown without column leak, falling back when raw Parquet has file_row_number."""
+    with ProjectStore(tmp_path / "p_frn") as st:
+        st.initialize_layout("FRN Test")
+        con = st.get_duckdb_connection()
+
+        normal_pq = st.sources_dir / "people.parquet"
+        pq.write_table(pa.table({"id": list(range(100, 110)), "name": [f"n{i}" for i in range(10)]}), normal_pq)
+        register_source_view(st, "people", normal_pq, unique_id_col="id", con=con)
+
+        desc = [(str(r[0]), str(r[1])) for r in con.execute('DESCRIBE "src_people"').fetchall()]
+        assert desc == [("__row", "BIGINT"), ("id", "BIGINT"), ("name", "VARCHAR")]
+        assert "file_row_number" not in [c for c, _ in desc]
+        assert con.execute('SELECT __row, id FROM "src_people" ORDER BY __row').fetchall() == [(i + 1, 100 + i) for i in range(10)]
+        assert con.execute('SELECT __row, name FROM "src_people" WHERE id = 105').fetchall() == [(6, "n5")]
+
+        plan = str(con.execute('EXPLAIN SELECT * FROM "src_people" WHERE id = 105').fetchall()[0][1])
+        assert "READ_PARQUET" in plan
+        assert "WINDOW" not in plan
+        assert "id=105" in plan
+
+        colliding_pq = st.sources_dir / "legacy.parquet"
+        pq.write_table(pa.table({"file_row_number": [90, 91, 92], "label": ["a", "b", "c"]}), colliding_pq)
+        register_source_view(st, "legacy", colliding_pq, con=con)
+
+        legacy_desc = [(str(r[0]), str(r[1])) for r in con.execute('DESCRIBE "src_legacy"').fetchall()]
+        assert legacy_desc == [("__row", "BIGINT"), ("file_row_number", "BIGINT"), ("label", "VARCHAR")]
+        assert con.execute('SELECT __row, file_row_number, label FROM "src_legacy" ORDER BY __row').fetchall() == [(1, 90, "a"), (2, 91, "b"), (3, 92, "c")]
+
+        upper_pq = st.sources_dir / "legacy_up.parquet"
+        pq.write_table(pa.table({"FILE_ROW_NUMBER": [7, 8], "label": ["x", "y"]}), upper_pq)
+        register_source_view(st, "legacy_up", upper_pq, con=con)
+        assert con.execute('SELECT __row, "FILE_ROW_NUMBER" FROM "src_legacy_up" ORDER BY __row').fetchall() == [(1, 7), (2, 8)]
+
+
+_CP1252_HIGH_CHARS = bytes(b for b in range(0x80, 0x100) if b not in {0x81, 0x8D, 0x8F, 0x90, 0x9D}).decode("cp1252")
+_SAFE_COL_STRAT = st.from_regex(r"[a-z][a-z0-9_]{1,8}", fullmatch=True).filter(lambda s: s not in {"id", "__row", "file_row_number"})
+_UNICODE_CELL_STRAT = st.text(alphabet=st.characters(blacklist_categories=("Cc", "Cs"), blacklist_characters='\r\n\0\ufeff,"'), min_size=1, max_size=24).map(lambda s: f"v_{s}")
+_CP1252_CELL_STRAT = st.text(alphabet=st.sampled_from(list("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-" + _CP1252_HIGH_CHARS)), min_size=1, max_size=24).map(lambda s: f"\u20ac_{s}")
+_OWASP_PREFIX_STRAT = st.sampled_from(["=", "+", "-", "@", "\t", "\r"])
+_EXPORT_BODY_STRAT = st.text(alphabet=st.characters(blacklist_categories=("Cc", "Cs"), blacklist_characters="\0"), max_size=20)
+_BENIGN_EXPORT_STRAT = st.text(alphabet=st.characters(blacklist_categories=("Cc", "Cs"), blacklist_characters="\0"), min_size=1, max_size=20).filter(lambda s: s[0] not in ("=", "+", "-", "@", "\t", "\r"))
+
+
+def _encode_csv_payload(csv_text: str, mode: str) -> bytes:
+    if mode == "utf-8":
+        return csv_text.encode("utf-8")
+    if mode == "utf-8-sig":
+        return csv_text.encode("utf-8-sig")
+    if mode == "utf-16-le":
+        return b"\xff\xfe" + csv_text.encode("utf-16-le")
+    if mode == "utf-16-be":
+        return b"\xfe\xff" + csv_text.encode("utf-16-be")
+    return csv_text.encode("cp1252")
+
+
+@given(mode=st.sampled_from(["utf-8", "utf-8-sig", "utf-16-le", "utf-16-be", "cp1252"]), col_name=_SAFE_COL_STRAT, data=st.data())
+@settings(deadline=None)
+def test_prop_ingest_charset_bom_lossless_roundtrip(mode: str, col_name: str, data: st.DataObject) -> None:
+    """Property: UTF-8, UTF-8-SIG, UTF-16-LE/BE BOM, and cp1252 high-byte CSVs ingest losslessly without mojibake or residual BOM."""
+    cell_strat = _CP1252_CELL_STRAT if mode == "cp1252" else _UNICODE_CELL_STRAT
+    values = data.draw(st.lists(cell_strat, min_size=1, max_size=6))
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(["id", col_name])
+    for idx, val in enumerate(values, start=1):
+        writer.writerow([str(idx), val])
+    payload = _encode_csv_payload(buf.getvalue(), mode)
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_dir = Path(td)
+        csv_path = tmp_dir / "prop_in.csv"
+        csv_path.write_bytes(payload)
+        sniffed = sniff_csv_charset(csv_path)
+        expected_sniffs = {"utf-8": ("utf-8",), "utf-8-sig": ("utf-8-sig",), "utf-16-le": ("utf-16le",), "utf-16-be": ("utf-16be",), "cp1252": ("cp1252", "utf-8")}[mode]
+        if mode != "cp1252":
+            assert sniffed in expected_sniffs
+
+        with ProjectStore(tmp_dir / "proj") as store:
+            store.initialize_layout("PropIngest")
+            res = IngestPipeline(store).ingest_source("prop_src", csv_path, unique_id_col="id")
+            assert all("\ufeff" not in col for col in res.columns)
+            assert res.columns == ["__row", "id", col_name]
+            rows = store.get_duckdb_connection().execute(f'SELECT id, {su.escape_identifier(col_name)} FROM "src_prop_src" ORDER BY id').fetchall()
+            assert rows == [(idx, val) for idx, val in enumerate(values, start=1)]
+            assert all(isinstance(r[1], str) and "\ufeff" not in r[1] for r in rows)
+
+
+@given(prefix=_OWASP_PREFIX_STRAT, danger_body=_EXPORT_BODY_STRAT, benign=_BENIGN_EXPORT_STRAT)
+@settings(deadline=None)
+def test_prop_export_owasp_formula_sanitization(prefix: str, danger_body: str, benign: str) -> None:
+    """Property: export.py prefixes (=, +, -, @, \\t, \\r) with a single quote when enabled and leaves benign strings untouched."""
+    dangerous = f"{prefix}{danger_body}"
+    with tempfile.TemporaryDirectory() as td, duckdb.connect(":memory:") as con:
+        con.execute("CREATE TABLE prop_exp (id INT, val VARCHAR)")
+        con.executemany("INSERT INTO prop_exp VALUES (?, ?)", [(1, dangerous), (2, benign)])
+        san_path = Path(td) / "sanitized.csv"
+        raw_path = Path(td) / "unsanitized.csv"
+
+        export_to_csv(san_path, con=con, table_name="prop_exp", sanitize_formulas=True)
+        export_to_csv(raw_path, con=con, table_name="prop_exp", sanitize_formulas=False)
+
+        with san_path.open("r", encoding="utf-8", newline="") as f:
+            san_rows = list(csv.reader(f))
+        with raw_path.open("r", encoding="utf-8", newline="") as f:
+            raw_rows = list(csv.reader(f))
+
+        assert san_rows[0] == ["id", "val"]
+        assert san_rows[1][1] == f"'{dangerous}"
+        assert san_rows[1][1][0] not in ("=", "+", "-", "@", "\t", "\r")
+        assert san_rows[2][1] == benign
+        assert raw_rows[1][1] == dangerous
+        assert raw_rows[2][1] == benign
+
+
+def test_sniff_csv_charset_boundaries_and_build_source_view_sql_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify truncated UTF-8, multibyte cp932, 63-vs-64 byte cp1251 boundary, no-NUL utf_16 guard, and view SQL guards."""
+    trunc_u8 = tmp_path / "trunc_u8.csv"
+    trunc_u8.write_bytes(b"a\xc3")
+    assert sniff_csv_charset(trunc_u8) == "utf-8"
+
+    sjis_csv = tmp_path / "sjis.csv"
+    sjis_csv.write_bytes("id,name\n1,東京特許許可局\n2,東京都渋谷区\n".encode("shift_jis"))
+    assert sniff_csv_charset(sjis_csv) == "cp932"
+
+    cp1251_full = "id,name\n1,Привет мир Москва Россия Санкт Петербург Новосибирск Екатеринбург\n".encode("cp1251")
+    cp1251_63 = tmp_path / "cp1251_63.csv"
+    cp1251_64 = tmp_path / "cp1251_64.csv"
+    cp1251_63.write_bytes(cp1251_full[:63])
+    cp1251_64.write_bytes(cp1251_full[:64])
+    assert sniff_csv_charset(cp1251_63) == "cp1252"
+    assert sniff_csv_charset(cp1251_64) == "cp1251"
+
+    no_nul_non_utf8 = tmp_path / "no_nul_u16_guess.csv"
+    no_nul_non_utf8.write_bytes(b"col\n\x80abc")
+    fake_matches = MagicMock()
+    fake_matches.best.return_value = SimpleNamespace(encoding="utf_16")
+    fake_matches.__iter__.return_value = iter([SimpleNamespace(encoding="utf_16")])
+    monkeypatch.setattr("fused_engine.ingest.charset_normalizer.from_bytes", lambda _b: fake_matches)
+    assert sniff_csv_charset(no_nul_non_utf8) == "cp1252"
+
+    alpha_sql = build_source_view_select_sql(tmp_path / "a.parquet", ["alpha", "zeta"], {})
+    assert "file_row_number + 1 AS __row" in alpha_sql
+    assert "file_row_number=true" in alpha_sql
+    frn_sql = build_source_view_select_sql(tmp_path / "b.parquet", ["FILE_ROW_NUMBER", "alpha"], {})
+    assert "row_number() OVER () AS __row" in frn_sql
+    assert "file_row_number=true" not in frn_sql
+
+    with ProjectStore(tmp_path / "proj_view_guards") as st:
+        st.initialize_layout("ViewGuards")
+        con = st.get_duckdb_connection()
+        only_row_pq = st.sources_dir / "only_row.parquet"
+        pq.write_table(pa.table({"__row": [1, 2]}), only_row_pq)
+        with pytest.raises(ValueError, match="no columns"):
+            register_source_view(st, "only_row", only_row_pq, con=con)
+
+        upper_pq = st.sources_dir / "upper_col.parquet"
+        pq.write_table(pa.table({"ID": [10, 20]}), upper_pq)
+        register_source_view(st, "upper_col", upper_pq, con=con)
+        assert con.execute('SELECT __row, "ID" FROM "src_upper_col" ORDER BY __row').fetchall() == [(1, 10), (2, 20)]

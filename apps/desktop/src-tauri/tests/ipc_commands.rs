@@ -11,14 +11,17 @@ use fuse_desktop_lib::supervisor::{
 };
 use fuse_desktop_lib::{
     build_diagnostics_bundle_with_timeout, configure_webview2_env, focus_main_window,
-    initialize_shell_runtime, register_ipc_handlers, shutdown_shell_runtime, spawn_health_watchdog,
-    WatchdogStopGuard,
+    handle_close_requested, initialize_shell_runtime, register_ipc_handlers,
+    shutdown_shell_runtime, spawn_health_watchdog, CloseGuardState, WatchdogStopGuard,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
@@ -1168,4 +1171,229 @@ fn test_ipc_real_sidecar_mid_session_kill_restart_and_watchdog_recovery() -> Tes
 
     let _ = fs::remove_dir_all(&dir);
     res
+}
+
+#[test]
+fn test_ipc_spawn_health_watchdog_spares_live_busy_sidecar_until_exit() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(real_py) = require_python_interpreter()? else {
+        return Ok(());
+    };
+    let dir = unique_temp_dir("live_busy_watchdog")?;
+    let logs_dir = dir.join("logs");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&logs_dir)?;
+    fs::create_dir_all(&data_dir)?;
+
+    let py_script = dir.join("busy_sidecar.py");
+    let py_src = [
+        "import http.server, json, os, socketserver, sys, threading",
+        "class H(http.server.BaseHTTPRequestHandler):",
+        "    def log_message(self, *a): pass",
+        "    def do_GET(self):",
+        "        self.send_response(503); self.end_headers()",
+        "    def do_POST(self):",
+        "        self.send_response(200); self.end_headers()",
+        "        threading.Thread(target=self.server.shutdown, daemon=True).start()",
+        "srv = socketserver.TCPServer(('127.0.0.1', 0), H)",
+        "port = srv.server_address[1]",
+        "sys.stdout.write('FUSED_READY ' + json.dumps({'port': port, 'pid': os.getpid(), 'version': '0.2.0'}) + '\\n')",
+        "sys.stdout.flush()",
+        "srv.serve_forever()",
+    ]
+    .join("\n");
+    fs::write(&py_script, py_src)?;
+    let wrapper = write_platform_script(
+        &dir,
+        "busy_sidecar",
+        &format!(
+            "@echo off\r\n\"{}\" \"{}\"\r\n",
+            real_py.display(),
+            py_script.display()
+        ),
+        &format!(
+            "#!/bin/sh\nexec \"{}\" \"{}\"\n",
+            real_py.display(),
+            py_script.display()
+        ),
+    )?;
+
+    let res = (|| -> TestResult {
+        let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
+        let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
+        let _py_g = EnvVarGuard::set("FUSED_PYTHON_PATH", &wrapper);
+
+        let (app, _webview) = build_mock_app()?;
+        let (restarted_tx, restarted_rx) = std::sync::mpsc::channel::<EngineEndpoint>();
+        let listener_id = app.listen("engine-restarted", move |ev| {
+            if let Ok(ep) = serde_json::from_str::<EngineEndpoint>(ev.payload()) {
+                let _ = restarted_tx.send(ep);
+            }
+        });
+
+        let state = app.state::<AppState>();
+        let ep1 = state.restart_sidecar()?;
+        let (watchdog_tx, watchdog_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let stop_guard = WatchdogStopGuard(watchdog_tx.clone());
+        spawn_health_watchdog(
+            app.handle().clone(),
+            &state,
+            watchdog_rx,
+            Duration::from_millis(40),
+        );
+
+        // Even though /health returns 503 on every poll (> 6 polls in 350ms), the sidecar process
+        // is alive (`child.try_wait() == Ok(None)`) so the watchdog must NOT kill/restart it.
+        assert!(
+            restarted_rx
+                .recv_timeout(Duration::from_millis(350))
+                .is_err(),
+            "Watchdog must not kill a live sidecar during the live-hang grace window"
+        );
+
+        // Once the sidecar actually exits, the watchdog detects dead child and restarts promptly.
+        let _ = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .proxy(None)
+            .build()
+            .new_agent()
+            .post(&format!("{}/system/shutdown", ep1.base_url))
+            .header("Authorization", &format!("Bearer {}", ep1.token))
+            .send_empty();
+
+        let ep2 = restarted_rx.recv_timeout(Duration::from_secs(10))?;
+        assert_ne!(ep2.pid, ep1.pid);
+
+        app.unlisten(listener_id);
+        shutdown_shell_runtime(&watchdog_tx, &state);
+        drop(stop_guard);
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+fn spawn_close_guard_mock_server(
+    job_active: &Arc<AtomicBool>,
+    stop_srv: &Arc<AtomicBool>,
+) -> Result<(u16, std::thread::JoinHandle<()>), std::io::Error> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let srv_active = Arc::clone(job_active);
+    let srv_stop = Arc::clone(stop_srv);
+    let handle = std::thread::spawn(move || {
+        while !srv_stop.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if srv_stop.load(Ordering::Acquire) {
+                break;
+            }
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.starts_with("POST /api/v1/jobs/j_close/cancel") {
+                srv_active.store(false, Ordering::Release);
+                r#"{"status":"cancelled","cancelled":true}"#
+            } else if req.starts_with("GET /api/v1/jobs?status=running")
+                && srv_active.load(Ordering::Acquire)
+            {
+                r#"{"items":[{"id":"j_close","kind":"score_full","status":"running"}],"total":1,"offset":0,"limit":50}"#
+            } else {
+                r#"{"items":[],"total":0,"offset":0,"limit":50}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    Ok((port, handle))
+}
+
+#[test]
+fn test_ipc_handle_close_requested_guards_active_jobs_and_allows_retry() -> TestResult {
+    let job_active = Arc::new(AtomicBool::new(true));
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let (port, srv) = spawn_close_guard_mock_server(&job_active, &stop_srv)?;
+
+    let close_guard = Arc::new(CloseGuardState::default());
+    let allow_close = Arc::new(AtomicBool::new(false));
+    let (prompt_tx, prompt_rx) = std::sync::mpsc::channel::<bool>();
+
+    let guard_hook = Arc::clone(&close_guard);
+    let allow_hook = Arc::clone(&allow_close);
+    let app = register_ipc_handlers(mock_builder().manage(AppState::default()))
+        .build(mock_context(noop_assets()))?;
+    let webview = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default()).build()?;
+    {
+        let state = app.state::<AppState>();
+        let mut ep_guard = state
+            .endpoint
+            .write()
+            .map_err(|_| "endpoint lock poisoned")?;
+        *ep_guard = Some(EngineEndpoint {
+            port,
+            token: "closetest".to_string(),
+            pid: 55,
+            base_url: format!("http://127.0.0.1:{port}/api/v1"),
+            version: "0.2.0".to_string(),
+        });
+    }
+
+    // Trigger CloseRequested from a background thread so MockRuntime routes through `RunEvent::WindowEvent`.
+    let win_retry = webview.clone();
+    let allow_driver = Arc::clone(&allow_close);
+    let driver = std::thread::spawn(move || -> Vec<bool> {
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // MockRuntime::run processes 1 queued message per 1s tick, so pace triggers >1s.
+        while Instant::now() < deadline {
+            let _ = win_retry.close();
+            match prompt_rx.recv_timeout(Duration::from_millis(1200)) {
+                Ok(v) => {
+                    seen.push(v);
+                    if v {
+                        break;
+                    }
+                    allow_driver.store(true, Ordering::Release);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        seen
+    });
+
+    app.run(move |app_handle, event| {
+        if let tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::CloseRequested { api, .. },
+            ..
+        } = event
+        {
+            if let Some(win) = app_handle.get_webview_window(&label) {
+                let allow = Arc::clone(&allow_hook);
+                let tx = prompt_tx.clone();
+                handle_close_requested(&win.as_ref().window(), &api, &guard_hook, move |jobs| {
+                    let decision = !jobs.is_empty() && allow.load(Ordering::Acquire);
+                    let _ = tx.send(decision);
+                    decision
+                });
+            }
+        }
+    });
+    let decisions = driver
+        .join()
+        .map_err(|_| "close-guard driver thread panicked")?;
+    assert_eq!(decisions, vec![false, true]);
+    assert!(!job_active.load(Ordering::Acquire));
+
+    stop_srv.store(true, Ordering::Release);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = srv.join();
+    Ok(())
 }

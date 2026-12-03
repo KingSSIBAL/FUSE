@@ -936,11 +936,12 @@ describe('derivePairsFromRecordIds cross-source colon UID parsing', () => {
     ]);
   });
 
-  it('filters resolveRoundStabilization to retrained rounds with measured flip rates (#7-UI)', () => {
+  it('filters resolveRoundStabilization to retrained rounds with measured flip rates, active label_set_id scope, and min-label floor (#7-UI, R5)', () => {
+    const okMeta = { positive_labels: 5, negative_labels: 5 };
     const withUnretrainedGap = [
-      { id: 'r3', round_number: 3, status: 'completed', model_out_version: 'v3', pool_flip_rate: 0.003, started_at: '2026-01-03T00:00:00Z' },
-      { id: 'r2_unretrained', round_number: 2, status: 'completed', model_out_version: null, pool_flip_rate: null, started_at: '2026-01-02T00:00:00Z' },
-      { id: 'r1', round_number: 1, status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.004, started_at: '2026-01-01T00:00:00Z' },
+      { id: 'r3', label_set_id: 'set_1', round_number: 3, status: 'completed', model_out_version: 'v3', pool_flip_rate: 0.003, started_at: '2026-01-03T00:00:00Z', metrics_delta: okMeta },
+      { id: 'r2_unretrained', label_set_id: 'set_1', round_number: 2, status: 'completed', model_out_version: null, pool_flip_rate: null, started_at: '2026-01-02T00:00:00Z' },
+      { id: 'r1', label_set_id: 'set_1', round_number: 1, status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.004, started_at: '2026-01-01T00:00:00Z', metrics_delta: okMeta },
     ];
     expect(resolveRoundStabilization(withUnretrainedGap, 'r3', 0.003)).toEqual({
       prevPoolFlipRate: 0.004,
@@ -948,12 +949,44 @@ describe('derivePairsFromRecordIds cross-source colon UID parsing', () => {
     });
 
     const missingModelOut = [
-      { id: 'r2', round_number: 2, status: 'completed', model_out_version: null, pool_flip_rate: 0.0, started_at: '2026-01-02T00:00:00Z' },
-      { id: 'r1', round_number: 1, status: 'completed', model_out_version: null, pool_flip_rate: 0.0, started_at: '2026-01-01T00:00:00Z' },
+      { id: 'r2', label_set_id: 'set_1', round_number: 2, status: 'completed', model_out_version: null, pool_flip_rate: 0.0, started_at: '2026-01-02T00:00:00Z', metrics_delta: okMeta },
+      { id: 'r1', label_set_id: 'set_1', round_number: 1, status: 'completed', model_out_version: null, pool_flip_rate: 0.0, started_at: '2026-01-01T00:00:00Z', metrics_delta: okMeta },
     ];
     expect(resolveRoundStabilization(missingModelOut, 'r2', 0.0)).toEqual({
       prevPoolFlipRate: null,
       convergedFlipRate: null,
+    });
+
+    // R5: Different label sets must not combine to claim convergence
+    const mixedSets = [
+      { id: 'rs_b', label_set_id: 'set_2', round_number: 2, status: 'completed', model_out_version: 'v3', pool_flip_rate: 0.002, started_at: '2026-01-02T00:00:00Z', metrics_delta: okMeta },
+      { id: 'rs_a', label_set_id: 'set_1', round_number: 1, status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.003, started_at: '2026-01-01T00:00:00Z', metrics_delta: okMeta },
+    ];
+    expect(resolveRoundStabilization(mixedSets, 'rs_b', 0.002, false, false, 'set_2')).toEqual({
+      prevPoolFlipRate: null,
+      convergedFlipRate: null,
+    });
+
+    // R5: Minimum label floor requires pos >= 5 and neg >= 5 (gates both prevPoolFlipRate and convergedFlipRate)
+    const lowPos = [
+      { id: 'lp_2', label_set_id: 'set_1', round_number: 2, status: 'completed', model_out_version: 'v3', pool_flip_rate: 0.002, started_at: '2026-01-02T00:00:00Z', metrics_delta: { positive_labels: 4, negative_labels: 8 } },
+      { id: 'lp_1', label_set_id: 'set_1', round_number: 1, status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.003, started_at: '2026-01-01T00:00:00Z', metrics_delta: { positive_labels: 4, negative_labels: 5 } },
+    ];
+    expect(resolveRoundStabilization(lowPos, 'lp_2', 0.002, false, false, 'set_1')).toEqual({
+      prevPoolFlipRate: null,
+      convergedFlipRate: null,
+    });
+    const lowNeg = [
+      { id: 'ln_2', label_set_id: 'set_1', round_number: 2, status: 'completed', model_out_version: 'v3', pool_flip_rate: 0.002, started_at: '2026-01-02T00:00:00Z', metrics_delta: { positive_labels: 8, negative_labels: 4 } },
+      { id: 'ln_1', label_set_id: 'set_1', round_number: 1, status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.003, started_at: '2026-01-01T00:00:00Z', metrics_delta: { positive_labels: 5, negative_labels: 4 } },
+    ];
+    expect(resolveRoundStabilization(lowNeg, 'ln_2', 0.002, false, false, 'set_1')).toEqual({
+      prevPoolFlipRate: null,
+      convergedFlipRate: null,
+    });
+    expect(resolveRoundStabilization(lowNeg, 'ln_2', 0.002, false, false, 'set_1', { positive: 5, negative: 5 })).toEqual({
+      prevPoolFlipRate: 0.003,
+      convergedFlipRate: 0.002,
     });
   });
 });
@@ -1507,10 +1540,11 @@ describe('useReviewStore: stabilization, pair matching, bridge inspection, times
     expect(isLowFlipRate(Number.NaN)).toBe(false);
     expect(isLowFlipRate(null)).toBe(false);
 
+    const okLabels = { positive_labels: 6, negative_labels: 6 };
     const rounds = [
-      { id: 'r_hold', status: 'completed', is_holdout: true, model_out_version: 'v4', pool_flip_rate: 0.001 },
-      { id: 'r_b', status: 'retrained', model_out_version: 'v3', pool_flip_rate: 0.002, started_at: '2026-01-02T00:00:00Z' },
-      { id: 'r_a', status: 'finished', model_out_version: 'v2', pool_flip_rate: 0.003, started_at: '2026-01-01T00:00:00Z' },
+      { id: 'r_hold', status: 'completed', is_holdout: true, model_out_version: 'v4', pool_flip_rate: 0.001, metrics_delta: okLabels },
+      { id: 'r_b', status: 'retrained', model_out_version: 'v3', pool_flip_rate: 0.002, started_at: '2026-01-02T00:00:00Z', metrics_delta: okLabels },
+      { id: 'r_a', status: 'finished', model_out_version: 'v2', pool_flip_rate: 0.003, started_at: '2026-01-01T00:00:00Z', metrics_delta: okLabels },
     ];
     expect(resolveRoundStabilization(rounds, 'r_b', 0.002, true, false)).toEqual({ prevPoolFlipRate: null, convergedFlipRate: null });
     expect(resolveRoundStabilization(rounds, 'r_b', 0.002, false, true)).toEqual({ prevPoolFlipRate: 0.003, convergedFlipRate: null });
@@ -1520,8 +1554,8 @@ describe('useReviewStore: stabilization, pair matching, bridge inspection, times
 
     // Reverse index tie-breaker when round_number and started_at are absent
     const tied = [
-      { id: 'newest', status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.001 },
-      { id: 'oldest', status: 'completed', model_out_version: 'v1', pool_flip_rate: 0.005 },
+      { id: 'newest', status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.001, metrics_delta: okLabels },
+      { id: 'oldest', status: 'completed', model_out_version: 'v1', pool_flip_rate: 0.005, metrics_delta: okLabels },
     ];
     expect(resolveRoundStabilization(tied, 'newest', null)).toEqual({ prevPoolFlipRate: 0.005, convergedFlipRate: 0.001 });
 
@@ -1780,19 +1814,20 @@ describe('useReviewStore: parser boundaries, timestamp ordering, retry guards & 
     expect(isHoldoutRound({ metrics_delta: 'text' })).toBe(false);
 
     // Filter out in_progress & NaN; sort tie on same round_number via started_at, and missing started_at via reverse index
+    const okLabels = { positive_labels: 6, negative_labels: 6 };
     const tieRounds = [
-      { id: 'in_prog', status: 'in_progress', round_number: 3, model_out_version: 'v3', pool_flip_rate: 0.001 },
-      { id: 'nan_r', status: 'completed', round_number: 4, model_out_version: 'v4', pool_flip_rate: Number.NaN },
-      { id: 'r_late', status: 'completed', round_number: 1, model_out_version: 'v2', pool_flip_rate: 0.002, started_at: '2026-01-02T00:00:00Z' },
-      { id: 'r_early', status: 'completed', round_number: 1, model_out_version: 'v1', pool_flip_rate: 0.004, started_at: '2026-01-01T00:00:00Z' },
+      { id: 'in_prog', status: 'in_progress', round_number: 3, model_out_version: 'v3', pool_flip_rate: 0.001, metrics_delta: okLabels },
+      { id: 'nan_r', status: 'completed', round_number: 4, model_out_version: 'v4', pool_flip_rate: Number.NaN, metrics_delta: okLabels },
+      { id: 'r_late', status: 'completed', round_number: 1, model_out_version: 'v2', pool_flip_rate: 0.002, started_at: '2026-01-02T00:00:00Z', metrics_delta: okLabels },
+      { id: 'r_early', status: 'completed', round_number: 1, model_out_version: 'v1', pool_flip_rate: 0.004, started_at: '2026-01-01T00:00:00Z', metrics_delta: okLabels },
     ];
     expect(resolveRoundStabilization(tieRounds, 'r_late', null)).toEqual({ prevPoolFlipRate: 0.004, convergedFlipRate: 0.002 });
     expect(resolveRoundStabilization(tieRounds, 'r_early', null)).toEqual({ prevPoolFlipRate: null, convergedFlipRate: 0.002 });
     expect(resolveRoundStabilization([tieRounds[2]!], 'r_late', 0.002)).toEqual({ prevPoolFlipRate: null, convergedFlipRate: null });
 
     const mixedStarted = [
-      { id: 'r_null_s', status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.001, started_at: null },
-      { id: 'r_has_s', status: 'completed', model_out_version: 'v1', pool_flip_rate: 0.006, started_at: '2026-01-01T00:00:00Z' },
+      { id: 'r_null_s', status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.001, started_at: null, metrics_delta: okLabels },
+      { id: 'r_has_s', status: 'completed', model_out_version: 'v1', pool_flip_rate: 0.006, started_at: '2026-01-01T00:00:00Z', metrics_delta: okLabels },
     ];
     expect(resolveRoundStabilization(mixedStarted, 'r_null_s', null)).toEqual({ prevPoolFlipRate: 0.006, convergedFlipRate: 0.001 });
 
@@ -2025,9 +2060,10 @@ describe('useReviewStore: started_at ordering, prefix bounds, forward clock & st
 
   it('orders stabilization by started_at, enforces prefix boundaries, tracks forward wall-clock timestamps, and skips re-recorded retries', async () => {
     // started_at ascending vs reverse-index tie-breaker (early BEFORE late in input array!)
+    const okLabels = { positive_labels: 6, negative_labels: 6 };
     const orderedByStarted = [
-      { id: 'r_early', status: 'completed', model_out_version: 'v1', pool_flip_rate: 0.004, started_at: '2026-01-01T00:00:00Z' },
-      { id: 'r_late', status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.002, started_at: '2026-01-02T00:00:00Z' },
+      { id: 'r_early', status: 'completed', model_out_version: 'v1', pool_flip_rate: 0.004, started_at: '2026-01-01T00:00:00Z', metrics_delta: okLabels },
+      { id: 'r_late', status: 'completed', model_out_version: 'v2', pool_flip_rate: 0.002, started_at: '2026-01-02T00:00:00Z', metrics_delta: okLabels },
     ];
     expect(resolveRoundStabilization(orderedByStarted, 'r_late', null)).toEqual({ prevPoolFlipRate: 0.004, convergedFlipRate: 0.002 });
     expect(resolveRoundStabilization(orderedByStarted, 'missing_id', null)).toEqual({ prevPoolFlipRate: null, convergedFlipRate: 0.002 });

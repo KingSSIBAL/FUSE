@@ -10,6 +10,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import splink.comparison_library as cl
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from sqlalchemy import select
 
 import fused_engine.training as tr_mod
@@ -17,7 +19,7 @@ from fused_engine.api.routers.dashboard import load_sqlite_label_rows
 from fused_engine.api.routers.review import dedup_and_format_batch
 from fused_engine.jobs.context import JobContext
 from fused_engine.predict import generate_review_pool
-from fused_engine.review import _source_meta, materialize_round_candidates, sample_review_batch_cte
+from fused_engine.review import _source_meta, apportion_batch_quotas, materialize_round_candidates, sample_review_batch_cte
 from fused_engine.splink_layer import training as splink_training
 from fused_engine.splink_layer.predict import compute_pool_flip_rate, create_splink_linker, score_pool_pairs
 from fused_engine.storage.models import Job, Label, LabelSet, ModelVersion, ReviewRound
@@ -535,3 +537,51 @@ async def test_cte_queue_pair_dedup_largest_remainder_global_uncertain_spillover
     cand_low = temp_project_store.project_dir / "review" / f"round_{rr_low_id}_candidates.parquet"
     assert cand_low.is_file()
     assert con.execute("SELECT unique_id_l, unique_id_r FROM read_parquet(?)", [cand_low.as_posix()]).fetchall() == [("1", "2")]
+
+
+@given(
+    batch_size=st.integers(min_value=1, max_value=200),
+    w_unc=st.floats(min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+    w_rnd=st.floats(min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+    w_sus=st.floats(min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+)
+@settings(max_examples=80, deadline=None)
+def test_property_apportion_batch_quotas_hamilton_invariants(batch_size: int, w_unc: float, w_rnd: float, w_sus: float) -> None:
+    """Phase 2 Property: Largest-Remainder quota apportionment sums to batch_size, respects zero weights, and satisfies Hamilton's quota rule."""
+    quotas, weights = apportion_batch_quotas(batch_size, w_unc, w_rnd, w_sus)
+    assert sum(quotas) == batch_size
+    assert all(q >= 0 for q in quotas)
+    for q, w in zip(quotas, weights, strict=True):
+        if w == 0.0:
+            assert q == 0
+        else:
+            assert abs(q - batch_size * w) < 1.0 + 1e-12
+
+
+@given(
+    pairs=st.lists(st.tuples(st.integers(min_value=1, max_value=30), st.integers(min_value=1, max_value=30), st.floats(min_value=-8.0, max_value=8.0, allow_nan=False, allow_infinity=False)), min_size=2, max_size=45),
+    batch_size=st.integers(min_value=1, max_value=20),
+    seed=st.integers(min_value=1, max_value=5000),
+    susp_count=st.integers(min_value=0, max_value=5),
+)
+@settings(max_examples=25, deadline=None)
+def test_property_review_batch_cte_dedup_determinism_and_no_self_pairs(pairs: list[tuple[int, int, float]], batch_size: int, seed: int, susp_count: int) -> None:
+    """Phase 2 Property: sample_review_batch_cte is seed-deterministic, excludes self-pairs, deduplicates undirected pairs, and respects batch_size."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.register(
+            "prop_pool",
+            pa.table({"unique_id_l": pa.array([str(p[0]) for p in pairs], type=pa.string()), "unique_id_r": pa.array([str(p[1]) for p in pairs], type=pa.string()), "match_weight": pa.array([p[2] for p in pairs], type=pa.float64())}),
+        )
+        susp = [str(i) for i in range(1, susp_count + 1)]
+        b1 = sample_review_batch_cte(con, "prop_pool", batch_size=batch_size, threshold_weight=0.0, seed=seed, suspicious_uids=susp, dedup_pairs=True)
+        b2 = sample_review_batch_cte(con, "prop_pool", batch_size=batch_size, threshold_weight=0.0, seed=seed, suspicious_uids=susp, dedup_pairs=True)
+        assert b1 == b2
+        assert len(b1) <= batch_size
+        anchors = [(r["source_dataset"], r["unique_id"]) for r in b1]
+        assert len(anchors) == len(set(anchors))
+        undirected = [tuple(sorted(((r["source_dataset"], r["unique_id"]), (r["best_candidate_src"], r["best_candidate_id"])))) for r in b1]
+        assert len(undirected) == len(set(undirected))
+        assert all((r["source_dataset"], r["unique_id"]) != (r["best_candidate_src"], r["best_candidate_id"]) for r in b1)
+    finally:
+        con.close()

@@ -28,13 +28,15 @@ const isStrykerSandbox =
   process.argv.some((arg) => arg.includes('@stryker-mutator') || arg.includes('.stryker-tmp')) ||
   Boolean(process.env['STRYKER_MUTATOR_RUNNER']);
 
+const pkgRoot = __dirname.includes('.stryker-tmp') ? path.resolve(__dirname, '../..') : __dirname;
+
 export default defineConfig({
   plugins: [react()],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
-      react: path.resolve(__dirname, 'node_modules/react'),
-      'react-dom': path.resolve(__dirname, 'node_modules/react-dom'),
+      react: path.resolve(pkgRoot, 'node_modules/react'),
+      'react-dom': path.resolve(pkgRoot, 'node_modules/react-dom'),
     },
     dedupe: ['react', 'react-dom'],
   },
@@ -60,7 +62,9 @@ export default defineConfig({
   },
   test: {
     environment: 'happy-dom',
-    ...(isStrykerSandbox ? {} : { poolOptions: { forks: { minForks: 1, maxForks: 6 } }, testTimeout: 10000 }),
+    ...(isStrykerSandbox
+      ? {}
+      : { poolOptions: { forks: { minForks: 1, maxForks: process.env['CI'] ? 4 : 6 } }, testTimeout: 10000 }),
     include: isStrykerSandbox
       ? [
           'src/api/client.test.ts',

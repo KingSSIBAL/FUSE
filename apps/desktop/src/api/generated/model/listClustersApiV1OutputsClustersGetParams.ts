@@ -3,7 +3,7 @@
  * Do not edit manually.
  * FUSE Engine API
  * FUSE record linkage, deduplication, and entity resolution engine REST API
- * OpenAPI spec version: 0.2.0
+ * OpenAPI spec version: 0.3.0
  */
 
 export type ListClustersApiV1OutputsClustersGetParams = {
@@ -13,4 +13,10 @@ export type ListClustersApiV1OutputsClustersGetParams = {
    */
   limit?: number;
   model_version?: string | null;
+  /**
+   * @minimum 0
+   * @maximum 1000000
+   */
+  offset?: number;
+  min_density?: number | null;
 };

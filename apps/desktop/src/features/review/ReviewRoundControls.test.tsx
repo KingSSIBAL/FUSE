@@ -9,7 +9,7 @@ import { queryKeys } from '@/api/queryKeys';
 import { useUIStore } from '@/state/useUIStore';
 import { useReviewStore } from '@/state/useReviewStore';
 import { BridgeInspectionBanner } from './HoldoutAndBridgeControls';
-import { PriorRoundsTable, ReviewActionsBar, RoundSummaryCard } from './ReviewRoundControls';
+import { FocusShortcutStrip, PriorRoundsTable, ReviewActionsBar, ReviewHeaderBar, RoundSummaryCard } from './ReviewRoundControls';
 
 describe('ReviewActionsBar semantic tokens & PriorRoundsTable numeric formatting', () => {
   beforeEach(() => {
@@ -274,5 +274,109 @@ describe('RoundSummaryCard 2-consecutive-round stabilization gate', () => {
     );
     expect(screen.getByText('[0.875, 1.000] (approx. 95% CI, delta method)')).toBeInstanceOf(HTMLElement);
     expect(screen.getByText('Estimated HT F1')).toBeInstanceOf(HTMLElement);
+
+    rerender(
+      <RoundSummaryCard
+        isHoldout={true}
+        summary={{ ...baseSummary, roundNumber: 3, currentF1: 0.889, f1Ci95: null, ci95: { lower: 0.3826, upper: 0.9139 } }}
+        onNextRound={() => {}}
+        onApplyModel={() => {}}
+        onFinishReview={() => {}}
+      />,
+    );
+    expect(screen.getByText('[0.383, 0.914] (approx. 95% CI)')).toBeInstanceOf(HTMLElement);
+    expect(screen.queryByTestId('holdout-manski-bounds')).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+
+    rerender(
+      <RoundSummaryCard
+        isHoldout={true}
+        summary={{
+          ...baseSummary,
+          roundNumber: 4,
+          currentF1: 0.84,
+          f1Ci95: null,
+          ci95: { lower: 0.72, upper: 0.94 },
+          nUnsure: 3,
+          f1ManskiLower: 0.65,
+          f1ManskiUpper: 0.92,
+          precisionCi95: { lower: 0.71, upper: 0.89 },
+          recallCi95: { lower: 0.42, upper: 1.0 },
+        }}
+        onNextRound={() => {}}
+        onApplyModel={() => {}}
+        onFinishReview={() => {}}
+      />,
+    );
+    expect(screen.getByTestId('holdout-manski-bounds').textContent).toBe('Manski Unsure bounds: [0.650, 0.920]');
+    expect(screen.getByTestId('round-precision-ci95').textContent).toBe('P 95% CI: [0.710, 0.890]');
+    expect(screen.getByTestId('round-recall-ci95').textContent).toBe('R 95% CI: [0.420, 1.000]');
+    expect(await axe(container)).toHaveNoViolations();
+  });
+});
+
+describe('ReviewHeaderBar Focus Mode progress, queue_source & FocusShortcutStrip', () => {
+  beforeEach(() => {
+    useUIStore.getState().resetUIStore();
+    useReviewStore.getState().resetReviewStore();
+  });
+
+  it('renders Focus Mode progress, queue_source badge, and R Retrain shortcut cleanly with axe compliance', async () => {
+    const { container, rerender } = renderWithProviders(
+      <>
+        <ReviewHeaderBar
+          isFocusMode={true}
+          roundLabel="Round 4"
+          isHoldout={false}
+          isBridgeMode={false}
+          showQueueControls={true}
+          totalPairs={10}
+          activePairIndex={2}
+          labelledCount={3}
+          queueSource="suspicious"
+          allCols={[]}
+          visCols={null}
+          onToggleCol={() => {}}
+          isBlindLocked={false}
+          hideScores={true}
+          onToggleScores={() => {}}
+          onToggleFocus={() => {}}
+          onHoldoutReady={() => {}}
+          onError={() => {}}
+        />
+        <FocusShortcutStrip />
+      </>,
+    );
+
+    expect(screen.getByTestId('focus-progress-group').textContent).toContain('Labeled 3 / 10');
+    expect(screen.getByRole('progressbar', { name: 'Review round labeling progress' }).getAttribute('aria-valuenow')).toBe('30');
+    expect(screen.getByTestId('focus-queue-source-badge').textContent).toBe('source: suspicious');
+    expect(screen.getByTestId('focus-shortcut-strip').textContent).toContain('Retrain');
+    expect(await axe(container)).toHaveNoViolations();
+
+    rerender(
+      <ReviewHeaderBar
+        isFocusMode={false}
+        roundLabel="Round 4"
+        isHoldout={false}
+        isBridgeMode={false}
+        showQueueControls={true}
+        totalPairs={10}
+        activePairIndex={2}
+        labelledCount={3}
+        queueSource="suspicious"
+        allCols={[]}
+        visCols={null}
+        onToggleCol={() => {}}
+        isBlindLocked={false}
+        hideScores={true}
+        onToggleScores={() => {}}
+        onToggleFocus={() => {}}
+        onHoldoutReady={() => {}}
+        onError={() => {}}
+      />,
+    );
+    expect(screen.queryByTestId('focus-progress-group')).toBeNull();
+    expect(screen.queryByTestId('focus-queue-source-badge')).toBeNull();
   });
 });
