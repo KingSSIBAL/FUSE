@@ -491,7 +491,7 @@ def write_parquet_atomic(store: Any, query_sql: str, target_path: Path | str, *,
 
 
 def _new_meta(cfg: dict[str, Any]) -> Meta:
-    return Meta(id=1, schema_version=CURRENT_SCHEMA_VERSION, fused_version="0.2.0", draft_config_json=cfg, stage_state_json=default_stage_state(), table_counts_json={})
+    return Meta(id=1, schema_version=CURRENT_SCHEMA_VERSION, fused_version="0.3.0", draft_config_json=cfg, stage_state_json=default_stage_state(), table_counts_json={})
 
 
 def _read_yaml_dict(yaml_path: Path) -> dict[str, Any] | None:

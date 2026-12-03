@@ -39,7 +39,7 @@ class Meta(Base):
     __table_args__ = (CheckConstraint("id = 1", name="ck_meta_id_singleton"),)
     id: Mapped[int] = mapped_column(primary_key=True, default=1)
     schema_version: Mapped[str] = mapped_column(default="1.2.0")
-    fused_version: Mapped[str] = mapped_column(default="0.2.0")
+    fused_version: Mapped[str] = mapped_column(default="0.3.0")
     draft_config_json: Mapped[dict[str, Any]] = mapped_column(default=dict)
     stage_state_json: Mapped[dict[str, Any]] = mapped_column(default=dict)
     table_counts_json: Mapped[dict[str, Any]] = mapped_column(default=dict)

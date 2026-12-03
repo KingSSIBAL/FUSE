@@ -1,6 +1,6 @@
 [package]
 name = "fuse-desktop"
-version = "0.2.0"
+version = "0.3.0"
 description = "FUSE Desktop Shell: Tauri 2 Process Lifecycle & Windows Job Object Supervisor"
 authors = ["Reijel C. Agub"]
 license = "GPL-3.0-or-later"

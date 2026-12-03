@@ -695,7 +695,7 @@ describe('TopBar About/Docs triggers, F1 footer cross-links & CommandPalette act
     );
 
     const versionAboutBtn = screen.getByTestId('topbar-version-about-btn');
-    expect(versionAboutBtn.getAttribute('aria-label')).toBe('About FUSE v0.2.0');
+    expect(versionAboutBtn.getAttribute('aria-label')).toBe('About FUSE v0.3.0');
     expect(versionAboutBtn.className).toContain('min-h-[28px]');
     await user.click(versionAboutBtn);
     expect(useUIStore.getState().activeModal).toBe('about');

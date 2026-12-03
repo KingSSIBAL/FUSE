@@ -456,7 +456,7 @@ fn test_parse_handshake_valid_and_hostile_inputs() -> TestResult {
         .ok_or("Expected Some")??;
     assert_eq!(
         (p2.port, p2.pid, p2.version.as_str()),
-        (8000, 1234, "0.2.0")
+        (8000, 1234, "0.3.0")
     );
 
     for input in [
@@ -475,7 +475,7 @@ fn test_parse_handshake_valid_and_hostile_inputs() -> TestResult {
             let parsed = result.ok_or("Expected Some for FUSED_READY prefix")?;
             if input.contains("\"unexpected\"") {
                 let payload = parsed?;
-                assert_eq!((payload.port, payload.pid, payload.version.as_str()), (8000, 123, "0.2.0"));
+                assert_eq!((payload.port, payload.pid, payload.version.as_str()), (8000, 123, "0.3.0"));
             } else {
                 assert!(parsed.is_err(), "Malformed FUSED_READY input should fail: {input}");
             }
@@ -578,7 +578,7 @@ fn test_supervisor_start_restart_and_drain_resilience() -> TestResult {
         let _data_guard = EnvVarGuard::set("FUSED_DATA_DIR", dir.join("data"));
         let state = AppState::default();
         let ep1 = state.restart_sidecar()?;
-        assert!(ep1.port > 0 && ep1.token.len() == 64 && ep1.pid > 0 && ep1.version == "0.2.0");
+        assert!(ep1.port > 0 && ep1.token.len() == 64 && ep1.pid > 0 && ep1.version == "0.3.0");
         assert!(check_health(ep1.port));
         let ep2 = state.restart_sidecar()?;
         assert!(ep2.pid > 0 && ep2.pid != ep1.pid && check_health(ep2.port));

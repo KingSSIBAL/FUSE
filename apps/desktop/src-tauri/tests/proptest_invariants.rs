@@ -234,7 +234,7 @@ proptest! {
             .map_err(|e| proptest::test_runner::TestCaseError::fail(format!("Unexpected parse err: {e}")))?;
         prop_assert_eq!(ready.port, port);
         prop_assert_eq!(ready.pid, pid);
-        let expected_ver = if omit_version { "0.2.0" } else { version.as_str() };
+        let expected_ver = if omit_version { "0.3.0" } else { version.as_str() };
         prop_assert_eq!(ready.version.as_str(), expected_ver);
     }
 

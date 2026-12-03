@@ -55,7 +55,7 @@ export function TopBar(): React.JSX.Element {
   const toggleTheme = useUIStore((s) => s.toggleTheme);
   const fitToScreenZoom = useUIStore((s) => s.fitToScreenZoom);
   const setFitToScreenZoom = useUIStore((s) => s.setFitToScreenZoom);
-  const versionStr = endpoint?.version || '0.2.0';
+  const versionStr = endpoint?.version || '0.3.0';
 
   return (
     <header className="flex items-center justify-between px-6 py-3 border-b border-border bg-card sticky top-0 z-40 select-none">

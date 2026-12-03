@@ -91,7 +91,7 @@ class PagedResponse(FuseBaseModel, Generic[T]):
 
 class HealthResponse(FuseBaseModel):
     status: str = "ok"
-    version: str = "0.2.0"
+    version: str = "0.3.0"
 
 
 class SystemInfoResponse(FuseBaseModel):
