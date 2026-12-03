@@ -22,6 +22,7 @@ from fused_engine.cluster import incremental, runner
 from fused_engine.jobs.context import CancellableCursor, JobCancelledException, JobContext
 from fused_engine.schemas import BridgeResolveRequest, IncrementalMatchRequest
 from fused_engine.splink_layer import cluster as splink_cluster
+from fused_engine.storage.models import Label, LabelSet
 from fused_engine.storage.store import ProjectStore, write_parquet_atomic
 
 if TYPE_CHECKING:
@@ -1344,3 +1345,153 @@ def test_hypothesis_sbl_multisource_invariants(n_sources: int, per_src: int, raw
         _assert_sbl_multisource_invariants(rows, edges, n_nodes=len(nodes), n_sources=n_sources, ties_method=ties_method)
     finally:
         con.close()
+
+
+def test_link_only_incremental_2source_passes_positive_threshold_excess_objective(tmp_path: Path) -> None:
+    """Verify 2-source incremental link_only matching maximizes sum(w - tau) at positive tau rather than defaulting to tau=0."""
+
+    # Arrange: 4-node path A:1 --5.1-- B:1 --9.0-- A:2 --5.1-- B:2.
+    # At tau=5.0: {(A:2, B:1)} has excess 4.0 > 0.2 for {(A:1, B:1), (A:2, B:2)}.
+    # At tau=0.0: {(A:1, B:1), (A:2, B:2)} has excess 10.2 > 9.0 for {(A:2, B:1)}.
+    def _run_case(name: str, tau: float) -> set[frozenset[str]]:
+        with ProjectStore(tmp_path / name) as st:
+            st.initialize_layout(name)
+            st.write_config({**st.read_config(), "link_mode": "link_only", "sources": [{"name": "A"}, {"name": "B"}]})
+            con = st.get_duckdb_cursor()
+            try:
+                con.execute(
+                    "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                    "INSERT INTO clusters VALUES ('A:1', 'A:1'), ('A:1', 'B:1'), ('B:2', 'B:2'); "
+                    "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                    "INSERT INTO scored_pairs VALUES ('A', '1', 'B', '1', 5.1);"
+                )
+                incremental.match_incremental_subgraph(
+                    con,
+                    st,
+                    [{"unique_id": "2", "source_dataset": "A", "candidate_links": [{"target_uid": "1", "target_source_dataset": "B", "match_weight": 9.0}, {"target_uid": "2", "target_source_dataset": "B", "match_weight": 5.1}]}],
+                    clusters_table="clusters",
+                    existing_edges_table="scored_pairs",
+                    threshold_weight=tau,
+                    model_version="v1",
+                    persist=True,
+                )
+                cmap = {str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()}
+                return _partition_sets(cmap)
+            finally:
+                con.close()
+
+    # Act
+    parts_tau_5 = _run_case("sbl_tau5", 5.0)
+    parts_tau_0 = _run_case("sbl_tau0", 0.0)
+
+    # Assert
+    assert parts_tau_5 == {frozenset({"A:2", "B:1"}), frozenset({"A:1"}), frozenset({"B:2"})}
+    assert parts_tau_0 == {frozenset({"A:1", "B:1"}), frozenset({"A:2", "B:2"})}
+
+
+def test_link_only_incremental_enforces_non_holdout_mlcl_and_quarantines_holdout(tmp_path: Path) -> None:
+    """Verify incremental SBL enforces non-holdout Cannot-Link/Must-Link labels while quarantining holdout labels (X1)."""
+    # Arrange: scored_pairs has (A:1, B:1, 9.0) and (A:1, B:2, 6.0), plus holdout CL on (A:2, B:1).
+    # Non-holdout CL on (A:1, B:1) must block re-pairing it; holdout CL on (A:2, B:1) must NOT block (A:2, B:1).
+    with ProjectStore(tmp_path / "inc_cl_ho") as st_cl:
+        st_cl.initialize_layout("IncClHo")
+        st_cl.write_config({**st_cl.read_config(), "link_mode": "link_only", "sources": [{"name": "A"}, {"name": "B"}]})
+        with st_cl.get_sqlite_session() as s:
+            ls_al = LabelSet(name="al", kind="active_learning")
+            ls_ho = LabelSet(name="ho", kind="holdout")
+            s.add_all([ls_al, ls_ho])
+            s.flush()
+            s.add_all(
+                [
+                    Label(label_set_id=ls_al.id, src_l="A", uid_l="1", src_r="B", uid_r="1", clerical_match_score=0.0, reviewer="tester", queue_source="active_learning"),
+                    Label(label_set_id=ls_ho.id, src_l="A", uid_l="2", src_r="B", uid_r="1", clerical_match_score=0.0, reviewer="tester", queue_source="holdout"),
+                ]
+            )
+            s.commit()
+        con = st_cl.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('A:1', 'A:1'), ('A:1', 'B:2'), ('B:1', 'B:1'); "
+                "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('A', '1', 'B', '1', 9.0), ('A', '1', 'B', '2', 6.0);"
+            )
+            incremental.match_incremental_subgraph(
+                con,
+                st_cl,
+                [{"unique_id": "2", "source_dataset": "A", "candidate_links": [{"target_uid": "1", "target_source_dataset": "B", "match_weight": 5.5}, {"target_uid": "2", "target_source_dataset": "B", "match_weight": 5.5}]}],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=5.0,
+                model_version="v1",
+                persist=True,
+            )
+            parts_cl = _partition_sets({str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()})
+        finally:
+            con.close()
+
+    # Non-holdout ML keeps unblocked {A:1, B:1} intact even when competing incoming A:2 scores 9.0 against B:1.
+    with ProjectStore(tmp_path / "inc_ml") as st_ml:
+        st_ml.initialize_layout("IncMl")
+        st_ml.write_config({**st_ml.read_config(), "link_mode": "link_only", "sources": [{"name": "A"}, {"name": "B"}]})
+        with st_ml.get_sqlite_session() as s:
+            ls_al = LabelSet(name="al", kind="active_learning")
+            s.add(ls_al)
+            s.flush()
+            s.add(Label(label_set_id=ls_al.id, src_l="A", uid_l="1", src_r="B", uid_r="1", clerical_match_score=1.0, reviewer="tester", queue_source="active_learning"))
+            s.commit()
+        con = st_ml.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('A:1', 'A:1'), ('A:1', 'B:1'); CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);"
+            )
+            incremental.match_incremental_subgraph(
+                con,
+                st_ml,
+                [{"unique_id": "2", "source_dataset": "A", "candidate_links": [{"target_uid": "1", "target_source_dataset": "B", "match_weight": 9.0}]}],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=5.0,
+                model_version="v1",
+                persist=True,
+            )
+            parts_ml = _partition_sets({str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()})
+        finally:
+            con.close()
+
+    # Assert
+    assert parts_cl == {frozenset({"A:1", "B:2"}), frozenset({"A:2", "B:1"})}
+    assert parts_ml == {frozenset({"A:1", "B:1"}), frozenset({"A:2"})}
+
+
+def test_link_only_incremental_missing_scored_pairs_preserves_incumbent_when_overlay_exists(tmp_path: Path) -> None:
+    """Verify missing scored_pairs still synthesizes fallback weights for untouched 1:1 clusters when _fused_inc_edges_overlay exists."""
+    # Arrange: existing {A:1, B:1} and {A:2, B:2} without scored_pairs; pre-populated overlay simulates Splink scoring for A:3.
+    with ProjectStore(tmp_path / "inc_overlay_fb") as st:
+        st.initialize_layout("IncOverlayFb")
+        st.write_config({**st.read_config(), "link_mode": "link_only", "sources": [{"name": "A"}, {"name": "B"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('A:1', 'A:1'), ('A:1', 'B:1'), ('A:2', 'A:2'), ('A:2', 'B:2'); "
+                "CREATE TEMP TABLE _fused_inc_edges_overlay (source_dataset_l VARCHAR, unique_id_l VARCHAR, qual_uid_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, qual_uid_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+                "INSERT INTO _fused_inc_edges_overlay VALUES ('A', '3', 'A:3', 'B', '1', 'B:1', 9.0, 0.99), ('A', '3', 'A:3', 'B', '2', 'B:2', 5.1, 0.95);"
+            )
+            # Act: A:3 links to B:1 (9.0) and B:2 (5.1) at tau=5.0; {A:2, B:2} fallback (5.0 + 1e-6) must stay paired while A:3 wins B:1
+            incremental.match_incremental_subgraph(
+                con,
+                st,
+                [{"unique_id": "3", "source_dataset": "A", "candidate_links": [{"target_uid": "1", "target_source_dataset": "B", "match_weight": 9.0}, {"target_uid": "2", "target_source_dataset": "B", "match_weight": 5.1}]}],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=5.0,
+                model_version="v1",
+                persist=True,
+            )
+            parts = _partition_sets({str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()})
+        finally:
+            con.close()
+
+    # Assert: A:3 claims B:1, A:1 becomes singleton, and untouched incumbent {A:2, B:2} stays paired (not split into singletons)
+    assert parts == {frozenset({"A:3", "B:1"}), frozenset({"A:1"}), frozenset({"A:2", "B:2"})}

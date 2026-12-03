@@ -457,6 +457,7 @@ def _assign_subgraph_sbl(
     seed: int = 42,
     ties_method: str = "lowest_id",
     is_ms: bool = True,
+    threshold_weight: float | None = None,
     reserved_cids: AbstractSet[str] = frozenset(),
     check_exists: Callable[[str], bool] | None = None,
 ) -> list[dict[str, Any]]:
@@ -471,7 +472,9 @@ def _assign_subgraph_sbl(
         pa.schema([("unique_id_l", pa.string()), ("unique_id_r", pa.string()), ("match_weight", pa.float64())]),
     )
     try:
-        cluster_single_best_links_standalone(con=con, nodes_table="_fused_inc_sg_nodes", edges_table="_fused_inc_sg_edges", output_table_name="_fused_inc_cc_out", seed=seed, ties_method=ties_method, is_multisource=is_ms)
+        cluster_single_best_links_standalone(
+            con=con, nodes_table="_fused_inc_sg_nodes", edges_table="_fused_inc_sg_edges", output_table_name="_fused_inc_cc_out", seed=seed, ties_method=ties_method, is_multisource=is_ms, threshold_match_weight=threshold_weight
+        )
         cc_rows = [(str(r0), str(r1)) for r0, r1 in con.execute("SELECT CAST(unique_id AS VARCHAR), CAST(cluster_id AS VARCHAR) FROM _fused_inc_cc_out").fetchall()]
     finally:
         for t in ("_fused_inc_sg_nodes", "_fused_inc_sg_edges", "_fused_inc_cc_out"):
@@ -528,6 +531,17 @@ def _collect_real_intra_cluster_edges(
     return list(best.values())
 
 
+def _append_missing_fallback_edges(found: list[tuple[str, str, float]], intra_edges: Sequence[tuple[str, str]], eligible: AbstractSet[str], fallback_w: float) -> list[tuple[str, str, float]]:
+    seen = {(u, v) if u <= v else (v, u) for u, v, _ in found}
+    out = list(found)
+    for u, v in intra_edges:
+        key = (u, v) if u <= v else (v, u)
+        if u in eligible and v in eligible and key not in seen:
+            seen.add(key)
+            out.append((u, v, fallback_w))
+    return out
+
+
 def _lookup_intra_edge_weights(
     con: duckdb.DuckDBPyConnection,
     existing_edges_table: str,
@@ -543,7 +557,8 @@ def _lookup_intra_edge_weights(
     fallback_w = float(threshold_weight) + 1e-6
     if not node_to_orig_cid:
         return []
-    if not (_table_exists(con, existing_edges_table) or _table_exists(con, "_fused_inc_edges_overlay")):
+    has_existing = _table_exists(con, existing_edges_table)
+    if not (has_existing or _table_exists(con, "_fused_inc_edges_overlay")):
         return [(u, v, fallback_w) for u, v in intra_edges]
     use_cmp = is_ms or bool(src_canon_map)
     cmp_to_node = {k: n for n in node_to_orig_cid if (k := (_lower_pfx(n, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else n)) not in rescored_cmp_uids}
@@ -551,7 +566,60 @@ def _lookup_intra_edge_weights(
         return []
     ex_by_uid: dict[str, list[dict[str, Any]]] = {}
     _lookup_existing_scored_edges(con, existing_edges_table, list(cmp_to_node), cmp_to_node, eff_uid_cols, src_canon_map, is_ms=is_ms, edges_by_uid=ex_by_uid)
-    return _collect_real_intra_cluster_edges(ex_by_uid, cmp_to_node, node_to_orig_cid, src_canon_map, is_ms=is_ms, threshold_weight=threshold_weight, same_cluster_only=False)
+    found = _collect_real_intra_cluster_edges(ex_by_uid, cmp_to_node, node_to_orig_cid, src_canon_map, is_ms=is_ms, threshold_weight=threshold_weight, same_cluster_only=False)
+    return found if has_existing else _append_missing_fallback_edges(found, intra_edges, set(cmp_to_node.values()), fallback_w)
+
+
+def _norm_pair_key(u: str, v: str, *, is_ms: bool, src_canon_map: Mapping[str, str] | None) -> tuple[str, str]:
+    use_cmp = is_ms or bool(src_canon_map)
+    ku = _lower_pfx(u, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else u
+    kv = _lower_pfx(v, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else v
+    return (ku, kv) if ku <= kv else (kv, ku)
+
+
+def _load_subgraph_mlcl_constraints(
+    store: ProjectStore | None, all_nodes: Sequence[str], *, is_ms: bool, source_canon_map: Mapping[str, str] | None, is_link_only: bool, cfg: Mapping[str, Any] | None
+) -> tuple[set[tuple[str, str]], list[tuple[str, str]]]:
+    if store is None or not all_nodes:
+        return set(), []
+    from .runner import resolve_store_mlcl_pairs
+
+    eff_canon = dict(source_canon_map or {})
+    cl_pairs, ml_pairs = resolve_store_mlcl_pairs(store, eff_canon, has_ms=is_ms, use_sbl=is_link_only, eff_cfg=cfg)
+    if not cl_pairs and not ml_pairs:
+        return set(), []
+    use_cmp = is_ms or bool(eff_canon)
+    node_by_cmp = {(_lower_pfx(n, is_ms=is_ms, source_canon_map=eff_canon) if use_cmp else n): n for n in all_nodes}
+    cl_keys = {_norm_pair_key(u, v, is_ms=is_ms, src_canon_map=eff_canon) for u, v in cl_pairs}
+    active_ml: list[tuple[str, str]] = []
+    for u, v in ml_pairs:
+        ku, kv = _norm_pair_key(u, v, is_ms=is_ms, src_canon_map=eff_canon)
+        if (nu := node_by_cmp.get(ku)) is not None and (nv := node_by_cmp.get(kv)) is not None and nu != nv:
+            active_ml.append((nu, nv))
+    return cl_keys, active_ml
+
+
+def _apply_mlcl_to_weighted_edges(
+    edges: Sequence[tuple[str, str, float]], cl_keys: AbstractSet[tuple[str, str]], active_ml: Sequence[tuple[str, str]], *, is_ms: bool, source_canon_map: Mapping[str, str] | None, threshold_weight: float
+) -> list[tuple[str, str, float]]:
+    if not cl_keys and not active_ml:
+        return list(edges)
+    ml_keys = {_norm_pair_key(u, v, is_ms=is_ms, src_canon_map=source_canon_map) for u, v in active_ml}
+    drop_keys = cl_keys | ml_keys
+    kept = [(u, v, w) for u, v, w in edges if _norm_pair_key(u, v, is_ms=is_ms, src_canon_map=source_canon_map) not in drop_keys]
+    if not active_ml:
+        return kept
+    max_w = max((w for _, _, w in kept), default=0.0)
+    tau = float(threshold_weight)
+    ml_w = max(tau, 2.0 * max_w - tau, 0.0) + 1e5
+    return [*kept, *((u, v, ml_w) for u, v in active_ml)]
+
+
+def _apply_mlcl_to_unweighted_edges(edges: Sequence[tuple[str, str]], cl_keys: AbstractSet[tuple[str, str]], active_ml: Sequence[tuple[str, str]], *, is_ms: bool, source_canon_map: Mapping[str, str] | None) -> list[tuple[str, str]]:
+    if not cl_keys and not active_ml:
+        return list(edges)
+    kept = [(u, v) for u, v in edges if _norm_pair_key(u, v, is_ms=is_ms, src_canon_map=source_canon_map) not in cl_keys]
+    return [*kept, *active_ml]
 
 
 def _fetch_untouched_colliding_cids(con: duckdb.DuckDBPyConnection, clusters_table: str, candidates: AbstractSet[str], touched_cids: AbstractSet[str]) -> set[str]:
@@ -592,6 +660,7 @@ def _recluster_induced_subgraph(
     rescored_cmp_uids: AbstractSet[str] = frozenset(),
     exclude_nodes: AbstractSet[str] = frozenset(),
     reserved_cids: AbstractSet[str] = frozenset(),
+    store: ProjectStore | None = None,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     touched_cids, new_ids, pending = _collect_subgraph_pending(subgraph_records, existing_clusters, is_ms=is_ms, source_canon_map=source_canon_map)
     touched_cids |= set(extra_touched_cids)
@@ -623,13 +692,27 @@ def _recluster_induced_subgraph(
     cand_cids = set(all_nodes) | set(node_to_orig_cid.values())
     eff_reserved = set(reserved_cids) | _fetch_untouched_colliding_cids(con, clusters_table, cand_cids, touched_cids)
     check_exists = _make_cid_exists_checker(con, clusters_table)
+    cl_keys, active_ml = _load_subgraph_mlcl_constraints(store, all_nodes, is_ms=is_ms, source_canon_map=source_canon_map, is_link_only=is_link_only, cfg=cfg)
     if is_link_only:
         intra_w = _lookup_intra_edge_weights(con, existing_edges_table, intra_edges, node_to_orig_cid, eff_uid_cols, dict(source_canon_map or {}), is_ms=is_ms, threshold_weight=float(threshold_weight), rescored_cmp_uids=rescored_cmp_uids)
+        edges_w = _apply_mlcl_to_weighted_edges(incoming_weighted + intra_w, cl_keys, active_ml, is_ms=is_ms, source_canon_map=source_canon_map, threshold_weight=float(threshold_weight))
         ties = str((cfg or {}).get("ties_method") or "lowest_id")
         return _assign_subgraph_sbl(
-            con, all_nodes, incoming_weighted + intra_w, subgraph_records, node_to_orig_cid, new_ids, seed=su.resolve_project_seed(cfg), ties_method=ties, is_ms=is_ms, reserved_cids=eff_reserved, check_exists=check_exists
+            con,
+            all_nodes,
+            edges_w,
+            subgraph_records,
+            node_to_orig_cid,
+            new_ids,
+            seed=su.resolve_project_seed(cfg),
+            ties_method=ties,
+            is_ms=is_ms,
+            threshold_weight=float(threshold_weight),
+            reserved_cids=eff_reserved,
+            check_exists=check_exists,
         ), touched_cids
-    if not (all_edges := incoming_edges + intra_edges):
+    all_edges = _apply_mlcl_to_unweighted_edges(incoming_edges + intra_edges, cl_keys, active_ml, is_ms=is_ms, source_canon_map=source_canon_map)
+    if not all_edges:
         return _finalize_subgraph_assignments([(str(n), str(n)) for n in all_nodes], subgraph_records, node_to_orig_cid, new_ids, reserved_cids=eff_reserved, check_exists=check_exists), touched_cids
     return _assign_subgraph_components(con, all_nodes, all_edges, subgraph_records, node_to_orig_cid, new_ids, reserved_cids=eff_reserved, check_exists=check_exists), touched_cids
 
@@ -2563,6 +2646,7 @@ def match_incremental_subgraph(
             rescored_cmp_uids=rescored_cmp_uids,
             exclude_nodes=br_exclude,
             reserved_cids=reserved_non_sg,
+            store=store,
         )
         assigned.extend(sg_ass)
         touched_cids.update(sg_t)

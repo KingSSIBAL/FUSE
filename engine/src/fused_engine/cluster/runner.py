@@ -842,12 +842,16 @@ def _split_mlcl_pairs(rows: Sequence[tuple[str, str, str, str, float, bool]], ef
     return cl_pairs, ml_pairs
 
 
-def _resolve_human_mlcl_pairs(ctx: JobContext | None, eff_canon: Mapping[str, str], *, has_ms: bool, use_sbl: bool, eff_cfg: Mapping[str, Any] | None) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+def resolve_store_mlcl_pairs(store: Any, eff_canon: Mapping[str, str], *, has_ms: bool, use_sbl: bool, eff_cfg: Mapping[str, Any] | None) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     known_srcs = {k.lower() for k in eff_canon} | {v.lower() for v in eff_canon.values()} | {"default"}
-    if ctx is None or not (rows := _load_mlcl_label_rows(ctx.store, known_srcs)):
+    if store is None or not (rows := _load_mlcl_label_rows(store, known_srcs)):
         return [], []
     require_cross = has_ms and (use_sbl or su.normalize_link_mode((eff_cfg or {}).get("link_mode"), default="") in ("link", "link_only"))
     return _split_mlcl_pairs(rows, eff_canon, has_ms=has_ms, require_cross_src=require_cross)
+
+
+def _resolve_human_mlcl_pairs(ctx: JobContext | None, eff_canon: Mapping[str, str], *, has_ms: bool, use_sbl: bool, eff_cfg: Mapping[str, Any] | None) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    return resolve_store_mlcl_pairs(ctx.store if ctx is not None else None, eff_canon, has_ms=has_ms, use_sbl=use_sbl, eff_cfg=eff_cfg)
 
 
 def _apply_human_mlcl_constraints(
