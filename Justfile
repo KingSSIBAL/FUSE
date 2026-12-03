@@ -122,17 +122,22 @@ mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $te
         "comparisons" = "tests/unit/test_matching_rules.py"; \
         "blocking" = "tests/unit/test_blocking_rules.py tests/unit/test_blocking_skew_and_cache.py"; \
         "normalize" = "tests/unit/test_normalize.py"; \
-        "cluster" = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_incremental.py tests/unit/test_cluster_runner.py tests/unit/test_cluster_hairball_types.py"; \
+        "cluster" = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_correlation.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_incremental.py tests/unit/test_cluster_runner.py tests/unit/test_cluster_hairball_types.py"; \
         "review" = "tests/unit/test_review_queue.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py tests/unit/test_review_slt.py"; \
         "splink_layer" = "tests/unit/test_splink_settings.py tests/unit/test_splink_training.py tests/unit/test_splink_slt.py tests/unit/test_splink_predict_tf.py"; \
         "training" = "tests/unit/test_training.py tests/unit/test_training_retrain.py"; \
         "predict" = "tests/unit/test_predict_blocking.py tests/unit/test_predict_scoring.py tests/unit/test_predict_runner.py"; \
         "export" = "tests/unit/test_ingest_and_export.py"; \
+        "ingest" = "tests/unit/test_ingest_and_export.py"; \
+        "profile" = "tests/unit/test_profile.py"; \
+        "governor" = "tests/unit/test_core_runtime.py"; \
         "sqlutil" = "tests/unit/test_sqlutil.py"; \
         "storage" = "tests/unit/test_storage.py tests/unit/test_storage_hydration.py" \
     }; \
     $repoRoot = (Get-Location).Path; $tmpDiff = $null; $diffFileArg = $null; \
+    $prevHyp = $env:HYPOTHESIS_PROFILE; $hadHyp = Test-Path Env:HYPOTHESIS_PROFILE; \
     try { \
+        $env:HYPOTHESIS_PROFILE = "mutate"; \
         if (-not [string]::IsNullOrWhiteSpace($rawDiff)) { \
             if ($rawDiff -cnotmatch '^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$') { Write-Error "Invalid diff ref or path: $rawDiff"; exit 1 }; \
             if (-not $rawDiff.Contains('..') -and (Test-Path -LiteralPath $rawDiff -PathType Leaf)) { $diffFileArg = (Resolve-Path -LiteralPath $rawDiff).Path } else { \
@@ -181,7 +186,7 @@ mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $te
                             $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $l.Start(); $port = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port; $l.Stop(); \
                             $psi = [System.Diagnostics.ProcessStartInfo]::new($crExe, "http-worker --port $port"); \
                             $psi.WorkingDirectory = $wDir; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; \
-                            $psi.Environment["PYTHONPATH"] = (Join-Path $wDir "src"); $psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1"; \
+                            $psi.Environment["PYTHONPATH"] = (Join-Path $wDir "src"); $psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1"; $psi.Environment["HYPOTHESIS_PROFILE"] = "mutate"; \
                             $proc = [System.Diagnostics.Process]::Start($psi); $procs.Add($proc); \
                             $ready = $false; for ($t = 0; $t -lt 300; $t++) { \
                                 if ($proc.HasExited) { Write-Error "cosmic-ray http-worker exited early (code $($proc.ExitCode))"; exit 1 }; \
@@ -208,6 +213,7 @@ mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $te
             } \
         } \
     } finally { \
+        if ($hadHyp) { $env:HYPOTHESIS_PROFILE = $prevHyp } else { Remove-Item Env:HYPOTHESIS_PROFILE -ErrorAction SilentlyContinue }; \
         if ($tmpDiff) { Remove-Item -LiteralPath $tmpDiff -Force -ErrorAction SilentlyContinue } \
     }
 
