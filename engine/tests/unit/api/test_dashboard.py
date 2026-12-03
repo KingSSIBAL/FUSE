@@ -6,7 +6,22 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from fused_engine.api.routers.dashboard import compare_models, compute_metrics_from_sqlite_labels, get_dashboard_curves, get_dashboard_errors, get_dashboard_kpis, load_sqlite_label_rows, query_benchmark_errors, sqlite_labels_predictions_sql
+from fused_engine.api.routers.dashboard import (
+    compare_models,
+    compute_ht_f1_ci95_bounds,
+    compute_ht_manski_f1_bounds,
+    compute_ht_precision_recall_ci95,
+    compute_metrics_from_sqlite_labels,
+    compute_source_row_counts,
+    get_dashboard_curves,
+    get_dashboard_errors,
+    get_dashboard_kpis,
+    ht_linearized_recall_variance,
+    load_sqlite_label_rows,
+    query_benchmark_errors,
+    resolve_holdout_evaluation_context,
+    sqlite_labels_predictions_sql,
+)
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound
 
 if TYPE_CHECKING:
@@ -1174,3 +1189,692 @@ async def test_dashboard_kpis_unstratified_manski_does_not_double_count_high_wei
     assert kpi["n_unsure"] == 1
     assert kpi["f1_manski_lower"] == pytest.approx(2.0 / 4.0, abs=1e-6)
     assert kpi["f1_manski_upper"] == pytest.approx(4.0 / 5.0, abs=1e-6)
+
+
+def test_dashboard_source_row_counts_fallback_and_holdout_ctx_edges(temp_project_store: ProjectStore) -> None:
+    """Verify compute_source_row_counts fallback precedence and resolve_holdout_evaluation_context unannotated/roundless unsure edges."""
+    temp_project_store.set_table_count("norm_a", 5)
+    temp_project_store.set_table_count("src_a", 99)
+    temp_project_store.set_table_count("src_c", 0)
+    cfg_fb: dict[str, Any] = {"sources": ["bad", {"name": ""}, {"name": "a", "row_count": True}, {"name": "b", "row_count": 7}, {"name": "c"}]}
+    assert compute_source_row_counts(None, cfg_fb, temp_project_store) == {"a": 5, "b": 7, "c": 0}
+
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, applied=True))
+        sess.add_all([LabelSet(id="ls_e1", name="E1", kind="holdout"), LabelSet(id="ls_e2", name="E2", kind="holdout")])
+        sess.flush()
+        sess.add(Label(id="le_null", label_set_id="ls_e2", round_id=None, uid_l="10", src_l="a", uid_r="11", src_r="a", clerical_match_score=None, reviewer="u", queue_source="holdout"))
+        sess.add(
+            ReviewRound(
+                id="rr_e1",
+                label_set_id="ls_e1",
+                model_in_version="v1",
+                status="completed",
+                record_ids_json=["a:::1:::a:::2", "bad_tok", "a:::3:::a:::4", "a:::5:::a:::6"],
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [10, 0, 0, 10], "pair_band": {}},
+            )
+        )
+        sess.flush()
+        sess.add_all(
+            [
+                Label(id="le_1", label_set_id="ls_e1", round_id="rr_e1", uid_l="1", src_l="a", uid_r="2", src_r="a", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(id="le_u1", label_set_id="ls_e1", round_id="rr_e1", uid_l="3", src_l="a", uid_r="4", src_r="a", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+            ]
+        )
+        sess.commit()
+
+        ctx_e1 = resolve_holdout_evaluation_context(sess, holdout_round_id="rr_e1")
+        assert ctx_e1 is not None
+        assert len(ctx_e1.rows) == 1
+        assert len(ctx_e1.unsure_rows) == 2
+        assert (ctx_e1.total_sampled, ctx_e1.n_unsure, ctx_e1.response_rate) == (4, 3, 0.25)
+
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.query(Label).filter(Label.round_id == "rr_e1").delete()
+        sess.commit()
+        ctx_auto = resolve_holdout_evaluation_context(sess, skip_stale=False)
+        assert ctx_auto is not None
+        assert ctx_auto.round_id == "rr_e1"
+        ctx_roundless = resolve_holdout_evaluation_context(sess, holdout_round_id=None, skip_stale=True)
+        assert ctx_roundless is None
+
+
+@pytest.mark.asyncio
+async def test_dashboard_cluster_kpi_dup_rate_view_sig_and_report_stale_branches(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify _collect_cluster_kpis dup rate, chained view artifact sigs, exact 8-char hash staleness, and /report stale holdout branches."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE raw_cl (cluster_id VARCHAR, unique_id INT); "
+        "INSERT INTO raw_cl VALUES ('c1',1),('c1',2),('c1',3),('c2',4),('c2',5),('c2',6); "
+        "CREATE VIEW v_cl1 AS SELECT cluster_id, unique_id FROM raw_cl; "
+        "CREATE VIEW clusters_v1 AS SELECT cluster_id, unique_id FROM v_cl1; "
+        "CREATE VIEW clusters AS SELECT cluster_id, unique_id FROM clusters_v1; "
+        "CREATE TABLE src_rp (unique_id VARCHAR, name VARCHAR); INSERT INTO src_rp VALUES ('1','Ada'),('2','Ada'),('3','Bob'); "
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('rp','1','rp','2',5.0),('rp','1','rp','3',-5.0)"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "rp", "unique_id_col": "unique_id"}], "link_mode": "dedupe_only"})
+    pb = {"rp:::1:::rp:::2": 3, "rp:::1:::rp:::3": 0}
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version="v1", kind="em", blocking_hash="1234567890abcdef", threshold_weight=0.0, applied=True, metrics_json={"cluster_metrics": {"size_histogram": "bad"}}))
+        sess.add(LabelSet(id="ls_rp_st", name="RpSt", kind="holdout"))
+        sess.flush()
+        sess.add(
+            ReviewRound(
+                id="rr_rp_st",
+                label_set_id="ls_rp_st",
+                model_in_version="v1",
+                status="completed",
+                record_ids_json=list(pb),
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [10, 0, 0, 10], "pair_band": pb, "blocking_hash": "abcdef1234567890", "source_row_counts": {"rp": 3}},
+            )
+        )
+        sess.flush()
+        sess.add_all(
+            [
+                Label(label_set_id="ls_rp_st", round_id="rr_rp_st", uid_l="1", src_l="rp", uid_r="2", src_r="rp", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_rp_st", round_id="rr_rp_st", uid_l="1", src_l="rp", uid_r="3", src_r="rp", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+            ]
+        )
+        sess.commit()
+
+    r_cm = await client.get("/api/v1/dashboard/cluster-metrics")
+    assert r_cm.status_code == 200
+    assert r_cm.json()["total_clusters"] == 2
+    r_kpi = await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout"})
+    assert r_kpi.status_code == 200
+    assert r_kpi.json()["estimated_duplicate_rate"] == pytest.approx(0.6667)
+    assert "model 12345678)" in str(r_kpi.json()["holdout_stale_reason"])
+
+    r_tr = await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "training"})
+    assert (r_tr.json()["holdout_stale"], r_tr.json()["n_unsure"]) == (False, 0)
+
+    r_rep_auto = await client.get("/api/v1/dashboard/report")
+    assert r_rep_auto.status_code == 200
+    assert r_rep_auto.json()["evaluation_source"] != "holdout"
+    assert r_rep_auto.json()["holdout_metrics"]["holdout_stale"] is True
+
+    r_rep_rid = await client.get("/api/v1/dashboard/report", params={"evaluation_mode": "auto", "holdout_round_id": "rr_rp_st"})
+    assert r_rep_rid.status_code == 200
+    assert r_rep_rid.json()["holdout_metrics"]["holdout_stale"] is True
+    assert r_rep_rid.json()["total_errors"] == 0
+
+
+def test_dashboard_ht_ci95_and_recall_precision_exact_boundaries() -> None:
+    """Verify HT F1/Precision/Recall CI95 exact rounding, zero-denom complete vs incomplete, CP-vs-Wald selection, and zero-hit upper bounds."""
+    assert ht_linearized_recall_variance({0: 10.0}, {0: [2, 1, 0, 0]}, 0.0, 0.0) == 0.0
+    assert ht_linearized_recall_variance({0: 10.0}, {0: [2, 1, 0, 1]}, 0.3, 0.2) > 0.0
+
+    # Complete census (N_h == n_h): zero-denom returns 0.0, nonzero returns exact 4-decimal point estimate
+    tn_row = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}]
+    assert compute_ht_f1_ci95_bounds(tn_row, [1.0], 0.0) == (0.0, (0.0, 0.0, 0.0))
+    assert compute_ht_precision_recall_ci95(tn_row, [1.0], 0.0) == ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+
+    comp_rows = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}, {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0}, {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0}]
+    assert compute_ht_precision_recall_ci95(comp_rows, [3.0], 0.0) == ((0.3333, 0.3333, 0.0), (1.0, 1.0, 0.0))
+
+    # Incomplete with zero-denom -> (None, None); e_zero > 0 with tp_hat == 0 -> (None, None)
+    assert compute_ht_f1_ci95_bounds(tn_row, [10.0], 0.0) == (None, None)
+    fp_only = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}, {"band_id": 1, "clerical_match_score": 0.0, "match_weight": 2.0}]
+    assert compute_ht_f1_ci95_bounds(fp_only, [10.0, 5.0], 0.0) == (None, None)
+    assert compute_ht_precision_recall_ci95(fp_only, [10.0, 5.0], 0.0)[1] is None
+
+    # e_zero == 0 with incomplete sampling: clamping (0.0/1.0) and interior 4-decimal Wald bounds
+    wald_rows = [
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0},
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0},
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0},
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0},
+    ]
+    assert compute_ht_f1_ci95_bounds(wald_rows, [20.0], 0.0) == (0.6198, (0.0, 1.0, 0.6198))
+    assert compute_ht_precision_recall_ci95(wald_rows, [20.0], 0.0) == ((0.0, 1.0, 0.7157), (0.0, 1.0, 0.7157))
+
+    tight_rows = (
+        [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}] * 6
+        + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0}] * 2
+        + [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0}] * 2
+        + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}] * 6
+    )
+    assert compute_ht_f1_ci95_bounds(tight_rows, [40.0], 0.0) == (0.1898, (0.5602, 0.9398, 0.1898))
+    assert compute_ht_precision_recall_ci95(tight_rows, [40.0], 0.0) == ((0.51, 0.99, 0.24), (0.51, 0.99, 0.24))
+
+    # e_zero > 0 when Wald hw is None (err_hat == 0) with incomplete zero-hit stratum
+    no_err_rows = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}] * 2 + [{"band_id": 1, "clerical_match_score": 1.0, "match_weight": 2.0}] * 2
+    assert compute_ht_f1_ci95_bounds(no_err_rows, [10.0, 4.0], 0.0) == (None, (0.5629, 1.0, 0.2186))
+    assert compute_ht_precision_recall_ci95(no_err_rows, [10.0, 4.0], 0.0)[1] == (0.3917, 1.0, 0.3042)
+
+    # e_zero > 0 with var==0 (wald_hw=None) and complete error band -> has_inc_err=False -> hi=round(f1_hat, 4) < 1.0
+    no_inc_err_rows = no_err_rows + [{"band_id": 2, "clerical_match_score": 0.0, "match_weight": 2.0}] * 2
+    assert compute_ht_f1_ci95_bounds(no_inc_err_rows, [10.0, 2.0, 2.0], 0.0) == (None, (0.3276, 0.6667, 0.1695))
+
+    # e_zero > 0 when Wald dominates CP ((f1_hat - cp_lower) <= wald_hw)
+    dom_rows = [*tight_rows, {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}, {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}]
+    assert compute_ht_f1_ci95_bounds(dom_rows, [40.0, 2.5], 0.0) == (0.1898, (0.5602, 0.9398, 0.1898))
+
+    # e_zero > 0 when CP dominates Wald (large zero-hit band 1, small Wald variance in band 0)
+    assert compute_ht_f1_ci95_bounds(dom_rows, [40.0, 100.0], 0.0) == (None, (0.2584, 0.9398, 0.3407))
+    assert compute_ht_precision_recall_ci95(dom_rows, [40.0, 100.0], 0.0)[1] == (0.1561, 0.99, 0.4169)
+
+
+def test_dashboard_ht_manski_strata_and_edge_cases() -> None:
+    """Verify Manski F1 bounds handle empty unsure, exact threshold equality, unstratified pred0, and incomplete strata."""
+    assert compute_ht_manski_f1_bounds([{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}], [], [10.0], 0.0) == (None, None)
+
+    # Unstratified with 0 decided TP and unsure (pred0 via found_by_blocking_rules=False and match_weight=None) -> f1_lo=0.0, f1_hi=0.0
+    uns_pred0: list[dict[str, Any]] = [{"match_weight": None}, {"match_weight": 2.0, "found_by_blocking_rules": False}]
+    assert compute_ht_manski_f1_bounds([], uns_pred0, [], 0.0) == (0.0, 0.0)
+
+    # Exact threshold_w equality counts as pred1 -> f1_hi == 1.0
+    assert compute_ht_manski_f1_bounds([], [{"match_weight": 1.5}], [], 1.5) == (0.0, 1.0)
+
+    # Stratified: band 1 has ONLY missing_unsure_by_band (no decided rows in band 1), band 0 has decided + unsure + FP error
+    dec = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}, {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0}, {"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}]
+    uns = [{"band_id": 0, "match_weight": 2.0}]
+    lo, hi = compute_ht_manski_f1_bounds(dec, uns, [10.0, 5.0], 0.0, missing_unsure_by_band={1: 2})
+    assert lo == pytest.approx(1.0 / 3.0)
+    assert hi == pytest.approx(0.8)
+
+    # Invalid strata: unsure band missing population -> (None, None)
+    assert compute_ht_manski_f1_bounds(dec, [{"band_id": 2, "match_weight": 2.0}], [10.0, 0.0], 0.0) == (None, None)
+
+
+def test_dashboard_ht_ci95_recall_wald_zero_var_and_manski_strata_guards() -> None:
+    """Verify HT Recall CI95 Wald dominance, denom==1.0, zero-variance incomplete bounds, and Manski strata checks."""
+    tight_rows = (
+        [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}] * 6
+        + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0}] * 2
+        + [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0}] * 2
+        + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}] * 6
+    )
+    dom_rows = [*tight_rows, {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}, {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}]
+    p_ci, r_ci = compute_ht_precision_recall_ci95(dom_rows, [40.0, 2.5], 0.0)
+    assert p_ci == (0.51, 0.99, 0.24)
+    assert r_ci == (0.51, 0.99, 0.24)
+
+    # Clamped (0.0, 1.0) on Wald-dominates-CP (L1031) and CP-dominates-Wald (L1034), plus 4-decimal interior hi (0.9943)
+    wald_c = [
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0},
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0},
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0},
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0},
+        {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0},
+        {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0},
+    ]
+    assert compute_ht_precision_recall_ci95(wald_c, [20.0, 2.5], 0.0)[1] == (0.0, 1.0, 0.7157)
+    r3_hi1 = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}] * 3 + [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0}] + [{"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}] * 2
+    assert compute_ht_precision_recall_ci95(r3_hi1, [20.0, 200.0], 0.0)[1] == (0.0863, 1.0, 0.4568)
+    r5_4d = (
+        [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}] * 5
+        + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0}] * 2
+        + [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0}] * 2
+        + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}] * 5
+        + [{"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}] * 2
+    )
+    assert compute_ht_precision_recall_ci95(r5_4d, [40.0, 100.0], 0.0)[1] == (0.1487, 0.9943, 0.4228)
+
+    # Complete single-row census (denom == 1.0) -> point estimate (1.0, 1.0, 0.0)
+    assert compute_ht_precision_recall_ci95([{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}], [1.0], 0.0) == ((1.0, 1.0, 0.0), (1.0, 1.0, 0.0))
+
+    # Zero-variance incomplete strata: prec returns None; recall has incomplete FN -> hi==1.0 vs complete FN -> hi<1.0
+    zv_prec = [
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0},
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0},
+        {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0},
+        {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0},
+    ]
+    assert compute_ht_precision_recall_ci95(zv_prec, [2.0, 10.0], 0.0)[0] is None
+    zv_rec_inc = [
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0},
+        {"band_id": 1, "clerical_match_score": 1.0, "match_weight": -2.0},
+        {"band_id": 1, "clerical_match_score": 1.0, "match_weight": -2.0},
+        {"band_id": 2, "clerical_match_score": 0.0, "match_weight": -2.0},
+        {"band_id": 2, "clerical_match_score": 0.0, "match_weight": -2.0},
+    ]
+    rec_inc = compute_ht_precision_recall_ci95(zv_rec_inc, [1.0, 10.0, 10.0], 0.0)[1]
+    assert rec_inc is not None
+    assert rec_inc[1] == 1.0
+    zv_rec_comp = [
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0},
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0},
+        {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0},
+        {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0},
+    ]
+    rec_comp = compute_ht_precision_recall_ci95(zv_rec_comp, [2.0, 10.0], 0.0)[1]
+    assert rec_comp is not None
+    assert rec_comp[1] == 0.5
+
+    # Manski strata guards: band in both dec & uns with pop==0 -> (None, None); pop>0 with 0 rows -> (None, None); pred0-only unsure -> (0.0, 0.0)
+    dec0 = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}]
+    both_b1_dec = [*dec0, {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}]
+    assert compute_ht_manski_f1_bounds(both_b1_dec, [{"band_id": 1, "match_weight": 2.0}], [10.0, 0.0], 0.0) == (None, None)
+    assert compute_ht_manski_f1_bounds(dec0, [{"band_id": 0, "match_weight": 2.0}], [10.0, 5.0], 0.0) == (None, None)
+    assert compute_ht_manski_f1_bounds([], [{"band_id": 0, "match_weight": -1.0}], [10.0], 0.0) == (0.0, 0.0)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_holdout_unsure_missing_strata_view_sig_and_band_errors(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify missing-unsure per-band subtraction, view-over-table cache invalidation, n_unsure==1 Manski, bool count noise, and holdout band errors."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_s1 (unique_id VARCHAR, name VARCHAR); "
+        "INSERT INTO src_s1 VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Cara'),('5','Dan'),('6','Dan'),('7','Eve'),('8','Eve'),('9','Fay'),('10','Fay'),('11','Zoe'),('12','Max'),"
+        "('13','Ada'),('14','Ada'),('15','Bob'),('16','Cara'),('19','Ada'),('20','Ada'),('21','Bob'),('22','Cara'),('23','Dan'),('24','Dan'); "
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES "
+        "('s1','1','s1','2',5.0,0.96),('s1','3','s1','4',-5.0,0.03),('s1','5','s1','6',5.0,0.96),('s1','11','s1','12',5.0,0.96),"
+        "('s1','13','s1','14',5.0,0.96),('s1','15','s1','16',-5.0,0.03),('s1','19','s1','20',5.0,0.96),('s1','21','s1','22',-5.0,0.03),('s1','23','s1','24',5.0,0.96); "
+        "CREATE TABLE clusters_backing (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_backing VALUES ('c1', '1'); "
+        "CREATE VIEW clusters_v0001 AS SELECT cluster_id, unique_id FROM clusters_backing; "
+        "CREATE VIEW clusters AS SELECT cluster_id, unique_id FROM clusters_v0001"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "s1", "unique_id_col": "unique_id"}], "link_mode": "dedupe_only"})
+    pb = {"s1:::1:::s1:::2": 3, "s1:::3:::s1:::4": 0, "s1:::5:::s1:::6": 3, "s1:::7:::s1:::8": 3}
+    pb_n1 = {"s1:::19:::s1:::20": 3, "s1:::21:::s1:::22": 0, "s1:::23:::s1:::24": 3}
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="aaaa1111bbbb2222", threshold_weight=0.0, applied=True))
+        s.add(LabelSet(id="ls_um", name="HO_UM", kind="holdout"))
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_b_target",
+                    label_set_id="ls_um",
+                    model_in_version="v0001",
+                    status="completed",
+                    record_ids_json=list(pb),
+                    metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [10, 0, 0, 10], "pair_band": pb, "blocking_hash": "aaaa1111bbbb2222", "source_row_counts": {"s1": 22, "flag": True}},
+                ),
+                ReviewRound(
+                    id="rr_z_other",
+                    label_set_id="ls_um",
+                    model_in_version="v0001",
+                    status="completed",
+                    record_ids_json=["s1:::13:::s1:::14", "s1:::15:::s1:::16"],
+                    metrics_delta_json={
+                        "kind": "holdout_4band",
+                        "cutpoints": [-4.0, 0.0, 4.0],
+                        "N_h": [10, 0, 10, 10],
+                        "pair_band": {"s1:::13:::s1:::14": 1, "s1:::15:::s1:::16": 2},
+                        "blocking_hash": "aaaa1111bbbb2222",
+                        "source_row_counts": {"s1": 22},
+                    },
+                ),
+                ReviewRound(
+                    id="rr_n1_edge",
+                    label_set_id="ls_um",
+                    model_in_version="v0001",
+                    status="completed",
+                    record_ids_json=["s1:::19:::s1:::20", "s1:::21:::s1:::22"],
+                    metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [10, 0, 0, 10], "pair_band": pb_n1, "blocking_hash": "aaaa1111bbbb2222", "source_row_counts": {"s1": 22}},
+                ),
+                ReviewRound(
+                    id="rr_zz_stale_err",
+                    label_set_id="ls_um",
+                    model_in_version="v0001",
+                    status="completed",
+                    record_ids_json=["s1:::9:::s1:::10", "s1:::11:::s1:::12"],
+                    metrics_delta_json={
+                        "kind": "holdout_4band",
+                        "cutpoints": [-4.0, 0.0, 4.0],
+                        "N_h": [10, 0, 0, 10],
+                        "pair_band": {"s1:::9:::s1:::10": 0, "s1:::11:::s1:::12": 3},
+                        "blocking_hash": "bad_hash",
+                        "source_row_counts": {"s1": 22, "flag": True},
+                    },
+                ),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                Label(label_set_id="ls_um", round_id="rr_zz_stale_err", uid_l="9", src_l="s1", uid_r="10", src_r="s1", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_um", round_id="rr_zz_stale_err", uid_l="11", src_l="s1", uid_r="12", src_r="s1", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_um", round_id="rr_b_target", uid_l="1", src_l="s1", uid_r="2", src_r="s1", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_um", round_id="rr_b_target", uid_l="3", src_l="s1", uid_r="4", src_r="s1", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_um", round_id="rr_b_target", uid_l="5", src_l="s1", uid_r="6", src_r="s1", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_um", round_id="rr_b_target", uid_l="7", src_l="s1", uid_r="8", src_r="s1", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_um", round_id="rr_z_other", uid_l="13", src_l="s1", uid_r="14", src_r="s1", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_um", round_id="rr_z_other", uid_l="15", src_l="s1", uid_r="16", src_r="s1", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_um", round_id="rr_n1_edge", uid_l="19", src_l="s1", uid_r="20", src_r="s1", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_um", round_id="rr_n1_edge", uid_l="21", src_l="s1", uid_r="22", src_r="s1", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_um", round_id="rr_n1_edge", uid_l="23", src_l="s1", uid_r="24", src_r="s1", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+            ]
+        )
+        s.commit()
+
+    # Band 3 has 2 expected unsure (5-6 scored, 7-8 missing -> 2 - 1 = 1 missing) and 1 decided TP
+    r_kpi = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_b_target"})).json()
+    assert (r_kpi["n_unsure"], r_kpi["holdout_stale"]) == (2, False)
+    assert r_kpi["f1_manski_lower"] == pytest.approx(0.5)
+    assert r_kpi["f1_manski_upper"] == pytest.approx(1.0)
+
+    r_n1 = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_n1_edge"})).json()
+    assert r_n1["n_unsure"] == 1
+    assert r_n1["f1_manski_lower"] == pytest.approx(2.0 / 3.0)
+    assert r_n1["response_rate"] == pytest.approx(2.0 / 3.0, abs=1e-4)
+
+    # Stale latest round rr_zz_stale_err (1 FP) is skipped in auto mode (0 errors); explicit invalid zero-pop band on rr_z_other raises 409/422
+    r_err = await client.get("/api/v1/dashboard/errors", params={"evaluation_mode": "auto"})
+    assert r_err.status_code == 200
+    assert r_err.json()["total_errors"] == 0
+    r_bad = await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_z_other"})
+    assert r_bad.status_code in (409, 422)
+
+    # View-over-table cluster metrics cache: backing table insert invalidates cache; absent-table fallback defaults multi_record_clusters & max_cluster_size to 0
+    assert (await client.get("/api/v1/dashboard/cluster-metrics")).json()["total_clusters"] == 1
+    con.execute("INSERT INTO clusters_backing VALUES ('c2', '2')")
+    assert (await client.get("/api/v1/dashboard/cluster-metrics")).json()["total_clusters"] == 2
+    con.execute("DROP VIEW clusters; DROP VIEW clusters_v0001")
+    with temp_project_store.get_sqlite_session() as s:
+        mv = s.get(ModelVersion, "v0001")
+        assert mv is not None
+        cm = dict((mv.metrics_json or {}).get("cluster_metrics") or {})
+        cm.pop("multi_record_clusters", None)
+        cm.pop("max_cluster_size", None)
+        mv.metrics_json = {**(mv.metrics_json or {}), "cluster_metrics": cm}
+        s.add(mv)
+        s.commit()
+    cm_resp = (await client.get("/api/v1/dashboard/cluster-metrics")).json()
+    assert (cm_resp["total_clusters"], cm_resp["multi_record_clusters"], cm_resp["max_cluster_size"]) == (2, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_linker_missing_unsure_per_band_stale_report_and_ci_rounding(client: AsyncClient, monkeypatch: pytest.MonkeyPatch, temp_project_store: ProjectStore) -> None:
+    """Verify Linker missing-unsure per-band counts, plain ValueError fallback, holdout-mode stale /report, and exact 4-decimal recall CI95 rounding."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_lm (unique_id VARCHAR, name VARCHAR); "
+        "INSERT INTO src_lm VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Cara'),('5','Ada'),('6','Ada'),('7','Dan'),('8','Eve'); "
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('lm','1','lm','2',5.0),('lm','3','lm','4',-5.0),('lm','5','lm','6',5.0),('lm','7','lm','8',-5.0)"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "lm", "unique_id_col": "unique_id"}], "link_mode": "dedupe_only"})
+    pb = {"lm:::1:::lm:::2": 3, "lm:::3:::lm:::4": 0, "lm:::5:::lm:::6": 3, "lm:::7:::lm:::8": 2, "lm:::99:::lm:::98": 3, "lm:::97:::lm:::96": 2}
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v_lm", kind="em", blocking_hash="aaaa1111bbbb2222", threshold_weight=0.0, settings_json=_H5_LINKER_SETTINGS, applied=True))
+        s.add(LabelSet(id="ls_lm", name="HO_LM", kind="holdout"))
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_lm",
+                label_set_id="ls_lm",
+                model_in_version="v_lm",
+                status="completed",
+                record_ids_json=list(pb),
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [10, 0, 10, 10], "pair_band": pb, "blocking_hash": "stale_hash", "source_row_counts": {"lm": 8}},
+            )
+        )
+        s.flush()
+        s.add_all(
+            [
+                Label(label_set_id="ls_lm", round_id="rr_lm", uid_l="1", src_l="lm", uid_r="2", src_r="lm", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_lm", round_id="rr_lm", uid_l="3", src_l="lm", uid_r="4", src_r="lm", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_lm", round_id="rr_lm", uid_l="7", src_l="lm", uid_r="8", src_r="lm", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_lm", round_id="rr_lm", uid_l="5", src_l="lm", uid_r="6", src_r="lm", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_lm", round_id="rr_lm", uid_l="99", src_l="lm", uid_r="98", src_r="lm", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_lm", round_id="rr_lm", uid_l="97", src_l="lm", uid_r="96", src_r="lm", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+            ]
+        )
+        s.commit()
+
+    # Non-band ValueError inside Linker falls back cleanly to scored_pairs (200) instead of rethrowing
+    def _raise_plain(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError("plain linker error")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("fused_engine.api.routers.dashboard.score_holdout_labels_with_linker", _raise_plain)
+        r_fb = await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_lm"})
+    assert r_fb.status_code == 200
+
+    # Linker scores 5-6 (seen[3]=1) and drops missing 99-98 (expected[3]=2 -> missing=1) and 97-96 (expected[2]=1, seen[2]=0 -> missing=1)
+    r_lm = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_lm"})).json()
+    assert r_lm["f1_manski_lower"] == pytest.approx(4.0 / 11.0, abs=1e-4)
+    assert r_lm["f1_manski_upper"] == pytest.approx(1.0)
+
+    # /report with evaluation_mode=holdout (no rid) keeps stale holdout context visible instead of skipping stale
+    r_rep_ho = await client.get("/api/v1/dashboard/report", params={"evaluation_mode": "holdout"})
+    assert r_rep_ho.status_code == 200
+    assert r_rep_ho.json()["holdout_metrics"]["holdout_stale"] is True
+
+    # 4-decimal recall CI95 where (hi - lo)/2.0 (0.4170) differs from exact half_width (0.4169)
+    con.execute("CREATE OR REPLACE TABLE src_c4 (unique_id VARCHAR, name VARCHAR); CREATE OR REPLACE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
+    pairs_4 = (
+        [(f"p{i}", f"q{i}", 2.0, 1.0, 0) for i in range(6)]
+        + [(f"r{i}", f"s{i}", 2.0, 0.0, 0) for i in range(2)]
+        + [(f"t{i}", f"u{i}", -2.0, 1.0, 0) for i in range(2)]
+        + [(f"v{i}", f"w{i}", -2.0, 0.0, 0) for i in range(6)]
+        + [("z0", "z1", -2.0, 0.0, 1), ("z2", "z3", -2.0, 0.0, 1)]
+    )
+    con.executemany("INSERT INTO src_c4 VALUES (?, 'Ada')", [(u,) for a, b, *_ in pairs_4 for u in (a, b)])
+    con.executemany("INSERT INTO scored_pairs VALUES ('c4', ?, 'c4', ?, ?)", [(a, b, w) for a, b, w, _, _ in pairs_4])
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "c4", "unique_id_col": "unique_id"}], "link_mode": "dedupe_only"})
+    pb4 = {f"c4:::{a}:::c4:::{b}": bd for a, b, _, _, bd in pairs_4}
+    with temp_project_store.get_sqlite_session() as s:
+        mv_lm = s.get(ModelVersion, "v_lm")
+        assert mv_lm is not None
+        mv_lm.applied = False
+        s.add(mv_lm)
+        s.add(ModelVersion(version="v_c4", kind="em", blocking_hash="cccc1111dddd2222", threshold_weight=0.0, applied=True))
+        s.add(LabelSet(id="ls_c4", name="HO_C4", kind="holdout"))
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_c4",
+                label_set_id="ls_c4",
+                model_in_version="v_c4",
+                status="completed",
+                record_ids_json=list(pb4),
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [40, 100, 0, 0], "pair_band": pb4, "blocking_hash": "cccc1111dddd2222", "source_row_counts": {"c4": len(pairs_4) * 2}},
+            )
+        )
+        s.flush()
+        s.add_all([Label(label_set_id="ls_c4", round_id="rr_c4", uid_l=a, src_l="c4", uid_r=b, src_r="c4", clerical_match_score=sc, reviewer="u", queue_source="holdout") for a, b, _, sc, _ in pairs_4])
+        s.commit()
+    r4 = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_c4"})).json()
+    assert r4["recall_ci_95"] == {"lower": 0.1561, "upper": 0.99, "half_width": 0.4169}
+
+
+@pytest.mark.asyncio
+async def test_dashboard_unsure_orm_fallback_and_unstratified_pair_band_strict_mode(client: AsyncClient, monkeypatch: pytest.MonkeyPatch, temp_project_store: ProjectStore) -> None:
+    """Verify ORM unsure-query fallback isolates exact round_id and unstratified pair_band >= 0 enables strict_bands."""
+    from sqlalchemy.orm import Session
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_ub (unique_id VARCHAR, name VARCHAR); INSERT INTO src_ub VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Cara'),('13','Ada'),('14','Ada'),('15','Bob'),('16','Cara'),('17','Ada'),('18','Ada'),('19','Bob'),('20','Cara'); "
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('ub','1','ub','2',5.0),('ub','13','ub','14',5.0),('ub','17','ub','18',5.0)"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "ub", "unique_id_col": "unique_id"}], "link_mode": "dedupe_only"})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v_ub", kind="em", blocking_hash="aaaa1111bbbb2222", threshold_weight=0.0, applied=True))
+        s.add(LabelSet(id="ls_ub", name="HO_UB", kind="holdout"))
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_a",
+                    label_set_id="ls_ub",
+                    model_in_version="v_ub",
+                    status="completed",
+                    record_ids_json=["ub:::9:::ub:::10"],
+                    metrics_delta_json={"kind": "holdout_4band", "N_h": [], "pair_band": {}, "blocking_hash": "aaaa1111bbbb2222", "source_row_counts": {"ub": 4}},
+                ),
+                ReviewRound(
+                    id="rr_b",
+                    label_set_id="ls_ub",
+                    model_in_version="v_ub",
+                    status="completed",
+                    record_ids_json=["ub:::1:::ub:::2", "ub:::3:::ub:::4"],
+                    metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [], "pair_band": {}, "blocking_hash": "aaaa1111bbbb2222", "source_row_counts": {"ub": 4}},
+                ),
+                ReviewRound(
+                    id="rr_strict0",
+                    label_set_id="ls_ub",
+                    model_in_version="v_ub",
+                    status="completed",
+                    record_ids_json=["ub:::13:::ub:::14", "ub:::15:::ub:::16"],
+                    metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [], "pair_band": {"ub:::13:::ub:::14": 0}, "blocking_hash": "aaaa1111bbbb2222", "source_row_counts": {"ub": 12}},
+                ),
+                ReviewRound(
+                    id="rr_strict1",
+                    label_set_id="ls_ub",
+                    model_in_version="v_ub",
+                    status="completed",
+                    record_ids_json=["ub:::17:::ub:::18", "ub:::19:::ub:::20"],
+                    metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [], "pair_band": {"ub:::17:::ub:::18": 1}, "blocking_hash": "aaaa1111bbbb2222", "source_row_counts": {"ub": 12}},
+                ),
+                ReviewRound(
+                    id="rr_z",
+                    label_set_id="ls_ub",
+                    model_in_version="v_ub",
+                    status="completed",
+                    record_ids_json=["ub:::11:::ub:::12"],
+                    metrics_delta_json={"kind": "holdout_4band", "N_h": [], "pair_band": {}, "blocking_hash": "aaaa1111bbbb2222", "source_row_counts": {"ub": 4}},
+                ),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                Label(label_set_id="ls_ub", round_id="rr_a", uid_l="9", src_l="ub", uid_r="10", src_r="ub", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_ub", round_id="rr_b", uid_l="1", src_l="ub", uid_r="2", src_r="ub", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_ub", round_id="rr_b", uid_l="3", src_l="ub", uid_r="4", src_r="ub", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_ub", round_id="rr_strict0", uid_l="13", src_l="ub", uid_r="14", src_r="ub", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_ub", round_id="rr_strict1", uid_l="17", src_l="ub", uid_r="18", src_r="ub", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_ub", round_id="rr_z", uid_l="11", src_l="ub", uid_r="12", src_r="ub", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+            ]
+        )
+        s.commit()
+
+    orig_exec = Session.execute
+
+    def _fail_unsure_view(self: Session, stmt: Any, *args: Any, **kwargs: Any) -> Any:
+        if "FROM labels_current" in str(stmt) and "clerical_match_score IS NULL" in str(stmt):
+            raise RuntimeError("view missing")
+        return orig_exec(self, stmt, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Session, "execute", _fail_unsure_view)
+        r_b = await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "".join(list("rr_b"))})
+    assert r_b.status_code == 200
+    assert r_b.json()["n_unsure"] == 1
+    assert (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_strict0"})).status_code == 422
+    assert (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_strict1"})).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_dashboard_stale_error_report_curves_and_f1_ci95_kpis(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify stale holdout skipping on /errors vs holdout-mode preservation on /report and /curves, plus exact f1_ci95 on /kpis."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_se (unique_id VARCHAR, name VARCHAR); "
+        "INSERT INTO src_se VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Cara'),('5','Dan'),('6','Eve'),('7','Fay'),('8','Gus'); "
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('se','1','se','2',2.0),('se','3','se','4',2.0),('se','5','se','6',-2.0),('se','7','se','8',-2.0)"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "se", "unique_id_col": "unique_id"}], "link_mode": "dedupe_only"})
+    pb = {"se:::1:::se:::2": 0, "se:::3:::se:::4": 0, "se:::5:::se:::6": 0, "se:::7:::se:::8": 0}
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v_se", kind="em", blocking_hash="aaaa1111bbbb2222", threshold_weight=0.0, applied=True))
+        s.add(LabelSet(id="ls_se", name="HO_SE", kind="holdout"))
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_se",
+                label_set_id="ls_se",
+                model_in_version="v_se",
+                status="completed",
+                record_ids_json=list(pb),
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [20, 0, 0, 0], "pair_band": pb, "blocking_hash": "stale_hash", "source_row_counts": {"se": 8}},
+            )
+        )
+        s.flush()
+        s.add_all(
+            [
+                Label(label_set_id="ls_se", round_id="rr_se", uid_l="1", src_l="se", uid_r="2", src_r="se", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_se", round_id="rr_se", uid_l="3", src_l="se", uid_r="4", src_r="se", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_se", round_id="rr_se", uid_l="5", src_l="se", uid_r="6", src_r="se", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_se", round_id="rr_se", uid_l="7", src_l="se", uid_r="8", src_r="se", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+            ]
+        )
+        s.commit()
+
+    assert (await client.get("/api/v1/dashboard/errors", params={"evaluation_mode": "auto"})).json()["total_errors"] == 0
+    assert (await client.get("/api/v1/dashboard/errors", params={"evaluation_mode": "holdout"})).json()["total_errors"] == 2
+    rep_ho = (await client.get("/api/v1/dashboard/report", params={"evaluation_mode": "holdout"})).json()
+    assert (rep_ho["total_errors"], rep_ho["holdout_metrics"]["holdout_stale"]) == (2, True)
+    assert len((await client.get("/api/v1/dashboard/curves", params={"evaluation_mode": "holdout"})).json()["precision_recall"]) >= 1
+    assert (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout"})).json()["f1_ci95"] == pytest.approx(0.6198, abs=1e-4)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_unstratified_linker_missing_unsure_and_unsure_only_meta(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify unstratified missing-unsure subtraction, unsure-only holdout meta, and missing pair_band fallback to band 0."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_u2 (unique_id VARCHAR, name VARCHAR); INSERT INTO src_u2 VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Cara'),('5','Ada'),('6','Ada')")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "u2", "unique_id_col": "unique_id"}], "link_mode": "dedupe_only"})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v_u2", kind="em", blocking_hash="aaaa1111bbbb2222", threshold_weight=0.0, settings_json=_H5_LINKER_SETTINGS, applied=True))
+        s.add_all([LabelSet(id="ls_u2", name="HO_U2", kind="holdout"), LabelSet(id="ls_u2_nb", name="HO_U2_NB", kind="holdout")])
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_u2_unstr",
+                    label_set_id="ls_u2",
+                    model_in_version="v_u2",
+                    status="completed",
+                    record_ids_json=["u2:::1:::u2:::2", "u2:::5:::u2:::6", "u2:::91:::u2:::92", "u2:::93:::u2:::94", "u2:::95:::u2:::96"],
+                    metrics_delta_json={"kind": "holdout_4band", "N_h": [], "pair_band": {}, "blocking_hash": "aaaa1111bbbb2222", "source_row_counts": {"u2": 6}},
+                ),
+                ReviewRound(
+                    id="rr_u2_onlyu",
+                    label_set_id="ls_u2",
+                    model_in_version="v_u2",
+                    status="completed",
+                    record_ids_json=["u2:::71:::u2:::72"],
+                    metrics_delta_json={"kind": "holdout_4band", "N_h": [], "pair_band": {}, "blocking_hash": "aaaa1111bbbb2222", "source_row_counts": {"u2": 6}},
+                ),
+                ReviewRound(
+                    id="rr_u2_noband",
+                    label_set_id="ls_u2_nb",
+                    model_in_version="v_u2",
+                    status="completed",
+                    record_ids_json=["u2:::1:::u2:::2", "u2:::3:::u2:::4", "u2:::5:::u2:::6"],
+                    metrics_delta_json={
+                        "kind": "holdout_4band",
+                        "cutpoints": [-4.0, 0.0, 4.0],
+                        "N_h": [10, 0, 0, 10],
+                        "pair_band": {"u2:::1:::u2:::2": 3, "u2:::3:::u2:::4": 0},
+                        "blocking_hash": "aaaa1111bbbb2222",
+                        "source_row_counts": {"u2": 6},
+                    },
+                ),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                Label(label_set_id="ls_u2", round_id="rr_u2_unstr", uid_l="1", src_l="u2", uid_r="2", src_r="u2", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_u2", round_id="rr_u2_unstr", uid_l="5", src_l="u2", uid_r="6", src_r="u2", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_u2", round_id="rr_u2_unstr", uid_l="91", src_l="u2", uid_r="92", src_r="u2", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_u2", round_id="rr_u2_unstr", uid_l="93", src_l="u2", uid_r="94", src_r="u2", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_u2", round_id="rr_u2_unstr", uid_l="95", src_l="u2", uid_r="96", src_r="u2", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_u2", round_id="rr_u2_onlyu", uid_l="71", src_l="u2", uid_r="72", src_r="u2", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_u2_nb", round_id="rr_u2_noband", uid_l="1", src_l="u2", uid_r="2", src_r="u2", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_u2_nb", round_id="rr_u2_noband", uid_l="3", src_l="u2", uid_r="4", src_r="u2", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_u2_nb", round_id="rr_u2_noband", uid_l="5", src_l="u2", uid_r="6", src_r="u2", clerical_match_score=None, reviewer="u", queue_source="holdout"),
+            ]
+        )
+        s.commit()
+
+    r_un = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_u2_unstr"})).json()
+    assert r_un["n_unsure"] == 4
+    assert r_un["f1_manski_lower"] == pytest.approx(2.0 / 6.0, abs=1e-4)
+
+    r_onlyu = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_u2_onlyu"})).json()
+    assert r_onlyu["n_unsure"] == 1
+
+    r_nb = await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_u2_noband"})
+    assert r_nb.status_code == 422

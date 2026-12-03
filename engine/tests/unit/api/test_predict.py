@@ -865,3 +865,141 @@ async def test_predict_http_routes_checkpoint_filters_and_cluster_empty_guards(c
         st_gone.initialize_layout("Gone")
         with patch.object(Path, "exists", return_value=False):
             assert get_predict_status(store=st_gone).pool_ready is False
+
+
+def test_predict_status_checkpoint_order_scored_one_row_and_cluster_version_match(tmp_path: Path) -> None:
+    """Verify get_predict_status checkpoint status/version filters, 0/1-row scored_pairs fallback, and cluster snapshot matching."""
+    from datetime import UTC, datetime, timedelta
+
+    t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    with ProjectStore(tmp_path / "proj_ckpt_exact") as st:
+        st.initialize_layout("Ckpt Exact")
+        con = st.get_duckdb_connection()
+        con.execute("CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE)")
+        assert get_predict_status(store=st).scored_pairs_count == 0
+        con.execute("INSERT INTO scored_pairs VALUES (1, 2, 3.0)")
+        st1 = get_predict_status(store=st)
+        assert (st1.scored_pairs_count, st1.full_ready) == (1, True)
+        st.set_table_count("scored_pairs", 5)
+        assert get_predict_status(store=st).scored_pairs_count == 5
+        st.clear_table_counts("scored_pairs")
+        con.execute("DROP TABLE scored_pairs")
+
+        with st.get_sqlite_session() as sess:
+            sess.add_all(
+                [
+                    Job(id="j_zother", kind="score_full", params_json={"model_version": "v0001"}, status="done", created_at=t0 - timedelta(seconds=1)),
+                    Job(id="j_done", kind="score_pool", params_json={"model_version": "v0001"}, status="done", created_at=t0),
+                    Job(id="j_abort", kind="score_full", params_json={"model_version": "v0001"}, status="aborted", created_at=t0 + timedelta(seconds=5)),
+                    Job(id="j_fail", kind="score_full", params_json={"model_version": "v0001"}, status="failed", created_at=t0 + timedelta(seconds=6)),
+                    JobCheckpoint(job_id="j_zother", step="score", chunk_key="c0", status="done", output_path="p0", row_count=66, duration_ms=1),
+                    JobCheckpoint(job_id="j_done", step="score", chunk_key="c0", status="done", output_path="p0", row_count=9, duration_ms=1),
+                    JobCheckpoint(job_id="j_done", step="block_slice", chunk_key="b0", status="done", output_path="b0", row_count=88, duration_ms=1),
+                    JobCheckpoint(job_id="j_done", step="score", chunk_key="c1", status="aborted", output_path="p1", row_count=77, duration_ms=1),
+                    JobCheckpoint(job_id="j_abort", step="score", chunk_key="c2", status="done", output_path="p2", row_count=55, duration_ms=1),
+                    JobCheckpoint(job_id="j_fail", step="score", chunk_key="c3", status="done", output_path="p3", row_count=44, duration_ms=1),
+                ]
+            )
+            sess.commit()
+        st_j = get_predict_status(store=st)
+        assert (st_j.scored_pairs_count, st_j.model_version) == (9, "v0001")
+
+        with st.get_sqlite_session() as sess:
+            sess.add(Job(id="j_nv", kind="score_full", params_json={}, status="done", created_at=t0 + timedelta(seconds=10)))
+            sess.add(JobCheckpoint(job_id="j_nv", step="score", chunk_key="c0", status="done", output_path="p0", row_count=0, duration_ms=1))
+            sess.commit()
+        st_nv = get_predict_status(store=st)
+        assert (st_nv.scored_pairs_count, st_nv.model_version) == (0, None)
+
+        with st.get_sqlite_session() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="f" * 16, settings_json={}, applied=True))
+            sess.add(Job(id="j_v2", kind="score_full", params_json={"model_version": "v0002"}, status="done", created_at=t0 + timedelta(seconds=20)))
+            sess.add(JobCheckpoint(job_id="j_v2", step="score", chunk_key="c0", status="done", output_path="p0", row_count=33, duration_ms=1))
+            sess.commit()
+        assert get_predict_status(store=st).scored_pairs_count == 0
+
+
+def _bump_cached_cluster_total(store: ProjectStore, version: str, total: int, *, applied: bool | None = None) -> None:
+    with store.get_sqlite_session() as sess:
+        mv = sess.get(ModelVersion, version)
+        assert mv is not None
+        cm = dict((mv.metrics_json or {}).get("cluster_metrics") or {})
+        cm["total_clusters"] = total
+        mv.metrics_json = {**(mv.metrics_json or {}), "cluster_metrics": cm}
+        if applied is not None:
+            mv.applied = applied
+        sess.add(mv)
+        sess.commit()
+
+
+def test_predict_status_cluster_snapshot_version_matching(tmp_path: Path) -> None:
+    """Verify _match_clusters_model_snapshot looks up non-matching versions in SQLite and matches canonical padded/unpadded versions."""
+    with ProjectStore(tmp_path / "proj_snap_match") as st_cm:
+        st_cm.initialize_layout("Snap Match")
+        con = st_cm.get_duckdb_connection()
+        con.execute("CREATE TABLE clusters_v0002 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0002 VALUES ('c1', 1)")
+        with st_cm.get_sqlite_session() as sess:
+            sess.add(ModelVersion(version="v0002", kind="em", blocking_hash="f" * 16, settings_json={}, threshold_weight=0.0, applied=True))
+            sess.commit()
+        assert get_predict_status(store=st_cm).clusters_count == 1
+        _bump_cached_cluster_total(st_cm, "v0002", 99, applied=False)
+        with st_cm.get_sqlite_session() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="f" * 16, settings_json={}, threshold_weight=0.0, applied=True))
+            sess.commit()
+        st_mismatch = get_predict_status(store=st_cm)
+        assert (st_mismatch.clusters_model_version, st_mismatch.clusters_count) == ("v0002", 99)
+
+        con.execute("DROP TABLE clusters_v0002; CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0001 VALUES ('c1', 1)")
+        with st_cm.get_sqlite_session() as sess:
+            mv1, mv2 = sess.get(ModelVersion, "v0001"), sess.get(ModelVersion, "v0002")
+            assert mv1 is not None
+            assert mv2 is not None
+            mv1.applied, mv2.applied = False, True
+            sess.add_all([mv1, mv2])
+            sess.commit()
+        assert get_predict_status(store=st_cm).clusters_count == 1
+        _bump_cached_cluster_total(st_cm, "v0001", 88)
+        assert get_predict_status(store=st_cm).clusters_count == 88
+
+    with ProjectStore(tmp_path / "proj_snap_pad") as st_pad:
+        st_pad.initialize_layout("Snap Pad")
+        st_pad.get_duckdb_connection().execute("CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0001 VALUES ('c1', 1)")
+        with st_pad.get_sqlite_session() as sess:
+            sess.add(ModelVersion(version="v1", kind="em", blocking_hash="f" * 16, settings_json={}, threshold_weight=0.0, applied=True))
+            sess.commit()
+        assert get_predict_status(store=st_pad).clusters_count == 1
+        _bump_cached_cluster_total(st_pad, "v1", 77)
+        assert get_predict_status(store=st_pad).clusters_count == 77
+
+
+def test_predict_status_empty_scored_parquet_fallback_and_cluster_metrics_default_zero(tmp_path: Path) -> None:
+    """Verify 0-row scored parquet fallback and truthy cluster_metrics missing total_clusters both return 0."""
+    bh = "a1b2c3d4e5f60708"
+    with ProjectStore(tmp_path / "proj_zero_fallbacks") as st:
+        st.initialize_layout("Zero Fallbacks")
+        st.write_config({**st.read_config(), "blocking": {"rules": []}})
+        scored_dir = st.project_dir / "pairs" / bh / "scored" / "v0001"
+        scored_dir.mkdir(parents=True, exist_ok=True)
+        con = st.get_duckdb_connection()
+        con.execute(f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 0.0::DOUBLE AS match_weight WHERE FALSE) TO '{(scored_dir / 'part_0.parquet').as_posix()}' (FORMAT PARQUET)")
+        con.execute("CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id INT)")
+        with st.get_sqlite_session() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", blocking_hash=bh, settings_json={}, threshold_weight=0.0, metrics_json={}, applied=True))
+            sess.commit()
+        status = get_predict_status(store=st)
+        assert (status.scored_pairs_count, status.clusters_count) == (0, 0)
+
+    with ProjectStore(tmp_path / "proj_canonical_id_eq") as st_id:
+        st_id.initialize_layout("Canonical Eq")
+        st_id.get_duckdb_connection().execute("CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0001 VALUES ('c1', 1)")
+        with st_id.get_sqlite_session() as sess:
+            sess.add_all(
+                [
+                    ModelVersion(version="0001", kind="em", blocking_hash="f" * 16, settings_json={}, threshold_weight=0.0, applied=True),
+                    ModelVersion(version="v0001", kind="em", blocking_hash="f" * 16, settings_json={}, threshold_weight=0.0, applied=False),
+                ]
+            )
+            sess.commit()
+        assert get_predict_status(store=st_id).clusters_count == 1
+        _bump_cached_cluster_total(st_id, "0001", 77)
+        assert get_predict_status(store=st_id).clusters_count == 77
