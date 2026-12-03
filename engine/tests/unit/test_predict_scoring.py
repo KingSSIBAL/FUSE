@@ -1016,6 +1016,7 @@ _FINITE_MW_STRAT = st.floats(min_value=-20.0, max_value=20.0, allow_nan=False, a
 @given(weights=st.lists(st.tuples(_FINITE_MW_STRAT, _FINITE_MW_STRAT), min_size=1, max_size=40), tau_old=_FINITE_MW_STRAT, tau_new=_FINITE_MW_STRAT)
 @example(weights=[(0.0, 0.0), (-1.5, -1.5), (2.5, 2.5)], tau_old=0.0, tau_new=0.0)
 @example(weights=[(1.0, 0.999999), (-2.0, -2.0)], tau_old=1.0, tau_new=1.0)
+@example(weights=[(0.0, 0.047346412799210924)], tau_old=0.0, tau_new=0.047346412799210924)
 @settings(deadline=None)
 def test_prop_compute_pool_flip_rate_invariants(weights: list[tuple[float, float]], tau_old: float, tau_new: float) -> None:
     """Property: dual-threshold compute_pool_flip_rate satisfies [0, 1] bounds, identity, swap symmetry, and naive count."""

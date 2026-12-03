@@ -51,7 +51,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         return
     kept, deselected = [], []
     for item in items:
-        if "monte_carlo" in item.name or "mc_coverage" in item.name:
+        if "monte_carlo" in item.name or "mc_coverage" in item.name or item.name == "test_static_splink_compat_scanner_and_repo_hygiene_tools":
             deselected.append(item)
         else:
             kept.append(item)

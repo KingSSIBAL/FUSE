@@ -132,9 +132,9 @@ mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $te
         "cluster/runner" = "tests/unit/test_cluster_runner.py tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_hairball_types.py tests/unit/test_cluster_correlation.py"; \
         "review" = "tests/unit/test_review_queue.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py tests/unit/test_review_slt.py"; \
         "splink_layer" = "tests/unit/test_splink_settings.py tests/unit/test_splink_training.py tests/unit/test_splink_slt.py tests/unit/test_splink_predict_tf.py"; \
-        "splink_layer/cluster" = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_hairball_types.py tests/unit/test_splink_and_hygiene.py"; \
+        "splink_layer/cluster" = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_hairball_types.py"; \
         "splink_layer/predict" = "tests/unit/test_splink_predict_tf.py tests/unit/test_predict_blocking.py tests/unit/test_predict_scoring.py tests/unit/test_splink_and_hygiene.py"; \
-        "splink_layer/settings" = "tests/unit/test_splink_settings.py tests/unit/test_matching_rules.py tests/unit/test_blocking_rules.py tests/unit/test_splink_and_hygiene.py"; \
+        "splink_layer/settings" = "tests/unit/test_splink_settings.py tests/unit/test_matching_rules.py tests/unit/test_blocking_rules.py"; \
         "splink_layer/slt_scoring" = "tests/unit/test_splink_slt.py tests/unit/test_review_slt.py"; \
         "splink_layer/tf" = "tests/unit/test_splink_predict_tf.py"; \
         "splink_layer/training" = "tests/unit/test_splink_training.py tests/unit/test_training.py tests/unit/test_training_retrain.py"; \
@@ -264,7 +264,7 @@ mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $te
     }
 
 mutate-ui $files="":
-    if ([string]::IsNullOrWhiteSpace($env:files)) { pnpm --dir apps/desktop exec stryker run } else { $items = @($env:files -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { ($_ -replace '^[.][/\\]', '') -replace '^apps[/\\]desktop[/\\]', '' -replace '\\', '/' }); if ($items -notcontains '!src/**/*.test.{ts,tsx}') { $items += '!src/**/*.test.{ts,tsx}' }; $mutateList = $items -join ','; pnpm --dir apps/desktop exec stryker run --mutate "$mutateList" }
+    if ([string]::IsNullOrWhiteSpace($env:files)) { pnpm --dir apps/desktop exec stryker run } else { $items = @($env:files -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { ($_ -replace '^[.][/\\]', '') -replace '^apps[/\\]desktop[/\\]', '' -replace '\\', '/' }); foreach ($ex in @('!src/**/*.test.ts', '!src/**/*.test.tsx')) { if ($items -notcontains $ex) { $items += $ex } }; $mutateList = $items -join ','; pnpm --dir apps/desktop exec stryker run --mutate "$mutateList" }
 
 mutate-rust $diff="" $jobs="4" $extra="":
     $rawDiff = $env:diff; $rawExtra = $env:extra; $wJobs = 0; \
