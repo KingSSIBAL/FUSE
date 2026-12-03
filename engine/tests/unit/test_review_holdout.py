@@ -9,6 +9,7 @@ import math
 import random
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import duckdb
@@ -21,6 +22,7 @@ from hypothesis import strategies as st
 from sqlalchemy import text
 
 import fused_engine.predict as pred_mod
+import fused_engine.review as rev_mod
 import fused_engine.training as tr_mod
 from fused_engine.api.routers.dashboard import (
     compute_ht_f1_ci95,
@@ -1162,3 +1164,81 @@ def test_compute_ht_manski_f1_bounds_exact_arithmetic_and_invariants() -> None:
         assert f1_d - 1e-12 <= b_hi <= 1.0
 
     _prop()
+
+
+def test_holdout_split_join_key_band0_and_multi_source_inference_edges() -> None:
+    """Kill mutants in _holdout_endpoint_exprs, _holdout_norm_rel_sql, _band0_rel_sql, _sample_band0_count_and_rows, and _infer_holdout_multi_source."""
+    # _holdout_endpoint_exprs default split_join_key=False and exact join_key_{side} match
+    assert rev_mod._holdout_endpoint_exprs({"join_key_l": "join_key_l"}, "l", "unique_id", "'def'") == ("'def'", 'CAST("join_key_l" AS VARCHAR)')
+    assert rev_mod._holdout_endpoint_exprs({"unique_id_l": "unique_id_l"}, "l", "unique_id", "'def'", split_join_key=True) == ("'def'", 'CAST("unique_id_l" AS VARCHAR)')
+    assert rev_mod._holdout_endpoint_exprs({"aa_id_l": "aa_id_l"}, "l", "aa_id", "'def'", split_join_key=True) == ("'def'", 'CAST("aa_id_l" AS VARCHAR)')
+    assert rev_mod._holdout_endpoint_exprs({"join_key_l": "JOIN_KEY_L"}, "l", "unique_id", "'def'", split_join_key=True)[0].startswith("CASE WHEN STRPOS")
+
+    # _sample_band0_count_and_rows boundary & None/negative fetchone guards
+    class _FakeCon:
+        def __init__(self, count_row: tuple[int, ...] | None) -> None:
+            self._row = count_row
+            self.calls = 0
+
+        def execute(self, _sql: str) -> Any:
+            self.calls += 1
+            if self.calls > 1:
+                raise AssertionError("should not sample band0 rows when cnt <= 0 or limit_k <= 0")
+            return SimpleNamespace(fetchone=lambda: self._row)
+
+    assert rev_mod._sample_band0_count_and_rows(_FakeCon(None), "SELECT 1", 5, 42, default_mw=-6.0) == (0, [])
+    assert rev_mod._sample_band0_count_and_rows(_FakeCon((0,)), "SELECT 1", 5, 42, default_mw=-6.0) == (0, [])
+    assert rev_mod._sample_band0_count_and_rows(_FakeCon((-1,)), "SELECT 1", 5, 42, default_mw=-6.0) == (-1, [])
+    assert rev_mod._sample_band0_count_and_rows(_FakeCon((2,)), "SELECT 1", 0, 42, default_mw=-6.0) == (2, [])
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE b_one (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO b_one VALUES (1, 2, 9.0);")
+        cnt1, rows1 = rev_mod._sample_band0_count_and_rows(con, "SELECT 'def' AS canon_src_l, '1' AS uid_l, 'def' AS canon_src_r, '2' AS uid_r, NULL::DOUBLE AS match_weight, NULL::DOUBLE AS match_probability", 1, 42, default_mw=-6.0)
+        assert cnt1 == 1
+        assert len(rows1) == 1
+
+        # _holdout_norm_rel_sql and _band0_rel_sql defaults (split_join_key=False, with_scores=False)
+        con.execute("CREATE TABLE b_jk (join_key_l VARCHAR, join_key_r VARCHAR, match_weight DOUBLE); INSERT INTO b_jk VALUES ('src_a-__-1', 'src_b-__-2', 9.0);")
+        norm_sql, _ = rev_mod._holdout_norm_rel_sql(con, "b_jk", preferred_uid=None, default_source="def", pair_tbl=None, with_scores=False)
+        assert con.execute(f"SELECT canon_src_l FROM ({norm_sql})").fetchone() == ("def",)
+        con.execute("CREATE TABLE q_empty_ho (canon_src_l VARCHAR, uid_l VARCHAR, canon_src_r VARCHAR, uid_r VARCHAR, pair_id UBIGINT);")
+        b0_sql = rev_mod._band0_rel_sql(con, "b_jk", norm_sql, "q_empty_ho", -4.0, preferred_uid=None, default_source="def", pair_tbl=None)
+        b0_row = con.execute(f"SELECT canon_src_l, match_weight FROM ({b0_sql})").fetchone()
+        assert b0_row == ("def", None)
+
+        # _infer_holdout_multi_source branches (0, 1, 2 sources, blanks, lexicographic < and >)
+        con.execute("CREATE TABLE q_blank (canon_src_l VARCHAR, canon_src_r VARCHAR); INSERT INTO q_blank VALUES (NULL, '  ');")
+        assert rev_mod._infer_holdout_multi_source(con, "q_blank", True, "DEFAULT", None) is True
+        assert rev_mod._infer_holdout_multi_source(con, "q_blank", True, "alpha", None) is False
+        assert rev_mod._infer_holdout_multi_source(con, "q_blank", True, "zeta", None) is False
+        con.execute("CREATE TABLE q_one (canon_src_l VARCHAR, canon_src_r VARCHAR); INSERT INTO q_one VALUES ('bbb', 'bbb');")
+        assert rev_mod._infer_holdout_multi_source(con, "q_one", True, "BBB", None) is False
+        assert rev_mod._infer_holdout_multi_source(con, "q_one", True, "aaa", None) is True
+        assert rev_mod._infer_holdout_multi_source(con, "q_one", True, "ccc", None) is True
+        con.execute("CREATE TABLE q_two (canon_src_l VARCHAR, canon_src_r VARCHAR); INSERT INTO q_two VALUES ('aaa', 'bbb');")
+        assert rev_mod._infer_holdout_multi_source(con, "q_two", True, "aaa", None) is True
+    finally:
+        con.close()
+
+
+def test_sample_holdout_bands_defaults_and_partial_source_col_guard() -> None:
+    """Kill mutants in sample_holdout_bands defaults (n_per_band=250, seed=42) and partial source_dataset_l/r check."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE s_251 AS SELECT '1' AS unique_id_l, CAST(i + 1 AS VARCHAR) AS unique_id_r, 6.0::DOUBLE AS match_weight FROM range(1, 252) t(i); "
+            "CREATE TABLE s_partial_src (source_dataset_l VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO s_partial_src VALUES ('alpha', '1', '2', 5.0); "
+            "CREATE TABLE b_partial_jk (join_key_l VARCHAR, join_key_r VARCHAR); "
+            "INSERT INTO b_partial_jk VALUES ('src_a-__-10', 'src_b-__-20');"
+        )
+        res_def = sample_holdout_bands(con, None, "s_251")
+        res_exp = sample_holdout_bands(con, None, "s_251", n_per_band=250, seed=42)
+        assert res_def["n_sampled"][3] == 250
+        assert res_def["record_ids"] == res_exp["record_ids"]
+
+        res_part = sample_holdout_bands(con, "b_partial_jk", "s_partial_src", default_source="default")
+        assert res_part["pairs"][0]["canon_src_l"] == "default"
+    finally:
+        con.close()

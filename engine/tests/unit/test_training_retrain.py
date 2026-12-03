@@ -1443,3 +1443,144 @@ def test_x3_persist_holdout_sample_round_records_source_row_counts_fingerprint(t
     assert isinstance(rr.metrics_delta_json, dict)
     assert rr.metrics_delta_json["blocking_hash"] == "bh_x3_1234567890"
     assert rr.metrics_delta_json["source_row_counts"] == {"alpha": 3, "beta_fallback": 42}
+
+
+def test_holdout_quarantine_edge_cases_and_multisource_isolation(t_store: ProjectStore) -> None:
+    """Kill boundary mutants in _canon_quarantine_pair, _extract_holdout_round_raw_pairs, and _collect_holdout_quarantine_pairs."""
+    # Direct canonicalization boundary checks
+    assert tr_mod._canon_quarantine_pair(None, "1", "", "2", "main") == ("main", "1", "main", "2")
+    assert tr_mod._canon_quarantine_pair(None, "1", "", "2", None) == ("default", "1", "default", "2")
+    assert tr_mod._canon_quarantine_pair("alpha", "1", "zeta", "2", "main") == ("alpha", "1", "zeta", "2")
+
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={}),
+                LabelSet(id="ls_hu", name="Human", kind="human"),
+                LabelSet(id="ls_alpha", name="Alpha", kind="alpha"),
+                LabelSet(id="ls_ho", name="Holdout", kind="holdout"),
+                LabelSet(id="ls_ho_def", name="HoldoutDefault", kind="holdout"),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(id="rr_00_hu", label_set_id="ls_hu", model_in_version="v1", status="completed", record_ids_json=["main:::209:::main:::210"], metrics_delta_json={"kind": "al"}),
+                ReviewRound(id="rr_01_alpha", label_set_id="ls_alpha", model_in_version="v1", status="completed", record_ids_json=["main:::201:::main:::202"], metrics_delta_json={}),
+                ReviewRound(id="rr_02_ho_plain", label_set_id="ls_ho", model_in_version="v1", status="completed", record_ids_json=["main:::203:::main:::204"], metrics_delta_json={}),
+                ReviewRound(id="rr_03_ho_paused", label_set_id="ls_ho", model_in_version="v1", status="0_paused", record_ids_json=["main:::205:::main:::206"], metrics_delta_json={}),
+                ReviewRound(id="rr_04_hu_4band", label_set_id="ls_hu", model_in_version="v1", status="completed", record_ids_json=["main:::207:::main:::208"], metrics_delta_json={"kind": "holdout_4band"}),
+                Label(id="lh_empty_l", label_set_id="ls_ho", uid_l="301", src_l="", uid_r="302", src_r="main", clerical_match_score=1.0, reviewer="h", queue_source="holdout"),
+                Label(id="lh_empty_r", label_set_id="ls_ho", uid_l="303", src_l="main", uid_r="304", src_r="", clerical_match_score=1.0, reviewer="h", queue_source="holdout"),
+                Label(id="lu_alpha", label_set_id="ls_hu", uid_l="201", src_l="main", uid_r="202", src_r="main", clerical_match_score=1.0, reviewer="h", queue_source="al"),
+                Label(id="lu_plain", label_set_id="ls_hu", uid_l="203", src_l="main", uid_r="204", src_r="main", clerical_match_score=1.0, reviewer="h", queue_source="al"),
+                Label(id="lu_paused", label_set_id="ls_hu", uid_l="205", src_l="main", uid_r="206", src_r="main", clerical_match_score=1.0, reviewer="h", queue_source="al"),
+                Label(id="lu_4band", label_set_id="ls_hu", uid_l="207", src_l="main", uid_r="208", src_r="main", clerical_match_score=1.0, reviewer="h", queue_source="al"),
+                Label(id="lu_hu_keep", label_set_id="ls_hu", uid_l="209", src_l="main", uid_r="210", src_r="main", clerical_match_score=0.0, reviewer="h", queue_source="al"),
+                Label(id="lu_emp_l", label_set_id="ls_hu", uid_l="301", src_l="main", uid_r="302", src_r="main", clerical_match_score=1.0, reviewer="h", queue_source="al"),
+                Label(id="lu_emp_r", label_set_id="ls_hu", uid_l="303", src_l="main", uid_r="304", src_r="main", clerical_match_score=1.0, reviewer="h", queue_source="al"),
+                Label(id="lu_keep", label_set_id="ls_hu", uid_l="401", src_l="main", uid_r="402", src_r="main", clerical_match_score=0.0, reviewer="h", queue_source="al"),
+            ]
+        )
+        s.commit()
+
+        kept = tr_mod._query_retrain_label_rows(s, "ls_hu")
+        assert {(r["unique_id_l"], r["unique_id_r"]) for r in kept} == {("201", "202"), ("209", "210"), ("401", "402")}
+
+        # Multi-source cand_rows forces only_src=None (len(non_def) > 1), while default-only yields only_src=None (len(non_def) == 0)
+        q_multi, only_multi = tr_mod._collect_holdout_quarantine_pairs(s, [{"source_dataset_l": "", "source_dataset_r": "beta"}, {"source_dataset_l": "gamma", "source_dataset_r": ""}])
+        assert only_multi is None
+        assert ("default", "301", "main", "302") in q_multi
+        assert ("default", "304", "main", "303") in q_multi
+
+    # Separate session with strictly default sources (len(non_def) == 0)
+    with t_store.get_sqlite_session() as s:
+        s.execute(text("DELETE FROM review_rounds"))
+        s.execute(text("DELETE FROM labels"))
+        s.add(Label(id="lh_def_only", label_set_id="ls_ho_def", uid_l="1", src_l="", uid_r="2", src_r="", clerical_match_score=1.0, reviewer="h", queue_source="holdout"))
+        s.commit()
+        q_def, only_def = tr_mod._collect_holdout_quarantine_pairs(s, [{"source_dataset_l": "", "source_dataset_r": ""}])
+        assert only_def is None
+        assert q_def == {("default", "1", "default", "2")}
+
+
+def test_persist_completed_round_partial_counts_and_retrain_em_root_prior(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill mutants on partial pos_cnt/neg_cnt updates and EM-root eff_prior_thr propagation."""
+    with t_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_pcr", name="PCR", kind="human"))
+        s.flush()
+        s.add_all(
+            [
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    applied=False,
+                    threshold_weight=5.2,
+                    settings_json={"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "comparisons": [_exact("fn")], "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"']},
+                ),
+                ModelVersion(
+                    version="v2",
+                    kind="labels",
+                    parent_version="v1",
+                    applied=True,
+                    threshold_weight=-1.4,
+                    settings_json={"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "comparisons": [_exact("fn")], "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"']},
+                ),
+                ReviewRound(id="rr_pos_only", label_set_id="ls_pcr", model_in_version="v1", status="in_progress", metrics_delta_json=None),
+                ReviewRound(id="rr_neg_only", label_set_id="ls_pcr", model_in_version="v1", status="in_progress", metrics_delta_json={"keep": 7}),
+                ReviewRound(id="rr_neither", label_set_id="ls_pcr", model_in_version="v1", status="in_progress", metrics_delta_json=None),
+                ReviewRound(id="rr_em_root", label_set_id="ls_pcr", model_in_version="v2", status="in_progress"),
+                Label(id="lp1", label_set_id="ls_pcr", uid_l="1", src_l="pcr", uid_r="2", src_r="pcr", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+            ]
+        )
+        s.commit()
+
+    tr_mod._persist_completed_round(t_store, "rr_pos_only", "v2", 1, 0.1, pos_cnt=3, neg_cnt=None)
+    tr_mod._persist_completed_round(t_store, "rr_neg_only", "v2", 1, 0.1, pos_cnt=None, neg_cnt=2)
+    tr_mod._persist_completed_round(t_store, "rr_neither", "v2", 0, 0.0, pos_cnt=None, neg_cnt=None)
+    with t_store.get_sqlite_session() as s:
+        r_pos = s.get(ReviewRound, "rr_pos_only")
+        r_neg = s.get(ReviewRound, "rr_neg_only")
+        r_none = s.get(ReviewRound, "rr_neither")
+        assert r_pos is not None
+        assert r_pos.metrics_delta_json == {"positive_labels": 3}
+        assert r_neg is not None
+        assert r_neg.metrics_delta_json == {"keep": 7, "negative_labels": 2}
+        assert r_none is not None
+        assert r_none.metrics_delta_json is None
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_pcr (unique_id INT, fn VARCHAR); INSERT INTO src_pcr VALUES (1, 'Ada'), (2, 'Ada');")
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "pcr"}], "link_mode": "dedupe_only", "blocking": ['l."fn" = r."fn"'], "comparisons": [_exact("fn")]})
+    seen_prior_thr: list[float] = []
+
+    def _spy_eval(_ctx: Any, _lnk: Any, _ltbl: str, _lcnt: int, _pc: int, _nc: int, prior_thr: float, _saved: dict[str, Any], _ckpt: Path, **_kw: Any) -> tuple[dict[str, float], float]:
+        seen_prior_thr.append(prior_thr)
+        return {"f1": 1.0, "precision": 1.0, "recall": 1.0}, prior_thr
+
+    monkeypatch.setattr(tr_mod, "_retrain_evaluate_thresholds_stage", _spy_eval)
+    _run_job(t_store, "j_em_root_thr", "retrain_round", {"label_set_id": "ls_pcr", "round_id": "rr_em_root"}, tr_mod.run_retrain_round_job)
+    assert seen_prior_thr == [pytest.approx(5.2)]
+
+
+def test_fallback_cfg_source_count_and_compute_source_row_counts(t_store: ProjectStore) -> None:
+    """Kill boundary mutants in _fallback_cfg_source_count and _compute_source_row_counts."""
+    assert tr_mod._fallback_cfg_source_count({"row_count": 0}, "a", None) == 0
+    assert tr_mod._fallback_cfg_source_count({"row_count": -1}, "a", None) is None
+    assert tr_mod._fallback_cfg_source_count({"row_count": True}, "a", None) is None
+    assert tr_mod._fallback_cfg_source_count({"row_count": "bad"}, "a", None) is None
+
+    def _gc_zero(name: str) -> int | None:
+        if not name:
+            raise AssertionError("empty candidate passed to get_count")
+        return {"norm_alpha": 0, "src_alpha": 9, "alpha": 8}.get(name)
+
+    def _gc_fallback(name: str) -> int | None:
+        return {"tbl_a": -2, "norm_alpha": None, "src_alpha": 5}.get(name)
+
+    assert tr_mod._fallback_cfg_source_count({"table": ""}, "alpha", _gc_zero) == 0
+    assert tr_mod._fallback_cfg_source_count({"table": "tbl_a"}, "alpha", _gc_fallback) == 5
+
+    con = t_store.get_duckdb_connection()
+    cfg = {"sources": ["not_a_mapping", {"table": "tbl_only", "row_count": 13}]}
+    assert tr_mod._compute_source_row_counts(con, t_store, cfg, {}) == {"tbl_only": 13}
