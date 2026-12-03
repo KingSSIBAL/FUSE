@@ -433,6 +433,10 @@ async def test_default_source_lookup_mapping_cleanup_and_reverse_collision(clien
         refresh_mapped_source_views(temp_project_store, [{"name": "plain_ds"}])
         mock_noop2.assert_not_called()
 
+    with patch("fused_engine.api.routers.ingest.invalidate_cache_sync") as mock_only_row:
+        refresh_mapped_source_views(temp_project_store, [{"name": "only_row"}])
+        mock_only_row.assert_not_called()
+
     with patch("fused_engine.api.routers.ingest.invalidate_tf_cache") as mock_tf:
         r_tf = await client.put("/api/v1/sources/mapping", json={"source_name": "main_ds", "mapping": {"z": "_id", "a": "z_new"}})
         assert r_tf.status_code == 200
