@@ -120,5 +120,95 @@ describe('showToast remediation splitting and problem handling', () => {
 
     expect(parseProblemError(null)).toEqual({ summary: 'Unexpected error' });
     expect(parseProblemError(new ApiError(503, null, 'Engine busy'))).toEqual({ summary: 'Engine busy' });
+    expect(parseProblemError(new ApiError(502, { status: 502 }, ''))).toEqual({ summary: 'HTTP Error 502' });
+    expect(parseProblemError(['not-a-problem'])).toEqual({ summary: 'Unexpected error' });
+    expect(parseProblemError(404)).toEqual({ summary: '404' });
+    expect(parseProblemError(false)).toEqual({ summary: 'false' });
+    expect(parseProblemError(42n)).toEqual({ summary: '42' });
+    expect(parseProblemError(new TypeError(''))).toEqual({ summary: 'TypeError' });
+    expect(parseProblemError({ title: '  ', detail: '' })).toEqual({ summary: 'Unexpected error' });
+  });
+
+  it('covers success, info, job status toasts, explicit Remediation description, and empty problem prefix', () => {
+    const spy = vi.spyOn(notifications, 'show').mockReturnValue('toast-5');
+    const onClick = vi.fn();
+
+    showToast.success('Saved');
+    expect(spy).toHaveBeenNthCalledWith(1, {
+      color: 'teal',
+      title: 'Saved',
+      message: '',
+      autoClose: 4000,
+    });
+
+    showToast.info('Indexing', '2 tables queued');
+    expect(spy).toHaveBeenNthCalledWith(2, {
+      color: 'blue',
+      title: 'Indexing',
+      message: '2 tables queued',
+      autoClose: 3500,
+    });
+
+    showToast.error('Write failed', 'Remediation: Free disk space.');
+    expect(spy).toHaveBeenNthCalledWith(3, {
+      color: 'red',
+      title: 'Write failed',
+      message: 'Remediation: Free disk space.',
+      autoClose: 8000,
+    });
+
+    showToast.problem('', '\nRemediation: Retry now.');
+    expect(spy).toHaveBeenNthCalledWith(4, {
+      color: 'red',
+      title: 'Remediation: Retry now.',
+      message: 'Remediation: Retry now.',
+      autoClose: 8000,
+    });
+
+    showToast.job('12345678', 'done', 'Job 12345678 completed successfully', onClick);
+    expect(spy).toHaveBeenNthCalledWith(5, {
+      id: 'job-12345678',
+      onClick,
+      color: 'teal',
+      title: 'Task completed: Job 12345678 completed successfully',
+      message: '',
+      autoClose: 3000,
+    });
+
+    showToast.job('job-abcdef01', 'completed', 'Job abcdef01 completed successfully done');
+    expect(spy).toHaveBeenNthCalledWith(6, {
+      id: 'job-abcdef01',
+      color: 'teal',
+      title: 'Task completed: done',
+      message: '',
+      autoClose: 3000,
+    });
+
+    showToast.job('deadbeef', 'failed', 'Job deadbeef failed: OOM');
+    expect(spy).toHaveBeenNthCalledWith(7, {
+      id: 'job-deadbeef',
+      color: 'red',
+      title: 'Task failed: OOM',
+      message: '',
+      autoClose: 6500,
+    });
+
+    showToast.job('cafebabe', 'interrupted', 'Sidecar exited');
+    expect(spy).toHaveBeenNthCalledWith(8, {
+      id: 'job-cafebabe',
+      color: 'orange',
+      title: 'Task interrupted: Sidecar exited',
+      message: '',
+      autoClose: 4000,
+    });
+
+    showToast.job('feedface', 'cancelled', 'Job feedface was cancelled by user');
+    expect(spy).toHaveBeenNthCalledWith(9, {
+      id: 'job-feedface',
+      color: 'orange',
+      title: 'Task cancelled: by user',
+      message: '',
+      autoClose: 3500,
+    });
   });
 });
