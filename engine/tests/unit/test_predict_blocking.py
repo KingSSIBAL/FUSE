@@ -954,6 +954,153 @@ def test_write_slice_partitions_bounds_arrow_batches_to_250k_rows(tmp_path: Path
     assert list(out_dir.glob("blocked_slice_2_*")) == []
 
 
+def test_write_slice_partitions_boundaries_and_missing_target_abort(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify exact partition sizing across batch boundaries (>256 psize, partial batch accumulation, and missing-file abort cleanup)."""
+    out_dir = tmp_path / "part_bounds"
+    out_dir.mkdir()
+
+    # psize=300 (>256 small-int cache) across 200-row batches checks written >= psize and non-empty batch Remainder
+    monkeypatch.setattr(pred_mod, "PARTITION_ARROW_BATCH_SIZE", 200)
+    pq_301 = out_dir / "b301.parquet"
+    pq.write_table(pa.table({"unique_id_l": list(range(301)), "unique_id_r": list(range(301)), "match_weight": [1.0] * 301}), pq_301)
+    parts_301 = pred_mod._write_slice_partitions(pq_301, out_dir, slice_idx=3, psize=300, ctx=None)
+    assert [pq.read_metadata(p).num_rows for p in parts_301] == [300, 1]
+
+    # batch_cap=5 > psize=3 exercises offset>0 in-batch slicing (else 0 vs 1/-1 and >>)
+    monkeypatch.setattr(pred_mod, "PARTITION_ARROW_BATCH_SIZE", 5)
+    pq_7 = out_dir / "b7.parquet"
+    pq.write_table(pa.table({"unique_id_l": list(range(7)), "unique_id_r": list(range(7)), "match_weight": [1.0] * 7}), pq_7)
+    parts_7 = pred_mod._write_slice_partitions(pq_7, out_dir, slice_idx=4, psize=3, ctx=None)
+    assert [pq.read_metadata(p).num_rows for p in parts_7] == [3, 3, 1]
+
+    # batch_cap=3, psize=4, 5 rows exercises psize - state.written (4 - 3 = 1 vs 4 ^ 3 = 7)
+    monkeypatch.setattr(pred_mod, "PARTITION_ARROW_BATCH_SIZE", 3)
+    pq_5 = out_dir / "b5.parquet"
+    pq.write_table(pa.table({"unique_id_l": list(range(5)), "unique_id_r": list(range(5)), "match_weight": [1.0] * 5}), pq_5)
+    parts_5 = pred_mod._write_slice_partitions(pq_5, out_dir, slice_idx=5, psize=4, ctx=None)
+    assert [pq.read_metadata(p).num_rows for p in parts_5] == [4, 1]
+
+    # Missing part file during abort (after state init) and missing target during ParquetFile open (state is None) preserve original error
+    monkeypatch.setattr(pred_mod, "PARTITION_ARROW_BATCH_SIZE", 1)
+    pq_abort = out_dir / "b_abort.parquet"
+    pq.write_table(pa.table({"unique_id_l": [1, 2], "unique_id_r": [1, 2], "match_weight": [1.0, 1.0]}), pq_abort)
+    with ProjectStore(tmp_path / "proj_abort_missing") as st:
+        st.initialize_layout("AbortMissing")
+        ctx = JobContext("j_am", "score_full", {}, st, threading.Event())
+        seen_checks = 0
+
+        def _unlink_part_and_abort() -> None:
+            nonlocal seen_checks
+            seen_checks += 1
+            if seen_checks == 2:
+                (out_dir / "blocked_slice_6_part_1.parquet").unlink(missing_ok=True)
+                raise RuntimeError("abort_after_unlink")
+
+        monkeypatch.setattr(ctx, "check_cancelled", _unlink_part_and_abort)
+        with pytest.raises(RuntimeError, match="abort_after_unlink"):
+            pred_mod._write_slice_partitions(pq_abort, out_dir, slice_idx=6, psize=1, ctx=ctx)
+
+    pq_open_fail = out_dir / "b_open_fail.parquet"
+    pq_open_fail.write_bytes(b"bad")
+
+    def _fail_open(path: Path) -> Any:
+        path.unlink(missing_ok=True)
+        raise RuntimeError("open_boom")
+
+    monkeypatch.setattr(pq, "ParquetFile", _fail_open)
+    with pytest.raises(RuntimeError, match="open_boom"):
+        pred_mod._write_slice_partitions(pq_open_fail, out_dir, slice_idx=7, psize=1, ctx=None)
+
+
+def test_partition_writer_state_flush_and_row_group_invariants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _PartitionWriterState defaults, row_group_size=122880, >= psize flush, and flush None guards."""
+    out_dir = tmp_path / "pws_unit"
+    out_dir.mkdir()
+    tbl = pa.table({"unique_id_l": [1, 2, 3, 4], "unique_id_r": [10, 20, 30, 40], "match_weight": [1.0] * 4})
+    pfiles: list[Path] = []
+    state = pred_mod._PartitionWriterState(out_dir, slice_idx=8, psize=2, schema=tbl.schema, pfiles=pfiles)
+    assert state.written == 0
+
+    rg_sizes: list[int | None] = []
+    orig_write_batch = pq.ParquetWriter.write_batch
+
+    def _spy_write_batch(self: pq.ParquetWriter, batch: Any, row_group_size: int | None = None) -> None:
+        rg_sizes.append(row_group_size)
+        orig_write_batch(self, batch, row_group_size=row_group_size)
+
+    monkeypatch.setattr(pq.ParquetWriter, "write_batch", _spy_write_batch)
+    state.write_slice(tbl.slice(0, 3).to_batches()[0])
+    assert state.writer is None
+    assert rg_sizes == [122880]
+    assert len(pfiles) == 1
+
+    state.write_slice(tbl.slice(3, 1).to_batches()[0])
+    assert state.pt is not None
+    assert len(state.pt.name.split(".tmp_")[1].split(".")[0]) == 8
+    saved_pt, saved_pp = state.pt, state.pp
+    state.pt = None
+    state.flush()
+    assert state.writer is not None
+    state.pt, state.pp = saved_pt, None
+    state.flush()
+    assert state.writer is not None
+    state.pp = saved_pp
+    state.flush()
+    assert len(pfiles) == 2
+
+
+def test_write_slice_partitions_batch_cap_and_slice_lengths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify batch_cap=max(1, min(psize, ...)) for psize=1 and exact offset/length slicing."""
+    out_dir = tmp_path / "pws_cap"
+    out_dir.mkdir()
+    tbl = pa.table({"unique_id_l": [1, 2, 3, 4, 5], "unique_id_r": [10, 20, 30, 40, 50], "match_weight": [1.0] * 5})
+    monkeypatch.setattr(pred_mod, "PARTITION_ARROW_BATCH_SIZE", 10)
+    seen_caps: list[int] = []
+    orig_iter = pq.ParquetFile.iter_batches
+
+    def _spy_iter_cap(self: pq.ParquetFile, batch_size: int = 65536, **kwargs: Any) -> Any:
+        seen_caps.append(int(batch_size))
+        return orig_iter(self, batch_size=batch_size, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "iter_batches", _spy_iter_cap)
+    pq_one = out_dir / "one.parquet"
+    pq.write_table(tbl.slice(0, 2), pq_one)
+    pred_mod._write_slice_partitions(pq_one, out_dir, slice_idx=9, psize=1, ctx=None)
+    assert seen_caps == [1]
+
+    real_batch5 = tbl.to_batches()[0]
+    slice_calls: list[tuple[int, int]] = []
+
+    class _CheckedBatch:
+        num_rows = 5
+
+        def slice(self, offset: int, length: int) -> pa.RecordBatch:
+            assert offset + length <= self.num_rows
+            slice_calls.append((offset, length))
+            return real_batch5.slice(offset, length)
+
+    class _FakePF:
+        def __init__(self, _path: Path) -> None:
+            self.schema_arrow = tbl.schema
+
+        def __enter__(self) -> _FakePF:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def iter_batches(self, batch_size: int = 65536) -> list[_CheckedBatch]:
+            del batch_size
+            return [_CheckedBatch()]
+
+    monkeypatch.setattr(pq, "ParquetFile", _FakePF)
+    pq_chk = out_dir / "chk.parquet"
+    pq_chk.write_bytes(b"stub")
+    parts_chk = pred_mod._write_slice_partitions(pq_chk, out_dir, slice_idx=10, psize=3, ctx=None)
+    assert slice_calls == [(0, 3), (3, 2)]
+    assert [pq.read_metadata(p).num_rows for p in parts_chk] == [3, 2]
+
+
 def _read_pair_tuples(paths: list[Path]) -> list[tuple[int, int]]:
     pairs: list[tuple[int, int]] = []
     for p in paths:

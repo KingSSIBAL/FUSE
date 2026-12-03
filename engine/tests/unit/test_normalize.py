@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import duckdb
@@ -33,11 +34,10 @@ from fused_engine.profile import profile_column_metrics_and_junk
 from fused_engine.schemas import MacroDefinition, MacroStep
 from fused_engine.sqlutil import ReadOnlySQLViolationError, register_sql_macros
 from fused_engine.storage.models import Job
+from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
     from collections.abc import Generator
-
-    from fused_engine.storage.store import ProjectStore
 
 
 @pytest.fixture
@@ -685,3 +685,33 @@ def test_normalize_streams_directly_to_parquet_view_and_drops_temp_dicts(temp_pr
     with pytest.raises(OSError, match="simulated stream write failure"):
         materialize_source_norm(temp_project_store, con, "direct", macros)
     assert con.execute("SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__dict_')").fetchall() == []
+
+
+def test_normalize_in_memory_fallback_and_persist_roundtrip(temp_project_store: ProjectStore) -> None:
+    """Verify in-memory store drops stale norm VIEW, _can_stream_norm_parquet duck-typing, streamed row count reuse, and persist_normalized_table."""
+    macros = [_macro("m_im", "Lower", "fn", "fn_low", ["lower"])]
+    with ProjectStore(":memory:", in_memory=True) as mem_store:
+        mem_store.initialize_layout("InMemNorm")
+        mcon = mem_store.get_duckdb_connection()
+        mcon.execute("CREATE VIEW src_inmem AS SELECT 1 AS __row, 'ALICE' AS fn UNION ALL SELECT 2, 'BOB'")
+        mcon.execute("CREATE VIEW norm_inmem AS SELECT 1 AS __row")
+        assert materialize_source_norm(mem_store, mcon, "inmem", macros) == 2
+        assert mcon.execute("SELECT fn_low FROM norm_inmem ORDER BY __row").fetchall() == [("alice",), ("bob",)]
+        assert materialize_table_macros(mcon, "inmem", macros, ["__row", "fn"], store=None) is None
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE VIEW src_ret AS SELECT 1 AS __row, 'ADA' AS fn UNION ALL SELECT 2, 'BOB'")
+    assert materialize_table_macros(con, "ret", macros, ["__row", "fn"], store=temp_project_store) == 2
+
+    duck_store = SimpleNamespace(cache_dir=temp_project_store.cache_dir, write_parquet_atomic=lambda *_a, **_kw: "non_int")
+    assert materialize_table_macros(con, "ret", macros, ["__row", "fn"], store=duck_store) is None
+    assert materialize_table_macros(con, "ret", macros, ["__row", "fn"], target_table="norm_ret_mem_ns", store=SimpleNamespace(in_memory=True, write_parquet_atomic=lambda *_a, **_kw: 1)) is None
+    assert materialize_table_macros(con, "ret", macros, ["__row", "fn"], target_table="norm_ret_nc_ns", store=SimpleNamespace(in_memory=False, write_parquet_atomic="not_callable")) is None
+
+    con.execute("CREATE OR REPLACE VIEW src_stub_cnt AS SELECT 1 AS __row, 'ADA' AS fn")
+    stub_cnt_store = SimpleNamespace(cache_dir=temp_project_store.cache_dir, write_parquet_atomic=lambda *_a, **_kw: 5)
+    assert _exec_source_norm_sql(stub_cnt_store, con, "stub_cnt", macros, ["__row", "fn"]) == 5
+
+    con.execute("CREATE TABLE norm_persisted_ok AS SELECT 1 AS __row, 'ada' AS fn")
+    persist_normalized_table(temp_project_store, con, "persisted_ok")
+    assert con.execute("SELECT __row, fn FROM norm_persisted_ok").fetchall() == [(1, "ada")]

@@ -33,6 +33,7 @@ from fused_engine.ingest import (
     _resolve_preview_ref,
     _snapshot_existing_parquet,
     _transcode_utf16be_to_utf8,
+    build_source_view_select_sql,
     detect_file_format,
     ensure_excel_extension,
     get_source_preview,
@@ -1065,3 +1066,50 @@ def test_prop_export_owasp_formula_sanitization(prefix: str, danger_body: str, b
         assert san_rows[2][1] == benign
         assert raw_rows[1][1] == dangerous
         assert raw_rows[2][1] == benign
+
+
+def test_sniff_csv_charset_boundaries_and_build_source_view_sql_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify truncated UTF-8, multibyte cp932, 63-vs-64 byte cp1251 boundary, no-NUL utf_16 guard, and view SQL guards."""
+    trunc_u8 = tmp_path / "trunc_u8.csv"
+    trunc_u8.write_bytes(b"a\xc3")
+    assert sniff_csv_charset(trunc_u8) == "utf-8"
+
+    sjis_csv = tmp_path / "sjis.csv"
+    sjis_csv.write_bytes("id,name\n1,東京特許許可局\n2,東京都渋谷区\n".encode("shift_jis"))
+    assert sniff_csv_charset(sjis_csv) == "cp932"
+
+    cp1251_full = "id,name\n1,Привет мир Москва Россия Санкт Петербург Новосибирск Екатеринбург\n".encode("cp1251")
+    cp1251_63 = tmp_path / "cp1251_63.csv"
+    cp1251_64 = tmp_path / "cp1251_64.csv"
+    cp1251_63.write_bytes(cp1251_full[:63])
+    cp1251_64.write_bytes(cp1251_full[:64])
+    assert sniff_csv_charset(cp1251_63) == "cp1252"
+    assert sniff_csv_charset(cp1251_64) == "cp1251"
+
+    no_nul_non_utf8 = tmp_path / "no_nul_u16_guess.csv"
+    no_nul_non_utf8.write_bytes(b"col\n\x80abc")
+    fake_matches = MagicMock()
+    fake_matches.best.return_value = SimpleNamespace(encoding="utf_16")
+    fake_matches.__iter__.return_value = iter([SimpleNamespace(encoding="utf_16")])
+    monkeypatch.setattr("fused_engine.ingest.charset_normalizer.from_bytes", lambda _b: fake_matches)
+    assert sniff_csv_charset(no_nul_non_utf8) == "cp1252"
+
+    alpha_sql = build_source_view_select_sql(tmp_path / "a.parquet", ["alpha", "zeta"], {})
+    assert "file_row_number + 1 AS __row" in alpha_sql
+    assert "file_row_number=true" in alpha_sql
+    frn_sql = build_source_view_select_sql(tmp_path / "b.parquet", ["FILE_ROW_NUMBER", "alpha"], {})
+    assert "row_number() OVER () AS __row" in frn_sql
+    assert "file_row_number=true" not in frn_sql
+
+    with ProjectStore(tmp_path / "proj_view_guards") as st:
+        st.initialize_layout("ViewGuards")
+        con = st.get_duckdb_connection()
+        only_row_pq = st.sources_dir / "only_row.parquet"
+        pq.write_table(pa.table({"__row": [1, 2]}), only_row_pq)
+        with pytest.raises(ValueError, match="no columns"):
+            register_source_view(st, "only_row", only_row_pq, con=con)
+
+        upper_pq = st.sources_dir / "upper_col.parquet"
+        pq.write_table(pa.table({"ID": [10, 20]}), upper_pq)
+        register_source_view(st, "upper_col", upper_pq, con=con)
+        assert con.execute('SELECT __row, "ID" FROM "src_upper_col" ORDER BY __row').fetchall() == [(1, 10), (2, 20)]
