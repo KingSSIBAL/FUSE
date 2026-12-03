@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar, Union, cast,
 import duckdb
 import pytest
 from httpx import ASGITransport, AsyncClient
+from hypothesis import Phase
 from hypothesis import settings as hyp_settings
 from hypothesis import strategies as st
 from pydantic import JsonValue
@@ -40,8 +41,23 @@ def _register_hypothesis_profiles() -> None:
     hyp_settings.register_profile("dev", max_examples=50, deadline=None)
     hyp_settings.register_profile("ci", max_examples=200, deadline=None, derandomize=True)
     hyp_settings.register_profile("nightly", max_examples=1000, deadline=None)
+    hyp_settings.register_profile("mutate", max_examples=5, deadline=None, derandomize=True, database=None, phases=(Phase.explicit, Phase.generate))
     default_profile = "ci" if os.environ.get("CI") else "dev"
     hyp_settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", default_profile))
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if os.environ.get("HYPOTHESIS_PROFILE") != "mutate":
+        return
+    kept, deselected = [], []
+    for item in items:
+        if "monte_carlo" in item.name or "mc_coverage" in item.name:
+            deselected.append(item)
+        else:
+            kept.append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = kept
 
 
 _register_hypothesis_profiles()
