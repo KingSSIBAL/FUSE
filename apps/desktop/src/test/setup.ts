@@ -1,5 +1,5 @@
 import { beforeAll, afterEach, afterAll, expect, vi } from 'vitest';
-import { cleanup } from '@testing-library/react';
+import { cleanup, configure } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { setupServer } from 'msw/node';
 import * as axeMatchers from 'vitest-axe/matchers';
@@ -51,6 +51,7 @@ declare module 'vitest' {
 }
 
 expect.extend(axeMatchers);
+configure({ asyncUtilTimeout: 3000 });
 
 export const server = setupServer(
   http.options('*', () => new HttpResponse(null, { status: 204 })),

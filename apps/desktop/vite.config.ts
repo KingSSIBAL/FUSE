@@ -60,7 +60,9 @@ export default defineConfig({
   },
   test: {
     environment: 'happy-dom',
-    ...(isStrykerSandbox ? {} : { poolOptions: { forks: { minForks: 1, maxForks: 6 } }, testTimeout: 10000 }),
+    ...(isStrykerSandbox
+      ? {}
+      : { poolOptions: { forks: { minForks: 1, maxForks: process.env['CI'] ? 4 : 6 } }, testTimeout: 10000 }),
     include: isStrykerSandbox
       ? [
           'src/api/client.test.ts',
