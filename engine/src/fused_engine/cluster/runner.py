@@ -750,14 +750,12 @@ def _materialize_cluster_output(con: duckdb.DuckDBPyConnection, output_table: st
 
 
 def _parse_holdout_pair_token(raw_tok: str, known_srcs: set[str]) -> tuple[str, str, str, str] | None:
-    if ":::" in raw_tok:
-        p = raw_tok.split(":::", 3)
-        return (p[0] or "default", p[1], p[2] or "default", p[3]) if len(p) == 4 and p[1] and p[3] else None
-    p_col = raw_tok.split(":")
-    if len(p_col) == 4 and p_col[1] and p_col[3]:
-        return (p_col[0] or "default", p_col[1], p_col[2] or "default", p_col[3])
-    if len(p_col) == 2 and p_col[0] and p_col[1] and p_col[0].lower() not in known_srcs:
-        return ("default", p_col[0], "default", p_col[1])
+    is_triple = ":::" in raw_tok
+    p = raw_tok.split(":::", 3) if is_triple else raw_tok.split(":")
+    if len(p) == 4 and p[1] and p[3]:
+        return (p[0] or "default", p[1], p[2] or "default", p[3])
+    if not is_triple and len(p) == 2 and p[0] and p[1] and p[0].lower() not in known_srcs:
+        return ("default", p[0], "default", p[1])
     return None
 
 
@@ -877,7 +875,7 @@ def _apply_human_mlcl_constraints(
             max_row = con.execute("SELECT COALESCE(MAX(match_weight), 0.0) FROM _fused_clustering_edges").fetchone()
             max_w = float(max_row[0] or 0.0) if max_row else 0.0
             tau = float(threshold_match_weight)
-            ml_w = max(tau, max_w * 2.0, tau + 2.0 * max(max_w - tau, 0.0), 0.0) + 1e5
+            ml_w = max(tau, 2.0 * max_w - tau, 0.0) + 1e5
             con.execute(
                 "INSERT INTO _fused_clustering_edges (unique_id_l, unique_id_r, match_weight, match_probability) "
                 f"WITH an AS ({all_nodes_sql}) SELECT TRY_CAST(al.unique_id AS {lt}), TRY_CAST(ar.unique_id AS {rt}), {ml_w}::DOUBLE, 1.0::DOUBLE "
@@ -1306,7 +1304,9 @@ def _build_bridge_resolution_sql(con: duckdb.DuckDBPyConnection, tbl: str, br_ui
     q_uid = su.escape_identifier(uid_col)
     q_src = su.escape_identifier(src_col) if src_col else None
     uid_pred, ins_uid, ins_src, pseudo_cid = _build_bridge_uid_predicate(con, q_tbl, q_uid, q_src, br_uid, br_src, cfg)
-    row_pred = _bridge_row_predicate(uid_pred, pseudo_cid, cand_cids, action)
+    actual_row = con.execute(f"SELECT CAST(cluster_id AS VARCHAR) FROM {q_tbl} WHERE {uid_pred} LIMIT 1").fetchone()
+    eff_bridge_cid = str(actual_row[0]) if (actual_row and actual_row[0] is not None) else pseudo_cid
+    row_pred = _bridge_row_predicate(uid_pred, eff_bridge_cid, cand_cids, action)
     other_cols = [su.escape_identifier(c) for c, _ in desc if c.lower() != "cluster_id"]
     other_sel = f", {', '.join(other_cols)}" if other_cols else ""
     ins_cols = [f"CAST({su.sql_str(target_cid)} AS VARCHAR) AS cluster_id", f"TRY_CAST({su.sql_str(ins_uid)} AS {uid_type}) AS {q_uid}"]
