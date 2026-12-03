@@ -1,4 +1,4 @@
-"""Filter provably unevaluated PEP-563 annotation, TYPE_CHECKING, and non-diff mutants from a Cosmic Ray DB."""
+"""Filter provably unevaluated PEP-563 annotation, TYPE_CHECKING, non-diff, and non-shard mutants from a Cosmic Ray DB."""
 
 from __future__ import annotations
 
@@ -18,9 +18,11 @@ if TYPE_CHECKING:
 
 type Span = tuple[tuple[int, int], tuple[int, int]]
 type LineRange = tuple[int, int]
+type ShardSpec = tuple[int, int]
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$")
+_SHARD_RE = re.compile(r"^([0-9]+)/([0-9]+)$")
 
 
 def _is_type_checking(test: ast.expr) -> bool:
@@ -147,29 +149,74 @@ def _should_keep_spec(module_path: str, span: Span, *, spans_cache: dict[str, li
     return any(start[0] <= high and end[0] >= low for low, high in intervals)
 
 
-def filter_session_stats(db_path: Path, *, diff_ranges: Mapping[str, Sequence[LineRange]] | None = None, repo_root: Path | None = None) -> tuple[int, int]:
-    """Delete unevaluated annotation/TYPE_CHECKING and non-diff mutants; return (removed, remaining)."""
+def parse_shard(raw: str) -> ShardSpec:
+    """Parse a 0-based 'K/N' shard specification (0 <= K < N, N >= 1)."""
+    match = _SHARD_RE.fullmatch(raw)
+    if match is None:
+        raise ValueError(f"Invalid shard spec (expected K/N): {raw}")
+    idx, total = int(match.group(1)), int(match.group(2))
+    if total < 1 or idx >= total:
+        raise ValueError(f"Shard out of range (need 0 <= K < N, N >= 1): {raw}")
+    return (idx, total)
+
+
+def _delete_job_ids(con: sqlite3.Connection, job_ids: Sequence[str]) -> None:
+    if not job_ids:
+        return
+    params = [(jid,) for jid in job_ids]
+    con.executemany("DELETE FROM work_results WHERE job_id = ?", params)
+    con.executemany("DELETE FROM mutation_specs WHERE job_id = ?", params)
+    con.executemany("DELETE FROM work_items WHERE job_id = ?", params)
+
+
+def _collect_filter_drops(con: sqlite3.Connection, *, diff_ranges: Mapping[str, Sequence[LineRange]] | None, repo_root: Path | None) -> list[str]:
     spans_cache: dict[str, list[Span]] = {}
     ranges_cache: dict[str, Sequence[LineRange]] = {}
     by_job: dict[str, list[tuple[str, Span]]] = {}
+    for jid, mp, sr, sc, er, ec in con.execute("SELECT job_id, module_path, start_pos_row, start_pos_col, end_pos_row, end_pos_col FROM mutation_specs").fetchall():
+        by_job.setdefault(jid, []).append((mp, ((sr, sc), (er, ec))))
+    return [jid for jid, specs in by_job.items() if specs and not any(_should_keep_spec(mp, sp, spans_cache=spans_cache, diff_ranges=diff_ranges, ranges_cache=ranges_cache, repo_root=repo_root) for mp, sp in specs)]
+
+
+def _shard_drop_ids(con: sqlite3.Connection, shard: ShardSpec) -> list[str]:
+    idx, total = shard
+    if total < 1 or idx < 0 or idx >= total:
+        raise ValueError(f"Shard out of range (need 0 <= K < N, N >= 1): {idx}/{total}")
+    if total == 1:
+        return []
+    rows = con.execute(
+        "SELECT w.job_id "
+        "FROM work_items w "
+        "LEFT JOIN mutation_specs m ON m.job_id = w.job_id "
+        "GROUP BY w.job_id "
+        "ORDER BY COALESCE(MIN(m.module_path), ''), "
+        "COALESCE(MIN(m.start_pos_row), 0), COALESCE(MIN(m.start_pos_col), 0), "
+        "COALESCE(MIN(m.end_pos_row), 0), COALESCE(MIN(m.end_pos_col), 0), "
+        "COALESCE(MIN(m.operator_name), ''), COALESCE(MIN(m.occurrence), 0), w.job_id"
+    ).fetchall()
+    return [str(r[0]) for pos, r in enumerate(rows) if pos % total != idx]
+
+
+def filter_session_stats(db_path: Path, *, diff_ranges: Mapping[str, Sequence[LineRange]] | None = None, repo_root: Path | None = None, shard: ShardSpec | None = None) -> tuple[int, int]:
+    """Delete unevaluated annotation/TYPE_CHECKING, non-diff, and non-shard mutants; return (removed, remaining)."""
+    if shard is not None and (shard[1] < 1 or not 0 <= shard[0] < shard[1]):
+        raise ValueError(f"Shard out of range (need 0 <= K < N, N >= 1): {shard[0]}/{shard[1]}")
     with closing(sqlite3.connect(db_path)) as con:
         con.execute("PRAGMA foreign_keys = ON")
-        for jid, mp, sr, sc, er, ec in con.execute("SELECT job_id, module_path, start_pos_row, start_pos_col, end_pos_row, end_pos_col FROM mutation_specs").fetchall():
-            by_job.setdefault(jid, []).append((mp, ((sr, sc), (er, ec))))
-        drop_ids = [jid for jid, specs in by_job.items() if specs and not any(_should_keep_spec(mp, sp, spans_cache=spans_cache, diff_ranges=diff_ranges, ranges_cache=ranges_cache, repo_root=repo_root) for mp, sp in specs)]
-        if drop_ids:
-            params = [(jid,) for jid in drop_ids]
-            con.executemany("DELETE FROM work_results WHERE job_id = ?", params)
-            con.executemany("DELETE FROM mutation_specs WHERE job_id = ?", params)
-            con.executemany("DELETE FROM work_items WHERE job_id = ?", params)
+        drop_ids = _collect_filter_drops(con, diff_ranges=diff_ranges, repo_root=repo_root)
+        _delete_job_ids(con, drop_ids)
+        shard_drops = _shard_drop_ids(con, shard) if shard is not None else []
+        _delete_job_ids(con, shard_drops)
+        removed = len(drop_ids) + len(shard_drops)
+        if removed:
             con.commit()
         remaining = int(con.execute("SELECT COUNT(*) FROM work_items").fetchone()[0])
-    return len(drop_ids), remaining
+    return removed, remaining
 
 
-def filter_session_db(db_path: Path, *, diff_ranges: Mapping[str, Sequence[LineRange]] | None = None, repo_root: Path | None = None) -> int:
-    """Filter unevaluated and optional non-diff mutants from a Cosmic Ray DB and return the removed count."""
-    removed, _ = filter_session_stats(db_path, diff_ranges=diff_ranges, repo_root=repo_root)
+def filter_session_db(db_path: Path, *, diff_ranges: Mapping[str, Sequence[LineRange]] | None = None, repo_root: Path | None = None, shard: ShardSpec | None = None) -> int:
+    """Filter unevaluated, optional non-diff, and optional non-shard mutants from a Cosmic Ray DB and return the removed count."""
+    removed, _ = filter_session_stats(db_path, diff_ranges=diff_ranges, repo_root=repo_root, shard=shard)
     return removed
 
 
@@ -209,12 +256,13 @@ def _load_diff_text(diff_arg: str | None, diff_file: Path | None, repo_root: Pat
 
 
 def _parse_cli_args(argv: list[str] | None) -> argparse.Namespace | int:
-    parser = argparse.ArgumentParser(description="Filter unevaluated annotation/TYPE_CHECKING and non-diff mutants from a Cosmic Ray DB.")
+    parser = argparse.ArgumentParser(description="Filter unevaluated annotation/TYPE_CHECKING, non-diff, and non-shard mutants from a Cosmic Ray DB.")
     parser.add_argument("session", type=Path, help="Path to Cosmic Ray session SQLite database")
     diff_group = parser.add_mutually_exclusive_group()
     diff_group.add_argument("--diff", help="Path to unified diff file or git diff ref/range")
     diff_group.add_argument("--diff-file", type=Path, help="Path to unified diff file")
     parser.add_argument("--repo-root", type=Path, default=None, help="Repository root for resolving relative module paths")
+    parser.add_argument("--shard", default=None, help="0-based deterministic shard K/N (0 <= K < N, N >= 1)")
     try:
         return parser.parse_args(sys.argv[1:] if argv is None else argv)
     except SystemExit as exc:
@@ -223,12 +271,14 @@ def _parse_cli_args(argv: list[str] | None) -> argparse.Namespace | int:
         return exc.code if isinstance(exc.code, int) else 2
 
 
-def _format_summary(removed: int, remaining: int, *, has_diff: bool) -> str:
-    if not has_diff:
+def _format_summary(removed: int, remaining: int, *, has_diff: bool, shard: ShardSpec | None = None) -> str:
+    tag = f" [shard {shard[0]}/{shard[1]}]" if shard is not None else ""
+    if not has_diff and shard is None:
         return f"Filtered {removed} unevaluated annotation/TYPE_CHECKING mutants"
     if remaining == 0:
-        return f"Filtered {removed} mutants (0 remaining in diff; nothing to execute)"
-    return f"Filtered {removed} unevaluated/non-diff mutants ({remaining} remaining in diff)"
+        return f"Filtered {removed} mutants (0 remaining; nothing to execute){tag}"
+    scope = "unevaluated/non-diff" if has_diff else "unevaluated/non-shard"
+    return f"Filtered {removed} {scope} mutants ({remaining} remaining){tag}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -241,13 +291,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     repo_root = parsed.repo_root.resolve() if parsed.repo_root is not None else _detect_git_root(Path.cwd())
     try:
+        shard = parse_shard(parsed.shard) if parsed.shard is not None else None
         diff_text = _load_diff_text(parsed.diff, parsed.diff_file, repo_root)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     diff_ranges = parse_unified_diff(diff_text) if diff_text is not None else None
-    removed, remaining = filter_session_stats(session_path, diff_ranges=diff_ranges, repo_root=repo_root)
-    print(_format_summary(removed, remaining, has_diff=diff_ranges is not None))
+    removed, remaining = filter_session_stats(session_path, diff_ranges=diff_ranges, repo_root=repo_root, shard=shard)
+    print(_format_summary(removed, remaining, has_diff=diff_ranges is not None, shard=shard))
     return 0
 
 

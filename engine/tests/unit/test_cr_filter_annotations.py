@@ -263,3 +263,65 @@ def test_cr_filter_cli_git_ref_and_invalid_inputs(tmp_path: Path) -> None:
     assert _remaining_job_ids(db_file_flag) == {"line1"}
     assert cr_filter.main([str(db), "--diff-file", str(tmp_path / "missing.diff")]) == 2
     assert cr_filter.main([str(db), "--diff", "nonexistent_ref_12345", "--repo-root", str(repo)]) != 0
+
+
+def test_cr_shard_disjoint_partition_and_deterministic_ordering(tmp_path: Path) -> None:
+    """Verify --shard 0/N..(N-1)/N partitions remaining work_items disjointly and deterministically regardless of insertion order."""
+    # Arrange
+    cr_filter = _load_filter_module()
+    rows = [("j_b2", "b.py", 2, 0, 2, 4), ("j_a1_b", "a.py", 1, 0, 1, 4), ("j_a1_a", "a.py", 1, 0, 1, 4), ("j_a2", "a.py", 2, 0, 2, 4), ("j_b1", "b.py", 1, 0, 1, 4), ("j_c1", "c.py", 1, 0, 1, 4), ("j_c2", "c.py", 2, 0, 2, 4)]
+    all_ids = {r[0] for r in rows}
+
+    # Act: partition into N=3 shards from original order and reversed insertion order
+    shards_fwd: list[set[str]] = []
+    shards_rev: list[set[str]] = []
+    for k in range(3):
+        db_fwd = tmp_path / f"fwd_{k}.sqlite"
+        db_rev = tmp_path / f"rev_{k}.sqlite"
+        _seed_synthetic_db(db_fwd, rows)
+        _seed_synthetic_db(db_rev, list(reversed(rows)))
+        assert cr_filter.main([str(db_fwd), "--shard", f"{k}/3"]) == 0
+        assert cr_filter.main([str(db_rev), "--shard", f"{k}/3"]) == 0
+        shards_fwd.append(_remaining_job_ids(db_fwd))
+        shards_rev.append(_remaining_job_ids(db_rev))
+
+    db_single = tmp_path / "single.sqlite"
+    _seed_synthetic_db(db_single, rows)
+    assert cr_filter.main([str(db_single), "--shard", "0/1"]) == 0
+
+    # Assert: exact disjoint union, balanced sizes (3, 2, 2), and identical across insertion orders
+    assert shards_fwd == shards_rev
+    assert sorted(len(s) for s in shards_fwd) == [2, 2, 3]
+    assert set().union(*shards_fwd) == all_ids
+    assert sum(len(s) for s in shards_fwd) == len(all_ids)
+    assert _remaining_job_ids(db_single) == all_ids
+
+
+def test_cr_shard_combined_with_diff_and_invalid_inputs(tmp_path: Path, capsys: Any) -> None:
+    """Verify --shard runs after --diff filtering and invalid --shard specs return exit code 2 without modifying DB."""
+    # Arrange
+    cr_filter = _load_filter_module()
+    target = tmp_path / "m.py"
+    target.write_text("from __future__ import annotations\nx: int = 1 + 2\ny = 3 + 4\nz = 5 + 6\nw = 7 + 8\n", encoding="utf-8")
+    rows = [("ann", str(target), 2, 3, 2, 6), ("d1", str(target), 2, 9, 2, 14), ("d2", str(target), 3, 4, 3, 9), ("d3", str(target), 4, 4, 4, 9), ("out_of_diff", str(target), 5, 4, 5, 9)]
+    patch = tmp_path / "m.diff"
+    patch.write_text("--- a/m.py\n+++ b/m.py\n@@ -2,3 +2,3 @@\n-a\n+b\n", encoding="utf-8")
+
+    # Act: shard the 3 post-annotation/post-diff mutants across 2 shards
+    kept: list[set[str]] = []
+    for k in range(2):
+        db = tmp_path / f"diff_shard_{k}.sqlite"
+        _seed_synthetic_db(db, rows)
+        assert cr_filter.main([str(db), "--diff-file", str(patch), "--repo-root", str(tmp_path), "--shard", f"{k}/2"]) == 0
+        kept.append(_remaining_job_ids(db))
+
+    # Assert: exact 2+1 split over {d1, d2, d3}; annotation and out_of_diff excluded first
+    assert kept == [{"d1", "d3"}, {"d2"}]
+    assert "[shard 1/2]" in capsys.readouterr().out
+
+    # Invalid --shard values all return exit code 2 and leave DB intact
+    db_bad = tmp_path / "bad.sqlite"
+    _seed_synthetic_db(db_bad, rows)
+    for bad_spec in ("3/3", "-1/2", "0/0", "1/0", "abc", "1/2/3", "", "0/2 ", "\u00b2/3"):
+        assert cr_filter.main([str(db_bad), "--shard", bad_spec]) == 2
+    assert _remaining_job_ids(db_bad) == {r[0] for r in rows}

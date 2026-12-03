@@ -114,17 +114,31 @@ verify-py +paths:
 verify-ui +paths:
     $items = @('{{paths}}'.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { ($_ -replace '^[.][/\\]', '') -replace '^apps[/\\]desktop[/\\]', '' -replace '\\', '/' }); pnpm --dir apps/desktop typecheck; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; pnpm --dir apps/desktop exec eslint @items --max-warnings=0 --no-warn-ignored; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; pnpm --dir apps/desktop exec vitest related --run --passWithNoTests @items; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $test="" $workers="4" $diff="":
-    $rawMods = $env:modules; $rawTest = $env:test; $rawDiff = $env:diff; $wCount = 0; \
+mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $test="" $workers="4" $diff="" $shard="":
+    $rawMods = $env:modules; $rawTest = $env:test; $rawDiff = $env:diff; $rawShard = $env:shard; $wCount = 0; \
     if ([string]::IsNullOrWhiteSpace($rawMods)) { Write-Error "No modules provided"; exit 1 }; \
     if (-not [int]::TryParse($env:workers, [ref]$wCount) -or $wCount -lt 1 -or $wCount -gt 16) { Write-Error "Invalid workers count (must be 1..16): $($env:workers)"; exit 1 }; \
+    if (-not [string]::IsNullOrWhiteSpace($rawShard)) { \
+        if ($rawShard -cnotmatch '^[0-9]+/[0-9]+$') { Write-Error "Invalid shard spec (expected K/N): $rawShard"; exit 1 }; \
+        $sp = $rawShard.Split('/'); if ([int]$sp[1] -lt 1 -or [int]$sp[0] -ge [int]$sp[1]) { Write-Error "Shard out of range (need 0 <= K < N, N >= 1): $rawShard"; exit 1 } \
+    }; \
     $modMap = @{ \
         "comparisons" = "tests/unit/test_matching_rules.py"; \
         "blocking" = "tests/unit/test_blocking_rules.py tests/unit/test_blocking_skew_and_cache.py"; \
         "normalize" = "tests/unit/test_normalize.py"; \
         "cluster" = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_correlation.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_incremental.py tests/unit/test_cluster_runner.py tests/unit/test_cluster_hairball_types.py"; \
+        "cluster/correlation" = "tests/unit/test_cluster_correlation.py"; \
+        "cluster/incremental" = "tests/unit/test_cluster_incremental.py tests/unit/test_cluster_active_nodes.py"; \
+        "cluster/runner" = "tests/unit/test_cluster_runner.py tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_hairball_types.py tests/unit/test_cluster_correlation.py"; \
         "review" = "tests/unit/test_review_queue.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py tests/unit/test_review_slt.py"; \
         "splink_layer" = "tests/unit/test_splink_settings.py tests/unit/test_splink_training.py tests/unit/test_splink_slt.py tests/unit/test_splink_predict_tf.py"; \
+        "splink_layer/cluster" = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_hairball_types.py tests/unit/test_splink_and_hygiene.py"; \
+        "splink_layer/predict" = "tests/unit/test_splink_predict_tf.py tests/unit/test_predict_blocking.py tests/unit/test_predict_scoring.py tests/unit/test_splink_and_hygiene.py"; \
+        "splink_layer/settings" = "tests/unit/test_splink_settings.py tests/unit/test_matching_rules.py tests/unit/test_blocking_rules.py tests/unit/test_splink_and_hygiene.py"; \
+        "splink_layer/slt_scoring" = "tests/unit/test_splink_slt.py tests/unit/test_review_slt.py"; \
+        "splink_layer/tf" = "tests/unit/test_splink_predict_tf.py"; \
+        "splink_layer/training" = "tests/unit/test_splink_training.py tests/unit/test_training.py tests/unit/test_training_retrain.py"; \
+        "splink_layer/_compat" = "tests/unit/test_splink_and_hygiene.py tests/unit/test_splink_settings.py tests/unit/test_splink_slt.py tests/unit/test_splink_training.py tests/unit/test_cluster_metrics.py"; \
         "training" = "tests/unit/test_training.py tests/unit/test_training_retrain.py"; \
         "predict" = "tests/unit/test_predict_blocking.py tests/unit/test_predict_scoring.py tests/unit/test_predict_runner.py"; \
         "export" = "tests/unit/test_ingest_and_export.py"; \
@@ -132,7 +146,36 @@ mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $te
         "profile" = "tests/unit/test_profile.py"; \
         "governor" = "tests/unit/test_core_runtime.py"; \
         "sqlutil" = "tests/unit/test_sqlutil.py"; \
-        "storage" = "tests/unit/test_storage.py tests/unit/test_storage_hydration.py" \
+        "storage" = "tests/unit/test_storage.py tests/unit/test_storage_hydration.py"; \
+        "storage/database" = "tests/unit/test_storage.py tests/unit/test_api_deps_and_unicode.py"; \
+        "storage/models" = "tests/unit/test_storage.py tests/unit/test_storage_hydration.py"; \
+        "storage/store" = "tests/unit/test_storage.py tests/unit/test_storage_hydration.py"; \
+        "jobs" = "tests/unit/test_jobs.py tests/unit/test_jobs_lifecycle.py tests/unit/test_jobs_recovery.py tests/unit/test_observability.py"; \
+        "jobs/context" = "tests/unit/test_jobs.py tests/unit/test_jobs_lifecycle.py tests/unit/test_jobs_recovery.py"; \
+        "jobs/events" = "tests/unit/test_jobs.py tests/unit/test_jobs_lifecycle.py tests/unit/test_observability.py"; \
+        "jobs/manager" = "tests/unit/test_jobs.py tests/unit/test_jobs_lifecycle.py tests/unit/test_jobs_recovery.py tests/unit/test_observability.py"; \
+        "libraries" = "tests/unit/test_libraries.py tests/unit/api/test_normalize_and_libraries.py"; \
+        "api/deps" = "tests/unit/test_api_deps_and_unicode.py tests/unit/test_core_runtime.py tests/unit/test_guards_and_schemas.py tests/unit/api/test_projects.py"; \
+        "app" = "tests/unit/test_core_runtime.py tests/unit/test_guards_and_schemas.py tests/unit/test_api_deps_and_unicode.py tests/unit/test_splink_and_hygiene.py"; \
+        "cache" = "tests/unit/test_observability.py"; \
+        "errors" = "tests/unit/test_guards_and_schemas.py tests/unit/test_splink_and_hygiene.py"; \
+        "logging" = "tests/unit/test_core_runtime.py tests/unit/test_observability.py"; \
+        "presets" = "tests/unit/test_ingest_and_export.py tests/unit/test_matching_rules.py tests/unit/api/test_projects.py"; \
+        "api/responses" = "tests/unit/test_guards_and_schemas.py tests/unit/test_splink_and_hygiene.py"; \
+        "api/routers/blocking" = "tests/unit/api/test_blocking_and_comparisons.py"; \
+        "api/routers/charts" = "tests/unit/api/test_charts.py"; \
+        "api/routers/comparisons" = "tests/unit/api/test_blocking_and_comparisons.py"; \
+        "api/routers/dashboard" = "tests/unit/api/test_dashboard.py tests/unit/test_dashboard_metrics.py tests/unit/test_review_holdout.py"; \
+        "api/routers/ingest" = "tests/unit/api/test_ingest.py"; \
+        "api/routers/libraries" = "tests/unit/api/test_normalize_and_libraries.py"; \
+        "api/routers/normalize" = "tests/unit/api/test_normalize_and_libraries.py"; \
+        "api/routers/outputs" = "tests/unit/api/test_outputs.py"; \
+        "api/routers/predict" = "tests/unit/api/test_predict.py"; \
+        "api/routers/profile" = "tests/unit/api/test_profile.py"; \
+        "api/routers/projects" = "tests/unit/api/test_projects.py"; \
+        "api/routers/review" = "tests/unit/api/test_review.py tests/unit/api/test_review_labels.py tests/unit/test_review_labels.py"; \
+        "api/routers/system" = "tests/unit/api/test_system.py tests/unit/test_observability.py"; \
+        "api/routers/training" = "tests/unit/api/test_training.py" \
     }; \
     $repoRoot = (Get-Location).Path; $tmpDiff = $null; $diffFileArg = $null; \
     $prevHyp = $env:HYPOTHESIS_PROFILE; $hadHyp = Test-Path Env:HYPOTHESIS_PROFILE; \
@@ -168,7 +211,10 @@ mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $te
                 $localLines = @("[cosmic-ray]", "module-path = `"$modPath`"", "timeout = 120.0", "excluded-modules = []", "test-command = `".venv/Scripts/python.exe -m pytest $testArg -x -q --tb=no -p no:cov`"", "", "[cosmic-ray.distributor]", 'name = "local"'); \
                 [System.IO.File]::WriteAllLines($cfg, $localLines, [System.Text.UTF8Encoding]::new($false)); \
                 uv run --frozen --directory engine cosmic-ray init $cfg $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
-                if ($diffFileArg) { uv run --frozen --directory engine python ../tools/cr_filter_annotations.py $db --diff-file $diffFileArg --repo-root $repoRoot } else { uv run --frozen --directory engine python ../tools/cr_filter_annotations.py $db }; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+                $filterArgs = @("../tools/cr_filter_annotations.py", $db); \
+                if ($diffFileArg) { $filterArgs += @("--diff-file", $diffFileArg, "--repo-root", $repoRoot) }; \
+                if (-not [string]::IsNullOrWhiteSpace($rawShard)) { $filterArgs += @("--shard", $rawShard) }; \
+                uv run --frozen --directory engine python @filterArgs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
                 $remRaw = uv run --frozen --directory engine python -c "import sqlite3, sys; con = sqlite3.connect(sys.argv[1]); print(con.execute('SELECT COUNT(*) FROM work_items').fetchone()[0]); con.close()" $db; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
                 if ([int]"$remRaw".Trim() -eq 0) { \
                     Write-Output "No mutants remaining for $modPath after filtering; skipping exec and cr-rate." \
@@ -218,7 +264,7 @@ mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $te
     }
 
 mutate-ui $files="":
-    if ([string]::IsNullOrWhiteSpace($env:files)) { pnpm --dir apps/desktop exec stryker run } else { $mutateList = (@($env:files -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { ($_ -replace '^[.][/\\]', '') -replace '^apps[/\\]desktop[/\\]', '' -replace '\\', '/' })) -join ','; pnpm --dir apps/desktop exec stryker run --mutate $mutateList }
+    if ([string]::IsNullOrWhiteSpace($env:files)) { pnpm --dir apps/desktop exec stryker run } else { $items = @($env:files -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { ($_ -replace '^[.][/\\]', '') -replace '^apps[/\\]desktop[/\\]', '' -replace '\\', '/' }); if ($items -notcontains '!src/**/*.test.{ts,tsx}') { $items += '!src/**/*.test.{ts,tsx}' }; $mutateList = $items -join ','; pnpm --dir apps/desktop exec stryker run --mutate "$mutateList" }
 
 mutate-rust $diff="" $jobs="4" $extra="":
     $rawDiff = $env:diff; $rawExtra = $env:extra; $wJobs = 0; \
