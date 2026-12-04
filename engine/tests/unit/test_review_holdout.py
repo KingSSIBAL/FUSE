@@ -1104,7 +1104,8 @@ def test_recall_band0_clopper_pearson_with_fp_and_all_fp_strata() -> None:
     assert r_ci is not None
     e_zero = (5000.0 - 100.0) * (-math.expm1(math.log(0.05) / 100.0))
     exp_lo = round(320.0 / (320.0 + e_zero), 4)
-    assert r_ci[0] == pytest.approx(exp_lo, abs=1e-4)
+    assert r_ci[0] == pytest.approx(0.6867, abs=1e-4)
+    assert r_ci[0] <= exp_lo
     assert r_ci[1] == pytest.approx(1.0, abs=1e-4)
 
     # [100, 0, 100, 0]: 0 TNs, all 100 sampled pairs are FP -> no TN pool for hidden FNs, must NOT trigger CP

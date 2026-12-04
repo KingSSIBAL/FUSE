@@ -1326,8 +1326,8 @@ def test_dashboard_ht_ci95_and_recall_precision_exact_boundaries() -> None:
         {"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0},
         {"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0},
     ]
-    assert compute_ht_f1_ci95_bounds(wald_rows, [20.0], 0.0) == (0.6198, (0.0, 1.0, 0.6198))
-    assert compute_ht_precision_recall_ci95(wald_rows, [20.0], 0.0) == ((0.0, 1.0, 0.7157), (0.0, 1.0, 0.7157))
+    assert compute_ht_f1_ci95_bounds(wald_rows, [20.0], 0.0) == (0.4996, (0.0004, 0.9996, 0.4996))
+    assert compute_ht_precision_recall_ci95(wald_rows, [20.0], 0.0) == ((0.0004, 0.9996, 0.4996), (0.0004, 0.9996, 0.4996))
 
     tight_rows = (
         [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}] * 6
@@ -1335,25 +1335,25 @@ def test_dashboard_ht_ci95_and_recall_precision_exact_boundaries() -> None:
         + [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0}] * 2
         + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}] * 6
     )
-    assert compute_ht_f1_ci95_bounds(tight_rows, [40.0], 0.0) == (0.1898, (0.5602, 0.9398, 0.1898))
-    assert compute_ht_precision_recall_ci95(tight_rows, [40.0], 0.0) == ((0.51, 0.99, 0.24), (0.51, 0.99, 0.24))
+    assert compute_ht_f1_ci95_bounds(tight_rows, [40.0], 0.0) == (0.2444, (0.449, 0.9378, 0.2444))
+    assert compute_ht_precision_recall_ci95(tight_rows, [40.0], 0.0) == ((0.4048, 0.9527, 0.274), (0.4048, 0.9527, 0.274))
 
     # e_zero > 0 when Wald hw is None (err_hat == 0) with incomplete zero-hit stratum
     no_err_rows = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}] * 2 + [{"band_id": 1, "clerical_match_score": 1.0, "match_weight": 2.0}] * 2
-    assert compute_ht_f1_ci95_bounds(no_err_rows, [10.0, 4.0], 0.0) == (None, (0.5629, 1.0, 0.2186))
-    assert compute_ht_precision_recall_ci95(no_err_rows, [10.0, 4.0], 0.0)[1] == (0.3917, 1.0, 0.3042)
+    assert compute_ht_f1_ci95_bounds(no_err_rows, [10.0, 4.0], 0.0) == (None, (0.5333, 1.0, 0.2334))
+    assert compute_ht_precision_recall_ci95(no_err_rows, [10.0, 4.0], 0.0)[1] == (0.3636, 1.0, 0.3182)
 
     # e_zero > 0 with var==0 (wald_hw=None) and complete error band -> has_inc_err=False -> hi=round(f1_hat, 4) < 1.0
     no_inc_err_rows = no_err_rows + [{"band_id": 2, "clerical_match_score": 0.0, "match_weight": 2.0}] * 2
-    assert compute_ht_f1_ci95_bounds(no_inc_err_rows, [10.0, 2.0, 2.0], 0.0) == (None, (0.3276, 0.6667, 0.1695))
+    assert compute_ht_f1_ci95_bounds(no_inc_err_rows, [10.0, 2.0, 2.0], 0.0) == (None, (0.3077, 0.6667, 0.1795))
 
     # e_zero > 0 when Wald dominates CP ((f1_hat - cp_lower) <= wald_hw)
     dom_rows = [*tight_rows, {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}, {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}]
-    assert compute_ht_f1_ci95_bounds(dom_rows, [40.0, 2.5], 0.0) == (0.1898, (0.5602, 0.9398, 0.1898))
+    assert compute_ht_f1_ci95_bounds(dom_rows, [40.0, 2.5], 0.0) == (0.2298, (0.4701, 0.9298, 0.2298))
 
     # e_zero > 0 when CP dominates Wald (large zero-hit band 1, small Wald variance in band 0)
-    assert compute_ht_f1_ci95_bounds(dom_rows, [40.0, 100.0], 0.0) == (None, (0.2584, 0.9398, 0.3407))
-    assert compute_ht_precision_recall_ci95(dom_rows, [40.0, 100.0], 0.0)[1] == (0.1561, 0.99, 0.4169)
+    assert compute_ht_f1_ci95_bounds(dom_rows, [40.0, 100.0], 0.0) == (None, (0.2564, 0.9298, 0.3367))
+    assert compute_ht_precision_recall_ci95(dom_rows, [40.0, 100.0], 0.0)[1] == (0.1546, 0.9521, 0.3987)
 
 
 def test_dashboard_ht_manski_strata_and_edge_cases() -> None:
@@ -1388,8 +1388,8 @@ def test_dashboard_ht_ci95_recall_wald_zero_var_and_manski_strata_guards() -> No
     )
     dom_rows = [*tight_rows, {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}, {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}]
     p_ci, r_ci = compute_ht_precision_recall_ci95(dom_rows, [40.0, 2.5], 0.0)
-    assert p_ci == (0.51, 0.99, 0.24)
-    assert r_ci == (0.51, 0.99, 0.24)
+    assert p_ci == (0.4068, 0.9521, 0.2726)
+    assert r_ci == (0.4068, 0.9521, 0.2726)
 
     # Clamped (0.0, 1.0) on Wald-dominates-CP (L1031) and CP-dominates-Wald (L1034), plus 4-decimal interior hi (0.9943)
     wald_c = [
@@ -1400,9 +1400,9 @@ def test_dashboard_ht_ci95_recall_wald_zero_var_and_manski_strata_guards() -> No
         {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0},
         {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0},
     ]
-    assert compute_ht_precision_recall_ci95(wald_c, [20.0, 2.5], 0.0)[1] == (0.0, 1.0, 0.7157)
+    assert compute_ht_precision_recall_ci95(wald_c, [20.0, 2.5], 0.0)[1] == (0.0004, 0.9996, 0.4996)
     r3_hi1 = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}] * 3 + [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0}] + [{"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}] * 2
-    assert compute_ht_precision_recall_ci95(r3_hi1, [20.0, 200.0], 0.0)[1] == (0.0863, 1.0, 0.4568)
+    assert compute_ht_precision_recall_ci95(r3_hi1, [20.0, 200.0], 0.0)[1] == (0.0516, 0.9999, 0.4742)
     r5_4d = (
         [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}] * 5
         + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0}] * 2
@@ -1410,7 +1410,7 @@ def test_dashboard_ht_ci95_recall_wald_zero_var_and_manski_strata_guards() -> No
         + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}] * 5
         + [{"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}] * 2
     )
-    assert compute_ht_precision_recall_ci95(r5_4d, [40.0, 100.0], 0.0)[1] == (0.1487, 0.9943, 0.4228)
+    assert compute_ht_precision_recall_ci95(r5_4d, [40.0, 100.0], 0.0)[1] == (0.1473, 0.9523, 0.4025)
 
     # Complete single-row census (denom == 1.0) -> point estimate (1.0, 1.0, 0.0)
     assert compute_ht_precision_recall_ci95([{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}], [1.0], 0.0) == ((1.0, 1.0, 0.0), (1.0, 1.0, 0.0))
@@ -1671,7 +1671,7 @@ async def test_dashboard_linker_missing_unsure_per_band_stale_report_and_ci_roun
         s.add_all([Label(label_set_id="ls_c4", round_id="rr_c4", uid_l=a, src_l="c4", uid_r=b, src_r="c4", clerical_match_score=sc, reviewer="u", queue_source="holdout") for a, b, _, sc, _ in pairs_4])
         s.commit()
     r4 = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_c4"})).json()
-    assert r4["recall_ci_95"] == {"lower": 0.1561, "upper": 0.99, "half_width": 0.4169}
+    assert r4["recall_ci_95"] == {"lower": 0.1546, "upper": 0.9521, "half_width": 0.3987}
 
 
 @pytest.mark.asyncio
@@ -1805,7 +1805,7 @@ async def test_dashboard_stale_error_report_curves_and_f1_ci95_kpis(client: Asyn
     rep_ho = (await client.get("/api/v1/dashboard/report", params={"evaluation_mode": "holdout"})).json()
     assert (rep_ho["total_errors"], rep_ho["holdout_metrics"]["holdout_stale"]) == (2, True)
     assert len((await client.get("/api/v1/dashboard/curves", params={"evaluation_mode": "holdout"})).json()["precision_recall"]) >= 1
-    assert (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout"})).json()["f1_ci95"] == pytest.approx(0.6198, abs=1e-4)
+    assert (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout"})).json()["f1_ci95"] == pytest.approx(0.4996, abs=1e-4)
 
 
 @pytest.mark.asyncio
@@ -1878,3 +1878,24 @@ async def test_dashboard_unstratified_linker_missing_unsure_and_unsure_only_meta
 
     r_nb = await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_u2_noband"})
     assert r_nb.status_code == 422
+
+
+def test_dashboard_kg_ws_high_precision_and_dominant_stratum_zero_error_protection() -> None:
+    """Verify kg_ws produces strictly interior asymmetric CIs at Prec~0.98 and protects against dominant-stratum zero-error dips."""
+    # High-precision regime (98 TP, 2 FP out of N=1000): Korn-Graubard is asymmetric & stays strictly in (0, 1)
+    hi_prec = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 3.0}] * 98 + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 3.0}] * 2
+    p_ci, _ = compute_ht_precision_recall_ci95(hi_prec, [1000.0], 0.0)
+    assert p_ci is not None
+    lo, hi, hw = p_ci
+    assert 0.92 < lo < 0.98 < hi < 1.0
+    assert (0.98 - lo) > (hi - 0.98)  # Left tail strictly wider than right tail near 1.0
+    assert hw == pytest.approx((hi - lo) / 2.0, abs=1e-4)
+
+    # Dominant Stratum 0 (N=5000, n=50) has 0 errors while tiny Stratum 1 (N=500, n=50) has 1 FP:
+    # Wendell-Schmee hypergeometric floor pulls lower bound down below naive KG-only bound
+    dom_zero = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -4.0}] * 50 + [{"band_id": 1, "clerical_match_score": 1.0, "match_weight": 4.0}] * 49 + [{"band_id": 1, "clerical_match_score": 0.0, "match_weight": 4.0}]
+    hw_f1, f1_bounds = compute_ht_f1_ci95_bounds(dom_zero, [5000.0, 500.0], 0.0)
+    assert hw_f1 is None  # One-sided Wendell-Schmee lower bound dominates
+    assert f1_bounds is not None
+    assert 0.50 < f1_bounds[0] < 0.85
+    assert f1_bounds[1] <= 1.0

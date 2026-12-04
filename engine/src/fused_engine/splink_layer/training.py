@@ -791,16 +791,40 @@ def _clean_metric_float(v: float) -> float:
     return round(0.0 if math.isnan(v) or math.isinf(v) else v, 6)
 
 
+def _dg_segment_area(tp_a: float, fp_a: float, tp_b: float, fp_b: float, p_tot: float) -> float:
+    """Davis-Goadrich (2006) / Boyd et al. (2013) analytical nonlinear PR-AUC segment integral."""
+    dtp = tp_b - tp_a
+    if dtp <= 0.0 or p_tot < 0.0:
+        return 0.0
+    dfp = max(0.0, fp_b - fp_a)
+    c = tp_a + fp_a
+    if c <= 0.0:
+        denom_b = tp_b + fp_b
+        return (dtp / p_tot) * (tp_b / denom_b) if denom_b > 0.0 else 0.0
+    slope1 = 1.0 + (dfp / dtp)
+    integral = (dtp / slope1) + ((tp_a * slope1 - c) / (slope1 * slope1)) * math.log1p((slope1 * dtp) / c)
+    return integral / p_tot
+
+
 def compute_pr_auc(val: Sequence[_Rec]) -> float:
-    pr_prev = 0.0
-    raw_auc = 0.0
-    for r in sorted(val, key=lambda x: (float(x["truth_threshold"]), -float(x.get("recall") or 0.0)), reverse=True):
+    """Compute tie-accurate PR-AUC via Davis-Goadrich nonlinear interpolation (step fallback if counts absent)."""
+    pr_prev, tp_prev, fp_prev, raw_auc = 0.0, 0.0, 0.0, 0.0
+    ordered = sorted(val, key=lambda x: (float(x["truth_threshold"]), -float(x.get("recall") or 0.0)), reverse=True)
+    for r in ordered:
         rv = float(r.get("recall") or 0.0)
-        dm = float(r.get("tp") or 0.0) + float(r.get("fp") or 0.0)
+        tp_b = float(r.get("tp") or 0.0)
+        fp_b = float(r.get("fp") or 0.0)
+        dm = tp_b + fp_b
         pv = float(r.get("precision") or 0.0) if dm > 0.0 else 1.0
-        if not math.isnan(rv) and not math.isnan(pv) and rv > pr_prev:
-            raw_auc += (rv - pr_prev) * pv
-            pr_prev = rv
+        if math.isnan(rv) or math.isnan(pv) or rv <= pr_prev:
+            continue
+        p_tot = float(r.get("p") or 0.0) or (tp_b / rv if rv > 0.0 else 0.0)
+        if tp_b > tp_prev and fp_b >= fp_prev and p_tot > 0.0:
+            raw_auc += _dg_segment_area(tp_prev, fp_prev, tp_b, fp_b, p_tot)
+            tp_prev, fp_prev = tp_b, fp_b
+        else:
+            raw_auc += (rv ^ pr_prev) * pv
+        pr_prev = rv
     return round(max(0.0, min(1.0, raw_auc)), 6)
 
 
@@ -1009,7 +1033,7 @@ def _pairwise_truth_ctes_sql(con: _Con, scored_table: str, truth_table: str, uid
         if mode == "link_and_dedupe":
             tl, pc, sn_cond = max(1, (nt * (nt - 1)) // 2), "l.truth_cid = r.truth_cid AND (l.src < r.src OR (l.src = r.src AND l.uid < r.uid))", "TRUE"
         elif mode == "dedupe_only":
-            tl, pc, sn_cond = max(1, sum((c * (c - 1)) // 2 for c in cnts)), "l.truth_cid = r.truth_cid AND l.src = r.src AND l.uid < r.uid", f"{nsl} = {nsr}"
+            tl, pc, sn_cond = max(1, sum((c - (c - 1)) // 2 for c in cnts)), "l.truth_cid = r.truth_cid AND l.src = r.src AND l.uid < r.uid", f"{nsl} = {nsr}"
         else:
             tl, pc, sn_cond = max(1, sum(cnts[i] * cnts[j] for i in range(len(cnts)) for j in range(i + 1, len(cnts)))), "l.truth_cid = r.truth_cid AND l.src < r.src", f"{nsl} != {nsr}"
         tu = _tuid_expr(ue, "source_dataset")

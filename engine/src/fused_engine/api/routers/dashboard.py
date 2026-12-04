@@ -952,33 +952,129 @@ def ht_linearized_recall_variance(pops: Mapping[int, float], counts: Mapping[int
     return _ht_two_group_variance(pops, {b: (c[0], c[1], c[3]) for b, c in counts.items()}, fn_hat / denom_sq, -tp_hat / denom_sq)
 
 
+_Z_975 = 1.959963984540054
+
+
+def _betacf(x: float, a: float, b: float) -> float:
+    """Lentz continued fraction for regularized incomplete beta I_x(a, b)."""
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - (qab * x / qap)
+    d = 1e-30 if abs(d) < 1e-30 else d
+    d = 1.0 / d
+    h = d
+    for m in range(1, 200):
+        m2 = 2 * m
+        aa = (m * (b - m) * x) / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        c = 1.0 + aa / (1e-30 if abs(c) < 1e-30 else c)
+        d = 1.0 / (1e-30 if abs(d) < 1e-30 else d)
+        h *= d * c
+        aa = -((a + m) * (qab + m) * x) / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        c = 1.0 + aa / (1e-30 if abs(c) < 1e-30 else c)
+        d = 1.0 / (1e-30 if abs(d) < 1e-30 else d)
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 3e-12:
+            break
+    return h
+
+
+def _betainc(x: float, a: float, b: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x))
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(x, a, b) / a
+    return 1.0 - bt * _betacf(1.0 - x, b, a) / b
+
+
+def _beta_ppf(q: float, a: float, b: float) -> float:
+    if q <= 0.0:
+        return 0.0
+    if q >= 1.0:
+        return 1.0
+    lo, hi = 0.0, 1.0
+    for _ in range(52):
+        mid = 0.5 * (lo + hi)
+        if _betainc(mid, a, b) < q:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _student_t_975(df: int) -> float:
+    if df <= 0:
+        return _Z_975
+    x = _beta_ppf(0.05, 0.5 * df, 0.5)
+    return _Z_975 if x <= 0.0 else math.sqrt(df * ((1.0 / x) - 1.0))
+
+
+def _korn_graubard_ci95(est: float, var_val: float, n_tot: int, n_strata: int) -> tuple[float, float] | None:
+    """Kish-FPC Korn-Graubard (1998) exact Beta CI for stratified survey proportions/ratios."""
+    if var_val <= 0.0 or n_tot <= 0:
+        return None
+    p = max(0.0, min(1.0, est))
+    if p <= 0.0 or p >= 1.0:
+        return None
+    n_eff = min(float(n_tot), (p * (1.0 - p)) / var_val)
+    df = max(1, n_tot - n_strata)
+    t_crit = _student_t_975(df)
+    n_adj = max(1.0, n_eff * ((_Z_975 / t_crit) ** 2))
+    x_eff = p * n_adj
+    lo = _beta_ppf(0.025, x_eff, n_adj - x_eff + 1.0)
+    hi = _beta_ppf(0.975, x_eff + 1.0, n_adj - x_eff)
+    return max(0.0, min(1.0, lo)), max(0.0, min(1.0, hi))
+
+
+def _wendell_schmee_zero_hit_upper_95(n_pop: float, n_h: int) -> float:
+    """Exact Wendell-Schmee (1996) finite-population hypergeometric 95% upper bound on unseen errors."""
+    if n_h <= 0 or n_pop <= n_h:
+        return 0.0
+    n_int = round(n_pop)
+    if abs(n_pop - n_int) > 1e-6 or n_int <= n_h:
+        return (n_pop - n_h) * (-math.expm1(math.log(0.05) / n_h))
+    log_alpha = math.log(0.05)
+    log_denom = math.lgamma(n_int + 1) - math.lgamma(n_int - n_h + 1)
+    lo, hi = 0, n_int - n_h
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        log_p0 = (math.lgamma(n_int - mid + 1) - math.lgamma(n_int - mid - n_h + 1)) - log_denom
+        if log_p0 >= log_alpha:
+            lo = mid
+        else:
+            hi = mid - 1
+    return float(lo)
+
+
 def _ht_zero_hit_fn_upper_95(pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> float:
     total = 0.0
     for b, (n_h, a_h, m_h) in counts.items():
         n_pop = pops.get(b, 0.0)
         if n_pop > n_h and a_h == 0 and m_h == 0 and n_h > 0:
-            total += (n_pop - n_h) * (-math.expm1(math.log(0.05) / n_h))
+            total += _wendell_schmee_zero_hit_upper_95(n_pop, n_h)
     return total
 
 
-def _combine_wald_and_cp_bounds(f1_hat: float, tp_hat: float, denom: float, wald_hw: float | None, e_zero: float, pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> tuple[float | None, tuple[float, float, float] | None]:
+def _combine_kg_and_ws_bounds(est: float, tp_hat: float, denom: float, kg_bounds: tuple[float, float] | None, e_zero: float, has_inc_err: bool, *, is_f1: bool) -> tuple[float | None, tuple[float, float, float] | None]:
     if e_zero <= 0.0:
-        if wald_hw is None:
+        if kg_bounds is None:
             return None, None
-        hw = round(wald_hw, 4)
-        return hw, (round(max(0.0, f1_hat - wald_hw), 4), round(min(1.0, f1_hat + wald_hw), 4), hw)
+        lo, hi = round(kg_bounds[0], 4), round(kg_bounds[1], 4)
+        hw = round(max(0.0, hi - lo) / 2.0, 4)
+        return hw, (lo, hi, hw)
     if tp_hat <= 0.0:
         return None, None
-    cp_lower = (2.0 * tp_hat) / (denom + e_zero)
-    if wald_hw is not None and (f1_hat - cp_lower) <= wald_hw:
-        hw = round(wald_hw, 4)
-        return hw, (round(max(0.0, f1_hat - wald_hw), 4), round(min(1.0, f1_hat + wald_hw), 4), hw)
-    lo = round(max(0.0, cp_lower), 4)
-    if wald_hw is not None:
-        hi = round(min(1.0, f1_hat + wald_hw), 4)
-    else:
-        has_inc_err = any(pops.get(b, 0.0) > n_h and m_h > 0 for b, (n_h, _, m_h) in counts.items())
-        hi = 1.0 if has_inc_err else round(min(1.0, f1_hat), 4)
+    ws_lo = ((2.0 * tp_hat) / (denom + e_zero)) if is_f1 else (tp_hat / (denom + e_zero))
+    if kg_bounds is not None and ws_lo >= kg_bounds[0]:
+        lo, hi = round(kg_bounds[0], 4), round(kg_bounds[1], 4)
+        hw = round(max(0.0, hi - lo) / 2.0, 4)
+        return hw, (lo, hi, hw)
+    lo = round(max(0.0, ws_lo), 4)
+    hi = round(min(1.0, kg_bounds[1]), 4) if kg_bounds is not None else (1.0 if has_inc_err else round(min(1.0, est), 4))
     return None, (lo, hi, round(max(0.0, hi - lo) / 2.0, 4))
 
 
@@ -993,48 +1089,30 @@ def compute_ht_f1_ci95_bounds(scored_rows: Sequence[Mapping[str, Any]], band_pop
         return (None, None) if incomplete else (0.0, (0.0, 0.0, 0.0))
     f1_hat = (2.0 * tp_hat) / denom
     if not incomplete:
-        wald_hw: float | None = 0.0
-    elif tp_hat <= 0.0 or err_hat <= 0.0:
-        wald_hw = None
-    else:
-        var_f1 = ht_linearized_f1_variance(pops, counts, tp_hat, err_hat, denom)
-        wald_hw = None if var_f1 <= 0.0 else min(1.0, 1.959964 * math.sqrt(var_f1))
+        v = round(max(0.0, min(1.0, f1_hat)), 4)
+        return 0.0, (v, v, 0.0)
+    n_tot = sum(c[0] for c in counts.values())
+    var_f1 = ht_linearized_f1_variance(pops, counts, tp_hat, err_hat, denom) if (tp_hat > 0.0 and err_hat > 0.0) else 0.0
+    kg_bounds = _korn_graubard_ci95(f1_hat, var_f1, n_tot, len(counts))
     e_zero = _ht_zero_hit_fn_upper_95(pops, counts)
-    return _combine_wald_and_cp_bounds(f1_hat, tp_hat, denom, wald_hw, e_zero, pops, counts)
+    has_inc_err = any(pops.get(b, 0.0) > n_h and m_h > 0 for b, (n_h, _, m_h) in counts.items())
+    return _combine_kg_and_ws_bounds(f1_hat, tp_hat, denom, kg_bounds, e_zero, has_inc_err, is_f1=True)
 
 
 def compute_ht_f1_ci95(scored_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float) -> float | None:
     return compute_ht_f1_ci95_bounds(scored_rows, band_populations, threshold_w)[0]
 
 
-def _ratio_wald_ci95(est: float, denom: float, incomplete: bool, var_val: float) -> tuple[float, float, float] | None:
+def _ratio_kg_ci95(est: float, denom: float, incomplete: bool, var_val: float, n_tot: int, n_strata: int) -> tuple[float, float, float] | None:
     if denom <= 0.0:
         return None if incomplete else (0.0, 0.0, 0.0)
     if not incomplete:
         v = round(max(0.0, min(1.0, est)), 4)
         return (v, v, 0.0)
-    if var_val <= 0.0:
+    kg_bounds = _korn_graubard_ci95(est, var_val, n_tot, n_strata)
+    if kg_bounds is None:
         return None
-    hw = min(1.0, 1.959964 * math.sqrt(var_val))
-    return (round(max(0.0, est - hw), 4), round(min(1.0, est + hw), 4), round(hw, 4))
-
-
-def _combine_recall_wald_and_cp(r_hat: float, tp_hat: float, denom_r: float, wald_hw: float | None, e_zero: float, pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> tuple[float, float, float] | None:
-    if e_zero <= 0.0:
-        if wald_hw is None:
-            return None
-        return (round(max(0.0, r_hat - wald_hw), 4), round(min(1.0, r_hat + wald_hw), 4), round(wald_hw, 4))
-    if tp_hat <= 0.0:
-        return None
-    cp_lower = tp_hat / (denom_r + e_zero)
-    if wald_hw is not None and (r_hat - cp_lower) <= wald_hw:
-        return (round(max(0.0, r_hat - wald_hw), 4), round(min(1.0, r_hat + wald_hw), 4), round(wald_hw, 4))
-    lo = round(max(0.0, cp_lower), 4)
-    if wald_hw is not None:
-        hi = round(min(1.0, r_hat + wald_hw), 4)
-    else:
-        has_inc_fn = any(pops.get(b, 0.0) > c[0] and c[3] > 0 for b, c in counts.items())
-        hi = 1.0 if has_inc_fn else round(min(1.0, r_hat), 4)
+    lo, hi = round(kg_bounds[0], 4), round(kg_bounds[1], 4)
     return (lo, hi, round(max(0.0, hi - lo) / 2.0, 4))
 
 
@@ -1044,14 +1122,14 @@ def _compute_recall_ci95(pops: Mapping[int, float], counts: Mapping[int, list[in
         return None if incomplete else (0.0, 0.0, 0.0)
     r_hat = tp_hat / denom_r
     if not incomplete:
-        wald_hw: float | None = 0.0
-    elif tp_hat <= 0.0 or fn_hat <= 0.0:
-        wald_hw = None
-    else:
-        var_r = ht_linearized_recall_variance(pops, counts, tp_hat, fn_hat)
-        wald_hw = None if var_r <= 0.0 else min(1.0, 1.959964 * math.sqrt(var_r))
+        v = round(max(0.0, min(1.0, r_hat)), 4)
+        return (v, v, 0.0)
+    n_tot = sum(c[0] for c in counts.values())
+    var_r = ht_linearized_recall_variance(pops, counts, tp_hat, fn_hat) if (tp_hat > 0.0 and fn_hat > 0.0) else 0.0
+    kg_bounds = _korn_graubard_ci95(r_hat, var_r, n_tot, len(counts))
     e_zero = _ht_zero_hit_fn_upper_95(pops, {b: [c[0], c[1], c[3]] for b, c in counts.items() if (c[0] - c[1] - c[2] - c[3]) > 0})
-    return _combine_recall_wald_and_cp(r_hat, tp_hat, denom_r, wald_hw, e_zero, pops, counts)
+    has_inc_fn = any(pops.get(b, 0.0) > c[0] and c[3] > 0 for b, c in counts.items())
+    return _combine_kg_and_ws_bounds(r_hat, tp_hat, denom_r, kg_bounds, e_zero, has_inc_fn, is_f1=False)[1]
 
 
 def compute_ht_precision_recall_ci95(scored_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None]:
@@ -1062,8 +1140,9 @@ def compute_ht_precision_recall_ci95(scored_rows: Sequence[Mapping[str, Any]], b
     tp_hat, fp_hat, fn_hat, incomplete = _ht_confusion_totals(pops, counts)
     denom_p = tp_hat + fp_hat
     p_hat = tp_hat / denom_p if denom_p > 0.0 else 0.0
+    n_tot = sum(c[0] for c in counts.values())
     var_p = ht_linearized_precision_variance(pops, counts, tp_hat, fp_hat) if (incomplete and tp_hat > 0.0 and fp_hat > 0.0) else 0.0
-    prec_ci = _ratio_wald_ci95(p_hat, denom_p, incomplete, var_p)
+    prec_ci = _ratio_kg_ci95(p_hat, denom_p, incomplete, var_p, n_tot, len(counts))
     rec_ci = _compute_recall_ci95(pops, counts, tp_hat, fn_hat, incomplete)
     return prec_ci, rec_ci
 

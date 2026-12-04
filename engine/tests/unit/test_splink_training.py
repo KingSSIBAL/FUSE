@@ -759,7 +759,7 @@ def test_truth_space_float32_drift_pr_auc_ties_ht_greatest_and_ubigint_holdout(e
     assert m_none["optimal_threshold_weight"] == pytest.approx(-0.3)
     assert ht_recs[0]["total_clerical_labels"] == pytest.approx(2.0)
     assert training._compute_pr_auc(tie_a) == pytest.approx(training._compute_pr_auc(tie_b))
-    assert training._compute_pr_auc(tie_a) == pytest.approx(0.75)
+    assert training._compute_pr_auc(tie_a) == pytest.approx(0.820699, abs=1e-5)
     assert m_pzero["optimal_threshold_weight"] == pytest.approx(3.5)
     assert len(ho_recs) == 2
     assert ho_metrics["f1"] == pytest.approx(1.0)
@@ -963,3 +963,25 @@ def test_holdout_band_coverage_defaults_and_cutpoint_boundaries(ephemeral_duckdb
     scored = training.score_holdout_labels_with_linker(lnk_cp, "cp_lbl")
     by_pair = {(int(r["uid_l"]), int(r["uid_r"])): int(r["band_id"]) for r in scored}
     assert by_pair == {(1, 2): 3, (1, 3): 2, (1, 4): 2, (1, 5): 2, (1, 6): 1, (1, 7): 0, (1, 8): 1}
+
+
+def test_compute_pr_auc_davis_goadrich_nonlinear_ties_and_fallbacks() -> None:
+    """Verify Davis-Goadrich analytical nonlinear PR-AUC vs step AP, linear trapezoid, and count-less fallback."""
+    # Tied lattice: (0,0) -> (10,0) [P=1.0] -> (20,20) [P=0.5]; step=0.75, linear=0.875, DG=0.820699
+    tied = [{"truth_threshold": 2.0, "recall": 0.5, "precision": 1.0, "tp": 10.0, "fp": 0.0, "p": 20.0}, {"truth_threshold": 0.0, "recall": 1.0, "precision": 0.5, "tp": 20.0, "fp": 20.0, "p": 20.0}]
+    dg = training.compute_pr_auc(tied)
+    assert 0.75 < dg < 0.875
+    assert dg == pytest.approx(0.820699, abs=1e-5)
+
+    # Pure TP increment (dfp == 0): (1,1) -> (2,1) adds (1 - 1*ln(3/2))/2 = 0.297267 to (0.5*0.5=0.25) -> 0.547267
+    pure_tp = [{"truth_threshold": 2.0, "recall": 0.5, "precision": 0.5, "tp": 1.0, "fp": 1.0, "p": 2.0}, {"truth_threshold": 1.0, "recall": 1.0, "precision": 2.0 / 3.0, "tp": 2.0, "fp": 1.0, "p": 2.0}]
+    assert training.compute_pr_auc(pure_tp) == pytest.approx(0.547267, abs=1e-5)
+
+    # Count-less rows fall back cleanly to step-rule; NaN and non-increasing recall rows skipped
+    no_counts = [
+        {"truth_threshold": 2.0, "recall": float("nan"), "precision": 1.0},
+        {"truth_threshold": 1.5, "recall": 0.5, "precision": 1.0},
+        {"truth_threshold": 1.0, "recall": 0.5, "precision": 0.2},
+        {"truth_threshold": 0.0, "recall": 1.0, "precision": 0.5},
+    ]
+    assert training.compute_pr_auc(no_counts) == pytest.approx(1.0)
