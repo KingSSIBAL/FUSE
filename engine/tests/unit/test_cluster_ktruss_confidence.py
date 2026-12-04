@@ -191,3 +191,22 @@ def test_maxst_bottleneck_separates_clean_cliques_from_bridged_barbells() -> Non
     assert conf_parallel == pytest.approx(0.58)
     assert conf_chain == pytest.approx(0.35)
     assert conf_clean > conf_parallel > conf_barbell > conf_chain
+
+
+def test_ktruss_gating_n4_boundary_two_k3_bridge_and_sparse_bipartite() -> None:
+    """Verify exact n==4 gate, two K3 triangles joined by 2-truss bridge, and sparse bipartite (<0.45) hairball detection."""
+    # n=4 path (0-1-2-3): must be flagged (kills n < 4 -> n < 5)
+    g_p4 = ig.Graph(n=4, edges=[(0, 1), (1, 2), (2, 3)])
+    assert detect_hairball_ktruss_cascade(g_p4) is True
+
+    # Two K3 triangles joined by 2 parallel edges (no 1-edge bridges, trussness of bridge edges == 2, triangles == 3)
+    g_2k3 = ig.Graph(n=6, edges=[(0, 1), (1, 2), (0, 2), (3, 4), (4, 5), (3, 5), (0, 3), (1, 4)])
+    tr = compute_edge_trussness(g_2k3.get_edgelist(), g_2k3.vcount())
+    assert tr[(0, 3)] == 2
+    assert tr[(0, 1)] == 3
+    assert detect_hairball_ktruss_cascade(g_2k3) is True
+
+    # Sparse bipartite cycle C8 (density = 8/28 = 0.286 < 0.45, no bridges): must be flagged as hairball
+    g_c8 = ig.Graph.Ring(8, circular=True)
+    assert g_c8.is_bipartite()
+    assert detect_hairball_ktruss_cascade(g_c8) is True

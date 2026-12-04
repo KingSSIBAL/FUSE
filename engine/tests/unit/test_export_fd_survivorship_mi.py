@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 import pytest
 
@@ -66,6 +70,92 @@ def test_resolve_golden_record_null_fill_fallback_without_fds() -> None:
 
     # Assert
     assert golden == {"postcode": "10001", "city": "New York", "region": "NY", "country": None}
+
+
+def test_resolve_golden_record_null_fill_picks_majority_after_minority() -> None:
+    # Arrange: minority "CA" appears before majority "NY" in records; medoid has region=None.
+    columns = ("postcode", "city", "region")
+    records: list[dict[str, str | None]] = [
+        {"postcode": "10001", "city": "New York", "region": None},
+        {"postcode": "10001", "city": "New York", "region": None},
+        {"postcode": "10001", "city": "New York", "region": None},
+        {"postcode": "90210", "city": "LA", "region": "CA"},
+        {"postcode": "80001", "city": "Albany", "region": "NY"},
+        {"postcode": "70001", "city": "Buffalo", "region": "NY"},
+    ]
+
+    # Act
+    golden = resolve_golden_record_fd_mpd(records, columns, valid_fd_tuples=None)
+
+    # Assert
+    assert golden == {"postcode": "10001", "city": "New York", "region": "NY"}
+
+
+def test_resolve_golden_record_breaks_medoid_agree_tie_by_non_null_count() -> None:
+    # Arrange: rec 0 (agree=1, non_null=1) ties rec 1 (agree=1, non_null=2) on agree;
+    # if non_null tie-break were ignored, rec 0 would win and null-fill b="w" instead of keeping b="y".
+    columns = ("a", "b")
+    records: list[dict[str, str | None]] = [{"a": "x", "b": None}, {"a": "x", "b": "y"}, {"a": "z", "b": "w"}, {"a": "q", "b": "w"}]
+
+    # Act
+    golden = resolve_golden_record_fd_mpd(records, columns, valid_fd_tuples=None)
+
+    # Assert
+    assert golden == {"a": "x", "b": "y"}
+
+
+def test_resolve_golden_record_medoid_anchor_bonus_overrides_raw_column_counts() -> None:
+    # Arrange: medoid is ("m1", "m2", None) (agree=4); raw counts favor ("f1", "f2", "z") (log(25) > log(16)),
+    # but +2*log(2) medoid anchor bonus lifts ("m1", "m2", "z") to log(64) > log(25).
+    columns = ("a", "b", "c")
+    records: list[Mapping[str, str | None]] = [
+        {"a": "m1", "b": "m2", "c": None},
+        {"a": "m1", "b": "m2", "c": None},
+        {"a": "m1", "b": "m2", "c": None},
+        *[{"a": "f1", "b": f"ub{i}", "c": f"uc{i}"} for i in range(4)],
+        *[{"a": f"ua{i}", "b": "f2", "c": f"vc{i}"} for i in range(4)],
+    ]
+    valid_fd_tuples = [("f1", "f2", "z"), ("m1", "m2", "z")]
+
+    # Act
+    golden = resolve_golden_record_fd_mpd(records, columns, valid_fd_tuples=valid_fd_tuples)
+
+    # Assert
+    assert golden == {"a": "m1", "b": "m2", "c": "z"}
+
+
+def test_resolve_golden_record_clean_fd_valid_medoid_fast_path_beats_scattered_product() -> None:
+    # Arrange: medoid ("m1", "m2", "m3") has agree=12 (5 copies) and is clean + FD-valid.
+    # Scattered "f1"/"f2"/"f3" (12 each, agree=11) have higher _pick_best_fd_tuple score (13^3=2197 > 6^3*2^3=1728),
+    # so bypassing the clean-medoid fast path would return ("f1", "f2", "f3").
+    columns = ("a", "b", "c")
+    records: list[dict[str, str]] = [
+        *[{"a": "m1", "b": "m2", "c": "m3"} for _ in range(5)],
+        *[{"a": "f1", "b": f"b1_{i}", "c": f"c1_{i}"} for i in range(12)],
+        *[{"a": f"a2_{i}", "b": "f2", "c": f"c2_{i}"} for i in range(12)],
+        *[{"a": f"a3_{i}", "b": f"b3_{i}", "c": "f3"} for i in range(12)],
+    ]
+    valid_fd_tuples = [("f1", "f2", "f3"), ("m1", "m2", "m3")]
+
+    # Act
+    golden = resolve_golden_record_fd_mpd(records, columns, valid_fd_tuples=valid_fd_tuples)
+
+    # Assert
+    assert golden == {"a": "m1", "b": "m2", "c": "m3"}
+
+
+def test_resolve_golden_record_candidate_fd_tuple_with_none_does_not_gain_null_agreement() -> None:
+    # Arrange: medoid is ("x", None). If None==None counted as a medoid agreement, ("x", None) would tie ("x", "y")
+    # at log(12) and win by list order; ignoring null agreements leaves ("x", None) at log(6) < log(12).
+    columns = ("a", "b")
+    records: list[dict[str, str | None]] = [{"a": "x", "b": None}, {"a": "x", "b": None}, {"a": "q", "b": "y"}]
+    valid_fd_tuples = [("x", None), ("x", "y")]
+
+    # Act
+    golden = resolve_golden_record_fd_mpd(records, columns, valid_fd_tuples=valid_fd_tuples)
+
+    # Assert
+    assert golden == {"a": "x", "b": "y"}
 
 
 def test_resolve_golden_record_validation_and_empty_columns() -> None:

@@ -77,7 +77,7 @@ def test_sequential_ec2st_null_safety_under_stationary_stream() -> None:
     # Assert
     assert monitor.alarmed is False
     assert all(not s.alarmed for s in steps)
-    assert all(s.wealth >= 1.0 for s in steps)
+    assert all(s.wealth > 0.0 for s in steps)
     assert max(s.wealth for s in steps) < monitor.alarm_threshold
 
 
@@ -182,3 +182,37 @@ def test_compute_prior_shift_bits() -> None:
     assert compute_prior_shift_bits(0, 1000) == 0.0
     assert compute_prior_shift_bits(1000, 0) == 0.0
     assert compute_prior_shift_bits(-5, 10) == 0.0
+
+
+def test_sequential_ec2st_ville_null_calibration_and_boundary_guards() -> None:
+    """Verify Ville's inequality holds across 60 stationary null streams (FA <= 10%), plus EM & prior-shift boundaries."""
+    import random as _rnd
+
+    false_alarms = 0
+    for trial in range(60):
+        rng = _rnd.Random(1000 + trial)
+        ref = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(120)]
+        mon = SequentialEC2STMonitor(ref, alpha=0.05, seed=2000 + trial)
+        for _ in range(20):
+            batch = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(40)]
+            st = mon.update(batch)
+            assert 0.0 <= st.accuracy <= 1.0
+            assert st.e_value > 0.0
+            if st.alarmed:
+                false_alarms += 1
+                break
+    assert false_alarms / 60.0 <= 0.10
+
+    # Prior shift boundary: n_base == 1 and n_curr == 1 must compute exact log2 (not 0 fallback!)
+    assert compute_prior_shift_bits(1, 4) == pytest.approx(-2.0)
+    assert compute_prior_shift_bits(4, 1) == pytest.approx(2.0)
+    assert compute_prior_shift_bits(0, 4) == 0.0
+    assert compute_prior_shift_bits(4, 0) == 0.0
+
+    # Online EM negative step clamps to step=0 (eta = 2**-0.6 = 0.65975) and default shock=0.25 halts at diff=0.25
+    m_neg, upd_neg = update_online_em_m_gated(0.8, 0.7, step=-5)
+    assert upd_neg is True
+    assert m_neg == pytest.approx(0.8 - (2.0**-0.6) * 0.1, abs=1e-5)
+    m_halt, upd_halt = update_online_em_m_gated(0.8, 0.55, step=0)
+    assert upd_halt is False
+    assert m_halt == pytest.approx(0.8)

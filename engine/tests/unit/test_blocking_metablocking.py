@@ -37,14 +37,30 @@ def test_arcs_rcnp_caps_mega_blocks_and_ignores_blanks() -> None:
 
 
 def test_arcs_rcnp_enforces_reciprocal_symmetry_and_arcs_weighting() -> None:
-    # Arrange: (1, 2) shares tight block sz=2 (ARCS=1.0); {2, 3, 4} share block sz=3 (ARCS=1/3).
-    # With k=1, node 1 -> 2 and node 2 -> 1 (reciprocal), whereas 3 -> 2 and 4 -> 2 are one-way.
+    # Arrange: (10, 20) shares 1 tight block sz=2 (ARCS=1.0, CBS=1) with tight neighbor 20 > loose neighbors 1..5.
+    # (1, 10) shares 2 loose blocks sz=4 each (ARCS=1/6+1/6=1/3, CBS=2), so ARCS picks (10, 20) while CBS picks (1, 10).
     con = duckdb.connect(":memory:")
-    con.execute("CREATE TABLE recs (unique_id BIGINT, bk_tight VARCHAR, bk_loose VARCHAR)")
-    con.executemany("INSERT INTO recs VALUES (?, ?, ?)", [(1, "t1", None), (2, "t1", "l1"), (3, None, "l1"), (4, None, "l1")])
+    con.execute("CREATE TABLE recs (unique_id BIGINT, bk_tight VARCHAR, bk_loose1 VARCHAR, bk_loose2 VARCHAR)")
+    con.executemany("INSERT INTO recs VALUES (?, ?, ?, ?)", [(1, None, "l1", "l2"), (2, None, "l1", None), (3, None, "l1", None), (4, None, None, "l2"), (5, None, None, "l2"), (10, "t1", "l1", "l2"), (20, "t1", None, None)])
 
     # Act
-    res = prune_candidate_pairs_metablocking(con, "recs", ["bk_tight", "bk_loose"], mode="arcs_rcnp", k=1)
+    res_arcs = prune_candidate_pairs_metablocking(con, "recs", ["bk_tight", "bk_loose1", "bk_loose2"], mode="arcs_rcnp", k=1)
+    res_cbs = prune_candidate_pairs_metablocking(con, "recs", ["bk_tight", "bk_loose1", "bk_loose2"], mode="cbs_cnp", k=1)
+
+    # Assert: ARCS RCNP keeps only reciprocal tight pair (10, 20); CBS CNP ranks (1, 10) above (10, 20) and keeps one-way edges.
+    assert res_arcs.pair_count == 1
+    assert _fetch_pairs(con, res_arcs.output_table) == [(10, 20)]
+    assert (1, 10) in _fetch_pairs(con, res_cbs.output_table)
+
+
+def test_max_block_size_two_boundary_keeps_size_two_blocks_and_drops_size_three() -> None:
+    # Arrange: pair (1, 2) forms a size-2 block; (3, 4, 5) forms a size-3 block that exceeds max_block_size=2.
+    con = duckdb.connect(":memory:")
+    con.execute("CREATE TABLE recs (unique_id BIGINT, bk VARCHAR)")
+    con.executemany("INSERT INTO recs VALUES (?, ?)", [(1, "pair"), (2, "pair"), (3, "triple"), (4, "triple"), (5, "triple")])
+
+    # Act
+    res = prune_candidate_pairs_metablocking(con, "recs", ["bk"], mode="arcs_rcnp", k=5, max_block_size=2)
 
     # Assert
     assert res.pair_count == 1
@@ -109,6 +125,8 @@ def test_empty_input_table_returns_zero_pairs_with_expected_schema() -> None:
     assert res_cbs.pair_count == 0
     assert _fetch_pairs(con, res_arcs.output_table) == []
     assert _fetch_pairs(con, res_cbs.output_table) == []
+    assert "BETWEEN 2 AND 400" in res_arcs.sql
+    assert "<= 15" in res_arcs.sql
 
 
 def test_sql_identifier_safety_quotes_reserved_and_spaced_names() -> None:
@@ -154,6 +172,8 @@ def test_generated_sql_has_no_select_star_or_non_spillable_operators() -> None:
     # Arrange & Act
     sql_arcs = build_arcs_metablocking_sql("people", ["surname", "postcode"], mode="arcs_rcnp", exact_key_rules=["l.email = r.email"])
     sql_cbs = build_arcs_metablocking_sql("people", ["surname", "postcode"], mode="cbs_cnp")
+    assert "BETWEEN 2 AND 400" in sql_arcs
+    assert "<= 15" in sql_arcs
 
     # Assert: parse with sqlglot and check for SELECT * (Star outside COUNT) and banned non-spillable ops
     banned_funcs = {"list", "array_agg", "string_agg", "group_concat"}

@@ -2806,10 +2806,19 @@ class SequentialEC2STMonitor:
         self._dim = d
         self.feature_names = names
         self._means, self._scales = _ref_moments(reference_vectors)
-        self._ref_std = [self._standardize(row) for row in reference_vectors]
+        ref_std = [self._standardize(row) for row in reference_vectors]
+        self._rng = random.Random(seed)
+        if len(ref_std) >= 2:
+            shuffled = list(ref_std)
+            self._rng.shuffle(shuffled)
+            mid = len(shuffled) // 2
+            self._ref_eval = shuffled[:mid]
+            self._ref_train = shuffled[mid:]
+        else:
+            self._ref_eval = ref_std
+            self._ref_train = ref_std
         self._alternatives = tuple(float(q) for q in alternatives)
         self._l2_reg = float(l2_reg)
-        self._rng = random.Random(seed)
         self.alarm_threshold: float = 1.0 / alpha
         self.wealth: float = 1.0
         self.alarmed: bool = False
@@ -2823,10 +2832,10 @@ class SequentialEC2STMonitor:
             raise ValueError(f"Expected vector of dimension {self._dim}, got {len(vec)}")
         return [(float(vec[j]) - self._means[j]) / self._scales[j] for j in range(self._dim)]
 
-    def _sample_ref_slice(self, n: int) -> list[list[float]]:
-        if n <= len(self._ref_std):
-            return self._rng.sample(self._ref_std, n)
-        return self._rng.choices(self._ref_std, k=n)
+    def _sample_ref_slice(self, pool: Sequence[list[float]], n: int) -> list[list[float]]:
+        if n <= len(pool):
+            return self._rng.sample(pool, n)
+        return self._rng.choices(pool, k=n)
 
     def _score(self, vec: Sequence[float]) -> float:
         return self.bias + sum(w * x for w, x in zip(self.theta, vec, strict=True))
@@ -2846,16 +2855,16 @@ class SequentialEC2STMonitor:
         batch_std = [self._standardize(row) for row in batch_vectors]
         m = len(batch_std)
         if self._fitted:
-            wins = self._eval_pairwise(batch_std, self._sample_ref_slice(m))
+            wins = self._eval_pairwise(batch_std, self._sample_ref_slice(self._ref_eval, m))
             e_val = _binomial_e_value(wins, m, self._alternatives)
             acc = wins / m
-            self.wealth = max(1.0, self.wealth * e_val)
+            self.wealth *= e_val
             if self.wealth >= self.alarm_threshold:
                 self.alarmed = True
         else:
             e_val = 1.0
             acc = 0.5
-        self.theta, self.bias = _fit_logistic_l2(batch_std, self._sample_ref_slice(m), l2_reg=self._l2_reg)
+        self.theta, self.bias = _fit_logistic_l2(batch_std, self._sample_ref_slice(self._ref_train, m), l2_reg=self._l2_reg)
         self._fitted = True
         self.steps += 1
         return DriftMonitorStep(step=self.steps, e_value=e_val, wealth=self.wealth, accuracy=acc, alarmed=self.alarmed)

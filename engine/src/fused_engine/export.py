@@ -402,8 +402,6 @@ def _pick_best_fd_tuple(medoid_tuple: tuple[Any, ...], columns: Sequence[str], c
     for cand in valid_fd_tuples:
         if len(cand) != n_cols:
             raise ValueError(f"FD tuple length {len(cand)} does not match columns length {n_cols}.")
-    col_totals = [sum(counts[c].values()) for c in columns]
-    col_vocabs = [len(set(counts[c]) | {cand[i] for cand in valid_fd_tuples}) for i, c in enumerate(columns)]
     log2 = math.log(2.0)
 
     def _log_score(cand: tuple[Any, ...]) -> float:
@@ -411,7 +409,7 @@ def _pick_best_fd_tuple(medoid_tuple: tuple[Any, ...], columns: Sequence[str], c
         agreements = 0
         for i, c in enumerate(columns):
             val = cand[i]
-            log_prob += math.log((counts[c].get(val, 0) + 1.0) / (col_totals[i] + max(col_vocabs[i], 1)))
+            log_prob += math.log(counts[c].get(val, 0) + 1.0)
             if medoid_tuple[i] is not None and medoid_tuple[i] == val:
                 agreements += 1
         return log_prob + agreements * log2
