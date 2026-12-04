@@ -8,6 +8,7 @@ import random
 
 import pytest
 
+from fused_engine.cluster import incremental as inc_mod
 from fused_engine.cluster.incremental import SequentialEC2STMonitor, compute_prior_shift_bits, match_cluster_ids_hungarian, update_online_em_m_gated
 
 
@@ -216,3 +217,109 @@ def test_sequential_ec2st_ville_null_calibration_and_boundary_guards() -> None:
     m_halt, upd_halt = update_online_em_m_gated(0.8, 0.55, step=0)
     assert upd_halt is False
     assert m_halt == pytest.approx(0.8)
+
+
+def test_ec2st_math_primitives_sigmoid_moments_logistic_and_evalue() -> None:
+    """Verify exact outputs for _sigmoid, _ref_moments, _logistic_step, and _binomial_e_value."""
+    assert inc_mod._sigmoid(0.0) == pytest.approx(0.5)
+    assert inc_mod._sigmoid(2.0) == pytest.approx(1.0 / (1.0 + math.exp(-2.0)))
+    assert inc_mod._sigmoid(-2.0) == pytest.approx(math.exp(-2.0) / (1.0 + math.exp(-2.0)))
+    assert inc_mod._sigmoid(1000.0) == pytest.approx(1.0)
+    assert inc_mod._sigmoid(-1000.0) == pytest.approx(0.0, abs=1e-12)
+
+    means, scales = inc_mod._ref_moments([[0.0, 5.0], [4.0, 5.0]])
+    assert means == pytest.approx([2.0, 5.0])
+    assert scales == pytest.approx([2.0, 1.0])
+    _, eps_scales = inc_mod._ref_moments([[0.0], [2e-6]])
+    assert eps_scales == pytest.approx([1.0])
+
+    samples = [([1.0, 0.0], 1.0), ([-1.0, 2.0], 0.0)]
+    theta, bias, l2_reg, lr = [1.0, -0.5], 0.8, 0.2, 0.1
+    p0 = inc_mod._sigmoid(0.8 + 1.0 * 1.0)
+    p1 = inc_mod._sigmoid(0.8 + 1.0 * (-1.0) + (-0.5) * 2.0)
+    err0, err1 = p0 - 1.0, p1 - 0.0
+    exp_t0 = theta[0] - lr * ((err0 * 1.0 + err1 * (-1.0)) / 2.0 + l2_reg * theta[0])
+    exp_t1 = theta[1] - lr * ((err0 * 0.0 + err1 * 2.0) / 2.0 + l2_reg * theta[1])
+    exp_b = bias - lr * ((err0 + err1) / 2.0)
+    got_t, got_b = inc_mod._logistic_step(samples, theta, bias, l2_reg, lr)
+    assert got_t == pytest.approx([exp_t0, exp_t1])
+    assert got_b == pytest.approx(exp_b)
+
+    assert inc_mod._binomial_e_value(0, 0, (0.6,)) == pytest.approx(1.0)
+    assert inc_mod._binomial_e_value(1, 1, (0.6,)) == pytest.approx(1.2)
+    assert inc_mod._binomial_e_value(0, 1, (0.6,)) == pytest.approx(0.8)
+
+
+def test_ec2st_split_disjointness_and_step1_defaults() -> None:
+    """Verify zero-leakage train/eval split, standardization, and step-1 defaults."""
+    # len(ref) == 1 and len(ref) == 2 (moments fit on train half only -> train standardizes to 0, eval does not)
+    mon1 = SequentialEC2STMonitor([[3.0, 4.0]], seed=1)
+    assert len(mon1._ref_eval) == 1
+    assert len(mon1._ref_train) == 1
+    assert mon1._means == pytest.approx([3.0, 4.0])
+    assert mon1._scales == pytest.approx([1.0, 1.0])
+
+    mon2 = SequentialEC2STMonitor([[0.0, 10.0], [100.0, 200.0]], seed=1)
+    assert len(mon2._ref_eval) == 1
+    assert len(mon2._ref_train) == 1
+    assert mon2._ref_eval != mon2._ref_train
+    assert mon2._ref_train == [[0.0, 0.0]]
+
+    # Disjointness on larger reference set
+    ref10 = [[float(i), float(i * 2)] for i in range(10)]
+    mon10 = SequentialEC2STMonitor(ref10, seed=7)
+    assert len(mon10._ref_eval) == 5
+    assert len(mon10._ref_train) == 5
+    assert {tuple(r) for r in mon10._ref_eval}.isdisjoint({tuple(r) for r in mon10._ref_train})
+    assert mon10._scales[0] > 1.0
+    assert mon10._standardize([10.0, 20.0]) == pytest.approx([(10.0 - mon10._means[0]) / mon10._scales[0], (20.0 - mon10._means[1]) / mon10._scales[1]])
+
+    # Step-1 must return e_value == 1.0 and accuracy == 0.5
+    s1 = mon10.update([[50.0, 100.0], [60.0, 120.0]])
+    assert s1.step == 1
+    assert s1.e_value == pytest.approx(1.0)
+    assert s1.accuracy == pytest.approx(0.5)
+    assert s1.wealth == pytest.approx(1.0)
+    assert s1.alarmed is False
+
+
+def test_ec2st_ties_resampling_boundaries_and_feature_ties() -> None:
+    """Verify tie symmetry, resampling with replacement, boundary rejections, and alphabetical ties."""
+    ref10 = [[float(i), float(i * 2)] for i in range(10)]
+    # Constant batches: diff == 0.0 tie-breaking must be randomized (~0.5, strictly between 0 and 1)
+    mon_const = SequentialEC2STMonitor([[1.0, 1.0]] * 40, seed=11)
+    mon_const.update([[1.0, 1.0]] * 20)
+    s2_const = mon_const.update([[1.0, 1.0]] * 40)
+    assert 0.2 < s2_const.accuracy < 0.8
+    assert s2_const.accuracy == pytest.approx(22 / 40)
+
+    # batch_size == len(_ref_eval) and batch_size > len(_ref_eval) (with-replacement fallback)
+    mon_small = SequentialEC2STMonitor([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]], seed=3)
+    assert len(mon_small._ref_eval) == 2
+    for _ in range(8):
+        sl = mon_small._sample_ref_slice([[0.0, 0.0], [1.0, 1.0]], 2)
+        assert len({tuple(r) for r in sl}) == 2
+    mon_small.update([[0.5, 0.5], [1.5, 1.5]])
+    s_big = mon_small.update([[5.0, 5.0]] * 6)
+    assert s_big.step == 2
+    assert 0.0 <= s_big.accuracy <= 1.0
+    assert s_big.e_value > 0.0
+
+    # Exact alarm threshold boundary (wealth == alarm_threshold triggers alarm)
+    mon_thr = SequentialEC2STMonitor([[0.0, 0.0]] * 10, alpha=2.0 / 3.0, alternatives=(0.75,), seed=1)
+    mon_thr.update([[10.0, 10.0]] * 4)
+    s_thr = mon_thr.update([[10.0, 10.0]])
+    assert s_thr.wealth == pytest.approx(mon_thr.alarm_threshold)
+    assert s_thr.alarmed is True
+
+    # Exact boundary rejections for alpha == 0.0, q == 0.5, q == 1.0
+    with pytest.raises(ValueError, match="alpha"):
+        SequentialEC2STMonitor(ref10, alpha=0.0)
+    with pytest.raises(ValueError, match="alternatives"):
+        SequentialEC2STMonitor(ref10, alternatives=(0.5,))
+    with pytest.raises(ValueError, match="alternatives"):
+        SequentialEC2STMonitor(ref10, alternatives=(1.0,))
+
+    # Alphabetical tie-breaking in top_drift_features()
+    mon_tie = SequentialEC2STMonitor([[0.0, 1.0, 2.0], [1.0, 2.0, 3.0]], feature_names=("z_feat", "a_feat", "m_feat"), seed=1)
+    assert mon_tie.top_drift_features(k=2) == [("a_feat", 0.0), ("m_feat", 0.0)]

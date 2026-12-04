@@ -2790,7 +2790,10 @@ class DriftMonitorStep:
 
 
 class SequentialEC2STMonitor:
-    """Pure-Python online L2-regularized logistic e-process monitor over gamma_* vectors."""
+    """Pure-Python online L2-regularized logistic e-process monitor over gamma_* vectors.
+
+    Recommended ``len(reference_vectors) >= 100`` so train/eval halves remain representative.
+    """
 
     def __init__(self, reference_vectors: Sequence[Sequence[float]], *, feature_names: Sequence[str] | None = None, alpha: float = 0.05, alternatives: Sequence[float] = (0.55, 0.60, 0.65), l2_reg: float = 0.1, seed: int = 42) -> None:
         if not reference_vectors or not reference_vectors[0]:
@@ -2805,18 +2808,19 @@ class SequentialEC2STMonitor:
             raise ValueError("feature_names length must match vector dimension")
         self._dim = d
         self.feature_names = names
-        self._means, self._scales = _ref_moments(reference_vectors)
-        ref_std = [self._standardize(row) for row in reference_vectors]
         self._rng = random.Random(seed)
-        if len(ref_std) >= 2:
-            shuffled = list(ref_std)
-            self._rng.shuffle(shuffled)
-            mid = len(shuffled) // 2
-            self._ref_eval = shuffled[:mid]
-            self._ref_train = shuffled[mid:]
+        raw_ref = list(reference_vectors)
+        if len(raw_ref) >= 2:
+            self._rng.shuffle(raw_ref)
+            mid = len(raw_ref) // 2
+            raw_eval = raw_ref[:mid]
+            raw_train = raw_ref[mid:]
         else:
-            self._ref_eval = ref_std
-            self._ref_train = ref_std
+            raw_eval = raw_ref
+            raw_train = raw_ref
+        self._means, self._scales = _ref_moments(raw_train)
+        self._ref_eval = [self._standardize(row) for row in raw_eval]
+        self._ref_train = [self._standardize(row) for row in raw_train]
         self._alternatives = tuple(float(q) for q in alternatives)
         self._l2_reg = float(l2_reg)
         self.alarm_threshold: float = 1.0 / alpha

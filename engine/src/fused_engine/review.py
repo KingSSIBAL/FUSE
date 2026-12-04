@@ -618,7 +618,7 @@ def compute_oasis_f1_propensities(probs: Sequence[float], threshold_p: float = 0
     f1_den = sum(yhats) + sum(ps)
     f1_0 = (2.0 * e_tp / f1_den) if f1_den > 0.0 else 0.0
     w_pos, w_neg = 1.0 - 0.5 * f1_0, 0.5 * f1_0
-    u_vals = [(yh * w_pos + (1.0 - yh) * w_neg) * math.sqrt(min(0.25, max(1e-4, p * (1.0 - p)))) for p, yh in zip(ps, yhats, strict=True)]
+    u_vals = [(yh * w_pos + (1.0 - yh) * w_neg) * math.sqrt(max(1e-4, p * (1.0 - p))) for p, yh in zip(ps, yhats, strict=True)]
     u_sum = sum(u_vals)
     if u_sum <= 0.0:
         return [1.0 / n] * n
@@ -748,7 +748,8 @@ def detect_noisy_labels_confident_learning(features: Sequence[Sequence[float]], 
     if n == 0:
         return [], []
     bin_y = [1 if int(y) else 0 for y in labels]
-    if n < 2 or len(set(bin_y)) < 2:
+    n_pos = sum(bin_y)
+    if n_pos < 2 or (n - n_pos) < 2:
         return [True] * n, [1.0] * n
     k = min(folds, n)
     fold_ids = _stratified_fold_ids(bin_y, k)
@@ -764,7 +765,7 @@ def detect_noisy_labels_confident_learning(features: Sequence[Sequence[float]], 
     neg_scores = [1.0 - oof_p[i] for i in range(n) if bin_y[i] == 0]
     t_1, t_0 = sum(pos_scores) / len(pos_scores), sum(neg_scores) / len(neg_scores)
     self_conf = [oof_p[i] if bin_y[i] == 1 else 1.0 - oof_p[i] for i in range(n)]
-    keep_mask = [not ((1.0 - oof_p[i]) >= t_0 and (1.0 - oof_p[i]) > oof_p[i]) if bin_y[i] == 1 else not (oof_p[i] >= t_1 and oof_p[i] > 1.0 - oof_p[i]) for i in range(n)]
+    keep_mask = [not ((1.0 - p) >= t_0 and (p < t_1 or (1.0 - p) > p)) if y == 1 else not (p >= t_1 and ((1.0 - p) < t_0 or p > (1.0 - p))) for p, y in zip(oof_p, bin_y, strict=True)]
     return keep_mask, self_conf
 
 
@@ -855,7 +856,7 @@ def _binom_cdf_le(k: int, n: int, alpha: float) -> float:
 def _fst_certify_upper(pairs: Sequence[tuple[float, int]], *, alpha: float, delta_half: float) -> float | None:
     m_min = math.ceil(math.log(delta_half) / math.log(1.0 - alpha))
     certified: float | None = None
-    for step in range(99, 49, -1):
+    for step in range(99, 50, -1):
         tau = step / 100.0
         m = k_err = 0
         for p, y in pairs:
@@ -878,6 +879,7 @@ def _validate_ltt_args(n_probs: int, n_labels: int, alpha_fdr: float, alpha_fnr:
 
 
 def certify_ltt_3zone_thresholds(cal_probs: Sequence[float], labels: Sequence[int], *, alpha_fdr: float = 0.05, alpha_fnr: float = 0.05, delta: float = 0.05) -> tuple[float, float] | None:
+    """Certify 3-zone (tau_lo, tau_hi) thresholds; alpha_fnr bounds auto-non-match False Omission Rate (FOR = FN / (TN + FN)) on p <= tau_lo."""
     _validate_ltt_args(len(cal_probs), len(labels), alpha_fdr, alpha_fnr, delta)
     if not labels or ((alpha_fdr < 0.05 or alpha_fnr < 0.05) and len(labels) < 1000):
         return None

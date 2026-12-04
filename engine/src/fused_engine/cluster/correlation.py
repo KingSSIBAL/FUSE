@@ -420,7 +420,7 @@ def _normalized_laplacian_fiedler(g: ig.Graph) -> float:
         x = [xi - proj * vi for xi, vi in zip(x, v1, strict=True)]
         norm = math.sqrt(sum(xi * xi for xi in x))
         if norm <= 1e-12:
-            return 0.0
+            return 2.0
         x = [xi / norm for xi in x]
         scaled = [xi * s for xi, s in zip(x, inv_sqrt_d, strict=True)]
         y = [x[i] + inv_sqrt_d[i] * sum(scaled[j] for j in adj[i]) for i in range(n)]

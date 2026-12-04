@@ -5,6 +5,7 @@ from __future__ import annotations
 import igraph as ig  # type: ignore[import-untyped]
 import pytest
 
+from fused_engine.cluster import correlation as corr_mod
 from fused_engine.cluster.correlation import compute_edge_trussness, compute_maxst_bottleneck_confidence, detect_hairball_ktruss_cascade
 
 
@@ -210,3 +211,56 @@ def test_ktruss_gating_n4_boundary_two_k3_bridge_and_sparse_bipartite() -> None:
     g_c8 = ig.Graph.Ring(8, circular=True)
     assert g_c8.is_bipartite()
     assert detect_hairball_ktruss_cascade(g_c8) is True
+
+
+def test_normalized_laplacian_fiedler_exact_spectra_and_edge_cases() -> None:
+    """Verify exact Fiedler values on non-regular graphs, disconnected graphs, K2, and K1."""
+    g_star = ig.Graph.Star(5, mode="undirected")
+    g_path4 = ig.Graph(n=4, edges=[(0, 1), (1, 2), (2, 3)], directed=False)
+    g_disconn = ig.Graph(n=4, edges=[(0, 1), (2, 3)], directed=False)
+    g_isolated = ig.Graph(n=3, edges=[(0, 1)], directed=False)
+    g_k2 = ig.Graph(n=2, edges=[(0, 1)], directed=False)
+    g_k1 = ig.Graph(n=1, edges=[], directed=False)
+
+    assert corr_mod._normalized_laplacian_fiedler(g_star) == pytest.approx(1.0, abs=1e-4)
+    assert corr_mod._normalized_laplacian_fiedler(g_path4) == pytest.approx(0.5, abs=1e-4)
+    assert corr_mod._normalized_laplacian_fiedler(g_disconn) == pytest.approx(0.0, abs=1e-4)
+    assert corr_mod._normalized_laplacian_fiedler(g_isolated) == pytest.approx(0.0)
+    assert corr_mod._normalized_laplacian_fiedler(g_k2) == pytest.approx(2.0, abs=1e-4)
+    assert corr_mod._normalized_laplacian_fiedler(g_k1) == pytest.approx(0.0)
+    g_p40 = ig.Graph(n=40, edges=[(i, i + 1) for i in range(39)], directed=False)
+    assert 0.0 < corr_mod._normalized_laplacian_fiedler(g_p40) < 0.05
+
+
+def test_truss_cascading_peel_oob_boundaries_and_non_disconnecting_two_truss() -> None:
+    """Verify multi-decrement cascading peeling, exact OOB bounds, 3-truss + 2-truss chord, and exact 0.45 bipartite."""
+    # Exact u == n_vertices and v == n_vertices out-of-bounds edges must be ignored
+    assert compute_edge_trussness([(3, 1), (1, 3), (-1, 0), (0, -1)], 3) == {}
+    assert compute_edge_trussness([(0, 1), (3, 0), (1, 3)], 3) == {(0, 1): 2}
+
+    # Overlapping 4-truss (K4 on 0..3) + two 3-truss triangles sharing (0, 1):
+    # (0, 1) starts with support 4 and cascades down twice to trussness 4 as outer 3-truss edges peel.
+    cascade_edges = [*_clique_edges(0, 4), (0, 4), (1, 4), (0, 5), (1, 5)]
+    tr_cascade = compute_edge_trussness(cascade_edges, 6)
+    for e in _clique_edges(0, 4):
+        assert tr_cascade[e] == 4
+    for e in [(0, 4), (1, 4), (0, 5), (1, 5)]:
+        assert tr_cascade[e] == 3
+
+    # Clean connected 3-truss strip with one non-disconnecting 2-truss chord (0, 5)
+    edges_3t = [(0, 1), (0, 2), (1, 2), (1, 3), (2, 3), (2, 4), (3, 4), (3, 5), (4, 5), (0, 5)]
+    g_3t = ig.Graph(n=6, edges=edges_3t, directed=False)
+    tr_3t = compute_edge_trussness(edges_3t, 6)
+    assert tr_3t[(0, 5)] == 2
+    assert all(k == 3 for e, k in tr_3t.items() if e != (0, 5))
+    assert len(g_3t.bridges()) == 0
+    assert detect_hairball_ktruss_cascade(g_3t) is False
+
+    # Exact density == 0.45 bridge-free bipartite (n=16, m=54 => 54/120 == 0.45)
+    bip_edges = [(i, 8 + j) for i in range(8) for j in range(8) if not (i == j or (i == 0 and j == 1) or (i == 1 and j == 2))]
+    g_bip45 = ig.Graph(n=16, edges=bip_edges, directed=False)
+    assert g_bip45.ecount() == 54
+    assert g_bip45.density() == pytest.approx(0.45)
+    assert g_bip45.is_bipartite()
+    assert len(g_bip45.bridges()) == 0
+    assert detect_hairball_ktruss_cascade(g_bip45) is False
