@@ -30,7 +30,9 @@ py-fast: py-lint
     uv run --frozen --directory engine pytest tests/unit --tb=short -q
 
 py: py-lint
-    uv run --frozen --directory engine pytest -n auto tests/unit tests/integration -m "not lowmem and not accuracy and not contract" --cov=fused_engine --cov-branch --cov-fail-under=90 --tb=short -q
+    # Run cold-start timing test serially so -n auto worker contention doesn't skew <1.8s boot check
+    uv run --frozen --directory engine pytest -n auto tests/unit tests/integration -m "not lowmem and not accuracy and not contract" -k "not test_p15_cold_start_fast_boot_deferred_warmup_and_rss_cap" --cov=fused_engine --cov-branch --tb=short -q
+    uv run --frozen --directory engine pytest tests/unit/test_core_runtime.py -k "test_p15_cold_start_fast_boot_deferred_warmup_and_rss_cap" --cov=fused_engine --cov-branch --cov-append --cov-fail-under=90 --tb=short -q
     uv run --frozen --directory engine pytest tests/contract -m "contract" --tb=short -q
 
 drift:
