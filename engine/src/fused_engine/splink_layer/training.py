@@ -794,7 +794,7 @@ def _clean_metric_float(v: float) -> float:
 def _dg_segment_area(tp_a: float, fp_a: float, tp_b: float, fp_b: float, p_tot: float) -> float:
     """Davis-Goadrich (2006) / Boyd et al. (2013) analytical nonlinear PR-AUC segment integral."""
     dtp = tp_b - tp_a
-    if dtp <= 0.0 or p_tot < 0.0:
+    if dtp <= 0.0 or p_tot <= 0.0:
         return 0.0
     dfp = max(0.0, fp_b - fp_a)
     c = tp_a + fp_a
@@ -816,14 +816,18 @@ def compute_pr_auc(val: Sequence[_Rec]) -> float:
         fp_b = float(r.get("fp") or 0.0)
         dm = tp_b + fp_b
         pv = float(r.get("precision") or 0.0) if dm > 0.0 else 1.0
-        if math.isnan(rv) or math.isnan(pv) or rv <= pr_prev:
+        if math.isnan(rv) or math.isnan(pv):
+            continue
+        if rv <= pr_prev:
+            if rv == pr_prev and tp_b == tp_prev and fp_b > fp_prev:
+                fp_prev = fp_b
             continue
         p_tot = float(r.get("p") or 0.0) or (tp_b / rv if rv > 0.0 else 0.0)
         if tp_b > tp_prev and fp_b >= fp_prev and p_tot > 0.0:
             raw_auc += _dg_segment_area(tp_prev, fp_prev, tp_b, fp_b, p_tot)
             tp_prev, fp_prev = tp_b, fp_b
         else:
-            raw_auc += (rv ^ pr_prev) * pv
+            raw_auc += (rv - pr_prev) * pv
         pr_prev = rv
     return round(max(0.0, min(1.0, raw_auc)), 6)
 
@@ -1033,7 +1037,7 @@ def _pairwise_truth_ctes_sql(con: _Con, scored_table: str, truth_table: str, uid
         if mode == "link_and_dedupe":
             tl, pc, sn_cond = max(1, (nt * (nt - 1)) // 2), "l.truth_cid = r.truth_cid AND (l.src < r.src OR (l.src = r.src AND l.uid < r.uid))", "TRUE"
         elif mode == "dedupe_only":
-            tl, pc, sn_cond = max(1, sum((c - (c - 1)) // 2 for c in cnts)), "l.truth_cid = r.truth_cid AND l.src = r.src AND l.uid < r.uid", f"{nsl} = {nsr}"
+            tl, pc, sn_cond = max(1, sum((c * (c - 1)) // 2 for c in cnts)), "l.truth_cid = r.truth_cid AND l.src = r.src AND l.uid < r.uid", f"{nsl} = {nsr}"
         else:
             tl, pc, sn_cond = max(1, sum(cnts[i] * cnts[j] for i in range(len(cnts)) for j in range(i + 1, len(cnts)))), "l.truth_cid = r.truth_cid AND l.src < r.src", f"{nsl} != {nsr}"
         tu = _tuid_expr(ue, "source_dataset")

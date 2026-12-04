@@ -966,12 +966,14 @@ def _betacf(x: float, a: float, b: float) -> float:
         m2 = 2 * m
         aa = (m * (b - m) * x) / ((qam + m2) * (a + m2))
         d = 1.0 + aa * d
-        c = 1.0 + aa / (1e-30 if abs(c) < 1e-30 else c)
+        c = 1.0 + aa / c
+        c = 1e-30 if abs(c) < 1e-30 else c
         d = 1.0 / (1e-30 if abs(d) < 1e-30 else d)
         h *= d * c
         aa = -((a + m) * (qab + m) * x) / ((a + m2) * (qap + m2))
         d = 1.0 + aa * d
-        c = 1.0 + aa / (1e-30 if abs(c) < 1e-30 else c)
+        c = 1.0 + aa / c
+        c = 1e-30 if abs(c) < 1e-30 else c
         d = 1.0 / (1e-30 if abs(d) < 1e-30 else d)
         delta = d * c
         h *= delta

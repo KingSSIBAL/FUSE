@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import uuid
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -21,6 +23,8 @@ from fused_engine.ingest import _WIN_DEV_RE, ensure_excel_extension
 from fused_engine.storage.models import Synonym
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from fused_engine.storage.store import ProjectStore
 
 type P = Path | str
@@ -366,3 +370,96 @@ def run_export_job(ctx: Any) -> Path:
     finally:
         with suppress(Exception):
             cur.close()
+
+
+def _column_value_counts(records: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> dict[str, Counter[Any]]:
+    counts: dict[str, Counter[Any]] = {c: Counter() for c in columns}
+    for rec in records:
+        for c in columns:
+            if (val := rec.get(c)) is not None:
+                counts[c][val] += 1
+    return counts
+
+
+def _select_medoid(records: Sequence[Mapping[str, Any]], columns: Sequence[str], counts: Mapping[str, Counter[Any]]) -> dict[str, Any]:
+    def _score(rec: Mapping[str, Any]) -> tuple[int, int]:
+        agree = 0
+        non_null = 0
+        for c in columns:
+            if (val := rec.get(c)) is not None:
+                agree += counts[c][val] - 1
+                non_null += 1
+        return agree, non_null
+
+    best = max(records, key=_score)
+    return {c: best.get(c) for c in columns}
+
+
+def _pick_best_fd_tuple(medoid_tuple: tuple[Any, ...], columns: Sequence[str], counts: Mapping[str, Counter[Any]], valid_fd_tuples: Sequence[tuple[Any, ...]]) -> dict[str, Any]:
+    if not valid_fd_tuples:
+        raise ValueError("valid_fd_tuples must not be empty when medoid requires repair.")
+    n_cols = len(columns)
+    for cand in valid_fd_tuples:
+        if len(cand) != n_cols:
+            raise ValueError(f"FD tuple length {len(cand)} does not match columns length {n_cols}.")
+    col_totals = [sum(counts[c].values()) for c in columns]
+    col_vocabs = [len(set(counts[c]) | {cand[i] for cand in valid_fd_tuples}) for i, c in enumerate(columns)]
+    log2 = math.log(2.0)
+
+    def _log_score(cand: tuple[Any, ...]) -> float:
+        log_prob = 0.0
+        agreements = 0
+        for i, c in enumerate(columns):
+            val = cand[i]
+            log_prob += math.log((counts[c].get(val, 0) + 1.0) / (col_totals[i] + max(col_vocabs[i], 1)))
+            if medoid_tuple[i] is not None and medoid_tuple[i] == val:
+                agreements += 1
+        return log_prob + agreements * log2
+
+    best_tuple = max(valid_fd_tuples, key=_log_score)
+    return dict(zip(columns, best_tuple, strict=True))
+
+
+def resolve_golden_record_fd_mpd(records: Sequence[Mapping[str, Any]], columns: Sequence[str], valid_fd_tuples: Sequence[tuple[Any, ...]] | None = None) -> dict[str, Any]:
+    """Resolve a cluster golden record via medoid anchoring and exact Unary-FD MPD survivorship."""
+    if not records:
+        raise ValueError("records must not be empty.")
+    if not columns:
+        return {}
+    counts = _column_value_counts(records, columns)
+    medoid = _select_medoid(records, columns, counts)
+    if valid_fd_tuples is None:
+        for c in columns:
+            if medoid[c] is None and counts[c]:
+                medoid[c] = counts[c].most_common(1)[0][0]
+        return medoid
+    medoid_tuple = tuple(medoid[c] for c in columns)
+    if None not in medoid_tuple and medoid_tuple in set(valid_fd_tuples):
+        return medoid
+    return _pick_best_fd_tuple(medoid_tuple, columns, counts, valid_fd_tuples)
+
+
+def _validate_rubin_inputs(estimates: Sequence[float], within_variances: Sequence[float]) -> int:
+    m = len(estimates)
+    if m < 2:
+        raise ValueError("At least 2 imputations are required for Rubin's Rules pooling.")
+    if len(within_variances) != m:
+        raise ValueError(f"estimates ({m}) and within_variances ({len(within_variances)}) must have equal length.")
+    if any(not math.isfinite(q) for q in estimates):
+        raise ValueError("estimates must contain only finite numbers.")
+    if any(not math.isfinite(u) or u < 0.0 for u in within_variances):
+        raise ValueError("within_variances must contain only finite non-negative numbers.")
+    return m
+
+
+def pool_rubin_rules(estimates: Sequence[float], within_variances: Sequence[float]) -> dict[str, float]:
+    """Pool M multiply-imputed estimates and within-imputation variances via Rubin's Rules."""
+    m = _validate_rubin_inputs(estimates, within_variances)
+    q_bar = sum(estimates) / m
+    u_bar = sum(within_variances) / m
+    b_var = sum((q - q_bar) ** 2 for q in estimates) / (m - 1)
+    between_component = (1.0 + 1.0 / m) * b_var
+    t_var = u_bar + between_component
+    se = math.sqrt(t_var)
+    df = math.inf if b_var == 0.0 else (m - 1) * (t_var / between_component) ** 2
+    return {"q_bar": q_bar, "u_bar": u_bar, "b_var": b_var, "t_var": t_var, "se": se, "df": df}

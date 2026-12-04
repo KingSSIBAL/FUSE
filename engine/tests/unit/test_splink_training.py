@@ -985,3 +985,23 @@ def test_compute_pr_auc_davis_goadrich_nonlinear_ties_and_fallbacks() -> None:
         {"truth_threshold": 0.0, "recall": 1.0, "precision": 0.5},
     ]
     assert training.compute_pr_auc(no_counts) == pytest.approx(1.0)
+
+
+def test_compute_pr_auc_pure_fp_intermediate_and_mutation_guards() -> None:
+    """Verify pure-FP intermediate threshold updates fp_prev, p_tot fallback without p, isnan(pv), and count-less step fallback."""
+    pure_fp_mid = [
+        {"truth_threshold": 3.0, "recall": 0.5, "precision": 1.0, "tp": 10.0, "fp": 0.0, "p": 20.0},
+        {"truth_threshold": 2.0, "recall": 0.5, "precision": 0.5, "tp": 10.0, "fp": 10.0, "p": 20.0},
+        {"truth_threshold": 1.0, "recall": 1.0, "precision": 2.0 / 3.0, "tp": 20.0, "fp": 10.0, "p": 20.0},
+    ]
+    assert training.compute_pr_auc(pure_fp_mid) == pytest.approx(0.797267, abs=1e-5)
+
+    no_p_key = [{"truth_threshold": 2.0, "recall": 0.5, "precision": 1.0, "tp": 10.0, "fp": 0.0}, {"truth_threshold": 0.0, "recall": 1.0, "precision": 0.5, "tp": 20.0, "fp": 20.0}]
+    assert training.compute_pr_auc(no_p_key) == pytest.approx(0.820699, abs=1e-5)
+
+    step_fb = [
+        {"truth_threshold": 3.0, "recall": 0.4, "precision": float("nan"), "tp": 0.0, "fp": 1.0},
+        {"truth_threshold": 2.0, "recall": 0.5, "precision": 0.8, "tp": 0.0, "fp": 1.0},
+        {"truth_threshold": 1.0, "recall": 0.8, "precision": 0.5, "tp": 0.0, "fp": 2.0},
+    ]
+    assert training.compute_pr_auc(step_fb) == pytest.approx(0.5 * 0.8 + 0.3 * 0.5, abs=1e-5)

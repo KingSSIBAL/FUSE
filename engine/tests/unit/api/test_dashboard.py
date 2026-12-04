@@ -1899,3 +1899,20 @@ def test_dashboard_kg_ws_high_precision_and_dominant_stratum_zero_error_protecti
     assert f1_bounds is not None
     assert 0.50 < f1_bounds[0] < 0.85
     assert f1_bounds[1] <= 1.0
+
+
+def test_dashboard_kg_ws_boundary_zero_hit_non_integer_pop_and_df1() -> None:
+    """Verify non-integer Wendell-Schmee fallback, exact WS==0 bound (N=25, n=24), and df=1 Korn-Graubard path."""
+    non_int_rows = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}] * 2 + [{"band_id": 1, "clerical_match_score": 1.0, "match_weight": 2.0}] * 2
+    hw_ni, b_ni = compute_ht_f1_ci95_bounds(non_int_rows, [10.5, 2.0], 0.0)
+    assert hw_ni is None
+    assert b_ni is not None
+    assert b_ni[0] == pytest.approx(0.3774, abs=1e-3)
+
+    ws_zero_rows = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}] * 24 + [{"band_id": 1, "clerical_match_score": 1.0, "match_weight": 2.0}] * 2
+    assert compute_ht_f1_ci95_bounds(ws_zero_rows, [25.0, 2.0], 0.0) == (None, None)
+
+    df1_rows = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}, {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0}]
+    p_df1, _ = compute_ht_precision_recall_ci95(df1_rows, [10.0], 0.0)
+    assert p_df1 is not None
+    assert 0.0 <= p_df1[0] < 0.5 < p_df1[1] <= 1.0
