@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["cluster_correlation_leiden"]
+__all__ = ["cluster_correlation_leiden", "compute_edge_trussness", "compute_maxst_bottleneck_confidence", "detect_hairball_ktruss_cascade"]
 
 _DEFAULT_RESOLUTION = 0.25
 _DEFAULT_ITERATIONS = 5
@@ -340,3 +340,127 @@ def cluster_correlation_leiden(
         _materialize_output(con, nt_q=nt_q, output_table=output_table, has_src=has_src, active_uids=out_uids, active_cids=out_cids)
     finally:
         su.drop_rel(con, "_fused_corr_edges")
+
+
+_BIPARTITE_MIN_DENSITY = 0.45
+_FIEDLER_HAIRBALL_THRESHOLD = 0.25
+_FIEDLER_MAX_ITER = 120
+_FIEDLER_TOL = 1e-6
+
+
+def _canon_int_edge(u: int, v: int) -> tuple[int, int]:
+    return (u, v) if u < v else (v, u)
+
+
+def _edge_triangle_support(adj: list[set[int]], u: int, v: int) -> int:
+    nu, nv = adj[u], adj[v]
+    small, large = (nu, nv) if len(nu) <= len(nv) else (nv, nu)
+    return sum(1 for w in small if w in large)
+
+
+def _build_truss_state(edges: Sequence[tuple[int, int]], n_vertices: int) -> tuple[list[set[int]], dict[tuple[int, int], int]]:
+    adj: list[set[int]] = [set() for _ in range(n_vertices)]
+    for u, v in edges:
+        if u != v and 0 <= u < n_vertices and 0 <= v < n_vertices:
+            adj[u].add(v)
+            adj[v].add(u)
+    sup = {(u, v): _edge_triangle_support(adj, u, v) for u, nu in enumerate(adj) for v in nu if u < v}
+    return adj, sup
+
+
+def _peel_edge_triangles(u: int, v: int, b: int, adj: list[set[int]], sup: dict[tuple[int, int], int], buckets: list[set[tuple[int, int]]]) -> None:
+    adj[u].discard(v)
+    adj[v].discard(u)
+    small, large = (adj[u], adj[v]) if len(adj[u]) <= len(adj[v]) else (adj[v], adj[u])
+    for w in small:
+        if w not in large:
+            continue
+        for e_adj in (_canon_int_edge(u, w), _canon_int_edge(v, w)):
+            cur = sup[e_adj]
+            if cur > b:
+                buckets[cur].discard(e_adj)
+                sup[e_adj] = cur - 1
+                buckets[cur - 1].add(e_adj)
+
+
+def compute_edge_trussness(edges: Sequence[tuple[int, int]], n_vertices: int) -> dict[tuple[int, int], int]:
+    """Compute exact edge trussness via Wang-Cheng O(|E|^1.5) triangle-support bucket peeling."""
+    if n_vertices < 2 or not edges:
+        return {}
+    adj, sup = _build_truss_state(edges, n_vertices)
+    if not sup:
+        return {}
+    buckets: list[set[tuple[int, int]]] = [set() for _ in range(max(sup.values()) + 1)]
+    for e, s in sup.items():
+        buckets[s].add(e)
+    truss: dict[tuple[int, int], int] = {}
+    for b, bucket in enumerate(buckets):
+        k = b + 2
+        while bucket:
+            u, v = bucket.pop()
+            truss[(u, v)] = k
+            _peel_edge_triangles(u, v, b, adj, sup, buckets)
+    return truss
+
+
+def _normalized_laplacian_fiedler(g: ig.Graph) -> float:
+    n = int(g.vcount())
+    deg: list[int] = list(g.degree())
+    if n < 2 or any(d == 0 for d in deg):
+        return 0.0
+    inv_sqrt_d = [1.0 / math.sqrt(d) for d in deg]
+    v1_norm = math.sqrt(sum(deg))
+    v1 = [math.sqrt(d) / v1_norm for d in deg]
+    adj: list[list[int]] = g.get_adjlist()
+    rng = random.Random(42)
+    x = [rng.gauss(0.0, 1.0) for _ in range(n)]
+    prev_mu = -1.0
+    for _ in range(_FIEDLER_MAX_ITER):
+        proj = sum(xi * vi for xi, vi in zip(x, v1, strict=True))
+        x = [xi - proj * vi for xi, vi in zip(x, v1, strict=True)]
+        norm = math.sqrt(sum(xi * xi for xi in x))
+        if norm <= 1e-12:
+            return 2.0
+        x = [xi / norm for xi in x]
+        scaled = [xi * s for xi, s in zip(x, inv_sqrt_d, strict=True)]
+        y = [x[i] + inv_sqrt_d[i] * sum(scaled[j] for j in adj[i]) for i in range(n)]
+        mu = sum(xi * yi for xi, yi in zip(x, y, strict=True))
+        if abs(mu - prev_mu) < _FIEDLER_TOL:
+            return max(0.0, 2.0 - mu)
+        prev_mu = mu
+        x = y
+    return max(0.0, 2.0 - prev_mu)
+
+
+def detect_hairball_ktruss_cascade(g: ig.Graph) -> bool:
+    """Detect hairball clusters via gated k-truss bridge peeling with Fiedler fallback."""
+    n = int(g.vcount())
+    if n < 4 or int(g.ecount()) == 0:
+        return False
+    bridges: list[int] = list(g.bridges())
+    if bool(g.is_bipartite()) and not bridges and float(g.density()) >= _BIPARTITE_MIN_DENSITY:
+        return False
+    if bridges:
+        return True
+    truss = compute_edge_trussness(g.get_edgelist(), n)
+    surviving = [e for e, k in truss.items() if k > 2]
+    if len(surviving) < len(truss) and not bool(ig.Graph(n=n, edges=surviving, directed=False).is_connected()):
+        return True
+    return _normalized_laplacian_fiedler(g) < _FIEDLER_HAIRBALL_THRESHOLD
+
+
+def compute_maxst_bottleneck_confidence(g: ig.Graph, edge_probs: Sequence[float]) -> float:
+    """Compute minimum edge probability along the Maximum Spanning Tree."""
+    n = int(g.vcount())
+    m = int(g.ecount())
+    if len(edge_probs) != m:
+        raise ValueError(f"edge_probs length ({len(edge_probs)}) must match g.ecount() ({m})")
+    if n <= 1:
+        return 1.0
+    if m == 0 or not bool(g.is_connected()):
+        return 0.0
+    probs = [float(p) for p in edge_probs]
+    if not all(math.isfinite(p) for p in probs):
+        raise ValueError("edge_probs must contain only finite floats")
+    mst_edge_ids: list[int] = list(g.spanning_tree(weights=[-p for p in probs], return_tree=False))
+    return min(probs[eid] for eid in mst_edge_ids)

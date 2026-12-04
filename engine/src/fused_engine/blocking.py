@@ -6,7 +6,7 @@ import contextlib
 import hashlib
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import sqlglot
 from sqlglot import exp as e
@@ -492,3 +492,117 @@ def detect_block_skew(con: Any, input_tables: Any, rule: Any, limit: int = 10, l
         rows = _run_skew_blocks(con, targets, wv, norm_sql, len(keys), n_largest=limit, arrays_to_explode=arr, link_type=lt)
         out.extend(BlockSkewResult(k, sz) for k, sz in rows)
     return sorted(out, key=lambda r: (-r.block_size, r.block_key))[:limit]
+
+
+MetaBlockingMode = Literal["arcs_rcnp", "cbs_cnp"]
+
+
+class MetaBlockingResult(NamedTuple):
+    pair_count: int
+    output_table: str
+    mode: MetaBlockingMode
+    sql: str
+
+
+def _validate_metablocking_params(mode: str, k: object, max_block_size: object) -> MetaBlockingMode:
+    if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+        raise ValueError(f"k must be an integer >= 1, got {k!r}")
+    if isinstance(max_block_size, bool) or not isinstance(max_block_size, int) or max_block_size < 2:
+        raise ValueError(f"max_block_size must be an integer >= 2, got {max_block_size!r}")
+    if mode == "arcs_rcnp":
+        return "arcs_rcnp"
+    if mode == "cbs_cnp":
+        return "cbs_cnp"
+    raise ValueError(f"Unsupported meta-blocking mode {mode!r}; expected 'arcs_rcnp' or 'cbs_cnp'")
+
+
+def _build_exact_rule_selects(q_tbl: str, q_uid: str, exact_key_rules: Sequence[str] | None) -> list[str]:
+    if not exact_key_rules:
+        return []
+    selects: list[str] = []
+    for raw_rule in exact_key_rules:
+        for branch in split_top_level_or_rules(raw_rule):
+            validated = validate_blocking_sql(branch, dialect="duckdb")
+            selects.append(f"SELECT l.{q_uid} AS unique_id_l, r.{q_uid} AS unique_id_r FROM {q_tbl} AS l INNER JOIN {q_tbl} AS r ON ({validated}) AND l.{q_uid} < r.{q_uid}")
+    return selects
+
+
+def build_arcs_metablocking_sql(
+    input_table: str, block_columns: Sequence[str], *, unique_id_col: str = "unique_id", mode: MetaBlockingMode = "arcs_rcnp", k: int = 15, max_block_size: int = 400, exact_key_rules: Sequence[str] | None = None
+) -> str:
+    """Build spillable DuckDB SQL for ARCS RCNP or CBS CNP pre-Splink meta-blocking."""
+    valid_mode = _validate_metablocking_params(mode, k, max_block_size)
+    q_tbl = su.escape_identifier(input_table)
+    q_uid = su.escape_identifier(unique_id_col)
+    q_cols = [su.escape_identifier(c) for c in dict.fromkeys(block_columns)]
+    exact_selects = _build_exact_rule_selects(q_tbl, q_uid, exact_key_rules)
+    if not q_cols and not exact_selects:
+        raise ValueError("At least one block_column or exact_key_rule is required")
+    if not q_cols:
+        return "\nUNION\n".join(exact_selects)
+
+    block_unions = "\n    UNION ALL\n    ".join(
+        f"SELECT DISTINCT {idx} AS _b_rule, CAST({q_col} AS VARCHAR) AS _b_key, {q_uid} AS _uid FROM {q_tbl} WHERE {q_col} IS NOT NULL AND TRIM(CAST({q_col} AS VARCHAR)) <> ''" for idx, q_col in enumerate(q_cols)
+    )
+    weight_expr = "SUM(1.0 / (CAST(l.sz AS DOUBLE) * (l.sz - 1) / 2.0)) AS arcs" if valid_mode == "arcs_rcnp" else "COUNT(*) AS arcs"
+    pruned_select = "SELECT unique_id_l, unique_id_r FROM _mb_topk GROUP BY unique_id_l, unique_id_r HAVING COUNT(*) = 2" if valid_mode == "arcs_rcnp" else "SELECT DISTINCT unique_id_l, unique_id_r FROM _mb_topk"
+    cte_sql = (
+        "WITH _mb_blocks AS (\n"
+        f"    {block_unions}\n"
+        "),\n"
+        "_mb_valid_blocks AS (\n"
+        "    SELECT _b_rule, _b_key, COUNT(*) AS sz\n"
+        "    FROM _mb_blocks\n"
+        "    GROUP BY _b_rule, _b_key\n"
+        f"    HAVING COUNT(*) BETWEEN 2 AND {max_block_size}\n"
+        "),\n"
+        "_mb_members AS (\n"
+        "    SELECT b._b_rule, b._b_key, b._uid, v.sz\n"
+        "    FROM _mb_blocks AS b\n"
+        "    INNER JOIN _mb_valid_blocks AS v ON b._b_rule = v._b_rule AND b._b_key = v._b_key\n"
+        "),\n"
+        "_mb_pair_weights AS (\n"
+        f"    SELECT l._uid AS u, r._uid AS v, {weight_expr}\n"
+        "    FROM _mb_members AS l\n"
+        "    INNER JOIN _mb_members AS r ON l._b_rule = r._b_rule AND l._b_key = r._b_key AND l._uid < r._uid\n"
+        "    GROUP BY l._uid, r._uid\n"
+        "),\n"
+        "_mb_directed AS (\n"
+        "    SELECT u, v, arcs FROM _mb_pair_weights\n"
+        "    UNION ALL\n"
+        "    SELECT v AS u, u AS v, arcs FROM _mb_pair_weights\n"
+        "),\n"
+        "_mb_topk AS (\n"
+        "    SELECT CASE WHEN u < v THEN u ELSE v END AS unique_id_l, CASE WHEN u < v THEN v ELSE u END AS unique_id_r\n"
+        "    FROM _mb_directed\n"
+        f"    QUALIFY ROW_NUMBER() OVER (PARTITION BY u ORDER BY arcs DESC, v ASC) <= {k}\n"
+        "),\n"
+        "_mb_pruned AS (\n"
+        f"    {pruned_select}\n"
+        ")\n"
+        "SELECT unique_id_l, unique_id_r FROM _mb_pruned"
+    )
+    return "\nUNION\n".join([cte_sql, *exact_selects]) if exact_selects else cte_sql
+
+
+def prune_candidate_pairs_metablocking(
+    con: Any,
+    input_table: str,
+    block_columns: Sequence[str],
+    *,
+    unique_id_col: str = "unique_id",
+    mode: MetaBlockingMode = "arcs_rcnp",
+    k: int = 15,
+    max_block_size: int = 400,
+    exact_key_rules: Sequence[str] | None = None,
+    output_table: str | None = None,
+) -> MetaBlockingResult:
+    """Execute pre-Splink meta-blocking in DuckDB and materialize pruned pairs to a temp table."""
+    _tables(con, input_table)
+    sql = build_arcs_metablocking_sql(input_table, block_columns, unique_id_col=unique_id_col, mode=mode, k=k, max_block_size=max_block_size, exact_key_rules=exact_key_rules)
+    target = output_table or f"_fuse_mb_{uuid.uuid4().hex[:8]}"
+    q_out = su.escape_identifier(target)
+    con.execute(f"CREATE OR REPLACE TEMP TABLE {q_out} AS {sql}")
+    row = con.execute(f"SELECT COUNT(*) FROM {q_out}").fetchone()
+    pair_count = int(row[0]) if row and row[0] is not None else 0
+    return MetaBlockingResult(pair_count=pair_count, output_table=target, mode=mode, sql=sql)

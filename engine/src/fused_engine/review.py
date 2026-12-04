@@ -593,3 +593,302 @@ def materialize_holdout_candidates(con: Any, pairs: Sequence[Mapping[str, Any]],
     finally:
         with contextlib.suppress(Exception):
             con.unregister(tmp_tbl)
+
+
+def _clip_prob(p: float, eps: float = 1e-6) -> float:
+    return min(1.0 - eps, max(eps, float(p)))
+
+
+def _sigmoid(z: float) -> float:
+    if z >= 0.0:
+        return 1.0 / (1.0 + math.exp(-min(z, 500.0)))
+    ez = math.exp(max(z, -500.0))
+    return ez / (1.0 + ez)
+
+
+def compute_oasis_f1_propensities(probs: Sequence[float], threshold_p: float = 0.5, *, exploration_floor: float = 0.15) -> list[float]:
+    if not (0.0 <= threshold_p <= 1.0) or not (0.0 <= exploration_floor <= 1.0):
+        raise ValueError("threshold_p and exploration_floor must lie in [0, 1]")
+    n = len(probs)
+    if n == 0:
+        return []
+    ps = [min(1.0, max(0.0, float(p))) for p in probs]
+    yhats = [1.0 if p >= threshold_p else 0.0 for p in ps]
+    e_tp = sum(p * yh for p, yh in zip(ps, yhats, strict=True))
+    f1_den = sum(yhats) + sum(ps)
+    f1_0 = (2.0 * e_tp / f1_den) if f1_den > 0.0 else 0.0
+    w_pos, w_neg = 1.0 - 0.5 * f1_0, 0.5 * f1_0
+    u_vals = [(yh * w_pos + (1.0 - yh) * w_neg) * math.sqrt(max(1e-4, p * (1.0 - p))) for p, yh in zip(ps, yhats, strict=True)]
+    u_sum = sum(u_vals)
+    if u_sum <= 0.0:
+        return [1.0 / n] * n
+    unif = exploration_floor / n
+    scale = (1.0 - exploration_floor) / u_sum
+    return [scale * u + unif for u in u_vals]
+
+
+def _active_inference_corrections(ps: Sequence[float], yhats: Sequence[float], sample_indices: Sequence[int], sample_labels: Sequence[int], sample_probs: Sequence[float]) -> tuple[float, float]:
+    n_pop = len(ps)
+    n_samp = len(sample_indices)
+    corr_tp = corr_fn = 0.0
+    for idx, y_raw, prob_raw in zip(sample_indices, sample_labels, sample_probs, strict=True):
+        if not (0 <= idx < n_pop) or prob_raw <= 0.0:
+            raise ValueError("Invalid sample index or non-positive sampling probability")
+        delta = (float(y_raw) - ps[idx]) / (n_samp * float(prob_raw))
+        yh = yhats[idx]
+        corr_tp += yh * delta
+        corr_fn += (1.0 - yh) * delta
+    return corr_tp, corr_fn
+
+
+def _classification_ratios(tp: float, fp: float, fn: float) -> tuple[float, float, float]:
+    tp_c, fp_c, fn_c = max(0.0, tp), max(0.0, fp), max(0.0, fn)
+    precision = tp_c / (tp_c + fp_c) if (tp_c + fp_c) > 0.0 else 0.0
+    recall = tp_c / (tp_c + fn_c) if (tp_c + fn_c) > 0.0 else 0.0
+    f1_den = 2.0 * tp_c + fp_c + fn_c
+    f1 = (2.0 * tp_c / f1_den) if f1_den > 0.0 else 0.0
+    return precision, recall, f1
+
+
+def estimate_active_inference_metrics(pop_probs: Sequence[float], sample_indices: Sequence[int], sample_labels: Sequence[int], sample_probs: Sequence[float], *, threshold_p: float = 0.5) -> dict[str, float]:
+    if not (len(sample_indices) == len(sample_labels) == len(sample_probs)):
+        raise ValueError("sample_indices, sample_labels, and sample_probs must have equal length")
+    if not pop_probs:
+        return {"tp": 0.0, "fp": 0.0, "fn": 0.0, "total_matches": 0.0, "precision": 0.0, "recall": 0.0, "f1": 0.0}
+    ps = [min(1.0, max(0.0, float(p))) for p in pop_probs]
+    yhats = [1.0 if p >= threshold_p else 0.0 for p in ps]
+    tp = sum(p * yh for p, yh in zip(ps, yhats, strict=True))
+    fp = sum((1.0 - p) * yh for p, yh in zip(ps, yhats, strict=True))
+    fn = sum(p * (1.0 - yh) for p, yh in zip(ps, yhats, strict=True))
+    total_matches = sum(ps)
+    if sample_indices:
+        corr_tp, corr_fn = _active_inference_corrections(ps, yhats, sample_indices, sample_labels, sample_probs)
+        tp += corr_tp
+        fp -= corr_tp
+        fn += corr_fn
+        total_matches += corr_tp + corr_fn
+    precision, recall, f1 = _classification_ratios(tp, fp, fn)
+    return {"tp": tp, "fp": fp, "fn": fn, "total_matches": total_matches, "precision": precision, "recall": recall, "f1": f1}
+
+
+def _solve_linear_system(mat: list[list[float]], rhs: list[float]) -> list[float]:
+    m = len(rhs)
+    aug = [[*row, rhs[i]] for i, row in enumerate(mat)]
+    for col in range(m):
+        piv = max(range(col, m), key=lambda r: abs(aug[r][col]))
+        if abs(aug[piv][col]) < 1e-12:
+            continue
+        aug[col], aug[piv] = aug[piv], aug[col]
+        denom = aug[col][col]
+        for r in range(col + 1, m):
+            factor = aug[r][col] / denom
+            for c in range(col, m + 1):
+                aug[r][c] -= factor * aug[col][c]
+    sol = [0.0] * m
+    for r in range(m - 1, -1, -1):
+        denom = aug[r][r]
+        if abs(denom) < 1e-12:
+            continue
+        sol[r] = (aug[r][m] - sum(aug[r][c] * sol[c] for c in range(r + 1, m))) / denom
+    return sol
+
+
+def _logistic_grad_hess(xs: Sequence[Sequence[float]], ys: Sequence[int], theta: Sequence[float], reg: Sequence[float]) -> tuple[list[float], list[list[float]]]:
+    m = len(theta)
+    grad = [reg[j] * theta[j] for j in range(m)]
+    hess = [[reg[i] if i == j else 0.0 for j in range(m)] for i in range(m)]
+    for row, y in zip(xs, ys, strict=True):
+        x_ext = [1.0, *row]
+        p = _sigmoid(sum(t * x for t, x in zip(theta, x_ext, strict=True)))
+        diff = p - float(y)
+        wt = max(1e-9, p * (1.0 - p))
+        for a in range(m):
+            grad[a] += diff * x_ext[a]
+            for b in range(a, m):
+                hess[a][b] += wt * x_ext[a] * x_ext[b]
+    for a in range(m):
+        for b in range(a):
+            hess[a][b] = hess[b][a]
+    return grad, hess
+
+
+def _fit_l2_logistic(xs: Sequence[Sequence[float]], ys: Sequence[int], l2: float) -> list[float]:
+    d = len(xs[0]) if xs else 0
+    theta = [0.0] * (d + 1)
+    reg = [1e-6, *([l2] * d)]
+    for _ in range(25):
+        grad, hess = _logistic_grad_hess(xs, ys, theta, reg)
+        step = _solve_linear_system(hess, grad)
+        max_s = max((abs(s) for s in step), default=0.0)
+        scale = min(1.0, 5.0 / max_s) if max_s > 5.0 else 1.0
+        theta = [t - scale * s for t, s in zip(theta, step, strict=True)]
+        if max_s < 1e-6:
+            break
+    return theta
+
+
+def _stratified_fold_ids(labels: Sequence[int], k: int) -> list[int]:
+    rng = random.Random(42)
+    pos = [i for i, y in enumerate(labels) if y == 1]
+    neg = [i for i, y in enumerate(labels) if y == 0]
+    rng.shuffle(pos)
+    rng.shuffle(neg)
+    fold_ids = [0] * len(labels)
+    for rank, idx in enumerate(pos):
+        fold_ids[idx] = rank % k
+    for rank, idx in enumerate(neg):
+        fold_ids[idx] = rank % k
+    return fold_ids
+
+
+def detect_noisy_labels_confident_learning(features: Sequence[Sequence[float]], labels: Sequence[int], *, folds: int = 5, l2: float = 2.0) -> tuple[list[bool], list[float]]:
+    if len(features) != len(labels) or folds < 2 or l2 < 0.0:
+        raise ValueError("Invalid features/labels length, folds < 2, or negative l2")
+    n = len(labels)
+    if n == 0:
+        return [], []
+    bin_y = [1 if int(y) else 0 for y in labels]
+    n_pos = sum(bin_y)
+    if n_pos < 2 or (n - n_pos) < 2:
+        return [True] * n, [1.0] * n
+    k = min(folds, n)
+    fold_ids = _stratified_fold_ids(bin_y, k)
+    oof_p = [0.5] * n
+    for f in range(k):
+        tr_x = [features[i] for i in range(n) if fold_ids[i] != f]
+        tr_y = [bin_y[i] for i in range(n) if fold_ids[i] != f]
+        theta = _fit_l2_logistic(tr_x, tr_y, l2)
+        for i in range(n):
+            if fold_ids[i] == f:
+                oof_p[i] = _sigmoid(theta[0] + sum(t * x for t, x in zip(theta[1:], features[i], strict=True)))
+    pos_scores = [oof_p[i] for i in range(n) if bin_y[i] == 1]
+    neg_scores = [1.0 - oof_p[i] for i in range(n) if bin_y[i] == 0]
+    t_1, t_0 = sum(pos_scores) / len(pos_scores), sum(neg_scores) / len(neg_scores)
+    self_conf = [oof_p[i] if bin_y[i] == 1 else 1.0 - oof_p[i] for i in range(n)]
+    keep_mask = [not ((1.0 - p) >= t_0 and (p < t_1 or (1.0 - p) > p)) if y == 1 else not (p >= t_1 and ((1.0 - p) < t_0 or p > (1.0 - p))) for p, y in zip(oof_p, bin_y, strict=True)]
+    return keep_mask, self_conf
+
+
+def apply_beta_calibration(raw_probs: Sequence[float], a: float, b: float, c: float) -> list[float]:
+    return [_sigmoid(a * math.log(_clip_prob(p)) - b * math.log(1.0 - _clip_prob(p)) + c) for p in raw_probs]
+
+
+def _beta_nll(params: Sequence[float], lp: Sequence[float], l1p: Sequence[float], ys: Sequence[float], max_eta: float) -> float:
+    a, b, c, eta = params
+    pen = (1e4 * a * a if a < 0.0 else 0.0) + (1e4 * b * b if b < 0.0 else 0.0)
+    if eta < 0.0:
+        pen += 1e4 * eta * eta
+    elif eta > max_eta:
+        pen += 1e4 * (eta - max_eta) ** 2
+    a_c, b_c, eta_c = max(0.0, a), max(0.0, b), min(max_eta, max(0.0, eta))
+    nll = 0.0
+    for lpi, l1pi, y in zip(lp, l1p, ys, strict=True):
+        q = _sigmoid(a_c * lpi - b_c * l1pi + c)
+        q_obs = _clip_prob((1.0 - eta_c) * q + eta_c * (1.0 - q), 1e-12)
+        nll -= y * math.log(q_obs) + (1.0 - y) * math.log(1.0 - q_obs)
+    reg = 1e-3 * ((a_c - 1.0) ** 2 + (b_c - 1.0) ** 2 + c * c + eta_c * eta_c)
+    return nll / len(ys) + reg + pen
+
+
+def _nm_simplex_step(simplex: list[tuple[float, list[float]]], lp: Sequence[float], l1p: Sequence[float], ys: Sequence[float], max_eta: float) -> list[tuple[float, list[float]]]:
+    dim = len(simplex) - 1
+    centroid = [sum(simplex[i][1][j] for i in range(dim)) / dim for j in range(dim)]
+    worst_val, worst_pt = simplex[-1]
+    refl = [centroid[j] + (centroid[j] - worst_pt[j]) for j in range(dim)]
+    f_refl = _beta_nll(refl, lp, l1p, ys, max_eta)
+    if simplex[0][0] <= f_refl < simplex[-2][0]:
+        simplex[-1] = (f_refl, refl)
+        return simplex
+    if f_refl < simplex[0][0]:
+        exp_pt = [centroid[j] + 2.0 * (refl[j] - centroid[j]) for j in range(dim)]
+        f_exp = _beta_nll(exp_pt, lp, l1p, ys, max_eta)
+        simplex[-1] = (f_exp, exp_pt) if f_exp < f_refl else (f_refl, refl)
+        return simplex
+    contr = [centroid[j] + 0.5 * (worst_pt[j] - centroid[j]) for j in range(dim)]
+    f_contr = _beta_nll(contr, lp, l1p, ys, max_eta)
+    if f_contr < worst_val:
+        simplex[-1] = (f_contr, contr)
+        return simplex
+    best_pt = simplex[0][1]
+    return [simplex[0]] + [(_beta_nll(pt := [best_pt[j] + 0.5 * (simplex[i][1][j] - best_pt[j]) for j in range(dim)], lp, l1p, ys, max_eta), pt) for i in range(1, dim + 1)]
+
+
+def _run_beta_nelder_mead(start: Sequence[float], lp: Sequence[float], l1p: Sequence[float], ys: Sequence[float], max_eta: float) -> tuple[float, list[float]]:
+    steps = (0.5, 0.5, 0.5, max(0.05, 0.3 * max_eta))
+    pts = [list(start)] + [[start[j] + (steps[j] if j == i else 0.0) for j in range(4)] for i in range(4)]
+    simplex = [(_beta_nll(pt, lp, l1p, ys, max_eta), pt) for pt in pts]
+    for _ in range(250):
+        simplex.sort(key=lambda item: item[0])
+        if simplex[-1][0] - simplex[0][0] < 1e-9:
+            break
+        simplex = _nm_simplex_step(simplex, lp, l1p, ys, max_eta)
+    simplex.sort(key=lambda item: item[0])
+    return simplex[0]
+
+
+def fit_noise_aware_beta_calibration(raw_probs: Sequence[float], labels: Sequence[int], *, max_eta: float = 0.30) -> tuple[float, float, float, float]:
+    if len(raw_probs) != len(labels) or not (0.0 <= max_eta < 0.5):
+        raise ValueError("raw_probs and labels must match in length and max_eta must lie in [0, 0.5)")
+    if not raw_probs:
+        return 1.0, 1.0, 0.0, 0.0
+    clipped = [_clip_prob(p) for p in raw_probs]
+    lp = [math.log(p) for p in clipped]
+    l1p = [math.log(1.0 - p) for p in clipped]
+    ys = [1.0 if int(y) else 0.0 for y in labels]
+    cand_a = _run_beta_nelder_mead((1.0, 1.0, 0.0, 0.0), lp, l1p, ys, max_eta)
+    cand_b = _run_beta_nelder_mead((1.0, 1.0, 0.0, min(0.10, max_eta)), lp, l1p, ys, max_eta)
+    _, best = cand_a if cand_a[0] <= cand_b[0] else cand_b
+    return max(0.0, best[0]), max(0.0, best[1]), best[2], min(max_eta, max(0.0, best[3]))
+
+
+def _binom_cdf_le(k: int, n: int, alpha: float) -> float:
+    if n <= 0 or k >= n:
+        return 1.0
+    if k < 0:
+        return 0.0
+    la, l1a = math.log(alpha), math.log(1.0 - alpha)
+    ln_fact_n = math.lgamma(n + 1)
+    log_terms = [ln_fact_n - math.lgamma(j + 1) - math.lgamma(n - j + 1) + j * la + (n - j) * l1a for j in range(k + 1)]
+    m_log = max(log_terms)
+    return min(1.0, math.exp(m_log) * sum(math.exp(t - m_log) for t in log_terms))
+
+
+def _fst_certify_upper(pairs: Sequence[tuple[float, int]], *, alpha: float, delta_half: float) -> float | None:
+    m_min = math.ceil(math.log(delta_half) / math.log(1.0 - alpha))
+    certified: float | None = None
+    for step in range(99, 50, -1):
+        tau = step / 100.0
+        m = k_err = 0
+        for p, y in pairs:
+            if p >= tau:
+                m += 1
+                k_err += 1 - y
+        if m < m_min and certified is None:
+            continue
+        if _binom_cdf_le(k_err, m, alpha) > delta_half:
+            break
+        certified = tau
+    return certified
+
+
+def _validate_ltt_args(n_probs: int, n_labels: int, alpha_fdr: float, alpha_fnr: float, delta: float) -> None:
+    if n_probs != n_labels:
+        raise ValueError("cal_probs and labels must have equal length")
+    if not (0.0 < alpha_fdr < 1.0) or not (0.0 < alpha_fnr < 1.0) or not (0.0 < delta < 1.0):
+        raise ValueError("alpha_fdr, alpha_fnr, and delta must lie in (0, 1)")
+
+
+def certify_ltt_3zone_thresholds(cal_probs: Sequence[float], labels: Sequence[int], *, alpha_fdr: float = 0.05, alpha_fnr: float = 0.05, delta: float = 0.05) -> tuple[float, float] | None:
+    """Certify 3-zone (tau_lo, tau_hi) thresholds; alpha_fnr bounds auto-non-match False Omission Rate (FOR = FN / (TN + FN)) on p <= tau_lo."""
+    _validate_ltt_args(len(cal_probs), len(labels), alpha_fdr, alpha_fnr, delta)
+    if not labels or ((alpha_fdr < 0.05 or alpha_fnr < 0.05) and len(labels) < 1000):
+        return None
+    pairs = [(min(1.0, max(0.0, float(p))), 1 if int(y) else 0) for p, y in zip(cal_probs, labels, strict=True)]
+    tau_hi = _fst_certify_upper(pairs, alpha=alpha_fdr, delta_half=delta / 2.0)
+    if tau_hi is None:
+        return None
+    dual_pairs = [(1.0 - p, 1 - y) for p, y in pairs]
+    tau_lo_dual = _fst_certify_upper(dual_pairs, alpha=alpha_fnr, delta_half=delta / 2.0)
+    if tau_lo_dual is None:
+        return None
+    return round(1.0 - tau_lo_dual, 2), tau_hi

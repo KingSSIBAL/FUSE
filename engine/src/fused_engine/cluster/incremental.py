@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+import random
 import re
 import shutil
 import tempfile
@@ -2673,3 +2674,222 @@ def match_incremental_subgraph(
     else:
         _stage_unpersisted_incremental(con, assigned, bridges, clusters_table, src_canon_map, is_ms=is_ms, update_active=update_active)
     return {"assigned": assigned, "touched_clusters": sorted(touched_cids), "bridges_queued": bridges}
+
+
+_PROB_EPS: float = 1e-6
+
+
+def _clamp_prob(val: float) -> float:
+    return min(max(float(val), _PROB_EPS), 1.0 - _PROB_EPS)
+
+
+def _cluster_overlaps(members: AbstractSet[str], member_to_old: Mapping[str, list[int]]) -> dict[int, int]:
+    counts: dict[int, int] = {}
+    for member in members:
+        for old_i in member_to_old.get(member, ()):
+            counts[old_i] = counts.get(old_i, 0) + 1
+    return counts
+
+
+def _bipartite_overlap_edges(old_clusters: Mapping[str, set[str]], old_ids: Sequence[str], new_clusters: Sequence[set[str]]) -> tuple[list[tuple[int, int]], list[float]]:
+    member_to_old: dict[str, list[int]] = {}
+    for i, cid in enumerate(old_ids):
+        for member in old_clusters[cid]:
+            member_to_old.setdefault(member, []).append(i)
+    n_old = len(old_ids)
+    edges: list[tuple[int, int]] = []
+    weights: list[float] = []
+    for j, members in enumerate(new_clusters):
+        for old_i, ov in _cluster_overlaps(members, member_to_old).items():
+            edges.append((old_i, n_old + j))
+            weights.append(float(ov))
+    return edges, weights
+
+
+def match_cluster_ids_hungarian(old_clusters: Mapping[str, set[str]], new_clusters: Sequence[set[str]]) -> list[str | None]:
+    """Match new clusters to prior cluster IDs via exact maximum-overlap bipartite matching."""
+    n_new = len(new_clusters)
+    if not old_clusters or n_new == 0:
+        return [None] * n_new
+    old_ids = sorted(old_clusters)
+    edges, weights = _bipartite_overlap_edges(old_clusters, old_ids, new_clusters)
+    if not edges:
+        return [None] * n_new
+    import igraph as ig  # type: ignore[import-untyped]
+
+    n_old = len(old_ids)
+    graph = ig.Graph.Bipartite([0] * n_old + [1] * n_new, edges)
+    matching = graph.maximum_bipartite_matching(weights=weights)
+    result: list[str | None] = [None] * n_new
+    for edge in matching.edges():
+        u, v = int(edge.source), int(edge.target)
+        old_i, new_j = (u, v - n_old) if u < n_old else (v, u - n_old)
+        result[new_j] = old_ids[old_i]
+    return result
+
+
+def _sigmoid(z: float) -> float:
+    if z >= 0.0:
+        return 1.0 / (1.0 + math.exp(-min(z, 60.0)))
+    ez = math.exp(max(z, -60.0))
+    return ez / (1.0 + ez)
+
+
+def _ref_moments(vectors: Sequence[Sequence[float]]) -> tuple[list[float], list[float]]:
+    n = len(vectors)
+    d = len(vectors[0])
+    means = [sum(float(row[j]) for row in vectors) / n for j in range(d)]
+    scales: list[float] = []
+    for j in range(d):
+        var = sum((float(row[j]) - means[j]) ** 2 for row in vectors) / n
+        std = math.sqrt(var)
+        scales.append(std if std > _PROB_EPS else 1.0)
+    return means, scales
+
+
+def _logistic_step(samples: Sequence[tuple[list[float], float]], theta: list[float], bias: float, l2_reg: float, lr: float) -> tuple[list[float], float]:
+    n = float(len(samples))
+    d = len(theta)
+    grad_w = [0.0] * d
+    grad_b = 0.0
+    for vec, label in samples:
+        pred = _sigmoid(bias + sum(w * x for w, x in zip(theta, vec, strict=True)))
+        err = pred - label
+        grad_b += err
+        for j in range(d):
+            grad_w[j] += err * vec[j]
+    new_theta = [theta[j] - lr * (grad_w[j] / n + l2_reg * theta[j]) for j in range(d)]
+    return new_theta, bias - lr * (grad_b / n)
+
+
+def _fit_logistic_l2(x_pos: Sequence[list[float]], x_neg: Sequence[list[float]], *, l2_reg: float, lr: float = 0.5, epochs: int = 30) -> tuple[list[float], float]:
+    samples = [(v, 1.0) for v in x_pos] + [(v, 0.0) for v in x_neg]
+    theta = [0.0] * len(samples[0][0])
+    bias = 0.0
+    for _ in range(epochs):
+        theta, bias = _logistic_step(samples, theta, bias, l2_reg, lr)
+    return theta, bias
+
+
+def _binomial_e_value(k: int, n: int, alternatives: Sequence[float]) -> float:
+    if n <= 0:
+        return 1.0
+    terms = [math.exp(min(k * math.log(2.0 * q) + (n - k) * math.log(2.0 * (1.0 - q)), 700.0)) for q in alternatives]
+    return sum(terms) / len(terms)
+
+
+@dataclass(frozen=True, slots=True)
+class DriftMonitorStep:
+    """Result of one Sequential E-C2ST update step."""
+
+    step: int
+    e_value: float
+    wealth: float
+    accuracy: float
+    alarmed: bool
+
+
+class SequentialEC2STMonitor:
+    """Pure-Python online L2-regularized logistic e-process monitor over gamma_* vectors.
+
+    Recommended ``len(reference_vectors) >= 100`` so train/eval halves remain representative.
+    """
+
+    def __init__(self, reference_vectors: Sequence[Sequence[float]], *, feature_names: Sequence[str] | None = None, alpha: float = 0.05, alternatives: Sequence[float] = (0.55, 0.60, 0.65), l2_reg: float = 0.1, seed: int = 42) -> None:
+        if not reference_vectors or not reference_vectors[0]:
+            raise ValueError("reference_vectors must be non-empty")
+        if not (0.0 < alpha < 1.0):
+            raise ValueError("alpha must lie in (0, 1)")
+        if not alternatives or any(not (0.5 < q < 1.0) for q in alternatives):
+            raise ValueError("alternatives must contain accuracies in (0.5, 1)")
+        d = len(reference_vectors[0])
+        names = tuple(feature_names) if feature_names is not None else tuple(f"gamma_{i}" for i in range(d))
+        if len(names) != d:
+            raise ValueError("feature_names length must match vector dimension")
+        self._dim = d
+        self.feature_names = names
+        self._rng = random.Random(seed)
+        raw_ref = list(reference_vectors)
+        if len(raw_ref) >= 2:
+            self._rng.shuffle(raw_ref)
+            mid = len(raw_ref) // 2
+            raw_eval = raw_ref[:mid]
+            raw_train = raw_ref[mid:]
+        else:
+            raw_eval = raw_ref
+            raw_train = raw_ref
+        self._means, self._scales = _ref_moments(raw_train)
+        self._ref_eval = [self._standardize(row) for row in raw_eval]
+        self._ref_train = [self._standardize(row) for row in raw_train]
+        self._alternatives = tuple(float(q) for q in alternatives)
+        self._l2_reg = float(l2_reg)
+        self.alarm_threshold: float = 1.0 / alpha
+        self.wealth: float = 1.0
+        self.alarmed: bool = False
+        self.steps: int = 0
+        self.theta: list[float] = [0.0] * d
+        self.bias: float = 0.0
+        self._fitted: bool = False
+
+    def _standardize(self, vec: Sequence[float]) -> list[float]:
+        if len(vec) != self._dim:
+            raise ValueError(f"Expected vector of dimension {self._dim}, got {len(vec)}")
+        return [(float(vec[j]) - self._means[j]) / self._scales[j] for j in range(self._dim)]
+
+    def _sample_ref_slice(self, pool: Sequence[list[float]], n: int) -> list[list[float]]:
+        if n <= len(pool):
+            return self._rng.sample(pool, n)
+        return self._rng.choices(pool, k=n)
+
+    def _score(self, vec: Sequence[float]) -> float:
+        return self.bias + sum(w * x for w, x in zip(self.theta, vec, strict=True))
+
+    def _eval_pairwise(self, batch_std: Sequence[list[float]], ref_std: Sequence[list[float]]) -> int:
+        wins = 0
+        for xb, xr in zip(batch_std, ref_std, strict=True):
+            diff = self._score(xb) - self._score(xr)
+            if diff > 0.0 or (diff == 0.0 and self._rng.random() < 0.5):
+                wins += 1
+        return wins
+
+    def update(self, batch_vectors: Sequence[Sequence[float]]) -> DriftMonitorStep:
+        """Evaluate predictable classifier on batch vs fresh reference slice, then refit."""
+        if not batch_vectors:
+            return DriftMonitorStep(step=self.steps, e_value=1.0, wealth=self.wealth, accuracy=0.5, alarmed=self.alarmed)
+        batch_std = [self._standardize(row) for row in batch_vectors]
+        m = len(batch_std)
+        if self._fitted:
+            wins = self._eval_pairwise(batch_std, self._sample_ref_slice(self._ref_eval, m))
+            e_val = _binomial_e_value(wins, m, self._alternatives)
+            acc = wins / m
+            self.wealth *= e_val
+            if self.wealth >= self.alarm_threshold:
+                self.alarmed = True
+        else:
+            e_val = 1.0
+            acc = 0.5
+        self.theta, self.bias = _fit_logistic_l2(batch_std, self._sample_ref_slice(self._ref_train, m), l2_reg=self._l2_reg)
+        self._fitted = True
+        self.steps += 1
+        return DriftMonitorStep(step=self.steps, e_value=e_val, wealth=self.wealth, accuracy=acc, alarmed=self.alarmed)
+
+    def top_drift_features(self, k: int = 2) -> list[tuple[str, float]]:
+        """Return top-k (feature_name, |theta|) pairs sorted by descending |theta|."""
+        ranked = sorted(((name, abs(w)) for name, w in zip(self.feature_names, self.theta, strict=True)), key=lambda item: (-item[1], item[0]))
+        return ranked[: max(0, k)]
+
+
+def update_online_em_m_gated(m_hat: float, obs_rate: float, step: int, *, shock_threshold: float = 0.25, eta_floor: float = 0.10, alpha_decay: float = 0.6) -> tuple[float, bool]:
+    """Cappe-Moulines gated stochastic approximation update for m-probabilities."""
+    if abs(obs_rate - m_hat) >= shock_threshold:
+        return _clamp_prob(m_hat), False
+    eta = min(1.0, max((max(int(step), 0) + 2) ** (-alpha_decay), eta_floor))
+    m_new = (1.0 - eta) * m_hat + eta * obs_rate
+    return _clamp_prob(m_new), True
+
+
+def compute_prior_shift_bits(n_base: int, n_curr: int) -> float:
+    """Compute Fellegi-Sunter prior shift in bits: log2(n_base / n_curr) when both > 0."""
+    if n_base <= 0 or n_curr <= 0:
+        return 0.0
+    return math.log2(n_base / n_curr)
