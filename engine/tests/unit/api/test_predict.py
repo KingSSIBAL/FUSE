@@ -1003,3 +1003,39 @@ def test_predict_status_empty_scored_parquet_fallback_and_cluster_metrics_defaul
         assert get_predict_status(store=st_id).clusters_count == 1
         _bump_cached_cluster_total(st_id, "0001", 77)
         assert get_predict_status(store=st_id).clusters_count == 77
+
+
+def test_preview_scored_pairs_single_duckdb_parquet_pass_and_pool_dir_guard(tmp_path: Path) -> None:
+    """Verify PA3-A6-04 & PA4-A6-02: preview_scored_pairs reads count/schema from pyarrow footers and _is_pool_ready ignores .parquet directories."""
+    with ProjectStore(tmp_path / "proj_single_pass") as st:
+        st.initialize_layout("SinglePass")
+        bh = "c" * 16
+        pool_dir = st.project_dir / "pairs" / bh / "pool"
+        scored_dir = st.project_dir / "pairs" / bh / "scored" / "v0001"
+        (pool_dir / "partitioned_dir.parquet").mkdir(parents=True, exist_ok=True)
+        (scored_dir / "bogus_dir.parquet").mkdir(parents=True, exist_ok=True)
+        with st.get_sqlite_session() as s:
+            s.add(ModelVersion(version="v0001", kind="em", blocking_hash=bh, settings_json={}, applied=True))
+            s.commit()
+
+        # Directory ending in .parquet must NOT set pool_ready=True
+        assert get_predict_status(store=st).pool_ready is False
+
+        pq.write_table(pa.table({"unique_id_l": ["1", "3"], "unique_id_r": ["2", "4"], "match_weight": [2.0, 5.0]}), scored_dir / "part_0.parquet")
+        real_con = st.get_duckdb_cursor()
+        executed_sql: list[str] = []
+
+        class _SpyCon:
+            def execute(self, sql: str, params: Any = None) -> Any:
+                executed_sql.append(sql)
+                return real_con.execute(sql, params) if params is not None else real_con.execute(sql)
+
+            def close(self) -> None:
+                real_con.close()
+
+        with patch.object(st, "get_duckdb_cursor", return_value=_SpyCon()):
+            res = preview_scored_pairs(limit=10, offset=0, model_version="v0001", store=st)
+        assert res.total == 2
+        assert len(res.rows) == 2
+        read_pq_queries = [q for q in executed_sql if "read_parquet" in q.lower()]
+        assert len(read_pq_queries) == 1

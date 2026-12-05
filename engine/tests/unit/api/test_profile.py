@@ -150,3 +150,35 @@ async def test_profile_semantic_types_override(client: AsyncClient, temp_project
     pb_res = (await client.get("/api/v1/profile", params={"source_name": "src_b"})).json()
     assert pa_res["columns"][0]["suggested_semantic_type"] == "postal_code"
     assert pb_res["columns"][0]["suggested_semantic_type"] == "numeric_id"
+
+
+@pytest.mark.asyncio
+async def test_profile_rejects_non_src_table_and_ignores_parquet_directory(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify T3-08 (non-src_ table rejected) and PA1-A3-04 (.parquet directory ignored during default-source resolution)."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR)")
+    (temp_project_store.sources_dir / "fake_dir.parquet").mkdir(parents=True, exist_ok=True)
+    temp_project_store.update_config(lambda c: c.update({"sources": []}))
+
+    r_non_src = await client.post("/api/v1/profile", json={"source_name": "scored_pairs"})
+    assert r_non_src.status_code == 404
+    assert r_non_src.json()["code"] == "SOURCE_NOT_FOUND"
+
+    r_def = await client.post("/api/v1/profile", json={"source_name": "default"})
+    assert r_def.status_code == 404
+    assert r_def.json()["code"] == "SOURCE_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_semantic_types_default_source_scoping_single_vs_multi_source(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify PUT /api/v1/profile/semantic-types with source_name='default' mirrors single-source prefix only on 1-source projects."""
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "only_src"}], "semantic_types": {}})
+    r_single = await client.put("/api/v1/profile/semantic-types", json={"source_name": "default", "semantic_types": {"code": "postal_code"}})
+    assert r_single.status_code == 200
+    assert temp_project_store.read_config()["semantic_types"] == {"code": "postal_code", "only_src.code": "postal_code"}
+
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "src_a"}, {"name": "src_b"}], "semantic_types": {}})
+    r_multi = await client.put("/api/v1/profile/semantic-types", json={"source_name": "default", "semantic_types": {"code": "email"}})
+    assert r_multi.status_code == 200
+    assert temp_project_store.read_config()["semantic_types"] == {"code": "email"}
+    assert (await client.put("/api/v1/profile/semantic-types", json={"source_name": "bad!src", "semantic_types": {"code": "email"}})).status_code == 400

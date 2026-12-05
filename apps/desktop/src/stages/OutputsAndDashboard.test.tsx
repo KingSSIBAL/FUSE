@@ -919,13 +919,13 @@ describe('IncrementalMatchingView multiple candidate actions and ExportPanel for
 
       saveDialogSpy.mockRejectedValueOnce(new Error('Dialog crashed'));
       fireEvent.click(exportBtn);
-      await waitFor(() => expect(toastSpy).toHaveBeenCalledWith('Failed to open file picker.', 'Dialog crashed'));
+      await waitFor(() => expect(toastSpy).toHaveBeenCalledWith('Failed to open file picker: Dialog crashed'));
       expect(exportBtn.disabled).toBe(false);
       expect(exportPosts).toBe(0);
 
       isTauriSpy.mockReturnValue(false);
       fireEvent.click(exportBtn);
-      await waitFor(() => expect(toastSpy).toHaveBeenCalledWith('Export failed.', expect.stringContaining('Disk full')));
+      await waitFor(() => expect(toastSpy).toHaveBeenCalledWith('Export failed: Disk full'));
       expect(exportPosts).toBe(1);
       expect(exportBtn.disabled).toBe(false);
     } finally {

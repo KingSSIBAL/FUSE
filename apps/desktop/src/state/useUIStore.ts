@@ -1,11 +1,5 @@
 import { create } from 'zustand';
-import type { QueryClient } from '@tanstack/react-query';
-import type { ApiClient } from '@/api/client';
-import { queryKeys } from '@/api/queryKeys';
 import { registerStaleHandler, registerProjectIdGetter, type StaleOriginStage } from '@/lib/columnUtils';
-import { showToast } from '@/lib/toast';
-import { useJobProgressStore } from './useJobProgressStore';
-import { useJobStore } from './useJobStore';
 import { useReviewStore } from './useReviewStore';
 
 export type PipelineStage = 'projects' | 'ingest' | 'matching' | 'review' | 'outputs';
@@ -79,11 +73,11 @@ const SUB_STEPS: Record<PipelineStage, string> = { projects: 'list', ingest: 'so
 const LOCKED_STATUSES: Record<PipelineStage, StageStatusRecord> = { projects: { status: 'ready' }, ingest: { status: 'locked', reason: 'Open or create a project first' }, matching: { status: 'locked', reason: 'Complete data ingestion and normalization first' }, review: { status: 'locked', reason: 'Train a model and score candidate pairs first' }, outputs: { status: 'locked', reason: 'Execute clustering at threshold first' } };
 const CLEARED = { selectedProject: null, currentProjectId: null, projectMetadata: null, activeStage: 'projects' as PipelineStage, stageStatuses: LOCKED_STATUSES, isFocusMode: false, pendingAction: null, manualThresholdProject: null as string | null, activeSubStep: SUB_STEPS };
 const normVer = (v: string | number): string => String(v).replace(/^v/i, '') || '1';
-let linkModeSeq = 0;
-let seedSeq = 0;
+let projectStateEpoch = 0;
 let systemThemeCleanup: (() => void) | null = null;
 
-export const clampSeed = (v: number): number => (Number.isFinite(v) ? Math.max(0, Math.min(2147483647, Math.floor(v))) : 42);
+export const getProjectStateEpoch = (): number => projectStateEpoch;
+
 const makeMeta = (id: string): ProjectMetadata => ({ id, name: 'Untitled Project', path: '', linkMode: 'dedupe_only', seed: 42, activeModelVersion: null, isModelApplied: false, hasSources: false, isProfiled: false, isNormalized: false, hasModel: false, hasPredictions: false, hasClusters: false, labelCount: 0 });
 const deriveStatuses = (m: ProjectMetadata): Record<PipelineStage, StageStatusRecord> => { const mr = m.hasSources && m.isNormalized; return { projects: { status: 'done' }, ingest: { status: m.hasSources ? (m.isNormalized ? 'done' : 'ready') : 'ready' }, matching: { status: mr ? (m.hasClusters ? 'done' : 'ready') : 'locked', reason: mr ? undefined : 'Complete ingestion first' }, review: { status: m.hasPredictions ? 'ready' : 'locked', reason: m.hasPredictions ? undefined : 'Score candidate pairs first' }, outputs: { status: m.hasClusters ? 'ready' : 'locked', reason: m.hasClusters ? undefined : 'Run clustering first' } }; };
 
@@ -101,10 +95,6 @@ function writeStorage(key: string, value: string): void {
   } catch {
     /* ignore restricted storage */
   }
-}
-
-function resolveSystemTheme(): ThemeMode {
-  return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
 function readStoredThemePreference(): ThemePreference {
@@ -201,7 +191,7 @@ export const useUIStore = create<UIState>()((set, get) => {
     isStageUnlocked: (st) => { const { selectedProject, projectMetadata: m } = get(); return st === 'projects' ? true : !selectedProject || !m ? false : st === 'ingest' ? true : st === 'matching' ? m.hasSources && m.isNormalized : st === 'review' ? m.hasPredictions : m.hasClusters; },
     setActiveStage: (stage, subStep) => { if (!get().isStageUnlocked(stage)) return false; set((s) => ({ activeStage: stage, activeSubStep: subStep ? { ...s.activeSubStep, [stage]: subStep } : s.activeSubStep, isFocusMode: stage === 'review' ? s.isFocusMode : false })); return true; },
     setActiveSubStep: (stage, subStep) => set((s) => ({ activeSubStep: { ...s.activeSubStep, [stage]: subStep } })),
-    setSelectedProject: (id, metadata) => { if (!id) { linkModeSeq += 1; seedSeq += 1; set(CLEARED); return; } const switched = id !== get().selectedProject; if (switched) { linkModeSeq += 1; seedSeq += 1; } const m = metadata ?? makeMeta(id), reset = switched ? { isFocusMode: false, pendingAction: null, manualThresholdProject: null, activeSubStep: SUB_STEPS } : {}; set({ selectedProject: id, currentProjectId: id, projectMetadata: m, activeStage: 'ingest', stageStatuses: deriveStatuses(m), ...reset }); },
+    setSelectedProject: (id, metadata) => { if (!id) { projectStateEpoch += 1; set(CLEARED); return; } const switched = id !== get().selectedProject; if (switched) projectStateEpoch += 1; const m = metadata ?? makeMeta(id), reset = switched ? { isFocusMode: false, pendingAction: null, manualThresholdProject: null, activeSubStep: SUB_STEPS } : {}; set({ selectedProject: id, currentProjectId: id, projectMetadata: m, activeStage: 'ingest', stageStatuses: deriveStatuses(m), ...reset }); },
     updateProjectMetadata: (partial) => set((s) => {
       if (!s.projectMetadata) return s;
       const meta = { ...s.projectMetadata, ...partial }, derived = deriveStatuses(meta), next = { ...s.stageStatuses };
@@ -220,12 +210,11 @@ export const useUIStore = create<UIState>()((set, get) => {
     setFocusMode: (isFocusMode) => set({ isFocusMode }),
     setPendingAction: (pendingAction) => set({ pendingAction }),
     resetUIStore: () => {
-      linkModeSeq += 1;
-      seedSeq += 1;
+      projectStateEpoch += 1;
       systemThemeCleanup?.();
       systemThemeCleanup = null;
       const pref = readStoredThemePreference();
-      const resolvedTheme = pref === 'system' ? resolveSystemTheme() : pref;
+      const resolvedTheme = pref === 'system' ? bindSystemThemeListener(syncSystemScheme) : pref;
       const zoomState = computeDisplayZoomState();
       applyDocumentZoom(zoomState.fitToScreenZoom);
       set({
@@ -238,7 +227,6 @@ export const useUIStore = create<UIState>()((set, get) => {
         theme: resolvedTheme,
         ...zoomState,
       });
-      if (pref === 'system') applyThemePreference('system', false);
     },
     getNextStepGuidance: () => {
       const { selectedProject, projectMetadata: m } = get();
@@ -266,80 +254,11 @@ registerStaleHandler((stage, reason) => {
 
 registerProjectIdGetter(() => useUIStore.getState().selectedProject);
 
-export function invalidateMatchingCaches(qc?: QueryClient | null): void {
-  if (!qc) return;
-  for (const queryKey of [queryKeys.training.all, queryKeys.charts.all, queryKeys.dashboard.all, queryKeys.outputs.all, queryKeys.predict.all]) {
-    void qc.invalidateQueries({ queryKey });
-  }
-}
-
-export async function closeActiveWorkspace(client: ApiClient | null, queryClient?: QueryClient | null): Promise<boolean> {
-  const prevName = useUIStore.getState().projectMetadata?.name;
-  try {
-    if (client) await client.post('/api/v1/projects/close');
-    useUIStore.getState().closeModal();
-    useUIStore.getState().setSelectedProject(null);
-    useReviewStore.getState().resetReviewStore();
-    useJobStore.getState().clearJobs();
-    useJobProgressStore.getState().resetProgress();
-    if (queryClient) {
-      await queryClient.invalidateQueries({ queryKey: queryKeys.projects.list() });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.projects.status() });
-    }
-    showToast.info(prevName ? `Closed workspace "${prevName}".` : 'Closed active workspace.');
-    return true;
-  } catch (err: unknown) {
-    showToast.error(`Failed to close workspace: ${err instanceof Error ? err.message : String(err)}`);
-    return false;
-  }
-}
-
-export async function persistLinkModeChange(client: ApiClient | null, newMode: LinkMode): Promise<void> {
-  const s = useUIStore.getState(), prevMode = s.projectMetadata?.linkMode;
-  if (newMode === prevMode) return;
-  const reqProject = s.selectedProject, seq = ++linkModeSeq, prev = { ...s.stageStatuses };
-  s.updateProjectMetadata({ linkMode: newMode });
-  (['matching', 'review', 'outputs'] as PipelineStage[]).forEach((st) => {
-    if (useUIStore.getState().isStageUnlocked(st)) useUIStore.getState().setStageStatus(st, 'stale', `Link mode changed to ${newMode}`);
-  });
-  if (!client) return;
-  const isStale = () => seq !== linkModeSeq || useUIStore.getState().selectedProject !== reqProject;
-  try {
-    await client.put('/api/v1/projects/settings', { link_mode: newMode });
-    if (!isStale()) showToast.success(`Link mode updated to ${newMode}.`);
-  } catch (err: unknown) {
-    if (isStale()) return;
-    if (prevMode !== undefined) useUIStore.getState().updateProjectMetadata({ linkMode: prevMode });
-    (['matching', 'review', 'outputs'] as PipelineStage[]).forEach((st) => useUIStore.getState().setStageStatus(st, prev[st].status, prev[st].reason, prev[st].origin));
-    showToast.error(`Failed to update link mode: ${err instanceof Error ? err.message : String(err)}`);
-  }
-}
-
-export async function persistSeedChange(client: ApiClient | null, newSeed: number, queryClient?: QueryClient | null): Promise<void> {
-  const s = useUIStore.getState(), cleanSeed = clampSeed(newSeed), prevSeed = s.projectMetadata?.seed ?? 42;
-  if (cleanSeed === prevSeed) return;
-  const reqProject = s.selectedProject, seq = ++seedSeq, prev = { ...s.stageStatuses };
-  s.updateProjectMetadata({ seed: cleanSeed });
-  (['matching', 'review', 'outputs'] as PipelineStage[]).forEach((st) => {
-    if (useUIStore.getState().isStageUnlocked(st)) useUIStore.getState().setStageStatus(st, 'stale', `Random seed changed to ${String(cleanSeed)}`);
-  });
-  if (!client) return;
-  const isStale = () => seq !== seedSeq || useUIStore.getState().selectedProject !== reqProject;
-  try {
-    await client.put('/api/v1/projects/settings', { seed: cleanSeed });
-    if (isStale()) return;
-    if (queryClient) {
-      for (const key of [queryKeys.projects.config(), queryKeys.charts.all, queryKeys.profile.all, queryKeys.outputs.all, queryKeys.dashboard.all]) {
-        void queryClient.invalidateQueries({ queryKey: key });
-      }
-    }
-    showToast.success(`Random seed updated to ${String(cleanSeed)}.`);
-  } catch (err: unknown) {
-    if (isStale()) return;
-    useUIStore.getState().updateProjectMetadata({ seed: prevSeed });
-    (['matching', 'review', 'outputs'] as PipelineStage[]).forEach((st) => {
-      useUIStore.getState().setStageStatus(st, prev[st].status, prev[st].reason, prev[st].origin);
-    });
-    showToast.error(`Failed to update random seed: ${err instanceof Error ? err.message : String(err)}`);
-  }
-}
+export {
+  clampSeed,
+  closeActiveWorkspace,
+  invalidateMatchingCaches,
+  persistLinkModeChange,
+  persistSeedChange,
+  setActiveQueryClient,
+} from './workspacePersistence';

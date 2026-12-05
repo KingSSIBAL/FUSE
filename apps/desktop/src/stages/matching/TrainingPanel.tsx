@@ -5,20 +5,15 @@ import { useQueryClient } from '@tanstack/react-query';
 import { waitForJob } from '@/api/client';
 import type { ModelVersionSummary as ApiModelVersionSummary } from '@/api/generated/model';
 import { useEngine } from '@/context/EngineContext';
+import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { clampSeed, invalidateMatchingCaches, useUIStore } from '@/state/useUIStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { markDownstreamStale } from '@/lib/columnUtils';
+import { roundThreshold } from '@/lib/format';
 import { showToast } from '@/lib/toast';
-import { TrainingOptionsPanel, type TrainingOptions } from '@/features/matching/TrainingOptionsPanel';
+import { DEFAULT_TRAINING_OPTIONS, TrainingOptionsPanel, type TrainingOptions } from '@/features/matching/TrainingOptionsPanel';
 
 interface ModelVersionSummary { version: number; trainingMode: string; f1Estimate?: number | undefined; isApplied: boolean; }
-
-const DEFAULT_TRAINING_OPTIONS: TrainingOptions = {
-  kind: 'em', maxIterations: 25, recordSampleProportion: null, maxPairs: null, emConvergence: null,
-  fixUProbabilities: true, estimateWithoutTermFrequencies: true, materializeTfTables: true, trainingRule: '', deterministicMatchingRules: '',
-};
-
-const roundThreshold = (v: number): number => Math.max(-60, Math.min(60, Number(v.toFixed(1)))) || 0;
 
 function buildTrainingRequestPayload(seed: number, options: TrainingOptions): Record<string, unknown> {
   const trainingRule = options.trainingRule.trim();
@@ -44,10 +39,7 @@ export interface TrainingPanelProps {
 export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanelProps): React.JSX.Element {
   const { client } = useEngine();
   const queryClient = useQueryClient();
-  const selectedProject = useUIStore((s) => s.selectedProject);
   const storeSeed = useUIStore((s) => s.projectMetadata?.seed);
-  const [fallbackSeedState, setFallbackSeedState] = useState<{ proj: string | null; seed: number }>({ proj: selectedProject, seed: 42 });
-  const effectiveSeed = clampSeed(storeSeed ?? (fallbackSeedState.proj === selectedProject ? fallbackSeedState.seed : 42));
   const [isTraining, setIsTraining] = useState(false);
   const [applyingVer, setApplyingVer] = useState<number | null>(null);
   const [rollingBackVer, setRollingBackVer] = useState<number | null>(null);
@@ -59,35 +51,16 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
   const applyingRef = useRef(false);
   const rollingBackRef = useRef(false);
   const deletingRef = useRef(false);
-  const mountedRef = useRef(true);
   const onAppliedRef = useRef(onModelApplied);
-  const projectRef = useRef(selectedProject);
-  const projectSeqRef = useRef(0);
   const runSeqRef = useRef(0);
   const modelsSeqRef = useRef(0);
   const seedHydratedRef = useRef(false);
   const seedPromiseRef = useRef<Promise<{ seed?: number | null } | null> | null>(null);
-  projectRef.current = selectedProject;
   onAppliedRef.current = onModelApplied;
   const jobPercentage = useJobProgressStore((s) => s.percentage);
   const jobStep = useJobProgressStore((s) => s.step);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      runningRef.current = false;
-      applyingRef.current = false;
-      rollingBackRef.current = false;
-      deletingRef.current = false;
-      projectSeqRef.current += 1;
-      runSeqRef.current += 1;
-      modelsSeqRef.current += 1;
-    };
-  }, []);
-
-  useEffect(() => {
-    projectSeqRef.current += 1;
+  const { selectedProject, projectRef, mountedRef, captureGuard } = useProjectGuard(() => {
     runSeqRef.current += 1;
     modelsSeqRef.current += 1;
     jobIdRef.current = null;
@@ -103,17 +76,30 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     seedHydratedRef.current = false;
     seedPromiseRef.current = null;
     setTrainingOptions(DEFAULT_TRAINING_OPTIONS);
-  }, [selectedProject]);
+  });
+
+  const [fallbackSeedState, setFallbackSeedState] = useState<{ proj: string | null; seed: number }>({ proj: selectedProject, seed: 42 });
+  const effectiveSeed = clampSeed(storeSeed ?? (fallbackSeedState.proj === selectedProject ? fallbackSeedState.seed : 42));
+
+  useEffect(() => () => {
+    runningRef.current = false;
+    applyingRef.current = false;
+    rollingBackRef.current = false;
+    deletingRef.current = false;
+    runSeqRef.current += 1;
+    modelsSeqRef.current += 1;
+  }, []);
 
   const hydrateSeed = useCallback(async (): Promise<number> => {
     const existing = useUIStore.getState().projectMetadata?.seed;
     if (!client || existing !== undefined || seedHydratedRef.current) return clampSeed(existing ?? effectiveSeed);
-    const reqProject = projectRef.current, projSeq = projectSeqRef.current;
+    const reqProject = projectRef.current;
+    const isProjectStale = captureGuard();
     const req = seedPromiseRef.current ?? client.get<{ seed?: number | null }>('/api/v1/projects/config').catch(() => null);
     seedPromiseRef.current = req;
     const cfg = await req;
     if (seedPromiseRef.current === req) seedPromiseRef.current = null;
-    if (!mountedRef.current || projectRef.current !== reqProject || projectSeqRef.current !== projSeq) return effectiveSeed;
+    if (isProjectStale()) return effectiveSeed;
     seedHydratedRef.current = true;
     const latest = useUIStore.getState().projectMetadata?.seed;
     if (latest !== undefined) return clampSeed(latest);
@@ -122,14 +108,15 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     setFallbackSeedState({ proj: reqProject, seed: hydrated });
     useUIStore.getState().updateProjectMetadata({ seed: hydrated });
     return hydrated;
-  }, [client, effectiveSeed]);
+  }, [captureGuard, client, effectiveSeed, projectRef]);
 
   useEffect(() => { if (isActive && storeSeed === undefined) void hydrateSeed(); }, [hydrateSeed, isActive, selectedProject, storeSeed]);
 
   const loadModels = useCallback((syncThreshold = false) => {
     if (!client || !mountedRef.current) return;
-    const reqProject = projectRef.current, projSeq = projectSeqRef.current, modSeq = ++modelsSeqRef.current;
-    const isStale = () => !mountedRef.current || projectRef.current !== reqProject || projectSeqRef.current !== projSeq || modelsSeqRef.current !== modSeq;
+    const isProjectStale = captureGuard();
+    const modSeq = ++modelsSeqRef.current;
+    const isStale = () => isProjectStale() || modelsSeqRef.current !== modSeq;
     client.get<{ rows?: Array<Partial<ApiModelVersionSummary> & { version?: string | number }> }>('/api/v1/training/models')
       .then((res) => {
         if (isStale() || !Array.isArray(res?.rows)) return;
@@ -151,18 +138,19 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
         if (active) onAppliedRef.current?.(active.version);
       })
       .catch((err: unknown) => {
-        if (!isStale()) showToast.error(`Failed to load model history: ${err instanceof Error ? err.message : String(err)}`);
+        if (!isStale()) showToast.problem('Failed to load model history', err);
       });
-  }, [client]);
+  }, [captureGuard, client, mountedRef]);
 
   useEffect(() => { if (isActive) loadModels(); }, [isActive, loadModels, selectedProject]);
 
   const runTrainingPipeline = useCallback(async () => {
     if (!client || runningRef.current || applyingRef.current || rollingBackRef.current || deletingRef.current || jobIdRef.current) return;
-    const reqProject = projectRef.current, projSeq = projectSeqRef.current, runSeq = ++runSeqRef.current;
+    const isProjectStale = captureGuard();
+    const runSeq = ++runSeqRef.current;
     const trainedKind = trainingOptions.kind;
     runningRef.current = true;
-    const isStale = () => !mountedRef.current || !runningRef.current || projectRef.current !== reqProject || projectSeqRef.current !== projSeq || runSeqRef.current !== runSeq;
+    const isStale = () => !runningRef.current || isProjectStale() || runSeqRef.current !== runSeq;
     setIsTraining(true);
     try {
       const cleanSeed = await hydrateSeed();
@@ -183,9 +171,9 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     } catch (err: unknown) {
       if (isStale()) return;
       jobIdRef.current = null; runningRef.current = false; setIsTraining(false);
-      showToast.error(`Training failed: ${err instanceof Error ? err.message : String(err)}`);
+      showToast.problem('Training failed', err);
     }
-  }, [client, hydrateSeed, loadModels, queryClient, trainingOptions]);
+  }, [captureGuard, client, hydrateSeed, loadModels, queryClient, trainingOptions]);
 
   const pendingAction = useUIStore((s) => s.pendingAction);
   useEffect(() => {
@@ -195,10 +183,11 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
 
   const handleApply = async (ver: number) => {
     if (!client || applyingRef.current || rollingBackRef.current || deletingRef.current || runningRef.current) return;
-    const reqProject = projectRef.current, projSeq = projectSeqRef.current, runSeq = ++runSeqRef.current;
+    const isProjectStale = captureGuard();
+    const runSeq = ++runSeqRef.current;
     applyingRef.current = true;
     setApplyingVer(ver);
-    const isStale = () => !mountedRef.current || !applyingRef.current || projectRef.current !== reqProject || projectSeqRef.current !== projSeq || runSeqRef.current !== runSeq;
+    const isStale = () => !applyingRef.current || isProjectStale() || runSeqRef.current !== runSeq;
     try {
       const res = await client.post<{ threshold_weight?: number | null }>(`/api/v1/training/models/v${ver}/apply`);
       if (isStale()) return;
@@ -215,16 +204,17 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     } catch (err: unknown) {
       if (isStale()) return;
       applyingRef.current = false; setApplyingVer(null);
-      showToast.error(`Apply failed: ${err instanceof Error ? err.message : String(err)}`);
+      showToast.problem('Apply failed', err);
     }
   };
 
   const handleRollback = async (ver: number) => {
     if (!client || rollingBackRef.current || applyingRef.current || deletingRef.current || runningRef.current) return;
-    const reqProject = projectRef.current, projSeq = projectSeqRef.current, runSeq = ++runSeqRef.current;
+    const isProjectStale = captureGuard();
+    const runSeq = ++runSeqRef.current;
     rollingBackRef.current = true;
     setRollingBackVer(ver);
-    const isStale = () => !mountedRef.current || !rollingBackRef.current || projectRef.current !== reqProject || projectSeqRef.current !== projSeq || runSeqRef.current !== runSeq;
+    const isStale = () => !rollingBackRef.current || isProjectStale() || runSeqRef.current !== runSeq;
     try {
       const res = await client.post<{ threshold_weight?: number | null }>(`/api/v1/training/models/v${ver}/rollback`);
       if (isStale()) return;
@@ -241,16 +231,17 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     } catch (err: unknown) {
       if (isStale()) return;
       rollingBackRef.current = false; setRollingBackVer(null);
-      showToast.error(`Rollback failed: ${err instanceof Error ? err.message : String(err)}`);
+      showToast.problem('Rollback failed', err);
     }
   };
 
   const handleDelete = async (ver: number) => {
     if (!client || deletingRef.current || applyingRef.current || rollingBackRef.current || runningRef.current) return;
-    const reqProject = projectRef.current, projSeq = projectSeqRef.current, runSeq = ++runSeqRef.current;
+    const isProjectStale = captureGuard();
+    const runSeq = ++runSeqRef.current;
     deletingRef.current = true;
     setDeletingVer(ver);
-    const isStale = () => !mountedRef.current || !deletingRef.current || projectRef.current !== reqProject || projectSeqRef.current !== projSeq || runSeqRef.current !== runSeq;
+    const isStale = () => !deletingRef.current || isProjectStale() || runSeqRef.current !== runSeq;
     try {
       await client.del(`/api/v1/training/models/v${ver}`);
       if (isStale()) return;
@@ -263,7 +254,7 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     } catch (err: unknown) {
       if (isStale()) return;
       deletingRef.current = false; setDeletingVer(null);
-      showToast.error(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
+      showToast.problem('Delete failed', err);
     }
   };
 

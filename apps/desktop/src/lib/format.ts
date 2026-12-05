@@ -1,9 +1,27 @@
 const INT_FORMATTER = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 
+export function asStr(v: unknown, fallback = ''): string {
+  if (typeof v === 'string' && v) return v;
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  return fallback;
+}
+
+export function roundThreshold(v: number): number {
+  return Math.max(-60, Math.min(60, Number(v.toFixed(1)))) || 0;
+}
+
+export function normalizeModelVer(raw: string | number): string {
+  const s = String(raw).trim().replace(/^v+/i, '');
+  const m = /^0*(\d+)$/.exec(s);
+  return (m?.[1] ?? s.toLowerCase()) || '1';
+}
+
 export function formatBytes(bytes?: number | null, decimals = 1, fallback = '0 MB'): string {
-  if (bytes === undefined || bytes === null || Number.isNaN(bytes)) return fallback;
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes)) return fallback;
   const gb = bytes / (1024 * 1024 * 1024);
-  return gb >= 1 ? `${gb.toFixed(decimals)} GB` : `${Math.round(bytes / (1024 * 1024))} MB`;
+  if (gb >= 1) return `${gb.toFixed(decimals)} GB`;
+  const mb = Math.round(bytes / (1024 * 1024)) || 0;
+  return `${mb} MB`;
 }
 
 export function formatInt(n?: number | null, fallback = '—'): string {

@@ -133,12 +133,13 @@ def test_pandas_numpy_network_and_architecture_quarantine(tmp_path: Path) -> Non
 
 
 def test_duckdb_offline_extensions_and_v4_relation_registration(tmp_path: Path) -> None:
-    """Enforce NFR-S1 offline DuckDB settings and V4 relation/Arrow registration (never pass file path strings to db_api.register)."""
+    """Enforce NFR-S1 offline DuckDB settings (including allow_community_extensions=false post-load) and V4 relation registration."""
     with ProjectStore.open_project(tmp_path / "offline_proj") as store:
         con = store.get_duckdb_connection()
-        flags = dict(con.execute("SELECT name, value FROM duckdb_settings() WHERE name IN ('autoinstall_known_extensions', 'autoload_known_extensions')").fetchall())
+        flags = dict(con.execute("SELECT name, value FROM duckdb_settings() WHERE name IN ('autoinstall_known_extensions', 'autoload_known_extensions', 'allow_community_extensions')").fetchall())
         assert flags.get("autoinstall_known_extensions") == "false"
         assert flags.get("autoload_known_extensions") == "false"
+        assert flags.get("allow_community_extensions") == "false"
 
         src_pq = store.sources_dir / "people.parquet"
         pq.write_table(pa.table({"unique_id": [1, 2], "first_name": ["Ada", "Bob"]}), src_pq)
@@ -316,8 +317,14 @@ def test_custom_orjson_response_coercion_and_fallbacks(tmp_path: Path) -> None:
     uid = uuid.UUID("018f3a3e-48a1-7b00-84cf-61ad359b38a0")
     huge = (1 << 53) + 42
     macro = MacroDefinition(id="m_json", name="J", input_column="a", output_column="b", steps=[MacroStep(type="trim")])
-    legacy_dict_obj = SimpleNamespace(dict=lambda: {"legacy": huge})
+    v2_dump_obj = SimpleNamespace(model_dump=lambda **_kw: {"v2": huge})
     slot_obj = SimpleNamespace(tag="slot_val")
+
+    class _PydanticV1Only:
+        __slots__ = ()
+
+        def dict(self) -> dict[str, int]:
+            return {"legacy": 1}
 
     rendered = CustomORJSONResponse(
         content={
@@ -328,7 +335,7 @@ def test_custom_orjson_response_coercion_and_fallbacks(tmp_path: Path) -> None:
             "raw_b": b"hello",
             "dt": datetime(2026, 1, 1, tzinfo=UTC),
             "model": macro,
-            "legacy": legacy_dict_obj,
+            "v2_dump": v2_dump_obj,
             "slot": slot_obj,
             "box": _BigIntBox(pair_id=huge, ok=True),
             "tup": (huge, 7, False),
@@ -340,7 +347,9 @@ def test_custom_orjson_response_coercion_and_fallbacks(tmp_path: Path) -> None:
     assert decoded["set_v"] == ["only"]
     assert decoded["raw_b"] == "hello"
     assert decoded["model"]["id"] == "m_json"
-    assert decoded["legacy"] == {"legacy": str(huge)}
+    assert decoded["v2_dump"] == {"v2": str(huge)}
+    with pytest.raises(TypeError, match="not JSON serializable"):
+        custom_orjson_default(_PydanticV1Only())
     assert decoded["slot"] == {"tag": "slot_val"}
     assert decoded["box"] == {"pair_id": str(huge), "ok": True}
     assert decoded["tup"] == [str(huge), 7, False]
@@ -431,7 +440,7 @@ def test_unhandled_exception_handler_omits_raw_pii_and_maps_ingest_error() -> No
     async def _ingest_err() -> None:
         raise IngestReaderError("Malformed reader header")
 
-    with TestClient(app, raise_server_exceptions=False) as test_client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as test_client:
         r500 = test_client.get("/_test/boom")
         r400 = test_client.get("/_test/ingest-err")
 

@@ -3,12 +3,25 @@ import fc from 'fast-check';
 import { formatBytes, formatInt, formatProb, formatWeight } from './format';
 
 describe('lib/format numeric and byte formatters (DESIGN_BRIEF.md §4)', () => {
-  it('keeps formatBytes intact across nullish, MB, and GB ranges', () => {
+  it('keeps formatBytes intact across nullish, non-finite, negative-zero, MB, and GB ranges', () => {
     expect(formatBytes(undefined)).toBe('0 MB');
     expect(formatBytes(null, 1, '—')).toBe('—');
     expect(formatBytes(Number.NaN)).toBe('0 MB');
+    expect(formatBytes(Number.POSITIVE_INFINITY)).toBe('0 MB');
+    expect(formatBytes(Number.NEGATIVE_INFINITY, 1, '—')).toBe('—');
+    expect(formatBytes('512' as unknown as number)).toBe('0 MB');
+    expect(formatBytes(-0)).toBe('0 MB');
+    expect(formatBytes(-512)).toBe('0 MB');
     expect(formatBytes(512 * 1024 * 1024)).toBe('512 MB');
     expect(formatBytes(2.5 * 1024 * 1024 * 1024, 2)).toBe('2.50 GB');
+
+    fc.assert(
+      fc.property(fc.double({ min: -500_000, max: 1e13, noNaN: true, noDefaultInfinity: true }), (b) => {
+        const out = formatBytes(b);
+        expect(out).not.toBe('-0 MB');
+        expect(out).not.toContain('Infinity');
+      }),
+    );
   });
 
   it('formats integers with en-US thousands separators via formatInt', () => {

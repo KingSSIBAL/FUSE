@@ -1,0 +1,540 @@
+"""Unit tests for tools/check_drift.py, tools/check_academic_site.py, and Wave 1-3 tooling/release regressions."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import re
+import sqlite3
+import sys
+import tomllib
+from contextlib import closing
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+import yaml
+
+from fused_engine import __version__
+from fused_engine.schemas import HealthResponse
+from fused_engine.storage.models import Meta
+
+if TYPE_CHECKING:
+    from _pytest.capture import CaptureFixture
+    from _pytest.monkeypatch import MonkeyPatch
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _load_tool(name: str, filename: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name, _REPO_ROOT / "tools" / filename)
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _parse_ps1_modmap(ps1_text: str) -> dict[str, list[str]]:
+    block_match = re.search(r"\$modMap\s*=\s*@\{(.*?)\n\}", ps1_text, flags=re.DOTALL)
+    assert block_match is not None
+    entries = re.findall(r'^\s*"([^"]+)"\s*=\s*"([^"]+)"\s*$', block_match.group(1), flags=re.MULTILINE)
+    assert entries
+    return {mod: tests.split() for mod, tests in entries}
+
+
+def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: str = "2026-12-03") -> None:
+    (root / "apps/desktop/src-tauri/src").mkdir(parents=True, exist_ok=True)
+    (root / "engine/src/fused_engine").mkdir(parents=True, exist_ok=True)
+    (root / "site/assets").mkdir(parents=True, exist_ok=True)
+    (root / "package.json").write_text(json.dumps({"version": version}), encoding="utf-8")
+    (root / "apps/desktop/package.json").write_text(json.dumps({"version": version}), encoding="utf-8")
+    (root / "apps/desktop/src-tauri/Cargo.toml").write_text(f'[package]\nname = "fuse-desktop"\nversion = "{version}"\n', encoding="utf-8")
+    (root / "apps/desktop/src-tauri/tauri.conf.json").write_text(json.dumps({"version": version}), encoding="utf-8")
+    (root / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text(f'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><assemblyIdentity version="{version}.0" name="FUSE"/></assembly>', encoding="utf-8")
+    (root / "apps/desktop/src-tauri/src/supervisor.rs").write_text(f'fn default_version() -> String {{ "{version}".to_string() }}\n', encoding="utf-8")
+    (root / "engine/pyproject.toml").write_text(f'[project]\nname = "fused-engine"\nversion = "{version}"\n', encoding="utf-8")
+    (root / "engine/src/fused_engine/__init__.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
+    (root / "CITATION.cff").write_text(f'cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nversion: "{version}"\ndate-released: "{rel_date}"\nlicense: "GPL-3.0-or-later"\n', encoding="utf-8")
+    (root / "site/cite.html").write_text(f'<pre id="cff-download-source">\nversion: "{version}"\ndate-released: "{rel_date}"\n</pre>\n', encoding="utf-8")
+    (root / "site/assets/citation-studio.js").write_text(f'const CFF = `\nversion: "{version}"\ndate-released: "{rel_date}"\n`;\n', encoding="utf-8")
+    (root / "site/index.html").write_text(f"<span>Published {rel_date}</span>\n", encoding="utf-8")
+
+
+def _html_page(filename: str, title: str, h1: str, *, lab_id: str | None = None, extra_body: str = "", extra_head: str = "") -> str:
+    lab_div = f'<div id="{lab_id}">lab</div>' if lab_id else ""
+    nav_items = ("index.html", "methodology.html", "systems.html", "benchmarks.html", "cite.html")
+    nav_links = "".join(f'<a href="{n}"{' aria-current="page"' if n == filename else ""}>{n}</a>' for n in nav_items)
+    return (
+        f"<!doctype html><html><head><title>{title}</title>"
+        f'<link rel="stylesheet" href="assets/styles.css">{extra_head}</head>'
+        f'<body><nav>{nav_links}</nav><main id="main-content"><h1 id="top">{h1}</h1>'
+        f"{lab_div}{extra_body}</main></body></html>"
+    )
+
+
+def _write_synthetic_site(root: Path) -> None:
+    (root / "site/assets").mkdir(parents=True, exist_ok=True)
+    (root / ".github/workflows").mkdir(parents=True, exist_ok=True)
+    for asset in ("styles.css", "site.js", "b3-lab.js", "benchmark-explorer.js", "citation-studio.js"):
+        (root / "site/assets" / asset).write_text("/* valid offline asset */\n", encoding="utf-8")
+    pages: list[tuple[str, str, str, str | None]] = [
+        ("index.html", "FUSE Overview", "Overview Heading", None),
+        ("methodology.html", "FUSE Methodology", "Methodology Heading", "fs-lab"),
+        ("systems.html", "FUSE Systems", "Systems Heading", "b3-lab"),
+        ("benchmarks.html", "FUSE Benchmarks", "Benchmarks Heading", "benchmark-explorer"),
+        ("cite.html", "FUSE Citation", "Citation Heading", "citation-studio"),
+    ]
+    for fname, title, h1, lab in pages:
+        (root / "site" / fname).write_text(_html_page(fname, title, h1, lab_id=lab), encoding="utf-8")
+    (root / "CITATION.cff").write_text('cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nlicense: "GPL-3.0-or-later"\n', encoding="utf-8")
+    (root / ".github/workflows/pages.yml").write_text("permissions: {}\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n", encoding="utf-8")
+
+
+def test_check_drift_real_repo_and_synthetic_happy_path(tmp_path: Path) -> None:
+    """Verify check_version_parity succeeds on the live v0.4.0 repo and with both literal and env!(CARGO_PKG_VERSION) supervisor.rs."""
+    drift = _load_tool("fuse_test_check_drift", "check_drift.py")
+    assert drift.check_version_parity(_REPO_ROOT) == "0.4.0"
+
+    _write_synthetic_version_tree(tmp_path, version="1.2.3", rel_date="2026-12-03")
+    assert drift.check_version_parity(tmp_path) == "1.2.3"
+
+    (tmp_path / "apps/desktop/src-tauri/src/supervisor.rs").write_text('fn default_version() -> String {\n    env!("CARGO_PKG_VERSION").to_string()\n}\n', encoding="utf-8")
+    assert drift.check_version_parity(tmp_path) == "1.2.3"
+
+
+def test_check_drift_version_and_citation_failure_modes(tmp_path: Path) -> None:
+    """Verify check_version_parity catches version drift, CFF drift, invalid semver, and site date drift."""
+    drift = _load_tool("fuse_test_check_drift_fail", "check_drift.py")
+    _write_synthetic_version_tree(tmp_path)
+
+    (tmp_path / "CITATION.cff").write_text('cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nversion: "0.2.9"\ndate-released: "2026-12-03"\nlicense: "GPL-3.0-or-later"\n', encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"Version parity drift.*CITATION\.cff"):
+        drift.check_version_parity(tmp_path)
+
+    _write_synthetic_version_tree(tmp_path)
+    (tmp_path / "site/cite.html").write_text('version: "0.3.0"\ndate-released: "2026-12-02"\n', encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"Citation metadata drift.*site/cite\.html"):
+        drift.check_version_parity(tmp_path)
+
+    _write_synthetic_version_tree(tmp_path)
+    (tmp_path / "site/index.html").write_text("<span>Published 2026-12-01</span>\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"Citation metadata drift.*site/index\.html"):
+        drift.check_version_parity(tmp_path)
+
+    _write_synthetic_version_tree(tmp_path)
+    (tmp_path / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text('<assembly xmlns="urn:schemas-microsoft-com:asm.v1"><assemblyIdentity version="0.3.1.0" name="FUSE"/></assembly>', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="windows-app-manifest"):
+        drift.check_version_parity(tmp_path)
+
+    _write_synthetic_version_tree(tmp_path, version="0.3")
+    with pytest.raises(RuntimeError, match=r"not X\.Y\.Z semver"):
+        drift.check_version_parity(tmp_path)
+
+
+def test_check_drift_bundle_budget_ceiling_and_missing_chunk(tmp_path: Path) -> None:
+    """Verify check_bundle_budget enforces the 300 KB Vite entry ceiling and rejects missing builds."""
+    drift = _load_tool("fuse_test_check_drift_bundle", "check_drift.py")
+    assets = tmp_path / "apps/desktop/dist/assets"
+    assets.mkdir(parents=True)
+
+    with pytest.raises(RuntimeError, match="No dist/assets/index-"):
+        drift.check_bundle_budget(tmp_path)
+
+    chunk = assets / "index-abc123.js"
+    chunk.write_bytes(b"x" * (drift.BUNDLE_CEILING_BYTES - 1))
+    drift.check_bundle_budget(tmp_path)
+
+    chunk.write_bytes(b"x" * drift.BUNDLE_CEILING_BYTES)
+    with pytest.raises(RuntimeError, match=">= 300 KB"):
+        drift.check_bundle_budget(tmp_path)
+
+
+def test_check_academic_site_real_repo_and_case_insensitive_schemes(tmp_path: Path) -> None:
+    """Verify check_academic_site passes on live repo, allows HTTP(S)://, MAILTO:, DATA:, and drops --subset."""
+    site_mod = _load_tool("fuse_test_site_ok", "check_academic_site.py")
+    assert site_mod.check_academic_site(_REPO_ROOT) == []
+    assert site_mod.main(["--root", str(_REPO_ROOT)]) == 0
+
+    with pytest.raises(SystemExit):
+        site_mod.main(["--subset", "deep"])
+
+    _write_synthetic_site(tmp_path)
+    (tmp_path / "site/assets/styles.css").write_text(".a{background:url('DATA:image/gif;base64,R0lGODlhAQABAAAAACw=');clip-path:url(#top);}\n", encoding="utf-8")
+    links = (
+        '<a href="HTTPS://github.com/KingSSIBAL/FUSE">Repo</a>'
+        '<a href="HTTP://example.org/doc">Http</a>'
+        '<a href="MAILTO:test@example.edu">Mail</a>'
+        '<a href="methodology.html#fs-lab">Lab</a>'
+        '<img src="DATA:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="px">'
+        '<img src="" alt="empty">'
+    )
+    (tmp_path / "site/index.html").write_text(_html_page("index.html", "FUSE Overview", "Overview Heading", extra_body=links), encoding="utf-8")
+    assert site_mod.check_academic_site(tmp_path) == []
+
+
+def test_check_academic_site_blocks_javascript_traversal_and_broken_anchors(tmp_path: Path) -> None:
+    """Verify mixed-case JavaScript:, hostless http:, protocol-relative URLs, path traversal, and missing fragments fail."""
+    site_mod = _load_tool("fuse_test_site_links", "check_academic_site.py")
+    _write_synthetic_site(tmp_path)
+    (tmp_path / "outside.css").write_text("body{}", encoding="utf-8")
+    (tmp_path / "site/assets/styles.css").write_text(".x{background:url('../../outside.css');}.y{background:url('JavaScript:void');}\n", encoding="utf-8")
+    bad_body = (
+        '<a href="JavaScript:index.html">Bypass1</a>'
+        '<a href="jAvAsCrIpT:alert(1)">Bypass2</a>'
+        '<a href="http:index.html">HostlessHttp</a>'
+        '<a href="//evil.example.org/p">ProtoRel</a>'
+        '<a href="../CITATION.cff">Escape</a>'
+        '<a href="cite.html#missing-frag">BrokenFrag</a>'
+    )
+    bad_head = '<script src="https://cdn.example.com/x.js"></script><script src="JavaScript:void"></script>'
+    (tmp_path / "site/index.html").write_text(_html_page("index.html", "FUSE Overview", "Overview Heading", extra_body=bad_body, extra_head=bad_head), encoding="utf-8")
+
+    errors = site_mod.check_academic_site(tmp_path)
+    assert any("disallowed anchor href 'JavaScript:index.html'" in e for e in errors)
+    assert any("disallowed anchor href 'jAvAsCrIpT:alert(1)'" in e for e in errors)
+    assert any("disallowed anchor href 'http:index.html'" in e for e in errors)
+    assert any("disallowed anchor href '//evil.example.org/p'" in e for e in errors)
+    assert any("path escapes site/ directory" in e for e in errors)
+    assert any("anchor fragment '#missing-frag' not found" in e for e in errors)
+    assert sum("external network URL in <script src> is forbidden" in e for e in errors) == 2
+    assert any("missing local CSS asset '../../outside.css'" in e for e in errors)
+    assert any("external CSS URL is forbidden (JavaScript:void)" in e for e in errors)
+
+
+def test_check_academic_site_catches_malformed_yaml_banned_tokens_and_css(tmp_path: Path, capsys: CaptureFixture[str]) -> None:
+    """Verify malformed YAML, missing YAML keys, banned tokens, and external CSS URLs append structured errors."""
+    site_mod = _load_tool("fuse_test_site_yaml", "check_academic_site.py")
+    _write_synthetic_site(tmp_path)
+    (tmp_path / "CITATION.cff").write_text("title: [unterminated\n", encoding="utf-8")
+    (tmp_path / ".github/workflows/pages.yml").write_text("jobs: [\n", encoding="utf-8")
+    (tmp_path / "site/assets/styles.css").write_text(f"@import url('https://fonts.example.com/x.css'); /* {site_mod.BANNED_TOKENS[0]} */\n", encoding="utf-8")
+
+    rc = site_mod.main(["--root", str(tmp_path)])
+    stderr = capsys.readouterr().err
+    assert rc == 1
+    assert "CITATION.cff: malformed YAML" in stderr
+    assert ".github/workflows/pages.yml: malformed YAML" in stderr
+    assert "external CSS URL is forbidden" in stderr
+    assert "prohibited attribution/identifier token" in stderr
+
+    _write_synthetic_site(tmp_path)
+    (tmp_path / "CITATION.cff").write_text('cff-version: 1.2.0\ntitle: "FUSE"\n', encoding="utf-8")
+    (tmp_path / ".github/workflows/pages.yml").write_text("jobs:\n  deploy: {}\n", encoding="utf-8")
+    key_errors = site_mod.check_academic_site(tmp_path)
+    assert any("missing required CFF keys" in e for e in key_errors)
+    assert any("invalid GitHub Actions workflow structure" in e for e in key_errors)
+
+
+def test_cr_filter_preserves_runtime_fastapi_pydantic_sqlalchemy_and_dataclass_annotations(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """Verify multi-hop indirect Pydantic subclasses, multi-arg FastAPI DI, non-route @pkg.dec, and AST cache."""
+    cr = _load_tool("fuse_test_cr_filter_w1", "cr_filter_annotations.py")
+    src = (
+        "from __future__ import annotations\n"
+        "import dataclasses, fastapi\n"
+        "from typing import *\n"
+        "from pydantic import RootModel\n"
+        "from fused_engine.schemas.ingest import SourceConfigEntry\n"
+        "class GrandLeaf(ChildEntry):\n"
+        "    grand_flag: bool = True\n"
+        "class ChildEntry(MidEntry):\n"
+        "    child_id: int = 0\n"
+        "class MidEntry(SourceConfigEntry):\n"
+        "    mid_mode: str = 'a'\n"
+        "class RootCfg(RootModel[int]):\n"
+        "    tag: str = 'r'\n"
+        "@dataclasses.dataclass\n"
+        "class Box:\n"
+        "    count: int = 1\n"
+        "class PlainHelper:\n"
+        "    plain_attr: int = 2\n"
+        "def dep_default(item_id: int, store: object = fastapi.Depends()) -> bool:\n"
+        "    return item_id > 0\n"
+        "@pkg.dec\n"
+        "def decorated_plain(a: int) -> str:\n"
+        "    return str(a)\n"
+        "@router.post('/items')\n"
+        "async def create_item(body: GrandLeaf, flag: bool = True) -> dict[str, int]:\n"
+        "    local_val: int | str = 1 + 2\n"
+        "    return {'ok': int(local_val)}\n"
+    )
+    mod_file = tmp_path / "router_mod.py"
+    mod_file.write_text(src, encoding="utf-8")
+    uneval_rows = {sp[0][0] for sp in cr.collect_unevaluated_spans(mod_file)}
+    assert not ({7, 9, 11, 13, 16, 25} & uneval_rows)
+    assert {18, 19, 22, 26}.issubset(uneval_rows)
+    spans_line19 = [sp for sp in cr.collect_unevaluated_spans(mod_file) if sp[0][0] == 19]
+    assert len(spans_line19) == 1
+    assert spans_line19[0][0][1] > 60
+    spans_line22 = [sp for sp in cr.collect_unevaluated_spans(mod_file) if sp[0][0] == 22]
+    assert len(spans_line22) == 2
+
+    # P5-A10-01: exact new_rem hunk countdown across multi-file diff without 'diff --git' headers
+    multi_diff = (
+        "--- a/pkg/m.py\n"
+        "+++ b/pkg/m.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " x = 1\n"
+        "--- old_triple_minus\n"
+        "+++ fake_header_inside_hunk\n"
+        "@@ -10 +11,2 @@\n"
+        "-old = 1\n"
+        "\\ No newline at end of file\n"
+        "+++ first_added_plus\n"
+        "+++ second_added_plus\n"
+        "--- a/pkg/next.py\n"
+        "+++ b/pkg/next.py\n"
+        "@@ -4 +4 @@\n"
+        "-a\n"
+        "+b\n"
+    )
+    assert cr.parse_unified_diff(multi_diff) == {"pkg/m.py": [(1, 2), (11, 12)], "pkg/next.py": [(4, 4)]}
+
+    # PA2-A10-01: collect_unevaluated_spans called once per module across many mutants
+    db = tmp_path / "cache.sqlite"
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("CREATE TABLE work_items (job_id TEXT PRIMARY KEY)")
+        con.execute(
+            "CREATE TABLE mutation_specs (job_id TEXT, module_path TEXT, operator_name TEXT, operator_args TEXT, occurrence INTEGER, start_pos_row INTEGER, start_pos_col INTEGER, end_pos_row INTEGER, end_pos_col INTEGER, definition_name TEXT)"
+        )
+        con.execute("CREATE TABLE work_results (job_id TEXT PRIMARY KEY, worker_outcome TEXT, output TEXT, test_outcome TEXT, diff TEXT)")
+        for idx in range(5):
+            con.execute("INSERT INTO work_items VALUES (?)", (f"j{idx}",))
+            con.execute("INSERT INTO mutation_specs VALUES (?, ?, 'core/Add', '{}', 0, 26, 20, 26, 25, NULL)", (f"j{idx}", str(mod_file)))
+        con.commit()
+    parse_calls = 0
+    orig_collect = cr.collect_unevaluated_spans
+
+    def counted_collect(p: Path) -> Any:
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_collect(p)
+
+    monkeypatch.setattr(cr, "collect_unevaluated_spans", counted_collect)
+    cr.filter_session_db(db)
+    assert parse_calls == 1
+
+
+def test_sbom_strict_pins_and_frontend_cycle_guard(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """Verify PA1-A10-01 strict pins.toml (pinned & unpinned_python) and PA3-A10-01 frontend cycle/diamond guard."""
+    sbom = _load_tool("fuse_test_sbom_w1", "generate_sbom.py")
+    real_pins_path = _REPO_ROOT / "tools/pins.toml"
+    real_pins = real_pins_path.read_text(encoding="utf-8")
+
+    pinned_by_name = {c["name"]: c for c in sbom._collect_pinned(real_pins_path, unpinned_python=False)}
+    unpinned_by_name = {c["name"]: c for c in sbom._collect_pinned(real_pins_path, unpinned_python=True)}
+    assert pinned_by_name["python-embed-amd64"]["hashes"] == [{"alg": "SHA-256", "content": "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb"}]
+    assert "hashes" not in unpinned_by_name["python-embed-amd64"]
+    assert pinned_by_name["resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension"]["version"] == "1.5.6"
+
+    bad_sha_pins = tmp_path / "bad_sha_pins.toml"
+    bad_sha_pins.write_text(real_pins.replace("1b40a2ba52ebe5ac3a01ea3b932bbbd4789ec81225304868eb9f3edad343fdd3", "not_a_sha256"), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid SHA-256 digest"):
+        sbom._collect_pinned(bad_sha_pins)
+
+    commented_pins = tmp_path / "commented_pins.toml"
+    commented_pins.write_text(real_pins.replace('"resources/datasets/fake_1000.parquet"', '# "resources/datasets/fake_1000.parquet"'), encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing required resource pin"):
+        sbom._collect_pinned(commented_pins)
+
+    # Cyclic & pruned-diamond npm graph: root -> B (pruned first on LIFO pop) & root -> A <-> B (deep cycle) -> C
+    pkg_a = tmp_path / "node_a"
+    pkg_b = tmp_path / "node_b"
+    pkg_c = tmp_path / "node_c"
+    for d, n, lic in ((pkg_a, "pkg-a", "MIT"), (pkg_b, "pkg-b", "ISC"), (pkg_c, "pkg-c", "0BSD")):
+        d.mkdir()
+        (d / "package.json").write_text(json.dumps({"name": n, "version": "1.0.0", "license": lic}), encoding="utf-8")
+    node_a_inner = {"version": "1.0.0", "path": str(pkg_a), "dependencies": {"pkg-b": {"version": "1.0.0", "path": str(pkg_b)}}}
+    cyclic_tree = [
+        {
+            "dependencies": {
+                "pkg-b": {"version": "1.0.0", "path": str(pkg_b)},
+                "pkg-a": {"version": "1.0.0", "path": str(pkg_a), "dependencies": {"pkg-b": {"version": "1.0.0", "path": str(pkg_b), "dependencies": {"pkg-c": {"version": "1.0.0", "path": str(pkg_c)}, "pkg-a": node_a_inner}}}},
+            }
+        }
+    ]
+    lic_calls = 0
+    orig_res = sbom._resolve_npm_package_license
+
+    def counted_lic(p: Path | None, root: Path, name: str) -> Any:
+        nonlocal lic_calls
+        lic_calls += 1
+        return orig_res(p, root, name)
+
+    monkeypatch.setattr(sbom, "_run", lambda *_a, **_kw: json.dumps(cyclic_tree))
+    monkeypatch.setattr(sbom, "_resolve_npm_package_license", counted_lic)
+    comps = sbom._collect_frontend_components(tmp_path)
+    assert [c["name"] for c in comps] == ["pkg-a", "pkg-b", "pkg-c"]
+    assert lic_calls == 3
+
+
+def test_build_datasets_lf_seed_hashes_and_bench_poll_interval(tmp_path: Path) -> None:
+    """Verify PA5-A10-01 LF seed CSV SHA-256 parity with pins.toml, PA1-A10-09 dead alias removal, and PA1-A10-10 poll interval."""
+    bd = _load_tool("fuse_test_build_datasets", "build_datasets.py")
+    assert not hasattr(bd, "build_all")
+
+    pins = tomllib.loads((_REPO_ROOT / "tools/pins.toml").read_text(encoding="utf-8"))["libraries"]
+    seeds = [
+        (bd._COMPANY_SEED, "company_legal_forms.csv", "resources/libraries/seed/company_legal_forms.csv"),
+        (bd._PERSON_SEED, "person_given_names.csv", "resources/libraries/seed/person_given_names.csv"),
+        (bd._ADDRESS_SEED, "address_terms.csv", "resources/libraries/seed/address_terms.csv"),
+    ]
+    for spec, fname, pin_key in seeds:
+        out = tmp_path / fname
+        bd._write_seed(spec, out)
+        raw = out.read_bytes()
+        assert b"\r\n" not in raw
+        assert hashlib.sha256(raw).hexdigest() == pins[pin_key]
+
+    bench = _load_tool("fuse_test_bench_poll", "bench_10m_scale.py")
+    mon = bench._ResourceMonitor(tmp_path)
+    assert mon._interval_s == pytest.approx(0.5)
+
+
+def test_w3_s2_01_run_mutation_modmap_paths_and_wave2_coverage() -> None:
+    """Verify every tools/run_mutation.ps1 $modMap module/test exists on disk and includes PR #34 + Wave 2 files."""
+    modmap = _parse_ps1_modmap((_REPO_ROOT / "tools/run_mutation.ps1").read_text(encoding="utf-8"))
+    src_root = _REPO_ROOT / "engine/src/fused_engine"
+    eng_root = _REPO_ROOT / "engine"
+
+    for mod, test_paths in modmap.items():
+        assert (src_root / mod).is_dir() or (src_root / f"{mod}.py").is_file(), f"Missing module on disk: {mod}"
+        assert test_paths, f"Empty test list for module: {mod}"
+        for tok in test_paths:
+            assert (eng_root / tok).is_file(), f"Missing unit test file on disk for {mod}: {tok}"
+
+    all_mapped_tests = {tok for paths in modmap.values() for tok in paths}
+    required_tests = {
+        "tests/unit/test_blocking_metablocking.py",
+        "tests/unit/test_cluster_ktruss_confidence.py",
+        "tests/unit/test_incremental_drift_online_em.py",
+        "tests/unit/test_review_active_cleanlab.py",
+        "tests/unit/test_export_fd_survivorship_mi.py",
+        "tests/unit/test_export_security.py",
+        "tests/unit/test_comparisons.py",
+        "tests/unit/test_cluster_sbl.py",
+        "tests/unit/test_training_retrain.py",
+    }
+    assert required_tests.issubset(all_mapped_tests)
+
+    required_split_modules = {
+        "cluster/incremental_common",
+        "cluster/incremental_drift",
+        "cluster/incremental_persist",
+        "cluster/incremental_scoring",
+        "cluster/incremental_subgraph",
+        "api/routers/dashboard_curves",
+        "api/routers/dashboard_holdout",
+        "api/routers/dashboard_report",
+        "api/routers/dashboard_stats",
+        "api/routers/review_common",
+        "api/routers/review_labels",
+        "api/routers/review_oracle",
+        "api/routers/review_rounds",
+        "api/routers/review_tickets",
+        "splink_layer/charts",
+        "splink_layer/em",
+        "splink_layer/evaluation",
+        "splink_layer/type_align",
+        "training/model_registry",
+        "training/retrain",
+        "training/training_runner",
+    }
+    assert required_split_modules.issubset(modmap.keys())
+
+
+def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
+    """Verify nightly-assurance.yml shards review into 0/3..2/3 and mutates all Wave 2 split leaf modules."""
+    modmap = _parse_ps1_modmap((_REPO_ROOT / "tools/run_mutation.ps1").read_text(encoding="utf-8"))
+    wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
+    matrix_items: list[dict[str, str]] = wf["jobs"]["mutate-py"]["strategy"]["matrix"]["include"]
+    assert 0 < len(matrix_items) < 256
+
+    review_shards = {str(it["shard"]) for it in matrix_items if it["module"] == "review"}
+    assert review_shards == {"0/3", "1/3", "2/3"}
+
+    nightly_mods = {tok.strip() for it in matrix_items for tok in str(it["module"]).split(",") if tok.strip()}
+    assert nightly_mods.issubset(modmap.keys())
+
+    leaf_siblings = {
+        "cluster/incremental_common",
+        "cluster/incremental_drift",
+        "cluster/incremental_persist",
+        "cluster/incremental_scoring",
+        "cluster/incremental_subgraph",
+        "api/routers/dashboard_curves",
+        "api/routers/dashboard_holdout",
+        "api/routers/dashboard_report",
+        "api/routers/dashboard_stats",
+        "api/routers/review_common",
+        "api/routers/review_labels",
+        "api/routers/review_oracle",
+        "api/routers/review_rounds",
+        "api/routers/review_tickets",
+        "splink_layer/charts",
+        "splink_layer/em",
+        "splink_layer/evaluation",
+        "splink_layer/type_align",
+    }
+    assert leaf_siblings.issubset(nightly_mods)
+
+
+def test_w3_s5_07_third_party_notices_portable_staging_and_release_gate() -> None:
+    """Verify THIRD_PARTY_NOTICES.txt, unconditional staging in build_portable.ps1, FUSED_APPDIR, and release.yml checks."""
+    notices = (_REPO_ROOT / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+    for required_token in ("GPL-3.0-or-later", "GPL-2.0-or-later", "3.12.8", "PSF-2.0", "MIT", "Apache-2.0", "ISC", "BSD-3-Clause", "OFL-1.1", "Corresponding Source", "https://github.com/KingSSIBAL/FUSE", "v0.4.0", "sbom.cdx.json"):
+        assert required_token in notices
+
+    build_ps1 = (_REPO_ROOT / "tools/build_portable.ps1").read_text(encoding="utf-8")
+    skip_idx = build_ps1.index("if (-not $SkipWheelhouse)")
+    unconditional_prefix = build_ps1[:skip_idx]
+    assert 'Join-Path $StageDir "LICENSE"' in unconditional_prefix
+    assert 'Join-Path $StageDir "THIRD_PARTY_NOTICES.txt"' in unconditional_prefix
+    assert 'Join-Path $StageDir "docs\\licenses.md"' in unconditional_prefix
+    assert "GPL-3.0-or-later" in unconditional_prefix
+    assert "Corresponding Source" in unconditional_prefix
+
+    helpers_ps1 = (_REPO_ROOT / "tools/portable_helpers.ps1").read_text(encoding="utf-8")
+    smoke_match = re.search(r"function Invoke-SidecarSmokeTest.*?^\}", helpers_ps1, flags=re.DOTALL | re.MULTILINE)
+    assert smoke_match is not None
+    assert '$Psi.EnvironmentVariables["FUSED_APPDIR"] = $StageDir' in smoke_match.group(0)
+
+    release_yml = (_REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    for rel_artifact in ("dist/FUSE/LICENSE", "dist/FUSE/THIRD_PARTY_NOTICES.txt", "dist/FUSE/docs/licenses.md"):
+        assert rel_artifact in release_yml
+
+
+def test_w3_s5_08_sbom_cargo_toml_fallback_and_040_version_defaults(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """Verify generate_sbom.py reads Cargo.toml via tomllib when fuse-desktop is absent and 0.4.0 defaults hold."""
+    assert __version__ == "0.4.0"
+    assert HealthResponse().version == "0.4.0"
+    col_default = Meta.__table__.c.fused_version.default
+    assert col_default is not None
+    assert col_default.arg == "0.4.0"
+
+    sbom_src = (_REPO_ROOT / "tools/generate_sbom.py").read_text(encoding="utf-8")
+    assert '"0.3.0"' not in sbom_src
+
+    sbom = _load_tool("fuse_test_sbom_w3", "generate_sbom.py")
+    (tmp_path / "apps/desktop/src-tauri").mkdir(parents=True)
+    (tmp_path / "apps/desktop/src-tauri/Cargo.toml").write_text('[package]\nname = "fuse-desktop"\nversion = "9.8.7"\n', encoding="utf-8")
+    monkeypatch.setattr(sbom, "_run", lambda *_a, **_kw: json.dumps({"packages": []}))
+    rust_comps, app_ver = sbom._collect_rust_components(tmp_path)
+    assert rust_comps == []
+    assert app_ver == "9.8.7"
+
+    cargo_lock = tomllib.loads((_REPO_ROOT / "Cargo.lock").read_text(encoding="utf-8"))
+    fuse_lock_vers = [p["version"] for p in cargo_lock["package"] if p.get("name") == "fuse-desktop"]
+    assert fuse_lock_vers == ["0.4.0"]
+
+    uv_lock = tomllib.loads((_REPO_ROOT / "engine/uv.lock").read_text(encoding="utf-8"))
+    eng_lock_vers = [p["version"] for p in uv_lock["package"] if p.get("name") == "fused-engine"]
+    assert eng_lock_vers == ["0.4.0"]
+
+    changelog = (_REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [0.4.0] - 2026-12-05" in changelog
+    security = (_REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    assert "`0.4.x`" in security
+    assert "`< 0.4.0`" in security

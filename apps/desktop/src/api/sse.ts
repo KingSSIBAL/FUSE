@@ -50,6 +50,20 @@ class FatalSSEError extends Error {}
 const MAX_SEEN_SSE_IDS = 256;
 const NUMERIC_SSE_ID_RE = /^\d+$/;
 
+let connectedStreamCount = 0;
+const sseStatusSubscribers = new Set<(connected: boolean) => void>();
+
+export function isSSEConnected(): boolean {
+  return connectedStreamCount > 0;
+}
+
+export function subscribeSSEStatus(listener: (connected: boolean) => void): () => void {
+  sseStatusSubscribers.add(listener);
+  return () => {
+    sseStatusSubscribers.delete(listener);
+  };
+}
+
 function createSseIdTracker() {
   const seenQueue: string[] = [];
   const seenSet = new Set<string>();
@@ -159,6 +173,15 @@ export function connectSSE(
   if (cfg.token) headers['Authorization'] = `Bearer ${cfg.token}`;
   const idTracker = createSseIdTracker();
   let retries = 0;
+  let markedConnected = false;
+
+  const setStreamConnected = (live: boolean): void => {
+    if (cfg.options?.jobId || live === markedConnected) return;
+    markedConnected = live;
+    connectedStreamCount = Math.max(0, connectedStreamCount + (live ? 1 : -1));
+    const nowConnected = connectedStreamCount > 0;
+    sseStatusSubscribers.forEach((fn) => fn(nowConnected));
+  };
 
   cfg.options?.onStatusChange?.('connecting');
   void fetchEventSource(url.toString(), {
@@ -168,6 +191,7 @@ export function connectSSE(
       if (res.status === 401 || res.status === 403) throw new FatalSSEError(`SSE HTTP Error ${res.status}`);
       if (!res.ok) throw new Error(`SSE HTTP Error ${res.status}`);
       retries = 0;
+      setStreamConnected(true);
       cfg.options?.onStatusChange?.('connected');
       if (cfg.options?.onJobsHydrated && !ctrl.signal.aborted) {
         try {
@@ -181,9 +205,11 @@ export function connectSSE(
       if (ev && idTracker.accepts(msg.id, ev.event_type)) cfg.onEvent(ev);
     },
     onclose() {
+      setStreamConnected(false);
       if (!ctrl.signal.aborted) throw new Error('SSE stream closed unexpectedly');
     },
     onerror(err) {
+      setStreamConnected(false);
       if (ctrl.signal.aborted) return;
       const error = err instanceof Error ? err : new Error(String(err));
       if (error instanceof FatalSSEError || retries >= (cfg.options?.maxRetries ?? Infinity)) { cfg.options?.onStatusChange?.('error', error); throw error; }
@@ -191,7 +217,13 @@ export function connectSSE(
       cfg.options?.onStatusChange?.('reconnecting', error);
       return Math.min(cfg.options?.maxDelayMs ?? 30000, (cfg.options?.baseDelayMs ?? 1000) * Math.pow(1.5, retries - 1));
     },
-  }).catch(() => {});
+  }).catch(() => {
+    setStreamConnected(false);
+  });
 
-  return () => { ctrl.abort(); cfg.options?.onStatusChange?.('disconnected'); };
+  return () => {
+    ctrl.abort();
+    setStreamConnected(false);
+    cfg.options?.onStatusChange?.('disconnected');
+  };
 }

@@ -1,14 +1,17 @@
-"""Unit tests for Medoid-First Unary-FD MPD survivorship and Rubin's Rules pooling."""
+"""Unit and Hypothesis property tests for Medoid-First Unary-FD MPD survivorship and Rubin's Rules pooling."""
 
 from __future__ import annotations
 
+import json
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from fused_engine.export import pool_rubin_rules, resolve_golden_record_fd_mpd
 
@@ -172,6 +175,26 @@ def test_resolve_golden_record_validation_and_empty_columns() -> None:
         resolve_golden_record_fd_mpd([{"postcode": "10001", "city": None}], ("postcode", "city"), valid_fd_tuples=[("10001",)])
 
 
+def test_resolve_golden_record_nested_list_struct_and_canonical_tie_break() -> None:
+    """Verify W3-S2-09 LIST/STRUCT/set/bytearray hashability and W3-S3-05 order-independent canonical tie-breaking."""
+    cols = ("tags", "meta", "raw_set", "buf")
+    r_a: dict[str, Any] = {"tags": ["b", "c"], "meta": {"z": 2, "a": [1]}, "raw_set": {"y", "x"}, "buf": bytearray(b"zz")}
+    r_b: dict[str, Any] = {"tags": ["a", "b"], "meta": {"a": [1], "z": 1}, "raw_set": {"x", "y"}, "buf": bytearray(b"aa")}
+    r_null: dict[str, Any] = {"tags": ["a", "b"], "meta": None, "raw_set": {"x", "y"}, "buf": None}
+
+    # Exact symmetric tie between r_a and r_b -> canonical serialized representation picks r_b regardless of input order.
+    assert resolve_golden_record_fd_mpd([r_a, r_b], cols) == r_b
+    assert resolve_golden_record_fd_mpd([r_b, r_a], cols) == r_b
+
+    # Null-fill and FD-tuple repair with nested LIST/STRUCT values and tied FD candidates.
+    g_fill = resolve_golden_record_fd_mpd([r_null, r_null, r_a, r_b], ("tags", "meta"))
+    assert g_fill == {"tags": ["a", "b"], "meta": {"a": [1], "z": 1}}
+
+    fds = [(["a", "b"], {"k": "zeta"}), (["a", "b"], {"k": "alpha"})]
+    assert resolve_golden_record_fd_mpd([{"tags": ["a", "b"], "meta": None}], ("tags", "meta"), valid_fd_tuples=fds) == {"tags": ["a", "b"], "meta": {"k": "alpha"}}
+    assert resolve_golden_record_fd_mpd([{"tags": ["a", "b"], "meta": None}], ("tags", "meta"), valid_fd_tuples=list(reversed(fds))) == {"tags": ["a", "b"], "meta": {"k": "alpha"}}
+
+
 def test_pool_rubin_rules_exact_arithmetic() -> None:
     # Arrange
     estimates = [1.0, 2.0, 3.0, 4.0, 5.0]
@@ -192,13 +215,17 @@ def test_pool_rubin_rules_exact_arithmetic() -> None:
 def test_pool_rubin_rules_zero_between_and_zero_within_boundaries() -> None:
     # Arrange / Act
     zero_between = pool_rubin_rules([2.5, 2.5, 2.5], [0.16, 0.16, 0.16])
+    near_zero_between = pool_rubin_rules([0.0, 1e-160], [1e4, 1e4])
     zero_within = pool_rubin_rules([1.0, 3.0, 5.0], [0.0, 0.0, 0.0])
 
     # Assert
     assert zero_between["b_var"] == pytest.approx(0.0)
     assert zero_between["t_var"] == pytest.approx(0.16)
     assert zero_between["se"] == pytest.approx(0.4)
-    assert math.isinf(zero_between["df"])
+    assert zero_between["df"] is None
+    assert near_zero_between["df"] is None
+    assert json.dumps(zero_between, allow_nan=False)
+    assert json.dumps(near_zero_between, allow_nan=False)
 
     assert zero_within["u_bar"] == pytest.approx(0.0)
     assert zero_within["b_var"] == pytest.approx(4.0)
@@ -221,3 +248,60 @@ def test_pool_rubin_rules_validation_guards(estimates: list[float], within_varia
     # Arrange / Act / Assert
     with pytest.raises(ValueError, match=match):
         pool_rubin_rules(estimates, within_variances)
+
+
+_CELL_STRAT: st.SearchStrategy[Any] = st.one_of(st.none(), st.sampled_from(["a", "b", "c"]), st.lists(st.sampled_from(["x", "y"]), max_size=2), st.dictionaries(st.sampled_from(["k1", "k2"]), st.integers(0, 3), max_size=2))
+
+
+@given(
+    records=st.lists(st.fixed_dictionaries({"c1": _CELL_STRAT, "c2": _CELL_STRAT}), min_size=1, max_size=6),
+    fd_tuples=st.one_of(st.none(), st.lists(st.tuples(_CELL_STRAT, _CELL_STRAT), min_size=1, max_size=5)),
+    perm_seed=st.integers(0, 1000),
+)
+@settings(max_examples=40, deadline=None)
+def test_prop_resolve_golden_record_permutation_invariance_and_fd_validity(records: list[dict[str, Any]], fd_tuples: list[tuple[Any, Any]] | None, perm_seed: int) -> None:
+    """Property (W3-S3-06): survivorship is permutation-invariant across records & valid_fd_tuples, supports LIST/STRUCT, and emits FD-valid tuples."""
+    import random
+
+    cols = ("c1", "c2")
+    rng = random.Random(perm_seed)
+    shuffled_recs = list(records)
+    rng.shuffle(shuffled_recs)
+    shuffled_fds = None if fd_tuples is None else list(fd_tuples)
+    if shuffled_fds is not None:
+        rng.shuffle(shuffled_fds)
+
+    g1 = resolve_golden_record_fd_mpd(records, cols, valid_fd_tuples=fd_tuples)
+    g2 = resolve_golden_record_fd_mpd(shuffled_recs, cols, valid_fd_tuples=shuffled_fds)
+    assert g1 == g2
+    assert set(g1.keys()) == {"c1", "c2"}
+    if fd_tuples is not None:
+        assert (g1["c1"], g1["c2"]) in fd_tuples
+
+
+@given(pairs=st.lists(st.tuples(st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False), st.floats(min_value=0.0, max_value=1e4, allow_nan=False, allow_infinity=False)), min_size=2, max_size=10))
+@settings(max_examples=40, deadline=None)
+def test_prop_pool_rubin_rules_variance_bounds_and_strict_json(pairs: list[tuple[float, float]]) -> None:
+    """Property (W3-S3-06): Rubin's Rules satisfies T >= U_bar >= 0, df >= M - 1 when finite, df is None when B == 0 or overflow, and strict JSON safety."""
+    estimates = [p[0] for p in pairs]
+    within = [p[1] for p in pairs]
+    res = pool_rubin_rules(estimates, within)
+    assert json.dumps(res, allow_nan=False)
+    u_bar = res["u_bar"]
+    b_var = res["b_var"]
+    t_var = res["t_var"]
+    se = res["se"]
+    df = res["df"]
+    assert u_bar is not None
+    assert b_var is not None
+    assert t_var is not None
+    assert se is not None
+    assert u_bar >= 0.0
+    assert b_var >= 0.0
+    assert t_var + 1e-12 >= u_bar
+    assert se == pytest.approx(math.sqrt(t_var))
+    if b_var == 0.0:
+        assert df is None
+    elif df is not None:
+        assert math.isfinite(df)
+        assert df + 1e-7 >= len(pairs) - 1

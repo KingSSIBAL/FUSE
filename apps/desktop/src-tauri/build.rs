@@ -16,6 +16,7 @@ fn main() {
             );
         }
     }
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut attrs = tauri_build::Attributes::new();
     #[cfg(windows)]
     {

@@ -1,5 +1,6 @@
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from copy import deepcopy
 from functools import wraps
@@ -7,11 +8,11 @@ from hashlib import blake2s
 from inspect import Parameter, iscoroutinefunction, signature
 from typing import Any, TypeVar, cast
 
-from cachetools import LRUCache
 from starlette.responses import Response as R
 
 _F = TypeVar("_F", bound=Callable[..., Any])
-_CACHE: LRUCache[str, tuple[float, Any]] = LRUCache(256)
+_MAX_CACHE_SIZE = 256
+_CACHE: OrderedDict[str, tuple[float, Any]] = OrderedDict()
 _LOCK = threading.RLock()
 _GEN: int = 0
 _NS_GEN: dict[str, int] = {}
@@ -69,39 +70,46 @@ def invalidate_cache_sync(namespace: str | None = None) -> int:
         return len([_CACHE.pop(k) for k in list(_CACHE) if k.startswith(pf)])
 
 
+def _cache_lookup(kb: Any, ns: str, fn: Any, a: tuple[Any, ...], kw: dict[str, Any]) -> tuple[str, int, int, bool, Any]:
+    r = getattr(kw.pop("__fused_cache_response", None), "headers", {})
+    k = f"{_PFX}:{kb(fn, namespace=ns, args=a, kwargs=kw)}"
+    with _LOCK:
+        gen = _GEN
+        ns_gen = _NS_GEN.get(ns, 0)
+        e = _CACHE.get(k)
+        if e is not None and time.monotonic() < e[0]:
+            _CACHE.move_to_end(k)
+            r["x-fuse-cache"] = r["x-fastapi-cache"] = "HIT"
+            return k, gen, ns_gen, True, deepcopy(e[1])
+        _CACHE.pop(k, None)
+    r["x-fuse-cache"] = r["x-fastapi-cache"] = "MISS"
+    return k, gen, ns_gen, False, None
+
+
+def _cache_store(ns: str, expire: Any, k: str, gen: int, ns_gen: int, val: Any) -> Any:
+    with _LOCK:
+        if gen == _GEN and ns_gen == _NS_GEN.get(ns, 0):
+            _CACHE[k] = (time.monotonic() + expire if expire is not None else 9e18, deepcopy(val))
+            _CACHE.move_to_end(k)
+            while len(_CACHE) > _MAX_CACHE_SIZE:
+                _CACHE.popitem(last=False)
+    return val
+
+
 def cache(expire: Any = None, key_builder: Any = None, namespace: str = "") -> Callable[[_F], _F]:
     ns = (namespace or "").removeprefix(f"{_PFX}:")
     kb = key_builder or fused_key_builder
 
-    def _lookup(fn: Any, a: tuple[Any, ...], kw: dict[str, Any]) -> tuple[str, int, int, bool, Any]:
-        r = getattr(kw.pop("__fused_cache_response", None), "headers", {})
-        k = f"{_PFX}:{kb(fn, namespace=namespace, args=a, kwargs=kw)}"
-        with _LOCK:
-            gen, ns_gen = _GEN, _NS_GEN.get(ns, 0)
-            e = _CACHE.get(k)
-            if e is not None and time.monotonic() < e[0]:
-                r["x-fuse-cache"] = r["x-fastapi-cache"] = "HIT"
-                return k, gen, ns_gen, True, deepcopy(e[1])
-            _CACHE.pop(k, None)
-        r["x-fuse-cache"] = r["x-fastapi-cache"] = "MISS"
-        return k, gen, ns_gen, False, None
-
-    def _store(k: str, gen: int, ns_gen: int, val: Any) -> Any:
-        with _LOCK:
-            if gen == _GEN and ns_gen == _NS_GEN.get(ns, 0):
-                _CACHE[k] = (time.monotonic() + expire if expire is not None else 9e18, deepcopy(val))
-        return val
-
     def dec(fn: _F) -> _F:
         @wraps(fn)
         async def async_sw(*a: Any, **kw: Any) -> Any:
-            k, gen, ns_gen, hit, cached = _lookup(fn, a, kw)
-            return cached if hit else _store(k, gen, ns_gen, await fn(*a, **kw))
+            k, gen, ns_gen, hit, cached = _cache_lookup(kb, ns, fn, a, kw)
+            return cached if hit else _cache_store(ns, expire, k, gen, ns_gen, await fn(*a, **kw))
 
         @wraps(fn)
         def sw(*a: Any, **kw: Any) -> Any:
-            k, gen, ns_gen, hit, cached = _lookup(fn, a, kw)
-            return cached if hit else _store(k, gen, ns_gen, fn(*a, **kw))
+            k, gen, ns_gen, hit, cached = _cache_lookup(kb, ns, fn, a, kw)
+            return cached if hit else _cache_store(ns, expire, k, gen, ns_gen, fn(*a, **kw))
 
         return cast("_F", _bind_cache_signature(fn, async_sw if iscoroutinefunction(fn) else sw))
 

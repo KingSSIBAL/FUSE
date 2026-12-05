@@ -43,16 +43,16 @@ async def test_normalize_routes_validate_macros_and_handle_typeerror(client: Asy
     assert r_put_bad_step.json()["code"] == "INVALID_MACRO_DEFINITION"
 
     sql_inj_macro = {"id": "m3", "name": "SQLi", "input_column": "name", "output_column": "o", "steps": [{"type": "custom_sql", "params": {"sql_expression": "{col}; DROP TABLE x"}}]}
-    r_put_sqli = await client.put("/api/v1/normalize/macros", json=[sql_inj_macro], headers={"Origin": "http://127.0.0.1:5173"})
+    r_put_sqli = await client.put("/api/v1/normalize/macros", json=[sql_inj_macro], headers={"Origin": "http://tauri.localhost"})
     assert r_put_sqli.status_code == 403
-    assert r_put_sqli.headers.get("access-control-allow-origin") == "http://127.0.0.1:5173"
+    assert r_put_sqli.headers.get("access-control-allow-origin") == "http://tauri.localhost"
     assert r_put_sqli.json()["code"] == "SQL_READ_ONLY_VIOLATION"
     assert r_put_sqli.json()["title"] == "Read-Only SQL Violation"
     assert temp_project_store.read_config().get("macros", []) == []
 
-    r_prev_sqli = await client.post("/api/v1/normalize/macros/preview", json={"macro": sql_inj_macro, "sample_values": ["abc"]}, headers={"Origin": "http://127.0.0.1:5173"})
+    r_prev_sqli = await client.post("/api/v1/normalize/macros/preview", json={"macro": sql_inj_macro, "sample_values": ["abc"]}, headers={"Origin": "http://tauri.localhost"})
     assert r_prev_sqli.status_code == 403
-    assert r_prev_sqli.headers.get("access-control-allow-origin") == "http://127.0.0.1:5173"
+    assert r_prev_sqli.headers.get("access-control-allow-origin") == "http://tauri.localhost"
     assert r_prev_sqli.json()["code"] == "SQL_READ_ONLY_VIOLATION"
 
     r_trig_bad = await client.post("/api/v1/normalize", json={"macros": [bad_type_macro]})
@@ -234,3 +234,13 @@ async def test_macro_and_synonym_mutations_drop_norm_views_and_parquet_and_rejec
     assert r_del.status_code == 204
     assert not npq4.exists()
     assert temp_project_store.get_stage_state()["normalize"]["status"] == "stale"
+
+
+@pytest.mark.asyncio
+async def test_normalize_trigger_rejects_non_src_duckdb_table(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify T3-08: POST /api/v1/normalize rejects internal non-src_ DuckDB tables with 404 SOURCE_NOT_FOUND."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR)")
+    r_bad = await client.post("/api/v1/normalize", json={"source_name": "scored_pairs"})
+    assert r_bad.status_code == 404
+    assert r_bad.json()["code"] == "SOURCE_NOT_FOUND"

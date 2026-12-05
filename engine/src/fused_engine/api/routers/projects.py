@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import ntpath
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -18,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select, text
+from sqlglot import exp
 
 from fused_engine.api.deps import (
     count_decided_labels,
@@ -67,6 +70,7 @@ from fused_engine.sqlutil import (
     escape_identifier,
     explain_prefix,
     fetch_arrow_page,
+    is_explain_analyze,
     is_valid_parquet,
     normalize_link_mode,
     replace_atomic,
@@ -88,6 +92,7 @@ router = APIRouter(tags=["Projects"], dependencies=[Depends(verify_token)])
 SORTED_OFFSET_CAP = 10_000
 VALID_LINK_MODES = frozenset({"dedupe", "dedupe_only", "link", "link_only", "link_and_dedupe", "link_dedupe"})
 _RECENT_LOCK = threading.Lock()
+_PROJECT_LIFECYCLE_LOCK = threading.RLock()
 _DATASET_FILES: dict[str, list[tuple[str, str]]] = {
     "fake_1000": [("fake_1000", "fake_1000.parquet")],
     "historical_50k": [("historical_50k", "historical_50k.parquet")],
@@ -116,11 +121,14 @@ def _preset_base_dir() -> Path:
 _WIN_DRIVE_ROOTS: tuple[str, ...] = tuple(f"{c}:\\" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
 
+def _is_parquet_file(p: Path) -> bool:
+    return p.is_file() and is_valid_parquet(p)
+
+
 def _resolve_local_abs_path(stripped: str) -> Path:
     resolved_abs = os.path.normpath(os.path.realpath(stripped))
     if os.name == "nt":
-        safe_root = next((r for r in _WIN_DRIVE_ROOTS if resolved_abs.startswith(r)), None)
-        if safe_root is None or not resolved_abs.startswith(safe_root):
+        if resolved_abs.startswith("\\\\") or resolved_abs[:3].upper() not in _WIN_DRIVE_ROOTS:
             raise ValueError("Absolute project paths must reside on a local drive root.")
     elif not resolved_abs.startswith(os.sep):
         raise ValueError("Absolute project paths must reside under the local filesystem root.")
@@ -134,9 +142,9 @@ def _resolve_project_path(raw_path: str) -> Path:
     if stripped.startswith("\\\\"):
         raise ValueError("UNC and Windows device paths are not permitted for project directories.")
     p = Path(stripped)
-    if p.is_absolute():
+    if p.is_absolute() or (os.name == "nt" and ntpath.isabs(stripped)):
         return _resolve_local_abs_path(stripped)
-    if p.drive:
+    if p.drive or ntpath.splitdrive(stripped)[0]:
         raise ValueError("Relative project paths must not specify a drive letter.")
     base = _fuse_data_dir()
     projects_root = os.path.normpath(os.path.realpath(base / "projects"))
@@ -234,7 +242,7 @@ def _sum_source_rows(cfg_sources: list[dict[str, Any]], table_counts: Mapping[st
         total = 0
         for f in sdir.glob("*.parquet"):
             with contextlib.suppress(Exception):
-                if is_valid_parquet(f):
+                if _is_parquet_file(f):
                     total += int(pq.read_metadata(f).num_rows)
         return total
     return 0
@@ -244,7 +252,7 @@ def _disk_has_predictions(proj_dir: Path, store: ProjectStore | None, active_ver
     if store is not None and ("scored_pairs" in store.hydrated_views or find_scored_parquets(store, active_ver, fallback_any=True) or find_pool_parquets(store, active_ver, fallback_any=True)):
         return True
     pdir = proj_dir / "pairs"
-    return pdir.is_dir() and any(is_valid_parquet(f) for f in pdir.rglob("*.parquet") if "scored" in f.parts or "pool" in f.parts)
+    return pdir.is_dir() and any(_is_parquet_file(f) for f in pdir.rglob("*.parquet") if "scored" in f.parts or "pool" in f.parts)
 
 
 def _disk_has_clusters(proj_dir: Path, store: ProjectStore | None, active_ver: str | None) -> bool:
@@ -253,34 +261,61 @@ def _disk_has_clusters(proj_dir: Path, store: ProjectStore | None, active_ver: s
     cdir = proj_dir / "cache"
     if not cdir.is_dir():
         return False
-    if active_ver and is_valid_parquet(cdir / f"clusters_{active_ver}.parquet"):
+    if active_ver and _is_parquet_file(cdir / f"clusters_{active_ver}.parquet"):
         return True
-    return is_valid_parquet(cdir / "clusters.parquet") or any(is_valid_parquet(f) for f in cdir.glob("clusters_v*.parquet"))
+    return _is_parquet_file(cdir / "clusters.parquet") or any(_is_parquet_file(f) for f in cdir.glob("clusters_v*.parquet"))
+
+
+def _in_memory_artifact_flags(has_sources: bool, norm_done: bool, store: ProjectStore | None) -> tuple[bool, bool, bool, bool, bool]:
+    prof_ok, has_pred, has_clust = False, False, False
+    if store is not None and store._duckdb_con is not None:
+        with contextlib.suppress(Exception), contextlib.closing(store.get_duckdb_cursor()) as cur:
+            tbls = {str(r[0]) for r in cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'").fetchall()}
+            has_sources = has_sources or any(t.startswith("src_") for t in tbls)
+            prof_ok = any(t.startswith("profile_") for t in tbls)
+            has_pred = "scored_pairs" in tbls or any(t.startswith("scored_v") for t in tbls)
+            has_clust = "clusters" in tbls or any(t.startswith("clusters_v") for t in tbls)
+    return has_sources, prof_ok, norm_done, has_pred, has_clust
 
 
 def _compute_artifact_flags(proj_dir: Path | None, in_memory: bool, cfg_sources: list[dict[str, Any]], stage_state: Mapping[str, Any], active_ver: str | None, store: ProjectStore | None) -> tuple[bool, bool, bool, bool, bool]:
     src_names = [str(s["name"]) for s in cfg_sources if s.get("name")]
-    has_src_pqs = bool(proj_dir is not None and not in_memory and (proj_dir / "sources").is_dir() and any((proj_dir / "sources").glob("*.parquet")))
+    has_src_pqs = bool(proj_dir is not None and not in_memory and (proj_dir / "sources").is_dir() and any(_is_parquet_file(f) for f in (proj_dir / "sources").glob("*.parquet")))
     has_sources = bool(cfg_sources or has_src_pqs)
     norm_done = isinstance(ns := stage_state.get("normalize"), dict) and ns.get("status") == "done"
     if proj_dir is None or in_memory:
-        prof_ok, has_pred, has_clust = False, False, False
-        if store is not None and store._duckdb_con is not None:
-            with contextlib.suppress(Exception), contextlib.closing(store.get_duckdb_cursor()) as cur:
-                tbls = {str(r[0]) for r in cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'").fetchall()}
-                has_sources = has_sources or any(t.startswith("src_") for t in tbls)
-                prof_ok = any(t.startswith("profile_") for t in tbls)
-                has_pred = "scored_pairs" in tbls or any(t.startswith("scored_v") for t in tbls)
-                has_clust = "clusters" in tbls or any(t.startswith("clusters_v") for t in tbls)
-        return has_sources, prof_ok, norm_done, has_pred, has_clust
+        return _in_memory_artifact_flags(has_sources, norm_done, store)
     cdir = proj_dir / "cache"
-    prof_ok = (bool(src_names) and all(is_valid_parquet(cdir / f"profile_{n}.parquet") for n in src_names)) or (not src_names and cdir.is_dir() and any(is_valid_parquet(f) for f in cdir.glob("profile_*.parquet")))
+    prof_ok = (bool(src_names) and all(_is_parquet_file(cdir / f"profile_{n}.parquet") for n in src_names)) or (not src_names and cdir.is_dir() and any(_is_parquet_file(f) for f in cdir.glob("profile_*.parquet")))
     if not prof_ok and store is not None and store._duckdb_con is not None:
         with contextlib.suppress(Exception), contextlib.closing(store.get_duckdb_cursor()) as cur:
             prof_ok = bool(cur.execute("SELECT 1 FROM information_schema.tables WHERE table_schema = 'main' AND starts_with(table_name, 'profile_') LIMIT 1").fetchone())
-    norm_files_ok = (not has_src_pqs) or (bool(src_names) and all(is_valid_parquet(cdir / f"norm_{n}.parquet") for n in src_names))
-    is_norm = bool(norm_done and norm_files_ok)
-    return has_sources, prof_ok, is_norm, _disk_has_predictions(proj_dir, store, active_ver), _disk_has_clusters(proj_dir, store, active_ver)
+    norm_files_ok = (not has_src_pqs) or (bool(src_names) and all(_is_parquet_file(cdir / f"norm_{n}.parquet") for n in src_names))
+    return has_sources, prof_ok, bool(norm_done and norm_files_ok), _disk_has_predictions(proj_dir, store, active_ver), _disk_has_clusters(proj_dir, store, active_ver)
+
+
+def _build_project_summary(
+    path_str: str, name: str, cfg: Mapping[str, Any], created_at: str | None, updated_at: str | None, row_cnt: int, labels_cnt: int, flags: tuple[bool, bool, bool, bool, bool], has_model: bool, active_ver: str | None, is_applied: bool
+) -> ProjectDetailSummary:
+    has_src, is_prof, is_norm, has_pred, has_clust = flags
+    return ProjectDetailSummary(
+        id=path_str,
+        name=name,
+        path=path_str,
+        created_at=created_at,
+        updated_at=updated_at,
+        link_mode=normalize_link_mode(cfg.get("link_mode"), "dedupe_only"),
+        row_count=row_cnt,
+        label_count=labels_cnt,
+        has_sources=has_src,
+        is_profiled=is_prof,
+        is_normalized=is_norm,
+        has_model=has_model,
+        active_model_version=active_ver,
+        is_model_applied=is_applied,
+        has_predictions=has_pred,
+        has_clusters=has_clust,
+    )
 
 
 def _project_summary(store: ProjectStore, name: str | None = None, default_name: str = "Active Project") -> ProjectDetailSummary:
@@ -302,25 +337,8 @@ def _project_summary(store: ProjectStore, name: str | None = None, default_name:
             created_at, updated_at = _fmt_iso(meta.created_at), _fmt_iso(meta.updated_at)
     proj_dir = None if store.in_memory else store.project_dir
     row_cnt = _sum_source_rows(cfg_sources, store.get_table_counts(), proj_dir)
-    has_src, is_prof, is_norm, has_pred, has_clust = _compute_artifact_flags(proj_dir, store.in_memory, cfg_sources, stage_state, active_ver, store)
-    return ProjectDetailSummary(
-        id=p,
-        name=proj_name,
-        path=p,
-        created_at=created_at,
-        updated_at=updated_at,
-        link_mode=normalize_link_mode(cfg.get("link_mode"), "dedupe_only"),
-        row_count=row_cnt,
-        label_count=labels_cnt,
-        has_sources=has_src,
-        is_profiled=is_prof,
-        is_normalized=is_norm,
-        has_model=has_model,
-        active_model_version=active_ver,
-        is_model_applied=is_applied,
-        has_predictions=has_pred,
-        has_clusters=has_clust,
-    )
+    flags = _compute_artifact_flags(proj_dir, store.in_memory, cfg_sources, stage_state, active_ver, store)
+    return _build_project_summary(p, proj_name, cfg, created_at, updated_at, row_cnt, labels_cnt, flags, has_model, active_ver, is_applied)
 
 
 def _closed_project_summary(proj_dir: Path) -> ProjectDetailSummary | None:
@@ -350,26 +368,9 @@ def _closed_project_summary(proj_dir: Path) -> ProjectDetailSummary | None:
     cfg_sources = [s for s in (cfg.get("sources") or []) if isinstance(s, dict)]
     stage_state = StalenessGraph.ensure_initialized(stage_raw)
     row_cnt = _sum_source_rows(cfg_sources, counts_raw, proj_dir)
-    has_src, is_prof, is_norm, has_pred, has_clust = _compute_artifact_flags(proj_dir, False, cfg_sources, stage_state, active_ver, None)
+    flags = _compute_artifact_flags(proj_dir, False, cfg_sources, stage_state, active_ver, None)
     p = str(proj_dir.resolve())
-    return ProjectDetailSummary(
-        id=p,
-        name=str(cfg.get("name") or proj_dir.name),
-        path=p,
-        created_at=created_at,
-        updated_at=updated_at,
-        link_mode=normalize_link_mode(cfg.get("link_mode"), "dedupe_only"),
-        row_count=row_cnt,
-        label_count=labels_cnt,
-        has_sources=has_src,
-        is_profiled=is_prof,
-        is_normalized=is_norm,
-        has_model=has_model,
-        active_model_version=active_ver,
-        is_model_applied=is_applied,
-        has_predictions=has_pred,
-        has_clusters=has_clust,
-    )
+    return _build_project_summary(p, str(cfg.get("name") or proj_dir.name), cfg, created_at, updated_at, row_cnt, labels_cnt, flags, has_model, active_ver, is_applied)
 
 
 def _check_no_active_jobs(force: bool = False, store: ProjectStore | None = None) -> ProjectStore | None:
@@ -394,79 +395,88 @@ def _check_no_active_jobs(force: bool = False, store: ProjectStore | None = None
 
 
 def _switch_store(new_store: ProjectStore | None, *, force: bool = False) -> None:
-    prev_store = _check_no_active_jobs(force=force)
-    if prev_store is not None and not prev_store.in_memory:
-        with contextlib.suppress(Exception):
-            prev_store.close()
-    set_active_store(new_store)
-    if new_store is not None:
-        job_manager.boot_recover(new_store)
-        with contextlib.suppress(Exception):
-            new_store.apply_governor_limits()
-    invalidate_cache_sync()
+    with _PROJECT_LIFECYCLE_LOCK:
+        prev_store = _check_no_active_jobs(force=force)
+        set_active_store(new_store)
+        if prev_store is not None and prev_store is not new_store:
+            with contextlib.suppress(Exception):
+                prev_store.close()
+        if new_store is not None:
+            job_manager.boot_recover(new_store)
+            with contextlib.suppress(Exception):
+                new_store.apply_governor_limits()
+        invalidate_cache_sync()
 
 
 def _activate_project_store(proj_path: Path, *, project_name: str | None = None, hydrate: bool = False, force: bool = False) -> ProjectStore:
-    _check_no_active_jobs(force=force)
-    existing = get_optional_store()
-    if existing is not None and not existing.in_memory and existing.project_dir.resolve() == proj_path.resolve():
-        _switch_store(None, force=force)
-    try:
-        store = ProjectStore.open_project(proj_path, project_name=project_name, hydrate=hydrate)
-    except ProjectLockError as exc:
-        raise prob(status.HTTP_409_CONFLICT, "PROJECT_LOCKED", str(exc), "Close the other FUSE instance holding the project lock and retry.") from exc
-    except (OSError, ValueError) as exc:
-        raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_PROJECT_PATH", f"Invalid or unwritable project directory path: {exc}", "Provide a valid, writable directory path within Windows path limits.") from exc
-    try:
-        _switch_store(store, force=force)
-        return store
-    except Exception:
-        store.close()
-        raise
+    with _PROJECT_LIFECYCLE_LOCK:
+        _check_no_active_jobs(force=force)
+        existing = get_optional_store()
+        if existing is not None and not existing.in_memory and existing.project_dir.resolve() == proj_path.resolve():
+            _switch_store(None, force=force)
+        try:
+            store = ProjectStore.open_project(proj_path, project_name=project_name, hydrate=hydrate)
+        except ProjectLockError as exc:
+            raise prob(status.HTTP_409_CONFLICT, "PROJECT_LOCKED", str(exc), "Close the other FUSE instance holding the project lock and retry.") from exc
+        except (OSError, ValueError) as exc:
+            raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_PROJECT_PATH", f"Invalid or unwritable project directory path: {exc}", "Provide a valid, writable directory path within Windows path limits.") from exc
+        try:
+            _switch_store(store, force=force)
+            return store
+        except Exception:
+            store.close()
+            raise
 
 
 @router.post("/projects/create", response_model=ProjectDetailSummary)
 def create_project(req: ProjectCreateRequest) -> ProjectDetailSummary:
-    _check_no_active_jobs()
-    if not req.path or not req.path.strip():
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Project path cannot be empty")
-    try:
-        proj_path = _resolve_project_path(req.path)
-        is_file = proj_path.exists() and proj_path.is_file()
-        is_non_empty = proj_path.exists() and not is_file and any(proj_path.iterdir())
-    except (HTTPException, FuseProblemError):
-        raise
-    except (OSError, ValueError) as exc:
-        raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_PROJECT_PATH", f"Invalid project directory path: {exc}", "Provide a valid directory path within Windows path limits.") from exc
-    if is_file:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Project path exists and is a file, not a directory")
-    if is_non_empty:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Target directory already exists and is not empty")
-    store = _activate_project_store(proj_path, project_name=req.name)
-    if req.description:
-        store.write_config({**store.read_config(), "description": req.description})
-    _record_recent_project(store)
-    return _project_summary(store, name=req.name)
+    with _PROJECT_LIFECYCLE_LOCK:
+        _check_no_active_jobs()
+        if not req.path or not req.path.strip():
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Project path cannot be empty")
+        try:
+            proj_path = _resolve_project_path(req.path)
+            is_file = proj_path.exists() and proj_path.is_file()
+            is_non_empty = proj_path.exists() and not is_file and any(proj_path.iterdir())
+        except (HTTPException, FuseProblemError):
+            raise
+        except (OSError, ValueError) as exc:
+            raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_PROJECT_PATH", f"Invalid project directory path: {exc}", "Provide a valid directory path within Windows path limits.") from exc
+        if is_file:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Project path exists and is a file, not a directory")
+        if is_non_empty:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Target directory already exists and is not empty")
+        store = _activate_project_store(proj_path, project_name=req.name)
+        if req.description:
+            desc = req.description
+
+            def _set_desc(cfg: dict[str, Any]) -> None:
+                cfg["description"] = desc
+
+            store.update_config(_set_desc)
+        _record_recent_project(store)
+        return _project_summary(store, name=req.name)
 
 
 @router.post("/projects/open", response_model=ProjectDetailSummary)
 def open_project(req: ProjectOpenRequest | None = None, path: str | None = Query(None, description="Absolute path to project directory")) -> ProjectDetailSummary:
-    target_path_str = (req.path if req else path or "").strip()
-    if not target_path_str:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Project directory path cannot be empty")
-    try:
-        proj_path = _resolve_project_path(target_path_str)
-        has_sqlite = (proj_path / "project.sqlite").exists()
-    except HTTPException:
-        raise
-    except (OSError, ValueError) as exc:
-        raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_PROJECT_PATH", f"Invalid project directory path: {exc}", "Provide a valid directory path within Windows path limits.") from exc
-    if not has_sqlite:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="project.sqlite not found in target directory")
-    _check_no_active_jobs()
-    store = _activate_project_store(proj_path, hydrate=True)
-    _record_recent_project(store)
-    return _project_summary(store, default_name=proj_path.name)
+    with _PROJECT_LIFECYCLE_LOCK:
+        target_path_str = (req.path if req else path or "").strip()
+        if not target_path_str:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Project directory path cannot be empty")
+        try:
+            proj_path = _resolve_project_path(target_path_str)
+            has_sqlite = (proj_path / "project.sqlite").exists()
+        except HTTPException:
+            raise
+        except (OSError, ValueError) as exc:
+            raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_PROJECT_PATH", f"Invalid project directory path: {exc}", "Provide a valid directory path within Windows path limits.") from exc
+        if not has_sqlite:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="project.sqlite not found in target directory")
+        _check_no_active_jobs()
+        store = _activate_project_store(proj_path, hydrate=True)
+        _record_recent_project(store)
+        return _project_summary(store, default_name=proj_path.name)
 
 
 @router.post("/projects/close", response_model=ProjectCloseResponse)
@@ -501,6 +511,14 @@ def _safe_stat_size(p: Path) -> int:
         return 0
 
 
+def _duckdb_artifact_bytes(store: ProjectStore) -> int:
+    total = 0
+    for d in (store.cache_dir, store.pairs_dir):
+        if d.is_dir():
+            total += sum(_safe_stat_size(f) for f in d.rglob("*.parquet") if _is_parquet_file(f))
+    return total
+
+
 @router.get("/projects/status", response_model=ProjectStatusDetailResponse)
 def get_project_status(store: ProjectStore | None = Depends(get_optional_store)) -> ProjectStatusDetailResponse:
     if store is None:
@@ -508,9 +526,9 @@ def get_project_status(store: ProjectStore | None = Depends(get_optional_store))
     summary = _project_summary(store)
     sqlite_size, duckdb_size, sources_count, sources_size, disk_free, disk_total = 0, 0, 0, 0, 0, 0
     if not store.in_memory and store.project_dir.exists():
-        sqlite_size = sum(_safe_stat_size(p) for p in (store.sqlite_path, store.project_dir / "project.sqlite-wal") if p.exists())
-        duckdb_size = _safe_stat_size(store.duckdb_path) if store.duckdb_path.exists() else 0
-        pqs = list(store.sources_dir.glob("*.parquet")) if store.sources_dir.exists() else []
+        sqlite_size = sum(_safe_stat_size(p) for p in (store.sqlite_path, store.project_dir / "project.sqlite-wal") if p.is_file())
+        duckdb_size = _duckdb_artifact_bytes(store)
+        pqs = [f for f in store.sources_dir.glob("*.parquet") if _is_parquet_file(f)] if store.sources_dir.is_dir() else []
         sources_count, sources_size = len(pqs), sum(_safe_stat_size(f) for f in pqs)
         if sources_count == 0:
             sources_count = len(store.read_config().get("sources") or [])
@@ -614,30 +632,31 @@ def _apply_scalar_settings(cfg: MutableMapping[str, Any], settings: ProjectSetti
 def update_project_settings(settings: ProjectSettings, store: ProjectStore = Depends(get_current_store)) -> ProjectSettings:
     fs = settings.model_fields_set
     _validate_settings_update(settings, fs)
-    with store._lock:
-        cfg = store.read_config()
-        link_changed, seed_changed = _apply_scalar_settings(cfg, settings, fs)
+
+    def _mutate(cfg: dict[str, Any]) -> tuple[bool, bool, dict[str, Any]]:
+        lc, sc = _apply_scalar_settings(cfg, settings, fs)
         _apply_governor_overrides(cfg, store, settings, fs)
-        store.write_config(cfg)
-        if link_changed:
-            with contextlib.suppress(Exception):
-                store.invalidate_downstream_stages("normalize", reason=f"Link mode changed to '{cfg['link_mode']}'")
-        if seed_changed:
-            mark_seed_dependents_stale(store, int(cfg["seed"]), clear_caches=False)
+        return lc, sc, dict(cfg)
+
+    link_changed, seed_changed, updated_cfg = store.update_config(_mutate)
+    if link_changed:
         with contextlib.suppress(Exception):
-            store.apply_governor_limits()
+            store.invalidate_downstream_stages("normalize", reason=f"Link mode changed to '{updated_cfg['link_mode']}'")
+    if seed_changed:
+        mark_seed_dependents_stale(store, int(updated_cfg["seed"]), clear_caches=False)
+    with contextlib.suppress(Exception):
+        store.apply_governor_limits()
     if seed_changed:
         invalidate_cache_sync("profile")
     invalidate_cache_sync("charts")
-    cfg = store.read_config()
     return ProjectSettings(
-        name=cfg.get("name") or "Active Project",
-        description=cfg.get("description") or "",
-        link_mode=cfg.get("link_mode") or "dedupe",
-        governor_memory_limit_mb=cfg.get("governor_memory_limit_mb"),
-        governor_threads=cfg.get("governor_threads"),
-        default_reviewer=cfg.get("default_reviewer") or "reviewer",
-        seed=resolve_project_seed(cfg),
+        name=updated_cfg.get("name") or "Active Project",
+        description=updated_cfg.get("description") or "",
+        link_mode=updated_cfg.get("link_mode") or "dedupe",
+        governor_memory_limit_mb=updated_cfg.get("governor_memory_limit_mb"),
+        governor_threads=updated_cfg.get("governor_threads"),
+        default_reviewer=updated_cfg.get("default_reviewer") or "reviewer",
+        seed=resolve_project_seed(updated_cfg),
     )
 
 
@@ -723,25 +742,32 @@ def _resolve_custom_preset_dir(path: str) -> Path:
     return preset_dir
 
 
+def _cleanup_orphan_preset_dirs(base_presets: Path, canonical_id: str) -> None:
+    if not base_presets.is_dir():
+        return
+    orphan_re = re.compile(rf"^preset_{re.escape(canonical_id)}_[0-9a-f]{{6}}$")
+    for orphan in base_presets.iterdir():
+        if orphan_re.match(orphan.name) and orphan.is_dir() and not is_path_locked_in_process(orphan / ".fuse.lock"):
+            shutil.rmtree(orphan, ignore_errors=True)
+
+
 def _ensure_preset_store(canonical_id: str, path: str | None = None) -> ProjectStore:
-    if path is not None:
-        custom_dir = _resolve_custom_preset_dir(path)
+    with _PROJECT_LIFECYCLE_LOCK:
+        if path is not None:
+            custom_dir = _resolve_custom_preset_dir(path)
+            _check_no_active_jobs(force=True)
+            return _open_and_activate_preset(custom_dir, canonical_id)
         _check_no_active_jobs(force=True)
-        return _open_and_activate_preset(custom_dir, canonical_id)
-    _check_no_active_jobs(force=True)
-    base_presets = _preset_base_dir()
-    default_dir = base_presets / f"preset_{canonical_id}"
-    prev = get_optional_store()
-    if prev is not None and not prev.in_memory and prev.project_dir.resolve() == default_dir.resolve():
-        _switch_store(None, force=True)
-    if base_presets.is_dir():
-        for orphan in base_presets.glob(f"preset_{canonical_id}_*"):
-            if orphan.is_dir() and not is_path_locked_in_process(orphan / ".fuse.lock"):
-                shutil.rmtree(orphan, ignore_errors=True)
-    if default_dir.exists():
-        shutil.rmtree(default_dir, ignore_errors=True)
-    target = default_dir if not default_dir.exists() else base_presets / f"preset_{canonical_id}_{uuid.uuid4().hex[:6]}"
-    return _open_and_activate_preset(target, canonical_id)
+        base_presets = _preset_base_dir()
+        default_dir = base_presets / f"preset_{canonical_id}"
+        prev = get_optional_store()
+        if prev is not None and not prev.in_memory and prev.project_dir.resolve() == default_dir.resolve():
+            _switch_store(None, force=True)
+        _cleanup_orphan_preset_dirs(base_presets, canonical_id)
+        if default_dir.exists():
+            shutil.rmtree(default_dir, ignore_errors=True)
+        target = default_dir if not default_dir.exists() else base_presets / f"preset_{canonical_id}_{uuid.uuid4().hex[:6]}"
+        return _open_and_activate_preset(target, canonical_id)
 
 
 def _materialize_preset_norm_tables(store: ProjectStore, loaded_sources: list[str], preset_cfg: Mapping[str, object]) -> bool:
@@ -775,10 +801,10 @@ def _ingest_febrl3_split(store: ProjectStore, pipeline: IngestPipeline, datasets
     try:
         with contextlib.closing(store.get_duckdb_cursor()) as split_cur:
             base_pq_sql = sql_str(base_pq.as_posix())
-            cols_sql = ", ".join(escape_identifier(str(r[0])) for r in split_cur.execute(f"DESCRIBE SELECT * FROM read_parquet({base_pq_sql})").fetchall())
+            cols_sql = ", ".join(escape_identifier(str(r[0])) for r in split_cur.execute(f"DESCRIBE SELECT * FROM read_parquet({base_pq_sql})").fetchall())  # noqa: S608
             for mod_val, out_pq in ((1, pq_a), (0, pq_b)):
                 split_cur.execute(
-                    f"COPY (SELECT {cols_sql} FROM (SELECT {cols_sql}, ROW_NUMBER() OVER (ORDER BY unique_id) AS _rn FROM read_parquet({base_pq_sql})) WHERE _rn % 2 = {mod_val}) TO {sql_str(out_pq.as_posix())} (FORMAT PARQUET, COMPRESSION ZSTD)"
+                    f"COPY (SELECT {cols_sql} FROM (SELECT {cols_sql}, ROW_NUMBER() OVER (ORDER BY unique_id) AS _rn FROM read_parquet({base_pq_sql})) WHERE _rn % 2 = {mod_val}) TO {sql_str(out_pq.as_posix())} (FORMAT PARQUET, COMPRESSION ZSTD)"  # noqa: S608
                 )
         for src_name, split_pq in (("febrl3_a", pq_a), ("febrl3_b", pq_b)):
             res = pipeline.ingest_source(source_name=src_name, file_path=split_pq, unique_id_col="unique_id")
@@ -806,17 +832,20 @@ def _ingest_standard_dataset(canonical_id: str, pipeline: IngestPipeline, datase
 def _apply_preset_config(store: ProjectStore, canonical_id: str, loaded_sources: list[str], preset_cfg: Mapping[str, object] | None) -> None:
     from fused_engine.ingest import get_effective_sources_dir
 
-    cfg = store.read_config()
-    for src in cfg.get("sources") or []:
-        if isinstance(src, dict) and src.get("name") in loaded_sources:
-            src["truth_col"] = "cluster"
-            if canonical_id == "febrl3_link_and_dedupe":
-                src["file_path"] = str((get_effective_sources_dir(store) / f"{src['name']}.parquet").resolve())
-    if preset_cfg:
-        for k in ("link_mode", "semantic_types", "macros", "blocking", "comparisons", "training_rules", "deterministic_matching_rules", "deterministic_recall"):
-            if k in preset_cfg:
-                cfg[k] = preset_cfg[k]
-    store.write_config(cfg)
+    eff_sources_dir = get_effective_sources_dir(store) if canonical_id == "febrl3_link_and_dedupe" else None
+
+    def _mutate(cfg: dict[str, Any]) -> None:
+        for src in cfg.get("sources") or []:
+            if isinstance(src, dict) and src.get("name") in loaded_sources:
+                src["truth_col"] = "cluster"
+                if eff_sources_dir is not None:
+                    src["file_path"] = str((eff_sources_dir / f"{src['name']}.parquet").resolve())
+        if preset_cfg:
+            for k in ("link_mode", "semantic_types", "macros", "blocking", "comparisons", "training_rules", "deterministic_matching_rules", "deterministic_recall"):
+                if k in preset_cfg:
+                    cfg[k] = preset_cfg[k]
+
+    store.update_config(_mutate)
 
 
 def _finalize_preset_stages(store: ProjectStore, canonical_id: str, loaded_sources: list[str], preset_cfg: Mapping[str, object] | None) -> list[str]:
@@ -845,11 +874,12 @@ def load_project_dataset(dataset_id: str, create_or_switch: bool = False, body: 
     known_ids = {d.name for d in _BUNDLED_DATASETS}
     if canonical_id not in known_ids and canonical_id not in _DATASET_FILES:
         raise prob(status.HTTP_404_NOT_FOUND, "DATASET_NOT_FOUND", f"Bundled dataset '{dataset_id}' not found", f"Choose from available bundled datasets: {', '.join(sorted(known_ids))}.")
-    if store is None or create_or_switch or (body.create_or_switch if body else False) or bool(body and body.path is not None):
-        active_store = _ensure_preset_store(canonical_id, path=body.path if body else None)
-    else:
-        _check_no_active_jobs(store=store)
-        active_store = store
+    with _PROJECT_LIFECYCLE_LOCK:
+        if store is None or create_or_switch or (body.create_or_switch if body else False) or bool(body and body.path is not None):
+            active_store = _ensure_preset_store(canonical_id, path=body.path if body else None)
+        else:
+            _check_no_active_jobs(store=store)
+            active_store = store
     res_dir = resolve_resources_dir()
     datasets_dir = (res_dir / "datasets") if (res_dir / "datasets").is_dir() or not res_dir.is_dir() else res_dir
     pipeline = IngestPipeline(active_store)
@@ -931,14 +961,14 @@ def _query_table_page(table_name: str, limit: int, offset: int, sort_col: str | 
         with contextlib.closing(store.get_duckdb_cursor()) as cur:
             where_sql = f" WHERE contains(lower(CAST({escape_identifier(filter_col)} AS VARCHAR)), lower(?))" if has_filter and filter_col else ""
             params = [filter_val] if has_filter else None
-            total_rows = int((cur.execute(f"SELECT COUNT(*) FROM {esc_table}{where_sql}", params).fetchone() or (0,))[0]) if has_filter else count_table_rows(cur, resolved, store)
-            _, rows = fetch_arrow_page(cur, f"SELECT {col_proj} FROM {esc_table}{where_sql}{order_sql} LIMIT {int(limit)} OFFSET {int(offset)}", params)
+            total_rows = int((cur.execute(f"SELECT COUNT(*) FROM {esc_table}{where_sql}", params).fetchone() or (0,))[0]) if has_filter else count_table_rows(cur, resolved, store)  # noqa: S608
+            _, rows = fetch_arrow_page(cur, f"SELECT {col_proj} FROM {esc_table}{where_sql}{order_sql} LIMIT {int(limit)} OFFSET {int(offset)}", params)  # noqa: S608
             return TablePreviewResponse(table_name=resolved, columns=col_names, rows=rows, total_rows=total_rows, offset=offset, limit=limit)
     with store.get_sqlite_session() as session:
         where_sql = f" WHERE instr(lower(CAST({escape_identifier(filter_col)} AS TEXT)), lower(:fval)) > 0" if has_filter and filter_col else ""
         bind = {"fval": filter_val} if has_filter else {}
-        total_rows = int((session.execute(text(f"SELECT COUNT(*) FROM {esc_table}{where_sql}"), bind).fetchone() or (0,))[0])
-        res = session.execute(text(f"SELECT {col_proj} FROM {esc_table}{where_sql}{order_sql} LIMIT {int(limit)} OFFSET {int(offset)}"), bind)
+        total_rows = int((session.execute(text(f"SELECT COUNT(*) FROM {esc_table}{where_sql}"), bind).fetchone() or (0,))[0])  # noqa: S608
+        res = session.execute(text(f"SELECT {col_proj} FROM {esc_table}{where_sql}{order_sql} LIMIT {int(limit)} OFFSET {int(offset)}"), bind)  # noqa: S608
         return TablePreviewResponse(table_name=resolved, columns=col_names, rows=[dict(r._mapping) for r in res], total_rows=total_rows, offset=offset, limit=limit)
 
 
@@ -947,25 +977,60 @@ def query_grid(req: GridQueryRequest, store: ProjectStore = Depends(get_current_
     return _query_table_page(req.table_name, req.limit, req.offset, req.sort_col, req.sort_dir, store, filter_col=req.filter_col, filter_val=req.filter_val)
 
 
-@router.post("/queries/execute", response_model=QueryExecuteResponse, response_class=CustomORJSONResponse, tags=["Queries"])
-def execute_query(req: QueryExecuteRequest, store: ProjectStore = Depends(get_current_store)) -> QueryExecuteResponse:
-    clean_sql = req.sql.strip().rstrip(";")
-    try:
-        validate_read_only_sql(clean_sql)
-    except ReadOnlySQLViolationError as exc:
-        raise prob(status.HTTP_403_FORBIDDEN, "SQL_READ_ONLY_VIOLATION", str(exc), "Only read-only SELECT expressions and approved macros are permitted.") from exc
-    cur = store.get_duckdb_cursor()
+def _interrupt_until_done(cur: Any, cur_lock: threading.Lock, done: threading.Event, state: dict[str, bool], timeout_s: float) -> None:
+    if done.wait(timeout_s):
+        return
+    state["timed_out"] = True
+    while True:
+        with cur_lock:
+            if state["closed"]:
+                return
+            with contextlib.suppress(Exception):
+                cur.interrupt()
+        done.wait(0.01)
+
+
+def _run_duckdb_query_with_timeout(cur: Any, exec_sql: str, timeout_s: float) -> tuple[list[str], list[dict[str, Any]], float]:
+    cur_lock = threading.Lock()
+    done = threading.Event()
+    state = {"closed": False, "timed_out": False}
     start_time = time.perf_counter()
-    timer = threading.Timer(req.timeout_s, cur.interrupt)
-    timer.daemon = True
-    timer.start()
+    watchdog = threading.Thread(target=_interrupt_until_done, args=(cur, cur_lock, done, state, timeout_s), daemon=True)
+    watchdog.start()
     try:
-        exec_sql = clean_sql if explain_prefix(clean_sql) is not None else f"SELECT * FROM ({clean_sql}\n) AS _user_query LIMIT {req.limit} OFFSET {req.offset}"
         columns, rows = fetch_arrow_page(cur, exec_sql)
         duration_ms = (time.perf_counter() - start_time) * 1000.0
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Query execution error: {exc}") from exc
     finally:
-        timer.cancel()
-        cur.close()
+        with cur_lock:
+            state["closed"] = True
+            done.set()
+            cur.close()
+        watchdog.join(timeout=0.05)
+    if state["timed_out"]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Query execution error: Query timed out after {timeout_s}s")
+    return columns, rows, duration_ms
+
+
+def _build_bounded_query_sql(clean_sql: str, st: exp.Expression, limit: int, offset: int) -> str:
+    ex_end = explain_prefix(clean_sql)
+    if ex_end is None:
+        return f"SELECT * FROM ({clean_sql}\n) AS _user_query LIMIT {limit} OFFSET {offset}"  # noqa: S608
+    if is_explain_analyze(clean_sql):
+        if not isinstance(st, (exp.Select, exp.SetOperation)):
+            raise ReadOnlySQLViolationError("EXPLAIN ANALYZE is only permitted on SELECT queries")
+        return f"{clean_sql[:ex_end]}SELECT * FROM ({clean_sql[ex_end:]}\n) AS _user_query LIMIT {limit} OFFSET {offset}"  # noqa: S608
+    return clean_sql
+
+
+@router.post("/queries/execute", response_model=QueryExecuteResponse, response_class=CustomORJSONResponse, tags=["Queries"])
+def execute_query(req: QueryExecuteRequest, store: ProjectStore = Depends(get_current_store)) -> QueryExecuteResponse:
+    clean_sql = req.sql.strip().rstrip(";")
+    try:
+        st = validate_read_only_sql(clean_sql)
+        exec_sql = _build_bounded_query_sql(clean_sql, st, req.limit, req.offset)
+    except ReadOnlySQLViolationError as exc:
+        raise prob(status.HTTP_403_FORBIDDEN, "SQL_READ_ONLY_VIOLATION", str(exc), "Only read-only SELECT expressions and approved macros are permitted.") from exc
+    columns, rows, duration_ms = _run_duckdb_query_with_timeout(store.get_duckdb_cursor(), exec_sql, req.timeout_s)
     return QueryExecuteResponse(columns=columns, rows=rows, row_count=len(rows), duration_ms=round(duration_ms, 2))

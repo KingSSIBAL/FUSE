@@ -60,7 +60,7 @@ def write_standard_parquet(table: pa.Table, dest_path: Path) -> None:
 
 def _write_seed(spec: str, dest_path: Path) -> None:
     with dest_path.open("w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
+        w = csv.writer(f, lineterminator="\n")
         w.writerow(["term", "canonical", "variants"])
         w.writerows([t, c, json.dumps(vs.split(","))] for item in spec.split("|") for t, c, vs in [item.strip().split(":")])  # fmt: skip
 
@@ -71,7 +71,7 @@ def main() -> None:
     sd = ds.splink_datasets
     write_standard_parquet(sd.fake_1000, DATASETS_DIR / "fake_1000.parquet")
     write_standard_parquet(ds.splink_dataset_labels.fake_1000_labels, DATASETS_DIR / "fake_1000_labels.parquet")  # fmt: skip
-    f_seq = f'SELECT row_number() OVER (ORDER BY "rec_id") AS unique_id, {_FEBRL_COLS} FROM raw_src ORDER BY "rec_id"'
+    f_seq = f'SELECT row_number() OVER (ORDER BY "rec_id") AS unique_id, {_FEBRL_COLS} FROM raw_src ORDER BY "rec_id"'  # noqa: S608
     h_sql = "SELECT row_number() OVER (ORDER BY unique_id) AS unique_id, unique_id AS __raw_rec_id, cluster, full_name, first_and_surname, first_name, surname, dob, birth_place, postcode_fake, gender, occupation FROM raw_src ORDER BY __raw_rec_id"
     t_orig = "SELECT unique_id::BIGINT AS unique_id, ground_truth::BIGINT AS cluster, memo, transaction_date, amount FROM raw_src ORDER BY unique_id"
     t_dest = "SELECT ground_truth::BIGINT AS cluster, memo, transaction_date, amount FROM raw_src ORDER BY unique_id"
@@ -79,7 +79,7 @@ def main() -> None:
         (sd.historical_50k, h_sql, "historical_50k.parquet", None),
         (sd.febrl3, f_seq, "febrl3.parquet", None),
         (sd.febrl4a, f_seq, "febrl4a.parquet", None),
-        (sd.febrl4b, f'SELECT {_FEBRL_COLS} FROM raw_src ORDER BY "rec_id"', "febrl4b.parquet", 1),
+        (sd.febrl4b, f'SELECT {_FEBRL_COLS} FROM raw_src ORDER BY "rec_id"', "febrl4b.parquet", 1),  # noqa: S608
         (sd.transactions_origin, t_orig, "transactions_origin.parquet", None),
         (sd.transactions_destination, t_dest, "transactions_destination.parquet", 100000),
     ]
@@ -98,6 +98,5 @@ def main() -> None:
     _write_seed(_ADDRESS_SEED, LIBRARIES_DIR / "address_terms.csv")
 
 
-build_all = main
 if __name__ == "__main__":
     main()

@@ -592,3 +592,77 @@ def test_slt_row_guards_non_finite_and_bool_scores() -> None:
     for row in cleaned:
         assert row["match_weight"] == pytest.approx(0.0)
         assert row["match_probability"] == pytest.approx(0.5)
+
+
+def test_p3_a5_01_integer_zero_id_and_pa2_a5_02_cached_slt_template(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify P3-A5-01 preserves integer primary key 0 in _slt_row and PA2-A5-02 caches static SLT template parts across pair renders."""
+    # P3-A5-01: integer ID 0 on custom primary key column must not fall through to secondary unique_id_l/uid_l
+    zero_row = slt_scoring._slt_row(
+        {"person_id_l": 0, "unique_id_l": 999, "uid_l": 888, "person_id_r": 0, "unique_id_r": 777, "src_col_l": 0, "source_dataset_l": "wrong", "match_weight": 2.5, "match_probability": 0.85}, "person_id", "src_col", {"person_id"}
+    )
+    assert zero_row["person_id_l"] == "0"
+    assert zero_row["person_id_r"] == "0"
+    assert zero_row["src_col_l"] == "0"
+
+    # PA2-A5-02: _cached_slt_template_parts reads disk once and reuses pre-split template on subsequent renders
+    monkeypatch.setenv("FUSE_RESOURCES_DIR", str(_REPO_ROOT / "resources"))
+    slt_scoring._cached_slt_template_parts.cache_clear()
+    cfg = SettingsCreator(link_type="dedupe_only", comparisons=[cl.ExactMatch("fn")]).create_settings_dict("duckdb")
+    orig_read_text = Path.read_text
+    reads: list[str] = []
+
+    def _counting_read_text(self_path: Path, *args: Any, **kwargs: Any) -> str:
+        reads.append(self_path.name)
+        return orig_read_text(self_path, *args, **kwargs)
+
+    with patch.object(Path, "read_text", _counting_read_text):
+        h1 = slt_scoring.render_labelling_tool_html([{"unique_id_l": 0, "unique_id_r": 1, "fn_l": "Ada", "fn_r": "Ada", "match_weight": 3.0, "match_probability": 0.9}], cfg, nonce="n_first_1", show_predictions=False)
+        first_reads = len(reads)
+        h2 = slt_scoring.render_labelling_tool_html([{"unique_id_l": 2, "unique_id_r": 3, "fn_l": "Grace", "fn_r": "Hopper", "match_weight": -2.0, "match_probability": 0.2}], cfg, nonce="n_second_2", show_predictions=False)
+        second_reads = len(reads)
+
+    assert first_reads >= 4
+    assert second_reads == first_reads
+    assert "Ada" in h1
+    assert "n_first_1" in h1
+    assert "Hopper" in h2
+    assert "n_second_2" in h2
+    assert "n_first_1" not in h2
+
+
+def test_m04_slt_postmessage_target_origin_binding_no_wildcard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify M-04: render_labelling_tool_html binds all 4 child-to-parent postMessage calls to parent_origin with zero '*' wildcards."""
+    monkeypatch.setenv("FUSE_RESOURCES_DIR", str(_REPO_ROOT / "resources"))
+    cfg = SettingsCreator(link_type="dedupe_only", comparisons=[cl.ExactMatch("fn")]).create_settings_dict("duckdb")
+    rec = {"unique_id_l": "1", "unique_id_r": "2", "fn_l": "Ada", "fn_r": "Ada", "match_weight": 3.0, "match_probability": 0.9}
+
+    html_tauri = slt_scoring.render_labelling_tool_html([rec], cfg, nonce="n_m04", parent_origin="https://tauri.localhost")
+    html_star = slt_scoring.render_labelling_tool_html([rec], cfg, nonce="n_m04_star", parent_origin="*")
+    assert 'const FUSE_PARENT_ORIGIN = "https://tauri.localhost"' in html_tauri
+    assert 'const FUSE_PARENT_ORIGIN = "http://tauri.localhost"' in html_star
+    assert not re.search(r"""postMessage\([^;]*['"]\*['"]\s*\)""", html_tauri)
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    bridge_js = extract_script_bodies(html_tauri)[-1]
+    harness = (
+        "const posted = [], listeners = {}; "
+        "const parentWin = { postMessage(msg, orig) { posted.push({ type: msg.type, orig }); } }; "
+        "const doc = { documentElement: { classList: { toggle(){} } }, body: { classList: { toggle(){} } }, "
+        "querySelector() { return null; }, querySelectorAll() { return []; }, getElementById() { return null; } }; "
+        "globalThis.window = { parent: parentWin, document: doc, pairwise_comparison_data_from_splink: "
+        '[{unique_id_l:"1",unique_id_r:"1",fn_l:"Ada",fn_r:"Ada",match_weight:20,match_probability:1},'
+        '{unique_id_l:"1",unique_id_r:"2",fn_l:"Ada",fn_r:"Ada",match_weight:3,match_probability:0.9}], '
+        "addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); } }; "
+        "globalThis.document = doc; globalThis.MutationObserver = class { observe(){} }; "
+        f"{bridge_js}\n"
+        '(listeners.message || []).forEach(fn => fn({ source: parentWin, origin: "https://evil.example", data: { nonce: "n_m04", type: "FUSE.set_theme", theme: "light" } })); '
+        "(listeners.DOMContentLoaded || []).forEach(fn => fn()); "
+        'window.dispatchFuseLabel("1", "2", 1.0, "default", "default"); '
+        '(listeners.keydown || []).forEach(fn => fn({ key: "m", preventDefault(){}, target: { tagName: "DIV" } })); '
+        "console.log(JSON.stringify(posted));"
+    )
+    proc = subprocess.run([node_bin, "-e", harness], check=True, capture_output=True, text=True, timeout=15)
+    posted = json.loads(proc.stdout.strip())
+    assert [p["type"] for p in posted] == ["FUSE.columns", "FUSE.labels", "label_decision", "FUSE.hotkey"]
+    assert all(p["orig"] == "https://tauri.localhost" for p in posted)

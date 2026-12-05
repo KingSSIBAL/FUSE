@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
 type Span = tuple[tuple[int, int], tuple[int, int]]
 type LineRange = tuple[int, int]
@@ -23,6 +23,8 @@ type ShardSpec = tuple[int, int]
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$")
 _SHARD_RE = re.compile(r"^([0-9]+)/([0-9]+)$")
+_RUNTIME_BASES = frozenset({"BaseModel", "FuseBaseModel", "DeclarativeBase", "Base"})
+_FASTAPI_DI_NAMES = frozenset({"Depends", "Header", "Query", "Body", "Security", "Cookie", "Form", "File"})
 
 
 def _is_type_checking(test: ast.expr) -> bool:
@@ -39,16 +41,92 @@ def _node_span(lines: list[bytes], node: ast.AST) -> Span | None:
     return ((ln, len(lines[ln - 1][:col].decode("utf-8"))), (eln, len(lines[eln - 1][:ecol].decode("utf-8"))))
 
 
-# ponytail: treats PEP-563 annotations as unevaluated; skip Pydantic FuseBaseModel / FastAPI APIRouter bodies if mutate ever targets api/ or schemas/
+def _expr_tail_name(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Call):
+        node = node.func
+    if isinstance(node, ast.Subscript):
+        node = node.value
+    if isinstance(node, ast.Name):
+        return node.id
+    return node.attr if isinstance(node, ast.Attribute) else None
+
+
+def _is_route_decorator(dec: ast.expr) -> bool:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    return isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id in {"router", "api_router", "app"}
+
+
+def _is_runtime_model_class(cls: ast.ClassDef, runtime_bases: set[str]) -> bool:
+    if any(_expr_tail_name(d) == "dataclass" for d in cls.decorator_list):
+        return True
+    return any(_expr_tail_name(b) in runtime_bases for b in cls.bases)
+
+
+def _is_runtime_import_module(mod: str) -> bool:
+    parts = mod.split(".")
+    return parts[0] in {"pydantic", "sqlalchemy"} or "schemas" in parts
+
+
+def _collect_runtime_bases(tree: ast.Module) -> set[str]:
+    bases: set[str] = set(_RUNTIME_BASES)
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module and _is_runtime_import_module(stmt.module):
+            bases.update(a.asname or a.name for a in stmt.names if a.name != "*")
+    cls_nodes = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
+    changed = True
+    while changed:
+        changed = False
+        for cls in cls_nodes:
+            if cls.name not in bases and _is_runtime_model_class(cls, bases):
+                bases.add(cls.name)
+                changed = True
+    return bases
+
+
+def _has_fastapi_marker(node: ast.AST) -> bool:
+    return any(_expr_tail_name(sub) in _FASTAPI_DI_NAMES for sub in ast.walk(node) if isinstance(sub, (ast.Name, ast.Attribute)))
+
+
+def _record_func_unevaluated(fn: ast.FunctionDef | ast.AsyncFunctionDef, out: list[ast.AST]) -> None:
+    if any(_is_route_decorator(d) for d in fn.decorator_list):
+        return
+    if fn.returns is not None:
+        out.append(fn.returns)
+    if _has_fastapi_marker(fn.args):
+        return
+    all_args = (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs, fn.args.vararg, fn.args.kwarg)
+    for arg in all_args:
+        if arg is not None and arg.annotation is not None:
+            out.append(arg.annotation)
+
+
+def _walk_nodes(nodes: Iterable[ast.AST], *, has_pep563: bool, in_runtime_class: bool, runtime_bases: set[str], out: list[ast.AST]) -> None:
+    for child in nodes:
+        _walk_unevaluated(child, has_pep563=has_pep563, in_runtime_class=in_runtime_class, runtime_bases=runtime_bases, out=out)
+
+
+def _walk_unevaluated(node: ast.AST, *, has_pep563: bool, in_runtime_class: bool, runtime_bases: set[str], out: list[ast.AST]) -> None:
+    if isinstance(node, ast.If) and _is_type_checking(node.test):
+        out.extend(node.body)
+        _walk_nodes(node.orelse, has_pep563=has_pep563, in_runtime_class=in_runtime_class, runtime_bases=runtime_bases, out=out)
+        return
+    if isinstance(node, ast.ClassDef):
+        _walk_nodes(node.body, has_pep563=has_pep563, in_runtime_class=_is_runtime_model_class(node, runtime_bases), runtime_bases=runtime_bases, out=out)
+        return
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if has_pep563:
+            _record_func_unevaluated(node, out)
+        _walk_nodes(node.body, has_pep563=has_pep563, in_runtime_class=False, runtime_bases=runtime_bases, out=out)
+        return
+    if isinstance(node, ast.AnnAssign) and has_pep563 and not in_runtime_class:
+        out.append(node.annotation)
+    _walk_nodes(ast.iter_child_nodes(node), has_pep563=has_pep563, in_runtime_class=in_runtime_class, runtime_bases=runtime_bases, out=out)
+
+
 def _unevaluated_nodes(tree: ast.Module, *, has_pep563: bool) -> list[ast.AST]:
     nodes: list[ast.AST] = []
-    for n in ast.walk(tree):
-        if isinstance(n, ast.If) and _is_type_checking(n.test):
-            nodes.extend(n.body)
-        elif has_pep563:
-            ann = n.annotation if isinstance(n, (ast.arg, ast.AnnAssign)) else (n.returns if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) else None)
-            if ann is not None:
-                nodes.append(ann)
+    runtime_bases = _collect_runtime_bases(tree) if has_pep563 else set()
+    _walk_nodes(tree.body, has_pep563=has_pep563, in_runtime_class=False, runtime_bases=runtime_bases, out=nodes)
     return nodes
 
 
@@ -83,11 +161,23 @@ def _parse_hunk_new_span(line: str) -> LineRange | None:
     return (start, start + count - 1)
 
 
+def _consume_hunk_line(line: str, new_rem: int) -> tuple[bool, int]:
+    if new_rem > 0 and line.startswith((" ", "+")):
+        return (True, new_rem - 1)
+    if new_rem > 0 and line.startswith(("-", "\\")):
+        return (True, new_rem)
+    return (False, 0)
+
+
 def parse_unified_diff(diff_text: str) -> dict[str, list[LineRange]]:
     """Parse unified diff hunks into 1-based inclusive changed line ranges per POSIX path."""
     ranges: dict[str, list[LineRange]] = {}
     current_file: str | None = None
+    new_rem = 0
     for line in diff_text.splitlines():
+        consumed, new_rem = _consume_hunk_line(line, new_rem)
+        if consumed:
+            continue
         if line.startswith("diff --git "):
             current_file = None
         elif line.startswith("+++ "):
@@ -95,6 +185,7 @@ def parse_unified_diff(diff_text: str) -> dict[str, list[LineRange]]:
         elif current_file is not None and line.startswith("@@ "):
             span = _parse_hunk_new_span(line)
             if span is not None:
+                new_rem = span[1] - span[0] + 1
                 ranges.setdefault(current_file, []).append(span)
     return ranges
 
@@ -140,12 +231,16 @@ def _resolve_source_path(module_path: str, repo_root: Path | None) -> Path:
 
 def _should_keep_spec(module_path: str, span: Span, *, spans_cache: dict[str, list[Span]], diff_ranges: Mapping[str, Sequence[LineRange]] | None, ranges_cache: dict[str, Sequence[LineRange]], repo_root: Path | None) -> bool:
     start, end = span
-    uneval = spans_cache.setdefault(module_path, collect_unevaluated_spans(_resolve_source_path(module_path, repo_root)))
+    if module_path not in spans_cache:
+        spans_cache[module_path] = collect_unevaluated_spans(_resolve_source_path(module_path, repo_root))
+    uneval = spans_cache[module_path]
     if any(a <= start and end <= b for a, b in uneval):
         return False
     if diff_ranges is None:
         return True
-    intervals = ranges_cache.setdefault(module_path, _resolve_diff_ranges(module_path, diff_ranges, repo_root))
+    if module_path not in ranges_cache:
+        ranges_cache[module_path] = _resolve_diff_ranges(module_path, diff_ranges, repo_root)
+    intervals = ranges_cache[module_path]
     return any(start[0] <= high and end[0] >= low for low, high in intervals)
 
 

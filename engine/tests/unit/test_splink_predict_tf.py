@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import gc
+import time
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import splink.comparison_library as cl
 from splink import Linker, SettingsCreator, block_on
@@ -12,12 +17,16 @@ from splink import Linker, SettingsCreator, block_on
 from fused_engine import review
 from fused_engine.splink_layer import cluster, predict, slt_scoring, training
 from fused_engine.splink_layer import tf as splink_tf
-from fused_engine.sqlutil import table_exists
+from fused_engine.sqlutil import sql_str, table_exists
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import duckdb
+
+def _pw_metrics(con: duckdb.DuckDBPyConnection, scored_table: str, truth_table: str, uid_col: str, clean_truth_sql: str, **kw: Any) -> dict[str, float]:
+    tw = kw.pop("threshold_weight", 0.0)
+    recs = training.compute_splink_pairwise_truth_space(con, scored_table, truth_table, uid_col, clean_truth_sql, **kw)
+    return training.extract_truth_space_metrics_at_threshold(recs, threshold_weight=tw)
 
 
 def test_v4_relation_registration_and_predict_adapters(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
@@ -44,7 +53,9 @@ def test_v4_relation_registration_and_predict_adapters(ephemeral_duckdb_con: duc
     lnk_p = predict.create_splink_linker(con, {"people": "people"}, sc, tmp_path / "p")
     c1 = predict.compute_blocked_pairs_for_chunk(lnk_p, (1, 1), (1, 1), tmp_path / "c1.parquet")
     s1 = predict.score_blocked_pairs_chunk(lnk_p, c1, tmp_path / "s1.parquet", threshold_match_weight=-20.0)
-    assert {"match_weight", "match_probability", "unique_id_l", "unique_id_r"} <= set(con.read_parquet(str(s1)).columns)
+    s1_cols = set(con.read_parquet(str(s1)).columns)
+    assert {"match_weight", "match_probability", "unique_id_l", "unique_id_r"} <= s1_cols
+    assert {"fn_l", "fn_r", "gamma_fn", "bf_fn"}.isdisjoint(s1_cols)
 
 
 def test_compute_splink_graph_metrics_with_node_id_and_missing_probability(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
@@ -121,10 +132,11 @@ def test_custom_unique_id_pool_flip_histogram_and_truth_metrics(ephemeral_duckdb
     sampled = review.sample_review_batch_cte(con, pool_out, batch_size=5, threshold_weight=0.0, seed=42)
     flips, rate = predict.compute_pool_flip_rate(con, p_prev, p_curr, threshold_weight=0.0)
     hist = training.generate_splink_match_weights_histogram(con, "scored_cid")
-    metrics = training.compute_splink_pairwise_truth_metrics(con, "scored_cid", "people_cid", "person_id", "CAST(cluster AS VARCHAR)", threshold_weight=0.0)
+    metrics = _pw_metrics(con, "scored_cid", "people_cid", "person_id", "CAST(cluster AS VARCHAR)", threshold_weight=0.0)
 
     # Assert
     assert {"person_id_l", "person_id_r", "unique_id_l", "unique_id_r", "pair_id", "source_dataset_l", "source_dataset_r", "match_weight"} <= pool_cols
+    assert {"fn_l", "fn_r", "gamma_fn", "bf_fn"}.isdisjoint(pool_cols)
     assert {str(r["unique_id"]) for r in sampled} == {"10", "20"}
     assert flips == 1
     assert rate == pytest.approx(1.0)
@@ -263,7 +275,7 @@ def test_create_splink_linker_strips_fuse_keys_on_compile_fallback(ephemeral_duc
 
 
 def test_compute_pairwise_truth_metrics_qualified_uids_and_link_only_filter(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
-    """Verify compute_splink_pairwise_truth_metrics handles already-qualified UIDs and filters intra-source pairs in link_only."""
+    """Verify compute_splink_pairwise_truth_space handles already-qualified UIDs and filters intra-source pairs in link_only."""
     # Arrange
     con = ephemeral_duckdb_con
     con.execute(
@@ -278,9 +290,9 @@ def test_compute_pairwise_truth_metrics_qualified_uids_and_link_only_filter(ephe
     )
 
     # Act
-    m_qual = training.compute_splink_pairwise_truth_metrics(con, "qt_scored", "qt_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_only")
-    m_lo = training.compute_splink_pairwise_truth_metrics(con, "lo_scored", "lo_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_only")
-    m_link = training.compute_splink_pairwise_truth_metrics(con, "lo_scored", "lo_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link")
+    m_qual = _pw_metrics(con, "qt_scored", "qt_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_only")
+    m_lo = _pw_metrics(con, "lo_scored", "lo_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_only")
+    m_link = _pw_metrics(con, "lo_scored", "lo_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link")
 
     # Assert
     assert m_qual["precision"] == pytest.approx(1.0)
@@ -304,8 +316,8 @@ def test_compute_pairwise_truth_metrics_dedupe_only_on_multisource(ephemeral_duc
     )
 
     # Act
-    m_do = training.compute_splink_pairwise_truth_metrics(con, "dm_scored", "dm_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe_only")
-    m_d = training.compute_splink_pairwise_truth_metrics(con, "dm_scored", "dm_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe")
+    m_do = _pw_metrics(con, "dm_scored", "dm_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe_only")
+    m_d = _pw_metrics(con, "dm_scored", "dm_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe")
 
     # Assert
     for m in (m_do, m_d):
@@ -330,12 +342,12 @@ def test_compute_pairwise_truth_metrics_single_source_qualified_and_mixed_prefix
     )
 
     # Act
-    m_def = training.compute_splink_pairwise_truth_metrics(con, "s1_scored", "s1_truth", "unique_id", "CAST(cluster AS VARCHAR)")
-    m_ld = training.compute_splink_pairwise_truth_metrics(con, "s1_scored", "s1_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_and_dedupe")
-    m_de = training.compute_splink_pairwise_truth_metrics(con, "s1_scored", "s1_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe_only")
-    m_lo = training.compute_splink_pairwise_truth_metrics(con, "s1_scored", "s1_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_only")
-    m_mp_def = training.compute_splink_pairwise_truth_metrics(con, "mp_scored", "mp_truth", "unique_id", "CAST(cluster AS VARCHAR)")
-    m_mp_de = training.compute_splink_pairwise_truth_metrics(con, "mp_scored", "mp_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe_only")
+    m_def = _pw_metrics(con, "s1_scored", "s1_truth", "unique_id", "CAST(cluster AS VARCHAR)")
+    m_ld = _pw_metrics(con, "s1_scored", "s1_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_and_dedupe")
+    m_de = _pw_metrics(con, "s1_scored", "s1_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe_only")
+    m_lo = _pw_metrics(con, "s1_scored", "s1_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_only")
+    m_mp_def = _pw_metrics(con, "mp_scored", "mp_truth", "unique_id", "CAST(cluster AS VARCHAR)")
+    m_mp_de = _pw_metrics(con, "mp_scored", "mp_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe_only")
 
     # Assert
     for m in (m_def, m_ld, m_de):
@@ -363,9 +375,9 @@ def test_compute_pairwise_truth_metrics_case_insensitive_src_and_prefix_strip(ep
     )
 
     # Act
-    m_all = training.compute_splink_pairwise_truth_metrics(con, "ci_scored", "ci_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_and_dedupe")
-    m_lo = training.compute_splink_pairwise_truth_metrics(con, "ci_scored", "ci_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_only")
-    m_de = training.compute_splink_pairwise_truth_metrics(con, "ci_scored", "ci_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe_only")
+    m_all = _pw_metrics(con, "ci_scored", "ci_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_and_dedupe")
+    m_lo = _pw_metrics(con, "ci_scored", "ci_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_only")
+    m_de = _pw_metrics(con, "ci_scored", "ci_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe_only")
 
     # Assert
     assert m_all["precision"] == pytest.approx(1.0)
@@ -605,9 +617,9 @@ def test_pairwise_truth_metrics_unrounded_boundary_dedup_and_native_colon_pks(ep
     )
 
     # Act
-    m_bnd = training.compute_splink_pairwise_truth_metrics(con, "bnd_scored", "bnd_truth", "unique_id", "CAST(cluster AS VARCHAR)", threshold_weight=0.0)
-    m_dup = training.compute_splink_pairwise_truth_metrics(con, "dup_scored", "dup_truth", "unique_id", "cluster", threshold_weight=0.0)
-    m_col = training.compute_splink_pairwise_truth_metrics(con, "col_pk_scored", "col_pk_truth", "unique_id", "cluster", link_type="link_only", threshold_weight=0.0)
+    m_bnd = _pw_metrics(con, "bnd_scored", "bnd_truth", "unique_id", "CAST(cluster AS VARCHAR)", threshold_weight=0.0, match_weight_round_to_nearest=None)
+    m_dup = _pw_metrics(con, "dup_scored", "dup_truth", "unique_id", "cluster", threshold_weight=0.0)
+    m_col = _pw_metrics(con, "col_pk_scored", "col_pk_truth", "unique_id", "cluster", link_type="link_only", threshold_weight=0.0)
 
     # Assert
     assert m_bnd["precision"] == pytest.approx(1.0)
@@ -620,3 +632,162 @@ def test_pairwise_truth_metrics_unrounded_boundary_dedup_and_native_colon_pks(ep
     assert m_col["recall"] == pytest.approx(1.0)
     assert m_col["f1"] == pytest.approx(1.0)
     assert m_col["pr_auc"] == pytest.approx(1.0)
+
+
+def test_t5_04_create_splink_linker_cleans_up_views_on_failure(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify T5-04: create_splink_linker drops registered __splink__input_table_% views on partial failure or Linker validation failure."""
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE t5_good (unique_id INT, fn VARCHAR); INSERT INTO t5_good VALUES (1, 'Alice');")
+
+    with pytest.raises(ValueError, match="missing_tbl"):
+        predict.create_splink_linker(con, {"good": "t5_good", "bad": "missing_tbl"}, {"link_type": "link_only", "comparisons": []}, tmp_path / "fail_reg")
+    leaked_reg = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%'").fetchall()]
+    assert leaked_reg == []
+
+    with pytest.raises(ValueError, match="single input table"):
+        predict.create_splink_linker(con, {"a": "t5_good", "b": "t5_good"}, {"link_type": "dedupe_only", "comparisons": []}, tmp_path / "fail_val", validate_settings=True)
+    leaked_val = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%'").fetchall()]
+    assert leaked_val == []
+
+
+def test_pa2_a5_01_and_pa2_a5_05_parquet_tf_zero_scan_and_weakref_eviction(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify PA2-A5-01 zero-scan Parquet metadata TF fingerprint & invalidation, and PA2-A5-05 WeakKeyDictionary GC eviction."""
+    con = ephemeral_duckdb_con
+    pq_file = tmp_path / "src_cities.parquet"
+    pq.write_table(pa.table({"unique_id": [1, 2, 3], "city": ["Manila", "Manila", "Cebu"]}), pq_file)
+    con.execute(f"CREATE VIEW src_cities AS SELECT unique_id, city FROM read_parquet({sql_str(pq_file)})")
+    con.execute("CREATE VIEW wide_cities AS SELECT unique_id, CAST(city AS VARCHAR) AS city, CAST(NULL AS VARCHAR) AS empty_col FROM src_cities")
+    cache_dir = tmp_path / "pq_tf_cache"
+    cache_dir.mkdir()
+
+    # Zero-scan check: _parquet_view_fingerprint resolves multi-hop Parquet views without touching DuckDB hash()
+    view_sqls = splink_tf._load_view_sqls(con)
+    fp_city = splink_tf._parquet_view_fingerprint("wide_cities", "city", view_sqls)
+    fp_null = splink_tf._parquet_view_fingerprint("wide_cities", "empty_col", view_sqls)
+    assert fp_city is not None
+    assert fp_city[:2] == (3, 3)
+    assert fp_null is not None
+    assert fp_null[:2] == (0, 0)
+
+    splink_tf.compute_tf_table(con, "wide_cities", "city", cache_dir=cache_dir)
+    assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["Manila"] == pytest.approx(2.0 / 3.0)
+
+    # Second call reuses cached TF without recomputing; overwriting Parquet file invalidates metadata signature
+    assert splink_tf.compute_tf_table(con, "wide_cities", "city", cache_dir=cache_dir) == "tf_city"
+    time.sleep(0.01)
+    pq.write_table(pa.table({"unique_id": [1, 2, 3, 4], "city": ["Manila", "Cebu", "Cebu", "Cebu"]}), pq_file)
+    splink_tf.compute_tf_table(con, "wide_cities", "city", cache_dir=cache_dir)
+    assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["Cebu"] == pytest.approx(0.75)
+
+    # PA2-A5-05: ephemeral connection entries in _INMEM_TF_SIGS auto-evict upon GC
+    def _populate_ephemeral_tf() -> None:
+        c_tmp = duckdb.connect(":memory:")
+        c_tmp.execute("CREATE TABLE t (city VARCHAR); INSERT INTO t VALUES ('X'), ('Y');")
+        splink_tf.compute_tf_table(c_tmp, "t", "city", cache_dir=None)
+        assert c_tmp in splink_tf._INMEM_TF_SIGS
+        c_tmp.close()
+
+    gc.collect()
+    before_keys = len(splink_tf._INMEM_TF_SIGS)
+    _populate_ephemeral_tf()
+    gc.collect()
+    assert len(splink_tf._INMEM_TF_SIGS) == before_keys
+
+
+def test_pa2_a5_07_canonical_pair_id_sql_symmetry_and_prefix_stripping(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify PA2-A5-07: canonical_pair_id_sql is symmetric, strips src_/norm_/input_ prefixes, and orders intra-source IDs canonically."""
+    con = ephemeral_duckdb_con
+    expr_ab = predict.canonical_pair_id_sql("sl", "ul", "sr", "ur")
+    q = (
+        f"SELECT {expr_ab} FROM (VALUES "
+        "('src_crm', '10', 'NORM_ERP', '20'), "
+        "('erp', '20', '  CRM ', '10'), "
+        "('input_src_crm', '10', 'erp', '20'), "
+        "('', '2', NULL, '10'), "
+        "('default', '10', 'default', '2'), "
+        "('crm', '10', 'erp', '99')"
+        ") AS v(sl, ul, sr, ur)"
+    )
+    pids = [int(r[0]) for r in con.execute(q).fetchall()]
+    assert pids[0] == pids[1] == pids[2]
+    assert pids[3] == pids[4]
+    assert pids[0] != pids[5]
+
+
+def test_predict_and_tf_validation_and_relation_branches(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Cover sequence/relation inputs, pool join_key schemas, corrupt meta.json recovery, and validation guards in predict.py and tf.py."""
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE p_seq (unique_id INT, city VARCHAR); INSERT INTO p_seq VALUES (1, 'Manila'), (2, 'Manila');")
+    con.execute("CREATE TABLE p_seq2 (unique_id INT, city VARCHAR); INSERT INTO p_seq2 VALUES (3, 'Cebu');")
+    lnk_seq = predict.create_splink_linker(con, ["p_seq"], {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("city")]}, validate_settings=False)
+    assert isinstance(lnk_seq, Linker)
+
+    con.execute("CREATE TABLE jk_pool (join_key_l INT, join_key_r INT); INSERT INTO jk_pool VALUES (1, 2);")
+    jk_pq = predict.score_pool_pairs(lnk_seq, con.table("jk_pool"), tmp_path / "jk_out.parquet")
+    assert jk_pq.is_file()
+
+    # Corrupt meta.json recovery + sequence multi-table TF + relation lookup + register=False
+    cdir = tmp_path / "tf_corrupt"
+    cdir.mkdir()
+    splink_tf.compute_tf_table(con, ["p_seq", "p_seq2"], "city", cache_dir=cdir)
+    (cdir / "tf_city.meta.json").write_text("{corrupt", encoding="utf-8")
+    assert splink_tf.compute_tf_table(con, ["p_seq", "p_seq2"], "city", cache_dir=cdir) == "tf_city"
+    assert splink_tf.register_term_frequency_lookup(lnk_seq, con, con.table("tf_city"), "city") is not None
+    assert splink_tf.materialize_tf_tables(con, lnk_seq, ["p_seq"], cache_dir=cdir, columns=["city", "city", "bad;col"], register=False) == ["tf_city"]
+
+    for bad_call in (
+        lambda: splink_tf.tf_table_name("bad;col"),
+        lambda: splink_tf.compute_tf_table(con, [], "city"),
+        lambda: splink_tf.register_term_frequency_lookup(lnk_seq, con, tmp_path / "missing.parquet", "city"),
+        lambda: predict.create_splink_linker(con, [], {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("city")]}),
+        lambda: predict.create_splink_linker(con, 123, {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("city")]}),  # type: ignore[arg-type]
+        lambda: predict.create_splink_linker(con, {"a": 123}, {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("city")]}),  # type: ignore[dict-item]
+        lambda: predict.compute_blocked_pairs_for_chunk(lnk_seq, None, None, tmp_path / "bad.txt"),
+        lambda: predict.score_blocked_pairs_chunk(lnk_seq, tmp_path / "no_such.parquet", tmp_path / "out.parquet"),
+        lambda: predict.score_pool_pairs(lnk_seq, tmp_path / "no_pool.parquet", tmp_path / "out.parquet"),
+        lambda: predict.score_pool_pairs(lnk_seq, "no_such_tbl", tmp_path / "out.parquet"),
+        lambda: predict.score_pool_pairs(lnk_seq, 123, tmp_path / "out.parquet"),
+    ):
+        with pytest.raises((ValueError, TypeError, FileNotFoundError)):
+            bad_call()
+
+
+def test_tf_multifile_parquet_view_list_value_fingerprint(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify tf.py _extract_parquet_paths unpacks DuckDB list_value(...) / array_value(...) multi-file Parquet views."""
+    import sqlglot
+
+    con = ephemeral_duckdb_con
+    p_a = tmp_path / "cities_part_a.parquet"
+    p_b = tmp_path / "cities_part_b.parquet"
+    pq.write_table(pa.table({"unique_id": [1, 2], "city": ["Manila", "Manila"]}), p_a)
+    pq.write_table(pa.table({"unique_id": [3], "city": ["Cebu"]}), p_b)
+    con.execute(f"CREATE VIEW multi_cities AS SELECT * FROM read_parquet([{sql_str(p_a)}, {sql_str(p_b)}])")
+    con.execute("CREATE VIEW filtered_cities AS SELECT upper(city) AS city FROM multi_cities WHERE unique_id > 0")
+
+    view_sqls = splink_tf._load_view_sqls(con)
+    assert "list_value" in view_sqls["multi_cities"].lower()
+    fp = splink_tf._parquet_view_fingerprint("multi_cities", "city", view_sqls)
+    assert fp is not None
+    assert fp[:2] == (3, 3)
+    assert splink_tf._parquet_view_fingerprint("filtered_cities", "city", view_sqls) is None
+
+    arr_expr = sqlglot.parse_one(f"SELECT * FROM read_parquet(array_value({sql_str(p_a)}, {sql_str(p_b)}))", read="duckdb").args["from_"].this
+    assert splink_tf._extract_parquet_paths(arr_expr) == [p_a.as_posix(), p_b.as_posix()]
+
+    # In-memory reuse path (_get_inmem_sig) + disk cache mount/invalidation
+    assert splink_tf.compute_tf_table(con, "filtered_cities", "city", cache_dir=None) == "tf_city"
+    assert splink_tf.compute_tf_table(con, "filtered_cities", "city", cache_dir=None) == "tf_city"
+
+    cdir = tmp_path / "multi_tf_cache"
+    cdir.mkdir()
+    splink_tf.compute_tf_table(con, "multi_cities", "city", cache_dir=cdir)
+    assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["Manila"] == pytest.approx(2.0 / 3.0)
+
+    con.execute("DROP VIEW tf_city")
+    assert splink_tf.compute_tf_table(con, "multi_cities", "city", cache_dir=cdir) == "tf_city"
+    assert table_exists(con, "tf_city")
+
+    time.sleep(0.01)
+    pq.write_table(pa.table({"unique_id": [3, 4], "city": ["Cebu", "Cebu"]}), p_b)
+    splink_tf.compute_tf_table(con, "multi_cities", "city", cache_dir=cdir)
+    assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["Cebu"] == pytest.approx(0.5)

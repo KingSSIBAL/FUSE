@@ -5,6 +5,7 @@ import { isTauri } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { ApiError, type ApiClient, type ProblemDetails } from '@/api/client';
 import { useEngine } from '@/context/EngineContext';
+import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useUIStore } from '@/state/useUIStore';
 import { markDownstreamStale } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
@@ -29,11 +30,25 @@ function deduplicateSynonyms(items: SynonymEntry[]): SynonymEntry[] {
 }
 
 function useLibraries(client: ApiClient | null) {
-  const selectedProject = useUIStore((s) => s.selectedProject);
   const [entries, setEntries] = useState<SynonymEntry[]>([]), [total, setTotal] = useState(0), [allTotal, setAllTotal] = useState<number | null>(null);
   const [tier, setTier] = useState<'all' | 'global' | 'project'>('all'), [searchTerm, setSearchTerm] = useState(''), [debouncedQuery, setDebouncedQuery] = useState(''), [page, setPage] = useState(0);
   const [newRaw, setNewRaw] = useState(''), [newCanonical, setNewCanonical] = useState(''), [selectedCategory, setSelectedCategory] = useState('project_custom');
-  const [isImporting, setIsImporting] = useState(false), [isExporting, setIsExporting] = useState(false);
+  const [isAdding, setIsAdding] = useState(false), [isImporting, setIsImporting] = useState(false), [isExporting, setIsExporting] = useState(false);
+
+  const requestSeqRef = useRef(0), addingRef = useRef(false), importingRef = useRef(false), exportingRef = useRef(false);
+  const { selectedProject, captureGuard } = useProjectGuard(() => {
+    requestSeqRef.current += 1;
+    addingRef.current = false;
+    importingRef.current = false;
+    exportingRef.current = false;
+    setEntries([]);
+    setTotal(0);
+    setAllTotal(null);
+    setPage(0);
+    setIsAdding(false);
+    setIsImporting(false);
+    setIsExporting(false);
+  });
 
   useEffect(() => {
     if (!searchTerm.trim()) { setDebouncedQuery(''); return; }
@@ -41,15 +56,14 @@ function useLibraries(client: ApiClient | null) {
     return () => clearTimeout(t);
   }, [searchTerm]);
 
-  const requestSeqRef = useRef(0), projEpochRef = useRef(0);
   const loadEntries = useCallback(async (signal?: AbortSignal) => {
     if (!client) return;
-    const seq = ++requestSeqRef.current, ep = projEpochRef.current;
+    const seq = ++requestSeqRef.current, isProjStale = captureGuard();
     const params: Record<string, string | number> = { offset: page * 100, limit: 100 };
     if (tier !== 'all') params.scope = tier;
     if (debouncedQuery) params.query = debouncedQuery;
     const res = await client.get<{ items?: unknown[]; total?: number }>('/api/v1/libraries/synonyms', params, signal ? { signal } : undefined);
-    if (signal?.aborted || seq !== requestSeqRef.current || ep !== projEpochRef.current) return;
+    if (signal?.aborted || seq !== requestSeqRef.current || isProjStale()) return;
     const items = res?.items;
     const rawList: SynonymEntry[] = Array.isArray(items) ? items.map((raw, idx) => {
       const r = raw as Record<string, unknown>, domain = typeof r.category === 'string' ? r.category : 'project_custom', rawTerm = typeof r.term === 'string' ? r.term : `term_${String(idx)}`;
@@ -59,23 +73,17 @@ function useLibraries(client: ApiClient | null) {
     setEntries(deduped); setTotal(nextTotal);
     if (tier === 'all' && !debouncedQuery) setAllTotal(nextTotal);
     if (page > 0 && page * 100 >= nextTotal) setPage(Math.max(0, Math.ceil(nextTotal / 100) - 1));
-  }, [client, tier, debouncedQuery, page]);
+  }, [client, tier, debouncedQuery, page, captureGuard]);
 
-  useEffect(() => { projEpochRef.current += 1; requestSeqRef.current += 1; setEntries([]); setTotal(0); setAllTotal(null); setPage(0); setIsImporting(false); setIsExporting(false); }, [selectedProject]);
   useEffect(() => {
     if (!client) return;
     let a = true;
     const controller = new AbortController();
     loadEntries(controller.signal).catch((err: unknown) => {
-      if (a && !controller.signal.aborted && !(err instanceof DOMException && err.name === 'AbortError')) showToast.error(`Failed to load libraries: ${err instanceof Error ? err.message : String(err)}`);
+      if (a && !controller.signal.aborted && !(err instanceof DOMException && err.name === 'AbortError')) showToast.problem('Failed to load libraries', err);
     });
     return () => { a = false; controller.abort(); };
   }, [client, loadEntries, selectedProject]);
-
-  const captureGuard = useCallback(() => {
-    const ep = projEpochRef.current, reqProj = useUIStore.getState().selectedProject;
-    return () => ep !== projEpochRef.current || useUIStore.getState().selectedProject !== reqProj;
-  }, []);
 
   const refreshAfterMutation = useCallback(async () => {
     if (tier === 'all' && !debouncedQuery) { await loadEntries(); return; }
@@ -90,9 +98,12 @@ function useLibraries(client: ApiClient | null) {
   }, [client, tier, debouncedQuery, loadEntries, captureGuard]);
 
   const handleAddOverride = useCallback(async () => {
+    if (addingRef.current) return;
     if (!newRaw.trim() || !newCanonical.trim()) { showToast.error('Please enter both raw term and canonical replacement.'); return; }
     if (!client) return;
     const rawTerm = newRaw.trim().toLowerCase(), canonicalTerm = newCanonical.trim(), domain = selectedCategory || 'project_custom', isStale = captureGuard();
+    addingRef.current = true;
+    setIsAdding(true);
     try {
       const res = await client.post<Record<string, unknown>>('/api/v1/libraries/synonyms', { category: domain, term: rawTerm, canonical: canonicalTerm, variants: [rawTerm], scope: 'project' });
       if (isStale()) return;
@@ -100,26 +111,53 @@ function useLibraries(client: ApiClient | null) {
       setNewRaw(''); setNewCanonical(''); markDownstreamStale('normalize', 'Synonym overrides modified'); await refreshAfterMutation();
       if (isStale()) return;
       showToast.success(`Added project synonym override: "${rawTerm}" → "${finalCanon}".`);
-    } catch (err: unknown) { if (!isStale()) showToast.error(`Failed to add synonym override: ${err instanceof Error ? err.message : String(err)}`); }
+    } catch (err: unknown) {
+      if (!isStale()) showToast.problem('Failed to add synonym override', err);
+    } finally {
+      if (!isStale()) { addingRef.current = false; setIsAdding(false); }
+    }
   }, [client, newRaw, newCanonical, selectedCategory, refreshAfterMutation, captureGuard]);
 
-  const handleImportCsv = useCallback(async (filePath: string) => {
-    if (!client || !filePath) return;
+  const handleImportCsv = useCallback(async (directPath?: string) => {
+    if (!client || importingRef.current) return;
     const isStale = captureGuard();
+    const category = selectedCategory || 'project_custom';
+    importingRef.current = true;
+    let filePath = directPath;
+    if (!filePath) {
+      try {
+        const sel = await open({ multiple: false, filters: [{ name: 'CSV Synonym Library', extensions: ['csv'] }] });
+        if (isStale() || typeof sel !== 'string' || !sel) return;
+        filePath = sel;
+      } catch (err: unknown) {
+        if (!isStale()) showToast.problem('Failed to open file dialog', err);
+        return;
+      } finally {
+        if (!filePath && !isStale()) importingRef.current = false;
+      }
+    }
+    if (isStale() || !filePath) {
+      if (!isStale()) importingRef.current = false;
+      return;
+    }
     setIsImporting(true);
     try {
-      const res = await client.post<{ count?: number; category?: string }>('/api/v1/libraries/import-csv', undefined, { file_path: filePath, category: selectedCategory || 'project_custom' });
+      const res = await client.post<{ count?: number; category?: string }>('/api/v1/libraries/import-csv', undefined, { file_path: filePath, category });
       if (isStale()) return;
       markDownstreamStale('normalize', 'Synonym overrides modified'); await refreshAfterMutation();
       if (isStale()) return;
-      showToast.success(`Imported ${String(res?.count ?? 0)} library entries into "${res?.category ?? selectedCategory}".`);
-    } catch (err: unknown) { if (!isStale()) showToast.error(`Failed to import library CSV: ${err instanceof Error ? err.message : String(err)}`); }
-    finally { if (!isStale()) setIsImporting(false); }
+      showToast.success(`Imported ${String(res?.count ?? 0)} library entries into "${res?.category ?? category}".`);
+    } catch (err: unknown) {
+      if (!isStale()) showToast.problem('Failed to import library CSV', err);
+    } finally {
+      if (!isStale()) { importingRef.current = false; setIsImporting(false); }
+    }
   }, [client, selectedCategory, refreshAfterMutation, captureGuard]);
 
   const handleExportCsv = useCallback(async () => {
-    if (!client) return;
+    if (!client || exportingRef.current) return;
     const isStale = captureGuard();
+    exportingRef.current = true;
     setIsExporting(true);
     try {
       if (isTauri()) {
@@ -151,9 +189,9 @@ function useLibraries(client: ApiClient | null) {
       setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
       showToast.success('Exported synonym library CSV.');
     } catch (err: unknown) {
-      if (!isStale()) showToast.error(`Failed to export library CSV: ${err instanceof Error ? err.message : String(err)}`);
+      if (!isStale()) showToast.problem('Failed to export library CSV', err);
     } finally {
-      if (!isStale()) setIsExporting(false);
+      if (!isStale()) { exportingRef.current = false; setIsExporting(false); }
     }
   }, [client, captureGuard]);
 
@@ -166,19 +204,35 @@ function useLibraries(client: ApiClient | null) {
       markDownstreamStale('normalize', 'Synonym overrides modified'); await refreshAfterMutation();
       if (isStale()) return;
       showToast.info('Deleted library entry.');
-    } catch (err: unknown) { if (!isStale()) showToast.error(`Failed to delete library entry: ${err instanceof Error ? err.message : String(err)}`); }
+    } catch (err: unknown) { if (!isStale()) showToast.problem('Failed to delete library entry', err); }
   }, [client, refreshAfterMutation, captureGuard]);
 
-  return { entries, total, allTotal, debouncedQuery, tier, setTier: (t: 'all' | 'global' | 'project') => { setTier(t); setPage(0); }, searchTerm, setSearchTerm: (q: string) => { setSearchTerm(q); setPage(0); }, page, setPage, newRaw, setNewRaw, newCanonical, setNewCanonical, selectedCategory, setSelectedCategory, isImporting, isExporting, handleAddOverride, handleImportCsv, handleExportCsv, handleDelete };
+  return { entries, total, allTotal, debouncedQuery, tier, setTier: (t: 'all' | 'global' | 'project') => { setTier(t); setPage(0); }, searchTerm, setSearchTerm: (q: string) => { setSearchTerm(q); setPage(0); }, page, setPage, newRaw, setNewRaw, newCanonical, setNewCanonical, selectedCategory, setSelectedCategory, isAdding, isImporting, isExporting, handleAddOverride, handleImportCsv, handleExportCsv, handleDelete };
 }
 
 export function LibrariesEditor(): React.JSX.Element {
   const { client } = useEngine();
   const canonicalInputRef = useRef<HTMLInputElement>(null);
-  const { entries, total, allTotal, debouncedQuery, tier, setTier, searchTerm, setSearchTerm, page, setPage, newRaw, setNewRaw, newCanonical, setNewCanonical, selectedCategory, setSelectedCategory, isImporting, isExporting, handleAddOverride, handleImportCsv, handleExportCsv, handleDelete } = useLibraries(client);
+  const { entries, total, allTotal, debouncedQuery, tier, setTier, searchTerm, setSearchTerm, page, setPage, newRaw, setNewRaw, newCanonical, setNewCanonical, selectedCategory, setSelectedCategory, isAdding, isImporting, isExporting, handleAddOverride, handleImportCsv, handleExportCsv, handleDelete } = useLibraries(client);
   const totalPages = Math.ceil(total / 100), safePage = page >= totalPages && totalPages > 0 ? totalPages - 1 : page;
   const allCount = tier === 'all' && !debouncedQuery ? (allTotal ?? total) : allTotal;
   const categoryOptions = DEFAULT_CATEGORIES.includes(selectedCategory) ? DEFAULT_CATEGORIES : [selectedCategory, ...DEFAULT_CATEGORIES];
+
+  const saveRef = useRef<() => void>(() => {});
+  saveRef.current = () => {
+    if (newRaw.trim() || newCanonical.trim()) {
+      void handleAddOverride();
+    }
+  };
+  useEffect(() => {
+    const onSave = (e: Event) => {
+      if (useUIStore.getState().activeModal !== null) return;
+      e.preventDefault();
+      saveRef.current();
+    };
+    window.addEventListener('fuse:save-active', onSave);
+    return () => { window.removeEventListener('fuse:save-active', onSave); };
+  }, []);
 
   const handlePrefillSeedOverride = (entry: SynonymEntry) => {
     setSelectedCategory(entry.domain || 'project_custom');
@@ -200,8 +254,8 @@ export function LibrariesEditor(): React.JSX.Element {
           <NativeSelect size="xs" aria-label="Synonym category" value={selectedCategory} data={categoryOptions} onChange={(e) => setSelectedCategory(e.currentTarget.value)} />
           <TextInput size="xs" value={newRaw} onChange={(e) => setNewRaw(e.currentTarget.value)} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void handleAddOverride(); } }} placeholder="Raw (e.g. corp)" aria-label="Raw synonym variant" className="w-32" />
           <TextInput ref={canonicalInputRef} size="xs" value={newCanonical} onChange={(e) => setNewCanonical(e.currentTarget.value)} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void handleAddOverride(); } }} placeholder="Canonical" aria-label="Canonical replacement term" className="w-36" />
-          <Button size="xs" leftSection={<Plus className="w-3.5 h-3.5" />} onClick={() => void handleAddOverride()}>Add Override</Button>
-          <Button size="xs" variant="default" data-testid="import-library-csv-btn" loading={isImporting} leftSection={<Upload className="w-3.5 h-3.5 text-primary" />} onClick={() => void open({ multiple: false, filters: [{ name: 'CSV Synonym Library', extensions: ['csv'] }] }).then((sel) => { if (typeof sel === 'string' && sel) void handleImportCsv(sel); }).catch((err: unknown) => { showToast.error(`Failed to open file dialog: ${err instanceof Error ? err.message : String(err)}`); })}>Import CSV</Button>
+          <Button size="xs" loading={isAdding} leftSection={<Plus className="w-3.5 h-3.5" />} onClick={() => void handleAddOverride()}>Add Override</Button>
+          <Button size="xs" variant="default" data-testid="import-library-csv-btn" loading={isImporting} leftSection={<Upload className="w-3.5 h-3.5 text-primary" />} onClick={() => void handleImportCsv()}>Import CSV</Button>
           <Button size="xs" variant="default" data-testid="export-library-csv-btn" loading={isExporting} leftSection={<Download className="w-3.5 h-3.5 text-primary" />} onClick={() => void handleExportCsv()}>Export CSV</Button>
         </Group>
         {entries.length > 0 ? (<>

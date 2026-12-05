@@ -298,12 +298,22 @@ describe('PairwiseLabelImportModal form resets, column detection & submission gu
 
     fireEvent.change(screen.getByTestId('import-file-path-input'), { target: { value: 'C:/proj_a/pos_labels.csv' } });
     fireEvent.click(screen.getByRole('button', { name: 'Detect Columns' }));
-    await waitFor(() => expect(toastSpy).toHaveBeenCalledWith(expect.stringContaining('Could not read file columns:')));
+    await waitFor(() =>
+      expect(toastSpy).toHaveBeenCalledWith(
+        'Could not read file columns: Unreadable CSV',
+        'Remediation: Inspect request parameters and retry.',
+      ),
+    );
 
     fireEvent.click(screen.getByLabelText('Positive-only pairs'));
     const submitBtn = screen.getByTestId('submit-import-labels-btn') as HTMLButtonElement;
     fireEvent.click(submitBtn);
-    await waitFor(() => expect(toastSpy).toHaveBeenCalledWith(expect.stringContaining('Labels import failed:')));
+    await waitFor(() =>
+      expect(toastSpy).toHaveBeenCalledWith(
+        'Labels import failed: Invalid columns',
+        'Remediation: Inspect request parameters and retry.',
+      ),
+    );
 
     failImport = false;
     fireEvent.click(submitBtn);

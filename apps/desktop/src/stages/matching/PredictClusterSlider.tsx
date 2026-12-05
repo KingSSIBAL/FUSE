@@ -4,20 +4,21 @@ import { Badge, Button, Card, Group, NumberInput, SegmentedControl, SimpleGrid, 
 import { useQueryClient } from '@tanstack/react-query';
 import { waitForJob } from '@/api/client';
 import { useEngine } from '@/context/EngineContext';
+import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { invalidateMatchingCaches, useUIStore } from '@/state/useUIStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { GlossaryTerm } from '@/components/common/GlossaryTerm';
+import { normalizeModelVer, roundThreshold } from '@/lib/format';
 import { showToast } from '@/lib/toast';
 import { PreflightFeasibilityAlert, type PreflightFeasibilityInfo } from '@/features/matching/TrainingOptionsPanel';
 
 const SLIDER_MARKS = [-20, 0, 20, 40].map((v) => ({ value: v, label: v > 0 ? `+${v}` : String(v) }));
-const roundThreshold = (v: number): number => Math.max(-60, Math.min(60, Number(v.toFixed(1)))) || 0;
 const formatCutoffProb = (th: number): string => {
   const p = 1 / (1 + 2 ** -th);
   return p > 0.999 ? '>99.9%' : p < 0.001 ? '<0.1%' : `~${(p * 100).toFixed(1)}%`;
 };
 const formatModelVer = (raw: string | number | null | undefined): string =>
-  `v${raw !== null && raw !== undefined ? String(raw).replace(/^v/i, '') || '1' : '1'}`;
+  `v${raw !== null && raw !== undefined ? normalizeModelVer(raw) : '1'}`;
 const DEFAULT_PREFLIGHT: PreflightFeasibilityInfo = { isFeasible: true, warning: null, estimatedDiskBytes: 0, diskAvailableBytes: 0 };
 const NO_PROJECT = '__none__';
 type ClusterMethod = 'connected_components' | 'single_best_links' | 'correlation_clustering';
@@ -31,14 +32,12 @@ export interface PredictClusterSliderProps {
 export function PredictClusterSlider({ isActive = true, isLocked = false, onRunPredict }: PredictClusterSliderProps): React.JSX.Element {
   const { client } = useEngine();
   const queryClient = useQueryClient();
-  const selectedProject = useUIStore((s) => s.selectedProject);
   const activeModelVersion = useUIStore((s) => s.projectMetadata?.activeModelVersion);
   const linkMode = useUIStore((s) => s.projectMetadata?.linkMode);
   const hasPredictions = useUIStore((s) => Boolean(s.projectMetadata?.hasPredictions));
   const hasClusters = useUIStore((s) => Boolean(s.projectMetadata?.hasClusters));
   const storedThreshold = useUIStore((s) => s.projectMetadata?.decisionThreshold);
   const manualThresholdProject = useUIStore((s) => s.manualThresholdProject);
-  const isManual = manualThresholdProject === (selectedProject ?? NO_PROJECT);
   const [threshold, setThreshold] = useState<number>(typeof storedThreshold === 'number' && Number.isFinite(storedThreshold) ? roundThreshold(storedThreshold) : 2.4);
   const [clusterMethod, setClusterMethod] = useState<ClusterMethod>(linkMode === 'link_only' ? 'single_best_links' : 'connected_components');
   const [tiesMethod, setTiesMethod] = useState<'lowest_id' | 'drop' | 'highest_weight' | 'random'>('lowest_id');
@@ -50,31 +49,15 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
   const [preflightInfo, setPreflightInfo] = useState<PreflightFeasibilityInfo>(DEFAULT_PREFLIGHT);
   const [statsVer, setStatsVer] = useState(0);
   const runningRef = useRef(false);
-  const mountedRef = useRef(true);
-  const projectRef = useRef(selectedProject);
-  const prevProjectRef = useRef(selectedProject);
-  const projectSeqRef = useRef(0);
   const runSeqRef = useRef(0);
   const thresholdRef = useRef(threshold);
   const autoThresholdRef = useRef(autoThreshold);
   const onRunRef = useRef(onRunPredict);
-  projectRef.current = selectedProject;
   thresholdRef.current = threshold;
   autoThresholdRef.current = autoThreshold;
   onRunRef.current = onRunPredict;
 
-  useEffect(() => { setClusterMethod(linkMode === 'link_only' ? 'single_best_links' : 'connected_components'); }, [linkMode]);
-  useEffect(() => {
-    if (!isManual && !runningRef.current) {
-      const clean = typeof storedThreshold === 'number' && Number.isFinite(storedThreshold) ? roundThreshold(storedThreshold) : 2.4;
-      thresholdRef.current = clean;
-      setThreshold(clean);
-    }
-  }, [isManual, storedThreshold]);
-  useEffect(() => {
-    if (prevProjectRef.current === selectedProject) return;
-    prevProjectRef.current = selectedProject;
-    projectSeqRef.current += 1;
+  const { selectedProject, projectRef, captureGuard } = useProjectGuard(() => {
     runSeqRef.current += 1;
     const meta = useUIStore.getState().projectMetadata;
     runningRef.current = false;
@@ -89,22 +72,27 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
     setEstimates({ pairs: 0, clusters: 0, singletons: 0, isScored: true });
     setPreflightScored(false);
     setPreflightInfo(DEFAULT_PREFLIGHT);
-  }, [selectedProject]);
+  });
+  const isManual = manualThresholdProject === (selectedProject ?? NO_PROJECT);
+
+  useEffect(() => { setClusterMethod(linkMode === 'link_only' ? 'single_best_links' : 'connected_components'); }, [linkMode]);
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      runningRef.current = false;
-      projectSeqRef.current += 1;
-      runSeqRef.current += 1;
-    };
+    if (!isManual && !runningRef.current) {
+      const clean = typeof storedThreshold === 'number' && Number.isFinite(storedThreshold) ? roundThreshold(storedThreshold) : 2.4;
+      thresholdRef.current = clean;
+      setThreshold(clean);
+    }
+  }, [isManual, storedThreshold]);
+  useEffect(() => () => {
+    runningRef.current = false;
+    runSeqRef.current += 1;
   }, []);
 
   useEffect(() => {
     if (!client || !isActive) return;
     const ctrl = new AbortController();
-    const reqProject = projectRef.current, projSeq = projectSeqRef.current;
-    const isStale = () => ctrl.signal.aborted || !mountedRef.current || projectRef.current !== reqProject || projectSeqRef.current !== projSeq;
+    const isProjectStale = captureGuard();
+    const isStale = () => ctrl.signal.aborted || isProjectStale();
     const modelVer = activeModelVersion != null ? formatModelVer(activeModelVersion) : undefined;
     const timer = setTimeout(() => {
       client.request<{
@@ -132,17 +120,21 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
         .catch(() => { if (!isStale()) { setEstimates({ pairs: 0, clusters: 0, singletons: 0, isScored: true }); setPreflightScored(false); setPreflightInfo(DEFAULT_PREFLIGHT); } });
     }, 200);
     return () => { clearTimeout(timer); ctrl.abort(); };
-  }, [client, isActive, threshold, statsVer, selectedProject, activeModelVersion]);
+  }, [captureGuard, client, isActive, threshold, statsVer, selectedProject, activeModelVersion]);
 
   const executeClusterPipeline = useCallback(async (skipPredict: boolean) => {
     if (!client || runningRef.current || isLocked) return;
-    const reqProject = projectRef.current, projSeq = projectSeqRef.current, runSeq = ++runSeqRef.current;
-    const isStale = () => !mountedRef.current || !runningRef.current || projectRef.current !== reqProject || projectSeqRef.current !== projSeq || runSeqRef.current !== runSeq;
+    const isProjectStale = captureGuard();
+    const runSeq = ++runSeqRef.current;
+    const isStale = () => !runningRef.current || isProjectStale() || runSeqRef.current !== runSeq;
     let predJobId: string | null = null;
     let clustJobId: string | null = null;
     setRunningMode(skipPredict ? 'cluster' : 'full');
     runningRef.current = true;
-    const modelVer = formatModelVer(useUIStore.getState().projectMetadata?.activeModelVersion);
+    const rawActiveVer = useUIStore.getState().projectMetadata?.activeModelVersion;
+    const modelVer = rawActiveVer !== null && rawActiveVer !== undefined && String(rawActiveVer).trim()
+      ? ( /^v/i.test(String(rawActiveVer).trim()) ? String(rawActiveVer).trim() : `v${String(rawActiveVer).trim()}` )
+      : 'v1';
     try {
       if (!skipPredict) {
         const pred = await client.post<{ job_id: string }>('/api/v1/predict', { model_version: modelVer, mode: 'full', threshold_match_weight: thresholdRef.current });
@@ -164,7 +156,7 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
         try {
           const res = await client.get<{ rows?: Array<Record<string, unknown>> }>('/api/v1/training/models');
           if (isStale()) return;
-          const row = res?.rows?.find((m) => formatModelVer(m.version as string | number | null | undefined) === modelVer) ?? res?.rows?.find((m) => Boolean(m.applied));
+          const row = res?.rows?.find((m) => m.version != null && normalizeModelVer(m.version as string | number) === normalizeModelVer(modelVer)) ?? res?.rows?.find((m) => Boolean(m.applied));
           if (typeof row?.threshold_weight === 'number' && Number.isFinite(row.threshold_weight)) {
             finalThreshold = roundThreshold(row.threshold_weight);
             thresholdRef.current = finalThreshold;
@@ -189,9 +181,9 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
       for (const id of [clustJobId, predJobId]) if (id) void client.post(`/api/v1/jobs/${id}/cancel`).catch(() => {});
       setRunningMode(null);
       runningRef.current = false;
-      showToast.error(`${skipPredict ? 'Re-cluster' : 'Predict & Cluster'} failed: ${err instanceof Error ? err.message : String(err)}`);
+      showToast.problem(`${skipPredict ? 'Re-cluster' : 'Predict & Cluster'} failed`, err);
     }
-  }, [client, clusterMethod, isLocked, queryClient, tiesMethod]);
+  }, [captureGuard, client, clusterMethod, isLocked, queryClient, tiesMethod]);
 
   const pendingAction = useUIStore((s) => s.pendingAction);
   useEffect(() => {

@@ -1,6 +1,6 @@
 [package]
 name = "fuse-desktop"
-version = "0.3.0"
+version = "0.4.0"
 description = "FUSE Desktop Shell: Tauri 2 Process Lifecycle & Windows Job Object Supervisor"
 authors = ["Reijel C. Agub"]
 license = "GPL-3.0-or-later"
@@ -10,7 +10,7 @@ publish = false
 
 [lib]
 name = "fuse_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 # Win32 ComCtl32 v6 manifest (resource.lib) is linked via rustc-link-arg-bins and rustc-link-arg-tests.
 
 [build-dependencies]
@@ -31,15 +31,12 @@ tauri-plugin-clipboard-manager = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-crc32fast = "1"
 flate2 = "1"
 regex = "1"
 rand = "0.8"
-hex = "0.4"
 thiserror = "2"
 wait-timeout = "0.2"
 ureq = { version = "3", default-features = false, features = ["json"] }
-tracing-appender = "0.2"
 specta = { version = "=2.0.0-rc.26", features = ["derive", "function"] }
 specta-typescript = "0.0.13"
 tauri-specta = { version = "=2.0.0-rc.26", features = ["derive", "typescript"] }

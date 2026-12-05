@@ -1031,3 +1031,84 @@ def test_cluster_predictions_correlation_clustering_mlcl_negative_edges_and_x1(t
             mv = s.get(ModelVersion, "v1")
             assert mv is not None
             assert (mv.metrics_json or {}).get("cluster_metrics", {}).get("total_clusters", 0) >= 5
+
+
+def test_bridge_resolution_rollback_on_io_failure_and_case_preserving_multisource_uids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify P5-A6-01, P10-A6-01, PA2-A6-04, and PA4-A6-02 in cluster/runner.py."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    with ProjectStore(tmp_path / "br_case_rollback") as st:
+        st.initialize_layout("BrCaseRollback")
+        st.write_config({**st.read_config(), "link_mode": "link_and_dedupe", "active_model_version": "v1", "sources": [{"name": "CRM"}, {"name": "ERP"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            st.write_parquet_atomic("SELECT * FROM (VALUES ('c1', 'crm:aBc'), ('c2', 'erp:100'), ('c_other', 'crm:AbC')) t(cluster_id, unique_id)", st.cache_dir / "clusters_v1.parquet", con=con, mount_view_as="clusters_v1")
+            con.execute(f"CREATE OR REPLACE VIEW clusters AS SELECT * FROM read_parquet('{(st.cache_dir / 'clusters_v1.parquet').as_posix()}')")
+        finally:
+            con.close()
+
+        # P5-A6-01 + PA2-A6-04: post-snapshot write_parquet_atomic failure triggers finalize(False) (_rollback_bridge_clusters)
+        orig_write = ProjectStore.write_parquet_atomic
+
+        def _boom_write(*_a: Any, **_kw: Any) -> Path:
+            raise OSError("simulated disk full during bridge merge")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(ProjectStore, "write_parquet_atomic", _boom_write)
+            with pytest.raises(OSError, match="simulated disk full"):
+                runner.apply_bridge_resolution_to_clusters(st, "aBc", ["c1", "c2"], "merge", "c1", br_src="CRM", model_version="v1")
+
+        assert list(st.cache_dir.glob("*.bak*")) == []
+        with contextlib.closing(st.get_duckdb_cursor()) as con_chk:
+            rolled_back = dict(con_chk.execute("SELECT unique_id, cluster_id FROM clusters_v1").fetchall())
+            bak_tbls = con_chk.execute("SELECT table_name FROM duckdb_tables() WHERE table_name LIKE '_fused_br_cl_bak_%'").fetchall()
+        assert rolled_back == {"crm:aBc": "c1", "erp:100": "c2", "crm:AbC": "c_other"}
+        assert bak_tbls == []
+
+        # P10-A6-01: resolving bridge for crm:aBc merges c1 & c2 while preserving case-distinct crm:AbC in c_other
+        assert orig_write is ProjectStore.write_parquet_atomic
+        fin_rb = runner.apply_bridge_resolution_to_clusters(st, "aBc", ["c1", "c2"], "merge", "c1", br_src="CRM", model_version="v1")
+        fin_rb(False)
+        fin_ok = runner.apply_bridge_resolution_to_clusters(st, "aBc", ["c1", "c2"], "merge", "c1", br_src="CRM", model_version="v1")
+        fin_ok(True)
+        with contextlib.closing(st.get_duckdb_cursor()) as con_after:
+            after_map = dict(con_after.execute("SELECT unique_id, cluster_id FROM clusters_v1").fetchall())
+        assert after_map == {"crm:aBc": "c1", "erp:100": "c1", "crm:AbC": "c_other"}
+
+        # PA4-A6-02: directory ending in .parquet inside scored/v1 is ignored during run_cluster_job discovery
+        (st.pairs_dir / "bh_dir" / "scored" / "v1" / "partition_dir.parquet").mkdir(parents=True, exist_ok=True)
+        real_spq = st.pairs_dir / "bh_dir" / "scored" / "v1" / "part_0.parquet"
+        pq.write_table(pa.table({"source_dataset_l": ["CRM"], "unique_id_l": ["aBc"], "source_dataset_r": ["ERP"], "unique_id_r": ["100"], "match_weight": [5.0]}), real_spq)
+        with st.uow() as s:
+            s.add_all([Job(id="j_cl_dir", kind="cluster", status="running"), ModelVersion(version="v1", kind="em", blocking_hash="bh_dir", applied=True, threshold_weight=0.0, settings_json={})])
+        with contextlib.closing(st.get_duckdb_cursor()) as con_src:
+            con_src.execute("CREATE TABLE src_crm (unique_id VARCHAR); INSERT INTO src_crm VALUES ('aBc'), ('AbC'); CREATE TABLE src_erp (unique_id VARCHAR); INSERT INTO src_erp VALUES ('100');")
+        runner.run_cluster_job(JobContext("j_cl_dir", "cluster", {"threshold_match_weight": 0.0, "model_version": "v1"}, st, threading.Event()))
+        assert (st.cache_dir / "clusters_v1.parquet").is_file()
+
+
+def test_h05_persist_clusters_rejects_duplicate_membership_rows(tmp_path: Path) -> None:
+    """Verify H-05 _verify_no_cluster_row_drops rejects duplicate/NULL membership rows before overwriting disk or in-memory clusters."""
+    with ProjectStore(tmp_path / "dup_cl_disk") as st:
+        st.initialize_layout("DupClDisk")
+        with contextlib.closing(st.get_duckdb_cursor()) as cur:
+            cur.execute("CREATE TABLE raw_dup (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO raw_dup VALUES ('c1', 'u1'), ('c2', 'u1'), ('c3', NULL)")
+            with pytest.raises(ValueError, match="duplicate or NULL unique_id"):
+                runner.persist_clusters(st, "v1", clusters_table="raw_dup", con=cur)
+            cur.execute("CREATE TABLE raw_sd_dup (cluster_id VARCHAR, source_dataset VARCHAR, id VARCHAR); INSERT INTO raw_sd_dup VALUES ('c1', 'crm', '10'), ('c2', 'CRM', '10')")
+            with pytest.raises(ValueError, match="duplicate or NULL unique_id"):
+                runner.persist_clusters(st, "v1", clusters_table="raw_sd_dup", con=cur)
+            cur.execute("CREATE TABLE raw_sd_ok (cluster_id VARCHAR, source_dataset VARCHAR, id VARCHAR); INSERT INTO raw_sd_ok VALUES ('c1', 'crm', '10'), ('c2', 'erp', '10')")
+            runner.persist_clusters(st, "v1", clusters_table="raw_sd_ok", con=cur)
+            assert cur.execute("SELECT COUNT(*) FROM clusters_v1").fetchone() == (2,)
+
+    with ProjectStore(":memory:", in_memory=True) as mem_st:
+        mem_st.initialize_layout("DupClMem")
+        mcur = mem_st.get_duckdb_connection()
+        mcur.execute("CREATE TABLE raw_mem_dup (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO raw_mem_dup VALUES ('c1', 'x'), ('c2', 'x')")
+        with pytest.raises(ValueError, match="duplicate or NULL unique_id"):
+            runner.persist_clusters(mem_st, "v1", clusters_table="raw_mem_dup", con=mcur)
+        mcur.execute("CREATE TABLE raw_mem_ok (cluster_id VARCHAR, id VARCHAR); INSERT INTO raw_mem_ok VALUES ('c1', 'x'), ('c2', 'y')")
+        runner.persist_clusters(mem_st, "v1", clusters_table="raw_mem_ok", con=mcur)
+        assert mcur.execute("SELECT COUNT(*) FROM clusters_v1").fetchone() == (2,)

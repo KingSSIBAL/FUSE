@@ -1,11 +1,12 @@
 import { useMutation } from '@tanstack/react-query';
+import { isSSEConnected, subscribeSSEStatus } from './sse';
 import type {
   BenchmarkDatasetInfo,
   BenchmarkErrorsResponse,
   BlockingAnalyseResponse,
   BlockingRule,
   BlockingSuggestion,
-  BlockingValidateResponse as GenBlockingValidateResponse,
+  BlockingValidateResponse,
   BridgeItemResponse,
   BridgeResolveResponse,
   ChartResponse,
@@ -20,9 +21,8 @@ import type {
   DashboardKpisResponse,
   DiagnosticsSnapshotResponse,
   EvaluationReportResponse,
-  HealthResponse as GenHealthResponse,
+  HealthResponse,
   HoldoutSampleDetailResponse,
-  HoldoutSampleRequest,
   JobCancelResponse,
   JobResponse,
   JobResumeResponse,
@@ -60,35 +60,14 @@ import type {
   SplinkSettingsJsonResponse,
   SynonymEntry,
   SynonymListResponse,
-  SystemInfoResponse as GenSystemInfoResponse,
+  SystemInfoResponse,
   TablePreviewResponse,
   TableSchemaResponse,
   TableSummary,
-  WorksheetExportRequest,
   WorksheetExportResponse,
 } from './generated/model';
 
 type StrictShape<T> = { [K in keyof T]: T[K] };
-
-export type HealthResponse = GenHealthResponse;
-export type SystemInfoResponse = GenSystemInfoResponse;
-export type BlockingValidateResponse = GenBlockingValidateResponse;
-export type BlockingRuleSchema = BlockingRule;
-export type BlockingSuggestionSchema = BlockingSuggestion;
-export type BlockingAnalysisResponseSchema = BlockingAnalyseResponse;
-export type MacroDefinitionSchema = MacroDefinition;
-export type ProfileResponseSchema = ProfileResponse;
-export type ProjectStatusSchema = ProjectStatusDetailResponse;
-export type ProjectSummarySchema = ProjectDetailSummary;
-export type ReviewRoundSchema = ReviewRoundDetailResponse;
-export type DashboardMetricsSchema = DashboardKpisResponse;
-export type DashboardCurvesSchema = DashboardCurvesResponse;
-export type HoldoutSampleRequestSchema = HoldoutSampleRequest;
-export type HoldoutSampleResponseSchema = HoldoutSampleDetailResponse;
-export type WorksheetExportRequestSchema = WorksheetExportRequest;
-export type WorksheetExportResponseSchema = WorksheetExportResponse;
-export type PairsPreviewSchema = PairsPreviewResponse;
-export type LabelSetSummarySchema = LabelSetSummary;
 
 export interface GetPathResponseMap {
   '/health': HealthResponse;
@@ -368,11 +347,15 @@ export function registerJobWatcher(fn: ((jobId: string, onUpdate: (snap: JobStat
   watchJobStores = fn;
 }
 
-export function waitForJob(client: ApiClient, jobId: string, isCancelled: () => boolean = () => false, pollMs = 250): Promise<Record<string, unknown> | undefined> {
+const DISCONNECTED_POLL_FALLBACK_MS = 1500;
+
+export function waitForJob(client: ApiClient, jobId: string, isCancelled: () => boolean = () => false, pollMs?: number): Promise<Record<string, unknown> | undefined> {
   const TERM = new Set(['done', 'completed', 'failed', 'cancelled', 'interrupted']);
+  const intervalMs = pollMs ?? DISCONNECTED_POLL_FALLBACK_MS;
   return new Promise((resolve, reject) => {
-    let settled = false, inFlight = false, errors = 0, timer: ReturnType<typeof setInterval> | null = null, unsub: (() => void) | null = null;
-    const done = (fn: () => void) => { if (settled) return; settled = true; if (timer) clearInterval(timer); unsub?.(); fn(); };
+    let settled = false, inFlight = false, rerunAfterFlight = false, errors = 0, timer: ReturnType<typeof setInterval> | null = null, unsub: (() => void) | null = null, unsubSse: (() => void) | null = null;
+    const stopPolling = () => { if (timer) { clearInterval(timer); timer = null; } };
+    const done = (fn: () => void) => { if (settled) return; settled = true; stopPolling(); unsubSse?.(); unsub?.(); fn(); };
     const check = (status?: string, err?: string | null, data?: Record<string, unknown>) => {
       if (isCancelled()) { done(() => resolve(undefined)); return; }
       const st = status?.toLowerCase();
@@ -385,11 +368,19 @@ export function waitForJob(client: ApiClient, jobId: string, isCancelled: () => 
       unsubFn?.();
       return;
     }
+    if (isCancelled()) {
+      unsubFn?.();
+      resolve(undefined);
+      return;
+    }
     unsub = unsubFn;
-    const poll = () => {
+    const poll = (ensureFresh = false) => {
       if (settled) return;
       if (isCancelled()) { done(() => resolve(undefined)); return; }
-      if (inFlight) return;
+      if (inFlight) {
+        if (ensureFresh) rerunAfterFlight = true;
+        return;
+      }
       inFlight = true;
       void client.get<Record<string, unknown>>(`/api/v1/jobs/${encodeURIComponent(jobId)}`)
         .then((r) => { errors = 0; check(typeof r?.status === 'string' ? r.status : undefined, typeof (r?.error ?? r?.detail) === 'string' ? String(r?.error ?? r?.detail) : null, r); })
@@ -399,17 +390,38 @@ export function waitForJob(client: ApiClient, jobId: string, isCancelled: () => 
           if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 404) { done(() => reject(new Error(err.problem?.detail || err.message))); return; }
           if (++errors >= 10) done(() => reject(new Error(err instanceof ApiError ? (err.problem?.detail || err.message) : `Engine unreachable after ${errors} polling attempts for job ${jobId}`)));
         })
-        .finally(() => { inFlight = false; });
+        .finally(() => {
+          inFlight = false;
+          if (rerunAfterFlight && !settled) {
+            rerunAfterFlight = false;
+            poll();
+          }
+        });
     };
-    timer = setInterval(poll, pollMs);
-    poll();
+    const startPolling = () => {
+      if (settled || timer !== null) return;
+      timer = setInterval(() => { poll(); }, intervalMs);
+      poll();
+    };
+    if (unsub !== null) {
+      unsubSse = subscribeSSEStatus((connected) => {
+        if (connected) {
+          stopPolling();
+          poll(true);
+        } else {
+          startPolling();
+        }
+      });
+    }
+    if (unsub === null || !isSSEConnected()) {
+      startPolling();
+    }
   });
 }
 
 export async function orvalFetch<T>(url: string, options?: RequestInit): Promise<T> {
   if (!activeClient) throw new Error('Engine client not initialized');
-  const data = await activeClient.request<unknown>(url, options);
-  return { data, status: 200, headers: new Headers() } as unknown as T;
+  return (await activeClient.requestRaw<unknown>(url, options)) as unknown as T;
 }
 
 async function parseErrorResponse(response: Response): Promise<never> {
@@ -483,7 +495,11 @@ export class ApiClient {
     return url.toString();
   }
 
-  public async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-parameters
+  public async requestRaw<T>(
+    path: string,
+    options: RequestOptions = {},
+  ): Promise<{ data: T; status: number; headers: Headers }> {
     const { skipAuth = false, params, headers: customHeaders, ...fetchInit } = options;
     const headers = new Headers(customHeaders);
     if (!headers.has('Accept')) headers.set('Accept', 'application/json');
@@ -491,8 +507,26 @@ export class ApiClient {
     if (fetchInit.body && typeof fetchInit.body === 'string' && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
     const response = await globalThis.fetch(this.buildUrl(path, params), { ...fetchInit, headers });
     if (!response.ok) return parseErrorResponse(response);
-    if (response.status === 204) return undefined as unknown as T;
-    return (await response.json()) as T;
+    const { status, headers: resHeaders } = response;
+    if (status === 204 || status === 205 || resHeaders.get('content-length') === '0') {
+      return { data: undefined as unknown as T, status, headers: resHeaders };
+    }
+    const contentType = (resHeaders.get('content-type') ?? '').toLowerCase();
+    if (contentType.startsWith('text/') || contentType.startsWith('application/csv')) {
+      return { data: (await response.text()) as unknown as T, status, headers: resHeaders };
+    }
+    if (typeof response.text === 'function' && !contentType.includes('json')) {
+      const rawText = await response.text();
+      if (!rawText) return { data: undefined as unknown as T, status, headers: resHeaders };
+      const parsed: unknown = JSON.parse(rawText);
+      return { data: parsed as T, status, headers: resHeaders };
+    }
+    const parsed: unknown = await response.json();
+    return { data: parsed as T, status, headers: resHeaders };
+  }
+
+  public async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    return (await this.requestRaw<T>(path, options)).data;
   }
 
   public get: ApiGetFn = <T = unknown>(

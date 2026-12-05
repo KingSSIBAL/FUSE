@@ -10,6 +10,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue, WithJsonSchema
 
+from fused_engine import __version__
+
 T = TypeVar("T")
 JobContext = Any  # type: ignore[explicit-any]
 
@@ -91,7 +93,7 @@ class PagedResponse(FuseBaseModel, Generic[T]):
 
 class HealthResponse(FuseBaseModel):
     status: str = "ok"
-    version: str = "0.3.0"
+    version: str = __version__
 
 
 class SystemInfoResponse(FuseBaseModel):
@@ -340,8 +342,8 @@ class ComparisonLevel(FuseBaseModel):
     tf_adjustment_weight: float | None = None
     tf_minimum_u_value: float | None = None
     disable_tf_exact_match_detection: bool = False
-    m_probability: float | None = Field(default=None, ge=0.0, le=1.0)
-    u_probability: float | None = Field(default=None, ge=0.0, le=1.0)
+    m_probability: float | None = Field(default=None, gt=0.0, lt=1.0)
+    u_probability: float | None = Field(default=None, gt=0.0, lt=1.0)
     fix_m_probability: bool = False
     fix_u_probability: bool = False
 

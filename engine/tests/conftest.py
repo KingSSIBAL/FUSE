@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
     from sqlalchemy import Engine
 
+_DEFAULT_TEST_TOKEN = "pytest-default-fused-token"
+
 
 def _register_hypothesis_profiles() -> None:
     hyp_settings.register_profile("dev", max_examples=50, deadline=None)
@@ -272,22 +274,25 @@ _register_fuse_model_strategies()
 
 @pytest.fixture(autouse=True)
 def isolate_engine_test_state() -> Generator[None, None, None]:
-    """Isolate cache, active store, background jobs, and guard against repo DB leaks."""
+    """Isolate cache, active store, background jobs, default auth token, and guard against repo DB leaks."""
     engine_dir = Path(__file__).resolve().parent.parent
     repo_root = engine_dir.parent
-    invalidate_cache_sync()
-    try:
-        yield
-    finally:
-        job_manager.shutdown()
-        if (leftover := get_optional_store()) is not None:
-            with suppress(Exception):
-                leftover.close()
-        set_active_store(None)
+    with pytest.MonkeyPatch.context() as mp:
+        if not (os.environ.get("FUSED_TOKEN") or "").strip():
+            mp.setenv("FUSED_TOKEN", _DEFAULT_TEST_TOKEN)
         invalidate_cache_sync()
-        for folder in (engine_dir, repo_root):
-            leaked = [p for p in folder.iterdir() if p.name.endswith((".duckdb", ".duckdb.wal", ".sqlite", ".parquet"))]
-            assert not leaked, f"Database leakage detected in {folder}: {leaked}"
+        try:
+            yield
+        finally:
+            job_manager.shutdown()
+            if (leftover := get_optional_store()) is not None:
+                with suppress(Exception):
+                    leftover.close()
+            set_active_store(None)
+            invalidate_cache_sync()
+            for folder in (engine_dir, repo_root):
+                leaked = [p for p in folder.iterdir() if p.name.endswith((".duckdb", ".duckdb.wal", ".sqlite", ".parquet"))]
+                assert not leaked, f"Database leakage detected in {folder}: {leaked}"
 
 
 @pytest.fixture
@@ -344,11 +349,8 @@ def temp_project_store(temp_project_dir: Path) -> Generator[ProjectStore, None, 
 @pytest.fixture
 def clean_env_token(monkeypatch: pytest.MonkeyPatch) -> None:
     """Safely isolate the FUSED_TOKEN environment variable across tests."""
-    original_token = os.environ.get("FUSED_TOKEN")
-    if original_token is not None:
-        monkeypatch.setenv("FUSED_TOKEN", original_token)
-    else:
-        monkeypatch.delenv("FUSED_TOKEN", raising=False)
+    original_token = (os.environ.get("FUSED_TOKEN") or "").strip() or _DEFAULT_TEST_TOKEN
+    monkeypatch.setenv("FUSED_TOKEN", original_token)
 
 
 @pytest.fixture
@@ -368,7 +370,8 @@ def app(temp_project_store: ProjectStore) -> FastAPI:
 
 @pytest.fixture
 async def client(app: FastAPI) -> AsyncGenerator[AsyncClient, None]:
-    """Canonical AsyncClient for app."""
+    """Canonical AsyncClient for app targeting loopback Host with Bearer auth."""
+    tok = (os.environ.get("FUSED_TOKEN") or "").strip() or _DEFAULT_TEST_TOKEN
     transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://test") as c:
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1", headers={"Authorization": f"Bearer {tok}"}) as c:
         yield c

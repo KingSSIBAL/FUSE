@@ -8,8 +8,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+import yaml
 
 _TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = _TOOLS.parent
@@ -20,8 +23,8 @@ def _norm_text(path: Path) -> str:
     return path.read_text(encoding="utf-8").replace("\r\n", "\n").rstrip()
 
 
-def check_bundle_budget() -> None:
-    chunks = sorted((REPO_ROOT / "apps/desktop/dist/assets").glob("index-*.js"))
+def check_bundle_budget(repo_root: Path = REPO_ROOT) -> None:
+    chunks = sorted((repo_root / "apps/desktop/dist/assets").glob("index-*.js"))
     if not chunks:
         raise RuntimeError("No dist/assets/index-*.js entry chunk produced by Vite build.")
     for chunk in chunks:
@@ -33,11 +36,19 @@ def _norm_tree(root: Path) -> dict[Path, str]:
     return {p.relative_to(root): _norm_text(p) for p in sorted(root.rglob("*.ts"))} if root.exists() else {}
 
 
-def _extract_regex_version(path: Path, pattern: str) -> str:
+def _extract_regex_version(path: Path, pattern: str, repo_root: Path = REPO_ROOT) -> str:
     match = re.search(pattern, path.read_text(encoding="utf-8"), flags=re.MULTILINE)
     if match is None:
-        raise RuntimeError(f"Could not extract version from {path.relative_to(REPO_ROOT)}")
+        rel = path.relative_to(repo_root) if path.is_relative_to(repo_root) else path
+        raise RuntimeError(f"Could not extract version from {rel}")
     return match.group(1)
+
+
+def _extract_supervisor_version(path: Path, cargo_ver: str, repo_root: Path = REPO_ROOT) -> str:
+    txt = path.read_text(encoding="utf-8")
+    if re.search(r'fn\s+default_version\(\)\s*->\s*String\s*\{\s*env!\("CARGO_PKG_VERSION"\)\.to_string\(\)\s*\}', txt):
+        return cargo_ver
+    return _extract_regex_version(path, r'fn\s+default_version\(\)\s*->\s*String\s*\{\s*"([^"]+)"\.to_string\(\)\s*\}', repo_root)
 
 
 def _extract_manifest_version(manifest_path: Path) -> str:
@@ -48,17 +59,44 @@ def _extract_manifest_version(manifest_path: Path) -> str:
     return ver
 
 
-def check_version_parity(repo_root: Path = REPO_ROOT) -> str:
-    import tomllib
+def _load_cff_metadata(repo_root: Path) -> tuple[str, str]:
+    cff = yaml.safe_load((repo_root / "CITATION.cff").read_text(encoding="utf-8"))
+    if not isinstance(cff, dict):
+        raise RuntimeError("CITATION.cff root document must be a mapping")
+    cff_ver = str(cff.get("version", ""))
+    cff_date = str(cff.get("date-released", ""))
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cff_date):
+        raise RuntimeError(f"Invalid or missing CITATION.cff date-released: {cff_date!r}")
+    return cff_ver, cff_date
 
+
+def _check_site_citation_parity(repo_root: Path, canon_version: str, cff_date: str) -> None:
+    drift: dict[str, str] = {}
+    for rel in ("site/cite.html", "site/assets/citation-studio.js"):
+        path = repo_root / rel
+        ver = _extract_regex_version(path, r'^version:\s*"([^"]+)"', repo_root)
+        rel_date = _extract_regex_version(path, r'^date-released:\s*"([^"]+)"', repo_root)
+        if ver != canon_version or rel_date != cff_date:
+            drift[rel] = f"{ver}@{rel_date}"
+    idx_date = _extract_regex_version(repo_root / "site/index.html", r"Published\s+(\d{4}-\d{2}-\d{2})", repo_root)
+    if idx_date != cff_date:
+        drift["site/index.html"] = idx_date
+    if drift:
+        raise RuntimeError(f"Citation metadata drift against {canon_version}@{cff_date}: {drift}")
+
+
+def check_version_parity(repo_root: Path = REPO_ROOT) -> str:
+    cff_ver, cff_date = _load_cff_metadata(repo_root)
+    cargo_ver = str(tomllib.loads((repo_root / "apps/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])
     versions: dict[str, str] = {
         "package.json": str(json.loads((repo_root / "package.json").read_text(encoding="utf-8"))["version"]),
         "apps/desktop/package.json": str(json.loads((repo_root / "apps/desktop/package.json").read_text(encoding="utf-8"))["version"]),
-        "apps/desktop/src-tauri/Cargo.toml": str(tomllib.loads((repo_root / "apps/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]),
+        "apps/desktop/src-tauri/Cargo.toml": cargo_ver,
         "apps/desktop/src-tauri/tauri.conf.json": str(json.loads((repo_root / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]),
         "engine/pyproject.toml": str(tomllib.loads((repo_root / "engine/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]),
-        "engine/src/fused_engine/__init__.py": _extract_regex_version(repo_root / "engine/src/fused_engine/__init__.py", r'^__version__\s*=\s*"([^"]+)"'),
-        "apps/desktop/src-tauri/src/supervisor.rs": _extract_regex_version(repo_root / "apps/desktop/src-tauri/src/supervisor.rs", r'fn\s+default_version\(\)\s*->\s*String\s*\{\s*"([^"]+)"\.to_string\(\)\s*\}'),
+        "engine/src/fused_engine/__init__.py": _extract_regex_version(repo_root / "engine/src/fused_engine/__init__.py", r'^__version__\s*=\s*"([^"]+)"', repo_root),
+        "apps/desktop/src-tauri/src/supervisor.rs": _extract_supervisor_version(repo_root / "apps/desktop/src-tauri/src/supervisor.rs", cargo_ver, repo_root),
+        "CITATION.cff": cff_ver,
     }
     canon = versions["package.json"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", canon):
@@ -69,6 +107,7 @@ def check_version_parity(repo_root: Path = REPO_ROOT) -> str:
     mismatches = {k: v for k, v in versions.items() if v != canon}
     if mismatches:
         raise RuntimeError(f"Version parity drift against canonical {canon!r}: {mismatches}")
+    _check_site_citation_parity(repo_root, canon, cff_date)
     return canon
 
 

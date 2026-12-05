@@ -281,7 +281,7 @@ async def test_api_sql_auth_ticket_review_and_retrain_guards(client: AsyncClient
     assert r_html.status_code == 200
     assert "FUSE Labelling Tool" in r_html.text
     assert (await client.get(f"/api/v1/review/tool/{tid}")).status_code == 401
-    monkeypatch.delenv("FUSED_TOKEN", raising=False)
+    monkeypatch.setenv("FUSED_TOKEN", "pytest-default-fused-token")
 
     con = temp_project_store.get_duckdb_connection()
     con.execute(

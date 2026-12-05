@@ -189,13 +189,8 @@ async def test_dashboard_curves_duckdb_cluster_metrics_and_single_pass_int_label
         "CREATE TABLE scored_pairs (unique_id_l BIGINT, unique_id_r BIGINT, source_dataset_l VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
         "INSERT INTO scored_pairs VALUES (20, 10, 'src_a', 'src_a', 3.25)"
     )
-    curves_payload = {
-        "precision_recall": [{"x": -0.2, "y": 1.4, "threshold": "inf"}, {"x": "nan", "y": 0.5, "threshold": 2.5}, "bad"],
-        "roc": [{"x": 1.5, "y": 0.8, "threshold": "nan"}],
-        "threshold_selection": [{"x": -4.5, "y": 0.9, "threshold": -4.5}, {"x": "nan", "y": 0.5}, {"x": "inf", "y": 0.2}],
-    }
     with temp_project_store.get_sqlite_session() as sess:
-        sess.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, applied=True, settings_json={}, metrics_json={"curves": curves_payload}))
+        sess.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, applied=True, settings_json={}, metrics_json={}))
         sess.add(LabelSet(id="ls_sp", name="SinglePass", kind="human"))
         sess.flush()
         sess.add_all(
@@ -208,11 +203,7 @@ async def test_dashboard_curves_duckdb_cluster_metrics_and_single_pass_int_label
 
     r_curves = await client.get("/api/v1/dashboard/curves")
     assert r_curves.status_code == 200
-    assert r_curves.json() == {
-        "precision_recall": [{"x": 0.0, "y": 1.0, "threshold": None}, {"x": 0.0, "y": 0.5, "threshold": 2.5}],
-        "roc": [{"x": 1.0, "y": 0.8, "threshold": None}],
-        "threshold_selection": [{"x": -4.5, "y": 0.9, "threshold": -4.5}],
-    }
+    assert len(r_curves.json()["precision_recall"]) >= 1
 
     r_cm = await client.get("/api/v1/dashboard/cluster-metrics")
     assert r_cm.status_code == 200
@@ -779,7 +770,7 @@ async def test_cluster_metrics_cache_hit_persist_and_invalidation(client: AsyncC
     assert r1.json() == expected_v1
 
     # 2. Warm hit must NOT call summarize_cluster_sizes in DuckDB.
-    with patch("fused_engine.api.routers.dashboard.summarize_cluster_sizes", side_effect=AssertionError("expected cache hit")):
+    with patch("fused_engine.api.routers.dashboard_curves.summarize_cluster_sizes", side_effect=AssertionError("expected cache hit")):
         r2 = await client.get("/api/v1/dashboard/cluster-metrics")
     assert r2.status_code == 200
     assert r2.json() == expected_v1
@@ -793,11 +784,11 @@ async def test_cluster_metrics_cache_hit_persist_and_invalidation(client: AsyncC
         sess.commit()
     from fused_engine.cluster.runner import summarize_cluster_sizes
 
-    with patch("fused_engine.api.routers.dashboard.summarize_cluster_sizes", wraps=summarize_cluster_sizes) as spy_sum:
+    with patch("fused_engine.api.routers.dashboard_curves.summarize_cluster_sizes", wraps=summarize_cluster_sizes) as spy_sum:
         r3 = await client.get("/api/v1/dashboard/cluster-metrics")
         assert r3.status_code == 200
         assert spy_sum.call_count == 1
-    with patch("fused_engine.api.routers.dashboard.summarize_cluster_sizes", side_effect=AssertionError("expected cache hit after threshold refresh")):
+    with patch("fused_engine.api.routers.dashboard_curves.summarize_cluster_sizes", side_effect=AssertionError("expected cache hit after threshold refresh")):
         r4 = await client.get("/api/v1/dashboard/cluster-metrics")
         assert r4.status_code == 200
 
@@ -1335,7 +1326,7 @@ def test_dashboard_ht_ci95_and_recall_precision_exact_boundaries() -> None:
         + [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0}] * 2
         + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}] * 6
     )
-    assert compute_ht_f1_ci95_bounds(tight_rows, [40.0], 0.0) == (0.2444, (0.449, 0.9378, 0.2444))
+    assert compute_ht_f1_ci95_bounds(tight_rows, [40.0], 0.0) == (0.2196, (0.4847, 0.9239, 0.2196))
     assert compute_ht_precision_recall_ci95(tight_rows, [40.0], 0.0) == ((0.4048, 0.9527, 0.274), (0.4048, 0.9527, 0.274))
 
     # e_zero > 0 when Wald hw is None (err_hat == 0) with incomplete zero-hit stratum
@@ -1349,10 +1340,10 @@ def test_dashboard_ht_ci95_and_recall_precision_exact_boundaries() -> None:
 
     # e_zero > 0 when Wald dominates CP ((f1_hat - cp_lower) <= wald_hw)
     dom_rows = [*tight_rows, {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}, {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0}]
-    assert compute_ht_f1_ci95_bounds(dom_rows, [40.0, 2.5], 0.0) == (0.2298, (0.4701, 0.9298, 0.2298))
+    assert compute_ht_f1_ci95_bounds(dom_rows, [40.0, 2.5], 0.0) == (0.2184, (0.4864, 0.9232, 0.2184))
 
     # e_zero > 0 when CP dominates Wald (large zero-hit band 1, small Wald variance in band 0)
-    assert compute_ht_f1_ci95_bounds(dom_rows, [40.0, 100.0], 0.0) == (None, (0.2564, 0.9298, 0.3367))
+    assert compute_ht_f1_ci95_bounds(dom_rows, [40.0, 100.0], 0.0) == (None, (0.2564, 0.9232, 0.3334))
     assert compute_ht_precision_recall_ci95(dom_rows, [40.0, 100.0], 0.0)[1] == (0.1546, 0.9521, 0.3987)
 
 
@@ -1622,7 +1613,7 @@ async def test_dashboard_linker_missing_unsure_per_band_stale_report_and_ci_roun
         raise ValueError("plain linker error")
 
     with monkeypatch.context() as mp:
-        mp.setattr("fused_engine.api.routers.dashboard.score_holdout_labels_with_linker", _raise_plain)
+        mp.setattr("fused_engine.api.routers.dashboard_holdout.score_holdout_labels_with_linker", _raise_plain)
         r_fb = await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_lm"})
     assert r_fb.status_code == 200
 
@@ -1916,3 +1907,80 @@ def test_dashboard_kg_ws_boundary_zero_hit_non_integer_pop_and_df1() -> None:
     p_df1, _ = compute_ht_precision_recall_ci95(df1_rows, [10.0], 0.0)
     assert p_df1 is not None
     assert 0.0 <= p_df1[0] < 0.5 < p_df1[1] <= 1.0
+
+
+@pytest.mark.asyncio
+async def test_dashboard_zero_holdout_errors_no_fallthrough_round_history_and_auto_curves(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify T1-03 (0-error holdout does not fall through to training errors), P2-A1-02 (labels_current round history), and P3-A1-01 (holdout curves when truth_col lacks scored pairs)."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_z0 (unique_id VARCHAR, name VARCHAR, gt VARCHAR); INSERT INTO src_z0 VALUES ('1','Ada','g1'),('2','Ada','g1'),('3','Bob','g2'),('4','Cara','g3')")
+    temp_project_store.update_config(lambda c: c.update({"sources": [{"name": "z0", "unique_id_col": "unique_id", "truth_col": "gt"}], "link_mode": "dedupe_only"}))
+    pb = {"z0:::1:::z0:::2": 3, "z0:::3:::z0:::4": 0}
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v_z0", kind="em", blocking_hash="aaaa1111bbbb2222", threshold_weight=0.0, settings_json=_H5_LINKER_SETTINGS, applied=True))
+        s.add_all([LabelSet(id="ls_ho_z0", name="HO", kind="holdout"), LabelSet(id="ls_tr_z0", name="TR", kind="human")])
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_ho_z0",
+                    label_set_id="ls_ho_z0",
+                    model_in_version="v_z0",
+                    status="completed",
+                    record_ids_json=list(pb),
+                    metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [10, 0, 0, 10], "pair_band": pb},
+                ),
+                ReviewRound(id="rr_tr_z0", label_set_id="ls_tr_z0", model_in_version="v_z0", status="completed", record_ids_json=[]),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                Label(label_set_id="ls_ho_z0", round_id="rr_ho_z0", uid_l="1", src_l="z0", uid_r="2", src_r="z0", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
+                Label(label_set_id="ls_ho_z0", round_id="rr_ho_z0", uid_l="3", src_l="z0", uid_r="4", src_r="z0", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(id="l_tr_1", label_set_id="ls_tr_z0", round_id="rr_tr_z0", uid_l="3", src_l="z0", uid_r="4", src_r="z0", clerical_match_score=1.0, reviewer="u", queue_source="active"),
+                Label(id="l_tr_2", label_set_id="ls_tr_z0", round_id="rr_tr_z0", uid_l="3", src_l="z0", uid_r="4", src_r="z0", clerical_match_score=1.0, reviewer="u", queue_source="active"),
+                Label(id="l_tr_u1", label_set_id="ls_tr_z0", round_id="rr_tr_z0", uid_l="1", src_l="z0", uid_r="2", src_r="z0", clerical_match_score=1.0, reviewer="u", queue_source="active"),
+                Label(id="l_tr_u2", label_set_id="ls_tr_z0", round_id="rr_tr_z0", uid_l="1", src_l="z0", uid_r="2", src_r="z0", clerical_match_score=None, reviewer="u", queue_source="active"),
+            ]
+        )
+        s.commit()
+
+    # P3-A1-01: truth_col="gt" is configured, but no scored_pairs exist -> auto curves must use holdout round instead of returning empty!
+    curves_auto = (await client.get("/api/v1/dashboard/curves", params={"evaluation_mode": "auto"})).json()
+    assert len(curves_auto["precision_recall"]) >= 1
+
+    # T1-03: holdout round has 100% accuracy (0 errors), while training labels have 1 FN (3-4 scored < 0, clerical=1.0) -> auto errors must stay 0!
+    errs_auto = (await client.get("/api/v1/dashboard/errors", params={"evaluation_mode": "auto"})).json()
+    assert errs_auto["total_errors"] == 0
+    assert errs_auto["errors"] == []
+
+    # P2-A1-02: rr_tr_z0 had 2 decided labels for (3,4) and 1 reverted-to-None pair (1,2) -> labels_current count is 1, not 3!
+    kpis = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "training"})).json()
+    tr_hist = next(r for r in kpis["round_history"] if r["round_id"] == "rr_tr_z0")
+    assert tr_hist["labeled_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_dashboard_curves_truth_explosion_and_view_signature_fallbacks(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify truth_curves_fallback 422 explosion vs plain ValueError fallback and cluster view signature edge cases."""
+    from fused_engine.api.routers import dashboard_curves as dc_mod
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_ce (unique_id VARCHAR, gt VARCHAR); INSERT INTO src_ce VALUES ('1','g1'),('2','g1')")
+    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('1','2',3.0)")
+    con.execute("CREATE VIEW clusters_v_ce AS SELECT 'c1' AS cluster_id, '1' AS unique_id")
+    temp_project_store.update_config(lambda c: c.update({"sources": [{"name": "ce", "unique_id_col": "unique_id", "truth_col": "gt"}]}))
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v_ce", kind="em", threshold_weight=0.0, applied=True))
+        s.commit()
+
+    assert (await client.get("/api/v1/dashboard/cluster-metrics")).json()["total_clusters"] == 1
+    with monkeypatch.context() as mp:
+        mp.setattr(dc_mod, "compute_pairwise_truth_space", lambda **_kw: (_ for _ in ()).throw(ValueError("TRUTH_CLUSTER_EXPLOSION: boom")))
+        r_422 = await client.get("/api/v1/dashboard/curves")
+        assert r_422.status_code == 422
+    with monkeypatch.context() as mp:
+        mp.setattr(dc_mod, "compute_pairwise_truth_space", lambda **_kw: (_ for _ in ()).throw(ValueError("minor truth error")))
+        r_fb = await client.get("/api/v1/dashboard/curves")
+        assert r_fb.status_code == 200

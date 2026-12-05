@@ -1216,3 +1216,203 @@ describe('useJobEventSync timezone chronological sort, profile-only hydration & 
     expect(sseCalls).toBe(before + 1);
   });
 });
+
+describe('useJobEventSync SSE project-switch guard (T8-03)', () => {
+  beforeEach(resetAll);
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    resetAll();
+  });
+
+  it('ignores in-flight SSE connected snapshot when selectedProject switches mid-request (T8-03)', async () => {
+    useUIStore.getState().setSelectedProject('proj_A', {
+      id: 'proj_A', name: 'Proj A', path: 'C:/a', linkMode: 'dedupe_only',
+      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true,
+      isNormalized: true, hasModel: true, hasPredictions: false, hasClusters: false, labelCount: 0,
+    });
+
+    let releaseSnapshotA!: () => void;
+    let jobsCalls = 0;
+    server.use(
+      getHealthCheckApiV1HealthGetMockHandler(() => buildHealthResponse()),
+      http.get('http://127.0.0.1:8001/api/v1/jobs', async () => {
+        jobsCalls += 1;
+        if (jobsCalls === 1) {
+          await new Promise<void>((r) => {
+            releaseSnapshotA = r;
+          });
+          return HttpResponse.json(
+            buildPagedJobsResponse([buildJobResponse({ id: 'job_leaked_from_A', kind: 'profile', status: 'running', progress: 0.5 })]),
+          );
+        }
+        return HttpResponse.json(buildPagedJobsResponse([]));
+      }),
+      http.get('http://127.0.0.1:8001/api/v1/jobs/events', () =>
+        new HttpResponse(': connected\n\n', { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+      ),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+
+    const { unmount } = renderHook(() => useJobEventSync(ENDPOINT), { wrapper });
+    await waitFor(() => expect(releaseSnapshotA).toBeTypeOf('function'));
+
+    act(() => {
+      useJobStore.getState().clearJobs();
+      useUIStore.getState().setSelectedProject('proj_B', {
+        id: 'proj_B', name: 'Proj B', path: 'C:/b', linkMode: 'dedupe_only',
+        activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true,
+        isNormalized: true, hasModel: true, hasPredictions: false, hasClusters: false, labelCount: 0,
+      });
+    });
+
+    releaseSnapshotA();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(useJobStore.getState().jobs['job_leaked_from_A']).toBeUndefined();
+    unmount();
+  });
+});
+
+describe('useJobEventSync retrain guidance & resumed job unlock (PA2-A8-02 & T8-01)', () => {
+  beforeEach(resetAll);
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    resetAll();
+  });
+
+  it('keeps retrained review models unapplied until Apply Model and unlocks stages when a resumed job completes on reconnect', async () => {
+    useUIStore.getState().setSelectedProject('proj_rt_unapplied', {
+      id: 'proj_rt_unapplied', name: 'Retrain Check', path: 'C:/rtu', linkMode: 'dedupe_only',
+      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true,
+      isNormalized: true, hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 4,
+    });
+    useUIStore.getState().setStageStatus('outputs', 'ready');
+    useJobStore.getState().handleJobEvent({
+      event_type: 'job.interrupted',
+      job_id: 'j_resumed_cluster',
+      kind: 'cluster',
+      timestamp: '2026-11-01T00:00:01Z',
+    });
+    useUIStore.getState().updateProjectMetadata({ hasClusters: false });
+
+    let streamCtrl!: ReadableStreamDefaultController<Uint8Array>;
+    const enc = new TextEncoder();
+    server.use(
+      getHealthCheckApiV1HealthGetMockHandler(() => buildHealthResponse()),
+      getListJobsApiV1JobsGetMockHandler(() =>
+        buildPagedJobsResponse([
+          buildJobResponse({
+            id: 'j_resumed_cluster',
+            kind: 'cluster',
+            status: 'completed',
+            progress: 1,
+            finished_at: '2026-11-01T00:00:10Z',
+          }),
+        ]),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/training/models', () =>
+        HttpResponse.json({
+          rows: [
+            { version: 2, kind: 'labels', parent_version: 'v1', applied: false, threshold_weight: 2.8 },
+            { version: 1, kind: 'em', applied: true, threshold_weight: 2.0 },
+          ],
+        }),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/jobs/events', () =>
+        new HttpResponse(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              streamCtrl = c;
+              c.enqueue(enc.encode(': ok\n\n'));
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        ),
+      ),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+
+    const { unmount } = renderHook(() => useJobEventSync(ENDPOINT), { wrapper });
+    await waitFor(() => expect(useUIStore.getState().projectMetadata?.hasClusters).toBe(true));
+    expect(useUIStore.getState().stageStatuses.outputs.status).toBe('ready');
+
+    await act(async () => {
+      streamCtrl.enqueue(enc.encode('event: job.done\ndata: {"job_id":"j_retrain_2","kind":"retrain_round"}\n\n'));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(false);
+    });
+    expect(useUIStore.getState().stageStatuses.outputs.reason).toContain('apply updated weights');
+    expect(useUIStore.getState().getNextStepGuidance()).toMatchObject({
+      actionLabel: 'Apply Model',
+      targetStage: 'review',
+      targetSubStep: 'rounds',
+    });
+
+    streamCtrl.close();
+    unmount();
+  });
+});
+
+describe('syncActiveModelMetadata rollback vs review-retrain applied status', () => {
+  beforeEach(resetAll);
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetAll();
+  });
+
+  it('keeps rolled-back v1 marked applied across reopen and train-origin rollback while flagging fresh review retrains', async () => {
+    useUIStore.getState().setSelectedProject('proj_rb_sync', {
+      id: 'proj_rb_sync', name: 'Rollback Sync', path: 'C:/rb', linkMode: 'dedupe_only',
+      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true,
+      isNormalized: true, hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 6,
+    });
+    useUIStore.getState().setStageStatus('outputs', 'ready');
+
+    // 1. Rolled-back EM v2 (applied: false, kind: 'em') -> v1 stays isModelApplied: true on reopen
+    await syncActiveModelMetadata({
+      get: async () => ({
+        rows: [
+          { version: 'v2', kind: 'em', parent_version: 'v1', applied: false, threshold_weight: 4.1 },
+          { version: 'v1', kind: 'em', parent_version: null, applied: true, threshold_weight: 2.5 },
+        ],
+      }),
+    } as never);
+    expect(useUIStore.getState().projectMetadata).toMatchObject({
+      activeModelVersion: 1,
+      isModelApplied: true,
+      decisionThreshold: 2.5,
+    });
+
+    // 2. Fresh unapplied review retrain v2 (kind: 'labels', applied: false) -> v1 marked isModelApplied: false
+    const labelsRows = {
+      rows: [
+        { version: 'v2', kind: 'labels', parent_version: 'v1', applied: false, threshold_weight: 3.3 },
+        { version: 'v1', kind: 'em', parent_version: null, applied: true, threshold_weight: 2.5 },
+      ],
+    };
+    await syncActiveModelMetadata({ get: async () => labelsRows } as never);
+    expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(false);
+
+    // 3. Explicit rollback to v1 in-session (outputs.origin === 'train') -> v1 stays isModelApplied: true
+    useUIStore.getState().setStageStatus('outputs', 'stale', 'Model rolled back to version v1', 'train');
+    await syncActiveModelMetadata({ get: async () => labelsRows } as never);
+    expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(true);
+
+    // 4. Reopened project where StalenessGraph restored rollback reason without origin -> v1 stays isModelApplied: true
+    useUIStore.getState().setStageStatus('outputs', 'stale', 'Model version rolled back to v1');
+    await syncActiveModelMetadata({ get: async () => labelsRows } as never);
+    expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(true);
+  });
+});

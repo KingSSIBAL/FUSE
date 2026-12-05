@@ -29,7 +29,7 @@ def _client_with_store(store: ProjectStore) -> tuple[Any, TestClient]:
     app = create_app()
     app.dependency_overrides[get_current_store] = lambda: store
     app.dependency_overrides[verify_token] = lambda: "test-token"
-    return app, TestClient(app)
+    return app, TestClient(app, base_url="http://127.0.0.1")
 
 
 def test_cross_source_mapping_normalize_and_link_mode_staleness(tmp_path: Path) -> None:

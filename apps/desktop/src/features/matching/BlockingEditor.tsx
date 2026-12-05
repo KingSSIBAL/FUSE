@@ -4,8 +4,9 @@ import { QueryBuilderMantine } from '@react-querybuilder/mantine';
 import 'react-querybuilder/dist/query-builder.css';
 import { ActionIcon, Alert, Badge, Button, Card, Code, Group, MultiSelect, NativeSelect, Popover, SimpleGrid, Stack, Switch, Text, Title } from '@mantine/core';
 import { AlertTriangle, CheckCircle2, Code2, Filter, GripVertical, Layers, PlusCircle, Trash2, Wand2 } from 'lucide-react';
-import type { BlockingAnalysisResponseSchema, BlockingRuleSchema, BlockingSuggestionSchema, BlockingValidateResponse } from '@/api/client';
+import type { BlockingAnalyseResponse, BlockingRule, BlockingSuggestion, BlockingValidateResponse } from '@/api/generated/model';
 import { useEngine } from '@/context/EngineContext';
+import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useUIStore } from '@/state/useUIStore';
 import { VegaChart } from '@/charts/VegaChart';
 import { hasVegaSpecData } from '@/charts/fuseVegaTheme';
@@ -110,10 +111,9 @@ function sanitizeRuleFields(
   return { rules: updated, changed };
 }
 
-export function BlockingEditor(): React.JSX.Element {
+export function BlockingEditor({ disabled = false }: { disabled?: boolean | undefined } = {}): React.JSX.Element {
   const { client } = useEngine();
   const projectCols = useProjectColumns(client);
-  const selectedProject = useUIStore((s) => s.selectedProject);
   const totalRows = useUIStore((s) => s.projectMetadata?.totalRows);
   const linkMode = useUIStore((s) => s.projectMetadata?.linkMode);
   const [rules, setRules] = useState<BlockingRuleItem[]>([]);
@@ -145,30 +145,30 @@ export function BlockingEditor(): React.JSX.Element {
     combinator: 'and',
     rules: [{ field: initialCol, operator: 'exact', value: '' }],
   }));
-  const mountedRef = useRef(true);
-  const projectRef = useRef(selectedProject);
-  projectRef.current = selectedProject;
-  const projectSeqRef = useRef(0);
   const analysisSeqRef = useRef(0);
   const saveSeqRef = useRef(0);
   const committedSeqRef = useRef(0);
   const committedRulesRef = useRef<BlockingRuleItem[]>([]);
   const rolledBackSeqRef = useRef(0);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      projectSeqRef.current += 1;
-      analysisSeqRef.current += 1;
-    };
-  }, []);
+  const { selectedProject, captureGuard } = useProjectGuard(() => {
+    analysisSeqRef.current += 1;
+    saveSeqRef.current += 1;
+    committedSeqRef.current = saveSeqRef.current;
+    committedRulesRef.current = [];
+    rolledBackSeqRef.current = 0;
+    rulesRef.current = [];
+    serverCartesianSetRef.current = false;
+    setRules([]);
+    setCartesianTotal(0);
+    setCumulativePairs(null);
+    setChartSpec(null);
+    setAnalysisError(null);
+    setCustomExplodeCols([]);
+    customSqlModifiedRef.current = false;
+  });
 
-  const isProjectStale = useCallback(
-    (reqProject: string | null, projSeq: number) =>
-      !mountedRef.current || projectRef.current !== reqProject || projectSeqRef.current !== projSeq,
-    [],
-  );
+  useEffect(() => () => { analysisSeqRef.current += 1; }, []);
 
   useEffect(() => {
     const first = allCols[0];
@@ -201,8 +201,7 @@ export function BlockingEditor(): React.JSX.Element {
   }, [client]);
 
   const runAnalysis = useCallback(async (target: BlockingRuleItem[]) => {
-    const reqProject = projectRef.current;
-    const projSeq = projectSeqRef.current;
+    const isProjectStale = captureGuard();
     const analysisSeq = ++analysisSeqRef.current;
     const valid = target.filter((r) => r.sql.trim() && r.isEquiJoinAnchored);
     if (!client || valid.length === 0) {
@@ -214,8 +213,8 @@ export function BlockingEditor(): React.JSX.Element {
     const targetEnabled = new Map(valid.map((r) => [r.id, r.enabled]));
     setAnalysisError(null);
     try {
-      const res = await client.post<BlockingAnalysisResponseSchema>('/api/v1/blocking/analyse', { rules: valid.map((r) => ({ id: r.id, rule_sql: r.sql, description: r.description, enabled: r.enabled, arrays_to_explode: r.arraysToExplode ?? null })) });
-      if (isProjectStale(reqProject, projSeq) || analysisSeqRef.current !== analysisSeq || !res) return;
+      const res = await client.post<BlockingAnalyseResponse>('/api/v1/blocking/analyse', { rules: valid.map((r) => ({ id: r.id, rule_sql: r.sql, description: r.description, enabled: r.enabled, arrays_to_explode: r.arraysToExplode ?? null })) });
+      if (isProjectStale() || analysisSeqRef.current !== analysisSeq || !res) return;
       setAnalysisError(null);
       if (Array.isArray(res.results)) {
         const byId = new Map(
@@ -247,38 +246,19 @@ export function BlockingEditor(): React.JSX.Element {
       setCumulativePairs(typeof res.cumulative_pair_count === 'number' ? res.cumulative_pair_count : null);
       setChartSpec(isChartSpecRecord(res.chart_spec) ? res.chart_spec : null);
     } catch (err: unknown) {
-      if (isProjectStale(reqProject, projSeq) || analysisSeqRef.current !== analysisSeq) return;
+      if (isProjectStale() || analysisSeqRef.current !== analysisSeq) return;
       setCumulativePairs(null);
       setChartSpec(null);
       setAnalysisError(err instanceof Error && err.message ? err.message : 'Failed to analyse blocking rules.');
     }
-  }, [client, isProjectStale]);
+  }, [captureGuard, client]);
 
   useEffect(() => {
-    projectSeqRef.current += 1;
-    analysisSeqRef.current += 1;
-    saveSeqRef.current += 1;
-    committedSeqRef.current = saveSeqRef.current;
-    committedRulesRef.current = [];
-    rolledBackSeqRef.current = 0;
-    rulesRef.current = [];
-    serverCartesianSetRef.current = false;
-    setRules([]);
-    setCartesianTotal(0);
-    setCumulativePairs(null);
-    setChartSpec(null);
-    setAnalysisError(null);
-    setCustomExplodeCols([]);
-    customSqlModifiedRef.current = false;
-  }, [selectedProject]);
-
-  useEffect(() => {
-    const reqProject = selectedProject;
-    const projSeq = projectSeqRef.current;
+    const isProjectStale = captureGuard();
     let cancelled = false;
     if (!client) return () => { cancelled = true; };
-    void client.get<Array<BlockingRuleSchema & Record<string, unknown>>>('/api/v1/blocking/rules').then(async (res) => {
-      if (cancelled || isProjectStale(reqProject, projSeq) || !Array.isArray(res)) return;
+    void client.get<Array<BlockingRule & Record<string, unknown>>>('/api/v1/blocking/rules').then(async (res) => {
+      if (cancelled || isProjectStale() || !Array.isArray(res)) return;
       const loaded: BlockingRuleItem[] = res.map((r, idx) => {
         const rawSql = r.rule_sql ?? r.sql;
         const sql = typeof rawSql === 'string' ? rawSql.trim() : '';
@@ -296,10 +276,10 @@ export function BlockingEditor(): React.JSX.Element {
       rolledBackSeqRef.current = 0;
       rulesRef.current = loaded;
       setRules(loaded);
-      if (loaded.length > 0 && !cancelled && !isProjectStale(reqProject, projSeq)) await runAnalysis(loaded);
-    }).catch((err: unknown) => { if (!cancelled && !isProjectStale(reqProject, projSeq)) showToast.error(`Failed to load blocking rules: ${err instanceof Error ? err.message : String(err)}`); });
+      if (loaded.length > 0 && !cancelled && !isProjectStale()) await runAnalysis(loaded);
+    }).catch((err: unknown) => { if (!cancelled && !isProjectStale()) showToast.problem('Failed to load blocking rules', err); });
     return () => { cancelled = true; };
-  }, [client, isProjectStale, runAnalysis, selectedProject]);
+  }, [captureGuard, client, runAnalysis, selectedProject]);
 
   useEffect(() => {
     if (serverCartesianSetRef.current) return;
@@ -312,8 +292,7 @@ export function BlockingEditor(): React.JSX.Element {
   }, [totalRows, selectedProject, linkMode]);
 
   const syncRules = useCallback((next: BlockingRuleItem[]) => {
-    const reqProject = projectRef.current;
-    const projSeq = projectSeqRef.current;
+    const isProjectStale = captureGuard();
     const seq = ++saveSeqRef.current;
     rolledBackSeqRef.current = 0;
     const nextCopy = [...next];
@@ -325,9 +304,9 @@ export function BlockingEditor(): React.JSX.Element {
       setChartSpec(null);
     }
     if (!client) return;
-    client.put<BlockingRuleSchema[]>('/api/v1/blocking/rules', nextCopy.map((r) => ({ id: r.id, rule_sql: r.sql, description: r.description, enabled: r.enabled, arrays_to_explode: r.arraysToExplode ?? null })))
+    client.put<BlockingRule[]>('/api/v1/blocking/rules', nextCopy.map((r) => ({ id: r.id, rule_sql: r.sql, description: r.description, enabled: r.enabled, arrays_to_explode: r.arraysToExplode ?? null })))
       .then(() => {
-        if (isProjectStale(reqProject, projSeq)) return;
+        if (isProjectStale()) return;
         if (seq > committedSeqRef.current) {
           committedSeqRef.current = seq;
           committedRulesRef.current = nextCopy;
@@ -342,42 +321,44 @@ export function BlockingEditor(): React.JSX.Element {
         }
       })
       .catch((err: unknown) => {
-        if (!isProjectStale(reqProject, projSeq) && seq === saveSeqRef.current) {
+        if (!isProjectStale() && seq === saveSeqRef.current) {
           rolledBackSeqRef.current = seq;
           rulesRef.current = committedRulesRef.current;
           setRules(committedRulesRef.current);
-          showToast.error(`Failed to save blocking rules: ${err instanceof Error ? err.message : String(err)}`);
+          showToast.problem('Failed to save blocking rules', err);
         }
       });
-  }, [client, isProjectStale, runAnalysis]);
+  }, [captureGuard, client, runAnalysis]);
 
   const addSuggestedRules = async () => {
-    const reqProject = projectRef.current;
-    const projSeq = projectSeqRef.current;
+    const isProjectStale = captureGuard();
     if (!client) return;
     try {
-      const suggestions = await client.get<BlockingSuggestionSchema[]>('/api/v1/blocking/suggestions');
-      if (isProjectStale(reqProject, projSeq)) return;
+      const suggestions = await client.get<BlockingSuggestion[]>('/api/v1/blocking/suggestions');
+      if (isProjectStale()) return;
       if (!Array.isArray(suggestions) || suggestions.length === 0) { showToast.info('No additional blocking suggestions available.'); return; }
       const seen = new Set(rulesRef.current.map((r) => r.sql.trim().toLowerCase()));
-      const added: BlockingRuleItem[] = [];
+      const candidates: Array<{ sql: string; s: BlockingSuggestion }> = [];
       for (const s of suggestions) {
         const sql = (s.rule_sql ?? '').trim();
         if (!sql || seen.has(sql.toLowerCase())) continue;
-        const checked = await validateSql(sql);
-        if (isProjectStale(reqProject, projSeq)) return;
-        if (!checked.valid) continue;
         seen.add(sql.toLowerCase());
+        candidates.push({ sql, s });
+      }
+      const validated = await Promise.all(candidates.map(async ({ sql, s }) => ({ sql, s, checked: await validateSql(sql) })));
+      if (isProjectStale()) return;
+      const added: BlockingRuleItem[] = [];
+      for (const { sql, s, checked } of validated) {
+        if (!checked.valid) continue;
         added.push({ id: `blk_${Date.now()}_${++ruleIdSeqRef.current}`, sql, description: s.description || `Suggested rule ${added.length + 1}`, cachedPairsCount: Number(s.estimated_pairs) || 0, isEquiJoinAnchored: true, enabled: true });
       }
-      if (isProjectStale(reqProject, projSeq)) return;
       if (added.length > 0) {
         const latestRules = rulesRef.current;
         const latestSeen = new Set(latestRules.map((r) => r.sql.trim().toLowerCase()));
         const uniqueAdded = added.filter((item) => !latestSeen.has(item.sql.trim().toLowerCase()));
         if (uniqueAdded.length > 0) syncRules([...latestRules, ...uniqueAdded]);
       }
-    } catch (err: unknown) { if (!isProjectStale(reqProject, projSeq)) showToast.error(`Failed to fetch suggestions: ${err instanceof Error ? err.message : String(err)}`); }
+    } catch (err: unknown) { if (!isProjectStale()) showToast.problem('Failed to fetch suggestions', err); }
   };
 
   const handleAddRule = async () => {
@@ -385,11 +366,10 @@ export function BlockingEditor(): React.JSX.Element {
       showToast.error('No project columns available to build a blocking rule.');
       return;
     }
-    const reqProject = projectRef.current;
-    const projSeq = projectSeqRef.current;
+    const isProjectStale = captureGuard();
     const built = sqlMode ? { sql: customSql.trim(), description: 'Custom SQL rule', arraysToExplode: customExplodeCols } : queryToBlockingSql(query, allCols);
     const check = await validateSql(built.sql);
-    if (isProjectStale(reqProject, projSeq)) return;
+    if (isProjectStale()) return;
     if (!check.valid) { showToast.error(check.error ?? 'Rule must contain an equality anchor (l."col" = r."col").'); return; }
     const ts = Date.now();
     const rawExplode = built.arraysToExplode ?? [];
@@ -412,12 +392,31 @@ export function BlockingEditor(): React.JSX.Element {
     if (uniqueCreated.length > 0) {
       syncRules([...latestRules, ...uniqueCreated]);
       if (sqlMode) {
+        customSqlModifiedRef.current = false;
         setSqlMode(false);
         setCustomExplodeCols([]);
       }
       if (uniqueCreated.length > 1) showToast.info(`Split top-level OR into ${uniqueCreated.length} blocking passes.`);
     }
   };
+
+  const saveActionRef = useRef<() => void>(() => {});
+  saveActionRef.current = () => {
+    if (sqlMode && customSqlModifiedRef.current && customSql.trim()) {
+      void handleAddRule();
+    } else {
+      syncRules(rulesRef.current);
+    }
+  };
+  useEffect(() => {
+    const onSave = (e: Event) => {
+      if (disabled || useUIStore.getState().activeModal !== null) return;
+      e.preventDefault();
+      saveActionRef.current();
+    };
+    window.addEventListener('fuse:save-active', onSave);
+    return () => { window.removeEventListener('fuse:save-active', onSave); };
+  }, [disabled]);
 
   const active = rules.filter((r) => r.enabled);
   const totalBlocked = cumulativePairs ?? active.reduce((sum, r) => sum + r.cachedPairsCount, 0);
@@ -531,41 +530,41 @@ export function BlockingEditor(): React.JSX.Element {
                     <Text size="xs" ff="monospace" fw={600} className="tabular-nums shrink-0">{rule.cachedPairsCount.toLocaleString()} pairs</Text>
                   </Group>
                   <Group gap={4} wrap="nowrap" className="shrink-0">
-                      {c.moveButtons}
-                      <Popover width={260} position="bottom-end" withArrow shadow="md">
-                        <Popover.Target>
-                          <ActionIcon
-                            variant={rule.arraysToExplode?.length ? 'light' : 'subtle'}
-                            color={rule.arraysToExplode?.length ? 'blue' : 'gray'}
-                            size="sm"
-                            aria-label={`Configure explode arrays for ${rule.description || rule.id}`}
-                            title="Configure arrays_to_explode"
-                          >
-                            <Layers size={14} aria-hidden="true" />
-                          </ActionIcon>
-                        </Popover.Target>
-                        <Popover.Dropdown>
-                          <MultiSelect
-                            size="xs"
-                            label="Explode array columns"
-                            description="Unnest array columns for O(N) blocking"
-                            placeholder="None"
-                            data={allCols}
-                            value={rule.arraysToExplode ?? []}
-                            onChange={(vals) => {
-                              syncRules(rulesRef.current.map((x) => (x.id === rule.id ? { ...x, arraysToExplode: vals.length > 0 ? vals : undefined } : x)));
-                            }}
-                            clearable
-                            searchable
-                          />
-                        </Popover.Dropdown>
-                      </Popover>
-                      <Switch size="xs" checked={rule.enabled} aria-label={`Toggle rule ${rule.description || rule.id}`} onChange={() => { syncRules(rulesRef.current.map((x) => (x.id === rule.id ? { ...x, enabled: !x.enabled } : x))); }} />
-                      <ActionIcon variant="subtle" color="red" size="sm" aria-label={`Delete ${rule.description || rule.id}`} onClick={() => { syncRules(rulesRef.current.filter((x) => x.id !== rule.id)); showToast.info('Removed blocking rule.'); }}><Trash2 size={14} aria-hidden="true" /></ActionIcon>
-                    </Group>
+                    {c.moveButtons}
+                    <Popover width={260} position="bottom-end" withArrow shadow="md">
+                      <Popover.Target>
+                        <ActionIcon
+                          variant={rule.arraysToExplode?.length ? 'light' : 'subtle'}
+                          color={rule.arraysToExplode?.length ? 'blue' : 'gray'}
+                          size="sm"
+                          aria-label={`Configure explode arrays for ${rule.description || rule.id}`}
+                          title="Configure arrays_to_explode"
+                        >
+                          <Layers size={14} aria-hidden="true" />
+                        </ActionIcon>
+                      </Popover.Target>
+                      <Popover.Dropdown>
+                        <MultiSelect
+                          size="xs"
+                          label="Explode array columns"
+                          description="Unnest array columns for O(N) blocking"
+                          placeholder="None"
+                          data={allCols}
+                          value={rule.arraysToExplode ?? []}
+                          onChange={(vals) => {
+                            syncRules(rulesRef.current.map((x) => (x.id === rule.id ? { ...x, arraysToExplode: vals.length > 0 ? vals : undefined } : x)));
+                          }}
+                          clearable
+                          searchable
+                        />
+                      </Popover.Dropdown>
+                    </Popover>
+                    <Switch size="xs" checked={rule.enabled} aria-label={`Toggle rule ${rule.description || rule.id}`} onChange={() => { syncRules(rulesRef.current.map((x) => (x.id === rule.id ? { ...x, enabled: !x.enabled } : x))); }} />
+                    <ActionIcon variant="subtle" color="red" size="sm" aria-label={`Delete ${rule.description || rule.id}`} onClick={() => { syncRules(rulesRef.current.filter((x) => x.id !== rule.id)); showToast.info('Removed blocking rule.'); }}><Trash2 size={14} aria-hidden="true" /></ActionIcon>
                   </Group>
-                </Card>
-              )}
+                </Group>
+              </Card>
+            )}
           />
         ) : <Text size="xs" c="dimmed" ta="center" py="md">No blocking rules configured. Compose a rule above or click &quot;Suggest Rules&quot;.</Text>}
       </Stack>

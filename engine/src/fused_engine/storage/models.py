@@ -9,6 +9,7 @@ from sqlalchemy.dialects.sqlite import JSON
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
 
+from fused_engine import __version__
 from fused_engine.logging import _utc_now as _utc_now
 
 
@@ -18,6 +19,20 @@ def _uuid7_str() -> str:
 
 def canonical_model_version_id(version: str) -> str:
     return f"v{version}" if version.isascii() and version.isdigit() else version
+
+
+def version_variants(version: str, *, include_bare: bool = True) -> list[str]:
+    raw = str(version)
+    v = raw.strip() if include_bare else raw
+    if not v:
+        return []
+    cver = canonical_model_version_id(v)
+    cands = [v, cver] if include_bare else [cver, v]
+    d = cver[1:] if cver[:1].lower() == "v" else cver
+    if d.isascii() and d.isdigit():
+        n = int(d)
+        cands.extend((f"v{n}", f"v{n:04d}", *((str(n), f"{n:04d}") if include_bare else ())))
+    return list(dict.fromkeys(cands))
 
 
 class UTCDateTime(TypeDecorator[datetime]):
@@ -39,7 +54,7 @@ class Meta(Base):
     __table_args__ = (CheckConstraint("id = 1", name="ck_meta_id_singleton"),)
     id: Mapped[int] = mapped_column(primary_key=True, default=1)
     schema_version: Mapped[str] = mapped_column(default="1.2.0")
-    fused_version: Mapped[str] = mapped_column(default="0.3.0")
+    fused_version: Mapped[str] = mapped_column(default=__version__)
     draft_config_json: Mapped[dict[str, Any]] = mapped_column(default=dict)
     stage_state_json: Mapped[dict[str, Any]] = mapped_column(default=dict)
     table_counts_json: Mapped[dict[str, Any]] = mapped_column(default=dict)
@@ -51,7 +66,7 @@ class BlockingCache(Base):
     __tablename__ = "blocking_cache"
     rule_hash: Mapped[str] = mapped_column(primary_key=True)
     input_fingerprint: Mapped[str]
-    est_pairs: Mapped[int] = mapped_column(default=0)
+    est_pairs: Mapped[int | None] = mapped_column(default=None)
     largest_block_json: Mapped[dict[str, Any] | list[Any] | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(default=_utc_now)
 
@@ -193,4 +208,4 @@ CREATE_LABELS_CURRENT_VIEW_SQL = f"""CREATE VIEW IF NOT EXISTS labels_current AS
 SELECT id, label_set_id, uid_l AS unique_id_l, src_l AS source_dataset_l, uid_r AS unique_id_r, src_r AS source_dataset_r, uid_l, src_l, uid_r, src_r, clerical_match_score, reviewer, model_version, queue_source, scores_visible, round_id, note, created_at
 FROM (SELECT {_LC_COLS}, ROW_NUMBER() OVER (PARTITION BY label_set_id, src_l, CAST(uid_l AS TEXT), src_r, CAST(uid_r AS TEXT) ORDER BY created_at DESC, id DESC) AS __rn
       FROM (SELECT id, label_set_id, CASE WHEN is_canon THEN uid_l ELSE uid_r END AS uid_l, CASE WHEN is_canon THEN src_l ELSE src_r END AS src_l, CASE WHEN is_canon THEN uid_r ELSE uid_l END AS uid_r, CASE WHEN is_canon THEN src_r ELSE src_l END AS src_r, clerical_match_score, reviewer, model_version, queue_source, scores_visible, round_id, note, created_at
-            FROM (SELECT {_LC_COLS}, (src_l < src_r OR (src_l = src_r AND CAST(uid_l AS TEXT) <= CAST(uid_r AS TEXT))) AS is_canon FROM labels))) WHERE __rn = 1;"""
+            FROM (SELECT {_LC_COLS}, (src_l < src_r OR (src_l = src_r AND CAST(uid_l AS TEXT) <= CAST(uid_r AS TEXT))) AS is_canon FROM labels))) WHERE __rn = 1;"""  # noqa: S608

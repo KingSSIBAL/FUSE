@@ -1,21 +1,21 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import { useShallow } from 'zustand/react/shallow';
-import {
-  waitForJob,
-  type ApiClient,
-  type DashboardMetricsSchema,
-  type EngineEndpoint,
-  type LabelSetSummarySchema,
-  type PairsPreviewSchema,
-  type ReviewRoundSchema,
-} from '@/api/client';
+import { waitForJob, type ApiClient, type EngineEndpoint } from '@/api/client';
+import type {
+  DashboardKpisResponse,
+  LabelSetSummary,
+  PairsPreviewResponse,
+  ReviewRoundDetailResponse,
+} from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
 import type { EngineStatus } from '@/context/EngineContext';
 import type { SltDecisionPayload } from '@/features/review/SltIframeBridge';
 import type { ValidatedLabelEntry } from '@/features/review/labelValidator';
-import { useProjectGuard, useRetrainRound, useReviewTicket } from '@/features/review/useReviewHooks';
+import { useRetrainRound, useReviewTicket } from '@/features/review/useReviewHooks';
+import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { markDownstreamStale } from '@/lib/columnUtils';
+import { normalizeModelVer, roundThreshold } from '@/lib/format';
 import { showToast } from '@/lib/toast';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
@@ -31,7 +31,7 @@ import {
 } from '@/state/useReviewStore';
 import { invalidateMatchingCaches, useUIStore } from '@/state/useUIStore';
 
-type ReviewRoundItem = ReviewRoundSchema & { round_number?: number | undefined; current_f1?: number | undefined };
+type ReviewRoundItem = ReviewRoundDetailResponse & { round_number?: number | undefined; current_f1?: number | undefined };
 interface CiBounds { lower: number; upper: number; half_width?: number | undefined; }
 const parseCiBounds = (raw: CiBounds | null | undefined): { lower: number; upper: number } | null => (
   raw && typeof raw.lower === 'number' && Number.isFinite(raw.lower) && typeof raw.upper === 'number' && Number.isFinite(raw.upper)
@@ -58,10 +58,6 @@ interface ModelSummaryItem {
 type ModelsPayload = ModelSummaryItem[] | { rows?: ModelSummaryItem[] | undefined; items?: ModelSummaryItem[] | undefined };
 
 const toId = (v: unknown): string => (typeof v === 'string' || typeof v === 'number' ? String(v) : '');
-const normalizeModelVer = (raw: string | number): string => {
-  const s = String(raw).trim(), m = /^v?0*(\d+)$/i.exec(s);
-  return m?.[1] ?? s.replace(/^v/i, '').toLowerCase();
-};
 const extractModelF1 = (m: ModelSummaryItem | undefined): number | undefined => {
   if (!m) return undefined;
   const raw = m as Record<string, unknown>, isUnlabelledEm = raw['kind'] === 'em' && !raw['label_count'];
@@ -121,12 +117,12 @@ export function useReviewSession(p: {
   const prevProjRef = useRef(useUIStore.getState().currentProjectId);
   const preferredRoundIdRef = useRef<string | null>(null), preferHoldoutRef = useRef(false);
   const startingRoundRef = useRef(false), autoLabelingRef = useRef(false), applyingRef = useRef(false);
-  const loadSeqRef = useRef(0), actionSeqRef = useRef(0);
+  const loadSeqRef = useRef(0), startRoundSeqRef = useRef(0), applyModelSeqRef = useRef(0), autoLabelSeqRef = useRef(0);
 
   const [roundsError, setRoundsError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [activeRoundData, setActiveRoundData] = useState<ActiveRoundData | null>(null);
-  const [roundsList, setRoundsList] = useState<ReviewRoundSchema[]>([]);
+  const [roundsList, setRoundsList] = useState<ReviewRoundDetailResponse[]>([]);
   const [isStartingRound, setIsStartingRound] = useState(false);
   const [isAutoLabeling, setIsAutoLabeling] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
@@ -134,16 +130,22 @@ export function useReviewSession(p: {
 
   const { currentProjectId, mountedRef, seqRef } = useProjectGuard(() => {
     const curProj = useUIStore.getState().currentProjectId;
+    startRoundSeqRef.current += 1; applyModelSeqRef.current += 1; autoLabelSeqRef.current += 1;
+    startingRoundRef.current = false; autoLabelingRef.current = false; applyingRef.current = false;
+    setIsStartingRound(false); setIsAutoLabeling(false); setIsApplying(false);
     if (prevProjRef.current === curProj) return;
     clearResumeMaps(resumeKey(prevProjRef.current, useReviewStore.getState().activeRoundId));
     prevProjRef.current = curProj;
     preferredRoundIdRef.current = null; preferHoldoutRef.current = false;
     resumedIdxRef.current = 0; priorLabeledRef.current = null; decidedIdxRef.current = null;
-    startingRoundRef.current = false; autoLabelingRef.current = false; applyingRef.current = false;
-    setIsStartingRound(false); setIsAutoLabeling(false); setIsApplying(false);
     useReviewStore.getState().resetReviewStore();
     setActiveRoundData(null); setRoundsList([]); setRoundsError(null); setTruthCol(undefined);
   });
+
+  useEffect(() => () => {
+    startRoundSeqRef.current += 1; applyModelSeqRef.current += 1; autoLabelSeqRef.current += 1;
+    startingRoundRef.current = false; autoLabelingRef.current = false; applyingRef.current = false;
+  }, []);
 
   const triggerRefresh = useCallback(() => setRefreshKey((k) => k + 1), []);
   const selectRound = useCallback((roundId: string | null, preferHoldout = false) => {
@@ -159,12 +161,12 @@ export function useReviewSession(p: {
 
   const handleStartRound = useCallback(async () => {
     if (!client || !mountedRef.current || startingRoundRef.current) return;
-    const guard = seqRef.current, act = ++actionSeqRef.current, reqProject = useUIStore.getState().currentProjectId;
-    const isStale = () => !mountedRef.current || guard !== seqRef.current || act !== actionSeqRef.current || useUIStore.getState().currentProjectId !== reqProject;
+    const guard = seqRef.current, act = ++startRoundSeqRef.current, reqProject = useUIStore.getState().currentProjectId;
+    const isStale = () => !mountedRef.current || guard !== seqRef.current || act !== startRoundSeqRef.current || useUIStore.getState().currentProjectId !== reqProject;
     startingRoundRef.current = true; setIsStartingRound(true);
     try {
       setRoundsError(null);
-      const sets = await client.get<LabelSetSummarySchema[]>('/api/v1/review/label-sets');
+      const sets = await client.get<LabelSetSummary[]>('/api/v1/review/label-sets');
       if (isStale()) return;
       let setId = Array.isArray(sets) ? (sets.find((s) => s.kind === 'human') ?? sets.find((s) => !s.kind || (s.kind !== 'holdout' && s.kind !== 'imported')))?.id : undefined;
       if (!setId) {
@@ -172,7 +174,7 @@ export function useReviewSession(p: {
         if (isStale()) return;
         setId = created.id;
       }
-      const createdRound = await client.post<ReviewRoundSchema>('/api/v1/review/rounds', { label_set_id: setId });
+      const createdRound = await client.post<ReviewRoundDetailResponse>('/api/v1/review/rounds', { label_set_id: setId });
       if (isStale()) return;
       preferredRoundIdRef.current = createdRound?.id ?? null; preferHoldoutRef.current = false;
       const prevRoundId = useReviewStore.getState().activeRoundId;
@@ -181,7 +183,7 @@ export function useReviewSession(p: {
       useReviewStore.getState().resetReviewStore(); setRefreshKey((k) => k + 1);
     } catch (e: unknown) { if (!isStale()) setRoundsError(e instanceof Error ? e.message : String(e)); }
     finally {
-      if (guard === seqRef.current && act === actionSeqRef.current && useUIStore.getState().currentProjectId === reqProject) {
+      if (guard === seqRef.current && act === startRoundSeqRef.current && useUIStore.getState().currentProjectId === reqProject) {
         startingRoundRef.current = false; if (mountedRef.current) setIsStartingRound(false);
       }
     }
@@ -237,7 +239,7 @@ export function useReviewSession(p: {
         }));
         const kParams = activeHoldout ? { ...(targetModelVer ? { model_version: targetModelVer } : {}), evaluation_mode: 'holdout', holdout_round_id: active.id } : (targetModelVer ? { model_version: targetModelVer } : undefined);
         const kKey = activeHoldout ? ([...queryKeys.dashboard.kpis(targetModelVer), currentProjectId, 'holdout', active.id] as const) : ([...queryKeys.dashboard.kpis(targetModelVer), currentProjectId] as const);
-        const kFn = () => client.get<DashboardMetricsSchema>('/api/v1/dashboard/kpis', kParams);
+        const kFn = () => client.get<DashboardKpisResponse>('/api/v1/dashboard/kpis', kParams);
         const kPromise = Promise.resolve(qc ? qc.fetchQuery({ queryKey: kKey, queryFn: kFn, staleTime: 0 }) : kFn()).catch(() => null);
         void kPromise.then((k) => {
           if (isStale() || !k) return;
@@ -312,7 +314,7 @@ export function useReviewSession(p: {
         for (const id of rawIds) { if (id.includes(':')) pairs.push(...derivePairsFromRecordIds([id], knownSources).filter((x) => x.uid_l && x.uid_r)); else nonColon.push(id); }
         if (nonColon.length) {
           try {
-            const pr = await client.get<PairsPreviewSchema>('/api/v1/predict/pairs', { limit: 200 });
+            const pr = await client.get<PairsPreviewResponse>('/api/v1/predict/pairs', { limit: 200 });
             if (isStale()) return;
             const set = new Set(nonColon);
             pairs.push(...(pr.rows ?? []).map((r) => {
@@ -411,13 +413,19 @@ export function useReviewSession(p: {
     const pk = state.getPairKey(e.uid_l, e.uid_r, e.src_l || 'default', e.src_r || 'default');
     if (!labelSetId && bridgeNow && client && engineStatus === 'online') {
       try {
-        const sets = await client.get<LabelSetSummarySchema[]>('/api/v1/review/label-sets');
+        const sets = await client.get<LabelSetSummary[]>('/api/v1/review/label-sets');
+        if (useUIStore.getState().currentProjectId !== reqProject) return;
         labelSetId = Array.isArray(sets) ? (sets.find((s) => s.kind === 'human') ?? sets.find((s) => !s.kind || (s.kind !== 'holdout' && s.kind !== 'imported')))?.id ?? null : null;
-        if (!labelSetId) labelSetId = (await client.post<{ id: string }>('/api/v1/review/label-sets', { name: 'Default Review Set', kind: 'human' })).id;
-        if (labelSetId && useUIStore.getState().currentProjectId === reqProject) useReviewStore.setState({ activeLabelSetId: labelSetId });
+        if (!labelSetId) {
+          const created = await client.post<{ id: string }>('/api/v1/review/label-sets', { name: 'Default Review Set', kind: 'human' });
+          if (useUIStore.getState().currentProjectId !== reqProject) return;
+          labelSetId = created.id;
+        }
+        if (labelSetId) useReviewStore.setState({ activeLabelSetId: labelSetId });
       } catch { /* handled below */ }
     }
-    if (!client || engineStatus !== 'online' || !labelSetId) { state.markSubmissionFailed(pk, 'Offline or missing label_set_id', ts); return; }
+    if (useUIStore.getState().currentProjectId !== reqProject) return;
+    if (!client || engineStatus !== 'online' || !labelSetId) { useReviewStore.getState().markSubmissionFailed(pk, 'Offline or missing label_set_id', ts); return; }
     try {
       const res = await client.post<{ label_id: string }>('/api/v1/review/labels', {
         label_set_id: labelSetId, round_id: state.activeRoundId, uid_l: e.uid_l, src_l: e.src_l || 'default', uid_r: e.uid_r, src_r: e.src_r || 'default',
@@ -488,8 +496,8 @@ export function useReviewSession(p: {
 
   const handleApplyModel = async (openClusters = false) => {
     if (!mountedRef.current || applyingRef.current) return;
-    const guard = seqRef.current, act = ++actionSeqRef.current, reqProject = useUIStore.getState().currentProjectId;
-    const isStale = () => !mountedRef.current || guard !== seqRef.current || act !== actionSeqRef.current || useUIStore.getState().currentProjectId !== reqProject;
+    const guard = seqRef.current, act = ++applyModelSeqRef.current, reqProject = useUIStore.getState().currentProjectId;
+    const isStale = () => !mountedRef.current || guard !== seqRef.current || act !== applyModelSeqRef.current || useUIStore.getState().currentProjectId !== reqProject;
     const ver = String(activeRoundData?.model_out_version ?? activeRoundData?.model_in_version ?? useUIStore.getState().projectMetadata?.activeModelVersion ?? '1').replace(/^v/i, '') || '1';
     let predJobId: string | null = null, clustJobId: string | null = null;
     const cancelJobs = () => { for (const id of [clustJobId, predJobId]) if (id && client) void client.post(`/api/v1/jobs/${id}/cancel`).catch(() => {}); };
@@ -498,7 +506,7 @@ export function useReviewSession(p: {
       const res = client ? await client.post<{ threshold_weight?: number | null }>(`/api/v1/training/models/v${ver}/apply`) : null;
       if (isStale()) return;
       const rawTw = res?.threshold_weight ?? useUIStore.getState().projectMetadata?.decisionThreshold;
-      const cleanTw = typeof rawTw === 'number' && Number.isFinite(rawTw) ? (Math.max(-60, Math.min(60, Number(rawTw.toFixed(1)))) || 0) : undefined;
+      const cleanTw = typeof rawTw === 'number' && Number.isFinite(rawTw) ? roundThreshold(rawTw) : undefined;
       useUIStore.getState().updateProjectMetadata({ activeModelVersion: Number(ver) || 1, isModelApplied: true, ...(cleanTw !== undefined ? { decisionThreshold: cleanTw } : {}) });
       markDownstreamStale('review', `Model v${ver} applied from clerical review`);
       if (client) {
@@ -509,14 +517,16 @@ export function useReviewSession(p: {
         useJobStore.getState().selectJob(pred.job_id);
         useJobProgressStore.getState().updateProgress({ jobId: pred.job_id, progress: 0, status: 'queued' });
         await waitForJob(client, pred.job_id, isStale);
-        if (isStale()) { cancelJobs(); return; }
+        predJobId = null;
+        if (isStale()) return;
         const clust = await client.post<{ job_id: string }>('/api/v1/predict/cluster', { model_version: `v${ver}`, threshold_match_weight: th, auto_threshold: false, method, ties_method: 'lowest_id', hairball_node_cutoff: 500 });
         clustJobId = clust.job_id;
         if (isStale()) { cancelJobs(); return; }
         useJobStore.getState().selectJob(clust.job_id);
         useJobProgressStore.getState().updateProgress({ jobId: clust.job_id, progress: 0, status: 'queued' });
         await waitForJob(client, clust.job_id, isStale);
-        if (isStale()) { cancelJobs(); return; }
+        clustJobId = null;
+        if (isStale()) return;
         useJobProgressStore.getState().updateProgress({ jobId: clust.job_id, progress: 1, status: 'done' });
         useUIStore.getState().updateProjectMetadata({ hasPredictions: true, hasClusters: true, ...(cleanTw !== undefined ? { decisionThreshold: cleanTw } : {}) });
         useUIStore.getState().setStageStatus('matching', 'done');
@@ -527,11 +537,15 @@ export function useReviewSession(p: {
       invalidateMatchingCaches(qc);
     } catch (e: unknown) {
       cancelJobs();
-      const activeId = clustJobId ?? predJobId;
-      if (activeId) useJobProgressStore.getState().updateProgress({ jobId: activeId, progress: 0, status: 'failed' });
-      if (!isStale()) setRoundsError(e instanceof Error ? e.message : String(e));
+      if (!isStale()) {
+        const activeId = clustJobId ?? predJobId;
+        const st = (e as { status?: string } | null)?.status;
+        const termStatus = st === 'cancelled' || st === 'interrupted' ? st : 'failed';
+        if (activeId) useJobProgressStore.getState().updateProgress({ jobId: activeId, progress: 0, status: termStatus });
+        setRoundsError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      if (guard === seqRef.current && act === actionSeqRef.current && useUIStore.getState().currentProjectId === reqProject) {
+      if (guard === seqRef.current && act === applyModelSeqRef.current && useUIStore.getState().currentProjectId === reqProject) {
         applyingRef.current = false; if (mountedRef.current) setIsApplying(false);
       }
     }
@@ -540,8 +554,8 @@ export function useReviewSession(p: {
   const handleAutoLabel = () => {
     const roundId = useReviewStore.getState().activeRoundId;
     if (!client || !roundId || !mountedRef.current || autoLabelingRef.current) return;
-    const guard = seqRef.current, act = ++actionSeqRef.current, reqProject = useUIStore.getState().currentProjectId;
-    const isStale = () => !mountedRef.current || guard !== seqRef.current || act !== actionSeqRef.current || useUIStore.getState().currentProjectId !== reqProject || useReviewStore.getState().activeRoundId !== roundId;
+    const guard = seqRef.current, act = ++autoLabelSeqRef.current, reqProject = useUIStore.getState().currentProjectId;
+    const isStale = () => !mountedRef.current || guard !== seqRef.current || act !== autoLabelSeqRef.current || useUIStore.getState().currentProjectId !== reqProject || useReviewStore.getState().activeRoundId !== roundId;
     autoLabelingRef.current = true; setIsAutoLabeling(true);
     void client.post<{ labeled_count?: number | null }>(`/api/v1/review/rounds/${encodeURIComponent(roundId)}/auto-label`).then((res) => {
       if (isStale()) return;
@@ -552,7 +566,7 @@ export function useReviewSession(p: {
       void qc?.invalidateQueries({ queryKey: queryKeys.charts.all });
       triggerRefresh();
     }).catch((e: unknown) => { if (!isStale()) setRoundsError(e instanceof Error ? e.message : String(e)); }).finally(() => {
-      if (guard === seqRef.current && act === actionSeqRef.current && useUIStore.getState().currentProjectId === reqProject) {
+      if (guard === seqRef.current && act === autoLabelSeqRef.current && useUIStore.getState().currentProjectId === reqProject) {
         autoLabelingRef.current = false; if (mountedRef.current) setIsAutoLabeling(false);
       }
     });

@@ -19,8 +19,8 @@ import { copyToClipboard } from '@/lib/clipboard';
 import { exportSupportBundle } from '@/lib/diagnosticsBundle';
 import { formatBytes, formatInt } from '@/lib/format';
 import { showToast } from '@/lib/toast';
+import { OVERLAY_SHADOW } from '@/theme';
 
-const OVERLAY_SHADOW = '0 4px 16px rgb(15 23 42 / 0.08)';
 const REPO_URL = 'https://github.com/KingSSIBAL/FUSE';
 const PAPER_URL = 'https://kingssibal.github.io/FUSE/';
 const COPY_FEEDBACK_MS = 2000;
@@ -151,7 +151,7 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
   });
   const sysInfo = sysQuery.data?.status === 200 ? sysQuery.data.data : undefined;
 
-  const version = endpoint?.version ?? sysInfo?.version ?? '0.3.0';
+  const version = endpoint?.version ?? sysInfo?.version ?? '0.4.0';
   const threadsLabel = formatInt(sysInfo?.threads, '—');
   const duckdbMemoryLabel = formatBytes(sysInfo?.duckdb_memory_limit_bytes, 1, '—');
   const hostRamLabel = formatBytes(sysInfo?.ram_total_bytes, 1, '—');

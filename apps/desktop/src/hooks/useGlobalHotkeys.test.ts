@@ -126,7 +126,7 @@ describe('useGlobalHotkeys modal, palette & drawer shortcuts', () => {
   });
 });
 
-describe('useGlobalHotkeys stage switching', () => {
+describe('useGlobalHotkeys stage switching & synthetic autofill guards', () => {
   beforeEach(resetStores);
   afterEach(resetStores);
 
@@ -146,6 +146,31 @@ describe('useGlobalHotkeys stage switching', () => {
 
     expect(press({ key: '4', code: 'Digit4', ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(false);
     expect(useUIStore.getState().activeStage).toBe('matching');
+    unmount();
+  });
+
+  it('ignores synthetic autofill keydown events with undefined e.key or e.code without throwing', () => {
+    seedUnlockedProject();
+    const { unmount } = renderHook(() => useGlobalHotkeys());
+
+    const noKeyEvent = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ctrlKey: true });
+    Object.defineProperty(noKeyEvent, 'key', { value: undefined });
+    expect(() => {
+      act(() => {
+        window.dispatchEvent(noKeyEvent);
+      });
+    }).not.toThrow();
+    expect(noKeyEvent.defaultPrevented).toBe(false);
+
+    const noCodeEvent = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Unidentified', altKey: true });
+    Object.defineProperty(noCodeEvent, 'code', { value: undefined });
+    expect(() => {
+      act(() => {
+        window.dispatchEvent(noCodeEvent);
+      });
+    }).not.toThrow();
+    expect(noCodeEvent.defaultPrevented).toBe(false);
+    expect(useUIStore.getState().activeStage).toBe('ingest');
     unmount();
   });
 });

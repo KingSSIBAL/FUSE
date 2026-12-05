@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       diff_ref:
-        description: "Optional git diff ref/range (e.g. v0.2.0..HEAD) for fast diff-only mutation sweep"
+        description: "Optional git diff ref/range (e.g. v0.3.0..HEAD) for fast diff-only mutation sweep"
         required: false
         default: ""
         type: string
@@ -62,27 +62,46 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: "cluster/incremental (0/4)", module: "cluster/incremental", shard: "0/4" }
-          - { label: "cluster/incremental (1/4)", module: "cluster/incremental", shard: "1/4" }
-          - { label: "cluster/incremental (2/4)", module: "cluster/incremental", shard: "2/4" }
-          - { label: "cluster/incremental (3/4)", module: "cluster/incremental", shard: "3/4" }
-          - { label: "api/routers/review (0/4)", module: "api/routers/review", shard: "0/4" }
-          - { label: "api/routers/review (1/4)", module: "api/routers/review", shard: "1/4" }
-          - { label: "api/routers/review (2/4)", module: "api/routers/review", shard: "2/4" }
-          - { label: "api/routers/review (3/4)", module: "api/routers/review", shard: "3/4" }
-          - { label: "api/routers/dashboard (0/4)", module: "api/routers/dashboard", shard: "0/4" }
-          - { label: "api/routers/dashboard (1/4)", module: "api/routers/dashboard", shard: "1/4" }
-          - { label: "api/routers/dashboard (2/4)", module: "api/routers/dashboard", shard: "2/4" }
-          - { label: "api/routers/dashboard (3/4)", module: "api/routers/dashboard", shard: "3/4" }
+          - { label: "cluster/incremental (0/2)", module: "cluster/incremental", shard: "0/2" }
+          - { label: "cluster/incremental (1/2)", module: "cluster/incremental", shard: "1/2" }
+          - { label: "cluster/incremental_persist (0/2)", module: "cluster/incremental_persist", shard: "0/2" }
+          - { label: "cluster/incremental_persist (1/2)", module: "cluster/incremental_persist", shard: "1/2" }
+          - { label: "cluster/incremental_scoring (0/2)", module: "cluster/incremental_scoring", shard: "0/2" }
+          - { label: "cluster/incremental_scoring (1/2)", module: "cluster/incremental_scoring", shard: "1/2" }
+          - { label: "cluster/incremental_common", module: "cluster/incremental_common", shard: "" }
+          - { label: "cluster/incremental_drift", module: "cluster/incremental_drift", shard: "" }
+          - { label: "cluster/incremental_subgraph", module: "cluster/incremental_subgraph", shard: "" }
+          - { label: "api/routers/review", module: "api/routers/review", shard: "" }
+          - { label: "api/routers/review_common", module: "api/routers/review_common", shard: "" }
+          - { label: "api/routers/review_labels", module: "api/routers/review_labels", shard: "" }
+          - { label: "api/routers/review_oracle", module: "api/routers/review_oracle", shard: "" }
+          - { label: "api/routers/review_rounds (0/2)", module: "api/routers/review_rounds", shard: "0/2" }
+          - { label: "api/routers/review_rounds (1/2)", module: "api/routers/review_rounds", shard: "1/2" }
+          - { label: "api/routers/review_tickets", module: "api/routers/review_tickets", shard: "" }
+          - { label: "api/routers/dashboard (0/2)", module: "api/routers/dashboard", shard: "0/2" }
+          - { label: "api/routers/dashboard (1/2)", module: "api/routers/dashboard", shard: "1/2" }
+          - { label: "api/routers/dashboard_curves", module: "api/routers/dashboard_curves", shard: "" }
+          - { label: "api/routers/dashboard_holdout (0/3)", module: "api/routers/dashboard_holdout", shard: "0/3" }
+          - { label: "api/routers/dashboard_holdout (1/3)", module: "api/routers/dashboard_holdout", shard: "1/3" }
+          - { label: "api/routers/dashboard_holdout (2/3)", module: "api/routers/dashboard_holdout", shard: "2/3" }
+          - { label: "api/routers/dashboard_report", module: "api/routers/dashboard_report", shard: "" }
+          - { label: "api/routers/dashboard_stats (0/2)", module: "api/routers/dashboard_stats", shard: "0/2" }
+          - { label: "api/routers/dashboard_stats (1/2)", module: "api/routers/dashboard_stats", shard: "1/2" }
           - { label: "training (0/3)", module: "training", shard: "0/3" }
           - { label: "training (1/3)", module: "training", shard: "1/3" }
           - { label: "training (2/3)", module: "training", shard: "2/3" }
-          - { label: "splink_layer/training (0/3)", module: "splink_layer/training", shard: "0/3" }
-          - { label: "splink_layer/training (1/3)", module: "splink_layer/training", shard: "1/3" }
-          - { label: "splink_layer/training (2/3)", module: "splink_layer/training", shard: "2/3" }
+          - { label: "splink_layer/training", module: "splink_layer/training", shard: "" }
+          - { label: "splink_layer/em (0/2)", module: "splink_layer/em", shard: "0/2" }
+          - { label: "splink_layer/em (1/2)", module: "splink_layer/em", shard: "1/2" }
+          - { label: "splink_layer/evaluation (0/2)", module: "splink_layer/evaluation", shard: "0/2" }
+          - { label: "splink_layer/evaluation (1/2)", module: "splink_layer/evaluation", shard: "1/2" }
+          - { label: "splink_layer/charts,splink_layer/type_align", module: "splink_layer/charts,splink_layer/type_align", shard: "" }
           - { label: "cluster/runner (0/3)", module: "cluster/runner", shard: "0/3" }
           - { label: "cluster/runner (1/3)", module: "cluster/runner", shard: "1/3" }
           - { label: "cluster/runner (2/3)", module: "cluster/runner", shard: "2/3" }
+          - { label: "review (0/3)", module: "review", shard: "0/3" }
+          - { label: "review (1/3)", module: "review", shard: "1/3" }
+          - { label: "review (2/3)", module: "review", shard: "2/3" }
           - { label: "api/routers/outputs (0/2)", module: "api/routers/outputs", shard: "0/2" }
           - { label: "api/routers/outputs (1/2)", module: "api/routers/outputs", shard: "1/2" }
           - { label: "api/routers/projects (0/2)", module: "api/routers/projects", shard: "0/2" }
@@ -103,7 +122,6 @@ jobs:
           - { label: "profile (1/2)", module: "profile", shard: "1/2" }
           - { label: "sqlutil", module: "sqlutil", shard: "" }
           - { label: "splink_layer/cluster", module: "splink_layer/cluster", shard: "" }
-          - { label: "review", module: "review", shard: "" }
           - { label: "blocking", module: "blocking", shard: "" }
           - { label: "jobs/manager", module: "jobs/manager", shard: "" }
           - { label: "api/deps", module: "api/deps", shard: "" }
@@ -117,7 +135,7 @@ jobs:
           - { label: "api/routers/system", module: "api/routers/system", shard: "" }
           - { label: "splink_layer/predict", module: "splink_layer/predict", shard: "" }
           - { label: "core-small", module: "logging,app,cache,errors,presets,api/responses", shard: "" }
-          - { label: "storage-splink-small", module: "storage/models,storage/database,splink_layer/tf,splink_layer/_compat", shard: "" }
+          - { label: "storage-splink-small", module: "storage/models,storage/database,storage/udfs,splink_layer/tf,splink_layer/_compat", shard: "" }
           - { label: "rules-routers-a", module: "comparisons,governor,api/routers/ingest,api/routers/comparisons,api/routers/training", shard: "" }
           - { label: "routers-small-b", module: "api/routers/profile,api/routers/libraries,api/routers/normalize", shard: "" }
     defaults:

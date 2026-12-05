@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { Alert, Autocomplete, Badge, Button, Group, NativeSelect, Paper, SimpleGrid, Stack, Text, TextInput } from '@mantine/core';
+import { Alert, Autocomplete, Badge, Button, Group, NativeSelect, Pagination, Paper, SimpleGrid, Stack, Text, TextInput } from '@mantine/core';
 import { CheckCircle2, GitMerge, AlertTriangle, Play, RotateCcw, FolderOpen, PlusCircle, Maximize2 } from 'lucide-react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { idleOpenapiQuery, waitForJob, withQueryKey } from '@/api/client';
 import type { BridgeItemResponse } from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
+import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useUIStore } from '@/state/useUIStore';
 import { useReviewStore, type CandidatePair } from '@/state/useReviewStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
@@ -14,6 +15,8 @@ import { useEngine } from '@/context/EngineContext';
 import { showToast } from '@/lib/toast';
 
 const VALID_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const BRIDGE_PAGE_SIZE = 25;
+const CLUSTER_FETCH_CONCURRENCY = 8;
 
 interface BridgeCandidateCluster {
   id: string;
@@ -104,27 +107,44 @@ function hydratedJobStats(): Partial<IncrementalStats> {
 export function IncrementalMatchingView(): React.JSX.Element {
   const { client } = useEngine();
   const queryClient = useQueryClient();
-  const selectedProject = useUIStore((s) => s.selectedProject);
-  const initSnap = sessionSnap && sessionSnap.projectId === selectedProject ? sessionSnap : null;
+  const initProj = useUIStore.getState().selectedProject;
+  const initSnap = sessionSnap && sessionSnap.projectId === initProj ? sessionSnap : null;
   const [bridges, setBridges] = useState<BridgeItem[]>(() => initSnap?.bridges ?? []);
+  const [bridgePage, setBridgePage] = useState(1);
   const [stats, setStats] = useState<IncrementalStats>(() => initSnap?.stats ?? ZERO_STATS);
   const [isRunning, setIsRunning] = useState(false);
   const [filePath, setFilePath] = useState(() => initSnap?.filePath ?? '');
   const [sourceName, setSourceName] = useState(() => initSnap?.sourceName ?? 'incoming_delta');
   const [modelVersion, setModelVersion] = useState(() => initSnap?.modelVersion ?? '');
   const [error, setError] = useState<string | null>(null);
-  const mountedRef = useRef(true);
-  const projectRef = useRef(selectedProject);
-  const prevProjectRef = useRef(selectedProject);
   const userPickedModelRef = useRef(Boolean(initSnap?.userPickedModel));
   const hasRunStatsRef = useRef(Boolean(initSnap?.hasRunStats));
-  const projectSeqRef = useRef(0);
   const bridgesSeqRef = useRef(0);
   const inspectSeqRef = useRef(0);
   const runningRef = useRef(false);
   const runSeqRef = useRef(0);
   const resolvingIdsRef = useRef(new Map<string, string>());
-  projectRef.current = selectedProject;
+  const activeModelVerRef = useRef('');
+
+  const { selectedProject, mountedRef, captureGuard } = useProjectGuard(() => {
+    bridgesSeqRef.current += 1;
+    inspectSeqRef.current += 1;
+    runSeqRef.current += 1;
+    runningRef.current = false;
+    resolvingIdsRef.current.clear();
+    sessionSnap = null;
+    hasRunStatsRef.current = false;
+    setBridges([]);
+    setBridgePage(1);
+    setStats(ZERO_STATS);
+    setFilePath('');
+    setSourceName('incoming_delta');
+    userPickedModelRef.current = false;
+    setModelVersion(activeModelVerRef.current);
+    setError(null);
+    setIsRunning(false);
+  });
+
   const q = client?.query ?? idleOpenapiQuery;
   const { data: configRaw } = useQuery({
     ...withQueryKey([...queryKeys.projects.config(selectedProject ?? undefined)] as const, q.queryOptions('get', '/api/v1/projects/config')),
@@ -154,16 +174,13 @@ export function IncrementalMatchingView(): React.JSX.Element {
     const act = modelRows.find((m) => m?.applied && m.version != null);
     return act?.version != null ? String(act.version).trim() : '';
   }, [modelRows]);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      runningRef.current = false;
-      runSeqRef.current += 1;
-      projectSeqRef.current += 1;
-      bridgesSeqRef.current += 1;
-      inspectSeqRef.current += 1;
-    };
+  activeModelVerRef.current = activeModelVer;
+
+  useEffect(() => () => {
+    runningRef.current = false;
+    runSeqRef.current += 1;
+    bridgesSeqRef.current += 1;
+    inspectSeqRef.current += 1;
   }, []);
 
   useEffect(() => {
@@ -180,12 +197,11 @@ export function IncrementalMatchingView(): React.JSX.Element {
   }, [selectedProject, bridges, stats, filePath, sourceName, modelVersion]);
 
   const loadBridges = useCallback(
-    (signal?: AbortSignal, versionFilter?: string) => {
+    (signal?: AbortSignal, versionFilter?: string, refreshBridgesOnly = false) => {
       if (!client || !mountedRef.current) return;
-      const reqProject = projectRef.current;
-      const projSeq = projectSeqRef.current;
+      const isProjectStale = captureGuard();
       const bridgeSeq = ++bridgesSeqRef.current;
-      const isStale = () => Boolean(signal?.aborted) || !mountedRef.current || projectRef.current !== reqProject || projectSeqRef.current !== projSeq || bridgesSeqRef.current !== bridgeSeq;
+      const isStale = () => Boolean(signal?.aborted) || isProjectStale() || bridgesSeqRef.current !== bridgeSeq;
       const queryParams = versionFilter ? { model_version: versionFilter } : undefined;
       client
         .get<RawBridge[] | Record<string, unknown>>('/api/v1/outputs/bridges', queryParams, { signal: signal ?? null })
@@ -224,6 +240,7 @@ export function IncrementalMatchingView(): React.JSX.Element {
               ...keptResolved,
             ];
           });
+          if (refreshBridgesOnly) return;
           const p = extractStats(Array.isArray(res) ? undefined : res, mapped.length);
           const fromJob = !hasRunStatsRef.current && Array.isArray(res) ? hydratedJobStats() : {};
           if (Object.keys(fromJob).length > 0 || p.newRecordsIngested !== undefined || p.directlyAttached !== undefined) hasRunStatsRef.current = true;
@@ -239,35 +256,20 @@ export function IncrementalMatchingView(): React.JSX.Element {
           if (!isStale()) setError(e instanceof Error ? e.message : String(e));
         });
     },
-    [client],
+    [captureGuard, client, mountedRef],
   );
 
+  const prevSelectedProjRef = useRef(selectedProject);
   useEffect(() => {
-    const projectChanged = prevProjectRef.current !== selectedProject;
-    prevProjectRef.current = selectedProject;
-    projectSeqRef.current += 1;
-    bridgesSeqRef.current += 1;
-    inspectSeqRef.current += 1;
-    runSeqRef.current += 1;
-    runningRef.current = false;
-    resolvingIdsRef.current.clear();
-    if (projectChanged) {
-      sessionSnap = null;
-      hasRunStatsRef.current = false;
-      setBridges([]);
-      setStats(ZERO_STATS);
-      setFilePath('');
-      setSourceName('incoming_delta');
-      userPickedModelRef.current = false;
-      setModelVersion(activeModelVer);
-    }
+    const projectChanged = prevSelectedProjRef.current !== selectedProject;
+    prevSelectedProjRef.current = selectedProject;
     setError(null);
-    setIsRunning(false);
     const ctrl = new AbortController();
     const verFilter = !projectChanged ? (modelVersion || activeModelVer || undefined) : undefined;
     loadBridges(ctrl.signal, verFilter);
     return () => ctrl.abort();
   }, [loadBridges, selectedProject]); // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     if (!userPickedModelRef.current) setModelVersion(activeModelVer);
   }, [activeModelVer, selectedProject]);
@@ -279,9 +281,9 @@ export function IncrementalMatchingView(): React.JSX.Element {
   const handleRun = async () => {
     if (!canRun || !client || runningRef.current) return;
     runningRef.current = true;
+    const isProjectStale = captureGuard();
     const seq = ++runSeqRef.current;
-    const reqProject = projectRef.current;
-    const isStale = () => !mountedRef.current || projectRef.current !== reqProject || runSeqRef.current !== seq;
+    const isStale = () => isProjectStale() || runSeqRef.current !== seq;
     setIsRunning(true);
     setError(null);
     let jobId: string | null = null;
@@ -323,15 +325,13 @@ export function IncrementalMatchingView(): React.JSX.Element {
       if (jobId) {
         const st = (e as { status?: string } | null)?.status;
         useJobProgressStore.getState().updateProgress({ jobId, progress: 0, status: st === 'cancelled' || st === 'interrupted' ? st : 'failed', message: m });
-      } else showToast.error('Incremental match failed.', m);
+      } else showToast.problem('Incremental match failed', e);
     }
   };
 
   const handleResolve = (bridgeId: string, action: 'merge' | 'attach' | 'new_cluster', targetClusterId?: string, resolutionLabel?: string) => {
     if (!client) return;
-    const reqProject = projectRef.current;
-    const projSeq = projectSeqRef.current;
-    const isStale = () => !mountedRef.current || projectRef.current !== reqProject || projectSeqRef.current !== projSeq;
+    const isStale = captureGuard();
     const b = bridges.find((x) => x.id === bridgeId);
     if (!b || b.status !== 'pending' || resolvingIdsRef.current.has(bridgeId)) return;
     if (action === 'attach' && !targetClusterId) return;
@@ -353,6 +353,9 @@ export function IncrementalMatchingView(): React.JSX.Element {
         for (const queryKey of [queryKeys.outputs.all, queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.predict.all, queryKeys.tables.all]) {
           void queryClient.invalidateQueries({ queryKey });
         }
+        if (action === 'merge') {
+          loadBridges(undefined, modelVersion || activeModelVer || undefined, true);
+        }
         showToast.success(`Resolved bridge record ${bridgeId}.`);
       })
       .catch((e: unknown) => {
@@ -366,21 +369,33 @@ export function IncrementalMatchingView(): React.JSX.Element {
   };
 
   const handleInspectInFocusMode = async (br: BridgeItem) => {
-    const reqProject = projectRef.current;
-    const projSeq = projectSeqRef.current;
+    const isProjectStale = captureGuard();
     const seq = ++inspectSeqRef.current;
-    const isStale = () => !mountedRef.current || projectRef.current !== reqProject || projectSeqRef.current !== projSeq || inspectSeqRef.current !== seq;
+    const isStale = () => isProjectStale() || inspectSeqRef.current !== seq;
     const srcL = br.sourceDataset || 'default';
     const uidL = stripLeadingSourcePrefix(br.incomingRecordId.trim(), srcL);
     const mv = br.modelVersion || modelVersion || activeModelVer || undefined;
     const hydrated: CandidatePair[] = [];
+    let hydratedClusters = 0;
+    let failedClusters = 0;
     if (client && br.candidateClusters.length > 0) {
       const seen = new Set<string>();
-      for (const cl of br.candidateClusters) {
-        try {
-          const det = await client.get(`/api/v1/outputs/clusters/${encodeURIComponent(cl.id)}`, mv ? { model_version: mv } : undefined);
-          if (isStale()) return;
-          for (const rec of det.records ?? []) {
+      const settled: Array<PromiseSettledResult<{ records?: Array<Record<string, unknown>> }>> = [];
+      for (let i = 0; i < br.candidateClusters.length; i += CLUSTER_FETCH_CONCURRENCY) {
+        const batch = br.candidateClusters.slice(i, i + CLUSTER_FETCH_CONCURRENCY);
+        const batchRes = await Promise.allSettled(
+          batch.map((cl) => client.get<{ records?: Array<Record<string, unknown>> }>(`/api/v1/outputs/clusters/${encodeURIComponent(cl.id)}`, mv ? { model_version: mv } : undefined)),
+        );
+        if (isStale()) return;
+        settled.push(...batchRes);
+      }
+      for (let idx = 0; idx < br.candidateClusters.length; idx++) {
+        const cl = br.candidateClusters[idx];
+        const res = settled[idx];
+        if (!cl || !res) continue;
+        if (res.status === 'fulfilled') {
+          let addedForCluster = 0;
+          for (const rec of res.value.records ?? []) {
             const rawUid = rec['unique_id'] ?? rec['id'] ?? rec['record_id'];
             const rawUidStr = typeof rawUid === 'string' || typeof rawUid === 'number' ? String(rawUid).trim() : '';
             if (!rawUidStr) continue;
@@ -391,6 +406,7 @@ export function IncrementalMatchingView(): React.JSX.Element {
             const key = `${srcR}:::${uidR}`;
             if (seen.has(key)) continue;
             seen.add(key);
+            addedForCluster += 1;
             hydrated.push({
               uid_l: uidL,
               src_l: srcL,
@@ -399,12 +415,29 @@ export function IncrementalMatchingView(): React.JSX.Element {
               ...(cl.matchWeight !== undefined ? { matchWeight: cl.matchWeight } : {}),
             });
           }
-        } catch {
-          if (isStale()) return;
+          if (addedForCluster > 0) hydratedClusters += 1;
+        } else {
+          failedClusters += 1;
+          const synUidR = cl.id !== uidL ? cl.id : `${cl.id}_cluster`;
+          const synKey = `${srcL}:::${synUidR}`;
+          if (!seen.has(synKey)) {
+            seen.add(synKey);
+            hydrated.push({
+              uid_l: uidL,
+              src_l: srcL,
+              uid_r: synUidR,
+              src_r: srcL,
+              isClusterSynthetic: true,
+              ...(cl.matchWeight !== undefined ? { matchWeight: cl.matchWeight } : {}),
+            });
+          }
         }
       }
     }
     if (isStale()) return;
+    if (failedClusters > 0 && hydratedClusters > 0) {
+      showToast.warning(`Loaded partial cluster details (${String(br.candidateClusters.length - failedClusters)}/${String(br.candidateClusters.length)} clusters).`);
+    }
     const pairs: CandidatePair[] = hydrated.length > 0
       ? hydrated
       : br.candidateClusters.length > 0
@@ -425,6 +458,10 @@ export function IncrementalMatchingView(): React.JSX.Element {
   };
 
   const pendingCount = bridges.filter((b) => b.status === 'pending').length;
+  const totalBridgePages = Math.max(1, Math.ceil(bridges.length / BRIDGE_PAGE_SIZE));
+  const safeBridgePage = Math.min(bridgePage, totalBridgePages);
+  const visibleBridges = bridges.slice((safeBridgePage - 1) * BRIDGE_PAGE_SIZE, safeBridgePage * BRIDGE_PAGE_SIZE);
+
   return (
     <Stack gap="md">
       {error && <Alert color="orange" icon={<AlertTriangle size={16} />}>Incremental Matching Error: {error}</Alert>}
@@ -443,6 +480,7 @@ export function IncrementalMatchingView(): React.JSX.Element {
                 const nextVer = e.currentTarget.value;
                 userPickedModelRef.current = Boolean(nextVer);
                 setModelVersion(nextVer);
+                setBridgePage(1);
                 loadBridges(undefined, nextVer || activeModelVer || undefined);
               }}
             />
@@ -453,11 +491,10 @@ export function IncrementalMatchingView(): React.JSX.Element {
               disabled={isRunning}
               leftSection={<FolderOpen size={14} />}
               onClick={() => {
-                const reqProject = projectRef.current;
-                const projSeq = projectSeqRef.current;
+                const isProjectStale = captureGuard();
                 void openDialog({ multiple: false, filters: [{ name: 'Tabular Datasets', extensions: ['parquet', 'csv', 'tsv', 'xlsx'] }] })
                   .then((s) => {
-                    if (!mountedRef.current || projectRef.current !== reqProject || projectSeqRef.current !== projSeq) return;
+                    if (isProjectStale()) return;
                     if (typeof s === 'string' && s.trim()) setFilePath(s.trim());
                   })
                   .catch(() => {});
@@ -480,8 +517,18 @@ export function IncrementalMatchingView(): React.JSX.Element {
         ))}
       </SimpleGrid>
       <Stack gap="sm">
-        <Text size="sm" fw={600}>Ambiguous Bridge Records ({pendingCount} pending)</Text>
-        {bridges.map((br) => {
+        <Group justify="space-between" wrap="wrap" gap="xs">
+          <Text size="sm" fw={600}>Ambiguous Bridge Records ({pendingCount} pending)</Text>
+          {totalBridgePages > 1 && (
+            <Group gap="xs">
+              <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">
+                Showing {(safeBridgePage - 1) * BRIDGE_PAGE_SIZE + 1}–{Math.min(safeBridgePage * BRIDGE_PAGE_SIZE, bridges.length)} of {bridges.length.toLocaleString()}
+              </Text>
+              <Pagination size="xs" total={totalBridgePages} value={safeBridgePage} onChange={setBridgePage} aria-label="Bridge records pagination" data-testid="bridge-pagination" />
+            </Group>
+          )}
+        </Group>
+        {visibleBridges.map((br) => {
           const hasA = Boolean(br.candidateClusters[0]?.id);
           const hasTwo = br.candidateClusters.length >= 2 && Boolean(br.candidateClusters[1]?.id);
           return (

@@ -567,3 +567,90 @@ async def test_score_pair_chart_dedupe_only_incremental_delta_and_multicolumn_tf
     assert r_tf_sn.status_code == 200
     assert r_tf_fn.status_code == 200
     assert r_tf_fn.json()["kind"] == "tf_adjustment"
+
+
+@pytest.mark.asyncio
+async def test_linker_chart_cleanup_preserves_concurrent_splink_tables(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify T6-01 & PA4-A6-04: _build_linker_chart drops only its own linker tables, leaving concurrent __splink__* tables intact."""
+    invalidate_cache_sync("charts")
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_only (unique_id VARCHAR, first_name VARCHAR); INSERT INTO src_only VALUES ('1', 'Ada'), ('2', 'Ada'), ('3', 'Grace')")
+    con.execute("CREATE TABLE __splink__concurrent_active_job_table (x INT); INSERT INTO __splink__concurrent_active_job_table VALUES (42)")
+    temp_project_store.write_config({"link_mode": "dedupe_only", "sources": [{"name": "only", "unique_id_col": "unique_id"}]})
+    fn_comp = {
+        "output_column_name": "first_name",
+        "comparison_levels": [
+            {"sql_condition": '"first_name_l" IS NULL OR "first_name_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"first_name_l" = "first_name_r"', "m_probability": 0.9, "u_probability": 0.1, "tf_adjustment_column": "first_name", "tf_adjustment_weight": 1.0},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, settings_json={"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "comparisons": [fn_comp]}, applied=True))
+        s.commit()
+
+    # Simulate a table created AFTER chart starts by a concurrent worker thread before chart cleanup runs
+    from fused_engine.splink_layer import training as splink_tr
+
+    orig_gen = splink_tr.generate_unlinkables_chart
+
+    def _gen_with_concurrent_tbl(linker: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        con.execute("CREATE TABLE IF NOT EXISTS __splink__spawned_mid_chart (y INT); INSERT INTO __splink__spawned_mid_chart VALUES (7)")
+        return orig_gen(linker, *args, **kwargs)
+
+    with patch("fused_engine.api.routers.charts.generate_unlinkables_chart", side_effect=_gen_with_concurrent_tbl):
+        r_unl = await client.get("/api/v1/charts/unlinkables", params={"model_version": "v1"})
+    assert r_unl.status_code == 200
+    assert table_exists(con, "__splink__concurrent_active_job_table")
+    assert table_exists(con, "__splink__spawned_mid_chart")
+
+
+@pytest.mark.asyncio
+async def test_charts_persisted_session_spec_em_select_params_and_error_guards(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify persisted parameter_estimate_comparisons, EM select/named-bind params, TF fallback/409, and histogram guards."""
+    import json
+
+    invalidate_cache_sync("charts")
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_c (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_c VALUES ('1', 'Ada'), ('2', 'Grace')")
+    temp_project_store.write_config({"link_mode": "dedupe_only", "sources": [{"name": "c", "unique_id_col": "unique_id"}]})
+    tf_comp = {
+        "output_column_name": "fn",
+        "term_frequency_adjustments": True,
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, settings_json={"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "comparisons": ["skip_non_dict", tf_comp]}, applied=True))
+        s.commit()
+
+    # Missing scored_pairs -> 409; empty/null match_weight -> 409
+    assert (await client.get("/api/v1/charts/match_weights_histogram", params={"model_version": "v1"})).status_code == 409
+    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('1', '2', NULL)")
+    invalidate_cache_sync("charts")
+    assert (await client.get("/api/v1/charts/match_weights_histogram", params={"model_version": "v1"})).status_code == 409
+
+    # Persisted parameter_estimate_comparisons + EM history with selection param and pre-named bind
+    mv_dir = temp_project_store.models_dir / "v1"
+    mv_dir.mkdir(parents=True, exist_ok=True)
+    c_sel = {"params": [{"name": "sel_pt", "select": "point"}], "mark": "point", "data": {"values": [{"x": 1}]}}
+    c_named = {"params": [{"name": "it", "select": "point"}, {"name": "k", "bind": {"input": "range", "name": "keep_lbl"}}], "mark": "line", "encoding": {"y": {"value": 2}}, "data": {"values": [{"x": 1}]}}
+    (mv_dir / "session_charts.json").write_text(
+        json.dumps({"parameter_estimate_comparisons_chart": {"mark": "bar", "persisted": True}, "sessions": [{"match_weights_interactive_history_chart": c_sel, "m_u_values_interactive_history_chart": c_named}]}), encoding="utf-8"
+    )
+    invalidate_cache_sync("charts")
+    r_pe = await client.get("/api/v1/charts/parameter_estimate_comparisons", params={"model_version": "v1"})
+    assert r_pe.status_code == 200
+    assert r_pe.json()["spec"]["persisted"] is True
+
+    r_em = await client.get("/api/v1/charts/em_history", params={"model_version": "v1"})
+    assert r_em.status_code == 200
+    assert r_em.json()["spec"]["params"][0]["bind"]["name"] == "keep_lbl"
+
+    # Unconfigured TF column -> 409 TF_COLUMN_NOT_CONFIGURED; configured via term_frequency_adjustments flag -> 200
+    r_bad_tf = await client.get("/api/v1/charts/tf_adjustment", params={"model_version": "v1", "column": "missing_tf"})
+    assert (r_bad_tf.status_code, r_bad_tf.json()["code"]) == (409, "TF_COLUMN_NOT_CONFIGURED")
+    assert (await client.get("/api/v1/charts/tf_adjustment", params={"model_version": "v1", "column": "fn"})).status_code == 422

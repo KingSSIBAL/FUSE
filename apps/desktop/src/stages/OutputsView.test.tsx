@@ -124,7 +124,7 @@ describe('OutputsView ExportPanel Excel and Tauri save()', () => {
     server.use(
       http.get('*/api/v1/outputs/model-package', () => HttpResponse.json({ seed: 77, splink_version: '5.0.0', duckdb_version: '1.5.6' })),
       http.get('*/api/v1/outputs/bridges', () => HttpResponse.json([])),
-      http.get('*/api/v1/dashboard/cluster-metrics', () => HttpResponse.json({ total_clusters: 2, singletons: 0 })),
+      http.get('*/api/v1/dashboard/cluster-metrics', () => HttpResponse.json({ total_clusters: 2, singletons: 0, multi_record_clusters: 2 })),
       http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ total_records: 6 })),
       http.get('*/api/v1/predict/status', () => HttpResponse.json({ clusters_model_version: 'v1' })),
       http.get('*/api/v1/outputs/clusters', () => HttpResponse.json([])),
@@ -146,23 +146,21 @@ describe('OutputsView ExportPanel double-submit and size defaults', () => {
     let resolveJobA!: (r: Response) => void;
     let exportPosts = 0;
     const switchProject = (id: string) => {
-      act(() => {
-        useUIStore.getState().setSelectedProject(id, {
-          id,
-          name: id,
-          path: `C:/${id}`,
-          linkMode: 'dedupe_only',
-          activeModelVersion: 2,
-          isModelApplied: true,
-          hasSources: true,
-          isProfiled: true,
-          isNormalized: true,
-          hasModel: true,
-          hasPredictions: true,
-          hasClusters: true,
-          labelCount: 10,
-          totalRows: 500,
-        });
+      useUIStore.getState().setSelectedProject(id, {
+        id,
+        name: id,
+        path: `C:/${id}`,
+        linkMode: 'dedupe_only',
+        activeModelVersion: 2,
+        isModelApplied: true,
+        hasSources: true,
+        isProfiled: true,
+        isNormalized: true,
+        hasModel: true,
+        hasPredictions: true,
+        hasClusters: true,
+        labelCount: 10,
+        totalRows: 500,
       });
     };
 
@@ -198,8 +196,11 @@ describe('OutputsView ExportPanel double-submit and size defaults', () => {
     await waitFor(() => expect(resolveJobA).toBeTypeOf('function'));
     expect(exportPosts).toBe(1);
 
-    switchProject('proj_b');
-    switchProject('proj_xlsx');
+    act(() => {
+      switchProject('proj_b');
+      switchProject('proj_xlsx');
+    });
+    expect(exportBtn.textContent).toContain('Export as PARQUET');
     await act(async () => {
       resolveJobA(HttpResponse.json({ status: 'done' }));
     });
@@ -549,7 +550,7 @@ describe('OutputsView Clusters & Graph and ClusterExplorer', () => {
     useUIStore.getState().setActiveStage('outputs', 'clusters');
     server.use(
       http.get('*/api/v1/predict/status', () => HttpResponse.json({ clusters_model_version: 'v1' })),
-      http.get('*/api/v1/dashboard/cluster-metrics', () => HttpResponse.json({ total_clusters: 2, singletons: 0 })),
+      http.get('*/api/v1/dashboard/cluster-metrics', () => HttpResponse.json({ total_clusters: 2, singletons: 0, multi_record_clusters: 2 })),
       http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ total_records: 6 })),
       http.get('*/api/v1/outputs/clusters', () =>
         HttpResponse.json([
@@ -632,7 +633,6 @@ describe('OutputsView custom source configuration and tab persistence', () => {
     expect(srcInput.value).toBe('incoming_delta');
     expect(runBtn.hasAttribute('disabled')).toBe(true);
 
-    // Selecting an ingested source enables Run even with empty file_path
     fireEvent.change(srcInput, { target: { value: 'ingested_delta' } });
     expect(runBtn.hasAttribute('disabled')).toBe(false);
     fireEvent.change(modelSelect, { target: { value: 'v1' } });
@@ -641,7 +641,6 @@ describe('OutputsView custom source configuration and tab persistence', () => {
     await waitFor(() => expect(postedBodies).toHaveLength(1));
     expect(postedBodies[0]).toEqual({ file_path: '', source_name: 'ingested_delta', model_version: 'v1' });
 
-    // Project switch resets sourceName and modelVersion
     act(() => {
       setIncProject('proj_cfg_2');
     });
@@ -655,7 +654,6 @@ describe('OutputsView custom source configuration and tab persistence', () => {
     await waitFor(() => expect(postedBodies).toHaveLength(2));
     expect(postedBodies[1]).toEqual({ file_path: 'C:/delta/batch.parquet', source_name: 'custom_batch', model_version: 'v2' });
 
-    // Switching back to cached proj_cfg_1 preserves activeModelVer ('v2')
     act(() => {
       setIncProject('proj_cfg_1');
     });
@@ -670,7 +668,7 @@ describe('OutputsView custom source configuration and tab persistence', () => {
 
     server.use(
       http.get('*/api/v1/predict/status', () => HttpResponse.json({ clusters_model_version: 'v1', clusters_count: 271 })),
-      http.get('*/api/v1/dashboard/cluster-metrics', () => HttpResponse.json({ total_clusters: 271, singletons: 70 })),
+      http.get('*/api/v1/dashboard/cluster-metrics', () => HttpResponse.json({ total_clusters: 271, singletons: 70, multi_record_clusters: 201 })),
       http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ total_records: 1006 })),
       http.get('*/api/v1/outputs/clusters', () => HttpResponse.json([])),
       http.get('*/api/v1/outputs/model-package', () => HttpResponse.json({ seed: 42 })),
@@ -691,19 +689,16 @@ describe('OutputsView custom source configuration and tab persistence', () => {
     const { queryClient } = renderWithProviders(<OutputsView />);
     const invSpy = vi.spyOn(queryClient, 'invalidateQueries');
 
-    // Invalid source_name disables Run Incremental Match
     const srcInput = await screen.findByRole('textbox', { name: 'Delta source name' });
     fireEvent.change(screen.getByLabelText('Delta file path'), { target: { value: 'C:/tmp/delta_b1.csv' } });
     fireEvent.change(srcInput, { target: { value: 'bad-source!' } });
     expect((screen.getByRole('button', { name: /Run Incremental Match/i }) as HTMLButtonElement).disabled).toBe(true);
 
-    // Valid source_name runs incremental match and populates 6 / 3 / 2 / 1
     fireEvent.change(srcInput, { target: { value: 'incoming_delta' } });
     fireEvent.click(screen.getByRole('button', { name: /Run Incremental Match/i }));
     const bridgeHeader = await screen.findByText('Ambiguous Bridge Records (1 pending)');
     expect(bridgeHeader).toBeInstanceOf(HTMLElement);
 
-    // Switch away to Clusters & Graph and back -> KPIs (6 / 3 / 2 / 1) must NOT reset to 1 / 0 / 0 / 1
     fireEvent.click(screen.getByRole('tab', { name: /Clusters & Graph/i }));
     await screen.findByTestId('cluster-weight-summary-cards');
     fireEvent.click(screen.getByRole('tab', { name: /Incremental Matching/i }));
@@ -713,7 +708,6 @@ describe('OutputsView custom source configuration and tab persistence', () => {
     expect(screen.getByText('Directly Attached').closest('.mantine-Paper-root')?.textContent).toContain('3');
     expect(screen.getByText('New Singletons').closest('.mantine-Paper-root')?.textContent).toContain('2');
 
-    // Resolve via Merge Clusters A & B -> invalidates predict.all & tables.all, and resolved card survives tab remount
     invSpy.mockClear();
     fireEvent.click(screen.getByRole('button', { name: 'Merge Clusters A & B' }));
     await waitFor(() => expect(screen.getByText('Directly Attached').closest('.mantine-Paper-root')?.textContent).toContain('4'));
@@ -728,7 +722,6 @@ describe('OutputsView custom source configuration and tab persistence', () => {
     expect(screen.getByText('merge')).toBeInstanceOf(HTMLElement);
     expect(screen.getByText('Directly Attached').closest('.mantine-Paper-root')?.textContent).toContain('4');
   });
-
 });
 
 describe('OutputsView model package download', () => {
@@ -785,4 +778,169 @@ describe('OutputsView model package download', () => {
       URL.revokeObjectURL = origRevoke;
     }
   });
+});
+
+describe('OutputsView PA1-A9-04 incremental merge refresh & partial Focus hydration', () => {
+  beforeEach(() => {
+    resetOutputsTestState();
+  });
+
+  it('reloads sibling bridge candidate clusters after merge while keeping merged bridge resolved and KPIs intact', async () => {
+    setIncProject('proj_merge_refresh');
+    let merged = false;
+    server.use(
+      http.get('*/api/v1/outputs/bridges', () =>
+        HttpResponse.json(
+          merged
+            ? [{ id: 'br_sib', record_id: 'rec_sib', source_dataset: 'delta_s', candidate_cluster_ids: ['C_MERGED'] }]
+            : [
+                { id: 'br_1', record_id: 'rec_1', source_dataset: 'delta_s', candidate_cluster_ids: ['C_A', 'C_B'] },
+                { id: 'br_sib', record_id: 'rec_sib', source_dataset: 'delta_s', candidate_cluster_ids: ['C_A', 'C_B'] },
+              ],
+        ),
+      ),
+      http.post('*/api/v1/outputs/bridges/br_1/resolve', () => {
+        merged = true;
+        return HttpResponse.json({ bridge_id: 'br_1', status: 'resolved' });
+      }),
+    );
+
+    renderWithProviders(<IncrementalMatchingView />);
+    await screen.findByText('Ambiguous Bridge Records (2 pending)');
+
+    const mergeBtns = screen.getAllByRole('button', { name: 'Merge Clusters A & B' });
+    fireEvent.click(mergeBtns[0]!);
+
+    await waitFor(() => expect(screen.getByText('Cluster C_MERGED')).toBeInstanceOf(HTMLElement));
+    expect(screen.getByText('Ambiguous Bridge Records (1 pending)')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('merge')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('Directly Attached').closest('.mantine-Paper-root')?.textContent).toContain('1');
+  });
+
+  it('retains fulfilled cluster member pairs and adds synthetic fallback pair + warning on partial Focus Mode hydration failure', async () => {
+    setIncProject('proj_partial_focus');
+    const { useReviewStore } = await import('@/state/useReviewStore');
+    const { showToast } = await import('@/lib/toast');
+    useReviewStore.getState().resetReviewStore();
+    const warnSpy = vi.spyOn(showToast, 'warning');
+
+    server.use(
+      http.get('*/api/v1/outputs/bridges', () =>
+        HttpResponse.json([
+          {
+            id: 'br_part',
+            record_id: 'rec_in_1',
+            source_dataset: 'delta_crm',
+            candidate_cluster_ids: ['C_OK', 'C_ERR'],
+            match_weights: { C_OK: 8.5, C_ERR: 5.2 },
+          },
+        ]),
+      ),
+      http.get('*/api/v1/outputs/clusters/C_OK', () =>
+        HttpResponse.json({
+          records: [{ unique_id: 'crm:mem_10', source_dataset: 'crm' }],
+          edges: [],
+        }),
+      ),
+      http.get('*/api/v1/outputs/clusters/C_ERR', () =>
+        HttpResponse.json({ detail: 'DuckDB read error' }, { status: 500 }),
+      ),
+    );
+
+    try {
+      renderWithProviders(<IncrementalMatchingView />);
+      const inspectBtn = await screen.findByTestId('inspect-bridge-focus-btn');
+      fireEvent.click(inspectBtn);
+
+      await waitFor(() => expect(useUIStore.getState().activeStage).toBe('review'));
+      expect(useUIStore.getState().isFocusMode).toBe(true);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Loaded partial cluster details (1/2 clusters)'));
+
+      const pairs = useReviewStore.getState().candidatePairs;
+      expect(pairs).toEqual([
+        { uid_l: 'rec_in_1', src_l: 'delta_crm', uid_r: 'mem_10', src_r: 'crm', matchWeight: 8.5 },
+        { uid_l: 'rec_in_1', src_l: 'delta_crm', uid_r: 'C_ERR', src_r: 'delta_crm', isClusterSynthetic: true, matchWeight: 5.2 },
+      ]);
+    } finally {
+      warnSpy.mockRestore();
+      useReviewStore.getState().resetReviewStore();
+    }
+  });
+});
+
+describe('OutputsView pagination and >20 multi-record cluster weight KPIs', () => {
+  beforeEach(() => {
+    resetOutputsTestState();
+  });
+
+  it('paginates >25 bridge cards, fetches limit=multi_record_clusters up to 5000 for KPIs & 50-row table, and shows — above 5000', async () => {
+    setIncProject('proj_paged_bridges');
+    const thirtyBridges = Array.from({ length: 30 }, (_, idx) => ({
+      id: `br_pg_${String(idx + 1)}`,
+      record_id: `rec_pg_${String(idx + 1)}`,
+      source_dataset: 'delta_pg',
+      candidate_cluster_ids: ['C_1', 'C_2'],
+    }));
+    server.use(http.get('*/api/v1/outputs/bridges', () => HttpResponse.json(thirtyBridges)));
+
+    const { unmount } = renderWithProviders(<IncrementalMatchingView />);
+    await screen.findByText('Showing 1–25 of 30');
+    expect(screen.queryByText('rec_pg_26')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '2' }));
+    await screen.findByText('Showing 26–30 of 30');
+    expect(screen.getByText('rec_pg_26')).toBeInstanceOf(HTMLElement);
+    unmount();
+
+    setIncProject('proj_55_multi');
+    useUIStore.getState().setActiveStage('outputs', 'clusters');
+    const seenLimits: number[] = [];
+    const fiftyFiveMulti = Array.from({ length: 55 }, (_, idx) => ({
+      cluster_id: `CL_M_${String(idx + 1)}`,
+      size: 3,
+      density: 1.0,
+      is_oversized_hairball: false,
+      min_weight: idx === 54 ? 1.2 : 3.0,
+      max_weight: idx === 54 ? 9.8 : 5.0,
+      mean_weight: 4.0,
+    }));
+    server.use(
+      http.get('*/api/v1/predict/status', () => HttpResponse.json({ clusters_model_version: 'v1' })),
+      http.get('*/api/v1/dashboard/cluster-metrics', () =>
+        HttpResponse.json({ total_clusters: 125, singletons: 70, multi_record_clusters: 55 }),
+      ),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ total_records: 235 })),
+      http.get('*/api/v1/outputs/clusters', ({ request }) => {
+        const lim = Number(new URL(request.url).searchParams.get('limit') ?? 20);
+        seenLimits.push(lim);
+        return HttpResponse.json(fiftyFiveMulti.slice(0, lim));
+      }),
+    );
+
+    const { unmount: unmount2 } = renderWithProviders(<OutputsView />);
+    const cards = await screen.findByTestId('cluster-weight-summary-cards');
+    await waitFor(() => expect(cards.textContent).toContain('9.8'));
+    expect(seenLimits).toContain(55);
+    expect(cards.textContent).toContain('1.2');
+    expect(cards.textContent).toContain('4.0');
+    const tbl = screen.getByTestId('cluster-weight-summary-table');
+    expect(tbl.querySelectorAll('tbody tr')).toHaveLength(50);
+    expect(tbl.textContent).toContain('CL_M_50');
+    unmount2();
+
+    setIncProject('proj_over_5k');
+    useUIStore.getState().setActiveStage('outputs', 'clusters');
+    seenLimits.length = 0;
+    server.use(
+      http.get('*/api/v1/dashboard/cluster-metrics', () =>
+        HttpResponse.json({ total_clusters: 6000, singletons: 999, multi_record_clusters: 5001 }),
+      ),
+    );
+    const { unmount: unmount3 } = renderWithProviders(<OutputsView />);
+    const hugeCards = await screen.findByTestId('cluster-weight-summary-cards');
+    await waitFor(() => expect(seenLimits).toContain(5000));
+    expect(hugeCards.textContent).toContain('—');
+    expect(hugeCards.textContent).not.toContain('1.2');
+    unmount3();
+  }, 20_000);
 });

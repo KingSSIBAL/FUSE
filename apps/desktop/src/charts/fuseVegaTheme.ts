@@ -1,5 +1,4 @@
 export const OKABE_ITO_PALETTE = ['#0072B2', '#E69F00', '#009E73', '#CC79A7', '#56B4E9', '#D55E00', '#F0E442', '#000000'] as const;
-export const OKABE_ITO_MATCH_TOKENS = { nonMatch: '#C2410C', unsure: '#94A3B8', match: '#0072B2' } as const;
 export const DIVERGING_MATCH_WEIGHT_PALETTE = ['#C2410C', '#94A3B8', '#0072B2'] as const;
 export const DARK_DIVERGING_MATCH_WEIGHT_PALETTE = ['#FB923C', '#64748B', '#60A5FA'] as const;
 

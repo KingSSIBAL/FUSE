@@ -437,7 +437,7 @@ async def test_default_source_lookup_mapping_cleanup_and_reverse_collision(clien
         refresh_mapped_source_views(temp_project_store, [{"name": "only_row"}])
         mock_only_row.assert_not_called()
 
-    with patch("fused_engine.api.routers.ingest.invalidate_tf_cache") as mock_tf:
+    with patch("fused_engine.sqlutil.invalidate_tf_cache") as mock_tf:
         r_tf = await client.put("/api/v1/sources/mapping", json={"source_name": "main_ds", "mapping": {"z": "_id", "a": "z_new"}})
         assert r_tf.status_code == 200
         assert mock_tf.call_args.args[1] == temp_project_store.cache_dir
@@ -591,3 +591,153 @@ async def test_resolve_cols_fallback_same_uid_noop_and_truth_column_edge_cases(c
             sess.delete(meta_del)
             sess.commit()
     assert (await client.put("/api/v1/sources/truth-column", json={"source_name": "pq_only", "truth_col": "pq_truth"})).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_ingest_utf32_bom_preview_past_10k_and_trimmed_path(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify T3-02 (resolved file_path), T3-05 (UTF-32LE/BE BOM), and PA2-A3-01 (offset > 10000)."""
+    from typing import Any
+
+    from fused_engine.ingest import IngestPipeline, get_source_preview, sniff_csv_charset
+
+    u32_le = tmp_path / "u32_le.csv"
+    u32_be = tmp_path / "u32_be.csv"
+    csv_body = "id,name\n1,Ada\n2,Grace\n"
+    u32_le.write_bytes(b"\xff\xfe\x00\x00" + csv_body.encode("utf-32-le"))
+    u32_be.write_bytes(b"\x00\x00\xfe\xff" + csv_body.encode("utf-32-be"))
+    assert sniff_csv_charset(u32_le) == "utf-32le"
+    assert sniff_csv_charset(u32_be) == "utf-32be"
+
+    res_u32 = IngestPipeline(temp_project_store).ingest_source("u32_src", f"  {u32_le}  ", unique_id_col="id")
+    assert res_u32.row_count == 2
+    assert temp_project_store.get_duckdb_connection().execute('SELECT id, name FROM "src_u32_src" ORDER BY id').fetchall() == [(1, "Ada"), (2, "Grace")]
+
+    captured_params: list[dict[str, Any]] = []
+
+    def _fake_submit(**kw: Any) -> str:
+        captured_params.append(kw["params"])
+        return "j_mock_ing"
+
+    monkeypatch.setattr("fused_engine.api.routers.ingest.job_manager.submit_job", _fake_submit)
+    r_sub = await client.post("/api/v1/sources", json={"name": "ws_src", "file_path": f"   {u32_le}   ", "unique_id_col": "id"})
+    assert r_sub.status_code == 202
+    assert captured_params[0]["file_path"] == str(u32_le.resolve())
+    monkeypatch.undo()
+
+    big_pq = temp_project_store.sources_dir / "big_src.parquet"
+    big_pq.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"id": list(range(10_010))}), big_pq)
+    IngestPipeline(temp_project_store).ingest_source("big_src", big_pq, unique_id_col="id")
+    prev = get_source_preview(temp_project_store, source_name="big_src", limit=5, offset=10_005)
+    assert [r["id"] for r in prev.rows] == [10_005, 10_006, 10_007, 10_008, 10_009]
+
+
+@pytest.mark.asyncio
+async def test_ingest_locked_dashboard_stage_and_precatalog_cancel_rollback(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify P2-A3-03 (locked dashboard stage preserved) and P2-A3-02 (pre-catalog cancel rollback)."""
+    import threading
+    from typing import Any
+
+    from fused_engine.ingest import IngestPipeline
+    from fused_engine.jobs.context import JobCancelledException, JobContext
+    from fused_engine.storage.models import Job
+
+    csv_f = tmp_path / "in_lock.csv"
+    csv_f.write_text("id,name\n1,Ada\n2,Grace\n", encoding="utf-8")
+    IngestPipeline(temp_project_store).ingest_source("lock_src", csv_f, unique_id_col="id")
+
+    with temp_project_store.get_sqlite_session() as sess:
+        meta = sess.get(Meta, 1)
+        assert meta is not None
+        meta.stage_state_json = {**dict(meta.stage_state_json or {}), "dashboard": {"status": "locked", "stale_reason": None, "stale_since": None}}
+        flag_modified(meta, "stage_state_json")
+        sess.add(meta)
+        sess.commit()
+    assert (await client.put("/api/v1/sources/truth-column", json={"source_name": "lock_src", "truth_col": "name"})).status_code == 200
+    assert temp_project_store.get_stage_state()["dashboard"]["status"] == "locked"
+
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(Job(id="j_canc_pre", kind="import", status="running"))
+        sess.commit()
+    cancel_evt = threading.Event()
+    ctx = JobContext("j_canc_pre", "import", {"name": "canc_src"}, temp_project_store, cancel_evt)
+    orig_step = ctx.record_checkpoint
+
+    def _trip_on_step2(step_name: str, *a: Any, **kw: Any) -> None:
+        orig_step(step_name, *a, **kw)
+        if step_name == "synthesize_view":
+            cancel_evt.set()
+
+    monkeypatch.setattr(ctx, "record_checkpoint", _trip_on_step2)
+    with pytest.raises(JobCancelledException):
+        IngestPipeline(temp_project_store).ingest_source("canc_src", csv_f, unique_id_col="id", job_ctx=ctx)
+    assert not any(s.get("name") == "canc_src" for s in temp_project_store.read_config().get("sources", []))
+    assert not (temp_project_store.sources_dir / "canc_src.parquet").exists()
+
+
+@pytest.mark.asyncio
+async def test_source_preview_post_and_resolve_target_source_fallbacks(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify POST /api/v1/sources/preview and resolve_target_source profile_ fallback."""
+    from fused_engine.ingest import resolve_target_source
+
+    csv_p = tmp_path / "prev_post.csv"
+    csv_p.write_text("id,val\n1,a\n2,b\n", encoding="utf-8")
+    r_prev = await client.post("/api/v1/sources/preview", json={"file_path": str(csv_p), "limit": 10})
+    assert r_prev.status_code == 200
+    assert len(r_prev.json()["rows"]) == 2
+
+    temp_project_store.update_config(lambda c: c.update({"sources": []}))
+    temp_project_store.cache_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"column_name": ["a"]}), temp_project_store.cache_dir / "profile_sole_prof.parquet")
+    assert resolve_target_source(temp_project_store, "default", include_profile_cache=True) == "sole_prof"
+
+
+@pytest.mark.asyncio
+async def test_update_source_mapping_rolls_back_config_on_view_refresh_failure(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PUT /api/v1/sources/mapping runs refresh_mapped_source_views inside store.update_config so SQLite config rolls back on view error."""
+    from fused_engine.ingest import IngestPipeline
+
+    csv_p = tmp_path / "map_atomic.csv"
+    csv_p.write_text("id,raw_name\n1,Ada\n2,Grace\n", encoding="utf-8")
+    IngestPipeline(temp_project_store).ingest_source("map_atomic", csv_p, unique_id_col="id")
+
+    def _boom_refresh(*_a: object, **_kw: object) -> None:
+        raise RuntimeError("duckdb view refresh failed")
+
+    monkeypatch.setattr("fused_engine.api.routers.ingest.refresh_mapped_source_views", _boom_refresh)
+    r_err = await client.put("/api/v1/sources/mapping", json={"source_name": "map_atomic", "mapping": {"raw_name": "full_name"}})
+    assert r_err.status_code == 500
+    src_entry = next(s for s in temp_project_store.read_config()["sources"] if s["name"] == "map_atomic")
+    assert src_entry.get("mapping") is None
+
+
+@pytest.mark.asyncio
+async def test_h05_unique_id_and_mapping_reject_duplicate_or_null_ids(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify H-05: PUT /sources/unique-id and PUT /sources/mapping reject duplicate or NULL unique_id columns with 422 DUPLICATE_UNIQUE_ID."""
+    eff_dir = temp_project_store.sources_dir
+    eff_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"good_id": ["u1", "u2"], "dup_id": ["x", "x"], "null_id": ["u1", None]}), eff_dir / "h05_ds.parquet")
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE VIEW src_view_dup AS SELECT 1 AS __row, 'v1' AS ok_uid, 'same' AS bad_uid UNION ALL SELECT 2, 'v2', 'same'")
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "h05_ds", "unique_id_col": "good_id", "columns": ["good_id", "dup_id", "null_id"]}, {"name": "view_dup", "unique_id_col": "ok_uid", "columns": ["ok_uid", "bad_uid"]}]}
+    )
+
+    for bad_col in ("dup_id", "null_id"):
+        r_bad = await client.put("/api/v1/sources/unique-id", json={"source_name": "h05_ds", "unique_id_col": bad_col})
+        assert r_bad.status_code == 422
+        assert r_bad.json()["code"] == "DUPLICATE_UNIQUE_ID"
+
+    r_view_bad = await client.put("/api/v1/sources/unique-id", json={"source_name": "view_dup", "unique_id_col": "bad_uid"})
+    assert r_view_bad.status_code == 422
+    assert r_view_bad.json()["code"] == "DUPLICATE_UNIQUE_ID"
+
+    assert (await client.put("/api/v1/sources/unique-id", json={"source_name": "h05_ds", "unique_id_col": "__row"})).status_code == 200
+    assert (await client.put("/api/v1/sources/unique-id", json={"source_name": "h05_ds", "unique_id_col": "good_id"})).status_code == 200
+
+    # If legacy config had unique_id_col='dup_id', PUT /sources/mapping validates the mapped unique_id_col and rolls back with 422.
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "h05_ds", "unique_id_col": "dup_id", "columns": ["good_id", "dup_id", "null_id"]}]})
+    r_map_dup = await client.put("/api/v1/sources/mapping", json={"source_name": "h05_ds", "mapping": {"dup_id": "canon_uid"}})
+    assert r_map_dup.status_code == 422
+    assert r_map_dup.json()["code"] == "DUPLICATE_UNIQUE_ID"
+    assert temp_project_store.read_config()["sources"][0].get("mapping") is None

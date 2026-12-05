@@ -5,17 +5,22 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
 
+mod common;
+
+use common::{
+    read_zip_entries_with_py, require_python_interpreter, unique_temp_dir, EnvVarGuard, TestResult,
+    ENV_LOCK,
+};
 use fuse_desktop_lib::supervisor::{
     check_health, resolve_python_path, resolve_resources_dir, AppState, EngineEndpoint, Supervisor,
     SupervisorError,
 };
 use fuse_desktop_lib::{
     build_diagnostics_bundle_with_timeout, configure_webview2_env, focus_main_window,
-    handle_close_requested, initialize_shell_runtime, register_ipc_handlers,
-    shutdown_shell_runtime, spawn_health_watchdog, CloseGuardState, WatchdogStopGuard,
+    handle_close_requested, initialize_shell_runtime, shutdown_shell_runtime,
+    spawn_health_watchdog, specta_builder, CloseGuardState, WatchdogStopGuard,
 };
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -23,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
 use tauri::test::{
     get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
@@ -31,70 +36,11 @@ use tauri::test::{
 use tauri::webview::InvokeRequest;
 use tauri::{App, Listener, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvVarGuard {
-    key: &'static str,
-    prev: Option<OsString>,
-}
-
-impl EnvVarGuard {
-    fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
-        let prev = std::env::var_os(key);
-        std::env::set_var(key, val);
-        Self { key, prev }
-    }
-
-    fn remove(key: &'static str) -> Self {
-        let prev = std::env::var_os(key);
-        std::env::remove_var(key);
-        Self { key, prev }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match self.prev.take() {
-            Some(v) => std::env::set_var(self.key, v),
-            None => std::env::remove_var(self.key),
-        }
-    }
-}
-
-fn unique_temp_dir(label: &str) -> Result<PathBuf, std::io::Error> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "fuse_ipc_test_{label}_{}_{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
-fn require_python_interpreter() -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
-    let python = resolve_python_path();
-    let ok = Command::new(&python)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if ok {
-        return Ok(Some(python));
-    }
-    if std::env::var("CI").as_deref() == Ok("true") {
-        return Err("Python interpreter missing in CI".into());
-    }
-    Ok(None)
-}
-
 fn build_mock_app(
 ) -> Result<(App<MockRuntime>, WebviewWindow<MockRuntime>), Box<dyn std::error::Error>> {
-    let app = register_ipc_handlers(mock_builder().manage(AppState::default()))
+    let app = mock_builder()
+        .manage(AppState::default())
+        .invoke_handler(specta_builder::<MockRuntime>().invoke_handler())
         .build(mock_context(noop_assets()))?;
     let webview = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default()).build()?;
     Ok((app, webview))
@@ -207,6 +153,11 @@ fn write_mock_sidecar_wrapper(
         )
     };
     fs::write(&wrapper_path, wrapper)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wrapper_path, fs::Permissions::from_mode(0o755))?;
+    }
     Ok(wrapper_path)
 }
 
@@ -223,6 +174,11 @@ fn write_platform_script(
     });
     let body = if cfg!(windows) { win_body } else { unix_body };
     fs::write(&path, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    }
     Ok(path)
 }
 
@@ -318,6 +274,112 @@ fn test_ipc_restart_engine_rotates_token_pid_and_emits_event() -> TestResult {
 }
 
 #[test]
+fn test_ipc_watchdog_rearms_after_circuit_breaker_and_respects_shutdown_barrier() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(real_py) = require_python_interpreter()? else {
+        return Ok(());
+    };
+
+    let dir = unique_temp_dir("watchdog_rearm_shutdown")?;
+    let logs_dir = dir.join("logs");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&logs_dir)?;
+    fs::create_dir_all(&data_dir)?;
+
+    let healthy_wrapper = write_mock_sidecar_wrapper(&dir, &real_py, "rearm_healthy")?;
+    let failing_wrapper = write_platform_script(
+        &dir,
+        "rearm_fail",
+        "@echo boot_fail 1>&2\r\n@exit /b 4\r\n",
+        "#!/bin/sh\necho boot_fail >&2\nexit 4\n",
+    )?;
+
+    let res = (|| -> TestResult {
+        let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
+        let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
+        let _py_g = EnvVarGuard::set("FUSED_PYTHON_PATH", &healthy_wrapper);
+
+        let (app, webview) = build_mock_app()?;
+        let (restarted_tx, restarted_rx) = std::sync::mpsc::channel::<EngineEndpoint>();
+        let (tripped_tx, tripped_rx) = std::sync::mpsc::channel::<usize>();
+        let l_restart = app.listen("engine-restarted", move |ev| {
+            if let Ok(ep) = serde_json::from_str::<EngineEndpoint>(ev.payload()) {
+                let _ = restarted_tx.send(ep);
+            }
+        });
+        let l_tripped = app.listen("engine-watchdog-tripped", move |ev| {
+            if let Ok(attempts) = serde_json::from_str::<usize>(ev.payload()) {
+                let _ = tripped_tx.send(attempts);
+            }
+        });
+
+        let (watchdog_tx, watchdog_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let stop_guard = WatchdogStopGuard(watchdog_tx.clone());
+        let state = app.state::<AppState>();
+        initialize_shell_runtime(
+            app.handle().clone(),
+            &state,
+            Some(watchdog_rx),
+            Duration::from_millis(4),
+        )?;
+
+        // Point sidecar at failing script and dead port so 5 consecutive restarts fail -> trips breaker.
+        {
+            let _fail_py = EnvVarGuard::set("FUSED_PYTHON_PATH", &failing_wrapper);
+            if let Ok(mut sup_guard) = state.supervisor.lock() {
+                let _ = sup_guard.take();
+            }
+            if let Ok(mut ep_guard) = state.endpoint.write() {
+                *ep_guard = None;
+            }
+            let attempts = tripped_rx.recv_timeout(Duration::from_secs(5))?;
+            assert_eq!(attempts, 5);
+        }
+
+        // Manual `restart_engine` recovers the sidecar AND re-arms the parked watchdog thread.
+        let ep_manual: EngineEndpoint =
+            invoke_ipc(&webview, "restart_engine", InvokeBody::default())?
+                .map_err(|e| format!("manual restart_engine failed: {e}"))?
+                .deserialize()?;
+        let _ = restarted_rx.recv_timeout(Duration::from_secs(2))?;
+
+        // Drop the manually started sidecar -> re-armed watchdog must auto-restart and emit engine-restarted!
+        if let Ok(mut sup_guard) = state.supervisor.lock() {
+            let _ = sup_guard.take();
+        }
+        if let Ok(mut ep_guard) = state.endpoint.write() {
+            *ep_guard = None;
+        }
+        let ep_rearmed = restarted_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_ne!(ep_rearmed.pid, ep_manual.pid);
+
+        // Shut down runtime -> subsequent `restart_engine` IPC must fail the shutdown barrier without spawning.
+        shutdown_shell_runtime(&watchdog_tx, &state);
+        let post_shutdown = invoke_ipc(&webview, "restart_engine", InvokeBody::default())?;
+        match post_shutdown {
+            Err(serde_json::Value::String(msg)) => {
+                assert!(
+                    msg.to_ascii_lowercase().contains("shutting down"),
+                    "Expected shutting down error, got: {msg}"
+                );
+            }
+            other => return Err(format!("Expected Err after shutdown, got {other:?}").into()),
+        }
+        assert!(state.supervisor.lock().map_err(|_| "poisoned")?.is_none());
+
+        app.unlisten(l_restart);
+        app.unlisten(l_tripped);
+        drop(stop_guard);
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+#[test]
 fn test_ipc_export_diagnostics_bundle_valid_zip_and_invalid_paths() -> TestResult {
     let _env_lock = ENV_LOCK
         .lock()
@@ -344,6 +406,12 @@ fn test_ipc_export_diagnostics_bundle_valid_zip_and_invalid_paths() -> TestResul
             dir.join("not_a_zip.txt").to_string_lossy().into_owned(),
             dir.join("   .zip").to_string_lossy().into_owned(),
             dir.join("CON.zip").to_string_lossy().into_owned(),
+            "../traversal.zip".to_string(),
+            r"..\traversal.zip".to_string(),
+            format!("{}/../traversal.zip", dir.display()),
+            r"\\server\share\unc_bundle.zip".to_string(),
+            "//server/share/unc_bundle.zip".to_string(),
+            r"\\?\UNC\server\share\unc_bundle.zip".to_string(),
         ] {
             let bad_resp = invoke_ipc(
                 &webview,
@@ -714,14 +782,20 @@ fn ensure_test_exe_resources_linked() -> Result<(), Box<dyn std::error::Error>> 
 }
 
 fn guard_real_sidecar_python() -> Option<EnvVarGuard> {
-    let local_venv =
+    let win_venv =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../engine/.venv/Scripts/python.exe");
-    local_venv
-        .is_file()
-        .then(|| EnvVarGuard::remove("FUSED_PYTHON_PATH"))
+    if win_venv.is_file() {
+        return Some(EnvVarGuard::remove("FUSED_PYTHON_PATH"));
+    }
+    let unix_venv =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../engine/.venv/bin/python");
+    if unix_venv.is_file() {
+        return Some(EnvVarGuard::set("FUSED_PYTHON_PATH", unix_venv));
+    }
+    None
 }
 
-fn require_real_sidecar_python() -> Result<PathBuf, Box<dyn std::error::Error>> {
+fn require_real_sidecar_python() -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
     let py = resolve_python_path();
     let probe = Command::new(&py)
         .args(["-c", "import fused_engine, psutil"])
@@ -729,36 +803,27 @@ fn require_real_sidecar_python() -> Result<PathBuf, Box<dyn std::error::Error>> 
         .env("PYTHONNOUSERSITE", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()?;
-    if !probe.status.success() {
-        return Err(format!(
-            "Real sidecar Python ({}) failed `import fused_engine, psutil`: {}",
-            py.display(),
-            String::from_utf8_lossy(&probe.stderr)
-        )
-        .into());
+        .output();
+    match probe {
+        Ok(out) if out.status.success() => Ok(Some(py)),
+        Ok(out) => {
+            if std::env::var("CI").as_deref() == Ok("true") {
+                return Err(format!(
+                    "Real sidecar Python ({}) failed `import fused_engine, psutil`: {}",
+                    py.display(),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+                .into());
+            }
+            Ok(None)
+        }
+        Err(e) => {
+            if std::env::var("CI").as_deref() == Ok("true") {
+                return Err(e.into());
+            }
+            Ok(None)
+        }
     }
-    Ok(py)
-}
-
-fn read_zip_entries_with_py(
-    py: &Path,
-    zip_path: &Path,
-) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
-    let script = "import json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps({n:z.read(n).decode('utf-8','replace') for n in z.namelist()}))";
-    let out = Command::new(py)
-        .args(["-c", script, &zip_path.to_string_lossy()])
-        .env("PYTHONUTF8", "1")
-        .output()?;
-    if !out.status.success() {
-        return Err(format!(
-            "Failed reading zip {}: {}",
-            zip_path.display(),
-            String::from_utf8_lossy(&out.stderr)
-        )
-        .into());
-    }
-    Ok(serde_json::from_slice(&out.stdout)?)
 }
 
 fn is_python_pid_alive(py: &Path, pid: u32) -> Result<bool, Box<dyn std::error::Error>> {
@@ -925,7 +990,6 @@ fn open_preset_and_await_sqlite_jobs(
         let jobs_val: serde_json::Value = serde_json::from_str(&jobs_text)?;
         let rows = jobs_val
             .as_array()
-            .or_else(|| jobs_val.get("items").and_then(serde_json::Value::as_array))
             .or_else(|| jobs_val.get("rows").and_then(serde_json::Value::as_array));
         if let Some(list) = rows.filter(|l| !l.is_empty()) {
             let all_terminal = list.iter().all(|j| {
@@ -962,6 +1026,10 @@ fn open_preset_and_await_sqlite_jobs(
 
 #[test]
 fn test_ipc_real_sidecar_export_diagnostics_bundle_with_open_project_and_jobs() -> TestResult {
+    if !cfg!(windows) {
+        // Bundled `resources/duckdb_extensions/v1.5.6/windows_amd64/*.duckdb_extension` binaries are Win64 PE DLLs.
+        return Ok(());
+    }
     let _env_lock = ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -977,7 +1045,9 @@ fn test_ipc_real_sidecar_export_diagnostics_bundle_with_open_project_and_jobs() 
         let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
         let _res_g = EnvVarGuard::set("FUSE_RESOURCES_DIR", repo_resources_dir());
         ensure_test_exe_resources_linked()?;
-        let real_py = require_real_sidecar_python()?;
+        let Some(real_py) = require_real_sidecar_python()? else {
+            return Ok(());
+        };
 
         let (app, webview) = build_mock_app()?;
         let ep: EngineEndpoint = invoke_ipc(&webview, "restart_engine", InvokeBody::default())?
@@ -1092,7 +1162,9 @@ fn test_ipc_real_sidecar_mid_session_kill_restart_and_watchdog_recovery() -> Tes
         let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
         let _res_g = EnvVarGuard::set("FUSE_RESOURCES_DIR", repo_resources_dir());
         ensure_test_exe_resources_linked()?;
-        let real_py = require_real_sidecar_python()?;
+        let Some(real_py) = require_real_sidecar_python()? else {
+            return Ok(());
+        };
 
         let (app, webview) = build_mock_app()?;
         let (restarted_tx, restarted_rx) = std::sync::mpsc::channel::<EngineEndpoint>();
@@ -1300,9 +1372,9 @@ fn spawn_close_guard_mock_server(
             } else if req.starts_with("GET /api/v1/jobs?status=running")
                 && srv_active.load(Ordering::Acquire)
             {
-                r#"{"items":[{"id":"j_close","kind":"score_full","status":"running"}],"total":1,"offset":0,"limit":50}"#
+                r#"{"rows":[{"id":"j_close","kind":"score_full","status":"running"}],"total":1,"offset":0,"limit":50}"#
             } else {
-                r#"{"items":[],"total":0,"offset":0,"limit":50}"#
+                r#"{"rows":[],"total":0,"offset":0,"limit":50}"#
             };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1326,7 +1398,9 @@ fn test_ipc_handle_close_requested_guards_active_jobs_and_allows_retry() -> Test
 
     let guard_hook = Arc::clone(&close_guard);
     let allow_hook = Arc::clone(&allow_close);
-    let app = register_ipc_handlers(mock_builder().manage(AppState::default()))
+    let app = mock_builder()
+        .manage(AppState::default())
+        .invoke_handler(specta_builder::<MockRuntime>().invoke_handler())
         .build(mock_context(noop_assets()))?;
     let webview = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default()).build()?;
     {

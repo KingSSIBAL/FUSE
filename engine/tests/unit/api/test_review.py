@@ -20,6 +20,8 @@ from fused_engine.sqlutil import normalize_link_mode
 from fused_engine.storage.models import BridgeResolution, Job, Label, LabelSet, ModelVersion, ReviewRound
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from httpx import AsyncClient
 
     from fused_engine.storage.store import ProjectStore
@@ -789,3 +791,245 @@ async def test_holdout_sample_retries_on_transient_sqlite_lock(client: AsyncClie
         r = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 10, "seed": 42})
     assert r.status_code == 200
     assert calls >= 2
+
+
+@pytest.mark.asyncio
+async def test_ticket_store_project_binding_stage_invalidation_and_worksheet_null_byte_guard(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify T6-04, P7-A6-01, PA4-A6-02, and PA2-A1-01 across split review router modules."""
+    from fused_engine.storage.models import Meta
+    from fused_engine.storage.store import ProjectStore as RuntimeProjectStore
+
+    # 1) T6-04: ticket issued for Project A cannot be consumed against Project B and is cleared on project switch
+    tk_a = (await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2"})).json()
+    with RuntimeProjectStore(tmp_path / "other_project_b") as store_b:
+        store_b.initialize_layout("ProjectB")
+        with pytest.raises(HTTPException) as exc_b:
+            get_tool_page(tk_a["ticket_id"], store=store_b)
+        assert exc_b.value.status_code == 401
+
+        set_active_store(temp_project_store)
+        tk_a2 = issue_tool_ticket(record_id="3:4")
+        set_active_store(store_b)
+        tk_b = issue_tool_ticket(record_id="5:6")
+        set_active_store(temp_project_store)
+        with pytest.raises(HTTPException) as exc_purged:
+            get_tool_page(tk_a2.ticket_id, store=temp_project_store)
+        assert exc_purged.value.status_code == 401
+        ticket_store.clear()
+        with pytest.raises(HTTPException):
+            get_tool_page(tk_b.ticket_id, store=store_b)
+
+    # 2) P7-A6-01: _invalidate_label_stages keeps locked/ready dashboard untouched and marks done stages stale
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_stg", name="StageSet", kind="human"))
+        meta = s.get(Meta, 1)
+        assert meta is not None
+        meta.stage_state_json = {"training": {"status": "done"}, "dashboard": {"status": "locked"}, "export": {"status": "ready"}}
+        s.add(meta)
+        s.commit()
+
+    r_lbl = await client.post("/api/v1/review/labels", json={"label_set_id": "ls_stg", "uid_l": "1", "src_l": "a", "uid_r": "2", "src_r": "a", "clerical_match_score": 1.0})
+    assert r_lbl.status_code == 200
+    with temp_project_store.get_sqlite_session() as s:
+        meta_after = s.get(Meta, 1)
+        assert meta_after is not None
+        st_json = meta_after.stage_state_json or {}
+        assert st_json["training"]["status"] == "stale"
+        assert st_json["dashboard"]["status"] == "locked"
+        assert st_json["export"]["status"] == "ready"
+
+    # 3) PA2-A1-01 + PA4-A6-02: worksheet export rejects null bytes via shared deps validator & .parquet dirs in review/ are ignored
+    (temp_project_store.project_dir / "review" / "round_fake_candidates.parquet").mkdir(parents=True, exist_ok=True)
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True))
+        s.add(ReviewRound(id="rr_ws_null", label_set_id="ls_stg", model_in_version="v0001", status="in_progress", record_ids_json=["1:2"]))
+        s.commit()
+    r_null = await client.post("/api/v1/review/rounds/rr_ws_null/export-worksheet", json={"destination_path": "bad\x00name.csv", "format": "csv"})
+    assert (r_null.status_code, r_null.json()["code"]) == (422, "INVALID_WORKSHEET_EXPORT")
+
+
+@pytest.mark.asyncio
+async def test_review_labels_and_tickets_guards_capacity_and_bridge_synthesis(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Cover label submit/import error branches, TicketStore eviction/store_identity, and bridge cluster synthesis."""
+    from fused_engine.api.routers.review import TicketStore, store_identity
+    from fused_engine.storage.models import BridgeResolution, Job
+
+    assert store_identity(None) is None
+    ts_cap = TicketStore(max_capacity=2)
+    t1, _ = ts_cap.issue_ticket_with_nonce("1:2")
+    ts_cap.issue_ticket_with_nonce("2:3")
+    t3, _ = ts_cap.issue_ticket_with_nonce("3:4")
+    assert ts_cap.validate_and_consume(t1) is None
+    assert ts_cap.validate_and_consume(t3) is not None
+
+    # submit_label guards: self-pair 400, missing label_set 404, missing round 404
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_cov", name="CovSet", kind="human"))
+        s.commit()
+    assert (await client.post("/api/v1/review/labels", json={"label_set_id": "ls_cov", "uid_l": "1", "src_l": "a", "uid_r": "1", "src_r": "src_a", "clerical_match_score": 1.0})).status_code == 400
+    assert (await client.post("/api/v1/review/labels", json={"label_set_id": "no_such_ls", "uid_l": "1", "src_l": "a", "uid_r": "2", "src_r": "a", "clerical_match_score": 1.0})).status_code == 404
+    assert (await client.post("/api/v1/review/labels", json={"label_set_id": "ls_cov", "round_id": "no_such_rr", "uid_l": "1", "src_l": "a", "uid_r": "2", "src_r": "a", "clerical_match_score": 1.0})).status_code == 404
+
+    # import_labels guards: empty json 422, missing round 404, conflicting scores 422, new holdout set creation
+    empty_json = tmp_path / "empty.json"
+    empty_json.write_text("", encoding="utf-8")
+    assert (await client.post("/api/v1/review/labels/import", json={"file_path": str(empty_json)})).status_code == 422
+
+    conflict_csv = tmp_path / "conflict.csv"
+    conflict_csv.write_text("unique_id_l,unique_id_r,clerical_match_score\n1,2,1.0\n2,1,0.0\n", encoding="utf-8")
+    assert (await client.post("/api/v1/review/labels/import", json={"file_path": str(conflict_csv)})).status_code == 422
+
+    ok_csv = tmp_path / "ho_fresh.csv"
+    ok_csv.write_text("unique_id_l,unique_id_r,clerical_match_score\n1,2,1.0\n", encoding="utf-8")
+    assert (await client.post("/api/v1/review/labels/import", json={"file_path": str(ok_csv), "round_id": "missing_rr"})).status_code == 404
+    r_ho_new = await client.post("/api/v1/review/labels/import", json={"file_path": str(ok_csv), "kind": "holdout", "label_set_name": "BrandNewHoldout"})
+    assert r_ho_new.status_code == 200
+    assert r_ho_new.json()["imported_count"] == 1
+
+    # Bridge synthesis from clusters table when scored_pairs is absent + score_pairs_wide exception fallback
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_a VALUES ('1', 'Ada'), ('2', 'Grace')")
+    con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'a:1'), ('c2', 'a:2')")
+    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "truth_col": "secret_tc", "sources": [{"name": "a", "unique_id_col": "unique_id"}]})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(Job(id="j_br", kind="match_incremental", status="done"))
+        s.flush()
+        s.add(BridgeResolution(id="br_syn_1", incremental_job_id="j_br", uid="a:1", src="a", candidate_cluster_ids_json=[{"id": "c2", "weight": 3.5}], status="pending"))
+        s.commit()
+
+    with patch("fused_engine.api.routers.review.score_pairs_wide", side_effect=RuntimeError("wide_boom")):
+        tk_syn = (await client.get("/api/v1/review/tool-ticket", params={"record_id": "a:1", "queue_source": "bridge"})).json()
+        pg_syn = await client.get(tk_syn["url"])
+    assert pg_syn.status_code == 200
+
+    # Bare-UID lookup seeding from scored_pairs with anchor_uid when input_tables have no matching UIDs
+    con.execute("CREATE TABLE scored_pairs (anchor_uid VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('999', '999', '998', 2.5)")
+    tk_bare = (await client.get("/api/v1/review/tool-ticket", params={"record_id": "999:998"})).json()
+    assert (await client.get(tk_bare["url"])).status_code == 200
+    tk_bare2 = (await client.get("/api/v1/review/tool-ticket", params={"record_id": "999"})).json()
+    assert (await client.get(tk_bare2["url"])).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_holdout_sample_multisource_link_and_dedupe_blocking_hash_and_same_path_reopen_ticket(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify 2-source link_and_dedupe holdout-sample resolves pairs/{H_ld} with Band 0 N_0 and same-path project reopen invalidates tickets."""
+    import shutil
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.api.routers.review import store_identity
+    from fused_engine.predict import compute_blocking_hash
+    from fused_engine.storage.store import ProjectStore as RuntimeProjectStore
+
+    # 1) Closing and recreating a project at the exact same folder path invalidates prior tickets
+    same_dir = tmp_path / "recreated_proj"
+    with RuntimeProjectStore(same_dir) as st1:
+        st1.initialize_layout("ProjV1")
+        id1 = store_identity(st1)
+        set_active_store(st1)
+        tk_old = issue_tool_ticket(record_id="1:2")
+    shutil.rmtree(same_dir, ignore_errors=True)
+    with RuntimeProjectStore(same_dir) as st2:
+        st2.initialize_layout("ProjV2")
+        id2 = store_identity(st2)
+        assert id1 != id2
+        with pytest.raises(HTTPException) as exc_reopen:
+            get_tool_page(tk_old.ticket_id, store=st2)
+        assert exc_reopen.value.status_code == 401
+    set_active_store(temp_project_store)
+
+    # 2) 2-source link_and_dedupe holdout-sample finds pairs/{H_ld}, preserves Band 0 N_0, and stores blocking_hash == H_ld
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id VARCHAR, surname VARCHAR); INSERT INTO src_a VALUES ('1', 'Smith'), ('2', 'Smith')")
+    con.execute("CREATE TABLE src_b (unique_id VARCHAR, surname VARCHAR); INSERT INTO src_b VALUES ('10', 'Smith'), ('20', 'Smith')")
+    rules = ["l.surname = r.surname"]
+    comp = {
+        "output_column_name": "surname",
+        "comparison_levels": [
+            {"sql_condition": '"surname_l" IS NULL OR "surname_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"surname_l" = "surname_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    h_ld = compute_blocking_hash(con, {"a": "src_a", "b": "src_b"}, rules, link_type="link_and_dedupe")
+    h_lo = compute_blocking_hash(con, {"a": "src_a", "b": "src_b"}, rules, link_type="link_only")
+    assert h_ld != h_lo
+
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "link_and_dedupe",
+            "active_blocking_hash": h_lo,
+            "sources": [{"name": "a", "unique_id_col": "unique_id"}, {"name": "b", "unique_id_col": "unique_id"}],
+            "blocking": rules,
+            "comparisons": [comp],
+            "seed": 42,
+        }
+    )
+    bdir = temp_project_store.pairs_dir / h_ld / "blocked"
+    sdir = temp_project_store.pairs_dir / h_ld / "scored" / "v0001"
+    bdir.mkdir(parents=True, exist_ok=True)
+    sdir.mkdir(parents=True, exist_ok=True)
+    # 3 total blocked pairs (2 unscored below -4.0 -> Band 0 N_0 = 2; 1 scored at +5.0 -> Band 3 = 1)
+    pq.write_table(pa.table({"join_key_l": ["a-__-1", "a-__-1", "a-__-2"], "join_key_r": ["b-__-10", "a-__-2", "b-__-20"]}), bdir / "blocked_1_1.parquet")
+    pq.write_table(pa.table({"source_dataset_l": ["a"], "unique_id_l": ["1"], "source_dataset_r": ["b"], "unique_id_r": ["10"], "match_weight": [5.0]}), sdir / "scored_0.parquet")
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash=h_lo, applied=True, threshold_weight=0.0, settings_json={"link_type": "link_and_dedupe", "blocking_rules_to_generate_predictions": rules, "comparisons": [comp]}))
+        s.commit()
+
+    r_ho = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 5, "seed": 42})
+    assert r_ho.status_code == 200
+    body = r_ho.json()
+    assert body["status"] == "ready"
+    assert body["N_h"][0] == 2
+    assert body["round"]["metrics_delta"]["blocking_hash"] == h_ld
+
+    r_reuse = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 5, "seed": 42})
+    assert r_reuse.status_code == 200
+    assert r_reuse.json()["round_id"] == body["round_id"]
+    assert "Reused" in r_reuse.json()["message"]
+
+
+@pytest.mark.asyncio
+async def test_m04_tool_ticket_origin_binding_and_csp_dev_mode_gate(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify M-04: prod CSP restricts frame-ancestors to tauri.localhost, dev mode adds local origins, and tool-ticket validates/binds Origin."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_m04 (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_m04 VALUES ('1', 'Ada'), ('2', 'Ada')")
+    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "m04", "unique_id_col": "unique_id"}]})
+
+    monkeypatch.delenv("FUSE_DEV_MODE", raising=False)
+    monkeypatch.delenv("FUSED_FRONTEND_PORT", raising=False)
+
+    # Absent Origin defaults to http://tauri.localhost; prod CSP excludes localhost/127.0.0.1
+    r_def = await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2"})
+    assert r_def.status_code == 200
+    pg_def = await client.get(r_def.json()["url"])
+    csp_prod = pg_def.headers["content-security-policy"]
+    assert csp_prod.endswith("frame-ancestors http://tauri.localhost https://tauri.localhost")
+    assert "localhost:5173" not in csp_prod
+    assert "127.0.0.1" not in csp_prod
+    assert 'const FUSE_PARENT_ORIGIN = "http://tauri.localhost"' in pg_def.text
+
+    # Allowed https://tauri.localhost binds FUSE_PARENT_ORIGIN
+    r_https = await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2"}, headers={"Origin": "https://tauri.localhost/"})
+    assert r_https.status_code == 200
+    pg_https = await client.get(r_https.json()["url"])
+    assert 'const FUSE_PARENT_ORIGIN = "https://tauri.localhost"' in pg_https.text
+
+    # Disallowed origins rejected with 403 in prod (including localhost:5173 when FUSE_DEV_MODE != '1')
+    for bad_origin in ("https://evil.example", "null", "http://localhost:5173"):
+        r_bad = await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2"}, headers={"Origin": bad_origin})
+        assert r_bad.status_code == 403
+
+    # FUSE_DEV_MODE=1 + FUSED_FRONTEND_PORT=4173 permits Vite/Playwright origins and appends to frame-ancestors
+    monkeypatch.setenv("FUSE_DEV_MODE", "1")
+    monkeypatch.setenv("FUSED_FRONTEND_PORT", "4173")
+    r_dev = await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2"}, headers={"Origin": "http://127.0.0.1:4173"})
+    assert r_dev.status_code == 200
+    pg_dev = await client.get(r_dev.json()["url"])
+    csp_dev = pg_dev.headers["content-security-policy"]
+    for dev_anc in ("http://localhost:5173", "http://127.0.0.1:1420", "http://127.0.0.1:4173", "http://localhost:4173"):
+        assert dev_anc in csp_dev
+    assert 'const FUSE_PARENT_ORIGIN = "http://127.0.0.1:4173"' in pg_dev.text
+    assert (await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2"}, headers={"Origin": "https://evil.example"})).status_code == 403

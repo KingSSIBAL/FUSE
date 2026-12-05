@@ -6,7 +6,9 @@ import { server } from '@/test/setup';
 import {
   connectSSE,
   fetchJobsSnapshot,
+  isSSEConnected,
   parseSSEMessage,
+  subscribeSSEStatus,
   type HydratedJobSnapshot,
   type JobEventEnvelope,
   type SSEConnectionStatus,
@@ -565,5 +567,56 @@ describe('connectSSE fast-check Last-Event-ID monotonicity & deduplication', () 
     expect(seenLastIds[1]).toBe('5');
     expect(seenLastIds[2]).toBe('2');
     expect(delivered).toEqual(['five', 'evta-1', 'restarted', 'fresh2']);
+  });
+});
+
+describe('connectSSE global vs job-filtered connection status tracking', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('does not mark global SSE status connected for jobId-filtered streams', async () => {
+    const enc = new TextEncoder();
+    const openStreams: ReadableStreamDefaultController<Uint8Array>[] = [];
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/jobs/events', () =>
+        new HttpResponse(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              openStreams.push(c);
+              c.enqueue(enc.encode(': ok\n\n'));
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        ),
+      ),
+    );
+
+    const observed: boolean[] = [];
+    const unsub = subscribeSSEStatus((live) => observed.push(live));
+    const filteredStatuses: SSEConnectionStatus[] = [];
+    const stopFiltered = connectSSE(API_BASE, 'tok', () => {}, {
+      jobId: 'job_only_1',
+      onStatusChange: (s) => filteredStatuses.push(s),
+    });
+
+    await waitFor(() => expect(filteredStatuses).toContain('connected'));
+    expect(isSSEConnected()).toBe(false);
+    expect(observed).toEqual([]);
+
+    const globalStatuses: SSEConnectionStatus[] = [];
+    const stopGlobal = connectSSE(API_BASE, 'tok', () => {}, {
+      onStatusChange: (s) => globalStatuses.push(s),
+    });
+    await waitFor(() => expect(globalStatuses).toContain('connected'));
+    expect(isSSEConnected()).toBe(true);
+    expect(observed).toEqual([true]);
+
+    stopGlobal();
+    stopFiltered();
+    openStreams.forEach((c) => c.close());
+    unsub();
+    expect(isSSEConnected()).toBe(false);
+    expect(observed).toEqual([true, false]);
   });
 });

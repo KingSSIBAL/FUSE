@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-import duckdb
 import pyarrow as pa
 import pyarrow.compute as pc
 import sqlglot
@@ -23,7 +22,7 @@ from sqlglot import exp
 
 from fused_engine.libraries import SynonymStore, compile_nfkc_sql, compile_synonym_replace_sql
 from fused_engine.schemas import JobContext, MacroDefinition, MacroPreviewResponse, MacroPreviewRow
-from fused_engine.sqlutil import SAFE_IDENTIFIER_REGEX, escape_identifier, invalidate_tf_cache, register_sql_macros, resolve_link_type, resolve_project_seed, sql_str, validate_where_clause
+from fused_engine.sqlutil import SAFE_IDENTIFIER_REGEX, escape_identifier, invalidate_tf_cache, open_ephemeral_duckdb, register_sql_macros, resolve_link_type, sql_str, validate_where_clause
 from fused_engine.storage.store import _format_phone_e164
 from fused_engine.storage.store import double_metaphone as double_metaphone
 from fused_engine.storage.store import register_phonetic_udfs as register_phonetic_udfs
@@ -60,6 +59,11 @@ def _b(v: Any, d: bool = False) -> bool:
     return v if isinstance(v, bool) else s in ("true", "1", "yes", "t", "on")
 
 
+def _opt_str(p: Mapping[str, Any], key: str, default: str) -> str:
+    val = p.get(key)
+    return default if val is None else str(val)
+
+
 def normalize_step_type(step_type: str) -> str:
     return STEP_ALIASES.get(r := step_type.strip().lower(), r)
 
@@ -92,29 +96,36 @@ def _g1_null_if(e: str, ce: str, p: dict[str, Any]) -> str:
     return f"CASE WHEN {ce} IN ({', '.join(map(escape_literal, vs))}) THEN NULL ELSE {e} END" if vs else e
 
 
+def _g1_trim(e: str, p: dict[str, Any]) -> str:
+    sd = str(p.get("side") or "both").lower()
+    ch = p.get("characters")
+    fn = "LTRIM" if sd in _SIDES[1:4] else ("RTRIM" if sd in _SIDES[4:] else "TRIM")
+    return f"{fn}({e}{f', {escape_literal(ch)}' if ch else ''})"
+
+
+def _g1_token_sort(e: str, p: dict[str, Any]) -> str:
+    rp = f"REGEXP_REPLACE(TRIM({e}), '[^\\p{{L}}\\p{{N}}\\s]', ' ', 'g')"
+    s = rp if _b(p.get("strip_punctuation")) else f"TRIM({e})"
+    s = f"LOWER({s})" if _b(p.get("to_lower")) else s
+    return f"array_to_string(list_sort(str_split(TRIM(REGEXP_REPLACE({s}, '\\s+', ' ', 'g')), ' ')), ' ')"
+
+
 def _g1(k: str, e: str, p: dict[str, Any]) -> str:
-    ce = f"CAST({e} AS VARCHAR)"
-    el = escape_literal
+    ce, el = f"CAST({e} AS VARCHAR)", escape_literal
     if k == "trim":
-        sd = str(p.get("side") or "both").lower()
-        ch = p.get("characters")
-        fn = "LTRIM" if sd in _SIDES[1:4] else ("RTRIM" if sd in _SIDES[4:] else "TRIM")
-        return f"{fn}({e}{f', {el(ch)}' if ch else ''})"
+        return _g1_trim(e, p)
     if k == "collapse_whitespace":
         tg = f"TRIM({ce})" if _b(p.get("strip_edges"), True) else ce
-        return f"REGEXP_REPLACE({tg}, '\\s+', {el(p.get('replacement') or ' ')}, 'g')"
+        return f"REGEXP_REPLACE({tg}, '\\s+', {el(_opt_str(p, 'replacement', ' '))}, 'g')"
     if k == "regex_replace":
-        return f"REGEXP_REPLACE({ce}, {el(p.get('pattern') or '')}, {el(p.get('replacement') or '')}, {el(p.get('flags') or 'g')})"
+        return f"REGEXP_REPLACE({ce}, {el(_opt_str(p, 'pattern', ''))}, {el(_opt_str(p, 'replacement', ''))}, {el(_opt_str(p, 'flags', 'g'))})"
     if k == "regex_extract":
         g = int(p.get("group") or p.get("group_index") or 0)
-        return f"REGEXP_EXTRACT({ce}, {el(p.get('pattern') or '')}, {g})"
+        return f"REGEXP_EXTRACT({ce}, {el(_opt_str(p, 'pattern', ''))}, {g})"
     if k == "date_iso":
         return _g1_date_iso(ce, p)
     if k == "token_sort":
-        rp = f"REGEXP_REPLACE(TRIM({e}), '[^\\p{{L}}\\p{{N}}\\s]', ' ', 'g')"
-        s = rp if _b(p.get("strip_punctuation")) else f"TRIM({e})"
-        s = f"LOWER({s})" if _b(p.get("to_lower")) else s
-        return f"array_to_string(list_sort(str_split(TRIM(REGEXP_REPLACE({s}, '\\s+', ' ', 'g')), ' ')), ' ')"
+        return _g1_token_sort(e, p)
     if k == "null_if":
         return _g1_null_if(e, ce, p)
     sq = str(p.get("sql_expression") or p.get("expression") or "{col}")
@@ -267,20 +278,21 @@ def _build_macro_deps(macros: list[MacroDefinition]) -> dict[int, list[int]]:
     ch: dict[str, list[int]] = {}
     deps: dict[int, list[int]] = {i: [] for i in range(len(macros))}
     for i, m in enumerate(macros):
-        ch.setdefault(m.output_column, []).append(i)
+        ch.setdefault(m.output_column.lower(), []).append(i)
     for col, ms in ch.items():
         # Order out-of-place producers before in-place modifiers for each output column.
-        ordered_ms = sorted(ms, key=lambda idx: macros[idx].input_column == col)
+        ordered_ms = sorted(ms, key=lambda idx: macros[idx].input_column.lower() == col)
         ch[col] = ordered_ms
         for a, b in pairwise(ordered_ms):
             if a != b and a not in deps[b]:
                 deps[b].append(a)
     for i, m in enumerate(macros):
-        ms = ch.get(m.input_column, [])
+        ic_low = m.input_column.lower()
+        ms = ch.get(ic_low, [])
         if not ms:
             continue
         bf = [x for x in ms if x < i]
-        alt = ms[-1] if m.output_column != m.input_column and ms[-1] != i else None
+        alt = ms[-1] if m.output_column.lower() != ic_low and ms[-1] != i else None
         target = bf[-1] if bf else alt
         if target is not None and target not in deps[i]:
             deps[i].append(target)
@@ -319,7 +331,7 @@ class MacroCompiler:
     @classmethod
     def compile_table_materialization_sql(cls, source_name: str, macros: Any, raw_columns: Any = None, *a: Any, **kw: Any) -> str:
         syn, rts = (a[0] if a else kw.get("synonym_store")), (a[1] if a[1:] else kw.get("distinct_ratios")) or {}
-        return _materialize_or_compile(None, source_name, list(macros), list(raw_columns or ()), syn, rts, target_table=kw.get("target_table"))
+        return _run_norm_plan(None, source_name, list(macros), list(raw_columns or ()), syn, rts, target_table=kw.get("target_table"))[0]
 
 
 def _validate_macro_steps(macro: MacroDefinition) -> bool:
@@ -383,7 +395,7 @@ def _eval_sql_run_arrow(cur: Any, tbl: pa.Table, expr: str, cast_t: str) -> pa.T
     reg = f"__fuse_pa_{uuid.uuid4().hex[:10]}"
     cur.register(reg, tbl)
     try:
-        return cur.execute(f'SELECT "__raw_val", CAST({expr} AS {cast_t}) AS "__cur_val" FROM {escape_identifier(reg)}').to_arrow_table()
+        return cur.execute(f'SELECT "__raw_val", CAST({expr} AS {cast_t}) AS "__cur_val" FROM {escape_identifier(reg)}').to_arrow_table()  # noqa: S608
     finally:
         with suppress(Exception):
             cur.unregister(reg)
@@ -408,26 +420,28 @@ def _write_dict_chunk(cur: Any, dt: str, out_tbl: pa.Table, *, created: bool) ->
     cur.register(reg, out_tbl)
     try:
         prefix = f"CREATE OR REPLACE TEMP TABLE {dt} AS" if not created else f"INSERT INTO {dt}"
-        cur.execute(f'{prefix} SELECT "__raw_val", "__norm_val" FROM {escape_identifier(reg)};')
+        cur.execute(f'{prefix} SELECT "__raw_val", "__norm_val" FROM {escape_identifier(reg)};')  # noqa: S608
     finally:
         with suppress(Exception):
             cur.unregister(reg)
 
 
-def _stream_pyarrow_dict(cur: Any, dt: str, sq_q: str, steps: list[Any], pa_ops: frozenset[str]) -> None:
+def _stream_pyarrow_dict(cur: Any, dt: str, sq_q: str, steps: list[Any], pa_ops: frozenset[str], *, check_cancelled: Callable[[], None] | None = None) -> None:
     plan, is_arr = _compile_pyarrow_plan(steps, pa_ops)
     mask_nulls = not any(normalize_step_type(s.type) == "custom_sql" for s in steps)
     dt_in = escape_identifier(f"__dict_in_{uuid.uuid4().hex[:10]}")
     cur.execute(f"CREATE OR REPLACE TEMP TABLE {dt_in} AS {sq_q};")
     try:
-        bounds = cur.execute(f"SELECT MIN(rowid), MAX(rowid), COUNT(*) FROM {dt_in}").fetchone()
+        bounds = cur.execute(f"SELECT MIN(rowid), MAX(rowid), COUNT(*) FROM {dt_in}").fetchone()  # noqa: S608
         if not bounds or int(bounds[2] or 0) == 0:
             out_t = "VARCHAR[]" if is_arr else "VARCHAR"
-            cur.execute(f'CREATE OR REPLACE TEMP TABLE {dt} AS SELECT "__raw_val", CAST(NULL AS {out_t}) AS "__norm_val" FROM {dt_in} WHERE 1=0;')
+            cur.execute(f'CREATE OR REPLACE TEMP TABLE {dt} AS SELECT "__raw_val", CAST(NULL AS {out_t}) AS "__norm_val" FROM {dt_in} WHERE 1=0;')  # noqa: S608
             return
         mn, mx, created = int(bounds[0]), int(bounds[1]), False
         for lo in range(mn, mx + 1, _PYARROW_BATCH_SIZE):
-            chunk = cur.execute(f'SELECT "__raw_val" FROM {dt_in} WHERE rowid >= {lo} AND rowid < {lo + _PYARROW_BATCH_SIZE}').to_arrow_table()
+            if check_cancelled is not None:
+                check_cancelled()
+            chunk = cur.execute(f'SELECT "__raw_val" FROM {dt_in} WHERE rowid >= {lo} AND rowid < {lo + _PYARROW_BATCH_SIZE}').to_arrow_table()  # noqa: S608
             if chunk.num_rows:
                 _write_dict_chunk(cur, dt, _eval_plan_on_chunk(cur, plan, chunk, mask_nulls=mask_nulls), created=created)
                 created = True
@@ -444,9 +458,9 @@ def _is_sibling_custom_sql(st: Any) -> bool:
 
 def _distinct_source_sql(ic: str, me: str, st: str, sa: str, rv: str, jns: Sequence[str], d_by: Mapping[str, tuple[str, str]]) -> str:
     if ic in d_by:
-        return f"SELECT DISTINCT {d_by[ic][1]} AS {rv} FROM {d_by[ic][0]}"
+        return f"SELECT DISTINCT {d_by[ic][1]} AS {rv} FROM {d_by[ic][0]}"  # noqa: S608
     js = f"\n{'\n'.join(jns)}" if jns else ""
-    return f"SELECT DISTINCT {me} AS {rv} FROM {st} AS {sa}{js}"
+    return f"SELECT DISTINCT {me} AS {rv} FROM {st} AS {sa}{js}"  # noqa: S608
 
 
 def _split_macro_segments(m: MacroDefinition) -> list[tuple[bool, list[Any]]]:
@@ -464,19 +478,21 @@ def _split_macro_segments(m: MacroDefinition) -> list[tuple[bool, list[Any]]]:
     return segs
 
 
-def _apply_pyarrow_macro(cur: Any, idx: int, m: MacroDefinition, me: str, st: str, sa: str, pa_ops: frozenset[str], jns: list[str], drops: list[str], d_by: Mapping[str, tuple[str, str]]) -> tuple[str, tuple[str, str] | None]:
+def _apply_pyarrow_macro(
+    cur: Any, idx: int, m: MacroDefinition, me: str, st: str, sa: str, pa_ops: frozenset[str], jns: list[str], drops: list[str], d_by: Mapping[str, tuple[str, str]], *, check_cancelled: Callable[[], None] | None = None
+) -> tuple[str, tuple[str, str] | None]:
     ei = escape_identifier
     rv, nv = ei("__raw_val"), ei("__norm_val")
-    cur_expr, cur_d_by = me, d_by.get(m.input_column)
+    cur_expr, cur_d_by = me, d_by.get(m.input_column.lower())
     for seg_i, (is_sib, steps) in enumerate(_split_macro_segments(m)):
         if is_sib:
             c, t, _ = _compile_steps(cur_expr, steps)
             cur_expr, cur_d_by = f"CAST({c} AS {t})", None
         elif any(_step_needs_pyarrow(s, pa_ops) for s in steps):
             dt = ei(f"__dict_{idx}_{seg_i}_{abs(hash(m.id)) % 100000}")
-            sq_q = f"SELECT DISTINCT {cur_d_by[1]} AS {rv} FROM {cur_d_by[0]}" if cur_d_by is not None else _distinct_source_sql("", cur_expr, st, sa, rv, jns, {})
+            sq_q = f"SELECT DISTINCT {cur_d_by[1]} AS {rv} FROM {cur_d_by[0]}" if cur_d_by is not None else _distinct_source_sql("", cur_expr, st, sa, rv, jns, {})  # noqa: S608
             drops.append(f"DROP TABLE IF EXISTS {dt};")
-            _stream_pyarrow_dict(cur, dt, sq_q, steps, pa_ops)
+            _stream_pyarrow_dict(cur, dt, sq_q, steps, pa_ops, check_cancelled=check_cancelled)
             jns.append(f"LEFT JOIN {dt} ON ({cur_expr}) IS NOT DISTINCT FROM {dt}.{rv}")
             cur_expr, cur_d_by = f"{dt}.{nv}", (dt, nv)
         else:
@@ -489,7 +505,7 @@ def _apply_pyarrow_macro(cur: Any, idx: int, m: MacroDefinition, me: str, st: st
 
 
 def _plan_sql_macro(cur: Any | None, idx: int, m: MacroDefinition, me: str, st: str, sa: str, rt: float | None, ddls: list[str], jns: list[str], drops: list[str], d_by: dict[str, tuple[str, str]]) -> str:
-    ic, oc, rv, nv = m.input_column, m.output_column, escape_identifier("__raw_val"), escape_identifier("__norm_val")
+    ic, oc, rv, nv = m.input_column.lower(), m.output_column.lower(), escape_identifier("__raw_val"), escape_identifier("__norm_val")
     en_ops = (normalize_step_type(s.type) for s in m.steps or () if getattr(s, "enabled", True))
     may_pd = _only_raw_val_col(m) and ((rt is not None and rt < 0.25) or _has_custom_sql_step(m) or not DISTINCT_EVAL_OPS.isdisjoint(en_ops))
     ce = MacroCompiler.compile(m, rv) if may_pd else ""
@@ -497,7 +513,7 @@ def _plan_sql_macro(cur: Any | None, idx: int, m: MacroDefinition, me: str, st: 
         dt = escape_identifier(f"__dict_{idx}_{abs(hash(m.id)) % 100000}")
         sq = f"({_distinct_source_sql(ic, me, st, sa, rv, jns, d_by)}) AS __dr"
         val_expr = ce if _has_custom_sql_step(m) else f"CASE WHEN {rv} IS NULL THEN NULL ELSE {ce} END"
-        ddl = f"CREATE OR REPLACE TEMP TABLE {dt} AS SELECT DISTINCT {rv}, {val_expr} AS {nv} FROM {sq};"
+        ddl = f"CREATE OR REPLACE TEMP TABLE {dt} AS SELECT DISTINCT {rv}, {val_expr} AS {nv} FROM {sq};"  # noqa: S608
         drops.append(f"DROP TABLE IF EXISTS {dt};")
         cur.execute(ddl) if cur is not None else ddls.append(ddl)
         jns.append(f"LEFT JOIN {dt} ON ({me}) IS NOT DISTINCT FROM {dt}.{rv}")
@@ -530,11 +546,15 @@ def _write_norm_parquet(store: Any, cur: Any, src: str, select_sql: str, target_
         raise
 
 
-def _build_norm_select_sql(source_name: str, raw_columns: Sequence[str], ovw: set[str], jns: Sequence[str], drv: Mapping[str, str]) -> str:
+def _build_norm_select_sql(source_name: str, raw_columns: Sequence[str], ovw_low: set[str], jns: Sequence[str], drv: Mapping[str, str]) -> str:
     ei = escape_identifier
     st, sa, rw = ei(f"src_{source_name}"), ei("src"), ei("__row")
-    rc = f"    {sa}.{rw}" if "__row" in raw_columns else f"    row_number() OVER () AS {rw}"
-    raw_p = (f"    {sa}.{ei(c)}" for c in raw_columns if c not in {*ovw, "__row"})
+    has_row = any(c.lower() == "__row" for c in raw_columns)
+    ord_cols = ", ".join(f"{sa}.{ei(c)}" for c in raw_columns)
+    ord_sql = f"ORDER BY {ord_cols}" if ord_cols else ""
+    rc = f"    {sa}.{rw}" if has_row else f"    row_number() OVER ({ord_sql}) AS {rw}"
+    skip = {*ovw_low, "__row"}
+    raw_p = (f"    {sa}.{ei(c)}" for c in raw_columns if c.lower() not in skip)
     ps, js = ",\n".join([rc, *raw_p, *drv.values()]), (f"\n{'\n'.join(jns)}" if jns else "")
     return f"SELECT\n{ps}\nFROM {st} AS {sa}{js}"
 
@@ -546,32 +566,49 @@ def _exec_norm_plan(cur: Any, source_name: str, select_sql: str, target_name: st
     return None
 
 
+def _norm_plan_maps(raw_columns: Sequence[str], ord_m: Sequence[MacroDefinition], rts: Mapping[str, float] | None) -> tuple[dict[str, str], set[str], dict[str, float]]:
+    raw_map = {c.lower(): c for c in raw_columns}
+    ovw_low = {m.output_column.lower() for m in ord_m}
+    rts_ci = {k.lower(): v for k, v in (rts or {}).items()}
+    return raw_map, ovw_low, rts_ci
+
+
 def _run_norm_plan(
-    cur: Any | None, source_name: str, macros: Sequence[MacroDefinition], raw_columns: Sequence[str], syn: Any = None, rts: Mapping[str, float] | None = None, *, target_table: str | None = None, store: Any = None
+    cur: Any | None,
+    source_name: str,
+    macros: Sequence[MacroDefinition],
+    raw_columns: Sequence[str],
+    syn: Any = None,
+    rts: Mapping[str, float] | None = None,
+    *,
+    target_table: str | None = None,
+    store: Any = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> tuple[str, int | None]:
     if not raw_columns:
         raise ValueError("raw_columns must be provided")
     ei, pa_ops = escape_identifier, (_pyarrow_ops_for_cursor(cur) if cur is not None else frozenset[str]())
     ord_m = MacroCompiler.sort_macros_topologically(list(macros))
     nt_name = target_table or f"norm_{source_name}"
-    ovw, st, nt, sa = {m.output_column for m in ord_m} & set(raw_columns), ei(f"src_{source_name}"), ei(nt_name), ei("src")
+    raw_map, ovw_low, rts_ci = _norm_plan_maps(raw_columns, ord_m, rts)
+    st, nt, sa = ei(f"src_{source_name}"), ei(nt_name), ei("src")
     ddls, jns, drops, drv, c_main, d_by, syn_cache = list[str](), list[str](), list[str](), dict[str, str](), dict[str, str](), dict[str, tuple[str, str]](), dict[str, dict[str, str]]()
     try:
         for idx, raw_m in enumerate(ord_m):
             m = _resolve_macro_synonyms(raw_m, syn, syn_cache)
-            ic, oc = m.input_column, m.output_column
-            me, oce = c_main.get(ic, f"{sa}.{ei(ic)}"), ei(oc)
+            ic_low, oc_low = m.input_column.lower(), m.output_column.lower()
+            me, oce = c_main.get(ic_low, f"{sa}.{ei(raw_map.get(ic_low, m.input_column))}"), ei(m.output_column)
             if cur is not None and _macro_needs_pyarrow(m, pa_ops):
                 _validate_macro_steps(m)
-                ome, next_d_by = _apply_pyarrow_macro(cur, idx, m, me, st, sa, pa_ops, jns, drops, d_by)
+                ome, next_d_by = _apply_pyarrow_macro(cur, idx, m, me, st, sa, pa_ops, jns, drops, d_by, check_cancelled=check_cancelled)
                 if next_d_by is not None:
-                    d_by[oc] = next_d_by
+                    d_by[oc_low] = next_d_by
                 else:
-                    d_by.pop(oc, None)
+                    d_by.pop(oc_low, None)
             else:
-                ome = _plan_sql_macro(cur, idx, m, me, st, sa, (rts or {}).get(ic), ddls, jns, drops, d_by)
-            drv[oce], c_main[oc] = f"    {ome} AS {oce}", ome
-        select_sql = _build_norm_select_sql(source_name, raw_columns, ovw, jns, drv)
+                ome = _plan_sql_macro(cur, idx, m, me, st, sa, rts_ci.get(ic_low), ddls, jns, drops, d_by)
+            drv[oc_low], c_main[oc_low] = f"    {ome} AS {oce}", ome
+        select_sql = _build_norm_select_sql(source_name, raw_columns, ovw_low, jns, drv)
         if cur is not None:
             return "", _exec_norm_plan(cur, source_name, select_sql, nt_name, store)
         return "\n\n".join([*ddls, f"CREATE OR REPLACE TABLE {nt} AS\n{select_sql};", *drops]), None
@@ -582,14 +619,19 @@ def _run_norm_plan(
                     cur.execute(d)
 
 
-def _materialize_or_compile(cur: Any | None, source_name: str, macros: Sequence[MacroDefinition], raw_columns: Sequence[str], syn: Any = None, rts: Mapping[str, float] | None = None, *, target_table: str | None = None) -> str:
-    return _run_norm_plan(cur, source_name, macros, raw_columns, syn, rts, target_table=target_table)[0]
-
-
 def materialize_table_macros(
-    cur: Any, source_name: str, macros: Sequence[MacroDefinition], raw_columns: Sequence[str], syn: Any = None, rts: Mapping[str, float] | None = None, *, target_table: str | None = None, store: Any = None
+    cur: Any,
+    source_name: str,
+    macros: Sequence[MacroDefinition],
+    raw_columns: Sequence[str],
+    syn: Any = None,
+    rts: Mapping[str, float] | None = None,
+    *,
+    target_table: str | None = None,
+    store: Any = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> int | None:
-    return _run_norm_plan(cur, source_name, macros, raw_columns, syn, rts, target_table=target_table, store=store)[1]
+    return _run_norm_plan(cur, source_name, macros, raw_columns, syn, rts, target_table=target_table, store=store, check_cancelled=check_cancelled)[1]
 
 
 def preview_macro_transformations(macro: MacroDefinition, sample_values: Sequence[str | None], con: Any = None, **kw: Any) -> MacroPreviewResponse:
@@ -597,7 +639,7 @@ def preview_macro_transformations(macro: MacroDefinition, sample_values: Sequenc
         return MacroPreviewResponse(input_values=[], output_values=[], rows=[])
     m_res = _resolve_macro_synonyms(macro, kw.get("synonym_store"), {})
     _validate_macro_steps(m_res)
-    c = duckdb.connect(":memory:") if con is None else con
+    c = open_ephemeral_duckdb() if con is None else con
     if con is None:
         register_phonetic_udfs(c)
         with suppress(Exception):
@@ -627,52 +669,42 @@ def _cp(ctx: JobContext, s: str, src: str, out: str, c: int, t0: float, d: int, 
     ctx.report_progress(units_done=d, units_total=tot, **({"rows_out": c} if s == "materialize" else {}))
 
 
-def _sample_distinct_ratios(cur: Any, ste: str, cols: list[str], seed: int = 42) -> dict[str, float]:
-    del seed
+def _sample_distinct_ratios(cur: Any, ste: str, cols: list[str]) -> dict[str, float]:
     if not cols:
         return {}
     with suppress(Exception):
         aggs = ", ".join(f"approx_count_distinct({escape_identifier(c)})" for c in cols)
-        row = cur.execute(f"SELECT COUNT(*), {aggs} FROM {ste}").fetchone()
+        row = cur.execute(f"SELECT COUNT(*), {aggs} FROM {ste}").fetchone()  # noqa: S608
         if row and (tot := int(row[0] or 0)) > 0:
             return {c: min(1.0, float(row[i + 1] or 0) / float(tot)) for i, c in enumerate(cols)}
     return {}
 
 
-def _resolve_norm_inputs(cur: Any, src: str, ms: Sequence[MacroDefinition], seed: int = 42) -> tuple[list[str], list[MacroDefinition], dict[str, float]]:
+def _resolve_norm_inputs(cur: Any, src: str, ms: Sequence[MacroDefinition]) -> tuple[list[str], list[MacroDefinition], dict[str, float]]:
     ste = escape_identifier(f"src_{src}")
     rcols = [str(d[0]) for d in cur.execute(f"DESCRIBE {ste}").fetchall()]
-    av, eff, rts = set(rcols), list[MacroDefinition](), dict[str, float]()
+    raw_map = {c.lower(): c for c in rcols}
+    av, eff, rts = set(raw_map), list[MacroDefinition](), dict[str, float]()
     for m in MacroCompiler.sort_macros_topologically(list(ms)):
-        if m.input_column in av:
+        if m.input_column.lower() in av:
             eff.append(m)
-            av.add(m.output_column)
+            av.add(m.output_column.lower())
     with suppress(Exception):
-        pq = f"SELECT column_name, distinct_count, total_count FROM {escape_identifier(f'profile_{src}')}"
+        pq = f"SELECT column_name, distinct_count, total_count FROM {escape_identifier(f'profile_{src}')}"  # noqa: S608
         rts = {str(c): float(d) / float(t) for c, d, t in cur.execute(pq).fetchall() if int(t) > 0}
     if not rts and eff:
-        raw_inputs = [c for c in dict.fromkeys(m.input_column for m in eff) if c in rcols]
-        rts = _sample_distinct_ratios(cur, ste, raw_inputs, seed)
+        raw_inputs = [rc for c in dict.fromkeys(m.input_column.lower() for m in eff) if (rc := raw_map.get(c)) is not None]
+        rts = _sample_distinct_ratios(cur, ste, raw_inputs)
     return rcols, eff, rts
 
 
-def persist_normalized_table(store: Any, cur: Any, src: str) -> None:
-    if not SAFE_IDENTIFIER_REGEX.match(src):
-        raise ValueError(f"Invalid source identifier: '{src}'")
-    if getattr(store, "in_memory", False):
-        return
-    nte = escape_identifier(f"norm_{src}")
-    cols = [escape_identifier(str(d[0])) for d in cur.execute(f"DESCRIBE {nte}").fetchall()]
-    _write_norm_parquet(store, cur, src, f"SELECT {', '.join(cols)} FROM {nte}")
-
-
-def _exec_source_norm_sql(store: Any, cur: Any, src: str, eff: Sequence[MacroDefinition], rcols: Sequence[str], syn: Any = None, rts: Mapping[str, float] | None = None) -> int:
+def _exec_source_norm_sql(store: Any, cur: Any, src: str, eff: Sequence[MacroDefinition], rcols: Sequence[str], syn: Any = None, rts: Mapping[str, float] | None = None, *, check_cancelled: Callable[[], None] | None = None) -> int:
     nt, nte = f"norm_{src}", escape_identifier(f"norm_{src}")
     if not _can_stream_norm_parquet(store):
         with suppress(Exception):
             cur.execute(f"DROP VIEW IF EXISTS {nte};")
     try:
-        streamed_rows = materialize_table_macros(cur, src, eff, rcols, syn, rts, store=store)
+        streamed_rows = materialize_table_macros(cur, src, eff, rcols, syn, rts, store=store, check_cancelled=check_cancelled)
     except Exception:
         with suppress(Exception):
             cur.execute(f"DROP TABLE IF EXISTS {nte}; DROP VIEW IF EXISTS {nte};")
@@ -683,7 +715,7 @@ def _exec_source_norm_sql(store: Any, cur: Any, src: str, eff: Sequence[MacroDef
     if isinstance(streamed_rows, int):
         nc = streamed_rows
     else:
-        nr = cur.execute(f"SELECT COUNT(*) FROM {nte}").fetchone()
+        nr = cur.execute(f"SELECT COUNT(*) FROM {nte}").fetchone()  # noqa: S608
         nc = int(nr[0]) if nr else 0
     if callable(upd := getattr(store, "update_table_count", None)):
         upd(nt, nc)
@@ -692,8 +724,7 @@ def _exec_source_norm_sql(store: Any, cur: Any, src: str, eff: Sequence[MacroDef
 
 
 def materialize_source_norm(store: Any, cur: Any, src: str, macros: Sequence[MacroDefinition], syn: Any = None) -> int:
-    seed = resolve_project_seed(store.read_config() if callable(getattr(store, "read_config", None)) else None)
-    rcols, eff, rts = _resolve_norm_inputs(cur, src, macros, seed=seed)
+    rcols, eff, rts = _resolve_norm_inputs(cur, src, macros)
     return _exec_source_norm_sql(store, cur, src, eff, rcols, syn, rts)
 
 
@@ -701,27 +732,26 @@ def _norm_one(ctx: JobContext, cur: Any, src: str, ms: Any, syn: Any, b: int, to
     t0, st, nt = time.monotonic(), f"src_{src}", f"norm_{src}"
     ste, nte = escape_identifier(st), escape_identifier(nt)
     try:
-        r0 = cur.execute(f"SELECT COUNT(*) FROM {ste}").fetchone()
+        r0 = cur.execute(f"SELECT COUNT(*) FROM {ste}").fetchone()  # noqa: S608
         ctx.store.update_table_count(st, cnt := (int(r0[0]) if r0 else 0))
     except Exception as e:
         raise RuntimeError(f"Failed to query source view/table '{st}': {e}") from e
     _cp(ctx, "init", src, "", cnt, t0, b + 1, tot)
     ctx.check_cancelled()
     t1 = time.monotonic()
-    seed = resolve_project_seed(ctx.store.read_config() if callable(getattr(ctx.store, "read_config", None)) else None)
-    rcols, eff, rts = _resolve_norm_inputs(cur, src, ms, seed=seed)
+    rcols, eff, rts = _resolve_norm_inputs(cur, src, ms)
     for m in eff:
         _validate_macro_steps(m)
     _cp(ctx, "compile", src, "", cnt, t1, b + 2, tot)
     ctx.check_cancelled()
     if ctx.is_checkpoint_done("materialize", src):
         with suppress(Exception):
-            if (tc := cur.execute(f"SELECT count(*) FROM {nte}").fetchone()) is not None:
+            if (tc := cur.execute(f"SELECT count(*) FROM {nte}").fetchone()) is not None:  # noqa: S608
                 ctx.store.update_table_count(nt, nc := int(tc[0]))
                 ctx.report_progress(b + 3, tot, rows_out=nc)
                 return nc
     t2 = time.monotonic()
-    nc = _exec_source_norm_sql(ctx.store, cur, src, eff, rcols, syn, rts)
+    nc = _exec_source_norm_sql(ctx.store, cur, src, eff, rcols, syn, rts, check_cancelled=ctx.check_cancelled)
     ctx.check_cancelled()
     _cp(ctx, "materialize", src, nt, nc, t2, b + 3, tot)
     return nc

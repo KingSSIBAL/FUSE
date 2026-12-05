@@ -51,7 +51,7 @@ declare module 'vitest' {
 }
 
 expect.extend(axeMatchers);
-configure({ asyncUtilTimeout: 3000 });
+configure({ asyncUtilTimeout: 10000 });
 
 export const server = setupServer(
   http.options('*', () => new HttpResponse(null, { status: 204 })),

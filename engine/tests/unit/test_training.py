@@ -1569,3 +1569,150 @@ def test_holdout_benchmark_child_context_shares_cursors_for_cancellation(t_store
     assert shared_state == [(True, True, 1)]
     assert interrupted == [True]
     assert parent_ctx.active_cursor_count == 0
+
+
+def test_tf_column_overrides_force_true_over_pydantic_default_false(t_store: ProjectStore) -> None:
+    """Verify T4-01 overrides Pydantic ComparisonLevel tf_adjustment=False when tf_adjustment_columns are requested."""
+    from fused_engine.schemas import ComparisonConfig, ComparisonLevel
+
+    cmp_cfg = ComparisonConfig(
+        output_column_name="fn", comparison_levels=[ComparisonLevel(sql_condition='"fn_l" IS NULL OR "fn_r" IS NULL', is_null_level=True), ComparisonLevel(sql_condition='"fn_l" = "fn_r"'), ComparisonLevel(sql_condition="ELSE")]
+    )
+    dumped = cmp_cfg.model_dump()
+    assert dumped["comparison_levels"][1]["tf_adjustment"] is False
+    overridden = tr_mod._apply_tf_column_overrides([dumped, {"column_name": "fn", "term_frequency_adjustments": False}], ["fn"])
+    assert overridden[0]["comparison_levels"][0]["tf_adjustment"] is False
+    assert overridden[0]["comparison_levels"][1]["tf_adjustment"] is True
+    assert overridden[0]["comparison_levels"][2]["tf_adjustment"] is False
+    assert overridden[1]["term_frequency_adjustments"] is True
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_tf_ovr (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_tf_ovr VALUES (1,'Ada','Lee'),(2,'Ada','Lee'),(3,'Bob','Kim'),(4,'Bob','Fox');")
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "tf_ovr"}], "blocking": ["l.fn = r.fn"], "comparisons": [cmp_cfg.model_dump(), _exact("sn")]})
+    _run_job(t_store, "j_tf_ovr", "train_em", {"kind": "em", "tf_adjustment_columns": ["fn"], "materialize_tf_tables": True})
+    with t_store.get_sqlite_session() as s:
+        mv = s.scalar(select(ModelVersion))
+        assert mv is not None
+        fn_cmp = next(c for c in mv.settings_json["comparisons"] if c["output_column_name"] == "fn")
+        assert any(lv.get("tf_adjustment") or lv.get("tf_adjustment_column") for lv in fn_cmp["comparison_levels"])
+
+
+def test_resolve_rules_and_em_coverage_normalize_lr_suffixed_training_rules(t_store: ProjectStore) -> None:
+    """Verify T4-04 normalizes _l/_r-suffixed training_rules before table filtering and EM comparison coverage checks."""
+    covered = tr_mod._ensure_em_comparison_coverage(["first_name_l = first_name_r"], [{"output_column_name": "first_name"}, {"output_column_name": "surname"}], ["l.surname = r.surname"])
+    assert covered == ["first_name_l = first_name_r", "l.surname = r.surname"]
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_t404 (unique_id INT, first_name VARCHAR, surname VARCHAR, dob VARCHAR); INSERT INTO src_t404 VALUES (1,'Ada','Lee','1990'),(2,'Ada','Lee','1990');")
+    trs, brs, init_cnt = tr_mod._resolve_rules(con, {"t404": "src_t404"}, {"training_rules": ["first_name_l = first_name_r"]}, {"blocking": ["l.first_name = r.first_name"]}, "em", [_exact("first_name"), _exact("surname"), _exact("dob")])
+    assert init_cnt == 1
+    assert brs == ["l.first_name = r.first_name"]
+    assert trs == ["l.first_name = r.first_name", 'l."surname" = r."surname" AND l."dob" = r."dob"']
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_val"),
+    [
+        ("record_sample_proportion", 1.5),
+        ("record_sample_proportion", 2),
+        ("record_sample_proportion", 0.0),
+        ("record_sample_proportion", -0.1),
+        ("record_sample_proportion", float("nan")),
+        ("record_sample_proportion", float("inf")),
+        ("record_sample_proportion", float("-inf")),
+        ("record_sample_proportion", True),
+        ("record_sample_proportion", False),
+        ("record_sample_proportion", "0.5"),
+        ("max_pairs", 0),
+        ("max_pairs", -5),
+        ("max_pairs", float("nan")),
+        ("max_pairs", float("inf")),
+        ("max_pairs", float("-inf")),
+        ("max_pairs", True),
+        ("max_pairs", False),
+        ("max_pairs", "100"),
+    ],
+)
+def test_validate_training_params_rejects_gt_one_non_finite_and_bools(t_store: ProjectStore, field: str, bad_val: object) -> None:
+    """Verify T4-05 rejects record_sample_proportion > 1.0, NaN/Inf, booleans, and non-positive max_pairs."""
+    with pytest.raises(ValueError, match=field):
+        tr_mod.validate_training_params({field: bad_val}, t_store)
+
+
+@pytest.mark.asyncio
+async def test_model_switch_and_delete_serialize_under_job_manager_condition(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PA1-A4-01 blocks model apply/rollback/delete on in-flight jobs or pending reservations and holds _condition during cleanup."""
+    from fused_engine.jobs.manager import job_manager
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all([ModelVersion(version="v1", kind="em", applied=True, settings_json={"comparisons": []}), ModelVersion(version="v2", kind="em", applied=False, settings_json={"comparisons": []})])
+        s.commit()
+
+    monkeypatch.setattr(job_manager, "has_store_jobs", lambda _st: True)
+    for method, url in (("POST", "/api/v1/training/models/v2/apply"), ("POST", "/api/v1/training/models/v2/rollback"), ("DELETE", "/api/v1/training/models/v2")):
+        resp = await client.request(method, url)
+        assert resp.status_code == 409
+    monkeypatch.undo()
+
+    fake_cond = threading.Condition()
+    monkeypatch.setattr(job_manager, "_condition", fake_cond)
+    monkeypatch.setattr(job_manager, "_pending_ids", {"pending_1"})
+    monkeypatch.setattr(fake_cond, "wait_for", lambda _pred, timeout=None: False)
+    pend_resp = await client.delete("/api/v1/training/models/v2")
+    assert pend_resp.status_code == 409
+    monkeypatch.undo()
+
+    held_during_cleanup: list[bool] = []
+    orig_cleanup = tr_router._cleanup_deleted_model
+
+    def _spy_cleanup(st: ProjectStore, *vers: str) -> None:
+        is_owned = getattr(job_manager._condition, "_is_owned", lambda: True)
+        held_during_cleanup.append(bool(is_owned()))
+        orig_cleanup(st, *vers)
+
+    monkeypatch.setattr(tr_router, "_cleanup_deleted_model", _spy_cleanup)
+    del_ok = await client.delete("/api/v1/training/models/v2")
+    assert del_ok.status_code == 200
+    assert held_during_cleanup == [True]
+
+
+def test_submodule_exports_version_variants_cleanup_linker_and_sync_activated_store(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """Verify PA1-A4-05, PA1-A4-06, PA2-A4-03, and PA4-A4-01 submodule split, version_variants, and store.update_config propagation."""
+    from types import SimpleNamespace
+
+    from fused_engine.training import model_registry, retrain, training_runner
+
+    assert model_registry.save_model_version is tr_mod.save_model_version
+    assert training_runner.run_training_job is tr_mod.run_training_job
+    assert retrain.run_retrain_round_job is tr_mod.run_retrain_round_job
+    assert tr_mod.version_variants("v3") == ["v3", "v0003", "3", "0003"]
+    assert tr_mod.version_variants("3") == ["3", "v3", "v0003", "0003"]
+    assert tr_mod.version_variants("v3", include_bare=False) == ["v3", "v0003"]
+    assert tr_mod.version_variants("  ") == []
+    assert tr_mod.is_finite_num(1.25) is True
+    assert tr_mod.is_finite_num(True) is False
+    assert tr_mod.is_finite_num(float("nan")) is False
+
+    dropped: list[Any] = []
+    monkeypatch.setattr(tr_mod, "drop_created_tables", lambda _c, lnk: dropped.append(lnk))
+    fake_lnk = SimpleNamespace(_db_api=object())
+    tr_mod.cleanup_linker_tables(object(), fake_lnk)
+    assert dropped == [fake_lnk]
+
+    (t_store.pairs_dir / "bh_v9").mkdir(parents=True, exist_ok=True)
+    t_store.write_config({"custom_key": "keep_me", "active_model_version": "v0"})
+    mv = ModelVersion(version="v9", kind="em", blocking_hash="bh_v9", applied=True, settings_json={})
+    tr_mod._sync_activated_store(t_store, mv)
+    cfg_after = t_store.read_config()
+    assert cfg_after["custom_key"] == "keep_me"
+    assert cfg_after["active_model_version"] == "v9"
+    assert cfg_after["active_blocking_hash"] == "bh_v9"
+
+    def _boom_cfg(_mut: Any) -> dict[str, Any]:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(t_store, "update_config", _boom_cfg)
+    caplog.clear()
+    with pytest.raises(OSError, match="disk full"):
+        tr_mod._sync_activated_store(t_store, mv)
+    assert "Failed updating active_model_version='v9' in project config" in caplog.text

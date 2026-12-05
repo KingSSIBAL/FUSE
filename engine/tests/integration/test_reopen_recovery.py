@@ -217,7 +217,7 @@ async def test_prewarmup_rfc9457_and_shutdown(client: AsyncClient, clean_env_tok
     monkeypatch.setenv("FUSED_TOKEN", "secret-tok-1")
     isolated = create_app(defer_warmup=True)
     try:
-        with TestClient(isolated, raise_server_exceptions=False) as pc:
+        with TestClient(isolated, base_url="http://127.0.0.1", raise_server_exceptions=False) as pc:
             ru = pc.get("/api/v1/projects")
             assert ru.status_code == 401
             assert "remediation" in ru.json()

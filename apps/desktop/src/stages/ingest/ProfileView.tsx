@@ -2,11 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ActionIcon, Badge, Button, Card, Group, NativeSelect, Progress, Stack, Table, Text, TextInput, Title } from '@mantine/core';
 import { Activity, AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, ChevronDown, ChevronRight, Search } from 'lucide-react';
 import { useEngine } from '@/context/EngineContext';
-import { ApiError, type ProfileResponseSchema } from '@/api/client';
+import { ApiError } from '@/api/client';
+import type { ProfileResponse } from '@/api/generated/model';
+import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useUIStore } from '@/state/useUIStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { CompletenessChartCard, LazyColumnProfileChart, SampleRecordsCard } from '@/features/ingest/ExploratoryCharts';
 import { markDownstreamStale } from '@/lib/columnUtils';
+import { asStr } from '@/lib/format';
 import { showToast } from '@/lib/toast';
 
 interface ColumnProfileData {
@@ -30,7 +33,6 @@ const PROFILE_HEADERS: ReadonlyArray<{ field: SortField; label: string; right?: 
   { field: 'semanticType', label: 'Semantic Type' }, { field: 'completeness', label: 'Completeness' },
   { field: 'distinctRatio', label: 'Distinct', right: true },
 ];
-const asStr = (v: unknown, fb = ''): string => (typeof v === 'string' && v ? v : fb);
 
 function mapRawColumn(c: Record<string, unknown>, idx: number, src: string): ColumnProfileData {
   const totalCount = typeof c.total_count === 'number' ? c.total_count : 0;
@@ -68,7 +70,6 @@ function mapRawColumn(c: Record<string, unknown>, idx: number, src: string): Col
 
 export function ProfileView(): React.JSX.Element {
   const { client } = useEngine();
-  const selectedProject = useUIStore((s) => s.selectedProject);
   const doneAt = useJobProgressStore((s) => (s.status === 'done' ? s.lastUpdated : 0));
   const [liveProfiles, setLiveProfiles] = useState<ColumnProfileData[]>([]);
   const [profileInProgressMsg, setProfileInProgressMsg] = useState<string | null>(null);
@@ -78,21 +79,28 @@ export function ProfileView(): React.JSX.Element {
   const [sortField, setSortField] = useState<SortField>('columnName');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
-  const [sourcesState, setSourcesState] = useState<{ project: string | null; names: string[]; loaded: boolean }>(() => ({ project: selectedProject, names: [], loaded: false }));
+  const [sourcesState, setSourcesState] = useState<{ project: string | null; names: string[]; loaded: boolean }>(() => ({ project: useUIStore.getState().selectedProject, names: [], loaded: false }));
   const [selectedSource, setSelectedSource] = useState('');
+  const semanticSeqByColRef = useRef(new Map<string, number>());
+  const profilingRef = useRef(false);
+
+  const { selectedProject, captureGuard } = useProjectGuard(() => {
+    semanticSeqByColRef.current.clear();
+    profilingRef.current = false;
+    setIsProfiling(false);
+    setSourcesState({ project: useUIStore.getState().selectedProject, names: [], loaded: false });
+    setSelectedSource('');
+    setLiveProfiles([]);
+    setProfileInProgressMsg(null);
+    setSamplePageIndex(0);
+  });
+
   const projectMatched = sourcesState.project === selectedProject;
   const availableSources = projectMatched ? sourcesState.names : [];
   const sourcesLoaded = projectMatched && sourcesState.loaded;
   const activeSource = selectedSource && availableSources.includes(selectedSource) ? selectedSource : (availableSources[0] ?? '');
-
-  const prevProjectRef = useRef(selectedProject), projEpochRef = useRef(0), activeSourceRef = useRef(activeSource);
+  const activeSourceRef = useRef(activeSource);
   activeSourceRef.current = activeSource;
-  useEffect(() => {
-    if (prevProjectRef.current === selectedProject) return;
-    prevProjectRef.current = selectedProject; projEpochRef.current += 1;
-    setSourcesState({ project: selectedProject, names: [], loaded: false });
-    setSelectedSource(''); setLiveProfiles([]); setProfileInProgressMsg(null); setSamplePageIndex(0);
-  }, [selectedProject]);
 
   useEffect(() => {
     if (!client) return;
@@ -109,7 +117,7 @@ export function ProfileView(): React.JSX.Element {
     let a = true;
     void (async () => {
       try {
-        const res = await client.get<ProfileResponseSchema>('/api/v1/profile', { source_name: activeSource });
+        const res = await client.get<ProfileResponse>('/api/v1/profile', { source_name: activeSource });
         if (!a || !res) return;
         const resolved = asStr(res.source, activeSource);
         const mapped = Array.isArray(res.columns) ? res.columns.map((c, i) => mapRawColumn(c as unknown as Record<string, unknown>, i, resolved)) : [];
@@ -126,7 +134,7 @@ export function ProfileView(): React.JSX.Element {
           setLiveProfiles([]);
         } else {
           setProfileInProgressMsg(null);
-          showToast.error(`Failed to load profile summary: ${err instanceof Error ? err.message : String(err)}`);
+          showToast.problem('Failed to load profile summary', err);
         }
       }
     })();
@@ -135,21 +143,50 @@ export function ProfileView(): React.JSX.Element {
 
   const handleSemanticChange = async (col: string, next: string) => {
     if (!activeSource) return;
-    const reqSource = activeSource, ep = projEpochRef.current, reqProj = useUIStore.getState().selectedProject;
-    const sameProj = () => ep === projEpochRef.current && useUIStore.getState().selectedProject === reqProj;
-    const sameSource = () => sameProj() && activeSourceRef.current === reqSource;
+    const reqSource = activeSource;
+    const isProjStale = captureGuard();
+    const colKey = `${reqSource}::${col}`;
+    const colSeq = (semanticSeqByColRef.current.get(colKey) ?? 0) + 1;
+    semanticSeqByColRef.current.set(colKey, colSeq);
+    const isLatestForCol = () => !isProjStale() && semanticSeqByColRef.current.get(colKey) === colSeq;
+    const sameSourceLatest = () => isLatestForCol() && activeSourceRef.current === reqSource;
     const prevType = liveProfiles.find((p) => p.columnName === col)?.semanticType;
     setLiveProfiles((prev) => prev.map((p) => (p.columnName === col ? { ...p, semanticType: next } : p)));
     if (!client) return;
     try {
       await client.put('/api/v1/profile/semantic-types', { source_name: reqSource, semantic_types: { [col]: next } });
-      if (!sameProj()) return;
+      if (!isLatestForCol()) return;
       markDownstreamStale('ingest', `Semantic type updated for ${col}`);
       showToast.success(`Updated semantic type for "${col}" to ${next}.`);
     } catch (err: unknown) {
-      if (sameSource()) setLiveProfiles((prev) => prev.map((p) => (p.columnName === col ? { ...p, semanticType: prevType } : p)));
-      if (sameProj()) showToast.error(`Failed to update semantic type: ${err instanceof Error ? err.message : String(err)}`);
+      if (sameSourceLatest()) setLiveProfiles((prev) => prev.map((p) => (p.columnName === col ? { ...p, semanticType: prevType } : p)));
+      if (isLatestForCol()) showToast.problem('Failed to update semantic type', err);
     }
+  };
+
+  const handleRunProfile = () => {
+    if (!client || !activeSource || profilingRef.current) return;
+    const isStale = captureGuard();
+    profilingRef.current = true;
+    setIsProfiling(true);
+    void client
+      .post<{ job_id?: string }>('/api/v1/profile', { source_name: activeSource })
+      .then((res) => {
+        if (isStale()) return;
+        showToast.info('Column profiling started.');
+        if (res?.job_id) {
+          useJobProgressStore.getState().updateProgress({ jobId: res.job_id, progress: 0, status: 'queued' });
+        }
+      })
+      .catch((err: unknown) => {
+        if (!isStale()) showToast.problem('', err);
+      })
+      .finally(() => {
+        if (!isStale()) {
+          profilingRef.current = false;
+          setIsProfiling(false);
+        }
+      });
   };
 
   const displayed = useMemo(() => (projectMatched ? liveProfiles : []), [projectMatched, liveProfiles]);
@@ -218,7 +255,7 @@ export function ProfileView(): React.JSX.Element {
         ) : sourcesLoaded && profileInProgressMsg ? (
           <Card withBorder padding="xl" role="status" data-testid="profile-in-progress-state" className="text-center"><Activity className="w-5 h-5 mx-auto text-primary mb-2" /><Text size="sm" fw={600} mb={4}>Profiling in Progress</Text><Text size="xs" c="dimmed">{profileInProgressMsg}</Text></Card>
         ) : sourcesLoaded ? (
-          <Card withBorder padding="xl" className="text-center"><Text size="xs" c="dimmed" mb="sm">No column profiles available. Ingest source tables to view column quality metrics.</Text><Button size="xs" data-testid="run-profile-btn" loading={isProfiling} disabled={!client || !activeSource || availableSources.length === 0} onClick={() => { if (!client || !activeSource) return; setIsProfiling(true); void client.post<{ job_id?: string }>('/api/v1/profile', { source_name: activeSource }).then((res) => { showToast.info('Column profiling started.'); if (res?.job_id) { useJobProgressStore.getState().updateProgress({ jobId: res.job_id, progress: 0, status: 'queued' }); } }).catch((err: unknown) => showToast.error(err instanceof Error ? err.message : String(err))).finally(() => setIsProfiling(false)); }}>Run Profile</Button></Card>
+          <Card withBorder padding="xl" className="text-center"><Text size="xs" c="dimmed" mb="sm">No column profiles available. Ingest source tables to view column quality metrics.</Text><Button size="xs" data-testid="run-profile-btn" loading={isProfiling} disabled={!client || !activeSource || availableSources.length === 0} onClick={handleRunProfile}>Run Profile</Button></Card>
         ) : null}
         <SampleRecordsCard activeSource={activeSource} projectMatched={projectMatched} displayedColumns={displayedColumns} samplePageIndex={samplePageIndex} onPageChange={setSamplePageIndex} doneAt={doneAt} />
       </div>

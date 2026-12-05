@@ -19,11 +19,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 
-from fused_engine.api.deps import fetch_records_by_uids, find_scored_source, get_current_store, preferred_uid_from_cfg, prob, require_ident, verify_token, write_safe_text_export
+from fused_engine.api.deps import fetch_records_by_uids, find_scored_parquets, find_scored_source, get_current_store, preferred_uid_from_cfg, prob, require_ident, verify_token, write_safe_text_export
 from fused_engine.cache import invalidate_cache_sync
-from fused_engine.cluster.incremental import _clusters_uid_sql, _configured_source_canon_map, _parse_bridge_candidates, _qualify_uid_sql
+from fused_engine.cluster.incremental import _clusters_uid_sql, _configured_source_canon_map, _parse_bridge_candidates, _should_mount_active_clusters
 from fused_engine.cluster.runner import _model_version_variants, apply_bridge_resolution_to_clusters, match_incremental_subgraph, persist_incremental_results, resolve_clusters_uid_col, rollback_incremental_staging
-from fused_engine.export import EXCEL_MAX_DATA_ROWS, run_export_job
+from fused_engine.export import collect_lineage_libraries, intra_cluster_weights_cte_sql, is_multisource_clusters, resolve_export_destination, run_export_job, scored_pair_info
+from fused_engine.export import execute_clusters_export_job as execute_clusters_export_job
 from fused_engine.ingest import _validate_source_file, get_effective_sources_dir, open_source_sql
 from fused_engine.jobs.manager import job_manager
 from fused_engine.libraries import SynonymStore
@@ -41,14 +42,13 @@ from fused_engine.sqlutil import (
     drop_rel,
     escape_identifier,
     invalidate_tf_cache,
-    normalize_link_mode,
     project_select_sql,
     replace_atomic,
     resolve_active_clusters_table,
     resolve_input_tables,
     resolve_link_type,
-    resolve_pair_id_col,
     resolve_unique_id_col,
+    sql_str,
     table_exists,
     validate_where_clause,
 )
@@ -61,6 +61,9 @@ if TYPE_CHECKING:
 
 router = APIRouter(tags=["Outputs"], dependencies=[Depends(verify_token)])
 _resolve_clusters_uid_col = resolve_clusters_uid_col
+_is_multisource_clusters = is_multisource_clusters
+_scored_pair_info = scored_pair_info
+_intra_cluster_weights_cte_sql = intra_cluster_weights_cte_sql
 
 
 @router.post("/outputs/export", response_model=JobSubmitResponse, status_code=status.HTTP_202_ACCEPTED)
@@ -72,6 +75,12 @@ def submit_export(req: ExportRequest, store: ProjectStore = Depends(get_current_
             validate_where_clause(req.where_clause)
         except ReadOnlySQLViolationError as exc:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    fmt_key = "xlsx" if str(req.export_type or "").strip().lower() == "excel" else (req.format or "csv").strip().lower()
+    allowed_suffixes = {"xlsx": (".xlsx",), "csv": (".csv",), "tsv": (".tsv", ".csv"), "parquet": (".parquet", ".pq")}.get(fmt_key, ())
+    try:
+        resolve_export_destination(req.destination_path, store, allowed_suffixes=allowed_suffixes, mkdir=False)
+    except (ValueError, OSError) as exc:
+        raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "INVALID_EXPORT_DESTINATION", str(exc), "Provide a valid writable export destination path.") from exc
     use_weighted_clusters = req.table_name is None and req.export_type in (None, "clusters", "excel")
     runner = execute_clusters_export_job if use_weighted_clusters else run_export_job
     return JobSubmitResponse(job_id=job_manager.submit_job(store=store, kind="export", params=req.model_dump(), runner=runner), message=f"Export job ({req.export_type}) queued")
@@ -81,23 +90,6 @@ def submit_export(req: ExportRequest, store: ProjectStore = Depends(get_current_
 def submit_excel_export(req: ExportRequest, store: ProjectStore = Depends(get_current_store)) -> JobSubmitResponse:
     req.format = "xlsx"
     return submit_export(req=req, store=store)
-
-
-def _collect_libraries_snapshot(store: ProjectStore, cfg: Mapping[str, Any]) -> list[dict[str, Any]]:
-    snapshot: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, str]] = set()
-    with contextlib.suppress(Exception):
-        proj_syns, _ = SynonymStore(store).list_synonyms(scope="project", unconstrained_export=True)
-        for syn in proj_syns:
-            key = (str(syn.category), str(syn.term))
-            seen_keys.add(key)
-            snapshot.append({"id": str(syn.id), "category": str(syn.category), "term": str(syn.term), "canonical": str(syn.canonical), "variants": [str(v) for v in (syn.variants_json or [])], "scope": str(syn.scope)})
-    for entry in cfg.get("libraries") or ():
-        if isinstance(entry, Mapping):
-            key = (str(entry.get("category", "")), str(entry.get("term", "")))
-            if key not in seen_keys:
-                snapshot.append(dict(entry))
-    return snapshot
 
 
 @router.get("/outputs/model-package", response_model=ModelPackageResponse)
@@ -115,7 +107,7 @@ def get_model_package(model_version: str | None = Query(None), destination_path:
         model_version=target_version,
         splink_settings=splink_settings,
         macros_config=cfg.get("macros") or [],
-        libraries_snapshot=_collect_libraries_snapshot(store, cfg),
+        libraries_snapshot=collect_lineage_libraries(store, cfg),
         exported_at=datetime.now(UTC).isoformat(),
         seed=int(prov["seed"]),
         settings_hash16=str(prov["settings_hash16"]),
@@ -200,6 +192,20 @@ def _resolve_incremental_model(con: Any, store: ProjectStore, cfg: Mapping[str, 
     model_ver = found_ver or canonical_model_version_id(clean_req or str(cfg.get("active_model_version") or "").strip() or "v0001")
     fallback_tbl = (cand if SAFE_IDENTIFIER_REGEX.match(cand := f"clusters_{model_ver}") else "clusters") if clean_req else "clusters"
     return model_ver, threshold_w, tbl or fallback_tbl
+
+
+def _resolve_incremental_edges_table(con: Any, store: ProjectStore, clusters_tbl: str, model_ver: str) -> str:
+    for v in _model_version_variants(model_ver):
+        if SAFE_IDENTIFIER_REGEX.match(cand := f"scored_{v}") and table_exists(con, cand):
+            return cand
+    if _should_mount_active_clusters(store, clusters_tbl, model_ver):
+        return "scored_pairs"
+    cand_ver = f"scored_{canonical_model_version_id(model_ver)}"
+    if not SAFE_IDENTIFIER_REGEX.match(cand_ver):
+        return "scored_pairs"
+    if pqs := find_scored_parquets(store, model_ver, fallback_any=False):
+        con.execute(f"CREATE OR REPLACE VIEW {escape_identifier(cand_ver)} AS SELECT * FROM read_parquet([{', '.join(sql_str(p.resolve()) for p in pqs)}], union_by_name=true)")  # noqa: S608
+    return cand_ver
 
 
 def _mark_stages_stale(session: Any, stages: Sequence[str], reason: str) -> None:
@@ -299,14 +305,14 @@ class _DeltaSourceStage:
         q_delta = escape_identifier(self.delta_stg)
         q_duid = escape_identifier(self.d_uid)
         d_cols = ", ".join(escape_identifier(c) for c in describe_cols(con, self.delta_stg))
-        dedup = f"SELECT {d_cols} FROM {q_delta} QUALIFY row_number() OVER (PARTITION BY CAST({q_duid} AS VARCHAR) ORDER BY rowid DESC) = 1"
+        dedup = f"SELECT {d_cols} FROM {q_delta} QUALIFY row_number() OVER (PARTITION BY CAST({q_duid} AS VARCHAR) ORDER BY rowid DESC) = 1"  # noqa: S608
         if not self.bak_ref:
             return dedup
         bak_cols = ", ".join(f"b.{escape_identifier(c)}" for c in describe_cols(con, self.bak_ref))
         bak_uid = resolve_unique_id_col(con, self.bak_ref, cfg=self.orig_cfg, source_name=self.source_name)
         q_buid = escape_identifier(bak_uid)
         return (
-            f"WITH dedup_delta AS ({dedup}) SELECT {bak_cols} FROM {escape_identifier(self.bak_ref)} b ANTI JOIN dedup_delta d ON CAST(b.{q_buid} AS VARCHAR) = CAST(d.{q_duid} AS VARCHAR) UNION ALL BY NAME SELECT {d_cols} FROM dedup_delta"
+            f"WITH dedup_delta AS ({dedup}) SELECT {bak_cols} FROM {escape_identifier(self.bak_ref)} b ANTI JOIN dedup_delta d ON CAST(b.{q_buid} AS VARCHAR) = CAST(d.{q_duid} AS VARCHAR) UNION ALL BY NAME SELECT {d_cols} FROM dedup_delta"  # noqa: S608
         )
 
     def append_chunk(self, con: Any, chunk_records: Sequence[Mapping[str, Any]]) -> None:
@@ -318,10 +324,10 @@ class _DeltaSourceStage:
         try:
             projs = ", ".join(f"TRY_CAST({escape_identifier(c)} AS {t}) AS {escape_identifier(c)}" for c, t in self.stage_cols)
             if not self.has_delta:
-                con.execute(f"CREATE OR REPLACE TABLE {escape_identifier(self.delta_stg)} AS SELECT {projs} FROM {escape_identifier(av)}")
+                con.execute(f"CREATE OR REPLACE TABLE {escape_identifier(self.delta_stg)} AS SELECT {projs} FROM {escape_identifier(av)}")  # noqa: S608
                 self.has_delta = True
             else:
-                con.execute(f"INSERT INTO {escape_identifier(self.delta_stg)} BY NAME SELECT {projs} FROM {escape_identifier(av)}")
+                con.execute(f"INSERT INTO {escape_identifier(self.delta_stg)} BY NAME SELECT {projs} FROM {escape_identifier(av)}")  # noqa: S608
         finally:
             with contextlib.suppress(Exception):
                 con.unregister(av)
@@ -420,17 +426,17 @@ class _DeltaSourceStage:
                 with contextlib.suppress(OSError):
                     self.target_pq.unlink(missing_ok=True)
         drop_rel(con, self.tbl)
-        if self.bak_ref == self.bak_tbl and table_exists(con, self.bak_tbl):
-            con.execute(f"ALTER TABLE {escape_identifier(self.bak_tbl)} RENAME TO {escape_identifier(self.tbl)}")
-        elif self.orig_view_sql:
+        if self.orig_view_sql:
             con.execute(self.orig_view_sql)
+        elif self.bak_ref == self.bak_tbl and table_exists(con, self.bak_tbl):
+            con.execute(f"ALTER TABLE {escape_identifier(self.bak_tbl)} RENAME TO {escape_identifier(self.tbl)}")
         self.cleanup_temp(con)
 
 
 def _existing_stage_row_offset(con: Any, stage: _DeltaSourceStage | None) -> int:
     if stage is None or not stage.bak_ref or not table_exists(con, stage.bak_ref):
         return 0
-    row = con.execute(f"SELECT COUNT(*) FROM {escape_identifier(stage.bak_ref)}").fetchone()
+    row = con.execute(f"SELECT COUNT(*) FROM {escape_identifier(stage.bak_ref)}").fetchone()  # noqa: S608
     return int(row[0]) if row and row[0] else 0
 
 
@@ -456,12 +462,15 @@ def _run_incremental_batches(
     all_bridges: list[dict[str, Any]] = []
     has_records = False
     base_offset = _existing_stage_row_offset(con, stage)
+    edges_tbl = _resolve_incremental_edges_table(con, store, clusters_tbl, model_ver)
     while rel is not None and (chunk := rel.fetchmany(10_000)):
         ctx.check_cancelled()
         has_records = True
         chunk_records = _normalize_chunk_records(chunk, cols, uid_col, req.source_name, base_offset + total_ingested)
         total_ingested += len(chunk_records)
-        inc_out = match_incremental_subgraph(con, store, chunk_records, clusters_table=clusters_tbl, threshold_weight=threshold_w, model_version=model_ver, persist=False, job_id=ctx.job_id, force_rescore=force_rescore)
+        inc_out = match_incremental_subgraph(
+            con, store, chunk_records, clusters_table=clusters_tbl, existing_edges_table=edges_tbl, threshold_weight=threshold_w, model_version=model_ver, persist=False, job_id=ctx.job_id, force_rescore=force_rescore
+        )
         att, sng, br_cnt = _tally_incremental_batch(inc_out, all_bridges)
         directly_attached += att
         new_singletons += sng
@@ -470,12 +479,14 @@ def _run_incremental_batches(
             stage.append_chunk(con, chunk_records)
     ctx.check_cancelled()
     if not has_records:
-        att, sng, br_cnt = _tally_incremental_batch(match_incremental_subgraph(con, store, [], clusters_table=clusters_tbl, threshold_weight=threshold_w, model_version=model_ver, persist=False, job_id=ctx.job_id), all_bridges)
+        att, sng, br_cnt = _tally_incremental_batch(
+            match_incremental_subgraph(con, store, [], clusters_table=clusters_tbl, existing_edges_table=edges_tbl, threshold_weight=threshold_w, model_version=model_ver, persist=False, job_id=ctx.job_id), all_bridges
+        )
         directly_attached += att
         new_singletons += sng
         bridge_items_queued += br_cnt
     on_commit = (lambda: stage.commit(con)) if (stage is not None and has_records) else None
-    persist_incremental_results(con, store, [], all_bridges, clusters_table=clusters_tbl, model_version=model_ver, total_records=total_ingested, job_id=ctx.job_id, on_commit=on_commit)
+    persist_incremental_results(con, store, [], all_bridges, clusters_table=clusters_tbl, existing_edges_table=edges_tbl, model_version=model_ver, total_records=total_ingested, job_id=ctx.job_id, on_commit=on_commit)
     return total_ingested, directly_attached, new_singletons, bridge_items_queued
 
 
@@ -561,145 +572,24 @@ def _resolve_clusters_context(con: Any, store: ProjectStore, model_version: str 
     return tbl, threshold, find_scored_source(store, eff_ver, fallback_any=clean_req is None), cfg, hb_cutoff
 
 
-def _is_multisource_clusters(con: Any, clusters_tbl: str, cfg: Mapping[str, Any] | None, *, scored_src: str | None = '"scored_pairs"') -> bool:  # noqa: C901  # ponytail: split when next touched
-    cl_cols = {c.lower() for c in describe_cols(con, clusters_tbl)}
-    if "source_dataset" in cl_cols:
-        return True
-    eff_cfg = dict(cfg) if cfg else {}
-    sources = eff_cfg.get("sources") or []
-    if sources:
-        return resolve_link_type(eff_cfg, len(sources)) != "dedupe_only"
-    if eff_cfg and normalize_link_mode(eff_cfg.get("link_mode")) in ("dedupe", "dedupe_only"):
-        return False
-    if scored_src:
-        is_tbl = not scored_src.lstrip().lower().startswith("read_parquet")
-        if not is_tbl or table_exists(con, scored_src):
-            sp_cols = {c.lower() for c in describe_cols(con, scored_src, is_table=is_tbl)}
-            if {"source_dataset_l", "source_dataset_r"} <= sp_cols:
-                sl_c = "LOWER(regexp_replace(TRIM(CAST(source_dataset_l AS VARCHAR)), '^(norm_|src_)', '', 'i'))"
-                sr_c = "LOWER(regexp_replace(TRIM(CAST(source_dataset_r AS VARCHAR)), '^(norm_|src_)', '', 'i'))"
-                if con.execute(f"SELECT 1 FROM {scored_src} WHERE {sl_c} != {sr_c} LIMIT 1").fetchone() is not None:
-                    return True
-                if con.execute(f"SELECT 1 FROM {scored_src} WHERE {sl_c} != (SELECT {sl_c} FROM {scored_src} LIMIT 1) LIMIT 1").fetchone() is not None:
-                    return True
-    return False
-
-
-def _scored_pair_info(con: Any, use_composite: bool, *, scored_src: str | None = '"scored_pairs"', preferred_uid: str | None = None, source_canon_map: Mapping[str, str] | None = None) -> tuple[list[str], str, str, str] | None:
-    if not scored_src:
-        return None
-    is_tbl = not scored_src.lstrip().lower().startswith("read_parquet")
-    if is_tbl and not table_exists(con, scored_src):
-        return None
-    p_cols = describe_cols(con, scored_src, is_table=is_tbl)
-    lmap = {c.lower(): c for c in p_cols}
-    uid_l = resolve_pair_id_col(p_cols, "l", preferred_uid=preferred_uid, default="unique_id_l") or "unique_id_l"
-    uid_r = resolve_pair_id_col(p_cols, "r", preferred_uid=preferred_uid, default="unique_id_r") or "unique_id_r"
-    ql, qr = f"s.{escape_identifier(uid_l)}", f"s.{escape_identifier(uid_r)}"
-    if use_composite and "source_dataset_l" in lmap and "source_dataset_r" in lmap:
-        sl, sr = f"s.{escape_identifier(lmap['source_dataset_l'])}", f"s.{escape_identifier(lmap['source_dataset_r'])}"
-        return p_cols, scored_src, _qualify_uid_sql(ql, sl, source_canon_map, lower_pfx=True), _qualify_uid_sql(qr, sr, source_canon_map, lower_pfx=True)
-    return p_cols, scored_src, f"CAST({ql} AS VARCHAR)", f"CAST({qr} AS VARCHAR)"
-
-
-def _intra_cluster_weights_cte_sql(sp_info: tuple[list[str], str, str, str], threshold_sql: str) -> str:
-    _, sp_ref, sp_l, sp_r = sp_info
-    return (
-        f"intra_edges AS (SELECT m1.cluster_id, LEAST({sp_l}, {sp_r}) AS u_a, GREATEST({sp_l}, {sp_r}) AS u_b, MAX(COALESCE(s.match_weight, 0.0))::DOUBLE AS edge_weight "
-        f"FROM {sp_ref} s JOIN members m1 ON {sp_l} = m1.uid JOIN members m2 ON {sp_r} = m2.uid AND m1.cluster_id = m2.cluster_id "
-        f"WHERE COALESCE(s.match_weight, 0.0) >= {threshold_sql} AND {sp_l} != {sp_r} GROUP BY 1, 2, 3), "
-        f"edge_counts AS (SELECT cluster_id, COUNT(*)::DOUBLE AS edge_cnt, ROUND(MIN(edge_weight), 4)::DOUBLE AS min_weight, ROUND(MAX(edge_weight), 4)::DOUBLE AS max_weight, ROUND(AVG(edge_weight), 4)::DOUBLE AS mean_weight FROM intra_edges GROUP BY cluster_id)"
-    )
-
-
-def _resolve_export_clusters_table(con: Any, raw_mv: str | None) -> str | None:
-    if raw_mv:
-        cands = [f"clusters_{v}" for v in _model_version_variants(raw_mv)]
-        return next((t for t in cands if SAFE_IDENTIFIER_REGEX.match(t) and table_exists(con, t)), None)
-    return resolve_active_clusters_table(con)
-
-
-def _create_weighted_clusters_export_view(con: Any, store: ProjectStore, tbl: str, raw_mv: str | None) -> str | None:
-    cl_cols = describe_cols(con, tbl)
-    if {"min_weight", "max_weight", "mean_weight"} <= {c.lower() for c in cl_cols}:
-        return None
-    _, threshold, scored_src, cfg, _ = _resolve_clusters_context(con, store, raw_mv)
-    q_tbl = escape_identifier(tbl)
-    c_uid_col = _resolve_clusters_uid_col(con, tbl, cfg)
-    use_comp = _is_multisource_clusters(con, tbl, cfg, scored_src=scored_src)
-    src_canon_map = _configured_source_canon_map(cfg) if use_comp else None
-    pref_uid = preferred_uid_from_cfg(cfg) or c_uid_col
-    sp_info = _scored_pair_info(con, use_comp, scored_src=scored_src, preferred_uid=pref_uid, source_canon_map=src_canon_map)
-    proj_cols = ", ".join(f"c.{escape_identifier(c)}" for c in cl_cols)
-    view_name = f"_fused_exp_clusters_{uuid.uuid4().hex[:8]}"
-    q_view = escape_identifier(view_name)
-    if sp_info is None:
-        con.execute(f"CREATE OR REPLACE VIEW {q_view} AS SELECT {proj_cols}, NULL::DOUBLE AS min_weight, NULL::DOUBLE AS max_weight, NULL::DOUBLE AS mean_weight FROM {q_tbl} c")
-        return view_name
-    m_uid = _clusters_uid_sql({c.lower() for c in cl_cols}, alias="c", is_ms=use_comp, source_canon_map=src_canon_map, lower_pfx=True, uid_col=c_uid_col)
-    sizes_cte = f"cluster_sizes AS (SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size FROM {q_tbl} GROUP BY cluster_id)"
-    members_cte = f"members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cluster_id, {m_uid} AS uid FROM {q_tbl} c JOIN cluster_sizes cs ON CAST(c.cluster_id AS VARCHAR) = cs.cluster_id WHERE cs.size > 1)"
-    weights_cte = _intra_cluster_weights_cte_sql(sp_info, repr(float(threshold)))
-    con.execute(
-        f"CREATE OR REPLACE VIEW {q_view} AS WITH {sizes_cte}, {members_cte}, {weights_cte} "
-        f"SELECT {proj_cols}, ec.min_weight, ec.max_weight, ec.mean_weight FROM {q_tbl} c LEFT JOIN edge_counts ec ON CAST(c.cluster_id AS VARCHAR) = ec.cluster_id"
-    )
-    return view_name
-
-
-def _check_excel_cluster_row_limit(con: Any, tbl: str, orig_params: Mapping[str, Any]) -> bool:
-    fmt = str(orig_params.get("format") or "parquet").lower()
-    exp_type = str(orig_params.get("export_type") or "").lower()
-    if fmt not in ("excel", "xlsx") and exp_type != "excel":
-        return False
-    where = orig_params.get("where_clause")
-    if where:
-        validate_where_clause(str(where))
-    w_sql = f" WHERE {where}" if where else ""
-    cnt_row = con.execute(f"SELECT COUNT(*) FROM {escape_identifier(tbl)}{w_sql}").fetchone()
-    if (n := int((cnt_row or [0])[0] or 0)) > EXCEL_MAX_DATA_ROWS:
-        raise ValueError(f"EXCEL_ROW_LIMIT_EXCEEDED: {n:,} > {EXCEL_MAX_DATA_ROWS:,}")
-    return True
-
-
-def execute_clusters_export_job(ctx: JobContext) -> Path:
-    view_name: str | None = None
-    orig_params = dict(ctx.params or {})
-    raw_mv = str(orig_params["model_version"]) if orig_params.get("model_version") else None
-    excel_checked = False
-    with contextlib.closing(ctx.get_duckdb_cursor()) as con:
-        if (tbl := _resolve_export_clusters_table(con, raw_mv)) is not None:
-            excel_checked = _check_excel_cluster_row_limit(con, tbl, orig_params)
-            view_name = _create_weighted_clusters_export_view(con, ctx.store, tbl, raw_mv)
-    if view_name is not None or excel_checked:
-        ctx.params = {**orig_params, **({"table_name": view_name} if view_name is not None else {}), **({"_excel_count_checked": True} if excel_checked else {})}
-    try:
-        return run_export_job(ctx)
-    finally:
-        ctx.params = orig_params
-        if view_name is not None:
-            with contextlib.closing(ctx.store.get_duckdb_cursor()) as dcon:
-                drop_rel(dcon, view_name)
-
-
 def _build_scored_clusters_query(q_tbl: str, q_c_uid: str, m_uid: str, weights_cte: str, *, hb_cutoff: int, threshold: float, limit: int, offset: int, min_density: float | None) -> tuple[str, list[float]]:
     hb_edge_cutoff = max(5000, hb_cutoff * 10)
     filter_density = min_density is not None and min_density > 0.0
     cte_limit = "" if filter_density else f" ORDER BY size DESC, cluster_id LIMIT {int(limit)} OFFSET {int(offset)}"
     density_expr = "CASE WHEN tc.size <= 1 THEN 1.0::DOUBLE ELSE LEAST(1.0::DOUBLE, (2.0 * COALESCE(ec.edge_cnt, 0.0)) / (tc.size::DOUBLE * (tc.size - 1)::DOUBLE)) END"
     base_ctes = (
-        f"WITH top_clusters AS (SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label FROM {q_tbl} GROUP BY cluster_id{cte_limit}), "
+        f"WITH top_clusters AS (SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label FROM {q_tbl} GROUP BY cluster_id{cte_limit}), "  # noqa: S608
         f"members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cluster_id, {m_uid} AS uid FROM {q_tbl} c JOIN top_clusters tc ON CAST(c.cluster_id AS VARCHAR) = tc.cluster_id WHERE tc.size > 1), "
         f"{weights_cte}"
     )
     select_body = (
-        f"SELECT tc.cluster_id, tc.size, {density_expr} AS density, "
+        f"SELECT tc.cluster_id, tc.size, {density_expr} AS density, "  # noqa: S608
         f"(tc.size > {hb_cutoff} OR COALESCE(ec.edge_cnt, 0) > {hb_edge_cutoff}) AS is_oversized_hairball, "
         f"tc.canonical_label, ec.min_weight, ec.max_weight, ec.mean_weight "
         f"FROM top_clusters tc LEFT JOIN edge_counts ec ON tc.cluster_id = ec.cluster_id"
     )
     if min_density is not None and min_density > 0.0:
-        sql = f"{base_ctes}, scored_clusters AS ({select_body}) SELECT cluster_id, size, density, is_oversized_hairball, canonical_label, min_weight, max_weight, mean_weight FROM scored_clusters WHERE density >= ? ORDER BY size DESC, cluster_id LIMIT {int(limit)} OFFSET {int(offset)}"
+        sql = f"{base_ctes}, scored_clusters AS ({select_body}) SELECT cluster_id, size, density, is_oversized_hairball, canonical_label, min_weight, max_weight, mean_weight FROM scored_clusters WHERE density >= ? ORDER BY size DESC, cluster_id LIMIT {int(limit)} OFFSET {int(offset)}"  # noqa: S608
         return sql, [threshold, float(min_density)]
     return f"{base_ctes} {select_body} ORDER BY tc.size DESC, tc.cluster_id", [threshold]
 
@@ -726,7 +616,7 @@ def list_clusters(
             if (sp_info := _scored_pair_info(con, use_comp, scored_src=scored_src, preferred_uid=pref_uid, source_canon_map=src_canon_map)) is None:
                 raw_unscored = (
                     con.sql(
-                        f"SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, 1.0::DOUBLE AS density, (COUNT(*) > {hb_cutoff}) AS is_oversized_hairball, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label, NULL::DOUBLE AS min_weight, NULL::DOUBLE AS max_weight, NULL::DOUBLE AS mean_weight FROM {q_tbl} GROUP BY cluster_id ORDER BY size DESC, cluster_id LIMIT {int(limit)} OFFSET {int(offset)}"
+                        f"SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, 1.0::DOUBLE AS density, (COUNT(*) > {hb_cutoff}) AS is_oversized_hairball, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label, NULL::DOUBLE AS min_weight, NULL::DOUBLE AS max_weight, NULL::DOUBLE AS mean_weight FROM {q_tbl} GROUP BY cluster_id ORDER BY size DESC, cluster_id LIMIT {int(limit)} OFFSET {int(offset)}"  # noqa: S608
                     )
                     .to_arrow_table()
                     .to_pylist()
@@ -847,28 +737,37 @@ def _query_cluster_edges_and_stats(
     s_proj = ", ".join(f"s.{escape_identifier(c)}" for c in p_cols)
     e_proj = ", ".join(escape_identifier(c) for c in p_cols)
     mw_col = next((c for c in p_cols if c.lower() == "match_weight"), None)
-    mw_ord = f"COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0) DESC, " if mw_col is not None else ""
-    cte_sql = (
-        f"WITH uid_set AS (SELECT DISTINCT {m_uid} AS uid FROM {q_tbl} c WHERE CAST(c.cluster_id AS VARCHAR) = ?), "
-        f"cluster_edges AS (SELECT {s_proj} FROM {sp_ref} s JOIN uid_set u1 ON {sp_l} = u1.uid JOIN uid_set u2 ON {sp_r} = u2.uid "
-        f"WHERE COALESCE(s.match_weight, 0.0) >= ? AND {sp_l} != {sp_r} "
-        f"QUALIFY ROW_NUMBER() OVER (PARTITION BY LEAST({sp_l}, {sp_r}), GREATEST({sp_l}, {sp_r}) ORDER BY {mw_ord}{sp_l} ASC, {sp_r} ASC) = 1) "
-    )
     if mw_col is not None:
         q_mw = escape_identifier(mw_col)
-        agg_sql = f"{cte_sql}SELECT COUNT(*)::INT, ROUND(MIN(CAST({q_mw} AS DOUBLE)), 4), ROUND(MAX(CAST({q_mw} AS DOUBLE)), 4), ROUND(AVG(CAST({q_mw} AS DOUBLE)), 4) FROM cluster_edges"
+        mw_ord = f"COALESCE(CAST(s.{q_mw} AS DOUBLE), 0.0) DESC, "
+        mw_where = f"COALESCE(CAST(s.{q_mw} AS DOUBLE), 0.0) >= ? AND "
+        params: list[Any] = [cluster_id, threshold]
+        win_sql = (
+            f"COUNT(*) OVER ()::INT AS __fuse_cnt, ROUND(MIN(CAST({q_mw} AS DOUBLE)) OVER (), 4) AS __fuse_min_w, ROUND(MAX(CAST({q_mw} AS DOUBLE)) OVER (), 4) AS __fuse_max_w, ROUND(AVG(CAST({q_mw} AS DOUBLE)) OVER (), 4) AS __fuse_mean_w"
+        )
         ord_sql = f" ORDER BY COALESCE(CAST({q_mw} AS DOUBLE), 0.0) ASC"
     else:
-        agg_sql = f"{cte_sql}SELECT COUNT(*)::INT, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE FROM cluster_edges"
+        mw_ord = ""
+        mw_where = ""
+        params = [cluster_id]
+        win_sql = "COUNT(*) OVER ()::INT AS __fuse_cnt, NULL::DOUBLE AS __fuse_min_w, NULL::DOUBLE AS __fuse_max_w, NULL::DOUBLE AS __fuse_mean_w"
         ord_sql = ""
-    agg_row = con.execute(agg_sql, [cluster_id, threshold]).fetchone() or (0, None, None, None)
-    total_edges = int(agg_row[0] or 0)
-    if total_edges == 0:
+    cte_sql = (
+        f"WITH uid_set AS (SELECT DISTINCT {m_uid} AS uid FROM {q_tbl} c WHERE CAST(c.cluster_id AS VARCHAR) = ?), "  # noqa: S608
+        f"cluster_edges AS (SELECT {s_proj} FROM {sp_ref} s JOIN uid_set u1 ON {sp_l} = u1.uid JOIN uid_set u2 ON {sp_r} = u2.uid "
+        f"WHERE {mw_where}{sp_l} != {sp_r} "
+        f"QUALIFY ROW_NUMBER() OVER (PARTITION BY LEAST({sp_l}, {sp_r}), GREATEST({sp_l}, {sp_r}) ORDER BY {mw_ord}{sp_l} ASC, {sp_r} ASC) = 1) "
+    )
+    arrow_tbl = con.execute(f"{cte_sql}SELECT {e_proj}, {win_sql} FROM cluster_edges{ord_sql} LIMIT 1000", params).to_arrow_table()  # noqa: S608
+    if arrow_tbl.num_rows == 0:
         return [], 0, False, None, None, None
-    min_w = float(agg_row[1]) if agg_row[1] is not None else None
-    max_w = float(agg_row[2]) if agg_row[2] is not None else None
-    mean_w = float(agg_row[3]) if agg_row[3] is not None else None
-    edges = con.execute(f"{cte_sql}SELECT {e_proj} FROM cluster_edges{ord_sql} LIMIT 1000", [cluster_id, threshold]).to_arrow_table().to_pylist()
+    n_p = len(p_cols)
+    total_edges = int(arrow_tbl.column(n_p)[0].as_py() or 0)
+    min_raw, max_raw, mean_raw = (arrow_tbl.column(n_p + i)[0].as_py() for i in (1, 2, 3))
+    min_w = float(min_raw) if min_raw is not None else None
+    max_w = float(max_raw) if max_raw is not None else None
+    mean_w = float(mean_raw) if mean_raw is not None else None
+    edges = pa.Table.from_arrays(arrow_tbl.columns[:n_p], schema=pa.schema(list(arrow_tbl.schema)[:n_p])).to_pylist()
     return edges, total_edges, total_edges > 1000, min_w, max_w, mean_w
 
 
@@ -880,7 +779,7 @@ def get_cluster_detail(cluster_id: str, model_version: Annotated[str | None, Que
             if tbl is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Cluster '{cluster_id}' not found.")
             q_tbl = escape_identifier(tbl)
-            cnt_row = con.execute(f"SELECT COUNT(*)::INT FROM {q_tbl} WHERE CAST(cluster_id AS VARCHAR) = ?", [cluster_id]).fetchone()
+            cnt_row = con.execute(f"SELECT COUNT(*)::INT FROM {q_tbl} WHERE CAST(cluster_id AS VARCHAR) = ?", [cluster_id]).fetchone()  # noqa: S608
             total_records = int(cnt_row[0]) if cnt_row and cnt_row[0] is not None else 0
             if total_records == 0:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Cluster '{cluster_id}' not found.")

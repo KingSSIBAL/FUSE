@@ -186,7 +186,7 @@ describe('ReviewFocusAndHoldout button double-click guards and retrain error han
 
     failPost = true;
     fireEvent.click(retrainBtn);
-    await waitFor(() => expect(toastSpy).toHaveBeenCalledWith('Retraining failed to start', expect.any(String)));
+    await waitFor(() => expect(toastSpy).toHaveBeenCalledWith('Retraining failed to start: Insufficient labels'));
     expect(retrainBtn.disabled).toBe(false);
     toastSpy.mockRestore();
   });

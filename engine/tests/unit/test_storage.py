@@ -40,6 +40,7 @@ import fused_engine.sqlutil as su
 import fused_engine.storage.database as sdb
 import fused_engine.storage.models as mdl
 import fused_engine.storage.store as store_mod
+from fused_engine import __version__
 from fused_engine.api.deps import set_active_store
 from fused_engine.app import FuseProblemError, _mount_all_routers, create_app
 from fused_engine.governor import LOW_MEMORY_THRESHOLD_BYTES, MIN_DUCKDB_MEMORY_BYTES, MemoryGovernor, MemoryInfo
@@ -197,7 +198,7 @@ def test_c04_sqlite_retry_uow_and_g05_staleness_dag(msg: str, is_op: bool, expec
         c.execute(text("CREATE TABLE ctr (id INT PRIMARY KEY, v INT)"))
         c.execute(text("INSERT INTO ctr VALUES (1, 0)"))
 
-    @sdb.retry_sqlite(max_retries=20, base_delay=0.005, max_delay=0.1, jitter=True)
+    @sdb.retriable_uow(max_retries=20, base_delay=0.005, max_delay=0.1, jitter=True)
     def _inc() -> None:
         with eng.begin() as c:
             c.execute(text("UPDATE ctr SET v = v + 1 WHERE id = 1"))
@@ -259,19 +260,7 @@ def test_f01_lockfile_s09_wal_pragmas_and_backup(tmp_path: Path) -> None:
             row = s.execute(text("SELECT unique_id_l, source_dataset_l, unique_id_r, source_dataset_r, scores_visible FROM labels_current WHERE label_set_id='ls1'")).mappings().one()
             assert (row["unique_id_l"], row["source_dataset_l"], row["unique_id_r"], row["source_dataset_r"], bool(row["scores_visible"])) == ("10", "c", "20", "e", True)
 
-        commit_calls = 0
-        orig_commit_uow = store_mod._commit_uow.__wrapped__  # type: ignore[attr-defined]
-
-        def _flaky_commit(sess: Session) -> None:
-            nonlocal commit_calls
-            commit_calls += 1
-            if commit_calls == 1:
-                raise sqlite3.OperationalError("database is locked")
-            orig_commit_uow(sess)
-
-        with patch.object(store_mod, "_commit_uow", sdb.with_db_retry(rollback_on_retry=False)(_flaky_commit)), st.uow() as s:
-            s.add(mdl.LabelSet(id="ls_retry", name="Retry", kind="human"))
-        assert commit_calls == 2
+        assert not hasattr(sdb, "retry_sqlite")
     finally:
         st.close()
         assert st.holds_lock is False
@@ -327,7 +316,8 @@ async def test_a11_warmup_gate_immediate_light_routes_vs_awaited_heavy_routes(te
     app.state.routers_mounted = False
     assert not app.state.warmup_complete.is_set()
 
-    async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as c:
+    auth_hdrs = {"Authorization": f"Bearer {os.environ['FUSED_TOKEN']}"}
+    async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://127.0.0.1", headers=auth_hdrs) as c:
         r_health = await asyncio.wait_for(c.get("/api/v1/health"), timeout=10.0)
         r_info = await asyncio.wait_for(c.get("/api/v1/system/info"), timeout=10.0)
         r_proj = await asyncio.wait_for(c.get("/api/v1/projects"), timeout=10.0)
@@ -560,7 +550,7 @@ def test_sqlite_engine_memory_timeout_clamp_and_session_factory(tmp_path: Path) 
 def test_sqlite_lock_contention_error_codes() -> None:
     """Verify sqlite_errorname, sqlite_errorcode, and retry_sqlite max_retries validation."""
     with pytest.raises(ValueError, match="max_retries must be at least 1"):
-        sdb.retry_sqlite(max_retries=0)
+        sdb.retriable_uow(max_retries=0)
 
     class _ErrName:
         sqlite_errorname = "SQLITE_LOCKED"
@@ -600,7 +590,7 @@ def test_retry_sqlite_backoff_and_rollback(monkeypatch: pytest.MonkeyPatch) -> N
     sess_direct, sess_held = _FakeSess(), _FakeSess(fail_rollback=True)
     calls = 0
 
-    @sdb.retry_sqlite(max_retries=3, base_delay=0.1, max_delay=0.15, backoff_factor=2.0, jitter=False, rollback_on_retry=True)
+    @sdb.retriable_uow(max_retries=3, base_delay=0.1, max_delay=0.15, backoff_factor=2.0, jitter=False, rollback_on_retry=True)
     def _step(_s: _FakeSess, _h: _Holder) -> str:
         nonlocal calls
         calls += 1
@@ -619,7 +609,7 @@ def test_retry_sqlite_jitter_and_max_retries_boundary(monkeypatch: pytest.Monkey
     monkeypatch.setattr(time, "sleep", sleeps.append)
     monkeypatch.setattr(random, "uniform", lambda _a, _b: 1.25)
 
-    @sdb.retry_sqlite(max_retries=1, base_delay=0.2, jitter=True, rollback_on_retry=False)
+    @sdb.retriable_uow(max_retries=1, base_delay=0.2, jitter=True, rollback_on_retry=False)
     def _once() -> None:
         raise sqlite3.OperationalError("database is busy")
 
@@ -634,7 +624,7 @@ def test_retry_sqlite_jitter_and_max_retries_boundary(monkeypatch: pytest.Monkey
         def rollback(self) -> None:
             self.rollbacks += 1
 
-    @sdb.retry_sqlite(max_retries=2, base_delay=0.2, max_delay=1.0, backoff_factor=2.0, jitter=True, rollback_on_retry=False)
+    @sdb.retriable_uow(max_retries=2, base_delay=0.2, max_delay=1.0, backoff_factor=2.0, jitter=True, rollback_on_retry=False)
     def _jitter_fail(s: _NoRollbackSess) -> None:
         del s
         raise sqlite3.OperationalError("database is locked")
@@ -789,8 +779,8 @@ def test_project_store_lock_table_counts_and_stage_persistence(tmp_path: Path) -
         st.acquire_lock(allow_reentrant=True)
         with pytest.raises(ProjectLockError):
             st.acquire_lock(allow_reentrant=False)
-        st.set_table_count("src_a", 42)
-        st.set_table_count("src_a", 42)
+        st.update_table_count("src_a", 42)
+        st.update_table_count("src_a", 42)
         st.update_table_count("src_b", 7)
         st.clear_table_counts()
         assert st.get_table_counts() == {"src_a": 42, "src_b": 7}
@@ -887,7 +877,7 @@ def test_retry_sqlite_default_params_and_exponential_backoff(monkeypatch: pytest
 
     def_attempts = 0
 
-    @sdb.retry_sqlite()
+    @sdb.retriable_uow()
     def _default_retry() -> str:
         nonlocal def_attempts
         def_attempts += 1
@@ -899,7 +889,7 @@ def test_retry_sqlite_default_params_and_exponential_backoff(monkeypatch: pytest
     assert uni_calls == [(0.5, 1.5)] * 5
     assert sleeps == [pytest.approx(0.05), pytest.approx(0.1), pytest.approx(0.2), pytest.approx(0.4)]
 
-    @sdb.retry_sqlite(max_retries=7, base_delay=0.5, jitter=False)
+    @sdb.retriable_uow(max_retries=7, base_delay=0.5, jitter=False)
     def _cap_retry() -> str:
         raise sqlite3.OperationalError("database is locked")
 
@@ -913,7 +903,7 @@ def test_retry_sqlite_default_params_and_exponential_backoff(monkeypatch: pytest
     monkeypatch.setattr(time, "sleep", exp_sleeps.append)
     exp_calls = 0
 
-    @sdb.retry_sqlite(max_retries=4, base_delay=0.1, max_delay=1.0, backoff_factor=2.0, jitter=False)
+    @sdb.retriable_uow(max_retries=4, base_delay=0.1, max_delay=1.0, backoff_factor=2.0, jitter=False)
     def _exp_retry() -> str:
         nonlocal exp_calls
         exp_calls += 1
@@ -988,7 +978,7 @@ def test_orm_column_defaults_and_staleness_graph_non_invalidating_done() -> None
             lbl = mdl.Label(label_set_id="ls_d", uid_l="1", src_l="a", uid_r="2", src_r="b", reviewer="r", queue_source="q")
             s.add_all([rr, lbl])
             s.commit()
-            assert (meta.id, bc.est_pairs, job.progress, mv.seed, mv.label_count, mv.threshold_weight, mv.applied, rr.current_index, lbl.scores_visible) == (1, 0, 0.0, 42, 0, 0.0, False, 0, False)
+            assert (meta.id, bc.est_pairs, job.progress, mv.seed, mv.label_count, mv.threshold_weight, mv.applied, rr.current_index, lbl.scores_visible) == (1, None, 0.0, 42, 0, 0.0, False, 0, False)
     finally:
         eng.dispose()
 
@@ -1190,3 +1180,281 @@ def test_sqlite_ro_uri_special_chars_and_seed_meta_commit_race(tmp_path: Path, m
         assert race_store._config_cache is None
     finally:
         race_store.close()
+
+
+def test_uow_driver_commit_contention_retries_fresh_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify T2-01 deactivated session on driver commit failure propagates cleanly so @retriable_uow retries with a fresh session."""
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    with ProjectStore.open_project(tmp_path / "uow_deact") as st:
+        commit_fails = 0
+        uow_runs = 0
+        eng = st.get_sqlite_engine()
+
+        def _fail_driver_commit(_conn: Any) -> None:
+            nonlocal commit_fails
+            if commit_fails < 2:
+                commit_fails += 1
+                raise sqlite3.OperationalError("database is locked")
+
+        event.listen(eng, "commit", _fail_driver_commit)
+        try:
+
+            @sdb.retriable_uow(max_retries=5, base_delay=0.001, jitter=False)
+            def _write_uow() -> None:
+                nonlocal uow_runs
+                uow_runs += 1
+                with st.uow() as s:
+                    s.add(mdl.LabelSet(id="ls_retry", name="Retry", kind="human"))
+
+            _write_uow()
+        finally:
+            event.remove(eng, "commit", _fail_driver_commit)
+        assert commit_fails == 2
+        assert uow_runs == 3
+        with st.get_sqlite_session() as s:
+            assert s.get(mdl.LabelSet, "ls_retry") is not None
+
+
+def test_batch_table_counts_padded_model_lookup_and_close_reset(tmp_path: Path) -> None:
+    """Verify PA1-A2-04 batch table counts, PA3-A2-01 padded model lookup, and PA2-A2-05 close() cache reset."""
+    with ProjectStore.open_project(tmp_path / "batch_pad_proj") as st:
+        st.write_parquet_atomic("SELECT 1 AS id", st.cache_dir / "v_tbl.parquet", mount_view_as="v_tbl")
+        st.update_table_count("src_known", 12)
+        assert "v_tbl" in st.hydrated_views
+
+        sql_queries = 0
+        eng = st.get_sqlite_engine()
+
+        def _count_sql(*_a: Any, **_kw: Any) -> None:
+            nonlocal sql_queries
+            sql_queries += 1
+
+        event.listen(eng, "before_cursor_execute", _count_sql)
+        try:
+            for i in range(10):
+                assert st.get_table_count(f"uncached_view_{i}") is None
+            assert st.get_table_count("src_known") == 12
+            assert sql_queries == 0
+
+            with st._lock:
+                st._table_counts_loaded = False
+                st._table_counts_cache.clear()
+            assert st.get_table_count("uncached_cold_1") is None
+            q_after_first = sql_queries
+            assert st.get_table_count("uncached_cold_2") is None
+            assert st.get_table_count("src_known") == 12
+            assert sql_queries == q_after_first
+        finally:
+            event.remove(eng, "before_cursor_execute", _count_sql)
+
+        with st.uow() as s:
+            s.add(mdl.ModelVersion(version="v01", kind="em", applied=False, created_at=datetime(2026, 1, 1, tzinfo=UTC)))
+            s.add(mdl.ModelVersion(version="v0002", kind="em", applied=False, created_at=datetime(2026, 1, 2, tzinfo=UTC)))
+            s.add(mdl.ModelVersion(version="v3", kind="em", applied=False, created_at=datetime(2026, 1, 3, tzinfo=UTC)))
+        m_p1 = st.get_active_or_latest_model("v1")
+        m_p1_4d = st.get_active_or_latest_model("v0001")
+        m_p2 = st.get_active_or_latest_model("v2")
+        m_non_num = st.get_active_or_latest_model("custom_missing")
+        from types import SimpleNamespace
+
+        assert (m_p1.version if m_p1 else None) == "v01"
+        assert (m_p1_4d.version if m_p1_4d else None) == "v01"
+        assert (m_p2.version if m_p2 else None) == "v0002"
+        assert (m_non_num.version if m_non_num else None) == "v3"
+        st.update_config(lambda c: c.__setitem__("active_model_version", "v1"))
+        m_cfg = st.get_active_or_latest_model()
+        assert (m_cfg.version if m_cfg else None) == "v01"
+
+    assert st.hydrated_views == frozenset()
+    assert st._table_counts_cache == {}
+    assert st._table_counts_loaded is False
+    assert st._config_cache is None
+    assert st.is_closed is True
+    non_set = SimpleNamespace(_hydrated_views=["existing"])
+    store_mod._record_hydrated_view(non_set, "ignored")
+    assert non_set._hydrated_views == ["existing"]
+
+
+def _conc_uow_worker(st: ProjectStore, barrier: threading.Barrier) -> None:
+    barrier.wait(timeout=5.0)
+    for i in range(16):
+        with st.uow() as s:
+            s.add(mdl.AuditLog(actor="t", action="step", target=str(i)))
+        _ = st.read_config()
+
+
+def _set_cfg_iter(st: ProjectStore, val: int) -> None:
+    st.update_config(lambda c: c.__setitem__("iter", val))
+
+
+def _conc_cfg_worker(st: ProjectStore, barrier: threading.Barrier) -> None:
+    barrier.wait(timeout=5.0)
+    for i in range(16):
+        _set_cfg_iter(st, i)
+
+
+def _conc_legacy_locked_write_worker(st: ProjectStore, barrier: threading.Barrier) -> None:
+    barrier.wait(timeout=5.0)
+    for i in range(16):
+        with st._lock:
+            cfg = st.read_config()
+            cfg["legacy_settings"] = i
+            st.write_config(cfg)
+            st.apply_governor_limits()
+            st.update_table_count("legacy_tbl", i)
+
+
+def _conc_cnt_worker(st: ProjectStore, barrier: threading.Barrier) -> None:
+    barrier.wait(timeout=5.0)
+    for i in range(16):
+        st.update_table_count("conc_tbl", i)
+
+
+def _conc_view_worker(st: ProjectStore, barrier: threading.Barrier) -> None:
+    barrier.wait(timeout=5.0)
+    for _ in range(16):
+        assert isinstance(st.hydrated_views, frozenset)
+
+
+def test_store_concurrent_uow_config_and_hydrated_views_lock_order(tmp_path: Path) -> None:
+    """Verify global _lock -> _duckdb_lock -> _sqlite_lock order across update_config and `with st._lock: st.write_config(...)`."""
+    import concurrent.futures
+
+    with ProjectStore.open_project(tmp_path / "conc_lock_proj") as st:
+        st.get_duckdb_connection()
+        barrier = threading.Barrier(5)
+        workers = (_conc_uow_worker, _conc_cfg_worker, _conc_legacy_locked_write_worker, _conc_cnt_worker, _conc_view_worker)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            for fut in [pool.submit(fn, st, barrier) for fn in workers]:
+                fut.result(timeout=10.0)
+        final_cfg = st.read_config()
+        assert final_cfg["iter"] == 15
+        assert final_cfg["legacy_settings"] == 15
+        assert st.get_table_count("legacy_tbl") == 15
+        assert st.get_table_count("conc_tbl") == 15
+
+
+def test_commit_uow_active_vs_deactivated_session_retry_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _commit_uow raises immediately on deactivated sessions/non-contention and retries up to 5 attempts when active."""
+    from types import SimpleNamespace
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("fused_engine.storage.store.time.sleep", sleeps.append)
+
+    deactivated_calls = 0
+
+    def _deactivated_commit() -> None:
+        nonlocal deactivated_calls
+        deactivated_calls += 1
+        raise sqlite3.OperationalError("database is locked")
+
+    deact_sess = SimpleNamespace(is_active=False, commit=_deactivated_commit)
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        store_mod._commit_uow(deact_sess)  # type: ignore[arg-type]
+    assert deactivated_calls == 1
+    assert sleeps == []
+
+    non_lock_sess = SimpleNamespace(is_active=True, commit=lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        store_mod._commit_uow(non_lock_sess)  # type: ignore[arg-type]
+    assert sleeps == []
+
+    active_calls = 0
+
+    def _flaky_active_commit() -> None:
+        nonlocal active_calls
+        active_calls += 1
+        if active_calls <= 2:
+            raise sqlite3.OperationalError("database is locked")
+
+    store_mod._commit_uow(SimpleNamespace(is_active=True, commit=_flaky_active_commit))  # type: ignore[arg-type]
+    assert active_calls == 3
+    assert sleeps == [pytest.approx(0.05), pytest.approx(0.10)]
+
+    sleeps.clear()
+    exhaust_calls = 0
+
+    def _always_locked() -> None:
+        nonlocal exhaust_calls
+        exhaust_calls += 1
+        raise sqlite3.OperationalError("database is locked")
+
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        store_mod._commit_uow(SimpleNamespace(is_active=True, commit=_always_locked))  # type: ignore[arg-type]
+    assert exhaust_calls == 5
+    assert len(sleeps) == 4
+
+
+def _in_mem_session_nested_worker(st: ProjectStore, barrier: threading.Barrier) -> None:
+    barrier.wait(timeout=5.0)
+    for i in range(20):
+        with st.get_sqlite_session() as sess:
+            sess.add(mdl.AuditLog(actor="mem", action="nested", target=str(i)))
+            st.set_table_count("labels", i)
+            _ = st.read_config()
+            st.get_duckdb_cursor().close()
+
+
+def _in_mem_update_cfg_worker(st: ProjectStore, barrier: threading.Barrier) -> None:
+    barrier.wait(timeout=5.0)
+    for i in range(20):
+        _set_cfg_iter(st, i)
+
+
+def test_in_memory_sqlite_session_nested_store_calls_race_update_config(tmp_path: Path) -> None:
+    """Verify in_memory ProjectStore aliases _sqlite_lock to _lock so nested store calls inside get_sqlite_session() never deadlock update_config()."""
+    import concurrent.futures
+
+    with ProjectStore(tmp_path / "disk_lock_identity") as disk_st:
+        assert disk_st._sqlite_lock is not disk_st._lock
+
+    with ProjectStore.open_project(":memory:") as mem_st:
+        assert mem_st._sqlite_lock is mem_st._lock
+        barrier = threading.Barrier(2)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_in_mem_session_nested_worker, mem_st, barrier)
+            f2 = pool.submit(_in_mem_update_cfg_worker, mem_st, barrier)
+            f1.result(timeout=10.0)
+            f2.result(timeout=10.0)
+        assert mem_st.read_config()["iter"] == 19
+        assert mem_st.get_table_count("labels") == 19
+
+
+def test_invalidate_normalization_artifacts_clears_blocking_cache(tmp_path: Path) -> None:
+    """Verify ProjectStore.invalidate_normalization_artifacts purges cached BlockingCache rows."""
+    with ProjectStore(tmp_path / "norm_inv_bc") as st:
+        st.initialize_layout("NormBC")
+        with st.uow() as u:
+            u.add(mdl.BlockingCache(rule_hash="h_stale", input_fingerprint="fp1", est_pairs=42))
+        st.invalidate_normalization_artifacts()
+        with st.get_sqlite_session() as s:
+            assert s.get(mdl.BlockingCache, "h_stale") is None
+
+
+def test_w3_store_version_community_ext_inmem_cleanup_and_deterministic_row(tmp_path: Path) -> None:
+    """Verify W3-S5-08 Meta.fused_version, H-04 post-load allow_community_extensions=false, L-01 _in_memory_base_dir cleanup, and M-03 deterministic __row."""
+    proj_dir = tmp_path / "w3_store_checks"
+    with ProjectStore.open_project(proj_dir, project_name="W3Checks") as st:
+        with st.get_sqlite_session() as s:
+            meta = s.get(mdl.Meta, 1)
+            assert meta is not None
+            assert meta.fused_version == __version__
+        pq.write_table(pa.table({"file_row_number": [20, 10], "name": ["Zoe", "Ada"]}), st.sources_dir / "frn_src.parquet")
+        st.write_config({**st.read_config(), "sources": [{"name": "frn_src", "columns": ["file_row_number", "name"]}]})
+        con = st.get_duckdb_connection()
+        st.hydrate_views(con=con)
+        assert con.execute("SELECT value FROM duckdb_settings() WHERE name = 'allow_community_extensions'").fetchone() == ("false",)
+        assert con.execute("SELECT damerau_levenshtein('ab', 'ba')").fetchone() == (1,)
+        assert con.execute('SELECT __row, file_row_number, name FROM "src_frn_src" ORDER BY __row').fetchall() == [(1, 10, "Ada"), (2, 20, "Zoe")]
+
+    mem_st = ProjectStore(":memory:", in_memory=True)
+    mem_st.initialize_layout("InMemLeakCheck")
+    assert not hasattr(mem_st, "_in_memory_base_dir")
+    scratch = tmp_path / "inmem_scratch_dir"
+    scratch.mkdir()
+    (scratch / "spill.parquet").write_bytes(b"tmp")
+    mem_st._in_memory_base_dir = scratch
+    assert hasattr(mem_st, "_in_memory_base_dir")
+    mem_st.close()
+    assert not scratch.exists()
+    assert not hasattr(mem_st, "_in_memory_base_dir")

@@ -6,8 +6,8 @@ import { useEngine } from '@/context/EngineContext';
 import { exportSupportBundle } from '@/lib/diagnosticsBundle';
 import { closeActiveWorkspace, useUIStore, type ModalType, type PipelineStage, type PipelineSubStep } from '@/state/useUIStore';
 import { useJobStore } from '@/state/useJobStore';
+import { OVERLAY_SHADOW } from '@/theme';
 
-const OVERLAY_SHADOW = '0 4px 16px rgb(15 23 42 / 0.08)';
 interface CommandItem { id: string; category: 'Stages' | 'Sub-Steps' | 'Actions'; title: string; subtitle?: string | undefined; icon: LucideIcon; shortcut?: string | undefined; requiredStage?: PipelineStage | undefined; disabled?: boolean | undefined; action: () => void; }
 interface CommandContext { navigateStage: (stage: PipelineStage, subStep?: PipelineSubStep) => boolean; handleClose: () => void; openModal: (modal: ModalType, payload?: unknown) => void; toggleJobDrawer: () => void; isFocusMode: boolean; setFocusMode: (focus: boolean) => void; hasProject: boolean; activeStage: PipelineStage; onCloseWorkspace: () => void; }
 export interface CommandPaletteProps { isOpen?: boolean | undefined; onClose?: (() => void) | undefined; }

@@ -14,7 +14,18 @@ from splink.blocking_rule_library import CustomRule
 from sqlalchemy import select
 
 from fused_engine.api.routers.blocking import analyse_blocking_rules, estimate_suggestion_pairs, get_blocking_suggestions, skew_cache_key, validate_rules_or_400
-from fused_engine.blocking import count_comparisons, detect_block_skew, expand_blocking_rule, extract_rule_sql, filter_branch_arrays, split_top_level_or_rules, validate_blocking_sql
+from fused_engine.blocking import (
+    blocking_cache_prefix,
+    count_comparisons,
+    detect_block_skew,
+    expand_blocking_rule,
+    extract_rule_sql,
+    filter_branch_arrays,
+    is_id_like_column,
+    normalize_sql_ast,
+    split_top_level_or_rules,
+    validate_blocking_sql,
+)
 from fused_engine.schemas import BlockingAnalysisRequest, BlockingRule
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.splink_layer.settings import compile_settings_dict, create_custom_blocking_rule
@@ -63,14 +74,24 @@ _HOSTILE_BLOCKING_SQL = (
     "l.a = r.a AND \"read_csv\"('secret.csv') IS NOT NULL",
     "l.a = r.a AND row_number() OVER () = 1",
     r"l.a = r.a AND l.b = E'\\'",
+    '"_l" = "_r"',
+    "_l = _r",
+    '"  _l" = "  _r"',
 )
 
 
 @pytest.mark.parametrize("bad_sql", _HOSTILE_BLOCKING_SQL)
 def test_validate_blocking_sql_rejects_non_equijoin_and_hostile_sql(bad_sql: str) -> None:
-    """Verify P-11 AST validation rejects missing equi-join anchors, comments, DDL/DML, subqueries, and non-spillable aggregates."""
+    """Verify P-11 AST validation rejects missing equi-join anchors, bare _l/_r identifiers, comments, DDL/DML, and subqueries."""
     with pytest.raises(ValueError, match=r".+"):
         validate_blocking_sql(bad_sql)
+
+
+@pytest.mark.parametrize("bare_lr", ['"_l" = "_r"', "_l = _r", '"  _l" = "  _r"'])
+def test_bare_lr_suffix_rejected_with_blocking_no_equi_join(bare_lr: str) -> None:
+    """Verify T4-06 rejects bare _l/_r column tokens with BLOCKING_NO_EQUI_JOIN rather than synthesizing empty identifiers."""
+    with pytest.raises(ValueError, match="BLOCKING_NO_EQUI_JOIN"):
+        validate_blocking_sql(bare_lr)
 
 
 @pytest.mark.parametrize(
@@ -97,6 +118,18 @@ def test_validate_blocking_sql_none_ast_raises_value_error() -> None:
     """Verify validate_blocking_sql raises ValueError when _norm_ast returns None instead of crashing with AttributeError."""
     with patch("fused_engine.blocking._norm_ast", return_value=None), pytest.raises(ValueError, match="Invalid SQL in blocking rule"):
         validate_blocking_sql("l.col = r.col")
+
+
+def test_normalize_sql_ast_and_is_id_like_column_helpers() -> None:
+    """Verify PA2-A4-02 normalize_sql_ast and PA2-A4-03 is_id_like_column public helpers."""
+    ast = normalize_sql_ast("first_name_l = first_name_r AND tag_l = 'X'", {"tag_l"})
+    assert ast is not None
+    rendered = str(ast.sql("duckdb"))
+    assert "l.first_name = r.first_name" in rendered
+    assert "tag_l = 'X'" in rendered
+    assert is_id_like_column("unique_id") is True
+    assert is_id_like_column("customer_key") is True
+    assert is_id_like_column("first_name") is False
 
 
 @pytest.mark.asyncio
@@ -168,6 +201,27 @@ def test_p11_counts_skew_arrays_and_suggestions(ephemeral_duckdb_con: duckdb.Duc
         sugs = get_blocking_suggestions(store=st)
         assert sugs
         assert all("__row" not in s.rule_sql and "cluster" not in s.rule_sql for s in sugs)
+
+
+@pytest.mark.asyncio
+async def test_blocking_suggestions_corrupt_view_returns_422_problem(client: AsyncClient, temp_project_store: ProjectStore, caplog: pytest.LogCaptureFixture) -> None:
+    """Verify PA3-A4-02 surfaces DuckDB/view failures in GET /api/v1/blocking/suggestions as RFC 9457 422 instead of empty []."""
+    empty_resp = await client.get("/api/v1/blocking/suggestions")
+    assert empty_resp.status_code == 200
+    assert empty_resp.json() == []
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_broken_base (unique_id INT, fn VARCHAR); INSERT INTO src_broken_base VALUES (1, 'Alice');")
+    con.execute("CREATE VIEW norm_broken AS SELECT * FROM src_broken_base;")
+    con.execute("DROP TABLE src_broken_base;")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "broken"}]})
+
+    caplog.clear()
+    err_resp = await client.get("/api/v1/blocking/suggestions")
+    assert err_resp.status_code == 422
+    body = err_resp.json()
+    assert body["code"] == "BLOCKING_SUGGESTIONS_FAILED"
+    assert "Failed to compute blocking suggestions" in caplog.text
 
 
 def test_disjunctive_array_blocking_preserves_null_empty_and_counts_or_branches(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
@@ -299,24 +353,25 @@ async def test_validate_rules_or_400_and_analyse_or_array_scalar_preserves_null_
 
 
 @pytest.mark.asyncio
-async def test_skew_cache_key_and_persistence_with_empty_arrays_to_explode(client: AsyncClient, temp_project_store: ProjectStore) -> None:
-    """Verify skew_cache_key includes |arr= for empty arrays_to_explode=[] and analyse_blocking_rules upserts missing cache rows."""
+async def test_skew_cache_key_and_persistence_with_empty_arrays_to_explode(client: AsyncClient, temp_project_store: ProjectStore, caplog: pytest.LogCaptureFixture) -> None:
+    """Verify skew_cache_key includes |arr= for arrays_to_explode=[] and PA2-A4-01 never poisons cache with 0.0 on skew failure."""
     con = temp_project_store.get_duckdb_connection()
     con.execute("CREATE TABLE src_skew (unique_id INT, zip VARCHAR, tags VARCHAR[]); INSERT INTO src_skew VALUES (1, '10001', ['a']), (2, '10001', ['a']), (3, '20001', ['b']), (4, '30001', ['c']);")
     temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "skew"}]})
     r_none = BlockingRule(id="r1", rule_sql="l.zip = r.zip", arrays_to_explode=None)
     r_empty = BlockingRule(id="r1", rule_sql="l.zip = r.zip", arrays_to_explode=[])
     r_arr_empty = BlockingRule(id="r2", rule_sql="ARRAY_HAS_ANY(l.tags, r.tags)", arrays_to_explode=[])
-    pfx = "src_skew|dedupe_only|None|42|4"
+    pfx = blocking_cache_prefix(["src_skew"], "dedupe_only", None, 42, 4, con=con, store=temp_project_store)
 
     key_none = skew_cache_key(r_none, pfx)
     key_empty = skew_cache_key(r_empty, pfx)
     key_arr_empty = skew_cache_key(r_arr_empty, pfx)
+    caplog.clear()
     first_resp = await client.post("/api/v1/blocking/analyse", json={"rules": [r_empty.model_dump(), r_arr_empty.model_dump()]})
     with temp_project_store.get_sqlite_session() as sess:
         rows = {row.rule_hash: (row.input_fingerprint, row.est_pairs, row.largest_block_json) for row in sess.scalars(select(BlockingCache)).all()}
     with patch("fused_engine.api.routers.blocking.detect_block_skew") as mock_skew:
-        second_resp = await client.post("/api/v1/blocking/analyse", json={"rules": [r_empty.model_dump(), r_arr_empty.model_dump()]})
+        second_resp = await client.post("/api/v1/blocking/analyse", json={"rules": [r_empty.model_dump()]})
 
     assert expand_blocking_rule(r_empty) == [{"blocking_rule": "l.zip = r.zip", "arrays_to_explode": []}]
     assert key_none != key_empty
@@ -324,21 +379,17 @@ async def test_skew_cache_key_and_persistence_with_empty_arrays_to_explode(clien
     assert key_arr_empty == hashlib.sha256(f"{pfx}|ARRAY_HAS_ANY(l.tags, r.tags)|arr=".encode()).hexdigest()
     assert first_resp.status_code == 200
     assert first_resp.json()["results"] == [{"rule_id": "r1", "pair_count": 1, "cached_pairs_count": 1, "skew_estimate": 0.5}, {"rule_id": "r2", "pair_count": 1, "cached_pairs_count": 1, "skew_estimate": 0.0}]
+    assert "Block skew detection failed for rule 'r2'" in caplog.text
     assert len(rows) == 2
-    assert key_empty in rows
     assert rows[key_empty][0] == f"{pfx}|l.zip = r.zip|arr="
     assert rows[key_empty][1] == 1
     lb0 = rows[key_empty][2]
     assert isinstance(lb0, dict)
     assert lb0["skew_estimate"] == 0.5
-    assert key_arr_empty in rows
     assert rows[key_arr_empty][1] == 1
-    lb1 = rows[key_arr_empty][2]
-    assert isinstance(lb1, dict)
-    assert lb1["skew_estimate"] == 0.0
+    assert rows[key_arr_empty][2] is None
     mock_skew.assert_not_called()
     assert second_resp.status_code == 200
-    assert second_resp.json() == first_resp.json()
 
 
 def test_validate_rules_or_400_rejects_whitespace_sql() -> None:

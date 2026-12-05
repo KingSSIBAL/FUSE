@@ -7,8 +7,10 @@ import concurrent.futures
 import inspect
 import json
 import logging
+import os
 import threading
 import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
@@ -19,17 +21,16 @@ from starlette.responses import Response
 
 from fused_engine.api import deps
 from fused_engine.app import create_app
-from fused_engine.cache import cache, fused_key_builder, invalidate_cache_sync
+from fused_engine.cache import cache, fused_key_builder, get_cache_size, invalidate_cache_sync
 from fused_engine.jobs.context import CancellableCursor, get_recent_sql_traces
 from fused_engine.jobs.events import event_bus
 from fused_engine.jobs.manager import job_manager
-from fused_engine.logging import _jl, bind_context_vars, clear_context_vars, job_file_log_context, redact_sql_literals, scrub_pii_paths_and_tokens
+from fused_engine.logging import _jl, bind_context_vars, clear_context_vars, job_file_log_context, redact_sql_literals, scrub_pii_paths_and_tokens, scrub_value
 from fused_engine.storage.models import Job, JobCheckpoint
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
     from pathlib import Path
-from types import SimpleNamespace
 
 CANARIES = ("999-88-7777", "alice.canary@example.org", "AliceSecretCustomer", "tok_secret_9f8e", "CanaryAnalyst")
 
@@ -48,7 +49,7 @@ class _DummyCtx:
 
 
 def test_zero_pii_redaction_and_json_line_whitelist(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify redact_sql_literals, scrub_pii_paths_and_tokens, and _jl field allow-listing."""
+    """Verify redact_sql_literals, scrub_pii_paths_and_tokens, scrub_value, and _jl field allow-listing."""
     ssn, email, name, token, user = CANARIES
     monkeypatch.setenv("FUSED_TOKEN", token)
     monkeypatch.setenv("USERNAME", user)
@@ -63,6 +64,11 @@ def test_zero_pii_redaction_and_json_line_whitelist(monkeypatch: pytest.MonkeyPa
     assert all(c not in scrubbed for c in (token, user, email, ssn))
     assert "secret@example.com" not in scrub_pii_paths_and_tokens("SELECT $q$secret@example.com$q$")
     assert "secret@example.com" not in redact_sql_literals("SELECT $q$secret@example.com$q$")
+
+    nested_scrubbed = scrub_value({"tup": (email, 7, True, None), "lst": [ssn], "obj": SimpleNamespace(secret=token)})
+    assert isinstance(nested_scrubbed["tup"], tuple)
+    assert nested_scrubbed["tup"][1:] == (7, True, None)
+    assert all(leak not in json.dumps(nested_scrubbed, default=str) for leak in (email, ssn, token))
 
     jl_std = _jl(json.dumps({"message": "ok", "event": {"nested": {"mail": "secret@example.com", "tok": token}}}), token)
     jl_custom = _jl(json.dumps({"nested": {"mail": "secret@example.com", "path": rf"C:\Users\{user}\a.csv"}}), token)
@@ -129,7 +135,7 @@ def test_zero_pii_diagnostics_snapshot_and_bundle_scrubbing(tmp_path: Path, monk
         app.dependency_overrides[deps.get_optional_store] = lambda: store
         app.dependency_overrides[deps.get_current_store] = lambda: store
         hdrs = {"Authorization": f"Bearer {token}", "x-request-id": "req-corr-123"}
-        with TestClient(app) as test_client:
+        with TestClient(app, base_url="http://127.0.0.1") as test_client:
             snap = test_client.get("/api/v1/system/diagnostics-snapshot", headers=hdrs).json()
             err = test_client.get("/api/v1/jobs/non-existent", headers=hdrs)
 
@@ -229,6 +235,53 @@ def test_ttl_cache_deepcopy_expiry_and_async(monkeypatch: pytest.MonkeyPatch) ->
     assert r_async2.headers["x-fastapi-cache"] == "HIT"
 
 
+def test_cache_prefixed_namespace_invalidation_and_ordered_lru_eviction() -> None:
+    """Verify @cache(namespace='fused-cache:...') invalidation (T1-04) and 256-entry OrderedDict LRU eviction (PA1-A1-05)."""
+    invalidate_cache_sync()
+    calls = 0
+
+    @cache(expire=60, namespace="fused-cache:prefixed_ns")
+    def _prefixed(x: int) -> int:
+        nonlocal calls
+        calls += 1
+        return x * 10
+
+    assert _prefixed(3) == 30
+    assert _prefixed(3) == 30
+    assert calls == 1
+    assert invalidate_cache_sync("prefixed_ns") == 1
+    assert _prefixed(3) == 30
+    assert calls == 2
+    assert invalidate_cache_sync("fused-cache:prefixed_ns") == 1
+    assert _prefixed(3) == 30
+    assert calls == 3
+
+    invalidate_cache_sync()
+
+    @cache(expire=60, namespace="lru_ns")
+    def _lru_item(k: int) -> int:
+        return k
+
+    for i in range(256):
+        assert _lru_item(i) == i
+    assert get_cache_size() == 256
+
+    # Touch key 0 so key 1 becomes the least-recently-used entry
+    r_touch = Response()
+    _lru_item(0, __fused_cache_response=r_touch)  # type: ignore[call-arg]
+    assert r_touch.headers["x-fuse-cache"] == "HIT"
+
+    _lru_item(256)
+    assert get_cache_size() == 256
+
+    r_kept = Response()
+    r_evicted = Response()
+    _lru_item(0, __fused_cache_response=r_kept)  # type: ignore[call-arg]
+    _lru_item(1, __fused_cache_response=r_evicted)  # type: ignore[call-arg]
+    assert r_kept.headers["x-fuse-cache"] == "HIT"
+    assert r_evicted.headers["x-fuse-cache"] == "MISS"
+
+
 def test_cache_generation_concurrency_and_namespace_isolation() -> None:
     """Verify _GEN guard prevents stale pre-invalidation overwrites, thread safety, and per-namespace isolation."""
     entered = threading.Event()
@@ -305,9 +358,10 @@ def test_system_sse_replay_and_checkpoints(temp_project_store: ProjectStore) -> 
     app = create_app(defer_warmup=False)
     app.dependency_overrides[deps.get_optional_store] = lambda: st
     app.dependency_overrides[deps.get_current_store] = lambda: st
+    auth_hdrs = {"Authorization": f"Bearer {os.environ['FUSED_TOKEN']}"}
 
     try:
-        with TestClient(app) as test_client:
+        with TestClient(app, base_url="http://127.0.0.1", headers=auth_hdrs) as test_client:
             ev1 = event_bus.publish_job_event("job.progress", job_id="j_sse", kind="profile", progress=0.25, message="p1")
             ev2 = event_bus.publish_job_event("job.progress", job_id="j_sse", kind="profile", progress=0.50, message="p2")
             ev3 = event_bus.publish_job_event("job.done", job_id="j_sse", kind="profile", progress=1.0, message="p3")
@@ -344,9 +398,10 @@ def test_system_terminal_vs_active_job_cancel_and_shutdown(temp_project_store: P
     app.dependency_overrides[deps.get_optional_store] = lambda: st
     app.dependency_overrides[deps.get_current_store] = lambda: st
     app.state.server = SimpleNamespace(should_exit=False)
+    auth_hdrs = {"Authorization": f"Bearer {os.environ['FUSED_TOKEN']}"}
 
     try:
-        with TestClient(app) as test_client:
+        with TestClient(app, base_url="http://127.0.0.1", headers=auth_hdrs) as test_client:
             r_term = test_client.post("/api/v1/jobs/j_done/cancel")
             assert r_term.status_code == 200
             assert r_term.json()["cancelled"] is False
@@ -382,7 +437,8 @@ def test_diagnostics_snapshot_null_config_lists(temp_project_store: ProjectStore
     temp_project_store.write_config({**cfg, "sources": None, "blocking": None, "comparisons": None})
     app = create_app(defer_warmup=False)
     app.dependency_overrides[deps.get_optional_store] = lambda: temp_project_store
-    with TestClient(app) as test_client:
+    auth_hdrs = {"Authorization": f"Bearer {os.environ['FUSED_TOKEN']}"}
+    with TestClient(app, base_url="http://127.0.0.1", headers=auth_hdrs) as test_client:
         resp = test_client.get("/api/v1/system/diagnostics-snapshot")
     assert resp.status_code == 200
     proj = resp.json()["project"]

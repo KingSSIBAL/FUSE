@@ -186,8 +186,8 @@ def test_enqueue_failure_marks_sqlite_row_failed(temp_project_store: ProjectStor
 @pytest.mark.parametrize(
     ("kind", "expected"),
     [
-        ("train_custom_em", ("fused_engine.training", "run_training_job")),
-        ("train_retrain_round", ("fused_engine.training", "run_retrain_round_job")),
+        ("train_custom_em", ("fused_engine.training.training_runner", "run_training_job")),
+        ("train_retrain_round", ("fused_engine.training.retrain", "run_retrain_round_job")),
         ("predict_custom_chunk", ("fused_engine.predict", "run_predict_job")),
         ("unknown_kind_xyz", None),
     ],
@@ -432,6 +432,23 @@ def test_shutdown_timeout_allows_fresh_worker_for_subsequent_jobs(temp_project_s
 
         jm.shutdown()
         assert old_worker.is_alive()
+        assert jm._worker_thread is old_worker
+        assert jm._active_context is not None
+        assert jm._active_context.job_id == "j_stuck_sh"
+        assert jm.has_store_jobs(st) is True
+
+        from fused_engine.errors import FuseProblemError
+
+        with pytest.raises(FuseProblemError) as sh_exc:
+            jm.submit_job(st, "predict", {}, _next_runner, job_id="j_blocked_during_zombie")
+        assert sh_exc.value.status_code == 409
+        assert sh_exc.value.code == "JOB_WORKER_SHUTTING_DOWN"
+
+        release_stuck.set()
+        old_worker.join(timeout=5.0)
+        assert not old_worker.is_alive()
+        assert jm.wait_for_job_idle("j_stuck_sh", timeout=5.0)
+        assert jm.has_store_jobs(st) is False
 
         jm.submit_job(st, "predict", {}, _next_runner, job_id="j_after_sh")
         assert next_done.wait(timeout=5.0)
@@ -441,10 +458,6 @@ def test_shutdown_timeout_allows_fresh_worker_for_subsequent_jobs(temp_project_s
             j_next = s.get(Job, "j_after_sh")
             assert j_next is not None
             assert j_next.status == "done"
-
-        release_stuck.set()
-        old_worker.join(timeout=5.0)
-        assert not old_worker.is_alive()
     finally:
         release_stuck.set()
         if "old" in seen_threads:

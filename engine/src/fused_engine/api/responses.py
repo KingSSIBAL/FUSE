@@ -12,20 +12,16 @@ import orjson
 from fastapi.responses import JSONResponse
 
 _JS_SAFE_MAX = (1 << 53) - 1
+_PRIMITIVE_ENCODERS: tuple[tuple[type | tuple[type, ...], Any], ...] = (((uuid.UUID, Path), str), (decimal.Decimal, float), ((set, frozenset), list), (bytes, lambda b: b.decode("utf-8", errors="replace")))
 
 
-def custom_orjson_default(obj: Any) -> Any:  # noqa: C901  # ponytail: split when next touched
-    if isinstance(obj, (uuid.UUID, Path)):
-        return str(obj)
-    if isinstance(obj, decimal.Decimal):
-        return float(obj)
-    if isinstance(obj, (set, frozenset)):
-        return list(obj)
-    if isinstance(obj, bytes):
-        return obj.decode("utf-8", errors="replace")
+def custom_orjson_default(obj: Any) -> Any:
+    for types, encoder in _PRIMITIVE_ENCODERS:
+        if isinstance(obj, types):
+            return encoder(obj)
     if callable(md := getattr(obj, "model_dump", None)):
         return md(mode="json")
-    for m in ("dict", "isoformat", "to_pydict", "as_py"):
+    for m in ("isoformat", "to_pydict", "as_py"):
         if callable(fn := getattr(obj, m, None)):
             return fn()
     if hasattr(obj, "__dict__"):

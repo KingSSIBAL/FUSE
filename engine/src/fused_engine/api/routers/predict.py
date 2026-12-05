@@ -8,7 +8,7 @@ import re
 import shutil
 import threading
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import duckdb
 import pyarrow.parquet as pq
@@ -26,6 +26,9 @@ from fused_engine.schemas import ClusterRequest, JobSubmitResponse, PairsPreview
 from fused_engine.sqlutil import count_table_rows, describe_cols, escape_identifier, is_valid_parquet, resolve_active_clusters_table, resolve_input_tables, resolve_link_type, resolve_pair_id_col, table_exists
 from fused_engine.storage.models import Job, JobCheckpoint, canonical_model_version_id
 from fused_engine.storage.store import ProjectStore
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 router = APIRouter(tags=["Predict"], dependencies=[Depends(verify_token)])
 _PREFLIGHT_EXACT_EDGE_LIMIT = 500_000
@@ -86,9 +89,9 @@ def _total_input_nodes(con: Any, store: ProjectStore, input_tables_map: dict[str
     if total_nodes == 0:
         with contextlib.suppress(Exception):
             q = (
-                f"SELECT approx_count_distinct(uid) FROM (SELECT unnest([{uid_l}, {uid_r}]) AS uid FROM {quoted}) WHERE uid IS NOT NULL"
+                f"SELECT approx_count_distinct(uid) FROM (SELECT unnest([{uid_l}, {uid_r}]) AS uid FROM {quoted}) WHERE uid IS NOT NULL"  # noqa: S608
                 if fast
-                else f"SELECT COUNT(DISTINCT uid) FROM (SELECT {uid_l} AS uid FROM {quoted} UNION ALL SELECT {uid_r} AS uid FROM {quoted})"
+                else f"SELECT COUNT(DISTINCT uid) FROM (SELECT {uid_l} AS uid FROM {quoted} UNION ALL SELECT {uid_r} AS uid FROM {quoted})"  # noqa: S608
             )
             ur = con.execute(q).fetchone()
             total_nodes = int(ur[0]) if ur and ur[0] is not None else 0
@@ -97,21 +100,21 @@ def _total_input_nodes(con: Any, store: ProjectStore, input_tables_map: dict[str
 
 def _estimate_scored_threshold(con: Any, store: ProjectStore, input_tables_map: dict[str, str], scored_tbl: str, thresh_val: float, cfg: dict[str, Any] | None = None) -> tuple[int, int, int]:
     quoted, uid_l, uid_r = _scored_endpoint_sql(con, scored_tbl, cfg if cfg is not None else store.read_config())
-    pairs_row = con.execute(f"SELECT COUNT(*) FROM {quoted} WHERE match_weight >= ?", [thresh_val]).fetchone()
+    pairs_row = con.execute(f"SELECT COUNT(*) FROM {quoted} WHERE match_weight >= ?", [thresh_val]).fetchone()  # noqa: S608
     est_pairs = int(pairs_row[0] or 0) if pairs_row else 0
     fast = est_pairs > _PREFLIGHT_EXACT_EDGE_LIMIT
     total_nodes = _total_input_nodes(con, store, input_tables_map, quoted, uid_l, uid_r, fast=fast)
     if est_pairs == 0:
         return 0, 0, total_nodes
     if fast:
-        row = con.execute(f"SELECT approx_count_distinct(u) FROM (SELECT unnest([{uid_l}, {uid_r}]) AS u FROM {quoted} WHERE match_weight >= ? AND {uid_l} != {uid_r}) WHERE u IS NOT NULL", [thresh_val]).fetchone()
+        row = con.execute(f"SELECT approx_count_distinct(u) FROM (SELECT unnest([{uid_l}, {uid_r}]) AS u FROM {quoted} WHERE match_weight >= ? AND {uid_l} != {uid_r}) WHERE u IS NOT NULL", [thresh_val]).fetchone()  # noqa: S608
         active_cnt = int(row[0] or 0) if row else 0
         if total_nodes > 0:
             active_cnt = min(active_cnt, total_nodes)
         est_clusters = 0 if active_cnt == 0 else max(1, round(active_cnt / 2))
     else:
         stat_row = con.execute(
-            f"WITH RECURSIVE raw_edges AS (SELECT {uid_l} AS u, {uid_r} AS v FROM {quoted} WHERE match_weight >= ?), "
+            f"WITH RECURSIVE raw_edges AS (SELECT {uid_l} AS u, {uid_r} AS v FROM {quoted} WHERE match_weight >= ?), "  # noqa: S608
             "dedup_edges AS (SELECT LEAST(u, v) AS u, GREATEST(u, v) AS v FROM raw_edges WHERE u != v GROUP BY 1, 2), "
             "sym_edges AS (SELECT u AS src, v AS dst FROM dedup_edges UNION ALL SELECT v AS src, u AS dst FROM dedup_edges), "
             "comp(n, c) USING KEY (n) AS (SELECT src AS n, MIN(LEAST(src, dst)) AS c FROM sym_edges GROUP BY src UNION "
@@ -259,7 +262,7 @@ def _is_pool_ready(store: ProjectStore, active_ver: str | None) -> bool:
     ah = (store.read_config() or {}).get("active_blocking_hash")
     pairs_ah = store.project_dir / "pairs" / ah if isinstance(ah, str) and ah else None
     raw_pools = pairs_ah.glob("pool/*.parquet") if pairs_ah is not None and pairs_ah.is_dir() else store.project_dir.glob("pairs/**/pool/*.parquet")
-    pool_files = [f for f in raw_pools if is_valid_parquet(f)]
+    pool_files = [f for f in raw_pools if f.is_file() and is_valid_parquet(f)]
     if not pool_files or active_ver is None:
         return bool(pool_files)
     ver_forms = set(_model_version_variants(active_ver))
@@ -287,7 +290,7 @@ def _resolve_scored_status(store: ProjectStore, active_ver: str | None) -> tuple
     count = store.get_table_counts().get("scored_pairs", 0) if active_ver is None else 0
     if count == 0 and (src := find_scored_source(store, active_ver, fallback_any=active_ver is None)) is not None:
         with contextlib.suppress(Exception), contextlib.closing(store.get_duckdb_cursor()) as con:
-            row = con.execute(f"SELECT COUNT(*) FROM {src}").fetchone()
+            row = con.execute(f"SELECT COUNT(*) FROM {src}").fetchone()  # noqa: S608
             count = int(row[0]) if row and row[0] else 0
     if count > 0:
         return count, active_ver
@@ -311,7 +314,7 @@ def _resolve_clusters_status(store: ProjectStore, active_snap: ClusterModelSnaps
             if (mv_snap := _match_clusters_model_snapshot(store, clusters_mv, active_snap)) is not None:
                 cm = resolve_cached_cluster_metrics(store, con, clusters_tbl, mv_snap)
                 return int(cm.get("total_clusters", 0)), clusters_mv
-            c_row = con.execute(f"SELECT COUNT(DISTINCT cluster_id) FROM {escape_identifier(clusters_tbl)}").fetchone()
+            c_row = con.execute(f"SELECT COUNT(DISTINCT cluster_id) FROM {escape_identifier(clusters_tbl)}").fetchone()  # noqa: S608
             return (int(c_row[0]) if c_row and c_row[0] else 0), clusters_mv
     return 0, None
 
@@ -325,6 +328,20 @@ def get_predict_status(store: ProjectStore = Depends(get_current_store)) -> Pred
     scored_pairs_count, model_version = _resolve_scored_status(store, active_ver)
     clusters_count, clusters_mv = _resolve_clusters_status(store, active_snap)
     return PredictStatusResponse(model_version=model_version, clusters_model_version=clusters_mv, scored_pairs_count=scored_pairs_count, clusters_count=clusters_count, pool_ready=pool_ready, full_ready=scored_pairs_count > 0)
+
+
+def _inspect_scored_preview_source(con: Any, scored_tbl: str | None, target_files: Sequence[Path]) -> tuple[int, list[str]]:
+    if scored_tbl is not None:
+        cnt = con.execute(f"SELECT COUNT(*) FROM {escape_identifier(scored_tbl)}").fetchone()  # noqa: S608
+        return (int(cnt[0]) if cnt else 0), describe_cols(con, scored_tbl)
+    total = 0
+    seen: dict[str, None] = {}
+    for tf in target_files:
+        meta = pq.read_metadata(tf)
+        total += int(meta.num_rows)
+        for name in meta.schema.to_arrow_schema().names:
+            seen.setdefault(name, None)
+    return total, list(seen)
 
 
 @router.get("/predict/pairs", response_model=PairsPreviewResponse, response_class=CustomORJSONResponse)
@@ -350,15 +367,13 @@ def preview_scored_pairs(
         try:
             from_table = scored_tbl is not None
             q_tbl = escape_identifier(scored_tbl) if scored_tbl else '"scored_pairs"'
-            cnt = con.execute(f"SELECT COUNT(*) FROM {q_tbl}").fetchone() if from_table else con.execute("SELECT COUNT(*) FROM read_parquet(?, union_by_name=true)", [paths]).fetchone()
-            raw_cols = describe_cols(con, scored_tbl) if scored_tbl else [str(r[0]) for r in con.execute("DESCRIBE SELECT * FROM read_parquet(?, union_by_name=true)", [paths]).fetchall()]
+            total, raw_cols = _inspect_scored_preview_source(con, scored_tbl, target_files)
             cols = [c.lower() for c in raw_cols]
-            total = int(cnt[0]) if cnt else 0
             pref_uid = preferred_uid_from_cfg(store.read_config())
             l_col = resolve_pair_id_col(raw_cols, "l", preferred_uid=pref_uid)
             r_col = resolve_pair_id_col(raw_cols, "r", preferred_uid=pref_uid)
-            if not l_col or not r_col:
-                return PairsPreviewResponse(model_version=effective_ver, rows=[], total=0, offset=offset, limit=limit)
+            if not l_col or not r_col or total == 0:
+                return PairsPreviewResponse(model_version=effective_ver, rows=[], total=0 if (not l_col or not r_col) else total, offset=offset, limit=limit)
             id_l, id_r = escape_identifier(l_col), escape_identifier(r_col)
             w_expr = escape_identifier("match_weight") if "match_weight" in cols else "0.0"
             p_expr = escape_identifier("match_probability") if "match_probability" in cols else (escape_identifier("probability") if "probability" in cols else "0.5")
@@ -366,7 +381,7 @@ def preview_scored_pairs(
             sr_expr = f"CAST({escape_identifier('source_dataset_r')} AS VARCHAR)" if "source_dataset_r" in cols else "NULL"
             source_from, params = (q_tbl, [int(limit), int(offset)]) if from_table else ("read_parquet(?, union_by_name=true)", [paths, int(limit), int(offset)])
             rel = con.execute(
-                f"SELECT {id_l} AS join_key_l, {id_r} AS join_key_r, COALESCE(CAST({w_expr} AS DOUBLE), 0.0) AS match_weight, COALESCE(CAST({p_expr} AS DOUBLE), 0.5) AS match_probability, {sl_expr} AS source_dataset_l, {sr_expr} AS source_dataset_r FROM {source_from} ORDER BY match_weight DESC LIMIT ? OFFSET ?",
+                f"SELECT {id_l} AS join_key_l, {id_r} AS join_key_r, COALESCE(CAST({w_expr} AS DOUBLE), 0.0) AS match_weight, COALESCE(CAST({p_expr} AS DOUBLE), 0.5) AS match_probability, {sl_expr} AS source_dataset_l, {sr_expr} AS source_dataset_r FROM {source_from} ORDER BY match_weight DESC LIMIT ? OFFSET ?",  # noqa: S608
                 params,
             )
             arrow_rows = rel.to_arrow_table().to_pylist() if hasattr(rel, "to_arrow_table") else rel.fetch_arrow_table().to_pylist()

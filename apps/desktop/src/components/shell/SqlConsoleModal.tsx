@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import type { ColumnDef } from '@tanstack/react-table';
 import { ActionIcon, Alert, Badge, Button, Group, Modal, NativeSelect, Stack, Text } from '@mantine/core';
 import { AlertTriangle, Play, Terminal, X } from 'lucide-react';
@@ -7,6 +7,7 @@ import { useExecuteQueryApiV1QueriesExecutePost } from '@/api/generated/endpoint
 import type { QueryExecuteResponse } from '@/api/generated/model';
 import { DataGrid } from '@/components/common/DataGrid';
 import { LazySqlCodeEditor } from '@/components/common/LazySqlCodeEditor';
+import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useUIStore } from '@/state/useUIStore';
 
 const DEFAULT_DUCKDB_SQL = "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = 'main' LIMIT 50";
@@ -15,38 +16,32 @@ const ROW_LIMITS = ['50', '100', '250', '500', '1000'];
 export default function SqlConsoleModal(): React.JSX.Element | null {
   const isOpen = useUIStore((s) => s.activeModal === 'sql_console');
   const closeModal = useUIStore((s) => s.closeModal);
-  const selectedProject = useUIStore((s) => s.selectedProject);
   const [sql, setSql] = useState(DEFAULT_DUCKDB_SQL);
   const [limit, setLimit] = useState(100);
   const [result, setResult] = useState<QueryExecuteResponse | null>(null);
   const [execError, setExecError] = useState<ApiError | Error | null>(null);
 
   const mutation = useExecuteQueryApiV1QueriesExecutePost<ApiError | Error>();
-  const resetMutation = mutation.reset;
+  const resetMutationRef = useRef(mutation.reset);
+  resetMutationRef.current = mutation.reset;
   const reqSeqRef = useRef(0);
-  const mountedRef = useRef(true);
+  const inFlightRef = useRef(false);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      reqSeqRef.current += 1;
-    };
-  }, []);
-
-  useEffect(() => {
+  const { selectedProject, captureGuard } = useProjectGuard(() => {
+    inFlightRef.current = false;
     reqSeqRef.current += 1;
     setResult(null);
     setExecError(null);
-    resetMutation();
-  }, [selectedProject, resetMutation]);
+    resetMutationRef.current();
+  });
 
   const handleRunQuery = (): void => {
     const trimmed = sql.trim();
-    if (!trimmed || mutation.isPending) return;
+    if (!trimmed || inFlightRef.current || mutation.isPending) return;
+    inFlightRef.current = true;
     const seq = ++reqSeqRef.current;
-    const reqProj = useUIStore.getState().selectedProject;
-    const isStale = () => !mountedRef.current || reqSeqRef.current !== seq || useUIStore.getState().selectedProject !== reqProj;
+    const isProjStale = captureGuard();
+    const isStale = () => isProjStale() || reqSeqRef.current !== seq;
     setExecError(null);
     void mutation
       .mutateAsync({ data: { sql: trimmed, limit, offset: 0, timeout_s: 5 } })
@@ -60,6 +55,11 @@ export default function SqlConsoleModal(): React.JSX.Element | null {
         if (isStale()) return;
         setResult(null);
         setExecError(err instanceof Error ? err : new Error(String(err)));
+      })
+      .finally(() => {
+        if (!isStale()) {
+          inFlightRef.current = false;
+        }
       });
   };
 

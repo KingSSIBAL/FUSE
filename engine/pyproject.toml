@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fused-engine"
-version = "0.3.0"
+version = "0.4.0"
 description = "FUSE: High-performance local record linkage and entity resolution engine"
 readme = "README.md"
 authors = [{ name = "Reijel C. Agub" }]
@@ -30,7 +30,6 @@ dependencies = [
     "charset-normalizer>=3.3.0",
     "phonenumberslite>=8.13.0",
     "DoubleMetaphone>=1.1",
-    "cachetools>=5.5",
 ]
 
 [project.urls]
@@ -71,13 +70,13 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "C4", "UP", "SIM", "TCH", "PTH", "DTZ", "RUF", "PIE", "PT", "RET", "S", "T20", "PGH", "TID", "C90", "PLR0915"]
-ignore = ["E501", "UP046", "S608", "S311", "S310"]
+ignore = ["E501", "UP046", "S311", "S310"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/fused_engine/api/export_openapi.py" = ["T201"]
 "tools/**" = ["T201"]
 "../tools/**" = ["T201"]
-"tests/**" = ["S101", "S104", "S105", "S110", "S314", "S603", "S607", "TID251"]
+"tests/**" = ["S101", "S104", "S105", "S110", "S314", "S603", "S607", "S608", "TID251"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "urllib.request.urlopen" = { msg = "Runtime network calls are banned (NFR-S1)." }
@@ -135,7 +134,7 @@ disallow_untyped_calls = false
 implicit_reexport = true
 
 [[tool.mypy.overrides]]
-module = ["fused_engine.schemas"]
+module = ["fused_engine.schemas", "fused_engine.schemas.*"]
 disallow_any_explicit = true
 
 [tool.pydantic-mypy]
@@ -145,9 +144,6 @@ init_forbid_extra = true
 [tool.deptry]
 known_first_party = ["fused_engine"]
 ignore = ["DEP003"]
-
-[tool.deptry.per_rule_ignores]
-DEP002 = ["igraph"]
 
 [tool.vulture]
 min_confidence = 80
@@ -161,7 +157,6 @@ phonenumberslite = "phonenumbers"
 uuid-utils = "uuid_utils"
 charset-normalizer = "charset_normalizer"
 sse-starlette = "sse_starlette"
-cachetools = "cachetools"
 
 [tool.pytest.ini_options]
 minversion = "8.0"

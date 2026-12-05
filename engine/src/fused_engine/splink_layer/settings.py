@@ -6,6 +6,7 @@ import contextlib
 import json
 import math
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -58,6 +59,13 @@ _STR_M: dict[str, tuple[Any, str, str, Any]] = {
 
 def _g(obj: Any, key: str, default: Any = None) -> Any:
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+
+def _first_not_none(kw: Mapping[str, Any], *keys: str) -> Any:
+    for k in keys:
+        if (v := kw.get(k)) is not None:
+            return v
+    return None
 
 
 def _norm(name: str) -> str:
@@ -211,7 +219,7 @@ def create_block_on_rule(*col_names_or_exprs: Any, **kw: Any) -> _c.BlockingRule
 
 def _rw_col(n: exp.Expression) -> exp.Expression:
     if isinstance(n, exp.Column) and (s := (n.table or "").lower()) in ("l", "r"):
-        return exp.Column(this=exp.Identifier(this=n.name if n.name.lower().endswith(f"_{s}") else f"{n.name}_{s}", quoted=True))
+        return exp.Column(this=exp.Identifier(this=f"{n.name}_{s}", quoted=True))
     return n
 
 
@@ -252,16 +260,21 @@ def _col_expr(col: str, cast_str: bool) -> Any:
     return ColumnExpression(col).cast_to_string() if cast_str else col
 
 
-def _unwrap_exact_null_casts(comp: _c.ComparisonCreator, cols: list[str]) -> _c.ComparisonCreator:
+def _unwrap_exact_null_casts(comp: _c.ComparisonCreator, cols: list[str], *, tf: bool = False) -> _c.ComparisonCreator:
     d = comp.create_comparison_dict("duckdb")
     for lv in d.get("comparison_levels") or ():
         sql = str(lv.get("sql_condition") or "")
         for c in cols:
-            q = c.strip('"').replace('"', '""')
+            q = unquote_identifier(c).replace('"', '""')
             esc = re.escape(q)
             sql = re.sub(rf'CAST\("{esc}_l"\s+AS\s+(?:TEXT|VARCHAR)\)\s*=\s*CAST\("{esc}_r"\s+AS\s+(?:TEXT|VARCHAR)\)', f'"{q}_l" = "{q}_r"', sql, flags=re.I)
             sql = re.sub(rf'CAST\("{esc}_([lr])"\s+AS\s+(?:TEXT|VARCHAR)\)\s+IS\s+NULL', rf'"{q}_\1" IS NULL', sql, flags=re.I)
         lv["sql_condition"] = sql
+        if tf and not lv.get("is_null_level") and lv.get("tf_adjustment_column") is None:
+            for c in cols:
+                if _is_exact(sql, c):
+                    lv["tf_adjustment_column"] = unquote_identifier(c)
+                    break
     return cast("_c.ComparisonCreator", _build_cmp(d))
 
 
@@ -286,10 +299,6 @@ def _safe_dt_fmt(fmt: Any) -> str | None:
     return fmt
 
 
-def _dt_thresholds(raw_t: Any, default_t: list[Any]) -> list[int | float]:
-    return _num_thresholds(raw_t, default_t)
-
-
 _VALID_DT_METRICS = ("second", "minute", "hour", "day", "month", "year")
 
 
@@ -306,7 +315,7 @@ def _dt_metrics(raw_m: Any, default_m: str, count: int) -> list[Literal["second"
 def _build_forename_surname_cmp(col: Any, kw: dict[str, Any]) -> _c.ComparisonCreator:
     if not (sn := kw.get("surname_col_name") or kw.get("surname_col") or kw.get("surname")):
         raise ValueError("ForenameSurnameComparison requires 'surname_col_name'")
-    jw_raw = kw["jaro_winkler_thresholds"] if kw.get("jaro_winkler_thresholds") is not None else kw.get("score_thresholds")
+    jw_raw = _first_not_none(kw, "jaro_winkler_thresholds", "score_thresholds")
     jw_t = [float(x) for x in _num_thresholds(jw_raw, [0.92, 0.88])]
     cast_sn = isinstance(col, ColumnExpression) or is_non_string_col_type(kw.get("surname_column_type"))
     sn_arg: Any = _col_expr(str(sn), cast_sn)
@@ -315,7 +324,7 @@ def _build_forename_surname_cmp(col: Any, kw: dict[str, Any]) -> _c.ComparisonCr
 
 def _build_dob_cmp(col: str, kw: dict[str, Any]) -> _c.ComparisonCreator:
     raw_t, raw_m = kw.get("datetime_thresholds"), kw.get("datetime_metrics")
-    thresholds = _dt_thresholds(raw_t, [1, 1, 10])
+    thresholds = _num_thresholds(raw_t, [1, 1, 10])
     is_def = (raw_t is None or raw_t == [] or raw_t == ()) and (raw_m is None or raw_m == [] or raw_m == ())
     return cl.DateOfBirthComparison(
         col,
@@ -330,9 +339,9 @@ def _build_dob_cmp(col: str, kw: dict[str, Any]) -> _c.ComparisonCreator:
 def _build_datetime_cmp(base: str, col: str, kw: dict[str, Any]) -> _c.ComparisonCreator:
     is_time = base == "absolutetimedifference"
     cls = cl.AbsoluteTimeDifferenceAtThresholds if is_time else cl.AbsoluteDateDifferenceAtThresholds
-    raw_t = kw.get("thresholds") if kw.get("thresholds") is not None else kw.get("datetime_thresholds")
-    thresholds = _dt_thresholds(raw_t, [60, 3600] if is_time else [30])
-    raw_m = kw.get("metrics") if kw.get("metrics") is not None else kw.get("datetime_metrics")
+    raw_t = _first_not_none(kw, "thresholds", "datetime_thresholds")
+    thresholds = _num_thresholds(raw_t, [60, 3600] if is_time else [30])
+    raw_m = _first_not_none(kw, "metrics", "datetime_metrics")
     metrics = _dt_metrics(raw_m, "second" if is_time else "day", len(thresholds))
     return cls(
         col,
@@ -350,7 +359,7 @@ def _build_distance_km_cmp(col: str, kw: dict[str, Any]) -> _c.ComparisonCreator
     lon = kw.get("long_col")
     if not lon:
         raise ValueError("DistanceInKMAtThresholds requires 'long_col'")
-    raw_km = kw.get("km_thresholds") if kw.get("km_thresholds") is not None else kw.get("thresholds")
+    raw_km = _first_not_none(kw, "km_thresholds", "thresholds")
     km_t = [float(x) for x in _num_thresholds(raw_km, [5, 25])]
     return cl.DistanceInKMAtThresholds(lat, str(lon), km_thresholds=km_t)
 
@@ -359,7 +368,7 @@ def _build_pairwise_str_dist_cmp(col: str, kw: dict[str, Any]) -> _c.ComparisonC
     fn = str(kw.get("distance_function_name") or "levenshtein")
     if fn not in ("levenshtein", "damerau_levenshtein", "jaro_winkler", "jaro"):
         raise ValueError(f"Invalid pairwise string distance function '{fn}'")
-    raw_thr = kw.get("distance_threshold_or_thresholds") or kw.get("distance_thresholds") or kw.get("score_thresholds") or kw.get("thresholds")
+    raw_thr = _first_not_none(kw, "distance_threshold_or_thresholds", "distance_thresholds", "score_thresholds", "thresholds")
     thr = _num_thresholds(raw_thr, [0.92, 0.8] if fn in ("jaro_winkler", "jaro") else [1, 2])
     return cl.PairwiseStringDistanceFunctionAtThresholds(col, distance_function_name=cast("Any", fn), distance_threshold_or_thresholds=thr)
 
@@ -370,20 +379,20 @@ def _build_distance_fn_cmp(col: str, kw: dict[str, Any]) -> _c.ComparisonCreator
         raise ValueError(f"Invalid distance_function_name '{fn}'")
     validate_where_clause(f"{fn}(1, 2) <= 1")
     sim_fn = "similarity" in fn or fn in ("jaro", "jaro_winkler", "jaccard")
-    raw_thr = kw.get("distance_threshold_or_thresholds") or kw.get("distance_thresholds") or kw.get("score_thresholds") or kw.get("thresholds")
+    raw_thr = _first_not_none(kw, "distance_threshold_or_thresholds", "distance_thresholds", "score_thresholds", "thresholds")
     thr = [float(x) for x in _num_thresholds(raw_thr, [0.9, 0.8] if sim_fn else [1, 2])]
     hims = bool(kw["higher_is_more_similar"]) if kw.get("higher_is_more_similar") is not None else sim_fn
     return cl.DistanceFunctionAtThresholds(col, distance_function_name=fn, distance_threshold_or_thresholds=thr, higher_is_more_similar=hims)
 
 
 def _build_cosine_cmp(col: str, kw: dict[str, Any]) -> _c.ComparisonCreator:
-    raw_t = kw.get("score_thresholds") or kw.get(_SA) or kw.get("thresholds")
+    raw_t = _first_not_none(kw, "score_thresholds", _SA, "thresholds")
     thr = [float(x) for x in _num_thresholds(raw_t, [0.9, 0.8, 0.7])]
     return cl.CosineSimilarityAtThresholds(col, score_threshold_or_thresholds=thr)
 
 
 def _build_array_cmp(col: str, kw: dict[str, Any]) -> _c.ComparisonCreator:
-    raw_s = kw.get("size_thresholds") or kw.get("size_threshold_or_thresholds") or kw.get("sizes")
+    raw_s = _first_not_none(kw, "size_thresholds", "size_threshold_or_thresholds", "sizes")
     sizes = [int(x) for x in _num_thresholds(raw_s, [1])]
     return cl.ArrayIntersectAtSizes(col, size_threshold_or_thresholds=sizes)
 
@@ -443,7 +452,7 @@ def _configure_cmp(comp: _c.ComparisonCreator, kw: dict[str, Any]) -> _c.Compari
 def _build_str_m_cmp(base: str, column_name: str, col_arg: Any, cast_str: bool, kw: dict[str, Any]) -> _c.ComparisonCreator:
     cls, fn, arg, dt = _STR_M[base]
     g = kw.get
-    t = _num_thresholds(g("score_thresholds") or g("distance_thresholds") or g(arg) or g("thresholds"), dt)
+    t = _num_thresholds(_first_not_none(kw, "score_thresholds", "distance_thresholds", arg, "thresholds"), dt)
     comp: _c.ComparisonCreator = _configure_cmp(cls(col_name=col_arg, **{arg: t}), kw)
     if g("sentinel_hoisting", True) and len(t) >= 2:
         if lvs := list[Any](comp.get_configured_comparison_levels()):
@@ -455,7 +464,7 @@ def _build_str_m_cmp(base: str, column_name: str, col_arg: Any, cast_str: bool, 
             nl.configure(is_null_level=True)
             lvs[0] = nl
         comp = cl.CustomComparison(lvs, output_column_name=comp.create_output_column_name() or column_name, comparison_description=comp.create_description())
-    return _unwrap_exact_null_casts(comp, [column_name]) if cast_str else comp
+    return _unwrap_exact_null_casts(comp, [column_name], tf=bool(g("term_frequency_adjustments"))) if cast_str else comp
 
 
 def build_splink_comparison(comparison_type: str, column_name: str, **kw: Any) -> _c.ComparisonCreator:
@@ -466,9 +475,10 @@ def build_splink_comparison(comparison_type: str, column_name: str, **kw: Any) -
         return _configure_cmp(cl.ExactMatch(col_name=column_name), kw)
     cast_str = (base in _CAST_STR_BASES and is_non_string_col_type(g("column_type"))) or (base in ("forenamesurname", "namereversed") and is_non_string_col_type(g("surname_column_type")))
     col_arg = _col_expr(column_name, base in _CAST_STR_BASES and is_non_string_col_type(g("column_type")))
+    tf_adj = bool(g("term_frequency_adjustments"))
     if base == "email":
         comp = _configure_cmp(cl.EmailComparison(col_name=col_arg), kw)
-        return _unwrap_exact_null_casts(comp, [column_name]) if cast_str else comp
+        return _unwrap_exact_null_casts(comp, [column_name], tf=tf_adj) if cast_str else comp
     if base in _STR_M:
         return _build_str_m_cmp(base, column_name, col_arg, cast_str, kw)
     if (sp := _build_special_cmp(base, col_arg if base in _CAST_STR_BASES else column_name, kw)) is not None:
@@ -476,7 +486,7 @@ def build_splink_comparison(comparison_type: str, column_name: str, **kw: Any) -
         if not cast_str:
             return comp
         sn = g("surname_col_name") or g("surname_col") or g("surname")
-        return _unwrap_exact_null_casts(comp, [column_name, *([str(sn)] if sn else ())])
+        return _unwrap_exact_null_casts(comp, [column_name, *([str(sn)] if sn else ())], tf=tf_adj)
     if (cls := _CMP_CLS.get(nt)) is not None:
         clean_kw = {k: v for k, v in kw.items() if k not in ("term_frequency_adjustments", "m_probabilities", "u_probabilities", "sentinel_hoisting", "column_type", "surname_column_type")}
         return _configure_cmp(cast("_c.ComparisonCreator", cls(col_name=column_name, **clean_kw)), kw)
@@ -673,40 +683,42 @@ def _filter_branch_arrays(ast: Any, sql: str, dialect: str, arr: Any) -> Any:
     return [c for c in arr if unquote_identifier(str(c)).lower() in refs]
 
 
-def _build_blocking_rule_creator(rule: Any) -> Any:  # noqa: C901  # ponytail: split when next touched
-    def _mk(sql: str, arr: Any = None, dial: Any = None, salt: Any = None) -> Any:
-        if not (clean := sql.strip()):
-            raise ValueError("Blocking rule SQL expression cannot be empty")
-        nd = _nd(dial) if dial is not None else None
-        if ast := _norm_ast(clean, dialect=_nd(nd)):
-            clean = str(ast.sql(dialect=_nd(nd)))
-        parts = [clean]
-        if " or " in clean.lower():
-            with contextlib.suppress(Exception):
-                parts = split_top_level_or_rules(clean, dialect=_nd(nd)) or [clean]
-        multi = len(parts) > 1
-        res: list[_c.BlockingRuleCreator] = []
-        for s in parts:
-            a = _norm_ast(s, dialect=_nd(nd))
-            ns = str(a.sql(dialect=_nd(nd))) if a is not None else s
-            b_arr = _filter_branch_arrays(a, ns, _nd(nd), arr) if (multi and arr is not None) else arr
-            res.append(create_custom_blocking_rule(ns, arrays_to_explode=b_arr if b_arr is not None else _infer_explode_arrays(ns, _nd(nd)), sql_dialect=nd, salting_partitions=salt))
-        return res if len(res) > 1 else res[0]
+def _compile_blocking_rule_sql(sql: str, arr: Any = None, dial: Any = None, salt: Any = None) -> Any:
+    if not (clean := sql.strip()):
+        raise ValueError("Blocking rule SQL expression cannot be empty")
+    nd = _nd(dial) if dial is not None else None
+    d = _nd(nd)
+    if ast := _norm_ast(clean, dialect=d):
+        clean = str(ast.sql(dialect=d))
+    parts = [clean]
+    if " or " in clean.lower():
+        with contextlib.suppress(Exception):
+            parts = split_top_level_or_rules(clean, dialect=d) or [clean]
+    multi = len(parts) > 1
+    res: list[_c.BlockingRuleCreator] = []
+    for s in parts:
+        a = _norm_ast(s, dialect=d)
+        ns = str(a.sql(dialect=d)) if a is not None else s
+        b_arr = _filter_branch_arrays(a, ns, d, arr) if (multi and arr is not None) else arr
+        res.append(create_custom_blocking_rule(ns, arrays_to_explode=b_arr if b_arr is not None else _infer_explode_arrays(ns, d), sql_dialect=nd, salting_partitions=salt))
+    return res if len(res) > 1 else res[0]
 
+
+def _build_blocking_rule_creator(rule: Any) -> Any:
     if isinstance(rule, _c.BlockingRuleCreator):
         sql = getattr(rule, "sql_condition", None) or getattr(rule, "blocking_rule", None)
         if isinstance(sql, str):
-            return _mk(sql, getattr(rule, "arrays_to_explode", None), getattr(rule, "sql_dialect", None), getattr(rule, "salting_partitions", None))
+            return _compile_blocking_rule_sql(sql, getattr(rule, "arrays_to_explode", None), getattr(rule, "sql_dialect", None), getattr(rule, "salting_partitions", None))
         return rule
     if isinstance(rule, str):
-        return _mk(rule)
+        return _compile_blocking_rule_sql(rule)
     if isinstance(rule, dict):
         g = rule.get
         if cols := g("columns") or g("block_on"):
             return create_block_on_rule([cols] if isinstance(cols, str) else [str(c) for c in cols], arrays_to_explode=g("arrays_to_explode"), salting_partitions=g("salting_partitions"))
-        return _mk(str(g("rule_sql") or g("blocking_rule") or g("sql_condition") or g("rule") or ""), g("arrays_to_explode"), g("sql_dialect"), g("salting_partitions"))
+        return _compile_blocking_rule_sql(str(g("rule_sql") or g("blocking_rule") or g("sql_condition") or g("rule") or ""), g("arrays_to_explode"), g("sql_dialect"), g("salting_partitions"))
     if hasattr(rule, "blocking_rule") or hasattr(rule, "rule_sql") or hasattr(rule, "sql_condition"):
-        return _mk(
+        return _compile_blocking_rule_sql(
             str(getattr(rule, "blocking_rule", None) or getattr(rule, "rule_sql", None) or getattr(rule, "sql_condition", None) or ""),
             getattr(rule, "arrays_to_explode", None),
             getattr(rule, "sql_dialect", None),
@@ -715,11 +727,19 @@ def _build_blocking_rule_creator(rule: Any) -> Any:  # noqa: C901  # ponytail: s
     raise TypeError(f"Unsupported blocking rule specification type: {type(rule)}")
 
 
+def _coerce_config_mapping(parsed: Any) -> dict[str, Any]:
+    if not isinstance(parsed, Mapping):
+        raise ValueError("Configuration must deserialize to a mapping")
+    return dict(parsed)
+
+
 def _parse_raw_config(config: Any) -> dict[str, Any]:
     if isinstance(config, Path):
-        return dict(yaml.safe_load(txt := config.read_text(encoding="utf-8")) if config.suffix in (".yaml", ".yml") else json.loads(txt))
+        txt = config.read_text(encoding="utf-8")
+        return _coerce_config_mapping(yaml.safe_load(txt) if config.suffix.lower() in (".yaml", ".yml") else json.loads(txt))
     if isinstance(config, str):
-        return dict(json.loads(s) if (s := config.strip()).startswith("{") else yaml.safe_load(s))
+        s = config.strip()
+        return _coerce_config_mapping(json.loads(s) if s.startswith("{") else yaml.safe_load(s))
     if isinstance(config, dict):
         return dict(config)
     if hasattr(config, "model_dump"):
@@ -747,7 +767,8 @@ def _resolve_compile_kwargs(d: dict[str, Any]) -> dict[str, Any]:
         kw[fn] = cid
     pr = _validate_open_unit_prob(kw["probability_two_random_records_match"], "probability_two_random_records_match")
     kw["probability_two_random_records_match"] = max(1e-9, min(1.0 - 1e-9, pr))
-    if float(kw["em_convergence"]) <= 0.0 or int(kw["max_iterations"]) <= 0:
+    raw_emc, raw_mi = kw["em_convergence"], kw["max_iterations"]
+    if isinstance(raw_emc, bool) or not math.isfinite(emc := float(raw_emc)) or emc <= 0.0 or isinstance(raw_mi, bool) or int(raw_mi) <= 0:
         raise ValueError("em_convergence and max_iterations must be positive")
     kw[_BR_K] = _compile_blocking_rules(d)
     return kw

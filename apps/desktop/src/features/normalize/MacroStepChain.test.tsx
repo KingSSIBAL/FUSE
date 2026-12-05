@@ -527,7 +527,12 @@ describe('MacroStepChain parameter serialization, custom steps & BeforeAfterDiff
 
     const runBtn = screen.getByRole('button', { name: /Run Normalization/i });
     fireEvent.click(runBtn);
-    await waitFor(() => expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('Normalize engine error')));
+    await waitFor(() =>
+      expect(errSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Normalize engine error'),
+        'Remediation: Inspect request parameters and retry.',
+      ),
+    );
     expect(runBtn.hasAttribute('data-loading')).toBe(false);
 
     fireEvent.change(screen.getByLabelText('Values to nullify'), { target: { value: 'UNSAVED_EXIT, ""' } });

@@ -387,10 +387,9 @@ describe('BlockingEditor SQL compilation, skew warnings, explode arrays & link_o
     });
     await waitFor(() => expect(screen.getByText('0.00%')).toBeInstanceOf(HTMLElement));
   });
-
 });
 
-describe('BlockingEditor analysis error surfacing', () => {
+describe('BlockingEditor analysis error surfacing & fuse:save-active (W3-S5-06)', () => {
   beforeEach(resetBlockingEnv);
 
   it('surfaces /api/v1/blocking/analyse errors in blocking-analysis-error alert without silently retaining stale counts', async () => {
@@ -415,5 +414,73 @@ describe('BlockingEditor analysis error surfacing', () => {
     expect(ruleCode?.getAttribute('title')).toBe('l."missing_col" = r."missing_col"');
     expect(alert.textContent).toContain('Binder Error: Referenced column "missing_col" not found');
     expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('handles fuse:save-active (Ctrl+S) in visual and custom SQL modes and suppresses when disabled or modal open (W3-S5-06)', async () => {
+    const user = userEvent.setup();
+    h.cols = ['first_name', 'email'];
+    h.get.mockImplementation(async (url: string) =>
+      url === '/api/v1/blocking/rules'
+        ? [{ id: 'blk_1', rule_sql: 'l."first_name" = r."first_name"', description: 'Exact first_name', enabled: true, is_equi_join_anchored: true }]
+        : [],
+    );
+    h.post.mockImplementation(async (url: string, body: unknown) => {
+      if (url === '/api/v1/blocking/validate') {
+        const sql = (body as { rule_sql?: string } | undefined)?.rule_sql ?? '';
+        return { valid: true, normalized_rules: [sql] };
+      }
+      return { results: [], total_cartesian_pairs: 100 };
+    });
+
+    act(() => {
+      useUIStore.getState().setSelectedProject('proj_save_blk');
+    });
+    const { rerender } = render(<BlockingEditor />);
+    await screen.findByText('Exact first_name');
+
+    // Visual mode Ctrl+S persists current rules
+    const saveEv1 = new Event('fuse:save-active', { cancelable: true });
+    window.dispatchEvent(saveEv1);
+    expect(saveEv1.defaultPrevented).toBe(true);
+    await waitFor(() =>
+      expect(h.put).toHaveBeenCalledWith(
+        '/api/v1/blocking/rules',
+        [expect.objectContaining({ id: 'blk_1', rule_sql: 'l."first_name" = r."first_name"' })],
+      ),
+    );
+    h.put.mockClear();
+
+    // Modified custom SQL mode Ctrl+S validates and adds rule
+    await user.click(screen.getByRole('button', { name: 'Toggle custom SQL blocking composer' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Custom blocking SQL input' }), {
+      target: { value: 'l."email" = r."email"' },
+    });
+    const saveEv2 = new Event('fuse:save-active', { cancelable: true });
+    window.dispatchEvent(saveEv2);
+    expect(saveEv2.defaultPrevented).toBe(true);
+    await waitFor(() =>
+      expect(h.put).toHaveBeenCalledWith(
+        '/api/v1/blocking/rules',
+        expect.arrayContaining([
+          expect.objectContaining({ id: 'blk_1' }),
+          expect.objectContaining({ rule_sql: 'l."email" = r."email"', description: 'Custom SQL rule' }),
+        ]),
+      ),
+    );
+    h.put.mockClear();
+
+    // Soft-locked (disabled) and open modal suppress fuse:save-active
+    rerender(<BlockingEditor disabled />);
+    const disabledEv = new Event('fuse:save-active', { cancelable: true });
+    window.dispatchEvent(disabledEv);
+    expect(disabledEv.defaultPrevented).toBe(false);
+    expect(h.put).not.toHaveBeenCalled();
+
+    rerender(<BlockingEditor disabled={false} />);
+    useUIStore.getState().openModal('shortcuts');
+    const modalEv = new Event('fuse:save-active', { cancelable: true });
+    window.dispatchEvent(modalEv);
+    expect(modalEv.defaultPrevented).toBe(false);
+    expect(h.put).not.toHaveBeenCalled();
   });
 });

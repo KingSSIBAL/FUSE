@@ -10,7 +10,9 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from fused_engine.api.routers.dashboard import compare_models, compute_ht_f1_ci95, get_dashboard_curves, get_dashboard_errors, get_dashboard_kpis, get_evaluation_report, query_benchmark_errors
+import fused_engine.api.routers.dashboard_stats as ds_mod
+from fused_engine.api.routers.dashboard import compare_models, compute_ht_f1_ci95_bounds, compute_ht_precision_recall_ci95, get_dashboard_curves, get_dashboard_errors, get_dashboard_kpis, get_evaluation_report, query_benchmark_errors
+from fused_engine.api.routers.dashboard_stats import attach_holdout_intervals, build_ci95, build_ci95_from_prefix, extract_holdout_bounds_and_cis, fbeta, finite_metric, resolve_opt_threshold, safe_float
 from fused_engine.cluster.runner import compute_pairwise_truth_metrics
 from fused_engine.errors import FuseProblemError
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound
@@ -189,7 +191,6 @@ def test_clerical_kpis_curves_and_errors_prefer_unfloored_linker_over_floored_sc
         )
         sess.commit()
 
-    # Pair ('1','2') is blocked by dept='eng' and scores ~ -5.50 (< -4.0 floor, >= -6.0 threshold); pair ('3','4') scores ~ -9.50 (< -6.0).
     kpis = get_dashboard_kpis(store=temp_project_store, evaluation_mode="training")
     assert kpis.evaluation_source == "clerical_labels"
     assert kpis.recall == pytest.approx(1.0)
@@ -260,8 +261,8 @@ def test_compute_ht_f1_ci95_degenerate_boundary_returns_none_when_incomplete_pop
         {"band_id": 3, "clerical_match_score": 1.0, "match_weight": 5.0, "found_by_blocking_rules": True},
         {"band_id": 3, "clerical_match_score": 1.0, "match_weight": 6.0, "found_by_blocking_rules": True},
     ]
-    assert compute_ht_f1_ci95(perfect_sample, [50000.0, 0.0, 0.0, 500.0], 0.0) is None
-    assert compute_ht_f1_ci95(perfect_sample, [2.0, 0.0, 0.0, 2.0], 0.0) == 0.0
+    assert compute_ht_f1_ci95_bounds(perfect_sample, [50000.0, 0.0, 0.0, 500.0], 0.0)[0] is None
+    assert compute_ht_f1_ci95_bounds(perfect_sample, [2.0, 0.0, 0.0, 2.0], 0.0)[0] == 0.0
 
     zero_tp_sample = [
         {"band_id": 0, "clerical_match_score": 1.0, "match_weight": -5.0, "found_by_blocking_rules": True},
@@ -269,8 +270,8 @@ def test_compute_ht_f1_ci95_degenerate_boundary_returns_none_when_incomplete_pop
         {"band_id": 3, "clerical_match_score": 0.0, "match_weight": 5.0, "found_by_blocking_rules": True},
         {"band_id": 3, "clerical_match_score": 0.0, "match_weight": 6.0, "found_by_blocking_rules": True},
     ]
-    assert compute_ht_f1_ci95(zero_tp_sample, [50000.0, 0.0, 0.0, 500.0], 0.0) is None
-    assert compute_ht_f1_ci95(zero_tp_sample, [2.0, 0.0, 0.0, 2.0], 0.0) == 0.0
+    assert compute_ht_f1_ci95_bounds(zero_tp_sample, [50000.0, 0.0, 0.0, 500.0], 0.0)[0] is None
+    assert compute_ht_f1_ci95_bounds(zero_tp_sample, [2.0, 0.0, 0.0, 2.0], 0.0)[0] == 0.0
 
 
 @st.composite
@@ -295,7 +296,7 @@ def _ht_sample_strategy(draw: st.DrawFn) -> tuple[list[dict[str, Any]], list[flo
 def test_property_compute_ht_f1_ci95_bounds_and_boundary_invariants(data: tuple[list[dict[str, Any]], list[float]]) -> None:
     """Property: compute_ht_f1_ci95 is always None or finite in [0, 1], and never 0.0 on degenerate incomplete strata."""
     rows, pops = data
-    ci = compute_ht_f1_ci95(rows, pops, 0.0)
+    ci = compute_ht_f1_ci95_bounds(rows, pops, 0.0)[0]
     if ci is None:
         return
     assert math.isfinite(ci)
@@ -327,3 +328,143 @@ def test_dashboard_kpis_surfaces_bcubed_invalid_uids_as_422(temp_project_store: 
 
     assert exc_info.value.status_code == 422
     assert exc_info.value.code == "BCUBED_INVALID_UIDS"
+
+
+def test_kg_fpc_shrinkage_near_census_and_ws_zero_fp_precision_ci() -> None:
+    """Verify W3-S2-03 uncapped FPC near census, W3-S2-04 zero-FP Precision CI, and W3-S2-05 non-finite/huge-pop guards."""
+    # W3-S2-03: n_0=999 out of N_0=1000 (500 TP, 499 FP) shrinks via FPC to width < 0.004 (uncapped by float(n_tot))
+    near_census = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 3.0}] * 500 + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 3.0}] * 499
+    p_near, _ = compute_ht_precision_recall_ci95(near_census, [1000.0], 0.0)
+    p_far, _ = compute_ht_precision_recall_ci95(near_census, [100_000.0], 0.0)
+    assert p_near is not None
+    assert p_far is not None
+    assert (p_near[1] - p_near[0]) < 0.004
+    assert (p_far[1] - p_far[0]) > 0.05
+
+    # W3-S2-04: 20/20 TPs sampled from N_0=100 produces valid Wendell-Schmee 95% lower bound instead of None
+    zero_fp_20 = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 4.0}] * 20
+    p_zfp, _ = compute_ht_precision_recall_ci95(zero_fp_20, [100.0], 0.0)
+    assert p_zfp is not None
+    assert 0.80 < p_zfp[0] < 0.90
+    assert p_zfp[1] == 1.0
+    assert p_zfp[2] == pytest.approx((1.0 - p_zfp[0]) / 2.0, abs=1e-4)
+
+    # Complete error band + incomplete zero-FP TP band -> has_inc_fp=False -> hi == round(p_hat, 4) < 1.0
+    comp_fp_inc_tp = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}, {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0}] + [{"band_id": 1, "clerical_match_score": 1.0, "match_weight": 5.0}] * 20
+    p_comp_err, _ = compute_ht_precision_recall_ci95(comp_fp_inc_tp, [2.0, 200.0], 0.0)
+    assert p_comp_err is not None
+    assert 0.85 < p_comp_err[0] < p_comp_err[1] < 1.0
+    assert p_comp_err[1] == pytest.approx(201.0 / 202.0, abs=1e-4)
+
+    # W3-S2-05: asymptotic > 10M population, extreme Beta shapes/subnormals, and non-finite / bool guards
+    p_huge, _ = compute_ht_precision_recall_ci95(zero_fp_20, [20_000_000.0], 0.0)
+    assert p_huge is not None
+    exp_ws_huge = (20_000_000 - 20) * (-math.expm1(math.log(0.05) / 20))
+    assert p_huge[0] == pytest.approx(round(20_000_000.0 / (20_000_000.0 + exp_ws_huge), 4))
+    assert ds_mod._wendell_schmee_zero_hit_upper_95(20_000_000.0, 20) == pytest.approx(exp_ws_huge)
+    assert ds_mod._wendell_schmee_zero_hit_upper_95(100.0, 0) == 0.0
+    assert ds_mod._wendell_schmee_zero_hit_upper_95(20.0, 20) == 0.0
+    assert ds_mod._wendell_schmee_zero_hit_upper_95(10_000_000.0, 20) == ds_mod._ws_hypergeom_upper_95(10_000_000, 20)
+    assert compute_ht_precision_recall_ci95(zero_fp_20, [float("nan")], 0.0) == (None, None)
+    assert compute_ht_precision_recall_ci95(zero_fp_20, [float("inf")], 0.0) == (None, None)
+
+
+def test_dashboard_stats_betainc_ws_and_kg_domain_boundaries() -> None:
+    """Verify domain guards and exact boundary behavior for _betainc, Wendell-Schmee, and Korn-Graubard helpers."""
+    assert ds_mod._betainc(float("nan"), 1.0, 1.0) == 0.0
+    assert ds_mod._betainc(True, 1.0, 1.0) == 0.0
+    assert ds_mod._betainc(0.0, 1.0, 1.0) == 0.0
+    assert ds_mod._betainc(1.0, 1.0, 1.0) == 1.0
+    assert ds_mod._betainc(0.5, 0.0, 1.0) == 1.0
+    assert ds_mod._betainc(0.5, 1.0, 0.0) == 0.0
+    assert ds_mod._betainc(5e-324, 1e160, 1e160) == 0.0
+    assert ds_mod._betainc(0.75, 1e160, 1e160) == 1.0
+    assert ds_mod._beta_ppf(0.025, 1e160, 1e160) == pytest.approx(0.5)
+    assert ds_mod._betainc(5e-324, 5e-324, 1e305) == 1.0
+    assert ds_mod._betainc(0.4, 1e308, 1e308) == 0.0
+    assert ds_mod._betainc(0.6, 1e308, 1e308) == 1.0
+    kg_df1 = ds_mod._korn_graubard_ci95(0.5, 0.05, 2, 1)
+    assert kg_df1 is not None
+    assert kg_df1 == pytest.approx((ds_mod._beta_ppf(0.025, 0.5, 1.5), ds_mod._beta_ppf(0.975, 1.5, 0.5)))
+    assert ds_mod._korn_graubard_ci95(0.5, 0.0, 2, 1) is None
+    assert ds_mod._korn_graubard_ci95(0.5, 0.05, 0, 1) is None
+    assert ds_mod._korn_graubard_ci95(0.0, 0.05, 2, 1) is None
+    assert ds_mod._korn_graubard_ci95(1.0, 0.05, 2, 1) is None
+    assert ds_mod._beta_step(0.5, 1.0, 1.0) == 1.0
+    assert ds_mod._wendell_schmee_zero_hit_upper_95(100.5, 10) == pytest.approx((100.5 - 10) * (-math.expm1(math.log(0.05) / 10)))
+    assert ds_mod._ht_zero_hit_fp_upper_95({0: 10.0}, {0: [10, 5, 0, 0]}) == 0.0
+    assert ds_mod._ht_zero_hit_fp_upper_95({0: 20.0}, {0: [10, 0, 0, 10]}) == 0.0
+    assert ds_mod._ht_zero_hit_fp_upper_95({0: 20.0}, {0: [10, 5, 1, 0]}) == 0.0
+    assert ds_mod._ht_zero_hit_fp_upper_95({0: 20.0}, {0: [10, 5, 0, 0]}) > 0.0
+    assert ds_mod._has_incomplete_count({0: 10.0}, {0: [10, 5, 5, 0]}, 2) is False
+    assert ds_mod._has_incomplete_count({0: 20.0}, {0: [10, 5, 0, 0]}, 2) is False
+    assert ds_mod._has_incomplete_count({0: 20.0}, {0: [10, 5, 1, 0]}, 2) is True
+    assert compute_ht_precision_recall_ci95([{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -3.0}], [10.0], 0.0)[0] is None
+    assert compute_ht_precision_recall_ci95([{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -3.0}], [1.0], 0.0)[0] == (0.0, 0.0, 0.0)
+    ci_hw = build_ci95_from_prefix({"ci_95_lower": 0.6, "ci_95_upper": 0.8}, "ci_95")
+    assert ci_hw is not None
+    assert ci_hw.half_width == pytest.approx(0.1)
+
+
+def test_dashboard_stats_public_helpers_bool_and_nonfinite_guards() -> None:
+    """Verify public dashboard_stats helpers reject bool/NaN/Inf cleanly and attach holdout CIs."""
+    assert finite_metric(True) is None
+    assert finite_metric(float("nan")) is None
+    assert finite_metric(float("inf")) is None
+    assert finite_metric(1.5) == 1.0
+    assert safe_float(None, default=0.25) == 0.25
+    assert safe_float("bad", default=0.25) == 0.25
+    assert fbeta(0.0, 0.0, 1.0) == 0.0
+    assert build_ci95_from_prefix(None, "ci_95") is None
+    assert build_ci95_from_prefix({"ci_95_lower": True, "ci_95_upper": 0.9}, "ci_95") is None
+    assert build_ci95(0.8, None, None) is None
+    ci_fb = build_ci95(0.8, 0.1, None)
+    assert ci_fb is not None
+    assert (ci_fb.lower, ci_fb.upper) == (0.7, 0.9)
+    assert extract_holdout_bounds_and_cis({"f1_manski_lower": 0.5}, False, 2) == (None, None, None, None)
+    assert extract_holdout_bounds_and_cis({"f1_manski_lower": 0.5, "f1_manski_upper": float("nan")}, True, 2)[:2] == (None, None)
+    assert resolve_opt_threshold({"optimal_threshold_weight": True}, 1.5, False) == (None, None)
+    assert resolve_opt_threshold({"optimal_threshold_weight": 0.0}, 1.5, True) == (0.0, 0.5)
+
+    metrics: dict[str, float] = {}
+    rows = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 4.0}] * 10
+    uns = [{"band_id": 0, "match_weight": 4.0}]
+    attach_holdout_intervals(metrics, rows, uns, [50.0], 0.0, has_recs=True, n_unsure=2, expected_unsure_by_band={0: 2}, stratified_bands=False)
+    assert 0.0 < metrics["precision_ci_95_lower"] < 1.0
+    assert metrics["precision_ci_95_upper"] == 1.0
+    assert 0.0 <= metrics["f1_manski_lower"] <= metrics["f1_manski_upper"] <= 1.0
+
+
+@given(
+    tp_cnt=st.integers(min_value=2, max_value=15),
+    fp_cnt=st.integers(min_value=0, max_value=15),
+    fn_cnt=st.integers(min_value=0, max_value=10),
+    extra_near=st.integers(min_value=1, max_value=5),
+    extra_far=st.integers(min_value=50, max_value=500),
+)
+@settings(max_examples=40, deadline=None)
+def test_property_ht_precision_recall_ci95_bounds_fpc_and_zero_fp(tp_cnt: int, fp_cnt: int, fn_cnt: int, extra_near: int, extra_far: int) -> None:
+    """Property (W3-S3-06): Precision/Recall CIs bracket est in [0, 1], shrink under FPC as n_h -> N_h, and stay non-None when fp_hat == 0."""
+    rows = (
+        [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 3.0, "found_by_blocking_rules": True}] * tp_cnt
+        + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 3.0, "found_by_blocking_rules": True}] * fp_cnt
+        + [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -3.0, "found_by_blocking_rules": True}] * fn_cnt
+    )
+    n_h = len(rows)
+    p_est = round(tp_cnt / (tp_cnt + fp_cnt), 4)
+    r_est = round(tp_cnt / (tp_cnt + fn_cnt), 4)
+    p_near, r_near = compute_ht_precision_recall_ci95(rows, [float(n_h + extra_near)], 0.0)
+    p_far, _ = compute_ht_precision_recall_ci95(rows, [float(n_h + extra_far)], 0.0)
+
+    if fp_cnt == 0:
+        assert p_far is not None
+        assert 0.0 < p_far[0] < 1.0
+        assert p_far[1] == 1.0
+    if p_near is not None:
+        assert 0.0 <= p_near[0] <= p_est + 1e-4
+        assert p_est - 1e-4 <= p_near[1] <= 1.0
+    if r_near is not None:
+        assert 0.0 <= r_near[0] <= r_est + 1e-4
+        assert r_est - 1e-4 <= r_near[1] <= 1.0
+    if fp_cnt > 0 and p_near is not None and p_far is not None:
+        assert (p_near[1] - p_near[0]) <= (p_far[1] - p_far[0]) + 1e-4

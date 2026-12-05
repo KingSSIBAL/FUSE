@@ -1,4 +1,4 @@
-"""Unit tests for Stack E: Hungarian cluster-ID stability, Sequential E-C2ST drift, and Gated Online EM."""
+"""Unit and property tests for Stack E: Hungarian cluster-ID stability, Sequential E-C2ST drift, and Gated Online EM."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import math
 import random
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from fused_engine.cluster import incremental as inc_mod
 from fused_engine.cluster.incremental import SequentialEC2STMonitor, compute_prior_shift_bits, match_cluster_ids_hungarian, update_online_em_m_gated
@@ -25,41 +27,32 @@ def _sample_gamma_batch(rng: random.Random, n: int, *, drift: bool = False) -> l
 
 
 def test_hungarian_99_plus_1_split_has_zero_id_churn_for_untouched_members() -> None:
-    # Arrange
     members_99 = {f"r{i}" for i in range(99)}
     split_member = {"r99"}
     old_clusters = {"c_orig": members_99 | split_member}
     new_clusters_split_first = [split_member, members_99]
     new_clusters_kept_first = [members_99, split_member]
 
-    # Act
     matched_split_first = match_cluster_ids_hungarian(old_clusters, new_clusters_split_first)
     matched_kept_first = match_cluster_ids_hungarian(old_clusters, new_clusters_kept_first)
 
-    # Assert
     assert matched_split_first == [None, "c_orig"]
     assert matched_kept_first == ["c_orig", None]
 
 
 def test_hungarian_beats_greedy_on_global_maximum_overlap() -> None:
-    # Arrange: greedy picks new_0 -> c1 (overlap 6) leaving new_1 unmatched (total 6);
-    # Hungarian picks new_0 -> c2 (overlap 4) + new_1 -> c1 (overlap 4) for total overlap 8.
     old_clusters = {"c1": {f"a{i}" for i in range(10)}, "c2": {f"b{i}" for i in range(4)}}
     new_clusters = [{f"a{i}" for i in range(6)} | {f"b{i}" for i in range(4)}, {f"a{i}" for i in range(6, 10)}]
 
-    # Act
     matched = match_cluster_ids_hungarian(old_clusters, new_clusters)
 
-    # Assert
     assert matched == ["c2", "c1"]
 
 
 def test_hungarian_handles_empty_disjoint_and_merge_cases() -> None:
-    # Arrange
     old_merge = {"c_small": {"a", "b"}, "c_large": {"c", "d", "e"}}
     new_merged = [{"a", "b", "c", "d", "e"}]
 
-    # Act & Assert
     assert match_cluster_ids_hungarian({}, [{"a"}]) == [None]
     assert match_cluster_ids_hungarian({"c1": {"a"}}, []) == []
     assert match_cluster_ids_hungarian({"c1": {"a"}}, [{"z"}]) == [None]
@@ -67,15 +60,12 @@ def test_hungarian_handles_empty_disjoint_and_merge_cases() -> None:
 
 
 def test_sequential_ec2st_null_safety_under_stationary_stream() -> None:
-    # Arrange
     rng = random.Random(101)
     ref = _sample_gamma_batch(rng, 400, drift=False)
     monitor = SequentialEC2STMonitor(ref, feature_names=("gamma_first_name", "gamma_surname", "gamma_dob", "gamma_postcode", "gamma_email"), alpha=0.05, seed=7)
 
-    # Act
     steps = [monitor.update(_sample_gamma_batch(rng, 80, drift=False)) for _ in range(25)]
 
-    # Assert
     assert monitor.alarmed is False
     assert all(not s.alarmed for s in steps)
     assert all(s.wealth > 0.0 for s in steps)
@@ -83,8 +73,6 @@ def test_sequential_ec2st_null_safety_under_stationary_stream() -> None:
 
 
 def test_sequential_ec2st_detects_cancelled_sum_correlated_drift_and_root_cause() -> None:
-    # Arrange: gamma_first_name shifts up while gamma_postcode shifts down by the same magnitude
-    # so the 1D sum of gammas keeps the same mean (~5.0), defeating 1D score-sum monitors.
     rng = random.Random(202)
     feature_names = ("gamma_first_name", "gamma_surname", "gamma_dob", "gamma_postcode", "gamma_email")
     ref = _sample_gamma_batch(rng, 500, drift=False)
@@ -94,11 +82,9 @@ def test_sequential_ec2st_detects_cancelled_sum_correlated_drift_and_root_cause(
     drift_mean_sum = sum(sum(row) for row in drift_flat) / len(drift_flat)
     monitor = SequentialEC2STMonitor(ref, feature_names=feature_names, alpha=0.05, seed=13)
 
-    # Act
     steps = [monitor.update(batch) for batch in drifted_batches]
     top_features = monitor.top_drift_features(k=2)
 
-    # Assert
     assert abs(drift_mean_sum - ref_mean_sum) < 0.20
     assert monitor.alarmed is True
     assert steps[-1].wealth >= 20.0
@@ -106,16 +92,13 @@ def test_sequential_ec2st_detects_cancelled_sum_correlated_drift_and_root_cause(
 
 
 def test_sequential_ec2st_edge_cases_and_validation() -> None:
-    # Arrange: constant reference feature (std == 0) + empty batch no-op
     ref_const = [[1.0, 0.0], [1.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
     monitor = SequentialEC2STMonitor(ref_const, seed=5)
 
-    # Act
     noop = monitor.update([])
     first = monitor.update([[0.0, 1.0], [0.0, 0.0]])
     second = monitor.update([[0.0, 1.0], [0.0, 0.0]])
 
-    # Assert
     assert noop.step == 0
     assert noop.wealth == 1.0
     assert first.step == 1
@@ -136,11 +119,9 @@ def test_sequential_ec2st_edge_cases_and_validation() -> None:
 
 
 def test_online_em_m_gated_tracks_gradual_drift_and_respects_eta_floor() -> None:
-    # Arrange
     m_hat = 0.90
     gradual_targets = [0.85, 0.80, 0.75, 0.70, 0.65]
 
-    # Act
     history: list[float] = [m_hat]
     updated_flags: list[bool] = []
     for step, obs in enumerate(gradual_targets):
@@ -149,7 +130,6 @@ def test_online_em_m_gated_tracks_gradual_drift_and_respects_eta_floor() -> None
         updated_flags.append(updated)
     m_floor, floor_updated = update_online_em_m_gated(0.80, 0.90, step=1000, eta_floor=0.10, alpha_decay=0.6)
 
-    # Assert
     assert all(updated_flags)
     assert all(b < a for a, b in itertools.pairwise(history))
     assert 0.65 < m_hat < 0.73
@@ -158,13 +138,11 @@ def test_online_em_m_gated_tracks_gradual_drift_and_respects_eta_floor() -> None
 
 
 def test_online_em_m_gated_halts_on_sudden_schema_corruption_and_clamps_bounds() -> None:
-    # Arrange & Act
     halted_m, halted_updated = update_online_em_m_gated(0.90, 0.10, step=0, shock_threshold=0.25)
     boundary_m, boundary_updated = update_online_em_m_gated(0.80, 0.55, step=0, shock_threshold=0.25)
     clamped_low, low_updated = update_online_em_m_gated(0.0, 0.0, step=0)
     clamped_high, high_updated = update_online_em_m_gated(1.0, 1.0, step=0)
 
-    # Assert
     assert halted_updated is False
     assert halted_m == pytest.approx(0.90)
     assert boundary_updated is False
@@ -176,7 +154,6 @@ def test_online_em_m_gated_halts_on_sudden_schema_corruption_and_clamps_bounds()
 
 
 def test_compute_prior_shift_bits() -> None:
-    # Arrange & Act & Assert
     assert compute_prior_shift_bits(1000, 2000) == pytest.approx(-1.0)
     assert compute_prior_shift_bits(2000, 1000) == pytest.approx(1.0)
     assert compute_prior_shift_bits(500, 500) == pytest.approx(0.0)
@@ -187,30 +164,26 @@ def test_compute_prior_shift_bits() -> None:
 
 def test_sequential_ec2st_ville_null_calibration_and_boundary_guards() -> None:
     """Verify Ville's inequality holds across 60 stationary null streams (FA <= 10%), plus EM & prior-shift boundaries."""
-    import random as _rnd
-
     false_alarms = 0
     for trial in range(60):
-        rng = _rnd.Random(1000 + trial)
+        rng = random.Random(1000 + trial)
         ref = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(120)]
         mon = SequentialEC2STMonitor(ref, alpha=0.05, seed=2000 + trial)
         for _ in range(20):
             batch = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(40)]
-            st = mon.update(batch)
-            assert 0.0 <= st.accuracy <= 1.0
-            assert st.e_value > 0.0
-            if st.alarmed:
+            step_res = mon.update(batch)
+            assert 0.0 <= step_res.accuracy <= 1.0
+            assert step_res.e_value > 0.0
+            if step_res.alarmed:
                 false_alarms += 1
                 break
     assert false_alarms / 60.0 <= 0.10
 
-    # Prior shift boundary: n_base == 1 and n_curr == 1 must compute exact log2 (not 0 fallback!)
     assert compute_prior_shift_bits(1, 4) == pytest.approx(-2.0)
     assert compute_prior_shift_bits(4, 1) == pytest.approx(2.0)
     assert compute_prior_shift_bits(0, 4) == 0.0
     assert compute_prior_shift_bits(4, 0) == 0.0
 
-    # Online EM negative step clamps to step=0 (eta = 2**-0.6 = 0.65975) and default shock=0.25 halts at diff=0.25
     m_neg, upd_neg = update_online_em_m_gated(0.8, 0.7, step=-5)
     assert upd_neg is True
     assert m_neg == pytest.approx(0.8 - (2.0**-0.6) * 0.1, abs=1e-5)
@@ -251,8 +224,6 @@ def test_ec2st_math_primitives_sigmoid_moments_logistic_and_evalue() -> None:
 
 
 def test_ec2st_split_disjointness_and_step1_defaults() -> None:
-    """Verify zero-leakage train/eval split, standardization, and step-1 defaults."""
-    # len(ref) == 1 and len(ref) == 2 (moments fit on train half only -> train standardizes to 0, eval does not)
     mon1 = SequentialEC2STMonitor([[3.0, 4.0]], seed=1)
     assert len(mon1._ref_eval) == 1
     assert len(mon1._ref_train) == 1
@@ -265,7 +236,6 @@ def test_ec2st_split_disjointness_and_step1_defaults() -> None:
     assert mon2._ref_eval != mon2._ref_train
     assert mon2._ref_train == [[0.0, 0.0]]
 
-    # Disjointness on larger reference set
     ref10 = [[float(i), float(i * 2)] for i in range(10)]
     mon10 = SequentialEC2STMonitor(ref10, seed=7)
     assert len(mon10._ref_eval) == 5
@@ -274,7 +244,6 @@ def test_ec2st_split_disjointness_and_step1_defaults() -> None:
     assert mon10._scales[0] > 1.0
     assert mon10._standardize([10.0, 20.0]) == pytest.approx([(10.0 - mon10._means[0]) / mon10._scales[0], (20.0 - mon10._means[1]) / mon10._scales[1]])
 
-    # Step-1 must return e_value == 1.0 and accuracy == 0.5
     s1 = mon10.update([[50.0, 100.0], [60.0, 120.0]])
     assert s1.step == 1
     assert s1.e_value == pytest.approx(1.0)
@@ -284,16 +253,13 @@ def test_ec2st_split_disjointness_and_step1_defaults() -> None:
 
 
 def test_ec2st_ties_resampling_boundaries_and_feature_ties() -> None:
-    """Verify tie symmetry, resampling with replacement, boundary rejections, and alphabetical ties."""
     ref10 = [[float(i), float(i * 2)] for i in range(10)]
-    # Constant batches: diff == 0.0 tie-breaking must be randomized (~0.5, strictly between 0 and 1)
     mon_const = SequentialEC2STMonitor([[1.0, 1.0]] * 40, seed=11)
     mon_const.update([[1.0, 1.0]] * 20)
     s2_const = mon_const.update([[1.0, 1.0]] * 40)
     assert 0.2 < s2_const.accuracy < 0.8
     assert s2_const.accuracy == pytest.approx(22 / 40)
 
-    # batch_size == len(_ref_eval) and batch_size > len(_ref_eval) (with-replacement fallback)
     mon_small = SequentialEC2STMonitor([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]], seed=3)
     assert len(mon_small._ref_eval) == 2
     for _ in range(8):
@@ -305,14 +271,12 @@ def test_ec2st_ties_resampling_boundaries_and_feature_ties() -> None:
     assert 0.0 <= s_big.accuracy <= 1.0
     assert s_big.e_value > 0.0
 
-    # Exact alarm threshold boundary (wealth == alarm_threshold triggers alarm)
     mon_thr = SequentialEC2STMonitor([[0.0, 0.0]] * 10, alpha=2.0 / 3.0, alternatives=(0.75,), seed=1)
     mon_thr.update([[10.0, 10.0]] * 4)
     s_thr = mon_thr.update([[10.0, 10.0]])
     assert s_thr.wealth == pytest.approx(mon_thr.alarm_threshold)
     assert s_thr.alarmed is True
 
-    # Exact boundary rejections for alpha == 0.0, q == 0.5, q == 1.0
     with pytest.raises(ValueError, match="alpha"):
         SequentialEC2STMonitor(ref10, alpha=0.0)
     with pytest.raises(ValueError, match="alternatives"):
@@ -320,6 +284,192 @@ def test_ec2st_ties_resampling_boundaries_and_feature_ties() -> None:
     with pytest.raises(ValueError, match="alternatives"):
         SequentialEC2STMonitor(ref10, alternatives=(1.0,))
 
-    # Alphabetical tie-breaking in top_drift_features()
     mon_tie = SequentialEC2STMonitor([[0.0, 1.0, 2.0], [1.0, 2.0, 3.0]], feature_names=("z_feat", "a_feat", "m_feat"), seed=1)
     assert mon_tie.top_drift_features(k=2) == [("a_feat", 0.0), ("m_feat", 0.0)]
+
+
+def test_log_wealth_survives_overflow_and_underflow_recovery() -> None:
+    """Verify W3-S2-07: log_wealth avoids Inf * 0.0 = NaN poisoning and recovers from linear wealth == 0.0 underflow."""
+    ref = [[0.0, 0.0]] * 100
+    mon_over = SequentialEC2STMonitor(ref, alpha=0.05, alternatives=(0.75,), seed=7)
+    for _ in range(30):
+        mon_over.update([[10.0, 10.0]] * 80)
+    assert mon_over.log_wealth > 750.0
+    # Opposing batch (classifier predicts + for +10, so -10 loses 100% of 1200 pairs -> linear e_val underflows to 0)
+    s_opp = mon_over.update([[-10.0, -10.0]] * 1200)
+    assert math.isfinite(mon_over.log_wealth)
+    assert math.isfinite(s_opp.wealth)
+
+    # Underflow recovery: 1200-loss batch drives linear wealth to 0.0, then strong drift recovers and triggers alarm!
+    mon_under = SequentialEC2STMonitor(ref, alpha=0.05, alternatives=(0.75,), seed=7)
+    mon_under.update([[10.0, 10.0]] * 20)
+    s_zero = mon_under.update([[-10.0, -10.0]] * 1200)
+    assert s_zero.wealth == 0.0
+    assert mon_under.log_wealth < -800.0
+    assert mon_under.alarmed is False
+    mon_under.update([[10.0, 10.0]] * 80)
+    for _ in range(30):
+        mon_under.update([[10.0, 10.0]] * 80)
+    assert mon_under.log_wealth > math.log(20.0)
+    assert mon_under.alarmed is True
+
+
+def test_isfinite_and_non_bool_guards_across_stack_e() -> None:
+    """Verify W3-S2-08: NaN, Inf, and bool inputs raise ValueError across SequentialEC2STMonitor, online EM, and Hungarian."""
+    ref = [[0.0, 1.0], [1.0, 0.0], [0.5, 0.5], [0.2, 0.8]]
+    for bad in (float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="m_hat"):
+            update_online_em_m_gated(bad, 0.5, 0)
+        with pytest.raises(ValueError, match="obs_rate"):
+            update_online_em_m_gated(0.5, bad, 0)
+        with pytest.raises(ValueError, match="shock_threshold"):
+            update_online_em_m_gated(0.5, 0.5, 0, shock_threshold=bad)
+        with pytest.raises(ValueError, match="eta_floor"):
+            update_online_em_m_gated(0.5, 0.5, 0, eta_floor=bad)
+        with pytest.raises(ValueError, match="alpha_decay"):
+            update_online_em_m_gated(0.5, 0.5, 0, alpha_decay=bad)
+        with pytest.raises(ValueError, match="reference_vectors"):
+            SequentialEC2STMonitor([[bad, 1.0], [0.0, 1.0]])
+        with pytest.raises(ValueError, match="l2_reg"):
+            SequentialEC2STMonitor(ref, l2_reg=bad)
+
+    with pytest.raises(ValueError, match="step"):
+        update_online_em_m_gated(0.5, 0.5, True)
+    with pytest.raises(ValueError, match="shock_threshold"):
+        update_online_em_m_gated(0.5, 0.5, 0, shock_threshold=-0.1)
+    with pytest.raises(ValueError, match="l2_reg"):
+        SequentialEC2STMonitor(ref, l2_reg=-0.1)
+    with pytest.raises(ValueError, match="seed"):
+        SequentialEC2STMonitor(ref, seed=True)
+    with pytest.raises(ValueError, match="n_base"):
+        compute_prior_shift_bits(True, 10)
+    with pytest.raises(ValueError, match="max_component_size"):
+        match_cluster_ids_hungarian({"c1": {"a"}}, [{"a"}], max_component_size=1)
+
+    mon = SequentialEC2STMonitor(ref, seed=1)
+    with pytest.raises(ValueError, match="vector"):
+        mon.update([[float("nan"), 0.0]])
+    with pytest.raises(ValueError, match="k"):
+        mon.top_drift_features(k=True)
+
+
+def test_stack_e_inclusive_endpoints_and_component_size_boundary() -> None:
+    """Verify inclusive parameter endpoints and exact max_component_size boundary across Stack E."""
+    ref = [[0.0, 1.0], [1.0, 0.0], [0.5, 0.5], [0.2, 0.8]]
+    assert match_cluster_ids_hungarian({"c1": {"a"}}, [{"a"}], max_component_size=2) == ["c1"]
+    mon_l2_zero = SequentialEC2STMonitor(ref, l2_reg=0.0, max_reference_size=2, seed=1)
+    assert len(mon_l2_zero._ref_eval) == 1
+    assert mon_l2_zero.update([[0.5, 0.5]]).step == 1
+    m_sh0, u_sh0 = update_online_em_m_gated(0.5, 0.5, 0, shock_threshold=0.0)
+    assert u_sh0 is False
+    assert m_sh0 == pytest.approx(0.5)
+    assert update_online_em_m_gated(0.5, 0.6, 0, eta_floor=0.0)[1] is True
+    m_ef1, u_ef1 = update_online_em_m_gated(0.5, 0.6, 0, eta_floor=1.0)
+    assert u_ef1 is True
+    assert m_ef1 == pytest.approx(0.6)
+    m_ad0, u_ad0 = update_online_em_m_gated(0.5, 0.6, 0, alpha_decay=0.0)
+    assert u_ad0 is True
+    assert m_ad0 == pytest.approx(0.6)
+    assert match_cluster_ids_hungarian({"c1": {f"a{i}" for i in range(10)}, "c2": {f"b{i}" for i in range(4)}}, [{f"a{i}" for i in range(6)} | {f"b{i}" for i in range(4)}, {f"a{i}" for i in range(6, 10)}], max_component_size=4) == [
+        "c2",
+        "c1",
+    ]
+    with pytest.raises(ValueError, match="reference_vectors"):
+        inc_mod._ref_moments([[]])
+    with pytest.raises(ValueError, match="reference_vectors"):
+        SequentialEC2STMonitor([[]])
+
+
+def test_component_hungarian_reservoir_cap_and_fresh_reference_vectors() -> None:
+    """Verify W3-S3-01, W3-S3-04, and W3-S3-05: 1-edge fast path, greedy oversized fallback, reservoir cap, and fresh_reference_vectors."""
+    # 500 disjoint 1-edge clusters + 1 oversized component hitting max_component_size=3 greedy fallback
+    old_many = {f"c_{i:04d}": {f"m_{i}"} for i in range(500)}
+    old_many["big_a"] = {"x1", "x2", "x3"}
+    old_many["big_b"] = {"y1", "y2"}
+    new_many = [{f"m_{i}"} for i in range(500)] + [{"x1", "x2", "y1"}, {"x3", "y2"}]
+    matched = match_cluster_ids_hungarian(old_many, new_many, max_component_size=3)
+    assert matched[:500] == [f"c_{i:04d}" for i in range(500)]
+    assert matched[500:] == ["big_a", "big_b"]
+
+    # Reservoir cap streams 300 generator items into 20 reference vectors deterministically
+    mon_a = SequentialEC2STMonitor(([float(i), float(i % 5)] for i in range(300)), max_reference_size=20, seed=99)
+    mon_b = SequentialEC2STMonitor(([float(i), float(i % 5)] for i in range(300)), max_reference_size=20, seed=99)
+    assert len(mon_a._ref_eval) == 10
+    assert len(mon_a._ref_train) == 10
+    assert mon_a._ref_eval == mon_b._ref_eval
+    with pytest.raises(ValueError, match="max_reference_size"):
+        SequentialEC2STMonitor([[1.0, 2.0]], max_reference_size=1)
+
+    # Disjoint cursor + fresh_reference_vectors on update()
+    mon_f = SequentialEC2STMonitor([[0.0, 1.0], [1.0, 0.0]] * 10, seed=5)
+    assert mon_f.update([], fresh_reference_vectors=[[0.0, 1.0]]).step == 0
+    mon_f.update([[0.2, 0.8], [0.8, 0.2]], fresh_reference_vectors=[[0.1, 0.9], [0.9, 0.1]])
+    assert mon_f._eval_cursor == 0  # fresh_reference_vectors leaves internal _ref_eval cursor untouched!
+    s2 = mon_f.update([[0.2, 0.8], [0.8, 0.2]], fresh_reference_vectors=[[0.1, 0.9], [0.9, 0.1]])
+    assert s2.step == 2
+    assert mon_f._eval_cursor == 0
+    with pytest.raises(ValueError, match="fresh_reference_vectors"):
+        mon_f.update([[0.2, 0.8], [0.8, 0.2]], fresh_reference_vectors=[[0.1, 0.9]])
+
+
+@st.composite
+def _partition_pair_strategy(draw: st.DrawFn) -> tuple[dict[str, set[str]], list[set[str]], list[int]]:
+    n_items = draw(st.integers(min_value=2, max_value=14))
+    items = [f"u{i}" for i in range(n_items)]
+    old_map: dict[str, set[str]] = {}
+    for u in items:
+        cid = f"old_{draw(st.integers(min_value=0, max_value=5))}"
+        old_map.setdefault(cid, set()).add(u)
+    new_map: dict[int, set[str]] = {}
+    for u in items:
+        nid = draw(st.integers(min_value=0, max_value=5))
+        new_map.setdefault(nid, set()).add(u)
+    new_list = list(new_map.values())
+    perm = draw(st.permutations(list(range(len(new_list)))))
+    return old_map, new_list, perm
+
+
+@given(data=_partition_pair_strategy())
+@settings(max_examples=40, deadline=None)
+def test_property_hungarian_bijection_and_permutation_invariance(data: tuple[dict[str, set[str]], list[set[str]], list[int]]) -> None:
+    """Property (W3-S3-06): Hungarian matching is injective on assigned IDs, overlaps > 0, and is permutation-invariant."""
+    old_clusters, new_clusters, perm = data
+    assigned = match_cluster_ids_hungarian(old_clusters, new_clusters)
+    non_none = [cid for cid in assigned if cid is not None]
+    assert len(non_none) == len(set(non_none))
+    for members, cid in zip(new_clusters, assigned, strict=True):
+        if cid is not None:
+            assert cid in old_clusters
+            assert bool(members & old_clusters[cid])
+
+    permuted_new = [new_clusters[i] for i in perm]
+    assigned_perm = match_cluster_ids_hungarian(old_clusters, permuted_new)
+    assert assigned_perm == [assigned[i] for i in perm]
+
+
+@given(
+    ref_vals=st.lists(st.tuples(st.floats(-5.0, 5.0, allow_nan=False, allow_infinity=False), st.floats(-5.0, 5.0, allow_nan=False, allow_infinity=False)), min_size=4, max_size=16),
+    batch_vals=st.lists(st.tuples(st.floats(-5.0, 5.0, allow_nan=False, allow_infinity=False), st.floats(-5.0, 5.0, allow_nan=False, allow_infinity=False)), min_size=2, max_size=10),
+    m_hat=st.floats(0.0, 1.0, allow_nan=False, allow_infinity=False),
+    obs_rate=st.floats(0.0, 1.0, allow_nan=False, allow_infinity=False),
+    step=st.integers(min_value=0, max_value=50),
+)
+@settings(max_examples=40, deadline=None)
+def test_property_ec2st_and_online_em_invariants(ref_vals: list[tuple[float, float]], batch_vals: list[tuple[float, float]], m_hat: float, obs_rate: float, step: int) -> None:
+    """Property (W3-S3-06): E-C2ST keeps finite wealth > 0 across updates; online EM stays strictly in [1e-6, 1 - 1e-6]."""
+    mon = SequentialEC2STMonitor([list(r) for r in ref_vals], seed=17)
+    b_list = [list(r) for r in batch_vals]
+    s1 = mon.update(b_list)
+    s2 = mon.update(b_list)
+    for s in (s1, s2):
+        assert math.isfinite(s.e_value)
+        assert s.e_value > 0.0
+        assert math.isfinite(s.wealth)
+        assert s.wealth > 0.0
+        assert 0.0 <= s.accuracy <= 1.0
+    assert math.isfinite(mon.log_wealth)
+
+    m_new, updated = update_online_em_m_gated(m_hat, obs_rate, step)
+    assert math.isfinite(m_new)
+    assert 1e-6 <= m_new <= 1.0 - 1e-6
+    assert updated is (abs(obs_rate - m_hat) < 0.25)

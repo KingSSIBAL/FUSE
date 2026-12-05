@@ -25,11 +25,15 @@ from fused_engine.logging import LogContextMiddleware, get_context_vars
 from fused_engine.schemas import HealthResponse, ProblemDetails, ProjectSummary
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+
+    from starlette.responses import Response
 
 logger = logging.getLogger(__name__)
 _LIGHT_SHELL_PATHS = {"/health", "/api/v1/health", "/api/v1/system/info", "/api/v1/system/shutdown"}
-_BASE_ORIGINS = ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost", "http://localhost:1420", "http://127.0.0.1:1420", "http://localhost:5173", "http://127.0.0.1:5173"]
+_TAURI_ORIGINS = ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"]
+_DEV_ORIGINS = ["http://localhost:1420", "http://127.0.0.1:1420", "http://localhost:5173", "http://127.0.0.1:5173"]
+_ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
 _EXCEPTION_MAP: dict[str, tuple[int, str, str, str]] = {
     "ReadOnlySQLViolationError": (403, "Read-Only SQL Violation", "SQL_READ_ONLY_VIOLATION", "Only read-only SELECT expressions and approved macros are permitted."),
     "ProjectLockError": (409, "Project Locked", "PROJECT_LOCKED", "Close any other FUSE window or process using this project directory."),
@@ -57,7 +61,8 @@ def _mount_all_routers(app: FastAPI) -> None:
         return
     for name in _ROUTERS:
         app.include_router(importlib.import_module(f"fused_engine.api.routers.{name}").router, prefix="/api/v1")
-    app.openapi_schema, app.state.routers_mounted = None, True
+    app.openapi_schema = None
+    app.state.routers_mounted = True
 
 
 @asynccontextmanager
@@ -68,7 +73,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.shutdown_event = asyncio.Event()
     warmup_task: asyncio.Task[None] | None = None
     if not getattr(app.state, "routers_mounted", False):
-        app.state.warmup_complete, app.state.warmup_error = asyncio.Event(), None
+        app.state.warmup_complete = asyncio.Event()
+        app.state.warmup_error = None
 
         async def _run_warmup() -> None:
             try:
@@ -151,41 +157,94 @@ def _register_exception_handlers(app: FastAPI) -> None:
         return _problem_response(request, FuseProblemError(500, "An unexpected internal server error occurred.", problem_type="about:blank"))
 
 
-def create_app(title: str = "FUSE Engine API", version: str = __version__, docs_url: str | None = "/docs", openapi_url: str | None = "/openapi.json", *, defer_warmup: bool = False) -> FastAPI:  # noqa: C901  # ponytail: split when next touched
-    # NOTE: Do NOT attach X-Frame-Options or override CSP on /api/v1/review/tool/* (S-03).
-    app = FastAPI(
-        title=title, version=version, description="FUSE record linkage, deduplication, and entity resolution engine REST API", docs_url=docs_url, openapi_url=openapi_url, default_response_class=CustomORJSONResponse, lifespan=lifespan
-    )
-    app.state.warmup_complete, app.state.warmup_error = asyncio.Event(), None
-    if not defer_warmup:
-        event_bus.reset()
-        app.state.warmup_complete.set()
-    app.state.shutdown_event, app.state.routers_mounted = asyncio.Event(), False
+def _premount_projects_response(request: Request) -> CustomORJSONResponse:
+    try:
+        verify_token(authorization=request.headers.get("authorization"))
+    except StarletteHTTPException as exc:
+        return _http_problem_response(request, exc)
+    st = request.app.dependency_overrides.get(get_optional_store, get_optional_store)()
+    items = [ProjectSummary(id=str(st.project_dir), name=str(st.read_config().get("name") or "Active Project"), path=str(st.project_dir)).model_dump()] if st else []
+    return CustomORJSONResponse(items)
 
+
+def _valid_port_suffix(rest: str) -> bool:
+    if not rest:
+        return True
+    p_str = rest[1:]
+    return rest.startswith(":") and p_str.isascii() and p_str.isdigit() and 1 <= int(p_str) <= 65535
+
+
+def _is_allowed_loopback_host(hosts: Sequence[str]) -> bool:
+    if len(hosts) != 1:
+        return False
+    raw = hosts[0]
+    if not raw or any(ch.isspace() for ch in raw) or "," in raw:
+        return False
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return False
+        host, rest = raw[: end + 1], raw[end + 1 :]
+    elif ":" in raw:
+        host, p_part = raw.rsplit(":", 1)
+        rest = f":{p_part}"
+    else:
+        host, rest = raw, ""
+    return host.lower() in _ALLOWED_HOSTS and _valid_port_suffix(rest)
+
+
+def _register_host_guard(app: FastAPI) -> None:
     @app.middleware("http")
-    async def warmup_gate_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+    async def host_allowlist_middleware(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        if not _is_allowed_loopback_host(request.headers.getlist("host")):
+            err = FuseProblemError(400, "Invalid or disallowed Host header.", title="Invalid Host Header", code="INVALID_HOST_HEADER", remediation="Send requests strictly to loopback (127.0.0.1, localhost, or [::1]).")
+            return _problem_response(request, err)
+        return await call_next(request)
+
+
+def _register_warmup_gate(app: FastAPI) -> None:
+    @app.middleware("http")
+    async def warmup_gate_middleware(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         req_path = request.url.path.rstrip("/") or "/"
         is_proj = req_path == "/api/v1/projects" and request.method == "GET"
-        if is_proj and not getattr(request.app.state, "routers_mounted", False):
-            try:
-                verify_token(authorization=request.headers.get("authorization"))
-            except StarletteHTTPException as exc:
-                return _http_problem_response(request, exc)
-            st = request.app.dependency_overrides.get(get_optional_store, get_optional_store)()
-            items = [ProjectSummary(id=str(st.project_dir), name=str(st.read_config().get("name") or "Active Project"), path=str(st.project_dir)).model_dump()] if st else []
-            return CustomORJSONResponse(items)
-        if req_path not in _LIGHT_SHELL_PATHS and not is_proj:
-            if (ev := getattr(request.app.state, "warmup_complete", None)) is not None and not ev.is_set():
+        if req_path not in _LIGHT_SHELL_PATHS:
+            if not is_proj and (ev := getattr(request.app.state, "warmup_complete", None)) is not None and not ev.is_set():
                 await ev.wait()
             if (werr := getattr(request.app.state, "warmup_error", None)) is not None:
                 rem = "Inspect logs/fused_engine.log, verify bundled DuckDB extensions, and restart."
                 return _problem_response(request, FuseProblemError(500, str(werr), title="Engine Warmup Failed", code="WARMUP_FAILED", remediation=rem, problem_type="https://fuse.local/problems/warmup-failed"))
+        if is_proj and not getattr(request.app.state, "routers_mounted", False):
+            return _premount_projects_response(request)
         return await call_next(request)
 
-    app.add_middleware(LogContextMiddleware)
+
+def _allowed_cors_origins(*, dev_mode: bool) -> list[str]:
+    if not dev_mode:
+        return list(_TAURI_ORIGINS)
     ep = os.environ.get("FUSED_FRONTEND_PORT", "").strip()
     extra = [f"http://localhost:{ep}", f"http://127.0.0.1:{ep}"] if ep.isascii() and ep.isdigit() and 1 <= int(ep) <= 65535 else []
-    app.add_middleware(CORSMiddleware, allow_origins=[*_BASE_ORIGINS, *extra], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+    return [*_TAURI_ORIGINS, *_DEV_ORIGINS, *extra]
+
+
+def create_app(title: str = "FUSE Engine API", version: str = __version__, docs_url: str | None = None, openapi_url: str | None = None, *, defer_warmup: bool = False) -> FastAPI:
+    # NOTE: Do NOT attach X-Frame-Options or override CSP on /api/v1/review/tool/* (S-03).
+    dev_mode = os.environ.get("FUSE_DEV_MODE") == "1"
+    eff_docs = "/docs" if dev_mode and docs_url is None else docs_url
+    eff_openapi = "/openapi.json" if dev_mode and openapi_url is None else openapi_url
+    app = FastAPI(
+        title=title, version=version, description="FUSE record linkage, deduplication, and entity resolution engine REST API", docs_url=eff_docs, openapi_url=eff_openapi, default_response_class=CustomORJSONResponse, lifespan=lifespan
+    )
+    app.state.warmup_complete = asyncio.Event()
+    app.state.warmup_error = None
+    if not defer_warmup:
+        event_bus.reset()
+        app.state.warmup_complete.set()
+    app.state.shutdown_event = asyncio.Event()
+    app.state.routers_mounted = False
+    _register_warmup_gate(app)
+    app.add_middleware(CORSMiddleware, allow_origins=_allowed_cors_origins(dev_mode=dev_mode), allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+    _register_host_guard(app)
+    app.add_middleware(LogContextMiddleware)
     _register_exception_handlers(app)
 
     @app.get("/health", response_model=HealthResponse, tags=["System"])

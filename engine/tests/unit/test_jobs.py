@@ -43,15 +43,14 @@ _PROP_SETTINGS = settings(max_examples=50, deadline=None)
 def test_event_bus_256_ring_buffer_wraparound_resume_and_stale_gap_properties(total_events: int, last_event_id: int, filter_job: str | None) -> None:
     """Property test: 256-event SSE ring buffer enforces cap, exact Last-Event-ID resume, and stale-ID gap detection."""
     bus = EventBus(replay_buffer_size=256)
-    assert bus.replay_buffer_size == 256
+    assert bus._ring_buffer.maxlen == 256
 
     for seq_idx in range(1, total_events + 1):
         jid = None if seq_idx % 5 == 0 else ("job_a" if seq_idx % 2 == 0 else "job_b")
         bus.publish_sync("job.progress", {"job_id": jid, "step": seq_idx})
 
-    assert bus.buffered_event_count == min(total_events, 256)
+    assert len(bus._ring_buffer) == min(total_events, 256)
     replayed, gap_flag = bus.get_replay_window(last_event_id, job_id=filter_job)
-    assert bus.has_replay_gap(last_event_id) is gap_flag
     assert [ev.seq for ev in bus.get_replay_events(last_event_id, job_id=filter_job)] == [ev.seq for ev in replayed]
 
     oldest_retained = max(1, total_events - 255) if total_events > 0 else 1
@@ -259,16 +258,35 @@ async def test_s11_live_sse_replay_dedup_and_backpressure_eviction() -> None:
     b_live.shutdown()
     await asyncio.wait_for(consumer, timeout=2.0)
     assert received == [ev1.seq, ev2.seq]
-    assert b_live.subscriber_count == 0
+    assert len(b_live._subscribers) == 0
+    for dead_helper in ("replay_buffer_size", "buffered_event_count", "subscriber_count", "has_replay_gap", "register_subscriber_queue", "_safe_put_nowait"):
+        assert not hasattr(b_live, dead_helper)
 
     b2 = EventBus(queue_maxsize=2)
-    q: asyncio.Queue[EngineEvent | None] = asyncio.Queue(maxsize=2)
-    b2.register_subscriber_queue(q, asyncio.get_running_loop())
+    ready_ev = asyncio.Event()
+    drain_ev = asyncio.Event()
+    kept_types: list[str] = []
+
+    async def _slow_sub() -> None:
+        agen = b2.subscribe_events()
+        first_task = asyncio.create_task(agen.__anext__())
+        await asyncio.sleep(0)
+        ready_ev.set()
+        await drain_ev.wait()
+        kept_types.append((await first_task).event_type)
+        async for item in agen:
+            kept_types.append(item.event_type)
+
+    sub_task = asyncio.create_task(_slow_sub())
+    await asyncio.wait_for(ready_ev.wait(), timeout=2.0)
     for et, payload in (("job.progress", {"s": 1}), ("job.progress", {"s": 2}), ("job.done", {"job_id": "jt"}), ("job.failed", {"job_id": "jt"})):
         b2.publish_sync(et, payload)
         await asyncio.sleep(0)
-    assert [it.event_type for it in (q.get_nowait(), q.get_nowait()) if it] == ["job.done", "job.failed"]
+    drain_ev.set()
+    await asyncio.sleep(0.01)
     b2.shutdown()
+    await asyncio.wait_for(sub_task, timeout=2.0)
+    assert kept_types[-2:] == ["job.done", "job.failed"]
 
 
 @pytest.mark.asyncio
@@ -514,3 +532,127 @@ async def test_list_jobs_filtering_pagination_and_job_progress(client: AsyncClie
     assert j2_detail.json()["progress"] == 0.4
     assert j2_detail.json()["eta_s"] == 12
     assert (await client.get("/api/v1/jobs/j2/progress")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_event_bus_live_seq_dedup() -> None:
+    """Verify subscribe_events updates max_seq across replay/live boundaries, drops duplicates, and guards full terminal queues."""
+    bus = EventBus()
+    assert bus._seq_counter == 0
+    assert bus._shutting_down is False
+    bus.publish_sync("job.started", {"job_id": "jx"})
+    bus.publish_sync("job.progress", {"job_id": "jx"})
+    sub_ready = asyncio.Event()
+    live_seen: list[int] = []
+
+    async def _reader() -> None:
+        gen = bus.subscribe_events(last_event_id=1)
+        nxt = asyncio.create_task(gen.__anext__())
+        await asyncio.sleep(0)
+        sub_ready.set()
+        live_seen.append((await nxt).seq)
+        async for item in gen:
+            live_seen.append(item.seq)
+
+    task = asyncio.create_task(_reader())
+    await asyncio.wait_for(sub_ready.wait(), timeout=2.0)
+    sub_obj = next(iter(bus._subscribers))
+    for seq, et in ((2, "job.progress"), (5, "job.progress"), (4, "job.progress"), (5, "job.progress"), (6, "job.done")):
+        EventBus.put_subscriber_event(sub_obj.queue, EngineEvent(et, {"job_id": "jx"}, seq=seq))
+    await asyncio.sleep(0.01)
+    bus.shutdown()
+    assert bus._shutting_down is True
+    await asyncio.wait_for(task, timeout=2.0)
+    assert live_seen == [2, 5, 6]
+    bus.reset()
+    assert bus._shutting_down is False
+
+    term_q: asyncio.Queue[EngineEvent | None] = asyncio.Queue(maxsize=2)
+    EventBus.put_subscriber_event(term_q, EngineEvent("job.done", {}, seq=1))
+    EventBus.put_subscriber_event(term_q, EngineEvent("job.failed", {}, seq=2))
+    EventBus.put_subscriber_event(term_q, EngineEvent("job.started", {}, seq=3))
+    assert [e.event_type if e else None for e in term_q._queue] == ["job.done", "job.failed"]
+    EventBus.put_subscriber_event(term_q, None)
+    assert [e.event_type if e else None for e in term_q._queue] == ["job.failed", None]
+
+
+@pytest.mark.asyncio
+async def test_event_bus_concurrent_publish_sync_preserves_seq_order() -> None:
+    """Verify concurrent publish_sync threads dispatch strictly monotonic seqs to live subscribers."""
+    bus_mt = EventBus(queue_maxsize=256)
+    mt_ready = asyncio.Event()
+    mt_seqs: list[int] = []
+
+    async def _mt_reader() -> None:
+        gen = bus_mt.subscribe_events()
+        nxt = asyncio.create_task(gen.__anext__())
+        await asyncio.sleep(0)
+        mt_ready.set()
+        mt_seqs.append((await nxt).seq)
+        async for ev in gen:
+            mt_seqs.append(ev.seq)
+
+    mt_task = asyncio.create_task(_mt_reader())
+    await asyncio.wait_for(mt_ready.wait(), timeout=2.0)
+    barrier = threading.Barrier(4)
+
+    def _pub_worker(tid: int) -> None:
+        barrier.wait(timeout=5.0)
+        for i in range(15):
+            bus_mt.publish_sync("job.progress", {"job_id": f"t_{tid}", "i": i})
+
+    threads = [threading.Thread(target=_pub_worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    await asyncio.sleep(0.02)
+    bus_mt.shutdown()
+    await asyncio.wait_for(mt_task, timeout=2.0)
+    assert mt_seqs == list(range(1, 61))
+
+
+def test_report_progress_5s_cooldown_skips_low_memory_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify 5s timestamp guard short-circuits at t=0.0, respects exact >=5.0 boundary, and only starts cooldown on low memory."""
+    now_t = 0.0
+    is_low = True
+    monkeypatch.setattr("fused_engine.jobs.context.time.monotonic", lambda: now_t)
+    low_calls = 0
+    emitted_low: list[dict[str, object]] = []
+    orig_pub = event_bus.publish_job_event
+
+    def _spy_pub(event_type: str, *args: object, **kw: object) -> EngineEvent:
+        if event_type == "governor.low_memory":
+            emitted_low.append(dict(kw))
+        return orig_pub(event_type, *args, **kw)  # type: ignore[arg-type]
+
+    def _count_low() -> bool:
+        nonlocal low_calls
+        low_calls += 1
+        return is_low
+
+    monkeypatch.setattr(event_bus, "publish_job_event", _spy_pub)
+    gov = SimpleNamespace(is_low_memory=_count_low, get_memory_info=lambda: MemoryInfo(8 << 30, 100 << 20))
+    ctx = JobContext("j_cd", "predict", {}, SimpleNamespace(governor=gov), threading.Event())  # type: ignore[arg-type]
+    assert ctx._last_low_memory_time == float("-inf")
+    ctx.report_progress(1, 10)
+    assert low_calls == 1
+    assert ctx._last_low_memory_time == 0.0
+    assert len(emitted_low) == 1
+    assert emitted_low[0]["available_bytes"] == (100 << 20)
+    for step_t in (0.0, 1.0, 4.99):
+        now_t = step_t
+        ctx.report_progress(2, 10)
+    assert low_calls == 1
+    is_low = False
+    now_t = 5.0
+    ctx.report_progress(3, 10)
+    assert low_calls == 2
+    assert ctx._last_low_memory_time == 0.0
+    assert len(emitted_low) == 1
+    is_low = True
+    now_t = 6.0
+    ctx.report_progress(4, 10)
+    assert low_calls == 3
+    assert ctx._last_low_memory_time == 6.0
+    assert len(emitted_low) == 2

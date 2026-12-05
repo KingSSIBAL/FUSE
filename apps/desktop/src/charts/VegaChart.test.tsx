@@ -8,7 +8,6 @@ import {
   FUSE_DARK_CHART_THEME,
   FUSE_LIGHT_CHART_THEME,
   OKABE_ITO_PALETTE,
-  OKABE_ITO_MATCH_TOKENS,
   DIVERGING_MATCH_WEIGHT_PALETTE,
   hasVegaSpecData,
 } from './fuseVegaTheme';
@@ -73,11 +72,6 @@ describe('VegaChart teardown (C-12) & fuseVegaTheme Okabe-Ito tokens (S-15)', ()
 
   it('enforces Okabe-Ito colorblind-safe palette, dark sequential ramp inversion, and dark diverging tokens', () => {
     expect(OKABE_ITO_PALETTE[0]).toBe('#0072B2');
-    expect(OKABE_ITO_MATCH_TOKENS).toEqual({
-      nonMatch: '#C2410C',
-      unsure: '#94A3B8',
-      match: '#0072B2',
-    });
     expect(DIVERGING_MATCH_WEIGHT_PALETTE).toEqual(['#C2410C', '#94A3B8', '#0072B2']);
     const lightRange = FUSE_LIGHT_CHART_THEME.range as { ramp: string[]; diverging: string[] };
     const darkRange = FUSE_DARK_CHART_THEME.range as { ramp: string[]; diverging: string[] };

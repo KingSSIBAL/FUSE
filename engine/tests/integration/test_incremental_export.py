@@ -1331,12 +1331,12 @@ def test_multisource_custom_table_alias_cluster_metrics_and_resolved_export_path
     assert detail["min_weight"] == pytest.approx(6.25)
     assert {r["first_name"] for r in detail["records"]} == {"AliceCRM", "BobERP"}
 
-    # External Save As destination redirects into <project>/exports/ and records resolved_path in Job.params_json
+    # External Save As destination (H-01) writes directly to the validated absolute path and records resolved_path in Job.params_json
     with temp_project_store.get_sqlite_session() as sess:
         sess.add(Job(id="j_exp_path", kind="export", params_json={"destination_path": str(tmp_path / "outside.xlsx")}, status="running", progress=0.0))
         sess.commit()
     out_path = execute_clusters_export_job(JobContext("j_exp_path", "export", {"export_type": "clusters", "format": "xlsx", "destination_path": str(tmp_path / "outside.xlsx")}, temp_project_store, threading.Event()))
-    expected_dest = (temp_project_store.project_dir / "exports" / "outside.xlsx").resolve()
+    expected_dest = (tmp_path / "outside.xlsx").resolve()
     assert out_path == expected_dest
     assert expected_dest.is_file()
     with temp_project_store.get_sqlite_session() as sess:

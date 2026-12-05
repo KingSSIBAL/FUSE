@@ -112,12 +112,28 @@ jobs:
           $required = @(
             "dist/FUSE-win-x64.zip",
             "dist/FUSE-win-x64.zip.sha256",
-            "dist/FUSE/sbom.cdx.json"
+            "dist/FUSE/sbom.cdx.json",
+            "dist/FUSE/LICENSE",
+            "dist/FUSE/THIRD_PARTY_NOTICES.txt",
+            "dist/FUSE/docs/licenses.md"
           )
           foreach ($path in $required) {
             if (-not (Test-Path -Path $path -PathType Leaf)) {
               throw "Expected release artifact missing: $path"
             }
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path "dist/FUSE-win-x64.zip").Path)
+          try {
+            $entries = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            foreach ($e in $zip.Entries) { [void]$entries.Add($e.FullName) }
+            foreach ($zipEntry in @("FUSE/LICENSE", "FUSE/THIRD_PARTY_NOTICES.txt", "FUSE/docs/licenses.md", "FUSE/sbom.cdx.json")) {
+              if (-not $entries.Contains($zipEntry)) {
+                throw "Expected entry missing from FUSE-win-x64.zip: $zipEntry"
+              }
+            }
+          } finally {
+            $zip.Dispose()
           }
           Get-Item -Path $required | Format-Table Name, Length -AutoSize
 

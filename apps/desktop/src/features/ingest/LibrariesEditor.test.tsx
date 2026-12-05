@@ -334,16 +334,31 @@ describe('LibrariesEditor mutation error handling & project switch guard', () =>
     try {
       renderWithProviders(<LibrariesEditor />);
       await user.click(await screen.findByRole('button', { name: 'Delete mapping inc' }));
-      await waitFor(() => expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('Failed to delete library entry')));
+      await waitFor(() =>
+        expect(errSpy).toHaveBeenCalledWith(
+          'Failed to delete library entry: Cannot delete',
+          'Remediation: Inspect request parameters and retry.',
+        ),
+      );
 
       vi.mocked(open).mockResolvedValueOnce('C:/bad.csv');
       await user.click(screen.getByTestId('import-library-csv-btn'));
-      await waitFor(() => expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('Failed to import library CSV')));
+      await waitFor(() =>
+        expect(errSpy).toHaveBeenCalledWith(
+          'Failed to import library CSV: Malformed CSV',
+          'Remediation: Inspect request parameters and retry.',
+        ),
+      );
 
       fireEvent.change(screen.getByLabelText('Raw synonym variant'), { target: { value: 'llc' } });
       fireEvent.change(screen.getByLabelText('Canonical replacement term'), { target: { value: 'LLC' } });
       await user.click(screen.getByRole('button', { name: 'Add Override' }));
-      await waitFor(() => expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('Failed to add synonym override')));
+      await waitFor(() =>
+        expect(errSpy).toHaveBeenCalledWith(
+          'Failed to add synonym override: DB locked',
+          'Remediation: Inspect request parameters and retry.',
+        ),
+      );
       expect(useUIStore.getState().projectMetadata?.isNormalized).toBe(true);
 
       failMode = false;
@@ -367,5 +382,53 @@ describe('LibrariesEditor mutation error handling & project switch guard', () =>
     } finally {
       server.events.removeListener('response:mocked', onMocked);
     }
+  });
+
+});
+
+describe('LibrariesEditor fuse:save-active shortcut (W3-S5-06)', () => {
+  beforeEach(() => {
+    useUIStore.getState().resetUIStore();
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('submits draft synonym override on fuse:save-active (Ctrl+S) unless a modal is open (W3-S5-06)', async () => {
+    const postBodies: unknown[] = [];
+    seedProj('proj_lib_save');
+    server.use(
+      getListSynonymsApiV1LibrariesSynonymsGetMockHandler(() => buildSynonymListResponse([])),
+      getCreateSynonymApiV1LibrariesSynonymsPostMockHandler(async ({ request }) => {
+        const b = await request.json();
+        postBodies.push(b);
+        return buildSynonymEntry({ id: 'syn_ctrl_s', category: 'project_custom', term: String(b.term), canonical: String(b.canonical), scope: 'project' });
+      }),
+    );
+
+    renderWithProviders(<LibrariesEditor />);
+    await screen.findByText('No standardization entries found for the selected tier.');
+
+    fireEvent.change(screen.getByLabelText('Raw synonym variant'), { target: { value: 'inc.' } });
+    fireEvent.change(screen.getByLabelText('Canonical replacement term'), { target: { value: 'Incorporated' } });
+
+    useUIStore.getState().openModal('about');
+    const modalSaveEv = new Event('fuse:save-active', { cancelable: true });
+    window.dispatchEvent(modalSaveEv);
+    expect(modalSaveEv.defaultPrevented).toBe(false);
+    expect(postBodies).toHaveLength(0);
+
+    useUIStore.getState().closeModal();
+    const saveEv = new Event('fuse:save-active', { cancelable: true });
+    window.dispatchEvent(saveEv);
+    expect(saveEv.defaultPrevented).toBe(true);
+
+    await waitFor(() =>
+      expect(postBodies).toEqual([
+        { category: 'project_custom', term: 'inc.', canonical: 'Incorporated', variants: ['inc.'], scope: 'project' },
+      ]),
+    );
   });
 });

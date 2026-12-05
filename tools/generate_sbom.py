@@ -61,6 +61,8 @@ ALLOWED_SPDX_LICENSES: frozenset[str] = frozenset(
 )
 
 _SPDX = license_expression.get_spdx_licensing()
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_PINS_METADATA_KEYS: frozenset[str] = frozenset({"version", "platform", "encoding", "compression", "compression_level", "row_group_size"})
 
 # Audited overrides for runtime PyPI wheels lacking valid SPDX metadata.
 _PYTHON_LICENSE_OVERRIDES: dict[str, str] = {"doublemetaphone": "Artistic-2.0", "duckdb": "MIT", "igraph": "GPL-2.0-or-later"}
@@ -246,8 +248,10 @@ def _load_cargo_lock_hashes(repo_root: Path) -> dict[tuple[str, str], str]:
 
 
 def _collect_rust_components(repo_root: Path) -> tuple[list[dict[str, Any]], str]:
+    cargo_toml = repo_root / "apps/desktop/src-tauri/Cargo.toml"
+    cargo_ver = str(tomllib.loads(cargo_toml.read_text(encoding="utf-8"))["package"]["version"])
     cargo = shutil.which("cargo") or "cargo"
-    c_args = ["metadata", "--format-version", "1", "--locked", "--filter-platform", "x86_64-pc-windows-msvc", "--manifest-path", str(repo_root / "apps/desktop/src-tauri/Cargo.toml")]
+    c_args = ["metadata", "--format-version", "1", "--locked", "--filter-platform", "x86_64-pc-windows-msvc", "--manifest-path", str(cargo_toml)]
     meta = json.loads(_run([cargo, *c_args]))
     rt_ids = _resolve_rust_runtime_pkg_ids(meta)
     lock_hashes = _load_cargo_lock_hashes(repo_root)
@@ -263,7 +267,7 @@ def _collect_rust_components(repo_root: Path) -> tuple[list[dict[str, Any]], str
         if sha := lock_hashes.get((name, ver)):
             comp["hashes"] = [{"alg": "SHA-256", "content": sha}]
         rust.append(comp)
-    app_ver = next((str(p["version"]) for p in meta.get("packages", []) if p.get("name") == "fuse-desktop"), "0.3.0")
+    app_ver = next((str(p["version"]) for p in meta.get("packages", []) if p.get("name") == "fuse-desktop"), cargo_ver)
     return rust, app_ver
 
 
@@ -283,11 +287,27 @@ def _load_pnpm_lock_hashes(pnpm_lock_path: Path) -> dict[str, str]:
     return hashes
 
 
+def _build_frontend_component(name: str, version: str, info: dict[str, Any], repo_root: Path, lock_hashes: dict[str, str]) -> dict[str, Any]:
+    comp: dict[str, Any] = {"type": "library", "name": name, "version": version, "purl": f"pkg:npm/{name.replace('@', '%40')}@{version}"}
+    pkg_dir = Path(str(info["path"])) if info.get("path") else None
+    if lics := _resolve_npm_package_license(pkg_dir, repo_root, name):
+        comp["licenses"] = lics
+    if sha512 := lock_hashes.get(f"{name}@{version}"):
+        comp["hashes"] = [{"alg": "SHA-512", "content": sha512}]
+    return comp
+
+
+def _has_npm_children(info: dict[str, Any]) -> bool:
+    return bool(info.get("dependencies") or info.get("optionalDependencies"))
+
+
 def _collect_frontend_components(repo_root: Path) -> list[dict[str, Any]]:
     pnpm = shutil.which("pnpm") or shutil.which("pnpm.cmd") or "pnpm"
     fe_raw = json.loads(_run([pnpm, "--dir", str(repo_root / "apps/desktop"), "list", "--prod", "--depth=Infinity", "--json"]))
     fe_stack = [e for e in (fe_raw if isinstance(fe_raw, list) else [fe_raw]) if isinstance(e, dict)]
     lock_hashes = _load_pnpm_lock_hashes(repo_root / "pnpm-lock.yaml")
+    seen: set[tuple[str, str]] = set()
+    expanded: set[tuple[str, str]] = set()
     fe: list[dict[str, Any]] = []
     while fe_stack:
         cur = fe_stack.pop()
@@ -297,14 +317,12 @@ def _collect_frontend_components(repo_root: Path) -> list[dict[str, Any]]:
             for n, info in deps.items():
                 if not isinstance(info, dict) or not (v := str(info.get("version", ""))):
                     continue
-                comp: dict[str, Any] = {"type": "library", "name": n, "version": v, "purl": f"pkg:npm/{n.replace('@', '%40')}@{v}"}
-                pkg_dir = Path(str(info["path"])) if info.get("path") else None
-                if lics := _resolve_npm_package_license(pkg_dir, repo_root, n):
-                    comp["licenses"] = lics
-                if sha512 := lock_hashes.get(f"{n}@{v}"):
-                    comp["hashes"] = [{"alg": "SHA-512", "content": sha512}]
-                fe.append(comp)
-                fe_stack.append(info)
+                if (n, v) not in seen:
+                    seen.add((n, v))
+                    fe.append(_build_frontend_component(n, v, info, repo_root, lock_hashes))
+                if _has_npm_children(info) and (n, v) not in expanded:
+                    expanded.add((n, v))
+                    fe_stack.append(info)
     fe.sort(key=lambda c: (str(c["name"]), str(c["version"])))
     return fe
 
@@ -315,26 +333,45 @@ def _resolve_pinned_license(resource_key: str) -> list[dict[str, Any]]:
     return []
 
 
+def _require_sha256(value: object, label: str) -> str:
+    if not isinstance(value, str) or _SHA256_RE.fullmatch(value) is None:
+        raise ValueError(f"Invalid SHA-256 digest for {label} in pins.toml: {value!r}")
+    return value.lower()
+
+
+def _collect_runtime_pin(rt: object, *, unpinned_python: bool) -> dict[str, Any]:
+    if not isinstance(rt, dict) or not isinstance(py_ver := rt.get("python_version"), str) or not py_ver.strip():
+        raise ValueError("Missing [runtime].python_version in pins.toml")
+    py_c: dict[str, Any] = {"type": "framework", "name": "python-embed-amd64", "version": py_ver, "licenses": [{"license": {"id": "PSF-2.0"}}]}
+    if not unpinned_python:
+        py_c["hashes"] = [{"alg": "SHA-256", "content": _require_sha256(rt.get("python_embed_sha256"), "runtime.python_embed_sha256")}]
+    return py_c
+
+
 def _collect_pinned(pins_toml: Path, *, unpinned_python: bool = False) -> list[dict[str, Any]]:
     pins = tomllib.loads(pins_toml.read_text(encoding="utf-8"))
-    rt = pins.get("runtime", {})
-    out: list[dict[str, Any]] = []
-    if "python_version" in rt:
-        py_c: dict[str, Any] = {"type": "framework", "name": "python-embed-amd64", "version": str(rt["python_version"]), "licenses": [{"license": {"id": "PSF-2.0"}}]}
-        if not unpinned_python and (sha := rt.get("python_embed_sha256")):
-            py_c["hashes"] = [{"alg": "SHA-256", "content": str(sha)}]
-        out.append(py_c)
-    ext_v = str(pins.get("duckdb_extensions", {}).get("version", ""))
+    out: list[dict[str, Any]] = [_collect_runtime_pin(pins.get("runtime"), unpinned_python=unpinned_python)]
     schema_v = str(pins.get("schema_version", "1.0.0"))
+    seen_resources: set[str] = set()
     for sec, ctype in (("duckdb_extensions", "library"), ("labelling_tool", "file"), ("datasets", "data"), ("libraries", "data")):
-        ver = ext_v if sec == "duckdb_extensions" else schema_v
-        for k, v in (pins.get(sec) or {}).items():
-            if not (k.startswith("resources/") and isinstance(v, str) and len(v) == 64):
+        sec_tbl = pins.get(sec)
+        if not isinstance(sec_tbl, dict):
+            raise ValueError(f"Missing [{sec}] table in {pins_toml.name}")
+        ver = str(sec_tbl.get("version", "")) if sec == "duckdb_extensions" else schema_v
+        for k, v in sec_tbl.items():
+            if k in _PINS_METADATA_KEYS:
                 continue
-            comp: dict[str, Any] = {"type": ctype, "name": k, "version": ver, "hashes": [{"alg": "SHA-256", "content": v}]}
+            if not k.startswith("resources/"):
+                raise ValueError(f"Unexpected non-resource pin key {k!r} in [{sec}]")
+            sha = _require_sha256(v, f"{sec}.{k}")
+            seen_resources.add(k)
+            comp: dict[str, Any] = {"type": ctype, "name": k, "version": ver, "hashes": [{"alg": "SHA-256", "content": sha}]}
             if lics := _resolve_pinned_license(k):
                 comp["licenses"] = lics
             out.append(comp)
+    missing = sorted(set(_PINNED_RESOURCE_LICENSES) - seen_resources)
+    if missing:
+        raise ValueError(f"Missing required resource pin(s) in {pins_toml.name}: {missing}")
     return out
 
 

@@ -12,7 +12,8 @@ import {
 } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useEngine } from '@/context/EngineContext';
-import { idleOpenapiQuery, withQueryKey, type ApiClient, type ProjectSummarySchema } from '@/api/client';
+import { idleOpenapiQuery, withQueryKey, type ApiClient } from '@/api/client';
+import type { ProjectDetailSummary } from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
@@ -22,11 +23,11 @@ import { syncActiveModelMetadata } from '@/hooks/useJobEventSync';
 import { IntroDialog } from '@/components/onboarding/IntroDialog';
 import { PipelineVisualizer } from '@/components/pipeline/PipelineVisualizer';
 import { GlossaryTerm } from '@/components/common/GlossaryTerm';
-import { formatBytes } from '@/lib/format';
+import { asStr, formatBytes } from '@/lib/format';
 import { showToast } from '@/lib/toast';
 
 export interface ProjectCardItem extends ProjectMetadata { lastOpened?: string | undefined; totalRows?: number | undefined; }
-export interface ProjectListProps { projects: ProjectCardItem[]; onNewProject: () => void; onOpenDirectory?: ((directPath?: string) => void) | undefined; onOpenBenchmark?: (() => void) | undefined; }
+export interface ProjectListProps { projects: ProjectCardItem[]; onNewProject: () => void; onOpenDirectory?: ((directPath?: string) => void) | undefined; onOpenBenchmark?: (() => void) | undefined; isOpeningProject?: boolean | undefined; }
 export interface SplinkPreset { id: string; title: string; desc: string; linkMode: LinkMode; rows: number; clusters: number; }
 export interface NewProjectWizardProps { isOpen: boolean; onClose: () => void; }
 
@@ -49,7 +50,6 @@ const LINK_MODES: ReadonlyArray<{ id: LinkMode; title: string; desc: string }> =
 ];
 const STEP_TITLES = ['Name & Workspace Directory', 'Select Entity Link Mode', 'Clerical Reviewer & Storage'];
 const NewProjectSchema = z.object({ name: z.string().trim().min(1, 'Please enter a project name.'), path: z.string(), linkMode: z.enum(['dedupe_only', 'link_only', 'link_and_dedupe']), reviewer: z.string(), seed: z.number().int().min(0).max(2147483647) });
-const asStr = (v: unknown, fb: string): string => (typeof v === 'string' && v ? v : typeof v === 'number' ? String(v) : fb);
 const asNum = (v: unknown, fb = 0): number => (typeof v === 'number' ? v : fb);
 
 const parseMode = (v: unknown): LinkMode => { const m = asStr(v, 'dedupe_only'); return m === 'link' || m === 'link_only' ? 'link_only' : m === 'link_and_dedupe' ? 'link_and_dedupe' : 'dedupe_only'; };
@@ -82,10 +82,23 @@ function activateWorkspace(queryClient: QueryClient, meta: ProjectMetadata, subS
 export function useProjectsLoader(client: ApiClient | null) {
   const queryClient = useQueryClient();
   const [loadingPresetId, setLoadingPresetId] = useState<string | null>(null);
+  const [isOpeningProject, setIsOpeningProject] = useState(false);
+  const openingRef = useRef(false);
+  const openSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      openingRef.current = false;
+      openSeqRef.current += 1;
+    };
+  }, []);
 
   const { data: projectsList = [], isLoading, isError, error, refetch, isRefetching } = useQuery<ProjectCardItem[]>({
     queryKey: queryKeys.projects.list(), enabled: Boolean(client),
-    queryFn: async () => (!client ? [] : (await client.get<ProjectSummarySchema[]>('/api/v1/projects')).map((p) => {
+    queryFn: async () => (!client ? [] : (await client.get<ProjectDetailSummary[]>('/api/v1/projects')).map((p) => {
       const legacy = p as unknown as Record<string, unknown>;
       const rawRows = p.row_count ?? legacy.total_rows ?? legacy.totalRows;
       const hasModel = Boolean(p.has_model ?? legacy.hasModel);
@@ -108,26 +121,52 @@ export function useProjectsLoader(client: ApiClient | null) {
   });
 
   const handleLoadPreset = useCallback(async (preset: SplinkPreset, onSuccess?: () => void) => {
+    if (openingRef.current) return;
     if (!client) { showToast.error('Engine client not connected. Cannot load preset.'); return; }
+    openingRef.current = true;
+    const seq = ++openSeqRef.current;
+    const isStale = () => !mountedRef.current || openSeqRef.current !== seq;
     setLoadingPresetId(preset.id);
+    setIsOpeningProject(true);
     try {
       const res = await client.post<{ path?: string; project_path?: string; profile_job_ids?: string[] }>(`/api/v1/projects/datasets/${encodeURIComponent(preset.id)}/load`, undefined, { create_or_switch: true });
+      if (isStale()) return;
       const path = res?.path || res?.project_path || `projects/preset_${preset.id}`;
       const meta: ProjectMetadata = { id: path, name: preset.id, path, linkMode: preset.linkMode, seed: 42, activeModelVersion: null, isModelApplied: false, hasSources: true, isProfiled: !res?.profile_job_ids?.length, isNormalized: true, hasModel: false, hasPredictions: false, hasClusters: false, labelCount: 0, totalRows: preset.rows };
       activateWorkspace(queryClient, meta, 'profile');
       showToast.success(`Loaded Splink 5 preset "${preset.id}" (${preset.rows.toLocaleString()} rows).`);
       onSuccess?.();
-    } catch (err: unknown) { showToast.error(`Failed to load preset: ${err instanceof Error ? err.message : String(err)}`); }
-    finally { setLoadingPresetId(null); }
+    } catch (err: unknown) {
+      if (!isStale()) showToast.problem('Failed to load preset', err);
+    } finally {
+      if (openSeqRef.current === seq) {
+        openingRef.current = false;
+        if (mountedRef.current) {
+          setLoadingPresetId(null);
+          setIsOpeningProject(false);
+        }
+      }
+    }
   }, [client, queryClient]);
 
   const handleOpenDirectory = useCallback(async (directPath?: string) => {
+    if (openingRef.current) return;
     if (!client) { showToast.error('Engine client not connected.'); return; }
-    let selectedPath = directPath;
-    if (!selectedPath) { try { const c = await open({ directory: true, multiple: false, title: 'Open FUSE Project Directory' }); if (typeof c === 'string' && c.trim()) selectedPath = c.trim(); } catch { /* ignore */ } }
-    if (!selectedPath) return;
+    openingRef.current = true;
+    const seq = ++openSeqRef.current;
+    const isStale = () => !mountedRef.current || openSeqRef.current !== seq;
+    setIsOpeningProject(true);
     try {
+      let selectedPath = directPath;
+      if (!selectedPath) {
+        try {
+          const c = await open({ directory: true, multiple: false, title: 'Open FUSE Project Directory' });
+          if (typeof c === 'string' && c.trim()) selectedPath = c.trim();
+        } catch { /* ignore */ }
+      }
+      if (isStale() || !selectedPath) return;
       const res = await client.post<Record<string, unknown>>('/api/v1/projects/open', { path: selectedPath });
+      if (isStale()) return;
       const path = asStr(res?.path, selectedPath);
       const [cfgRes, statusRes, stagesRes, predRes] = await Promise.allSettled([
         client.get<Record<string, unknown>>('/api/v1/projects/config'),
@@ -135,6 +174,7 @@ export function useProjectsLoader(client: ApiClient | null) {
         client.get<{ stages?: Record<string, { stale?: boolean; reason?: string | null }> }>('/api/v1/projects/stages'),
         client.get<{ scored_pairs_count?: number; clusters_count?: number; pool_ready?: boolean; full_ready?: boolean; model_version?: string }>('/api/v1/predict/status'),
       ]);
+      if (isStale()) return;
       const cfg = cfgRes.status === 'fulfilled' ? cfgRes.value : null, st = statusRes.status === 'fulfilled' ? statusRes.value : null;
       const stg = stagesRes.status === 'fulfilled' ? stagesRes.value : null, pred = predRes.status === 'fulfilled' ? predRes.value : null;
       const linkMode = parseMode(cfg?.link_mode ?? cfg?.linkMode ?? res?.link_mode ?? res?.linkMode);
@@ -161,7 +201,7 @@ export function useProjectsLoader(client: ApiClient | null) {
         ...(typeof totalRows === 'number' ? { totalRows } : {}),
       };
       activateWorkspace(queryClient, meta, 'sources');
-      void syncActiveModelMetadata(client);
+      void syncActiveModelMetadata(client, isStale);
       syncReviewer(cfg?.default_reviewer);
       for (const [k, entry] of Object.entries(stg?.stages ?? {})) {
         const feStage = STAGE_MAP[k];
@@ -170,10 +210,17 @@ export function useProjectsLoader(client: ApiClient | null) {
         }
       }
       showToast.success(`Opened project "${meta.name}".`);
-    } catch (err: unknown) { showToast.error(`Failed to open project directory: ${err instanceof Error ? err.message : String(err)}`); }
+    } catch (err: unknown) {
+      if (!isStale()) showToast.problem('Failed to open project directory', err);
+    } finally {
+      if (openSeqRef.current === seq) {
+        openingRef.current = false;
+        if (mountedRef.current) setIsOpeningProject(false);
+      }
+    }
   }, [client, queryClient]);
 
-  return { projectsList, loadingPresetId, handleLoadPreset, handleOpenDirectory, isLoading, isError, error, refetch, isRefetching };
+  return { projectsList, loadingPresetId, isOpeningProject, handleLoadPreset, handleOpenDirectory, isLoading, isError, error, refetch, isRefetching };
 }
 
 export function NewProjectWizard({ isOpen, onClose }: NewProjectWizardProps): React.JSX.Element {
@@ -202,7 +249,7 @@ export function NewProjectWizard({ isOpen, onClose }: NewProjectWizardProps): Re
     let id = `proj_${String(Date.now())}`, path = vals.path.trim() || `projects/${sanitizeFolderSlug(vals.name)}`, settingsSaved = true;
     try {
       if (client) {
-        const res = await client.post<ProjectSummarySchema>('/api/v1/projects/create', { name: vals.name, path, description: '' });
+        const res = await client.post<ProjectDetailSummary>('/api/v1/projects/create', { name: vals.name, path, description: '' });
         if (typeof res?.id === 'string') id = res.id;
         if (typeof res?.path === 'string' && res.path.trim()) path = res.path.trim();
         await client.put('/api/v1/projects/settings', { link_mode: vals.linkMode, ...(vals.reviewer.trim() ? { default_reviewer: vals.reviewer.trim() } : {}), ...(vals.seed !== 42 ? { seed: vals.seed } : {}) }).catch(() => { settingsSaved = false; showToast.warning('Project created, but link mode could not be saved.'); });
@@ -212,9 +259,22 @@ export function NewProjectWizard({ isOpen, onClose }: NewProjectWizardProps): Re
       syncReviewer(vals.reviewer);
       showToast.success(`Project "${proj.name}" created successfully.`);
       handleClose();
-    } catch (err: unknown) { showToast.error(`Failed to create project: ${err instanceof Error ? err.message : String(err)}`); }
+    } catch (err: unknown) { showToast.problem('Failed to create project', err); }
     finally { setIsSubmitting(false); }
   };
+  const finishRef = useRef(handleFinish);
+  finishRef.current = handleFinish;
+  useEffect(() => {
+    if (!isOpen || step !== 3 || isSubmitting) return;
+    const onSave = (e: Event) => {
+      const modal = useUIStore.getState().activeModal;
+      if (modal !== null && modal !== 'new_project') return;
+      e.preventDefault();
+      void finishRef.current();
+    };
+    window.addEventListener('fuse:save-active', onSave);
+    return () => { window.removeEventListener('fuse:save-active', onSave); };
+  }, [isOpen, step, isSubmitting]);
   return (
     <Modal opened={isOpen} onClose={handleClose} title={<Text fw={700} size="sm">{`Step ${String(step)} of 3 — ${STEP_TITLES[step - 1] ?? ''}`}</Text>} centered>
       <Stack gap="sm">
@@ -241,12 +301,13 @@ export function NewProjectWizard({ isOpen, onClose }: NewProjectWizardProps): Re
   );
 }
 
-export function ProjectList({ projects, onNewProject, onOpenDirectory, onOpenBenchmark }: ProjectListProps): React.JSX.Element {
+export function ProjectList({ projects, onNewProject, onOpenDirectory, onOpenBenchmark, isOpeningProject = false }: ProjectListProps): React.JSX.Element {
   const [searchTerm, setSearchTerm] = useState('');
   const selectedProject = useUIStore((s) => s.selectedProject);
   const setActiveStage = useUIStore((s) => s.setActiveStage);
   const q = searchTerm.toLowerCase(), filtered = projects.filter((p) => p.name.toLowerCase().includes(q) || (p.path || '').toLowerCase().includes(q));
   const handleOpen = (project: ProjectCardItem) => {
+    if (isOpeningProject) return;
     if (selectedProject === project.id) { setActiveStage('ingest', 'sources'); return; }
     if (project.path) onOpenDirectory?.(project.path);
   };
@@ -255,8 +316,8 @@ export function ProjectList({ projects, onNewProject, onOpenDirectory, onOpenBen
       <Group justify="space-between" wrap="wrap" gap="sm">
         <TextInput value={searchTerm} onChange={(e) => setSearchTerm(e.currentTarget.value)} placeholder="Filter projects by name or path..." aria-label="Filter projects" leftSection={<Search className="w-4 h-4" />} size="xs" className="flex-1 max-w-sm" />
         <Group gap="xs">
-          {onOpenBenchmark && <Button size="xs" variant="light" data-testid="open-preset-modal-btn" onClick={onOpenBenchmark} aria-haspopup="dialog">Try a Splink 5 Preset</Button>}
-          {onOpenDirectory && <Button size="xs" variant="default" leftSection={<FolderOpen className="w-3.5 h-3.5" />} onClick={() => onOpenDirectory()}>Open Folder</Button>}
+          {onOpenBenchmark && <Button size="xs" variant="light" data-testid="open-preset-modal-btn" disabled={isOpeningProject} onClick={onOpenBenchmark} aria-haspopup="dialog">Try a Splink 5 Preset</Button>}
+          {onOpenDirectory && <Button size="xs" variant="default" disabled={isOpeningProject} leftSection={<FolderOpen className="w-3.5 h-3.5" />} onClick={() => onOpenDirectory()}>Open Folder</Button>}
           <Button size="xs" data-testid="new-project-btn" leftSection={<FolderPlus className="w-3.5 h-3.5" />} onClick={onNewProject} aria-haspopup="dialog" aria-label="Create new project">New Project</Button>
         </Group>
       </Group>
@@ -269,7 +330,7 @@ export function ProjectList({ projects, onNewProject, onOpenDirectory, onOpenBen
               <Group justify="space-between" wrap="nowrap" mb={4}><Group gap={6} wrap="nowrap" className="min-w-0"><Folder className="w-4 h-4 text-primary shrink-0" /><Text size="sm" fw={600} truncate>{p.name}</Text></Group><Badge variant="outline" size="xs">{MODE_LABELS[p.linkMode]}</Badge></Group>
               <Text size="xs" c="dimmed" truncate className="font-mono" mb="xs">{p.path || 'In-Memory Project'}</Text>
               <Group justify="space-between" pt="xs" className="border-t border-border text-xs text-muted-foreground"><span className="inline-flex items-center gap-1 font-mono tabular-nums"><Hash className="w-3.5 h-3.5" />{countText}</span><span className="inline-flex items-center gap-1"><Clock className="w-3.5 h-3.5" />{p.lastOpened || 'Recent'}</span></Group>
-              <Group justify="space-between" mt="xs"><span className="inline-flex items-center gap-1 text-xs font-medium">{p.hasClusters || p.hasModel || p.isProfiled ? <CheckCircle className="w-3.5 h-3.5 text-primary" /> : <AlertCircle className="w-3.5 h-3.5 text-muted-foreground" />}{statusText}</span><Button size="compact-xs" variant="default" rightSection={<ArrowUpRight className="w-3 h-3" />} onClick={() => { handleOpen(p); }}>Open</Button></Group>
+              <Group justify="space-between" mt="xs"><span className="inline-flex items-center gap-1 text-xs font-medium">{p.hasClusters || p.hasModel || p.isProfiled ? <CheckCircle className="w-3.5 h-3.5 text-primary" /> : <AlertCircle className="w-3.5 h-3.5 text-muted-foreground" />}{statusText}</span><Button size="compact-xs" variant="default" disabled={isOpeningProject} rightSection={<ArrowUpRight className="w-3 h-3" />} onClick={() => { handleOpen(p); }}>Open</Button></Group>
             </Card>
           );
         })}</SimpleGrid>
@@ -339,7 +400,7 @@ export function ProjectsView(): React.JSX.Element {
   const projectsSubStep = useUIStore((s) => s.activeSubStep.projects);
   const activeModal = useUIStore((s) => s.activeModal);
   const [showIntro, setShowIntro] = useState(false), [showNewWizard, setShowNewWizard] = useState(false), [showPresetModal, setShowPresetModal] = useState(false), [isClosing, setIsClosing] = useState(false);
-  const { projectsList, loadingPresetId, handleLoadPreset, handleOpenDirectory, isLoading, isError, error: projectsError, refetch, isRefetching } = useProjectsLoader(client);
+  const { projectsList, loadingPresetId, isOpeningProject, handleLoadPreset, handleOpenDirectory, isLoading, isError, error: projectsError, refetch, isRefetching } = useProjectsLoader(client);
 
   const activeSeed = projectMetadata?.seed ?? 42;
   const [draftSeed, setDraftSeed] = useState<number | string>(activeSeed);
@@ -350,6 +411,26 @@ export function ProjectsView(): React.JSX.Element {
     setDraftSeed(next);
     void persistSeedChange(client, next, queryClient);
   };
+  const commitDraftSeedRef = useRef(commitDraftSeed);
+  commitDraftSeedRef.current = commitDraftSeed;
+  useEffect(() => {
+    const onSave = (e: Event) => {
+      if (
+        useUIStore.getState().activeModal !== null ||
+        showNewWizard ||
+        showPresetModal ||
+        showIntro ||
+        !selectedProject ||
+        !projectMetadata
+      ) {
+        return;
+      }
+      e.preventDefault();
+      commitDraftSeedRef.current();
+    };
+    window.addEventListener('fuse:save-active', onSave);
+    return () => { window.removeEventListener('fuse:save-active', onSave); };
+  }, [showNewWizard, showPresetModal, showIntro, selectedProject, projectMetadata]);
 
   useEffect(() => { try { if (!localStorage.getItem('fuse_intro_completed')) setShowIntro(true); } catch { setShowIntro(true); } }, []);
 
@@ -414,7 +495,7 @@ export function ProjectsView(): React.JSX.Element {
                   </Group>
                   <Text size="xs" c="dimmed">{p.desc}</Text>
                 </div>
-                <Button size="xs" data-testid={`load-preset-${p.id}-btn`} disabled={loadingPresetId !== null} loading={loadingPresetId === p.id} onClick={() => void handleLoadPreset(p, () => setShowPresetModal(false))} className="shrink-0">Load Preset</Button>
+                <Button size="xs" data-testid={`load-preset-${p.id}-btn`} disabled={isOpeningProject || loadingPresetId !== null} loading={loadingPresetId === p.id} onClick={() => void handleLoadPreset(p, () => setShowPresetModal(false))} className="shrink-0">Load Preset</Button>
               </Group>
             </Card>
           ))}
@@ -467,7 +548,7 @@ export function ProjectsView(): React.JSX.Element {
       ) : isError ? (
         <Card withBorder padding="sm" role="alert" className="border-destructive/40"><Group justify="space-between"><Text size="xs" c="red">{projectsError instanceof Error ? projectsError.message : 'Failed to load projects.'}</Text><Button color="red" size="xs" onClick={() => void refetch()}>Retry</Button></Group></Card>
       ) : (
-        <ProjectList projects={projects} onNewProject={() => setShowNewWizard(true)} onOpenBenchmark={() => setShowPresetModal(true)} onOpenDirectory={(p) => void handleOpenDirectory(p)} />
+        <ProjectList projects={projects} isOpeningProject={isOpeningProject} onNewProject={() => setShowNewWizard(true)} onOpenBenchmark={() => setShowPresetModal(true)} onOpenDirectory={(p) => void handleOpenDirectory(p)} />
       )}
       <details open={projectsSubStep === 'settings'} className="pt-2"><summary className="min-h-[28px] inline-flex items-center rounded px-1 text-xs font-semibold text-muted-foreground cursor-pointer select-none mb-3 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">Diagnostics: engine &amp; memory governor</summary><SystemGovernorCards /></details>
     </Stack>

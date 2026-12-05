@@ -43,6 +43,17 @@ def test_identifier_escaping_unquoting_and_sql_literals() -> None:
     assert su.canonical_source_name('"norm_src_people"') == "people"
     assert su.canonical_source_name("src_orders") == "orders"
     assert su.canonical_source_name("norm_orders") == "orders"
+    assert su.canonical_source_name("src_src_people") == "src_people"
+    assert su.canonical_source_name("src_norm_orders") == "norm_orders"
+    assert su.canonical_source_name("norm_norm_orders") == "norm_orders"
+    assert su.canonical_source_name("NORM_SRC_People") == "People"
+    assert su.canonical_source_name("NORM_SRC_People", lower=True) == "people"
+    with duckdb.connect(":memory:") as con:
+        for sample in ("people", "src_people", "norm_people", "norm_src_people", "src_src_people", "src_norm_orders", "norm_norm_orders", "NORM_SRC_People"):
+            sql_res = con.execute(f"SELECT {su.canon_src_sql(su.sql_str(sample))}").fetchone()
+            assert sql_res == (su.canonical_source_name(sample),)
+    assert su.canonical_source_name(None) == ""
+    assert su.canonical_source_name(42) == "42"
 
     assert su.escape_identifier('u"c') == '"u""c"'
     assert su.escape_identifier("  valid_col  ") == '"valid_col"'
@@ -72,18 +83,36 @@ def test_qualify_uid_sql_executes_all_prefix_branches() -> None:
                 (10, NULL),
                 (11, '   '),
                 (12, 'src_people'),
-                (13, 'norm_people')
+                (13, 'norm_people'),
+                (17, 'norm_src_people'),
+                (18, 'SRC_people')
             ) AS t(uid, src)
             UNION ALL
             SELECT {c_src}, {q_uid}
             FROM (VALUES
                 ('people:14', 'people'),
                 ('src_people:15', 'src_people'),
-                ('norm_people:16', 'norm_people')
+                ('norm_people:16', 'norm_people'),
+                ('norm_src_people:19', 'norm_src_people'),
+                ('SRC_people:20', 'SRC_people'),
+                ('urn:21', 'NORM_SRC_people')
             ) AS s(uid, src)
             """
         ).fetchall()
-        assert rows == [(None, "10"), ("   ", "11"), ("people", "people:12"), ("people", "people:13"), ("people", "people:14"), ("people", "people:15"), ("people", "people:16")]
+        assert rows == [
+            (None, "10"),
+            ("", "11"),
+            ("people", "people:12"),
+            ("people", "people:13"),
+            ("people", "people:17"),
+            ("people", "people:18"),
+            ("people", "people:14"),
+            ("people", "people:15"),
+            ("people", "people:16"),
+            ("people", "people:19"),
+            ("people", "people:20"),
+            ("people", "people:urn:21"),
+        ]
     finally:
         con.close()
 
@@ -236,6 +265,9 @@ def test_link_modes_column_mappings_and_format_mapped_select_cols() -> None:
     assert su.normalize_link_mode("  ", default="link_only") == "link_only"
     assert su.normalize_link_mode("LINK_DEDUPE") == "link_and_dedupe"
     assert su.normalize_link_mode("link_only") == "link_only"
+    assert su.canonical_link_type("dedupe") == "dedupe_only"
+    assert su.canonical_link_type("link") == "link_only"
+    assert su.canonical_link_type("link_dedupe") == "link_and_dedupe"
 
     assert su.resolve_link_type({"link_mode": "link_only"}, 1) == "dedupe_only"
     assert su.resolve_link_type({"link_mode": "dedupe"}, 2) == "dedupe_only"
@@ -406,7 +438,7 @@ def test_fetch_arrow_page_intervals_decimals_and_cursor_fallback() -> None:
     assert fb_rows == [{"id": 1, "name": "x"}]
 
 
-def test_seeds_provenance_or_split_and_arrays_to_explode() -> None:
+def test_seeds_provenance_or_split_and_arrays_to_explode(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify resolve_project_seed, apply_deterministic_seed, build_uk_rap_provenance, split_top_level_or_rules, and validate_arrays_to_explode."""
     assert su.resolve_project_seed() == 42
     assert su.resolve_project_seed({"seed": -17}, step_offset=5) == 22
@@ -422,8 +454,11 @@ def test_seeds_provenance_or_split_and_arrays_to_explode() -> None:
     p1 = su.build_uk_rap_provenance({"seed": 42, "active_model_version": "v1", "calibration": {"a": 1}})
     p2 = su.build_uk_rap_provenance({"seed": 42, "active_model_version": "v2", "calibration": {"a": 2}})
     assert p1["standard"] == "GUILD / UK-RAP-AQUA"
-    assert p1["duckdb_version"] == "1.5.6"
+    assert p1["duckdb_version"] == duckdb.__version__
     assert p1["settings_hash16"] == p2["settings_hash16"]
+    with monkeypatch.context() as mp:
+        mp.setattr(duckdb, "__version__", "9.9.9-live")
+        assert su.build_uk_rap_provenance({"seed": 42})["duckdb_version"] == "9.9.9-live"
     assert len(p1["settings_hash16"]) == 16
 
     assert su.split_top_level_or_rules("") == []

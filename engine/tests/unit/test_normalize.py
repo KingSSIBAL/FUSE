@@ -19,10 +19,10 @@ from fused_engine.normalize import (
     _has_non_spillable_or_heavy_op,
     _norm_one,
     _resolve_norm_inputs,
+    _write_norm_parquet,
     double_metaphone,
     materialize_source_norm,
     materialize_table_macros,
-    persist_normalized_table,
     preview_macro_transformations,
     register_phonetic_udfs,
     run_normalize_job,
@@ -235,7 +235,7 @@ def test_norm_02_persist_failure_propagates_and_cleans_tmp(temp_project_store: P
     monkeypatch.setattr(temp_project_store, "write_parquet_atomic", _boom)
 
     with pytest.raises(OSError, match="Disk full simulation"):
-        persist_normalized_table(temp_project_store, con, "failing")
+        _write_norm_parquet(temp_project_store, con, "failing", "SELECT * FROM norm_failing")
 
     assert not list(temp_project_store.cache_dir.glob("norm_failing.parquet.*.tmp"))
 
@@ -420,7 +420,7 @@ def test_topo_sort_chained_distinct_dict_propagation_and_persist_id_guard(norm_c
 
     for bad_src in ("", "../evil", "bad;drop", "src-hyphen"):
         with pytest.raises(ValueError, match="Invalid source identifier"):
-            persist_normalized_table(temp_project_store, norm_con, bad_src)
+            _write_norm_parquet(temp_project_store, norm_con, bad_src, "SELECT 1")
 
 
 def test_topo_sort_inplace_after_producer_multi_writer_and_cycle_fallback(norm_con: duckdb.DuckDBPyConnection) -> None:
@@ -712,6 +712,46 @@ def test_normalize_in_memory_fallback_and_persist_roundtrip(temp_project_store: 
     stub_cnt_store = SimpleNamespace(cache_dir=temp_project_store.cache_dir, write_parquet_atomic=lambda *_a, **_kw: 5)
     assert _exec_source_norm_sql(stub_cnt_store, con, "stub_cnt", macros, ["__row", "fn"]) == 5
 
-    con.execute("CREATE TABLE norm_persisted_ok AS SELECT 1 AS __row, 'ada' AS fn")
-    persist_normalized_table(temp_project_store, con, "persisted_ok")
+    con.execute("CREATE TABLE src_persisted_ok AS SELECT 1 AS __row, 'ada' AS fn")
+    _write_norm_parquet(temp_project_store, con, "persisted_ok", "SELECT __row, fn FROM src_persisted_ok")
     assert con.execute("SELECT __row, fn FROM norm_persisted_ok").fetchall() == [(1, "ada")]
+
+
+def test_normalize_case_insensitive_overwrite_empty_replacement_flags_and_pyarrow_cancel(norm_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify T3-01 (Name -> name overwrite), T3-04 (replacement=''), P3-A3-01 (flags=''), and PA1-A3-03 (check_cancelled in PyArrow dict streaming)."""
+    norm_con.execute("CREATE TABLE src_ci AS SELECT 1 AS __row, '  Ada  Lovelace  ' AS \"Name\", 'a-b-c' AS code")
+    m_name = MacroDefinition(id="m_ci", name="NormName", input_column="Name", output_column="name", steps=[MacroStep(type="trim"), MacroStep(type="collapse_whitespace", params={"replacement": ""}), MacroStep(type="lower")])
+    m_rx = MacroDefinition(id="m_rx", name="FirstDashOnly", input_column="code", output_column="code", steps=[MacroStep(type="regex_replace", params={"pattern": "-", "replacement": "_", "flags": ""})])
+    materialize_table_macros(norm_con, "ci", [m_name, m_rx], ["__row", "Name", "code"])
+    cols = [str(r[0]) for r in norm_con.execute("DESCRIBE norm_ci").fetchall()]
+    assert cols == ["__row", "name", "code"]
+    assert norm_con.execute("SELECT name, code FROM norm_ci").fetchall() == [("adalovelace", "a_b-c")]
+
+    m_pa = MacroDefinition(id="m_pa", name="NFKC", input_column="Name", output_column="name_nfkc", steps=[MacroStep(type="nfkc")])
+
+    def _cancel_now() -> None:
+        raise InterruptedError("cancelled in batch loop")
+
+    with pytest.raises(InterruptedError, match="cancelled in batch loop"):
+        materialize_table_macros(norm_con, "ci", [m_pa], ["__row", "Name", "code"], check_cancelled=_cancel_now)
+
+
+def test_h04_m03_preview_ephemeral_duckdb_and_deterministic_fallback_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify H-04 preview_macro_transformations uses open_ephemeral_duckdb and M-03 deterministic fallback __row ordering."""
+    import fused_engine.normalize as norm_mod
+    from fused_engine.sqlutil import open_ephemeral_duckdb
+
+    calls: list[int] = []
+
+    def _spy_ephemeral() -> Any:
+        calls.append(1)
+        return open_ephemeral_duckdb()
+
+    monkeypatch.setattr(norm_mod, "open_ephemeral_duckdb", _spy_ephemeral)
+    m = _macro("m_prev", "TrimLower", "name", "name_clean", ["trim", "lower"])
+    res = preview_macro_transformations(m, ["  Ada  ", None, "GRACE"], con=None)
+    assert calls == [1]
+    assert res.output_values == ["ada", None, "grace"]
+
+    sql_with_cols = MacroCompiler.compile_table_materialization_sql("no_row_src", [m], ["name", "city"])
+    assert 'row_number() OVER (ORDER BY "src"."name", "src"."city") AS "__row"' in sql_with_cols

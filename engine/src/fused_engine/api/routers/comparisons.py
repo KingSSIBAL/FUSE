@@ -78,6 +78,7 @@ _BUILTIN_LEVELS: list[ComparisonLevelMeta] = [
 
 
 def _lookup_column_type(col: str) -> str | None:
+    col_low = unquote_identifier(col).lower()
     found: str | None = None
     with contextlib.suppress(Exception):
         if (store := get_optional_store()) is None:
@@ -86,7 +87,7 @@ def _lookup_column_type(col: str) -> str | None:
         with contextlib.closing(store.get_duckdb_cursor()) as con:
             for tbl in resolve_input_tables(con, cfg).values():
                 for row in con.execute(f"DESCRIBE {escape_identifier(tbl)}").fetchall():
-                    if str(row[0]) == col:
+                    if str(row[0]).lower() == col_low:
                         ctype = str(row[1])
                         found = found or ctype
                         if is_non_string_col_type(ctype):
@@ -115,13 +116,15 @@ def _validate_and_normalize_comparisons(comparisons: list[ComparisonConfig]) -> 
                 ) from exc
             lvl.sql_condition = norm_sql
         try:
-            _validate_cmp_dict(comp.model_dump())
+            dumped = comp.model_dump()
+            _validate_cmp_dict(dumped)
+            build_splink_comparison("CustomComparison", comp.output_column_name, comparison_levels=dumped["comparison_levels"], comparison_description=comp.comparison_description or None)
         except ValueError as exc:
             raise prob(
                 status.HTTP_422_UNPROCESSABLE_CONTENT,
                 "INVALID_COMPARISON_CONFIG",
                 f"Invalid comparison '{col}': {exc}",
-                "Ensure each comparison has a non-empty output_column_name, at least one non-null match level, and a trailing ELSE level.",
+                "Ensure each comparison has a non-empty output_column_name, valid open (0.0, 1.0) m/u probabilities, at least one non-null match level, and a trailing ELSE level.",
                 title="Invalid Comparison Configuration",
             ) from exc
         for lvl in comp.comparison_levels:

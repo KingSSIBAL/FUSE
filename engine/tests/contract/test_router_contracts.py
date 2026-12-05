@@ -219,7 +219,7 @@ async def test_link_only_charts_preflight_and_review_round_contracts(client: Asy
 async def test_canonical_outputs_cluster_and_dashboard_report_contracts(client: AsyncClient, temp_project_store: ProjectStore) -> None:
     # Arrange & Act
     try:
-        exp_resp = await client.post("/api/v1/outputs/export", json={"export_type": "clusters", "destination_path": "exports/canon.csv"})
+        exp_resp = await client.post("/api/v1/outputs/export", json={"export_type": "clusters", "format": "csv", "destination_path": "exports/canon.csv"})
         pkg_get = await client.get("/api/v1/outputs/model-package")
         cls_resp = await client.post("/api/v1/predict/cluster", json={"threshold": 0.8})
         rep_resp = await client.get("/api/v1/dashboard/report")

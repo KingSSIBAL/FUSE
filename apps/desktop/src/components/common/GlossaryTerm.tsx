@@ -3,6 +3,7 @@ import { Popover } from '@mantine/core';
 import { BookOpen } from 'lucide-react';
 import { resolveGlossaryEntry } from '@/lib/glossaryData';
 import { useUIStore } from '@/state/useUIStore';
+import { OVERLAY_SHADOW } from '@/theme';
 
 export interface GlossaryTermProps {
   term: string;
@@ -11,8 +12,6 @@ export interface GlossaryTermProps {
   className?: string | undefined;
   defaultOpen?: boolean | undefined;
 }
-
-const OVERLAY_SHADOW = '0 4px 16px rgb(15 23 42 / 0.08)';
 
 export function GlossaryTerm({
   term,
@@ -74,13 +73,13 @@ export function GlossaryTerm({
         if (pinned) return;
         if (typeof document !== 'undefined' && wrapRef.current?.contains(document.activeElement)) return;
         const next = e.relatedTarget;
-        if (next instanceof Node && !wrapRef.current?.contains(next)) {
+        if (!(next instanceof Node) || !wrapRef.current?.contains(next)) {
           setOpen(false);
         }
       }}
       onBlur={(e) => {
         const next = e.relatedTarget;
-        if (next instanceof Node && !wrapRef.current?.contains(next)) {
+        if (!(next instanceof Node) || !wrapRef.current?.contains(next)) {
           setPinned(false);
           setOpen(false);
         }

@@ -126,7 +126,7 @@ def ensure_profile_table(con: duckdb.DuckDBPyConnection, source_name: str) -> st
         t_row = con.execute("SELECT table_type FROM information_schema.tables WHERE table_name = ?", [tbl]).fetchone()
     if t_row and str(t_row[0]).upper() == "VIEW":
         with contextlib.suppress(Exception):
-            existing = con.execute(f"SELECT {PROFILE_COLUMNS_SQL} FROM {tbl_esc}").fetchall()
+            existing = con.execute(f"SELECT {PROFILE_COLUMNS_SQL} FROM {tbl_esc}").fetchall()  # noqa: S608
         con.execute(f"DROP VIEW IF EXISTS {tbl_esc}")
     con.execute(
         f"CREATE TABLE IF NOT EXISTS {tbl_esc} (column_name VARCHAR PRIMARY KEY, dtype VARCHAR NOT NULL, total_count BIGINT NOT NULL, null_count BIGINT NOT NULL, "
@@ -135,7 +135,7 @@ def ensure_profile_table(con: duckdb.DuckDBPyConnection, source_name: str) -> st
         "suggested_semantic_type VARCHAR, confidence DOUBLE, profiled_at TIMESTAMP NOT NULL);"
     )
     if existing:
-        con.executemany(f"INSERT OR IGNORE INTO {tbl_esc} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", existing)
+        con.executemany(f"INSERT OR IGNORE INTO {tbl_esc} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", existing)  # noqa: S608
     return tbl
 
 
@@ -162,7 +162,7 @@ def save_column_profile(con: duckdb.DuckDBPyConnection, source_name: str, cp: Co
         cp.confidence,
         cp.profiled_at.isoformat(),
     ]
-    con.execute(f"INSERT OR REPLACE INTO {su.escape_identifier(tbl)} ({PROFILE_COLUMNS_SQL}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);", vals)
+    con.execute(f"INSERT OR REPLACE INTO {su.escape_identifier(tbl)} ({PROFILE_COLUMNS_SQL}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);", vals)  # noqa: S608
 
 
 def _row_to_col(row: tuple[Any, ...]) -> ColumnProfile:
@@ -197,7 +197,7 @@ def _row_to_col(row: tuple[Any, ...]) -> ColumnProfile:
 def get_column_profile_cache(con: duckdb.DuckDBPyConnection, source_name: str, column_name: str) -> ColumnProfile | None:
     try:
         tbl_esc = su.escape_identifier(f"profile_{source_name}")
-        row = con.execute(f"SELECT {PROFILE_COLUMNS_SQL} FROM {tbl_esc} WHERE column_name = ?", [column_name]).fetchone()
+        row = con.execute(f"SELECT {PROFILE_COLUMNS_SQL} FROM {tbl_esc} WHERE column_name = ?", [column_name]).fetchone()  # noqa: S608
         return _row_to_col(row) if row else None
     except Exception:
         return None
@@ -206,7 +206,7 @@ def get_column_profile_cache(con: duckdb.DuckDBPyConnection, source_name: str, c
 def get_profile_cache(con: duckdb.DuckDBPyConnection, source_name: str) -> DatasetProfile | None:
     try:
         tbl_esc = su.escape_identifier(f"profile_{source_name}")
-        if not (rows := con.execute(f"SELECT {PROFILE_COLUMNS_SQL} FROM {tbl_esc}").fetchall()):
+        if not (rows := con.execute(f"SELECT {PROFILE_COLUMNS_SQL} FROM {tbl_esc}").fetchall()):  # noqa: S608
             return None
         cols = [_row_to_col(r) for r in rows]
         return DatasetProfile(source_name, cols[0].total_count, cols, max((c.profiled_at for c in cols), default=datetime.now(UTC)))
@@ -311,7 +311,7 @@ def _build_junk_stats(cur: duckdb.DuckDBPyConnection, col_esc: str, tbl_esc: str
     untr, lws, tws, ctrl, emp, ph_cnt, tot_j, mix = _scale_junk_counts(jrow, tot, sample_rows, scale=scale_junk_counts)
     bd: dict[str, int] = {}
     if ph_cnt > 0 and active_ph and (sample_rows is None or sample_rows > 0):
-        q = f"SELECT LOWER(TRIM(CAST({col_esc} AS VARCHAR))), count(*) AS c FROM {tbl_esc} WHERE {col_esc} IS NOT NULL AND LOWER(TRIM(CAST({col_esc} AS VARCHAR))) IN ({ph_sql}) GROUP BY 1 ORDER BY c DESC LIMIT 10"
+        q = f"SELECT LOWER(TRIM(CAST({col_esc} AS VARCHAR))), count(*) AS c FROM {tbl_esc} WHERE {col_esc} IS NOT NULL AND LOWER(TRIM(CAST({col_esc} AS VARCHAR))) IN ({ph_sql}) GROUP BY 1 ORDER BY c DESC LIMIT 10"  # noqa: S608
         sf = (tot / float(sample_rows)) if sample_rows is not None else 1.0
         bd = {str(r[0]): max(1, round(int(r[1]) * sf)) for r in _try_rows(cur, q)}
     pats = [t for c, t in ((untr > 0, "untrimmed_whitespace"), (ctrl > 0, "control_characters"), (emp > 0, "empty_strings"), (ph_cnt > 0, "placeholder_values"), (mix > 0, "mixed_script_confusables")) if c]
@@ -347,9 +347,9 @@ def _profile_sampled_col_metrics_and_junk(
     cur: duckdb.DuckDBPyConnection, te: str, bd_te: str, column_name: str, dtype: str, total_rows: int | None, ce: str, df: str, jf: str, active_ph: set[str], ph_sql: str, bd_sample_rows: int | None
 ) -> tuple[ColumnMetricsResult, JunkStats]:
     m_mids = (_col_metric_exprs(ce, total_rows, dtype), f"count(*) - count({ce}), {df}, NULL, NULL, NULL")
-    if not (m_rows := next((rs for mid in m_mids if (rs := _try_rows(cur, f"SELECT count(*), {mid} FROM {te}"))), [])):
+    if not (m_rows := next((rs for mid in m_mids if (rs := _try_rows(cur, f"SELECT count(*), {mid} FROM {te}"))), [])):  # noqa: S608
         return ColumnMetricsResult(column_name, dtype, 0, 0, 0.0, 0, None, None, None), JunkStats()
-    j_rows = _try_rows(cur, f"SELECT {jf} FROM {bd_te}")
+    j_rows = _try_rows(cur, f"SELECT {jf} FROM {bd_te}")  # noqa: S608
     j_vals = tuple(j_rows[0][:8]) if j_rows else (0,) * 8
     return _materialize_col_metrics_and_junk(cur, column_name, dtype, int(m_rows[0][0]), (*m_rows[0][1:6], *j_vals), bd_te, active_ph, ph_sql, bd_sample_rows, scale_junk_counts=True)
 
@@ -373,7 +373,7 @@ def profile_column_metrics_and_junk(
     if _should_sample_junk(total_rows, breakdown_table, breakdown_sample_rows):
         return _profile_sampled_col_metrics_and_junk(cur, te, bd_te, column_name, dtype, total_rows, ce, df, jf, active_ph, ph_sql, breakdown_sample_rows)
     mids = (_col_agg_exprs(ce, ph_sql, total_rows, dtype), f"count(*) - count({ce}), {df}, NULL, NULL, NULL, {jf}", f"count(*) - count({ce}), {df}, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0")
-    if not (rows := next((rs for mid in mids if (rs := _try_rows(cur, f"SELECT count(*), {mid} FROM {te}"))), [])):
+    if not (rows := next((rs for mid in mids if (rs := _try_rows(cur, f"SELECT count(*), {mid} FROM {te}"))), [])):  # noqa: S608
         return ColumnMetricsResult(column_name, dtype, 0, 0, 0.0, 0, None, None, None), JunkStats()
     row = rows[0]
     return _materialize_col_metrics_and_junk(cur, column_name, dtype, int(row[0]), row[1:14], bd_te, active_ph, ph_sql, breakdown_sample_rows)
@@ -383,12 +383,12 @@ def _fetch_batched_profile_slices(cur: duckdb.DuckDBPyConnection, prof_te: str, 
     if sample_junk:
         m_exprs = ", ".join(_col_metric_exprs(su.escape_identifier(c), total_rows, dt) for c, dt in cols_and_dtypes)
         j_exprs = ", ".join(_junk_filter_sql(su.escape_identifier(c), ph_sql) for c, _ in cols_and_dtypes)
-        if not (m_rows := _try_rows(cur, f"SELECT count(*), {m_exprs} FROM {prof_te}")) or not (j_rows := _try_rows(cur, f"SELECT {j_exprs} FROM {bd_te}")):
+        if not (m_rows := _try_rows(cur, f"SELECT count(*), {m_exprs} FROM {prof_te}")) or not (j_rows := _try_rows(cur, f"SELECT {j_exprs} FROM {bd_te}")):  # noqa: S608
             return None
         mrow, jrow = m_rows[0], j_rows[0]
         return int(mrow[0]), [(*mrow[1 + i * 5 : 1 + (i + 1) * 5], *jrow[i * 8 : (i + 1) * 8]) for i in range(len(cols_and_dtypes))]
     exprs = ", ".join(_col_agg_exprs(su.escape_identifier(c), ph_sql, total_rows, dt) for c, dt in cols_and_dtypes)
-    if not (rows := _try_rows(cur, f"SELECT count(*), {exprs} FROM {prof_te}")):
+    if not (rows := _try_rows(cur, f"SELECT count(*), {exprs} FROM {prof_te}")):  # noqa: S608
         return None
     row = rows[0]
     return int(row[0]), [tuple(row[1 + i * 13 : 1 + (i + 1) * 13]) for i in range(len(cols_and_dtypes))]
@@ -414,19 +414,18 @@ def _batch_profile_metrics_and_junk(
 
 
 def _table_count(con: duckdb.DuckDBPyConnection, table_esc: str, total_rows: int | None) -> int:
-    return total_rows if total_rows is not None else (int(rs[0][0]) if (rs := _try_rows(con, f"SELECT count(*) FROM {table_esc}")) else 0)
+    return total_rows if total_rows is not None else (int(rs[0][0]) if (rs := _try_rows(con, f"SELECT count(*) FROM {table_esc}")) else 0)  # noqa: S608
 
 
 def compute_top_frequencies(con: duckdb.DuckDBPyConnection, table_name: str, column_name: str, limit: int = 10, total_rows: int | None = None, seed: int = 42, *, sample_rows: int | None = None) -> list[FrequencyItem]:
-    ce = su.escape_identifier(column_name)
-    te = table_name if (table_name.startswith('"') or "(" in table_name or " " in table_name) else su.escape_identifier(table_name)
+    ce, te = su.escape_identifier(column_name), _table_ref(table_name)
     if (tot := _table_count(con, te, total_rows)) == 0 or (sample_rows is not None and sample_rows <= 0):
         return []
     if sample_rows is not None:
         rel, sf = te, tot / float(sample_rows)
     else:
-        rel, sf = (f"(SELECT {ce} FROM {te} USING SAMPLE reservoir(100000 ROWS) REPEATABLE ({int(seed)}))", tot / 100_000.0) if tot > 100_000 else (te, 1.0)
-    q = f"WITH c AS (SELECT cast({ce} as varchar) AS v, count(*) AS f FROM {rel} WHERE {ce} IS NOT NULL GROUP BY 1) SELECT v, round(f * {sf}), round(cast(f * {sf} as double) / {max(tot, 1)} * 100.0, 4) FROM c ORDER BY f DESC, v ASC LIMIT {limit}"
+        rel, sf = (f"(SELECT {ce} FROM {te} USING SAMPLE reservoir(100000 ROWS) REPEATABLE ({int(seed)}))", tot / 100_000.0) if tot > 100_000 else (te, 1.0)  # noqa: S608
+    q = f"WITH c AS (SELECT cast({ce} as varchar) AS v, count(*) AS f FROM {rel} WHERE {ce} IS NOT NULL GROUP BY 1) SELECT v, round(f * {sf}), round(cast(f * {sf} as double) / {max(tot, 1)} * 100.0, 4) FROM c ORDER BY f DESC, v ASC LIMIT {limit}"  # noqa: S608
     return [FrequencyItem(value=str(r[0]), count=int(r[1]), percentage=float(r[2] or 0.0)) for r in _try_rows(con, q)]
 
 
@@ -437,8 +436,7 @@ def _hbound(v: float, is_num: bool, fmt: str) -> float | str:
 def compute_histogram_buckets(con: duckdb.DuckDBPyConnection, table_name: str, column_name: str, dtype: str, num_bins: int = 10, total_rows: int | None = None, seed: int = 42, *, sample_rows: int | None = None) -> list[HistogramBucket]:
     if not (is_num := is_numeric_type(dtype)) and not is_temporal_type(dtype):
         return []
-    ce = su.escape_identifier(column_name)
-    te = table_name if (table_name.startswith('"') or "(" in table_name or " " in table_name) else su.escape_identifier(table_name)
+    ce, te = su.escape_identifier(column_name), _table_ref(table_name)
     if (tot := _table_count(con, te, total_rows)) == 0 or (sample_rows is not None and sample_rows <= 0):
         return []
     if sample_rows is not None:
@@ -449,7 +447,7 @@ def compute_histogram_buckets(con: duckdb.DuckDBPyConnection, table_name: str, c
     ve = f"{ce}::DOUBLE" if is_num else f"epoch({ce})::DOUBLE"
     tve, tnf = ve.replace(ce, f"t.{ce}"), nf.replace(ce, f"t.{ce}")
     q = (
-        f"WITH sd AS MATERIALIZED (SELECT {ce} FROM {te} {smp}), "
+        f"WITH sd AS MATERIALIZED (SELECT {ce} FROM {te} {smp}), "  # noqa: S608
         f"s AS (SELECT min({ve}) AS mn, max({ve}) AS mx, min({ce})::VARCHAR AS mns, max({ce})::VARCHAR AS mxs, count({ce}) AS tc FROM sd WHERE {ce} IS NOT NULL {nf}), "
         f"b AS (SELECT s.mn, s.mx, s.mns, s.mxs, s.tc, CASE WHEN s.mx = s.mn THEN 0 ELSE greatest(0, least(cast(floor(({tve} * 0.5 - s.mn * 0.5) / (s.mx * 0.5 - s.mn * 0.5) * {num_bins}) as integer), {num_bins - 1})) END AS bi "
         f"FROM sd t CROSS JOIN s WHERE t.{ce} IS NOT NULL {tnf} AND s.tc > 0) SELECT bi, mn, mx, mns, mxs, tc, round(count(*) * {sf}), round(count(*) * 100.0 / tc, 4) FROM b GROUP BY 1, 2, 3, 4, 5, 6 ORDER BY 1"
@@ -571,7 +569,7 @@ def suggest_semantic_type(
     if not samples and cur and source_name:
         with contextlib.suppress(Exception):
             ve, ce = su.escape_identifier(f"src_{source_name}"), su.escape_identifier(column_name)
-            samples = [r[0] for r in cur.execute(f"SELECT cast({ce} as varchar) FROM {ve} WHERE {ce} IS NOT NULL USING SAMPLE reservoir(100 ROWS) REPEATABLE ({int(seed)})").fetchall() if r[0] is not None]
+            samples = [r[0] for r in cur.execute(f"SELECT cast({ce} as varchar) FROM {ve} WHERE {ce} IS NOT NULL USING SAMPLE reservoir(100 ROWS) REPEATABLE ({int(seed)})").fetchall() if r[0] is not None]  # noqa: S608
     ns, vs, is_num = evaluate_column_name_heuristics(column_name), _score_values(samples, dtype, total_count, distinct_count, avg_length), any(t in dtype.upper() for t in _NUM_TOKENS)
     combined, rules = dict[str, float](), list[str]()
     for sem in set(NAME_HEURISTICS) | set(vs):
@@ -594,7 +592,7 @@ def _prepare_profile_tables(cur: duckdb.DuckDBPyConnection, view_name: str, sour
         return None, view_name, total_rows, view_name, None
     smp_tbl = f"_fuse_prof_smp_{source_name}"
     proj = ", ".join(su.escape_identifier(c) for c in targets)
-    cur.execute(f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(smp_tbl)} AS SELECT {proj} FROM {su.escape_identifier(view_name)} USING SAMPLE reservoir({cap} ROWS) REPEATABLE ({seed})")
+    cur.execute(f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(smp_tbl)} AS SELECT {proj} FROM {su.escape_identifier(view_name)} USING SAMPLE reservoir({cap} ROWS) REPEATABLE ({seed})")  # noqa: S608
     smp_rows = su.count_table_rows(cur, smp_tbl)
     return (smp_tbl, smp_tbl, smp_rows, smp_tbl, None) if sample_cap is not None else (smp_tbl, view_name, total_rows, smp_tbl, smp_rows)
 
@@ -656,7 +654,9 @@ def _run_profile_columns_loop(
         if ctx.is_checkpoint_done("column", col) and get_column_profile_cache(cur, source_name, col) is not None:
             ctx.report_progress(units_done=done, units_total=units_total, rows_out=total_rows)
             continue
-        prof_rows = _profile_single_column(ctx, cur, source_name, col, schema[col], prof_tbl, prof_rows, fh_tbl, fh_smp_rows, batched, seed, chk_out, total_rows)
+        eff_rows = _profile_single_column(ctx, cur, source_name, col, schema[col], prof_tbl, prof_rows, fh_tbl, fh_smp_rows, batched, seed, chk_out, total_rows)
+        if eff_rows > 0:
+            prof_rows = eff_rows
         session_done += 1
         elapsed = max(time.monotonic() - session_t0, 0.001)
         eta_s = int((units_total - done) / (session_done / elapsed))
@@ -705,7 +705,7 @@ def run_profile_job(ctx: Any) -> None:
         ctx.check_cancelled()
         if not ctx.store.in_memory:
             ptbl = f"profile_{source_name}"
-            ctx.store.write_parquet_atomic(f"SELECT {PROFILE_COLUMNS_SQL} FROM {su.escape_identifier(ptbl)}", ctx.store.cache_dir / f"{ptbl}.parquet", con=cur, mount_view_as=ptbl)
+            ctx.store.write_parquet_atomic(f"SELECT {PROFILE_COLUMNS_SQL} FROM {su.escape_identifier(ptbl)}", ctx.store.cache_dir / f"{ptbl}.parquet", con=cur, mount_view_as=ptbl)  # noqa: S608
         ctx.record_checkpoint("cache", source_name, chk_out, total_rows, int((time.monotonic() - t0) * 1000), "done")
         ctx.report_progress(units_done=units_total, units_total=units_total, eta_s=0, rows_out=total_rows)
     finally:

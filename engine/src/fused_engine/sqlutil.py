@@ -30,7 +30,8 @@ _FFS = (
     "disable_logging enable_profiling disable_profiling checkpoint force_checkpoint "
     "read_avro avro_scan arrow_scan arrow_scan_dumb pandas_scan sqlite_query "
     "postgres_query mysql_query postgres_execute mysql_execute "
-    "duckdb_temporary_files duckdb_external_file_cache"
+    "duckdb_temporary_files duckdb_external_file_cache "
+    "duckdb_views duckdb_settings duckdb_extensions current_setting"
 )
 _FF = set(re.findall(r"\w+", _FFS))
 PROHIBITED_FILE_FUNC_PATTERN = re.compile(rf"\b({'|'.join(sorted(_FF, key=len)[::-1])})\s*\(", re.I)
@@ -47,6 +48,11 @@ _BAD_EXT = tuple(f".{x}" for x in re.findall(r"\w+", _EXTS))
 _COMP_EXT_RE = re.compile(r"\.(?:b?gz|zst)$")
 _EXS = "__ sqlite_ _ profile_ clusters scored pairs tf_ edges_ blocking_ review_ round_ pool labels"
 _EXCL = tuple(re.findall(r"\S+", _EXS))
+_SRC_PFX_RE = re.compile(r"^(?:norm_)?(?:src_)?", re.IGNORECASE)
+_LINK_TYPE_MAP: dict[str, str] = {"dedupe": "dedupe_only", "dedupe_only": "dedupe_only", "link": "link_only", "link_only": "link_only", "link_and_dedupe": "link_and_dedupe", "link_dedupe": "link_and_dedupe"}
+_EXPLAIN_KW_RE = re.compile(r"EXPLAIN(?![A-Za-z0-9_])", re.IGNORECASE)
+_ANALYZE_KW_RE = re.compile(r"ANALYZE(?![A-Za-z0-9_])", re.IGNORECASE)
+_EXPLAIN_OPT_ANALYZE_RE = re.compile(r"\bANALYZE\b(?!\s*(?:FALSE|0)\b)", re.IGNORECASE)
 
 
 class ReadOnlySQLViolationError(ValueError):
@@ -90,20 +96,51 @@ def _skip_sql_trivia(sql: str, pos: int) -> int:
     return pos
 
 
-def explain_prefix(sql: str) -> int | None:
+def _step_explain_paren(sql: str, i: int, depth: int) -> tuple[int, int]:
+    nxt = _skip_sql_trivia(sql, i)
+    if nxt > i:
+        return nxt, depth
+    if quoted := _mask_sql_quote(sql, i):
+        return quoted[1], depth
+    ch = sql[i]
+    return i + 1, depth + (1 if ch == "(" else (-1 if ch == ")" else 0))
+
+
+def _scan_explain_parens(sql: str, pos: int) -> tuple[int, bool] | None:
+    i, depth, start = pos + 1, 1, pos + 1
+    while i < len(sql) and depth:
+        i, depth = _step_explain_paren(sql, i, depth)
+    if depth:
+        return None
+    opts_masked, _ = _mask_sql(sql[start : i - 1])
+    after = _skip_sql_trivia(sql, i)
+    return (after, bool(_EXPLAIN_OPT_ANALYZE_RE.search(opts_masked))) if after < len(sql) else None
+
+
+def _parse_explain_header(sql: str) -> tuple[int, bool] | None:
     pos = _skip_sql_trivia(sql, 0)
-    if sql[pos : pos + 7].upper() != "EXPLAIN":
+    if not _EXPLAIN_KW_RE.match(sql, pos):
         return None
     after_ex = pos + 7
     pos = _skip_sql_trivia(sql, after_ex)
+    if pos < len(sql) and sql[pos] == "(":
+        return _scan_explain_parens(sql, pos)
     if pos == after_ex:
         return None
-    if sql[pos : pos + 7].upper() == "ANALYZE":
-        after_an = pos + 7
-        nxt = _skip_sql_trivia(sql, after_an)
-        if nxt > after_an:
-            pos = nxt
-    return pos if pos < len(sql) else None
+    if _ANALYZE_KW_RE.match(sql, pos):
+        nxt = _skip_sql_trivia(sql, pos + 7)
+        return (nxt, True) if nxt > pos + 7 and nxt < len(sql) else None
+    return (pos, False) if pos < len(sql) else None
+
+
+def explain_prefix(sql: str) -> int | None:
+    parsed = _parse_explain_header(sql)
+    return parsed[0] if parsed is not None else None
+
+
+def is_explain_analyze(sql: str) -> bool:
+    parsed = _parse_explain_header(sql)
+    return bool(parsed and parsed[1])
 
 
 def _scan_quoted(sql: str, pos: int, quote: str, *, escape_backslash: bool = False) -> int:
@@ -205,7 +242,7 @@ def copy_parquet_atomic(con: Any, select_sql: str, dest: Path | str) -> int:
             pq = __import__("pyarrow.parquet", fromlist=["read_metadata"])
             return int(pq.read_metadata(dst).num_rows)
         except Exception:
-            row = con.execute(f"SELECT COUNT(*) FROM read_parquet({sql_str(dst)})").fetchone()
+            row = con.execute(f"SELECT COUNT(*) FROM read_parquet({sql_str(dst)})").fetchone()  # noqa: S608
             return int(row[0]) if row and row[0] is not None else 0
     finally:
         with suppress(OSError):
@@ -219,23 +256,23 @@ def unquote_identifier(name: str) -> str:
     return s[1:-1].replace(s[0] * 2, s[0]) if q else s
 
 
-def canonical_source_name(name: str) -> str:
-    return unquote_identifier(name).removeprefix("norm_").removeprefix("src_")
+def canonical_source_name(name: Any, *, lower: bool = False) -> str:
+    raw = name if isinstance(name, str) else str(name or "")
+    s = _SRC_PFX_RE.sub("", unquote_identifier(raw).strip())
+    return s.lower() if lower else s
 
 
 def canon_src_sql(expr: str) -> str:
-    return f"regexp_replace(CAST({expr} AS VARCHAR), '^(norm_|src_)', '')"
+    return f"regexp_replace(TRIM(CAST({expr} AS VARCHAR)), '^(?:norm_)?(?:src_)?', '', 'i')"
 
 
 def qualify_uid_sql(col_expr: str, src_expr: str) -> str:
     u_str = f"CAST({col_expr} AS VARCHAR)"
-    canon_pfx = f"({canon_src_sql(src_expr)} || ':')"
-    return (
-        f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {u_str} "
-        f"WHEN STARTS_WITH({u_str}, {canon_pfx}) THEN {u_str} "
-        f"WHEN STARTS_WITH({u_str}, 'src_' || {canon_pfx}) OR STARTS_WITH({u_str}, 'norm_' || {canon_pfx}) THEN regexp_replace({u_str}, '^(norm_|src_)', '') "
-        f"ELSE ({canon_pfx} || {u_str}) END"
-    )
+    c_src = canon_src_sql(src_expr)
+    pfx = f"split_part({u_str}, ':', 1)"
+    rest = f"substr({u_str}, strpos({u_str}, ':') + 1)"
+    c_pfx = canon_src_sql(pfx)
+    return f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {u_str} WHEN strpos({u_str}, ':') > 0 AND LOWER({c_pfx}) = LOWER({c_src}) THEN ({c_src} || ':' || {rest}) ELSE ({c_src} || ':' || {u_str}) END"
 
 
 def escape_identifier(name: str) -> str:
@@ -251,6 +288,21 @@ def sql_str(val: str | Path | None) -> str:
     if "\x00" in s:
         raise ValueError("SQL string literal cannot contain NUL bytes")
     return "NULL" if val is None else "'" + s.replace("'", "''") + "'"
+
+
+def open_ephemeral_duckdb(memory_limit: str = "256MB") -> Any:
+    import duckdb
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"PRAGMA autoinstall_known_extensions=false; PRAGMA autoload_known_extensions=false; SET allow_community_extensions = false; SET preserve_insertion_order = false; SET threads = 1; SET memory_limit = {sql_str(memory_limit)};"
+        )
+    except Exception:
+        with suppress(Exception):
+            con.close()
+        raise
+    return con
 
 
 def is_valid_parquet(f: Path | str) -> bool:
@@ -297,7 +349,7 @@ def project_select_sql(con: Any, table: str, *, is_table: bool = True, alias: st
     if not col_names:
         raise ValueError(f"Table or relation '{table}' has no columns to select")
     cols = ", ".join(f"{pfx}{escape_identifier(c)}" for c in col_names)
-    return f"SELECT {cols} FROM {expr}{f' AS {escape_identifier(alias)}' if alias else ''}"
+    return f"SELECT {cols} FROM {expr}{f' AS {escape_identifier(alias)}' if alias else ''}"  # noqa: S608
 
 
 def count_table_rows(con: Any, table: str, store: Any = None, *cache_keys: str) -> int:
@@ -306,12 +358,17 @@ def count_table_rows(con: Any, table: str, store: Any = None, *cache_keys: str) 
         for k in (table, *cache_keys):
             if (v := gc(k)) is not None and int(v) >= 0:
                 return int(v)
-    row = con.execute(f"SELECT COUNT(*) FROM {escape_identifier(table)}").fetchone()
+    row = con.execute(f"SELECT COUNT(*) FROM {escape_identifier(table)}").fetchone()  # noqa: S608
     cnt = int(row[0]) if row and row[0] is not None else 0
     if not is_tmp and store is not None and callable(sc := getattr(store, "update_table_count", None)):
         with suppress(Exception):
             sc(table, cnt)
     return cnt
+
+
+def canonical_link_type(mode: Any, default: str = "dedupe_only") -> str:
+    m = str(mode or "").strip().lower() or default
+    return _LINK_TYPE_MAP.get(m, m)
 
 
 def normalize_link_mode(mode: Any, default: str = "dedupe_only") -> str:
@@ -320,9 +377,15 @@ def normalize_link_mode(mode: Any, default: str = "dedupe_only") -> str:
 
 
 def resolve_link_type(cfg: Any, num_tables: int) -> str:
-    m = normalize_link_mode((cfg if isinstance(cfg, dict) else {}).get("link_mode"))
-    d = num_tables < 2 or m in ("dedupe", "dedupe_only")
-    return "dedupe_only" if d else ("link_only" if m == "link" else m)
+    m = canonical_link_type((cfg if isinstance(cfg, Mapping) else {}).get("link_mode"))
+    return "dedupe_only" if num_tables < 2 or m == "dedupe_only" else m
+
+
+def reconcile_link_type(settings_or_lt: Any, cfg: Mapping[str, Any], num_tables: int) -> str:
+    stored_lt = settings_or_lt.get("link_type") if isinstance(settings_or_lt, Mapping) else settings_or_lt
+    if num_tables >= 2 and canonical_link_type(stored_lt) == "dedupe_only":
+        return resolve_link_type(cfg, num_tables)
+    return resolve_link_type({"link_mode": stored_lt or cfg.get("link_mode", "dedupe_only")}, num_tables)
 
 
 def _resolve_primary_mapping(m0: dict[Any, Any], rs: set[str], others: list[dict[Any, Any]], shared_targets: set[str], other_cols: set[str]) -> dict[str, str]:
@@ -609,6 +672,7 @@ def resolve_project_seed(cfg: Any = None, override_seed: Any = None, **kw: Any) 
 
 
 def apply_deterministic_seed(con: Any, seed: int = 42) -> int:
+    # shortcut: setseed() only seeds single-threaded DuckDB random(), use REPEATABLE (seed) or hash(col, seed) for parallel scans.
     eff = resolve_project_seed(override_seed=seed)
     random.seed(eff)
     with suppress(Exception):
@@ -617,11 +681,16 @@ def apply_deterministic_seed(con: Any, seed: int = 42) -> int:
 
 
 def build_uk_rap_provenance(cfg: Any = None, *, seed: int | None = None) -> dict[str, Any]:
-    c, eff = cfg or {}, resolve_project_seed(cfg, override_seed=seed)
+    import importlib.metadata
+
+    import duckdb
+
+    c = cfg or {}
+    eff = resolve_project_seed(cfg, override_seed=seed)
     can = {k: v for k, v in c.items() if k not in ("active_model_version", "calibration")}
     h16 = hashlib.sha256(json.dumps(can | {"seed": eff}, sort_keys=True, default=str).encode())
-    sv = __import__("importlib.metadata").metadata.version("splink")
-    d = {"standard": "GUILD / UK-RAP-AQUA", "seed": eff, "duckdb_version": "1.5.6"}
+    sv = importlib.metadata.version("splink")
+    d = {"standard": "GUILD / UK-RAP-AQUA", "seed": eff, "duckdb_version": str(duckdb.__version__)}
     return d | {"settings_hash16": h16.hexdigest()[:16], "splink_version": sv}
 
 
@@ -653,7 +722,7 @@ def _is_bare_duckdb_ident(col: str) -> bool:
     if not SAFE_IDENTIFIER_REGEX.fullmatch(col):
         return False
     try:
-        parsed = sqlglot.parse_one(f"SELECT unnest({col}) AS {col} FROM _t", read="duckdb")
+        parsed = sqlglot.parse_one(f"SELECT unnest({col}) AS {col} FROM _t", read="duckdb")  # noqa: S608
     except Exception:
         return False
     return isinstance(parsed, exp.Select) and len(parsed.expressions) == 1
@@ -678,3 +747,21 @@ def validate_arrays_to_explode(raw: Any) -> list[str] | None:
     if not isinstance(raw, (list, tuple)):
         raise ValueError("arrays_to_explode must be a list of column names")
     return list(dict.fromkeys(_validate_explode_col(item) for item in raw))
+
+
+def preferred_uid_from_cfg(cfg: Mapping[str, Any]) -> str | None:
+    top = str(cfg.get("unique_id_column_name") or "").strip()
+    if top and top != "unique_id":
+        return top
+    uids = {str(s["unique_id_col"]).strip() for s in (cfg.get("sources") or ()) if isinstance(s, dict) and s.get("unique_id_col") and str(s["unique_id_col"]).strip()}
+    return (next(iter(uids)) if len(uids) == 1 else None) or (top or None)
+
+
+def format_join_key_expr(uid_col: str | None, src_col: str | None, jk_col: str | None, side: str, *, multi_source: bool = False, quoted_alias: bool = True) -> str | None:
+    jk = f"join_key_{side}"
+    alias = escape_identifier(jk) if quoted_alias else jk
+    if multi_source and src_col is not None and uid_col is not None and uid_col.lower() != jk:
+        return f"concat(CAST({escape_identifier(src_col)} AS VARCHAR), '-__-', CAST({escape_identifier(uid_col)} AS VARCHAR)) AS {alias}"
+    if uid_col is not None and uid_col.lower() != jk and (not multi_source or jk_col is None):
+        return f"{escape_identifier(uid_col)} AS {alias}"
+    return escape_identifier(jk_col) if jk_col is not None else None

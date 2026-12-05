@@ -1,0 +1,203 @@
+"""Unit tests for export security, weighted Excel row-limit checks, Windows drive roots, and atomic staging."""
+
+from __future__ import annotations
+
+import csv
+import os
+import threading
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pyarrow.parquet as pq
+import pytest
+
+import fused_engine.export as export_mod
+from fused_engine import sqlutil as su
+from fused_engine.api.routers import outputs as outputs_router
+from fused_engine.jobs.manager import JobContext
+from fused_engine.sqlutil import table_exists
+from fused_engine.storage.models import Job, ModelVersion, Synonym
+from fused_engine.storage.store import ProjectStore
+
+
+def test_execute_clusters_export_job_weighted_where_before_excel_limit_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify T6-02 & PA1-A2-01: weighted view exists before Excel WHERE row-limit check and cleans up on error."""
+    assert outputs_router.execute_clusters_export_job is export_mod.execute_clusters_export_job
+
+    with ProjectStore(tmp_path / "proj_cl_exp") as st:
+        st.initialize_layout("ClustersExport")
+        st.write_config({**st.read_config(), "link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]})
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [ModelVersion(version="v0001", kind="em", blocking_hash="bh1", applied=True, threshold_weight=0.0, settings_json={}), Job(id="j_exp_ok", kind="export", status="running"), Job(id="j_exp_lim", kind="export", status="running")]
+            )
+            s.commit()
+
+        con = st.get_duckdb_connection()
+        con.execute(
+            "CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR); "
+            "INSERT INTO clusters_v0001 VALUES ('c1', '1', 'a'), ('c1', '2', 'b'), ('c2', '3', 'a'); "
+            "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO scored_pairs VALUES ('a', '1', 'b', '2', 4.5);"
+        )
+
+        out_xlsx = st.project_dir / "exports" / "weighted.xlsx"
+        params_ok: dict[str, Any] = {"format": "xlsx", "destination_path": str(out_xlsx), "model_version": "v0001", "where_clause": "min_weight >= 4.0 AND max_weight <= 5.0 AND mean_weight >= 4.0"}
+        res_path = export_mod.execute_clusters_export_job(JobContext("j_exp_ok", "export", params_ok, st, threading.Event()))
+        assert res_path == out_xlsx.resolve()
+        assert out_xlsx.is_file()
+
+        monkeypatch.setattr(export_mod, "EXCEL_MAX_DATA_ROWS", 1)
+        out_lim = st.project_dir / "exports" / "over_limit.xlsx"
+        params_lim: dict[str, Any] = {"format": "xlsx", "destination_path": str(out_lim), "model_version": "v0001", "where_clause": "min_weight >= 4.0"}
+        with pytest.raises(ValueError, match="EXCEL_ROW_LIMIT_EXCEEDED"):
+            export_mod.execute_clusters_export_job(JobContext("j_exp_lim", "export", params_lim, st, threading.Event()))
+        leaked = con.execute("SELECT view_name FROM duckdb_views() WHERE view_name LIKE '_fuse_cl_exp_%'").fetchall()
+        assert leaked == []
+
+
+def test_resolve_local_export_abs_accepts_lowercase_windows_drive_letter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify T6-03: lowercase Windows drive letters (e.g. c:\\exports\\out.csv) pass _resolve_local_export_abs."""
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(os.path, "realpath", lambda p: str(p))
+    monkeypatch.setattr(os.path, "normpath", lambda p: str(p))
+
+    assert str(export_mod._resolve_local_export_abs(Path("c:\\Users\\user\\out.csv"))) == "c:\\Users\\user\\out.csv"
+    assert str(export_mod._resolve_local_export_abs(Path("D:\\exports\\out.parquet"))) == "D:\\exports\\out.parquet"
+    with pytest.raises(ValueError, match="local drive"):
+        export_mod._resolve_local_export_abs(Path("\\\\server\\share\\out.csv"))
+    with pytest.raises(ValueError, match="local drive"):
+        export_mod._resolve_local_export_abs(Path("1:\\bad\\out.csv"))
+
+
+def test_export_to_parquet_validates_compression_and_row_group_size(tmp_path: Path) -> None:
+    """Verify PA2-A6-02: export_to_parquet enforces compression allowlist and integer row_group_size."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE t_exp (id INT, name VARCHAR); INSERT INTO t_exp VALUES (1, 'Ada'), (2, 'Grace')")
+        out_pq = tmp_path / "valid.parquet"
+        res = export_mod.export_to_parquet(out_pq, store=None, con=con, table_name="t_exp", compression="snappy", row_group_size=0)
+        assert res == out_pq.resolve()
+        meta = pq.read_metadata(res)
+        assert meta.num_rows == 2
+        assert meta.row_group(0).column(0).compression == "SNAPPY"
+
+        with pytest.raises(ValueError, match="Unsupported Parquet compression"):
+            export_mod.export_to_parquet(tmp_path / "bad_c.parquet", store=None, con=con, table_name="t_exp", compression="ZSTD); DROP TABLE t_exp; --")
+        with pytest.raises(ValueError, match="Invalid Parquet row_group_size"):
+            export_mod.export_to_parquet(tmp_path / "bad_bool.parquet", store=None, con=con, table_name="t_exp", row_group_size=True)
+        with pytest.raises(ValueError, match="invalid literal"):
+            export_mod.export_to_parquet(tmp_path / "bad_str.parquet", store=None, con=con, table_name="t_exp", row_group_size="not_an_int")
+        assert table_exists(con, "t_exp")
+    finally:
+        con.close()
+
+
+def test_atomic_export_and_lineage_use_randomized_staging_names_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PA2-A6-03 & PA3-A6-03: staging files include random 8-hex tokens, clean up on failure, and sort lineage libraries consistently."""
+    seen_srcs: list[str] = []
+    orig_replace = su.replace_atomic
+
+    def _spy_replace(src: Path, dst: Path) -> None:
+        seen_srcs.append(src.name)
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(su, "replace_atomic", _spy_replace)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE t_csv (id INT); INSERT INTO t_csv VALUES (1)")
+        with ProjectStore(tmp_path / "proj_lin") as st:
+            st.initialize_layout("LinProj")
+            cfg = {**st.read_config(), "libraries": [{"category": "org", "term": "extra_cfg"}]}
+            st.write_config(cfg)
+            with st.get_sqlite_session() as s:
+                s.add_all(
+                    [
+                        Synonym(id="syn_1", category="org", term="Zeta", canonical="Z", variants_json=[], scope="project", created_at=datetime.now(UTC)),
+                        Synonym(id="syn_2", category="org", term="alpha", canonical="A", variants_json=[], scope="project", created_at=datetime.now(UTC)),
+                    ]
+                )
+                s.commit()
+
+            dest = st.project_dir / "exports" / "out.csv"
+            export_mod.export_to_csv(dest, store=st, con=con, table_name="t_csv")
+            pkg = outputs_router.get_model_package(model_version=None, destination_path=None, store=st)
+            assert pkg.libraries_snapshot == export_mod.collect_lineage_libraries(st, cfg)
+            assert [r["term"] for r in pkg.libraries_snapshot] == ["alpha", "Zeta", "extra_cfg"]
+
+        assert len(seen_srcs) == 2
+        part_name = next(n for n in seen_srcs if n.endswith(".part"))
+        tmp_name = next(n for n in seen_srcs if n.endswith(".tmp"))
+        assert len(part_name.split(".")[-2]) == 8
+        assert len(tmp_name.split(".")[-2]) == 8
+
+        def _boom_replace(_src: Path, _dst: Path) -> None:
+            raise OSError("replace_boom")
+
+        monkeypatch.setattr(su, "replace_atomic", _boom_replace)
+        fail_dest = tmp_path / "fail_out.csv"
+        with pytest.raises(OSError, match="replace_boom"):
+            export_mod._write_atomic_export(con, "SELECT * FROM t_csv", fail_dest, "csv", "FORMAT CSV, HEADER true", None)
+        assert list(tmp_path.glob("*.part")) == []
+    finally:
+        con.close()
+
+
+def test_h01_m01_unified_export_destination_and_formula_sanitization(tmp_path: Path) -> None:
+    """Verify H-01 unified export path policy (in-project confined to exports/, external allowed, traversal/UNC/suffix rejected) and M-01 CHR(10)/LTRIM/non-scalar sanitization."""
+    with ProjectStore(tmp_path / "proj_h01") as st:
+        st.initialize_layout("H01Proj")
+        exp_dir = (st.project_dir / "exports").resolve()
+        assert export_mod.resolve_export_destination("exports/nested/a.csv", st, allowed_suffixes=(".csv",)) == exp_dir / "nested" / "a.csv"
+        ext_target = tmp_path / "user_downloads" / "report.csv"
+        assert export_mod.resolve_export_destination(ext_target, st, allowed_suffixes=(".csv",)) == ext_target.resolve()
+
+        for bad_target in (
+            "../../escape.csv",
+            "\\\\evil\\share\\out.csv",
+            "//evil/share/out.csv",
+            "C:rel.csv",
+            "wrong.txt",
+            st.project_dir / "project.sqlite.csv",
+            st.project_dir / "cache" / "clusters.csv",
+            st.project_dir / "exports",
+            "bad*dir/out.csv",
+            "CON/out.csv",
+        ):
+            with pytest.raises(ValueError, match=r".+"):
+                export_mod.resolve_export_destination(bad_target, st, allowed_suffixes=(".csv",))
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TYPE mood_enum AS ENUM ('=evil_enum', 'happy');")
+        con.execute(
+            "CREATE TABLE m01_tbl (id INT, score DOUBLE, flag BOOLEAN, lf VARCHAR, ws VARCHAR, en mood_enum, tags VARCHAR[], meta STRUCT(k VARCHAR)); "
+            "INSERT INTO m01_tbl VALUES "
+            "(1, 2.5, true, CHR(10) || '=CMD()', ' \t\r\n+SUM(1,2)', '=evil_enum', ['=a'], {'k': 'v'}), "
+            "(2, 3.0, false, 'plain', '  safe', 'happy', ['ok'], {'k': 'x'});"
+        )
+        csv_out = export_mod.export_to_csv(tmp_path / "m01.csv", con=con, table_name="m01_tbl", sanitize_formulas=True)
+        with csv_out.open("r", encoding="utf-8", newline="") as f:
+            rows = list(csv.DictReader(f))
+        assert rows[0]["lf"].startswith("'\n=CMD()")
+        assert rows[0]["ws"].startswith("' \t\r\n+SUM(1,2)")
+        assert rows[0]["en"] == "'=evil_enum"
+        assert rows[1]["lf"] == "plain"
+        assert rows[1]["ws"] == "  safe"
+        assert rows[1]["en"] == "happy"
+
+        xlsx_out = export_mod.export_to_excel(tmp_path / "m01.xlsx", con=con, table_name="m01_tbl", sanitize_formulas=True)
+        with zipfile.ZipFile(xlsx_out, "r") as zf:
+            sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            assert "=evil_enum" in sheet_xml
+            assert "&apos;=evil_enum" in sheet_xml or "'=evil_enum" in sheet_xml
+
+        pq_out = export_mod.export_to_parquet(tmp_path / "m01.parquet", con=con, table_name="m01_tbl", sanitize_formulas=True)
+        pq_schema = {f.name: str(f.type) for f in pq.read_schema(pq_out)}
+        assert "list" in pq_schema["tags"]
+        assert "struct" in pq_schema["meta"]
+    finally:
+        con.close()
