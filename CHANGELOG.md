@@ -2,6 +2,27 @@
 
 All notable changes to **FUSE** are documented in this file.
 
+## [0.4.0] - 2026-12-05
+
+### Highlights
+- **Math-Frontier Statistical & Graph Upgrades (PR #34, Stacks A–F):**
+  - **Stack A — ARCS Meta-Blocking:** Added Aggregate Reciprocal Cardinality Scheme (`build_arcs_metablocking_sql`, `prune_candidate_pairs_metablocking`) in `blocking.py` with escaped identifier deduplication, `IS NOT NULL` UID filtering, and `dedupe_only` / `link_and_dedupe` / `link_only` cross-source pair support.
+  - **Stack B — Active Inference & OASIS Sampling:** Added OASIS $\sqrt{p(1-p)}$ variance-optimal F1 propensities (`compute_oasis_f1_propensities`) and doubly-robust Active Inference population estimators (`estimate_active_inference_metrics`) with bounded memory and non-finite input guards.
+  - **Stack C — Confident Learning, Beta Calibration & LTT 3-Zone Certification:** Added cleanlab-style Confident Learning label-noise detection (`detect_noisy_labels_confident_learning`), noise-aware 3-parameter Beta calibration (`fit_noise_aware_beta_calibration`, `apply_beta_calibration`), and Learn-Then-Test finite-sample Hoeffding-Bentkus 3-zone threshold certification (`certify_ltt_3zone_thresholds`).
+  - **Stack D — $k$-Truss Hairball Peeling & MaxST Bottleneck Confidence:** Added edge trussness decomposition (`compute_edge_trussness`), bipartite-density-aware $k$-truss cascade hairball detection (`detect_hairball_ktruss_cascade`), and maximum spanning tree bottleneck pair confidence (`compute_maxst_bottleneck_confidence`) with simple undirected graph validation and 50k-vertex / 500k-edge safety caps.
+  - **Stack E — Hungarian Cluster Lineage, Anytime-Valid E-C2ST Drift & Shock-Gated Online EM:** Added component-decomposed bipartite Hungarian cluster ID matching (`match_cluster_ids_hungarian`), log-wealth anytime-valid Ville supermartingale E-C2ST drift monitoring (`SequentialEC2STMonitor`), and shock-gated Cappé-Moulines online EM `m`-probability updates (`update_online_em_m_gated`).
+  - **Stack F — FD-Consistent Golden Survivorship & Rubin's Rules Pooling:** Added functional-dependency-constrained minimum pairwise distance golden-record resolution (`resolve_golden_record_fd_mpd` supporting nested `LIST`/`STRUCT` values and permutation-invariant tie-breaking) and JSON-safe Barnard-Rubin multiple-imputation pooling (`pool_rubin_rules`).
+  - **Survey CI & PR-AUC Fixes:** Uncapped finite-population correction (`FPC`) effective sample size in Korn-Graubard 95% CIs, added Wendell-Schmee zero-hit Precision lower bounds when `fp_hat == 0` on incomplete strata, guarded subnormal/non-finite inputs in incomplete-beta helpers, and hardened Davis-Goadrich `compute_pr_auc` against `NaN`/`Inf` clamp distortion.
+- **Security Hardening & Air-Gapped Isolation:**
+  - Restricted release-build sidecar Python and resource resolution in `supervisor.rs` to staged `<exe_dir>/python/python.exe` and `<exe_dir>/resources`, and rejected relative or UNC network paths in `FUSE_WEBVIEW2_DIR` and diagnostics bundle `.zip` exports (`..` traversal and `\\server\share` SMB/NTLM leak prevention) with atomic `.tmp` rename writes.
+  - Hardened streaming exports, CSV/Parquet path validation, Windows reserved device-name / drive-root checks, query execution timeouts, and holdout label quarantine across multi-source projects.
+- **Splink 5.0.0 Purity & Modular Architecture:**
+  - Eliminated runtime monkey-patching (`prior_only_prediction_guard`) and in-place private `_settings_obj` mutations (`override_retain_columns`, `_apply_em_training_settings`), handling zero-comparison prior-only scoring in SQL/Python and passing column-retention flags via public `SettingsCreator` specs while keeping read-only `splink.internals` imports strictly quarantined to `splink_layer/_compat.py`.
+  - Split large backend modules (`training/*`, `splink_layer/{em,evaluation,charts,type_align}`, `cluster/incremental_*`, `api/routers/dashboard_*`, `api/routers/review_*`) and modularized `diagnostics/{mod,collect,redact,zip}.rs` and `tools/run_mutation.ps1`.
+- **Rust / Tauri 2 Desktop Reliability & Supply-Chain Packaging:**
+  - Re-armed the sidecar `/health` watchdog after circuit-breaker recovery (`manual_restart_gen`), deduplicated `engine-restarted` recovery races in `EngineContext.tsx`, unified production and `MockRuntime` IPC dispatch through generic `specta_builder<R>()`, and resolved desktop state, accessibility, and lazy-chunk recovery findings across Waves 1–3.
+  - Bundled `LICENSE` (`GPL-3.0-or-later`), `THIRD_PARTY_NOTICES.txt` (including the GPLv3 §6 Corresponding Source notice), and `docs/licenses.md` unconditionally into portable Windows x64 archives, removed hardcoded version fallbacks in `generate_sbom.py`, `schemas`, `storage`, and desktop shell components, and expanded Cosmic Ray mutation sharding across all split modules in `nightly-assurance.yml`.
+
 ## [0.3.0] - 2026-12-03
 
 ### Highlights

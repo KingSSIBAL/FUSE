@@ -1,0 +1,105 @@
+FUSE Third-Party Software Notices & Corresponding Source Information
+====================================================================
+
+1. FUSE License & Copyright
+---------------------------
+FUSE (Offline Windows x64 Desktop Entity-Resolution Workbench) — Version 0.4.0
+Copyright (C) 2026 Reijel C. Agub (@KingSSIBAL)
+SPDX-License-Identifier: GPL-3.0-or-later
+
+FUSE is free software distributed under the terms of the GNU General Public
+License, version 3 or (at your option) any later version ("GPL-3.0-or-later").
+A complete copy of the GNU General Public License v3.0 is included in the
+root `LICENSE` file of both the source repository and the portable archive.
+
+2. GPLv3 Section 6 Corresponding Source Notice
+----------------------------------------------
+In accordance with Section 6(d) of the GNU General Public License v3.0, the
+Complete Corresponding Source for FUSE v0.4.0 (including build scripts,
+pinned dependency lockfiles, resource SHA-256 manifests in `tools/pins.toml`,
+and packaging scripts in `tools/build_portable.ps1`) is publicly available at
+no charge from the canonical repository and release tag:
+
+  - Source Repository: https://github.com/KingSSIBAL/FUSE
+  - Release Tag:       https://github.com/KingSSIBAL/FUSE/releases/tag/v0.4.0 (tag `v0.4.0`)
+  - Bundled SBOM:      `sbom.cdx.json` (CycloneDX v1.6 machine-readable inventory
+                       recording exact versions, SPDX license identifiers, and
+                       SHA-256 / SHA-512 cryptographic digests for every bundled
+                       runtime package and offline asset)
+  - Supply-Chain Docs: `docs/licenses.md`
+
+For copyleft library components distributed in binary form alongside FUSE—specifically
+`python-igraph` (`igraph`, licensed under `GPL-2.0-or-later`, which is compatible
+with `GPL-3.0-or-later` via its "or any later version" clause)—upstream source
+archives corresponding to the exact version and wheel digest recorded in
+`sbom.cdx.json` and `engine/uv.lock` are available from:
+  - https://github.com/igraph/python-igraph
+  - https://github.com/igraph/igraph
+
+3. Bundled Runtime, Analytical & Native Components
+--------------------------------------------------
+- Python 3.12.8 Embeddable Runtime for Windows x64 (`python/*`)
+  License: PSF-2.0 (Python Software Foundation License Version 2)
+  Copyright: Python Software Foundation (`https://www.python.org/`).
+  Full license text is bundled at `python/LICENSE.txt` inside the portable distribution.
+
+- `python-igraph` / `igraph` C Core
+  License: GPL-2.0-or-later
+  Copyright: The igraph Development Team (`https://igraph.org/`).
+
+- Splink 5.0.0 (`splink`)
+  License: MIT
+  Copyright: Crown Copyright / UK Ministry of Justice Analytical Services
+  (`https://github.com/moj-analytical-services/splink`).
+
+- DuckDB 1.5.6 & Bundled Windows x64 Extensions (`splink_udfs`, `excel`)
+  License: MIT
+  Copyright: DuckDB Foundation / Stichting DuckDB Foundation and contributors
+  (`https://duckdb.org/`).
+
+- Apache Arrow / PyArrow (`pyarrow`)
+  License: Apache-2.0
+  Copyright: The Apache Software Foundation (`https://arrow.apache.org/`).
+  Distributed under the Apache License, Version 2.0 (`https://www.apache.org/licenses/LICENSE-2.0`).
+
+- Python Backend Runtime Libraries (pinned in `engine/uv.lock` and `sbom.cdx.json`)
+  Includes `fastapi`, `uvicorn`, `starlette`, `pydantic`, `pydantic-core`,
+  `sqlalchemy`, `sqlglot`, `tenacity`, `orjson`, `sse-starlette`, `psutil`,
+  `portalocker`, `uuid-utils`, `charset-normalizer`, `phonenumberslite`,
+  `pyyaml`, and `DoubleMetaphone`.
+  Licenses: MIT, BSD-3-Clause, Apache-2.0, MPL-2.0, Artistic-2.0.
+  Exact package versions, PURLs, hashes, and per-package SPDX identifiers are
+  listed in `sbom.cdx.json`.
+
+4. Desktop Shell, Frontend UI, Visualization & Typography Components
+--------------------------------------------------------------------
+- Rust / Tauri 2 Desktop Supervisor (`FUSE.exe`, pinned in `Cargo.lock` and `sbom.cdx.json`)
+  Includes `tauri`, `tauri-plugin-single-instance`, `tauri-plugin-dialog`,
+  `tauri-plugin-window-state`, `tauri-plugin-clipboard-manager`, `win32job`,
+  `serde`, `serde_json`, `ureq`, `flate2`, `regex`, `rand`, `thiserror`,
+  `wait-timeout`, `dirs`, `time`, `specta`, and `tauri-specta`.
+  Licenses: MIT, Apache-2.0, BSD-3-Clause, MPL-2.0, Unicode-3.0, Zlib.
+
+- Frontend Application & Charts (pinned in `pnpm-lock.yaml` and `sbom.cdx.json`)
+  Includes `react`, `react-dom`, `@mantine/*`, `@tanstack/react-query`,
+  `@tanstack/react-table`, `@tanstack/react-virtual`, `vega`, `vega-lite`,
+  `vega-embed`, `d3`, `zod`, `zustand`, `lucide-react`, `@dnd-kit/*`,
+  `react-querybuilder`, `@codemirror/lang-sql`, `@uiw/react-codemirror`,
+  `@microsoft/fetch-event-source`, `react-error-boundary`, and `dayjs`.
+  Licenses: MIT, ISC, BSD-3-Clause, Apache-2.0, 0BSD.
+
+- Vendored Clerical Labelling Tool (`resources/labelling_tool/*`)
+  Includes `slt.js` and `template.html` (`MIT`, adapted from Splink 5.0.0 to
+  remove external font network links and enforce offline 128-bit `nonce` +
+  `scores_visible` iframe messaging), plus offline `d3.js` (`ISC`) and
+  Observable `stdlib.js` (`ISC`). Original upstream notices are preserved in
+  `resources/labelling_tool/LICENSE`.
+
+- Bundled Offline Variable Fonts (`@fontsource-variable/inter`, `@fontsource-variable/jetbrains-mono`)
+  License: OFL-1.1 (SIL Open Font License 1.1, `https://openfontlicense.org/`).
+  Inter is copyright The Inter Project Authors; JetBrains Mono is copyright
+  JetBrains s.r.o.
+
+- Bundled Benchmark Datasets & Starter Seed Libraries (`resources/datasets/*`, `resources/libraries/seed/*`)
+  Benchmark datasets are derived from Splink 5 offline corpora (`MIT` / `CC0-1.0`);
+  starter seed CSVs are curated FUSE domain lists distributed under `GPL-3.0-or-later`.

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import inspect
 import json
 import re
 import tempfile
@@ -19,6 +18,7 @@ from fused_engine.api.routers.dashboard import has_blind_locked_holdout_round
 from fused_engine.cache import cache
 from fused_engine.cluster.runner import _model_version_variants
 from fused_engine.schemas import ChartCatalogItem, ChartResponse, ScorePairRequest
+from fused_engine.splink_layer._compat import drop_created_tables, drop_sdfs
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.splink_layer.slt_scoring import drop_temp_views, prepare_widened_multisource_views, score_pair_waterfall_from_settings
 from fused_engine.splink_layer.tf import materialize_tf_tables
@@ -30,7 +30,7 @@ from fused_engine.splink_layer.training import (
     generate_tf_adjustment_chart,
     generate_unlinkables_chart,
 )
-from fused_engine.sqlutil import canonical_source_name, count_table_rows, drop_rel, project_select_sql, resolve_input_tables, resolve_link_type, resolve_project_seed, resolve_unique_id_col, table_exists
+from fused_engine.sqlutil import canonical_source_name, count_table_rows, project_select_sql, resolve_input_tables, resolve_link_type, resolve_project_seed, resolve_unique_id_col, table_exists
 from fused_engine.storage.store import ProjectStore
 
 router = APIRouter(prefix="/charts", tags=["Charts"], dependencies=[Depends(verify_token)])
@@ -146,14 +146,6 @@ def _build_completeness_chart(store: ProjectStore, source_name: str | None) -> d
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=f"Completeness analysis failed: {e}") from e
 
 
-def _call_profile_column_chart(con: Any, tbl_name: str, column: str, *, seed: int, row_count: int) -> dict[str, Any]:
-    kw: dict[str, Any] = {"seed": seed}
-    params = inspect.signature(generate_splink_profile_column_chart).parameters
-    if "row_count" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        kw["row_count"] = row_count
-    return generate_splink_profile_column_chart(con, tbl_name, column, **kw)
-
-
 def _build_profile_column_chart(store: ProjectStore, source_name: str | None, column: str | None) -> dict[str, Any]:
     if not column or not column.strip():
         raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "INVALID_PROFILE_COLUMN", "Query parameter 'column' is required for profile_column chart.", "Select a source column or valid scalar SQL expression to profile.")
@@ -171,7 +163,7 @@ def _build_profile_column_chart(store: ProjectStore, source_name: str | None, co
         if total == 0:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Source table '{tbl_name}' is empty.")
         try:
-            return _call_profile_column_chart(con, tbl_name, column, seed=resolve_project_seed(cfg), row_count=total)
+            return generate_splink_profile_column_chart(con, tbl_name, column, seed=resolve_project_seed(cfg), row_count=total)
         except ValueError as e:
             raise prob(
                 status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -288,7 +280,7 @@ def _build_histogram_chart(store: ProjectStore, mv_version: str) -> dict[str, An
         raise prob(status.HTTP_409_CONFLICT, "SCORED_PAIRS_MISSING", "No scored pairs found. Run prediction/scoring before requesting match_weights_histogram.", "Run Predict & Cluster first to generate scored pairs.")
     with contextlib.closing(store.get_duckdb_cursor()) as con:
         try:
-            cnt = con.execute(f"SELECT count(*) FROM {scored_src} WHERE match_weight IS NOT NULL").fetchone()
+            cnt = con.execute(f"SELECT count(*) FROM {scored_src} WHERE match_weight IS NOT NULL").fetchone()  # noqa: S608
             if not cnt or int(cnt[0]) == 0:
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Scored pairs contain zero valid match weights.")
             is_tbl = not scored_src.lstrip().lower().startswith("read_parquet")
@@ -332,8 +324,14 @@ def _resolve_tf_column(settings_dict: dict[str, Any], column: str | None = None)
     )
 
 
-def _splink_tables(con: Any) -> set[str]:
-    return {str(r[0]) for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '\\_\\_splink\\_\\_%' ESCAPE '\\'").fetchall()}
+def _cleanup_linker_chart(con: Any, temp_views: list[str], linker: Any) -> None:
+    drop_temp_views(con, temp_views)
+    if linker is None:
+        return
+    with contextlib.suppress(Exception):
+        if isinstance(in_dict := getattr(linker, "_input_tables_dict", None), Mapping):
+            drop_sdfs(*in_dict.values(), force=True, evict_linker=linker)
+        drop_created_tables(con, linker)
 
 
 def _build_linker_chart(store: ProjectStore, settings_dict: dict[str, Any], temp_dir: Path, kind: str, *, column: str | None = None) -> dict[str, Any]:
@@ -347,8 +345,8 @@ def _build_linker_chart(store: ProjectStore, settings_dict: dict[str, Any], temp
         first_k, first_v = next(iter(input_tables.items()))
         target_tables = ({t: t for t in input_tables.values()} if use_all else {first_v: first_v}) if kind == "tf_adjustment" else (input_tables if use_all else {first_k: first_v})
         eff_uid = str(settings_dict.get("unique_id_column_name") or "").strip() or (preferred_uid_from_cfg(cfg) if use_all else resolve_unique_id_col(con, first_v, cfg=cfg, source_name=first_k)) or "unique_id"
-        existing_splink = _splink_tables(con)
         temp_views: list[str] = []
+        linker: Any = None
         try:
             aligned_tables = prepare_widened_multisource_views(con, target_tables, temp_views, cfg=cfg, uid_col=eff_uid)
             linker = create_splink_linker(con=con, input_tables=aligned_tables, settings={**settings_dict, "link_type": eff_lt, "unique_id_column_name": eff_uid}, temp_dir=temp_dir, validate_settings=False)
@@ -360,10 +358,7 @@ def _build_linker_chart(store: ProjectStore, settings_dict: dict[str, Any], temp
         except Exception as e:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=f"{kind} chart computation failed: {e}") from e
         finally:
-            drop_temp_views(con, temp_views)
-            with contextlib.suppress(Exception):
-                for tbl in _splink_tables(con) - existing_splink:
-                    drop_rel(con, tbl)
+            _cleanup_linker_chart(con, temp_views, linker)
 
 
 def _delta_source_names(cfg: Mapping[str, Any]) -> list[str]:

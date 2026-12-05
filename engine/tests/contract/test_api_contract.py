@@ -35,7 +35,7 @@ from httpx import AsyncClient
 from sqlalchemy import text
 
 from fused_engine import __version__
-from fused_engine.__main__ import build_parser, parse_port
+from fused_engine.__main__ import build_parser, parse_host, parse_port
 from fused_engine.api.deps import set_active_store
 from fused_engine.api.export_openapi import export_openapi
 from fused_engine.api.responses import CustomORJSONResponse, custom_orjson_default
@@ -173,9 +173,11 @@ async def test_bearer_auth_rfc9457_challenge_and_valid_token_contract(client: As
     monkeypatch.setenv("FUSED_TOKEN", "tok-abc")
 
     # Act
-    missing_resp = await client.get(endpoint)
+    missing_resp = await client.get(endpoint, headers={"Authorization": ""})
     invalid_resp = await client.get(endpoint, headers={"Authorization": "Bearer wrong-token"})
     valid_resp = await client.get(endpoint, headers={"Authorization": "Bearer tok-abc"})
+    monkeypatch.delenv("FUSED_TOKEN", raising=False)
+    unset_resp = await client.get(endpoint, headers={"Authorization": "Bearer tok-abc"})
 
     # Assert
     assert missing_resp.status_code == 401
@@ -186,6 +188,8 @@ async def test_bearer_auth_rfc9457_challenge_and_valid_token_contract(client: As
     assert missing_body["instance"] == endpoint
     assert isinstance(missing_body["remediation"], str)
     assert invalid_resp.status_code == 401
+    assert unset_resp.status_code == 401
+    assert unset_resp.headers.get("www-authenticate") == "Bearer"
     assert valid_resp.status_code == 200
     assert "name" in valid_resp.json()
 
@@ -265,18 +269,36 @@ async def test_cors_preflight_allows_tauri_localhost_origin(client: AsyncClient)
 
 @pytest.mark.asyncio
 async def test_cors_preflight_enforces_configured_frontend_port(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Arrange
+    # Arrange: prod mode blocks dev localhost origins, /docs, /openapi.json, and non-loopback Host headers
+    monkeypatch.delenv("FUSE_DEV_MODE", raising=False)
     monkeypatch.setenv("FUSED_FRONTEND_PORT", "5193")
-    transport = httpx.ASGITransport(app=create_app())
+    prod_transport = httpx.ASGITransport(app=create_app())
+    async with AsyncClient(transport=prod_transport, base_url="http://127.0.0.1") as prod_client:
+        prod_dev_origin = await prod_client.options("/api/v1/health", headers={"Origin": "http://127.0.0.1:5193", "Access-Control-Request-Method": "GET"})
+        prod_docs = await prod_client.get("/docs")
+        prod_openapi = await prod_client.get("/openapi.json")
+        evil_host = await prod_client.get("/api/v1/health", headers={"Host": "evil.example:8000"})
 
-    # Act
-    async with AsyncClient(transport=transport, base_url="http://test") as port_client:
+    assert prod_dev_origin.headers.get("access-control-allow-origin") is None
+    assert prod_docs.status_code == 404
+    assert prod_openapi.status_code == 404
+    assert evil_host.status_code == 400
+    assert evil_host.json()["code"] == "INVALID_HOST_HEADER"
+
+    # Act: FUSE_DEV_MODE=1 enables configured frontend port and OpenAPI docs
+    monkeypatch.setenv("FUSE_DEV_MODE", "1")
+    dev_transport = httpx.ASGITransport(app=create_app())
+    async with AsyncClient(transport=dev_transport, base_url="http://127.0.0.1") as port_client:
         allowed = await port_client.options("/api/v1/health", headers={"Origin": "http://127.0.0.1:5193", "Access-Control-Request-Method": "GET"})
         blocked = await port_client.options("/api/v1/health", headers={"Origin": "http://127.0.0.1:5999", "Access-Control-Request-Method": "GET"})
+        dev_docs = await port_client.get("/docs")
+        dev_openapi = await port_client.get("/openapi.json")
 
     # Assert
     assert allowed.headers.get("access-control-allow-origin") == "http://127.0.0.1:5193"
     assert blocked.headers.get("access-control-allow-origin") is None
+    assert dev_docs.status_code == 200
+    assert dev_openapi.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -437,18 +459,22 @@ def test_cli_parser_and_version_flag_contract() -> None:
 
     # Act
     default_args = parser.parse_args([])
-    custom_args = parser.parse_args(["--port", "9123"])
+    custom_args = parser.parse_args(["--port", "9123", "--host", "localhost"])
     version_proc = subprocess.run([sys.executable, "-m", "fused_engine", "--version"], capture_output=True, text=True, check=False)
 
     # Assert
     assert default_args.port == 0
     assert default_args.host == "127.0.0.1"
     assert custom_args.port == 9123
-    for bad_cli in (["--port", "-1"], ["--port", "70000"], ["--port", "bad"], ["--token", "s"]):
+    assert custom_args.host == "localhost"
+    assert parse_host("[::1]") == "::1"
+    for bad_cli in (["--port", "-1"], ["--port", "70000"], ["--port", "bad"], ["--token", "s"], ["--host", "0.0.0.0"], ["--host", "192.168.1.5"]):
         with pytest.raises(SystemExit):
             parser.parse_args(bad_cli)
     with pytest.raises(argparse.ArgumentTypeError, match="integer"):
         parse_port("abc")
+    with pytest.raises(argparse.ArgumentTypeError, match="loopback"):
+        parse_host("0.0.0.0")
     assert version_proc.returncode == 0
     assert __version__ in version_proc.stdout
 

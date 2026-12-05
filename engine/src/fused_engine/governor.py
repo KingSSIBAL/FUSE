@@ -58,7 +58,7 @@ class MemoryGovernor:
             if con is None:
                 b.execute("PRAGMA autoinstall_known_extensions=false; PRAGMA autoload_known_extensions=false;")
             n, t0 = max(1000, sample_pairs), perf_counter()
-            b.execute(f"SELECT AVG(jaro_winkler_similarity('a'||range,'b')) FROM range({n})")
+            b.execute(f"SELECT AVG(jaro_winkler_similarity('a'||range,'b')) FROM range({n})")  # noqa: S608
             p = round(min(5e6, max(5e3, n / (dt := max(1e-4, perf_counter() - t0)))), 1)
             r = CalibrationResult(p, 48.0, round(dt * 1e3, 2), strftime("%Y-%m-%dT%H:%M:%SZ", gmtime()))
             MemoryGovernor._cal = r if con is None else MemoryGovernor._cal

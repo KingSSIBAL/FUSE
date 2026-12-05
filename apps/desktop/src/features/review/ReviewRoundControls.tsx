@@ -4,7 +4,7 @@ import {
   AlertTriangle, ArrowLeft, ArrowRight, Check, CheckCircle2, CheckSquare, Columns, Eye, EyeOff,
   HelpCircle, Maximize2, Minimize2, RefreshCw, RotateCcw, Sparkles, X,
 } from 'lucide-react';
-import type { ReviewRoundSchema } from '@/api/client';
+import type { ReviewRoundDetailResponse } from '@/api/generated/model';
 import { isHoldoutRound, isLowFlipRate } from '@/state/useReviewStore';
 import { HoldoutSampleButton, HoldoutWorksheetControls } from './HoldoutAndBridgeControls';
 
@@ -286,7 +286,7 @@ export function RoundSummaryCard({
 export function PriorRoundsTable({
   roundsList, activeRoundId, onSelectRound, onHoldoutReady, onError,
 }: {
-  roundsList: ReviewRoundSchema[]; activeRoundId?: string | null | undefined;
+  roundsList: ReviewRoundDetailResponse[]; activeRoundId?: string | null | undefined;
   onSelectRound: (roundId: string, isHoldout: boolean) => void;
   onHoldoutReady: (roundId?: string | null) => void; onError?: ((msg: string) => void) | undefined;
 }): React.JSX.Element {
@@ -306,7 +306,7 @@ export function PriorRoundsTable({
           </Table.Thead>
           <Table.Tbody>
             {roundsList.map((r, idx) => {
-              const rWithNum = r as ReviewRoundSchema & { round_number?: number | undefined };
+              const rWithNum = r as ReviewRoundDetailResponse & { round_number?: number | undefined };
               const rNum = typeof rWithNum.round_number === 'number' ? rWithNum.round_number : roundsList.filter((x) => (x.started_at ?? '') <= (r.started_at ?? '')).length;
               const holdout = isHoldoutRound(r);
               const mIn = typeof r.model_in_version === 'string' && r.model_in_version ? r.model_in_version : '—', mOut = typeof r.model_out_version === 'string' && r.model_out_version ? r.model_out_version : '—';

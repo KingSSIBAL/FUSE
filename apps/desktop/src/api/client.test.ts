@@ -323,6 +323,97 @@ describe('ApiClient headers, queryOptions/useMutation & orvalFetch', () => {
     setActiveApiClient(null);
     await expect(orvalFetch('/api/v1/ping')).rejects.toThrow('Engine client not initialized');
   });
+
+});
+
+describe('ApiClient.requestRaw & orvalFetch response envelopes (W3-S5-05a)', () => {
+  afterEach(cleanupClientTest);
+
+  it('preserves real HTTP status, headers, 204/empty bodies, text/csv & text/html payloads, and RFC 9457 ApiErrors in requestRaw & orvalFetch (W3-S5-05a)', async () => {
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/raw-200', () =>
+        HttpResponse.json({ ok: true }, { status: 200, headers: { 'X-Request-Id': 'req-200' } }),
+      ),
+      http.post('http://127.0.0.1:8001/api/v1/raw-201', () =>
+        HttpResponse.json({ id: 'syn_1' }, { status: 201, headers: { Location: '/api/v1/libraries/synonyms/syn_1' } }),
+      ),
+      http.post('http://127.0.0.1:8001/api/v1/raw-202', () =>
+        HttpResponse.json({ job_id: 'job_202' }, { status: 202, headers: { 'X-Job-Queue': 'duckdb' } }),
+      ),
+      http.delete('http://127.0.0.1:8001/api/v1/raw-204', () =>
+        new HttpResponse(null, { status: 204, headers: { 'X-Deleted': 'true' } }),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/raw-csv', () =>
+        new HttpResponse('term,canonical\ncorp,Corporation\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/csv; charset=utf-8' },
+        }),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/raw-html', () =>
+        new HttpResponse('<!DOCTYPE html><html><body>SLT</body></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        }),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/raw-untyped-empty', () =>
+        new HttpResponse('', { status: 200, headers: { 'Content-Type': 'application/octet-stream' } }),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/raw-untyped-json', () =>
+        new HttpResponse('{"untyped":42}', { status: 200, headers: { 'Content-Type': 'application/octet-stream' } }),
+      ),
+      http.post('http://127.0.0.1:8001/api/v1/raw-409', () =>
+        typedProblemResponse({ status: 409, title: 'Conflict', detail: 'Workspace locked', remediation: 'Close other FUSE window.' }),
+      ),
+    );
+
+    const client = createApiClient(ENDPOINT);
+
+    const r200 = await orvalFetch<{ data: { ok: boolean }; status: number; headers: Headers }>('/api/v1/raw-200');
+    expect(r200.status).toBe(200);
+    expect(r200.data).toEqual({ ok: true });
+    expect(r200.headers.get('x-request-id')).toBe('req-200');
+
+    const r201 = await orvalFetch<{ data: { id: string }; status: number; headers: Headers }>('/api/v1/raw-201', { method: 'POST' });
+    expect(r201.status).toBe(201);
+    expect(r201.data).toEqual({ id: 'syn_1' });
+    expect(r201.headers.get('location')).toBe('/api/v1/libraries/synonyms/syn_1');
+
+    const r202 = await orvalFetch<{ data: { job_id: string }; status: number; headers: Headers }>('/api/v1/raw-202', { method: 'POST' });
+    expect(r202.status).toBe(202);
+    expect(r202.data).toEqual({ job_id: 'job_202' });
+    expect(r202.headers.get('x-job-queue')).toBe('duckdb');
+
+    const r204 = await orvalFetch<{ data: undefined; status: number; headers: Headers }>('/api/v1/raw-204', { method: 'DELETE' });
+    expect(r204.status).toBe(204);
+    expect(r204.data).toBeUndefined();
+    expect(r204.headers.get('x-deleted')).toBe('true');
+
+    const rCsv = await orvalFetch<{ data: string; status: number; headers: Headers }>('/api/v1/raw-csv');
+    expect(rCsv.status).toBe(200);
+    expect(rCsv.data).toBe('term,canonical\ncorp,Corporation\n');
+
+    const rHtml = await client.requestRaw<string>('/api/v1/raw-html');
+    expect(rHtml.status).toBe(200);
+    expect(rHtml.data).toBe('<!DOCTYPE html><html><body>SLT</body></html>');
+
+    const rEmpty = await client.requestRaw<undefined>('/api/v1/raw-untyped-empty');
+    expect(rEmpty.status).toBe(200);
+    expect(rEmpty.data).toBeUndefined();
+
+    const rUntypedJson = await client.requestRaw<{ untyped: number }>('/api/v1/raw-untyped-json');
+    expect(rUntypedJson.status).toBe(200);
+    expect(rUntypedJson.data).toEqual({ untyped: 42 });
+
+    let err409: unknown;
+    try {
+      await orvalFetch('/api/v1/raw-409', { method: 'POST' });
+    } catch (e) {
+      err409 = e;
+    }
+    expect(err409).toBeInstanceOf(ApiError);
+    expect((err409 as ApiError).status).toBe(409);
+    expect((err409 as ApiError).remediation).toBe('Close other FUSE window.');
+  });
 });
 
 describe('waitForJob polling, cancellation & listener cleanup', () => {
@@ -879,6 +970,7 @@ describe('EngineContext 503 reset & restart sequencing', () => {
       http.get('http://127.0.0.1:8001/api/v1/health', async () => {
         if (healthMode === 'fail') return new HttpResponse(null, { status: 503 });
         if (healthMode === 'slow-fail') {
+          healthMode = 'ok';
           await new Promise<void>((r) => {
             releaseSlowHealth = r;
           });
@@ -1110,5 +1202,154 @@ describe('useJobEventSync model metadata & chronological hydration', () => {
     res1({ rows: [{ version: 'v4', applied: true, threshold_weight: 1.1 }] });
     await p1;
     expect(useUIStore.getState().projectMetadata).toMatchObject({ activeModelVersion: 5, decisionThreshold: 5.5 });
+  });
+});
+
+describe('waitForJob SSE-connected polling suppression & fallback (PA1-A8-04)', () => {
+  afterEach(cleanupClientTest);
+
+  it('suppresses HTTP polling while SSE is connected and falls back to 1.5s polling when SSE disconnects', async () => {
+    let jobGetCount = 0;
+    let streamCtrl!: ReadableStreamDefaultController<Uint8Array>;
+    const enc = new TextEncoder();
+
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/jobs', () => HttpResponse.json(buildPagedJobsResponse([]))),
+      http.get(
+        'http://127.0.0.1:8001/api/v1/jobs/events',
+        () =>
+          new HttpResponse(
+            new ReadableStream<Uint8Array>({
+              start(c) {
+                streamCtrl = c;
+                c.enqueue(enc.encode(': connected\n\n'));
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+          ),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/jobs/:id', ({ params }) => {
+        jobGetCount += 1;
+        if (params['id'] === 'job_sse_drop' && jobGetCount >= 2) {
+          return HttpResponse.json(buildJobResponse({ id: 'job_sse_drop', status: 'completed' }));
+        }
+        return HttpResponse.json(buildJobResponse({ id: String(params['id']), status: 'running' }));
+      }),
+    );
+
+    const statuses: SSEConnectionStatus[] = [];
+    const disconnect = connectSSE({
+      baseUrl: ENDPOINT.baseUrl,
+      token: ENDPOINT.token,
+      onEvent: (ev) => useJobStore.getState().handleJobEvent(ev),
+      options: { onStatusChange: (s) => statuses.push(s) },
+    });
+    await waitFor(() => expect(statuses).toContain('connected'));
+
+    vi.useFakeTimers();
+    const client = new ApiClient(ENDPOINT);
+    const liveWait = waitForJob(client, 'job_sse_live');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(jobGetCount).toBe(0);
+
+    useJobStore.getState().handleJobEvent({
+      event_type: 'job.done',
+      job_id: 'job_sse_live',
+      kind: 'profile',
+      data: { viaSse: true },
+    });
+    expect(await liveWait).toEqual({ viaSse: true });
+    expect(jobGetCount).toBe(0);
+
+    // Start second wait while SSE is connected -> 0 polls; disconnect SSE -> immediate poll #1 + fallback poll #2 at 1500ms
+    const dropWait = waitForJob(client, 'job_sse_drop');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(jobGetCount).toBe(0);
+
+    disconnect();
+    streamCtrl.close();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(jobGetCount).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(jobGetCount).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(dropWait).resolves.toMatchObject({ id: 'job_sse_drop', status: 'completed' });
+    expect(jobGetCount).toBe(2);
+  });
+});
+
+describe('waitForJob SSE reconnect catch-up poll & job-scoped stream isolation', () => {
+  afterEach(cleanupClientTest);
+
+  it('fires one immediate catch-up poll when SSE reconnects and still polls when only a jobId stream is active', async () => {
+    let jobState = 'running';
+    const polledIds: string[] = [];
+    const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
+    const enc = new TextEncoder();
+
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/jobs', () => HttpResponse.json(buildPagedJobsResponse([]))),
+      http.get(
+        'http://127.0.0.1:8001/api/v1/jobs/events',
+        () =>
+          new HttpResponse(
+            new ReadableStream<Uint8Array>({
+              start(c) {
+                streams.push(c);
+                c.enqueue(enc.encode(': ok\n\n'));
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+          ),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/jobs/:id', ({ params }) => {
+        const id = String(params['id']);
+        polledIds.push(id);
+        if (id === 'job_other_poll') {
+          return HttpResponse.json(buildJobResponse({ id, status: 'completed' }));
+        }
+        return HttpResponse.json(buildJobResponse({ id, status: jobState }));
+      }),
+    );
+
+    const client = new ApiClient(ENDPOINT);
+
+    // 1. Job-filtered SSE stream for job_a must NOT suppress polling for job_other_poll
+    const scopedStatuses: SSEConnectionStatus[] = [];
+    const stopScoped = connectSSE({
+      baseUrl: ENDPOINT.baseUrl,
+      token: ENDPOINT.token,
+      onEvent: () => {},
+      options: { jobId: 'job_a', onStatusChange: (s) => scopedStatuses.push(s) },
+    });
+    await waitFor(() => expect(scopedStatuses).toContain('connected'));
+    await expect(waitForJob(client, 'job_other_poll', () => false, 50)).resolves.toMatchObject({
+      id: 'job_other_poll',
+      status: 'completed',
+    });
+    expect(polledIds).toContain('job_other_poll');
+    stopScoped();
+
+    // 2. Start waitForJob while disconnected -> initial poll sees running; job finishes during outage; SSE connects -> immediate catch-up poll resolves!
+    const waitCatchup = waitForJob(client, 'job_outage_done', () => false, 60_000);
+    await waitFor(() => expect(polledIds.filter((x) => x === 'job_outage_done')).toHaveLength(1));
+    jobState = 'completed';
+
+    const globalStatuses: SSEConnectionStatus[] = [];
+    const stopGlobal = connectSSE({
+      baseUrl: ENDPOINT.baseUrl,
+      token: ENDPOINT.token,
+      onEvent: () => {},
+      options: { onStatusChange: (s) => globalStatuses.push(s) },
+    });
+    await waitFor(() => expect(globalStatuses).toContain('connected'));
+
+    await expect(waitCatchup).resolves.toMatchObject({ id: 'job_outage_done', status: 'completed' });
+    expect(polledIds.filter((x) => x === 'job_outage_done')).toHaveLength(2);
+
+    stopGlobal();
+    streams.forEach((c) => c.close());
   });
 });

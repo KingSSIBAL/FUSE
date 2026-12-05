@@ -6,7 +6,7 @@ import { ApiError } from '@/api/client';
 import { queryKeys } from '@/api/queryKeys';
 import { WaterfallChartViewer } from '@/charts/WaterfallChartViewer';
 import { useEngine } from '@/context/EngineContext';
-import { formatInt, formatProb, formatWeight } from '@/lib/format';
+import { formatInt, formatProb, formatWeight, normalizeModelVer } from '@/lib/format';
 import { useReviewStore } from '@/state/useReviewStore';
 import { useUIStore } from '@/state/useUIStore';
 
@@ -155,11 +155,13 @@ export function ModelDiffAndErrorsPanel({ defaultEvalMode = 'auto' }: { defaultE
     retry: false,
   });
 
-  const activeStr = activeVer != null ? `v${String(activeVer).replace(/^v/i, '')}` : (modelList[0] ?? '');
-  const defRight = modelList.includes(activeStr) ? activeStr : (modelList[0] ?? '');
-  const defLeft = modelList.find((v) => v !== defRight) ?? defRight;
-  const leftVer = verSel.proj === selectedProject && verSel.left && modelList.includes(verSel.left) ? verSel.left : defLeft;
-  const rightVer = verSel.proj === selectedProject && verSel.right && modelList.includes(verSel.right) ? verSel.right : defRight;
+  const matchedActive = activeVer != null ? modelList.find((v) => normalizeModelVer(v) === normalizeModelVer(activeVer)) : undefined;
+  const defRight = matchedActive ?? (modelList[0] ?? '');
+  const defLeft = modelList.find((v) => normalizeModelVer(v) !== normalizeModelVer(defRight)) ?? defRight;
+  const resolveSel = (sel: string, fb: string): string =>
+    (verSel.proj === selectedProject && sel ? modelList.find((v) => v === sel || normalizeModelVer(v) === normalizeModelVer(sel)) : undefined) ?? fb;
+  const leftVer = resolveSel(verSel.left, defLeft);
+  const rightVer = resolveSel(verSel.right, defRight);
 
   const { data: cmpData, error: cmpError } = useQuery({
     queryKey: [...queryKeys.dashboard.all, 'compare-models', selectedProject, leftVer, rightVer],

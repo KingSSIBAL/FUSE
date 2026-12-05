@@ -42,7 +42,7 @@ const JobItem: React.FC<{ job: JobItemState }> = React.memo(({ job }) => {
     if (!client || (kind === 'cancel' ? job.isCancelling : job.isResuming)) return;
     const toggle = kind === 'cancel' ? setJobCancelling : setJobResuming; toggle(job.id, true);
     try { await client.post(`/api/v1/jobs/${encodeURIComponent(job.id)}/${kind}`); }
-    catch (err) { showToast.error(`Failed to ${kind} job: ${err instanceof Error ? err.message : String(err)}`); }
+    catch (err) { showToast.problem(`Failed to ${kind} job`, err); }
     finally { toggle(job.id, false); }
   };
 

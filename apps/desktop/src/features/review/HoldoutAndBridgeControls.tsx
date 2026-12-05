@@ -4,17 +4,24 @@ import { QueryClientContext } from '@tanstack/react-query';
 import { isTauri } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
 import { ArrowLeft, CheckCircle2, Download, FileUp, FlaskConical, GitMerge, PlusCircle, ShieldAlert, X } from 'lucide-react';
-import { waitForJob, type HoldoutSampleRequestSchema, type HoldoutSampleResponseSchema, type WorksheetExportRequestSchema, type WorksheetExportResponseSchema } from '@/api/client';
-import type { BridgeItemResponse, BridgeResolveRequest } from '@/api/generated/model';
+import { waitForJob } from '@/api/client';
+import type {
+  BridgeItemResponse,
+  BridgeResolveRequest,
+  HoldoutSampleDetailResponse,
+  HoldoutSampleRequest,
+  WorksheetExportRequest,
+  WorksheetExportResponse,
+} from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
 import { syncActiveModelMetadata } from '@/hooks/useJobEventSync';
+import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { showToast } from '@/lib/toast';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
 import { useReviewStore } from '@/state/useReviewStore';
 import { useUIStore } from '@/state/useUIStore';
-import { useProjectGuard } from './useReviewHooks';
 
 type RawBridgeItem = Omit<BridgeItemResponse, 'candidate_cluster_ids' | 'match_weights' | 'created_at'> & {
   candidate_cluster_ids?: string[];
@@ -51,8 +58,8 @@ export function HoldoutSampleButton({
     busyRef.current = true; setBusy(true);
     let jobId: string | null = null;
     try {
-      const body: HoldoutSampleRequestSchema = { n_per_band: nPerBand, cutpoints: [-4.0, 0.0, 4.0], ...(forceResample ? { force_resample: true } : {}) };
-      const res = await client.post<HoldoutSampleResponseSchema>('/api/v1/review/holdout-sample', body);
+      const body: HoldoutSampleRequest = { n_per_band: nPerBand, cutpoints: [-4.0, 0.0, 4.0], ...(forceResample ? { force_resample: true } : {}) };
+      const res = await client.post<HoldoutSampleDetailResponse>('/api/v1/review/holdout-sample', body);
       if (isStale()) return;
       if (res.status === 'queued' && res.job_id) {
         jobId = res.job_id;
@@ -74,7 +81,7 @@ export function HoldoutSampleButton({
         const st = (e as { status?: string } | null)?.status;
         useJobProgressStore.getState().updateProgress({ jobId, progress: 0, status: st === 'cancelled' || st === 'interrupted' ? st : 'failed' });
       }
-      showToast.error('Failed to generate holdout dataset', msg);
+      showToast.problem('Failed to generate holdout dataset', e);
       onError?.(msg);
     } finally {
       if (seq === seqRef.current && useUIStore.getState().currentProjectId === reqProject) { busyRef.current = false; if (mountedRef.current) setBusy(false); }
@@ -123,7 +130,7 @@ export function HoldoutWorksheetControls({
       showToast.info('Holdout round aborted — blind score lock lifted.');
       onAborted();
     } catch (e: unknown) {
-      if (!isStale()) showToast.error('Failed to abort holdout round', e instanceof Error ? e.message : String(e));
+      if (!isStale()) showToast.problem('Failed to abort holdout round', e);
     } finally {
       if (seq === seqRef.current && useUIStore.getState().currentProjectId === reqProject) { busyRef.current = false; if (mountedRef.current) setAborting(false); }
     }
@@ -142,12 +149,12 @@ export function HoldoutWorksheetControls({
         if (isStale() || !picked) return;
         destPath = picked;
       }
-      const req: WorksheetExportRequestSchema = { format, ...(destPath ? { destination_path: destPath } : {}) };
-      const res = await client.post<WorksheetExportResponseSchema>(`/api/v1/review/rounds/${encodeURIComponent(roundId)}/export-worksheet`, req);
+      const req: WorksheetExportRequest = { format, ...(destPath ? { destination_path: destPath } : {}) };
+      const res = await client.post<WorksheetExportResponse>(`/api/v1/review/rounds/${encodeURIComponent(roundId)}/export-worksheet`, req);
       if (isStale()) return;
       showToast.success(`Exported blind worksheet (${res.row_count.toLocaleString('en-US')} pairs) to ${res.path}.`);
     } catch (e: unknown) {
-      if (!isStale()) showToast.error('Worksheet export failed', e instanceof Error ? e.message : String(e));
+      if (!isStale()) showToast.problem('Worksheet export failed', e);
     } finally {
       if (seq === seqRef.current && useUIStore.getState().currentProjectId === reqProject) { busyRef.current = false; if (mountedRef.current) setExporting(false); }
     }
@@ -232,7 +239,7 @@ export function BridgeInspectionBanner({
       showToast.success(`Resolved bridge record ${bridgeId}.`);
       onResolved?.(bridgeId, action);
     } catch (e: unknown) {
-      if (!isStale()) showToast.error('Failed to resolve bridge record', e instanceof Error ? e.message : String(e));
+      if (!isStale()) showToast.problem('Failed to resolve bridge record', e);
     } finally {
       if (seq === seqRef.current && useUIStore.getState().currentProjectId === reqProject) { resolvingRef.current = false; if (mountedRef.current) setResolvingAction(null); }
     }

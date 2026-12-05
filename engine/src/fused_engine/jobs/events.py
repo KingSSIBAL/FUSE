@@ -49,21 +49,8 @@ class EventBus:
         self._thread_lock = threading.RLock()
         self._queue_maxsize = queue_maxsize
         self._ring_buffer: deque[EngineEvent] = deque(maxlen=replay_buffer_size)
-        self._seq_counter, self._shutting_down = 0, False
-
-    @property
-    def replay_buffer_size(self) -> int:
-        return self._ring_buffer.maxlen or 0
-
-    @property
-    def buffered_event_count(self) -> int:
-        with self._thread_lock:
-            return len(self._ring_buffer)
-
-    @property
-    def subscriber_count(self) -> int:
-        with self._thread_lock:
-            return len(self._subscribers)
+        self._seq_counter = 0
+        self._shutting_down = False
 
     def get_replay_window(self, last_event_id: int | str | None, job_id: str | None = None) -> tuple[list[EngineEvent], bool]:
         if last_event_id is None:
@@ -82,15 +69,8 @@ class EventBus:
         events = [ev for ev in snap if ev.seq > min_seq and (job_id is None or ev.data.get("job_id") in (None, job_id))]
         return events, gap_detected
 
-    def has_replay_gap(self, last_event_id: int | str | None) -> bool:
-        return self.get_replay_window(last_event_id)[1]
-
     def get_replay_events(self, last_event_id: int | str | None, job_id: str | None = None) -> list[EngineEvent]:
         return self.get_replay_window(last_event_id, job_id=job_id)[0]
-
-    def register_subscriber_queue(self, queue: asyncio.Queue[EngineEvent | None], loop: asyncio.AbstractEventLoop, job_id: str | None = None) -> None:
-        with self._thread_lock:
-            self._subscribers.add(_Subscriber(queue=queue, loop=loop, job_id=job_id))
 
     async def subscribe_events(self, job_id: str | None = None, last_event_id: int | str | None = None) -> AsyncGenerator[EngineEvent, None]:
         sub = _Subscriber(asyncio.Queue(maxsize=self._queue_maxsize), asyncio.get_running_loop(), job_id)
@@ -107,6 +87,7 @@ class EventBus:
                 if (item := await sub.queue.get()) is None:
                     break
                 if item.seq > max_seq:
+                    max_seq = item.seq
                     yield item
         except GeneratorExit:
             pass
@@ -121,11 +102,10 @@ class EventBus:
             self._seq_counter += 1
             ev = EngineEvent(event_type=event_type, data=data, seq=self._seq_counter)
             self._ring_buffer.append(ev)
-            subs = list(self._subscribers)
-        for s in subs:
-            if (s.job_id in (None, ej) or ej is None) and s.loop.is_running() and not s.loop.is_closed():
-                with suppress(Exception):
-                    s.loop.call_soon_threadsafe(self._safe_put_nowait, s.queue, ev)
+            for s in list(self._subscribers):
+                if (s.job_id in (None, ej) or ej is None) and s.loop.is_running() and not s.loop.is_closed():
+                    with suppress(Exception):
+                        s.loop.call_soon_threadsafe(self.put_subscriber_event, s.queue, ev)
         return ev
 
     def publish_job_event(self, event_type: str, job_id: str | None = None, kind: str | None = None, progress: float | None = 0.0, message: str = "", *, step: str | None = None, error: str | None = None, **extra: Any) -> EngineEvent:
@@ -135,11 +115,11 @@ class EventBus:
 
     def shutdown(self) -> None:
         with self._thread_lock:
-            self._shutting_down, subs = True, list(self._subscribers)
-        for s in subs:
-            if s.loop.is_running() and not s.loop.is_closed():
-                with suppress(Exception):
-                    s.loop.call_soon_threadsafe(self._safe_put_nowait, s.queue, None)
+            self._shutting_down = True
+            for s in list(self._subscribers):
+                if s.loop.is_running() and not s.loop.is_closed():
+                    with suppress(Exception):
+                        s.loop.call_soon_threadsafe(self.put_subscriber_event, s.queue, None)
 
     def reset(self) -> None:
         with self._thread_lock:
@@ -150,7 +130,8 @@ class EventBus:
         try:
             queue.put_nowait(event)
         except asyncio.QueueFull:
-            evicted, dq = False, getattr(queue, "_queue", None)
+            evicted = False
+            dq = getattr(queue, "_queue", None)
             if isinstance(dq, deque) and (prog := next((i for i in dq if i and i.event_type == "job.progress"), None)) is not None:
                 dq.remove(prog)
                 evicted = True
@@ -164,8 +145,6 @@ class EventBus:
             if evicted:
                 with suppress(asyncio.QueueFull):
                     queue.put_nowait(event)
-
-    _safe_put_nowait = put_subscriber_event
 
 
 event_bus = EventBus()

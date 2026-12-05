@@ -23,6 +23,7 @@ import { exportSupportBundle } from '@/lib/diagnosticsBundle';
 import { GLOSSARY_ENTRIES, normalizeGlossaryKey } from '@/lib/glossaryData';
 import { showToast } from '@/lib/toast';
 import { useUIStore, type DocsModalPayload, type PipelineStage } from '@/state/useUIStore';
+import { OVERLAY_SHADOW } from '@/theme';
 import {
   QUICKSTART_STEPS,
   SQL_VIEW_CATALOG,
@@ -38,7 +39,6 @@ export interface DocumentationDrawerProps {
   onClose?: (() => void) | undefined;
 }
 
-const OVERLAY_SHADOW = '0 4px 16px rgb(15 23 42 / 0.08)';
 const VALID_TABS: readonly DocsTab[] = ['quickstart', 'stages', 'glossary', 'sql'];
 const VALID_STAGES: readonly PipelineStage[] = ['projects', 'ingest', 'matching', 'review', 'outputs'];
 

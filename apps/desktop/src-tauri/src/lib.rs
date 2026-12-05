@@ -14,14 +14,14 @@ use std::fmt::Display;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub use supervisor::{
     cancel_and_drain_jobs, export_diagnostics_bundle, fetch_active_jobs, get_engine_endpoint,
-    resolve_python_path, restart_engine, ActiveJobSummary, AppState, EngineEndpoint, Supervisor,
-    SupervisorError, GRACEFUL_SHUTDOWN_WAIT,
+    resolve_python_path, restart_engine, try_fetch_active_jobs, ActiveJobSummary, AppState,
+    EngineEndpoint, Supervisor, SupervisorError, GRACEFUL_SHUTDOWN_WAIT,
 };
 use tauri::{Emitter, Manager};
 
@@ -110,20 +110,10 @@ pub fn install_panic_hook() {
     }));
 }
 
-/// Register all desktop shell IPC commands on any `tauri::Builder<R>`.
-#[must_use]
-pub fn register_ipc_handlers<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
-    builder.invoke_handler(tauri::generate_handler![
-        get_engine_endpoint,
-        restart_engine,
-        export_diagnostics_bundle,
-    ])
-}
-
 /// Construct the typed `tauri-specta` IPC builder registering all desktop shell commands.
 #[must_use]
-pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
-    tauri_specta::Builder::<tauri::Wry>::new().commands(tauri_specta::collect_commands![
+pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
+    tauri_specta::Builder::<R>::new().commands(tauri_specta::collect_commands![
         get_engine_endpoint,
         restart_engine::<tauri::Wry>,
         export_diagnostics_bundle,
@@ -136,7 +126,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
 ///
 /// Returns an error string if TypeScript generation or writing to `output` fails.
 pub fn export_ts_bindings(output: &Path) -> Result<(), String> {
-    specta_builder()
+    specta_builder::<tauri::Wry>()
         .export(specta_typescript::Typescript::default(), output)
         .map_err(|e| e.to_string())
 }
@@ -150,10 +140,11 @@ impl Drop for WatchdogStopGuard {
     }
 }
 
-/// Termination reason returned by [`run_health_watchdog`].
+/// Termination reason returned by [`run_health_watchdog_with_liveness`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchdogExitReason {
     Stopped,
+    LockPoisoned,
     CircuitBreakerTripped { attempts: usize },
 }
 
@@ -177,6 +168,37 @@ pub enum CloseGuardOutcome {
 pub struct CloseGuardState {
     closing_approved: AtomicBool,
     close_in_progress: AtomicBool,
+}
+
+struct CloseInProgressGuard {
+    state: Arc<CloseGuardState>,
+    armed: bool,
+}
+
+impl Drop for CloseInProgressGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.close_in_progress.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn run_close_guard_task(
+    mut progress_guard: CloseInProgressGuard,
+    endpoint: Option<&EngineEndpoint>,
+    confirm_cancel: impl FnOnce(&[ActiveJobSummary]) -> bool,
+    on_allow_close: impl FnOnce(),
+) {
+    if evaluate_close_guard(endpoint, confirm_cancel, CLOSE_JOB_DRAIN_TIMEOUT)
+        == CloseGuardOutcome::AllowClose
+    {
+        progress_guard
+            .state
+            .closing_approved
+            .store(true, Ordering::Release);
+        progress_guard.armed = false;
+        on_allow_close();
+    }
 }
 
 /// Inspect active sidecar jobs on window close, prompting before cancelling and draining them.
@@ -218,6 +240,10 @@ pub fn handle_close_requested<R: tauri::Runtime>(
     {
         return;
     }
+    let progress_guard = CloseInProgressGuard {
+        state: Arc::clone(guard),
+        armed: true,
+    };
     let endpoint = window
         .app_handle()
         .state::<AppState>()
@@ -226,19 +252,12 @@ pub fn handle_close_requested<R: tauri::Runtime>(
         .ok()
         .and_then(|g| g.clone());
     let win = window.clone();
-    let guard_bg = Arc::clone(guard);
     std::thread::spawn(move || {
-        match evaluate_close_guard(endpoint.as_ref(), confirm_cancel, CLOSE_JOB_DRAIN_TIMEOUT) {
-            CloseGuardOutcome::AllowClose => {
-                guard_bg.closing_approved.store(true, Ordering::Release);
-                if win.close().is_err() {
-                    let _ = win.destroy();
-                }
+        run_close_guard_task(progress_guard, endpoint.as_ref(), confirm_cancel, || {
+            if win.close().is_err() {
+                let _ = win.destroy();
             }
-            CloseGuardOutcome::KeepOpen => {
-                guard_bg.close_in_progress.store(false, Ordering::Release);
-            }
-        }
+        });
     });
 }
 
@@ -280,7 +299,8 @@ pub fn run_health_watchdog_with_liveness<S>(
 
         let restarted = {
             let Ok(mut sup_guard) = supervisor_lock.lock() else {
-                continue;
+                eprintln!("[watchdog] supervisor mutex poisoned; stopping health watchdog");
+                return WatchdogExitReason::LockPoisoned;
             };
             if matches!(stop_rx.try_recv(), Ok(()) | Err(TryRecvError::Disconnected)) {
                 return WatchdogExitReason::Stopped;
@@ -324,10 +344,8 @@ pub fn run_health_watchdog_with_liveness<S>(
     WatchdogExitReason::Stopped
 }
 
-/// Poll engine health on `poll_interval`, restarting under `supervisor_lock` after 3 consecutive
-/// misses with bounded exponential backoff (`poll_interval * 2^attempt`, capped at `16x`) and
-/// tripping the circuit breaker after 5 consecutive restarts without a healthy probe.
-pub fn run_health_watchdog<S>(
+#[cfg(test)]
+fn run_health_watchdog<S>(
     stop_rx: &Receiver<()>,
     poll_interval: Duration,
     supervisor_lock: &Mutex<S>,
@@ -345,15 +363,61 @@ pub fn run_health_watchdog<S>(
     )
 }
 
+fn try_trip_circuit_breaker<S>(
+    supervisor_lock: &Mutex<S>,
+    manual_restart_gen: &AtomicU64,
+    shutting_down: &AtomicBool,
+    armed_gen: u64,
+    emit_tripped: impl FnOnce(),
+) -> Result<bool, WatchdogExitReason> {
+    let Ok(_sup_guard) = supervisor_lock.lock() else {
+        return Err(WatchdogExitReason::LockPoisoned);
+    };
+    if shutting_down.load(Ordering::Acquire) {
+        return Err(WatchdogExitReason::Stopped);
+    }
+    if manual_restart_gen.load(Ordering::Acquire) != armed_gen {
+        return Ok(false);
+    }
+    emit_tripped();
+    Ok(true)
+}
+
+fn park_watchdog_until_rearmed(
+    stop_rx: &Receiver<()>,
+    manual_restart_gen: &AtomicU64,
+    shutting_down: &AtomicBool,
+    armed_gen: u64,
+    tripped_poll: Duration,
+) -> bool {
+    while manual_restart_gen.load(Ordering::Acquire) == armed_gen {
+        if shutting_down.load(Ordering::Acquire)
+            || !matches!(
+                stop_rx.recv_timeout(tripped_poll),
+                Err(RecvTimeoutError::Timeout)
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Spawn the background sidecar health-check and auto-restart watchdog thread.
+/// When the circuit breaker trips, the thread parks until either shutdown or a manual
+/// `restart_engine` / `AppState::restart_sidecar` call advances `manual_restart_gen`.
 pub fn spawn_health_watchdog<R: tauri::Runtime>(
     app_handle: tauri::AppHandle<R>,
     state: &AppState,
     stop_rx: Receiver<()>,
     poll_interval: Duration,
 ) {
-    let (endpoint_lock, supervisor_lock) =
-        (Arc::clone(&state.endpoint), Arc::clone(&state.supervisor));
+    let (endpoint_lock, supervisor_lock, shutting_down, manual_restart_gen) = (
+        Arc::clone(&state.endpoint),
+        Arc::clone(&state.supervisor),
+        Arc::clone(&state.shutting_down),
+        Arc::clone(&state.manual_restart_gen),
+    );
     std::thread::spawn(move || {
         let is_healthy = || {
             endpoint_lock
@@ -365,33 +429,88 @@ pub fn spawn_health_watchdog<R: tauri::Runtime>(
         let live_hang_timeout = poll_interval
             .saturating_mul(WATCHDOG_LIVE_HANG_POLLS)
             .min(WATCHDOG_LIVE_HANG_TIMEOUT);
-        let reason = run_health_watchdog_with_liveness(
-            &stop_rx,
-            poll_interval,
-            live_hang_timeout,
-            &supervisor_lock,
-            is_healthy,
-            |sup_guard| sup_guard.as_mut().is_some_and(Supervisor::is_child_alive),
-            |sup_guard| match AppState::restart_with_guard(sup_guard, &endpoint_lock) {
-                Ok(ep) => {
-                    let _ = app_handle.emit("engine-restarted", &ep);
-                }
-                Err(err) => {
+        let tripped_poll = poll_interval
+            .min(Duration::from_millis(250))
+            .max(Duration::from_millis(5));
+
+        loop {
+            let mut armed_gen = manual_restart_gen.load(Ordering::Acquire);
+            let reason = run_health_watchdog_with_liveness(
+                &stop_rx,
+                poll_interval,
+                live_hang_timeout,
+                &supervisor_lock,
+                is_healthy,
+                |sup_guard| {
+                    armed_gen = manual_restart_gen.load(Ordering::Acquire);
+                    sup_guard.as_mut().is_some_and(Supervisor::is_child_alive)
+                },
+                |sup_guard| match AppState::restart_with_guard(
+                    sup_guard,
+                    &endpoint_lock,
+                    &shutting_down,
+                ) {
+                    Ok(ep) => {
+                        let _ = app_handle.emit("engine-restarted", &ep);
+                    }
+                    Err(SupervisorError::ShuttingDown) => {}
+                    Err(err) => {
+                        record_startup_error(
+                            &resolve_logs_dir(),
+                            "Engine health watchdog restart failed",
+                            &err,
+                        );
+                    }
+                },
+            );
+            match reason {
+                WatchdogExitReason::Stopped => break,
+                WatchdogExitReason::LockPoisoned => {
                     record_startup_error(
                         &resolve_logs_dir(),
-                        "Engine health watchdog restart failed",
-                        &err,
+                        "Engine health watchdog halted",
+                        &SupervisorError::LockPoisoned,
                     );
+                    break;
                 }
-            },
-        );
-        if let WatchdogExitReason::CircuitBreakerTripped { attempts } = reason {
-            record_startup_error(
-                &resolve_logs_dir(),
-                "Engine health watchdog circuit breaker tripped",
-                &format!("Halted auto-restart after {attempts} consecutive restarts"),
-            );
-            let _ = app_handle.emit("engine-watchdog-tripped", attempts);
+                WatchdogExitReason::CircuitBreakerTripped { attempts } => {
+                    match try_trip_circuit_breaker(
+                        &supervisor_lock,
+                        &manual_restart_gen,
+                        &shutting_down,
+                        armed_gen,
+                        || {
+                            let _ = app_handle.emit("engine-watchdog-tripped", attempts);
+                        },
+                    ) {
+                        Ok(false) => continue,
+                        Err(WatchdogExitReason::Stopped) => break,
+                        Err(_) => {
+                            record_startup_error(
+                                &resolve_logs_dir(),
+                                "Engine health watchdog halted",
+                                &SupervisorError::LockPoisoned,
+                            );
+                            break;
+                        }
+                        Ok(true) => {}
+                    }
+                    record_startup_error(
+                        &resolve_logs_dir(),
+                        "Engine health watchdog circuit breaker tripped",
+                        &format!("Halted auto-restart after {attempts} consecutive restarts"),
+                    );
+                    if !park_watchdog_until_rearmed(
+                        &stop_rx,
+                        &manual_restart_gen,
+                        &shutting_down,
+                        armed_gen,
+                        tripped_poll,
+                    ) {
+                        break;
+                    }
+                }
+            }
         }
     });
 }
@@ -425,16 +544,26 @@ pub fn initialize_shell_runtime<R: tauri::Runtime>(
     Ok(())
 }
 
-/// Stop the health watchdog and drop the active `Supervisor` on application exit.
+/// Set the shutdown barrier, stop the health watchdog, and drop the active `Supervisor` on exit.
 pub fn shutdown_shell_runtime(watchdog_tx: &SyncSender<()>, state: &AppState) {
+    state.shutting_down.store(true, Ordering::SeqCst);
     let _ = watchdog_tx.try_send(());
     if let Ok(mut guard) = state.supervisor.lock() {
+        if let Ok(mut ep) = state.endpoint.write() {
+            *ep = None;
+        }
         let _ = guard.take();
     }
 }
 
+fn is_local_absolute_webview2_dir(path: &Path) -> bool {
+    let raw = path.as_os_str().to_string_lossy();
+    (path.is_absolute() || diagnostics::is_local_verbatim_disk_str(&raw))
+        && !diagnostics::is_unc_path(path)
+}
+
 /// Locate an optional drop-in `WebView2/` runtime strictly inside the executable's own directory,
-/// falling back to the explicit `FUSE_WEBVIEW2_DIR` environment variable.
+/// falling back to a local non-UNC absolute `FUSE_WEBVIEW2_DIR` environment variable.
 #[must_use]
 pub fn find_drop_in_webview2_dir(exe_path: Option<&Path>) -> Option<PathBuf> {
     exe_path
@@ -446,7 +575,9 @@ pub fn find_drop_in_webview2_dir(exe_path: Option<&Path>) -> Option<PathBuf> {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .map(PathBuf::from)
-                .filter(|p| p.join("msedgewebview2.exe").is_file())
+                .filter(|p| {
+                    is_local_absolute_webview2_dir(p) && p.join("msedgewebview2.exe").is_file()
+                })
         })
 }
 
@@ -482,7 +613,6 @@ pub fn configure_webview2_env() {
     }
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     install_panic_hook();
 
@@ -557,7 +687,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(specta_builder().invoke_handler())
+        .invoke_handler(specta_builder::<tauri::Wry>().invoke_handler())
         .build(tauri::generate_context!());
 
     match app {
@@ -638,5 +768,130 @@ mod tests {
         assert_eq!(times.len(), 5);
         assert!(times[4].duration_since(times[0]) >= Duration::from_millis(100));
         assert!(times[3].duration_since(times[2]) > times[1].duration_since(times[0]));
+    }
+
+    #[test]
+    fn run_health_watchdog_breaks_cleanly_when_supervisor_lock_is_poisoned() {
+        let (_stop_tx, stop_rx) = sync_channel::<()>(1);
+        let poisoned = Arc::new(Mutex::new(()));
+        let p_clone = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = p_clone.lock();
+            panic!("poison supervisor mutex");
+        })
+        .join();
+        assert!(poisoned.is_poisoned());
+
+        let mut polls = 0usize;
+        let exit = run_health_watchdog(
+            &stop_rx,
+            Duration::ZERO,
+            &poisoned,
+            || {
+                polls += 1;
+                false
+            },
+            |()| unreachable!("must not restart on poisoned mutex"),
+        );
+        assert_eq!(exit, WatchdogExitReason::LockPoisoned);
+        assert_eq!(polls, 3);
+    }
+
+    #[test]
+    fn try_trip_circuit_breaker_guards_against_concurrent_manual_restart_and_shutdown() {
+        let lock = Arc::new(Mutex::new(()));
+        let restart_gen = Arc::new(AtomicU64::new(1));
+        let shutting_down = AtomicBool::new(false);
+
+        // 1. Concurrent manual restart holds `supervisor_lock`, advances `manual_restart_gen` + emits
+        //    `"engine-restarted"`, then releases lock -> `try_trip_circuit_breaker` suppresses `"tripped"`.
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let held_guard = lock.lock().expect("unpoisoned");
+        let lock_bg = Arc::clone(&lock);
+        let gen_bg = Arc::clone(&restart_gen);
+        let ev_bg = Arc::clone(&events);
+        let trip_thread = std::thread::spawn(move || {
+            let shut = AtomicBool::new(false);
+            try_trip_circuit_breaker(&lock_bg, &gen_bg, &shut, 1, || {
+                ev_bg.lock().expect("unpoisoned").push("tripped");
+            })
+        });
+        restart_gen.fetch_add(1, Ordering::Release);
+        events.lock().expect("unpoisoned").push("restarted");
+        drop(held_guard);
+        let res_suppressed = trip_thread.join().expect("trip_thread ok");
+        assert_eq!(res_suppressed, Ok(false));
+        assert_eq!(*events.lock().expect("unpoisoned"), vec!["restarted"]);
+
+        // 2. When `manual_restart_gen == armed_gen`, `emit_tripped` runs while holding `supervisor_lock`.
+        let mut emitted = false;
+        let res_tripped = try_trip_circuit_breaker(&lock, &restart_gen, &shutting_down, 2, || {
+            assert!(
+                lock.try_lock().is_err(),
+                "emit_tripped must execute while holding supervisor_lock"
+            );
+            emitted = true;
+        });
+        assert_eq!(res_tripped, Ok(true));
+        assert!(emitted);
+
+        // 3. Shutdown suppresses stale trip emission.
+        shutting_down.store(true, Ordering::Release);
+        let res_shut = try_trip_circuit_breaker(&lock, &restart_gen, &shutting_down, 2, || {
+            unreachable!("must not emit engine-watchdog-tripped during shutdown");
+        });
+        assert_eq!(res_shut, Err(WatchdogExitReason::Stopped));
+    }
+
+    #[test]
+    fn close_in_progress_guard_resets_flag_on_unwind_unless_disarmed() {
+        let state = Arc::new(CloseGuardState::default());
+        state.close_in_progress.store(true, Ordering::Release);
+        let g_panic = CloseInProgressGuard {
+            state: Arc::clone(&state),
+            armed: true,
+        };
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            run_close_guard_task(g_panic, None, |_| true, || panic!("dialog panic"));
+        }));
+        assert!(unwind.is_err());
+        assert!(state.close_in_progress.load(Ordering::Acquire));
+        assert!(state.closing_approved.load(Ordering::Acquire));
+
+        let state2 = Arc::new(CloseGuardState::default());
+        state2.close_in_progress.store(true, Ordering::Release);
+        let g_confirm_panic = CloseInProgressGuard {
+            state: Arc::clone(&state2),
+            armed: true,
+        };
+        let unwind2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _hold = g_confirm_panic;
+            panic!("confirm_cancel panicked before disarm");
+        }));
+        assert!(unwind2.is_err());
+        assert!(!state2.close_in_progress.load(Ordering::Acquire));
+        assert!(!state2.closing_approved.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn webview2_env_path_predicate_rejects_relative_and_unc_paths() {
+        assert!(is_local_absolute_webview2_dir(Path::new(
+            r"\\?\C:\FUSE\WebView2"
+        )));
+        assert!(is_local_absolute_webview2_dir(&std::env::temp_dir()));
+        for rejected in [
+            "WebView2",
+            "./WebView2",
+            r".\WebView2",
+            r"\\server\share\WebView2",
+            "//server/share/WebView2",
+            r"\\?\UNC\server\share\WebView2",
+            r"\\.\GLOBALROOT\WebView2",
+        ] {
+            assert!(
+                !is_local_absolute_webview2_dir(Path::new(rejected)),
+                "expected false for {rejected}"
+            );
+        }
     }
 }

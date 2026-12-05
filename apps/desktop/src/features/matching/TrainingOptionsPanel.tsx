@@ -1,3 +1,4 @@
+/* eslint-disable react-refresh/only-export-components */
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronUp, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { Alert, Badge, Button, Card, Collapse, Group, NumberInput, SegmentedControl, Select, SimpleGrid, Stack, Switch, Text, TextInput, Textarea } from '@mantine/core';
@@ -24,7 +25,7 @@ export interface TrainingOptions {
   deterministicMatchingRules: string;
 }
 
-const DEFAULT_OPTIONS: TrainingOptions = {
+export const DEFAULT_TRAINING_OPTIONS: TrainingOptions = {
   kind: 'em',
   maxIterations: 25,
   recordSampleProportion: null,
@@ -221,7 +222,7 @@ export function TrainingOptionsPanel({
                 variant="subtle"
                 disabled={disabled}
                 leftSection={<RotateCcw size={12} aria-hidden="true" />}
-                onClick={() => onChange({ ...DEFAULT_OPTIONS })}
+                onClick={() => onChange({ ...DEFAULT_TRAINING_OPTIONS })}
               >
                 Reset Defaults
               </Button>

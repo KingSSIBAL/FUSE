@@ -48,7 +48,7 @@ describe('useJobProgressStore resetProgress & monotonic lastUpdated', () => {
   });
 });
 
-describe('useJobProgressStore coalescing bypass & pending-timer cancellation', () => {
+describe('useJobProgressStore coalescing bypass, field merging & pending-timer cancellation', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(T0);
@@ -88,6 +88,57 @@ describe('useJobProgressStore coalescing bypass & pending-timer cancellation', (
 
     vi.advanceTimersByTime(500);
     expect(progress().percentage).toBe(60);
+  });
+
+  it('merges defined optional fields and monotonic progress across bursty updates within the 250 ms window', () => {
+    progress().updateProgress({ jobId: 'j_burst', progress: 0.1, status: 'running', step: 'init', message: 'Starting' });
+    vi.advanceTimersByTime(40);
+    progress().updateProgress({
+      jobId: 'j_burst',
+      progress: 0.55,
+      status: 'running',
+      step: 'block_slice',
+      message: 'Blocking slice 2',
+      eta_s: 14,
+      unitsDone: 2,
+      unitsTotal: 4,
+    });
+    vi.advanceTimersByTime(40);
+    progress().updateProgress({
+      jobId: 'j_burst',
+      progress: 0.3,
+      status: 'running',
+      step: undefined,
+      message: undefined,
+      eta_s: undefined,
+      unitsDone: undefined,
+      unitsTotal: undefined,
+    });
+
+    vi.advanceTimersByTime(200);
+    expect(progress()).toMatchObject({
+      activeJobId: 'j_burst',
+      progress: 0.55,
+      percentage: 55,
+      step: 'block_slice',
+      message: 'Blocking slice 2',
+      eta_s: 14,
+      unitsDone: 2,
+      unitsTotal: 4,
+      status: 'running',
+    });
+
+    vi.advanceTimersByTime(30);
+    progress().updateProgress({ jobId: 'j_burst', progress: 0.6, status: 'running', step: 'score_chunk' });
+    vi.advanceTimersByTime(10);
+    progress().updateProgress({ jobId: 'j_burst', progress: 0, status: 'failed', message: 'Disk full', step: undefined });
+    expect(progress()).toMatchObject({
+      activeJobId: null,
+      progress: 0,
+      status: 'failed',
+      step: 'score_chunk',
+      message: 'Disk full',
+    });
   });
 });
 

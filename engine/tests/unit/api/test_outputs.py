@@ -1148,3 +1148,152 @@ async def test_outputs_bridge_merge_version_filter_continue_and_dup_only_rewrite
         assert b6_final.candidate_cluster_ids_json == ["c3"]
         assert b7_final is not None
         assert b7_final.candidate_cluster_ids_json == ["c3", "c4"]
+
+
+def test_delta_source_stage_mid_commit_rollback_restores_parquet_view_and_nonactive_mv_edges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PA3-A6-01, PA3-A6-02, and P11-A6-01 in api/routers/outputs.py."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.api.routers import outputs as out_mod
+    from fused_engine.jobs.manager import JobContext
+    from fused_engine.storage.store import ProjectStore as RuntimeProjectStore
+
+    with RuntimeProjectStore(tmp_path / "proj_delta_rb") as st:
+        st.initialize_layout("DeltaRollback")
+        con = st.get_duckdb_connection()
+        src_pq = st.sources_dir / "main.parquet"
+        pq.write_table(pa.table({"unique_id": ["1", "2"], "name": ["Ada", "Grace"]}), src_pq)
+        con.execute(f"CREATE OR REPLACE VIEW src_main AS SELECT * FROM read_parquet('{src_pq.as_posix()}')")
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "main", "unique_id_col": "unique_id"}]})
+
+        delta_pq = tmp_path / "delta_batch.parquet"
+        pq.write_table(pa.table({"unique_id": ["3"], "name": ["Alan"]}), delta_pq)
+
+        stage = out_mod._DeltaSourceStage(st, "main", "unique_id", str(delta_pq), [("unique_id", "VARCHAR"), ("name", "VARCHAR")])
+        stage.snapshot(con)
+        stage.append_chunk(con, [{"unique_id": "3", "name": "Alan"}])
+
+        def _boom_write_pq(*_a: Any, **_kw: Any) -> int:
+            raise OSError("mid-commit write_parquet_atomic failure")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(RuntimeProjectStore, "write_parquet_atomic", _boom_write_pq)
+            with pytest.raises(OSError, match="mid-commit"):
+                stage.commit(con)
+
+        # bak_ref == bak_tbl at mid-commit failure; rollback(con) MUST restore the Parquet-backed VIEW rather than renaming bak_tbl over src_main
+        assert stage.bak_ref == stage.bak_tbl
+        stage.rollback(con)
+
+        views = {r[0] for r in con.execute("SELECT view_name FROM duckdb_views()").fetchall()}
+        base_tables = {r[0] for r in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()}
+        assert "src_main" in views
+        assert "src_main" not in base_tables
+        assert stage.bak_tbl not in base_tables
+        assert con.execute("SELECT unique_id FROM src_main ORDER BY unique_id").fetchall() == [("1",), ("2",)]
+
+        # PA3-A6-02: get_cluster_detail computes window stats + edges in single pass
+        con.execute(
+            "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO clusters VALUES ('c1', '1'), ('c1', '2'); "
+            "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO scored_pairs VALUES ('1', '2', 4.25, 0.95);"
+        )
+        detail = out_mod.get_cluster_detail("c1", store=st)
+        assert (detail.total_edges, detail.min_weight, detail.max_weight, detail.mean_weight) == (1, 4.25, 4.25, 4.25)
+
+        # P11-A6-01: _run_incremental_batches resolves scored_<ver> for non-active model_version
+        con.execute("CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v0001 VALUES ('c1', '1')")
+        con.execute("CREATE TABLE scored_v0001 (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_v0001 VALUES ('1', '2', 3.5)")
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    ModelVersion(version="v0001", kind="em", blocking_hash="bh1", applied=False, threshold_weight=0.0, settings_json={}),
+                    ModelVersion(version="v0002", kind="em", blocking_hash="bh1", applied=True, threshold_weight=0.0, settings_json={}),
+                    Job(id="j_inc_v1", kind="incremental_match", status="running"),
+                ]
+            )
+            s.commit()
+
+        seen_edges_tbls: list[str] = []
+
+        def _spy_match(*_a: Any, **kw: Any) -> dict[str, Any]:
+            seen_edges_tbls.append(str(kw.get("existing_edges_table")))
+            return {"assigned": [], "bridges_queued": []}
+
+        def _spy_persist(*_a: Any, **kw: Any) -> None:
+            seen_edges_tbls.append(str(kw.get("existing_edges_table")))
+
+        from fused_engine.schemas import IncrementalMatchRequest
+
+        with patch("fused_engine.api.routers.outputs.match_incremental_subgraph", side_effect=_spy_match), patch("fused_engine.api.routers.outputs.persist_incremental_results", side_effect=_spy_persist):
+            ctx_inc = JobContext("j_inc_v1", "incremental_match", {"model_version": "v0001"}, st, threading.Event())
+            out_mod._execute_incremental_job(ctx_inc, st, IncrementalMatchRequest(source_name="main", file_path=str(delta_pq), model_version="v0001"))
+        assert seen_edges_tbls == ["scored_v0001", "scored_v0001"]
+
+
+def test_cluster_detail_succeeds_when_scored_pairs_lacks_match_weight(tmp_path: Path) -> None:
+    """Verify get_cluster_detail omits match_weight WHERE/ORDER filter when pair source has no match_weight column."""
+    from fused_engine.api.routers import outputs as out_mod
+    from fused_engine.storage.store import ProjectStore as RuntimeProjectStore
+
+    with RuntimeProjectStore(tmp_path / "proj_no_mw") as st:
+        st.initialize_layout("NoMatchWeight")
+        con = st.get_duckdb_connection()
+        con.execute("CREATE TABLE src_a (unique_id VARCHAR, name VARCHAR); INSERT INTO src_a VALUES ('1', 'Ada'), ('2', 'Grace')")
+        con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', '1'), ('c1', '2')")
+        con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR); INSERT INTO scored_pairs VALUES ('1', '2')")
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "a", "unique_id_col": "unique_id"}]})
+        detail = out_mod.get_cluster_detail("c1", store=st)
+        assert detail.total_edges == 1
+        assert len(detail.edges) == 1
+        assert (detail.min_weight, detail.max_weight, detail.mean_weight) == (None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_h01_submit_export_and_worksheet_destination_validation(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify H-01 synchronous destination confinement in POST /outputs/export and POST /review/rounds/{id}/export-worksheet."""
+    from fastapi import HTTPException
+
+    from fused_engine.api.routers.outputs import submit_export
+    from fused_engine.schemas import ExportRequest
+    from fused_engine.storage.models import LabelSet, ReviewRound
+
+    set_active_store(temp_project_store)
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id VARCHAR, name VARCHAR); INSERT INTO src_a VALUES ('1', 'Ada'), ('2', 'Grace')")
+    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "a", "unique_id_col": "unique_id"}]})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True))
+        s.add(LabelSet(id="ls_ws", name="ws", kind="holdout"))
+        s.flush()
+        s.add(ReviewRound(id="rr_ws", label_set_id="ls_ws", model_in_version="v0001", status="in_progress", record_ids_json=["1:2"]))
+        s.commit()
+
+    # Reject traversal and project-internal non-exports paths synchronously before submitting background job or looking up round
+    for bad_dest in ("../escape.csv", str(temp_project_store.project_dir / "config.csv"), "bad.txt"):
+        r_exp = await client.post("/api/v1/outputs/export", json={"format": "csv", "destination_path": bad_dest, "export_type": "clusters"})
+        assert r_exp.status_code == 422
+        assert r_exp.json()["code"] == "INVALID_EXPORT_DESTINATION"
+        r_ws = await client.post("/api/v1/review/rounds/nonexistent_round/export-worksheet", json={"destination_path": bad_dest, "format": "csv"})
+        assert r_ws.status_code == 422
+        assert r_ws.json()["code"] == "INVALID_WORKSHEET_EXPORT"
+
+    # export_type="excel" with omitted format must enforce .xlsx suffix rather than default parquet
+    with pytest.raises(HTTPException) as excel_exc:
+        submit_export(ExportRequest.model_construct(destination_path="report.parquet", export_type="excel"), store=temp_project_store)  # type: ignore[arg-type]
+    assert excel_exc.value.status_code == 422
+
+    # Relative worksheet destination resolves inside <project_dir>/exports/; external absolute path outside <project_dir> succeeds
+    expected_rel = (temp_project_store.exports_dir / "ws_sub" / "round1.csv").resolve()
+    r_rel = await client.post("/api/v1/review/rounds/rr_ws/export-worksheet", json={"destination_path": "ws_sub/round1.csv", "format": "csv"})
+    assert r_rel.status_code == 200
+    assert r_rel.json()["path"] == str(expected_rel)
+    assert expected_rel.is_file()
+
+    ext_xlsx = (tmp_path / "external_out" / "round1.xlsx").resolve()
+    r_ext = await client.post("/api/v1/review/rounds/rr_ws/export-worksheet", json={"destination_path": str(ext_xlsx), "format": "xlsx"})
+    assert r_ext.status_code == 200
+    assert r_ext.json()["path"] == str(ext_xlsx)
+    assert ext_xlsx.is_file()

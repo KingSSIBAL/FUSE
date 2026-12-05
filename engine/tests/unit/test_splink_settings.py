@@ -11,7 +11,7 @@ import splink.comparison_library as cl
 from splink import DuckDBAPI
 from splink.internals.dialects import SplinkDialect
 
-from fused_engine.splink_layer import _compat, predict, settings, slt_scoring, training
+from fused_engine.splink_layer import _compat, cluster, predict, settings, slt_scoring, training
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -159,14 +159,15 @@ def test_prior_only_score_pairs_wide_and_chart_generators(ephemeral_duckdb_con: 
     # Act
     scored = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "prior_wide", [({"unique_id": "1", "fn": "Ada"}, {"unique_id": "2", "fn": "Ada"})])
     charts = training.generate_charts_for_settings(chart_cfg, temp_dir=tmp_path / "charts")
+    recs = training.compute_splink_truth_space_from_scored(con, lbl_sql)
 
     # Assert
     assert len(scored) == 1
     assert isinstance(scored[0]["match_weight"], float)
     assert 0.0 < scored[0]["match_probability"] < 1.0
     assert {"m_u_parameters_chart", "match_weights_chart", "parameter_estimate_comparisons_chart"} <= set(charts)
-    for kind in ("precision_recall", "roc", "accuracy"):
-        spec = training.generate_splink_accuracy_chart_from_scored(con, lbl_sql, kind)
+    for kind in ("precision_recall", "roc", "accuracy", "threshold_selection"):
+        spec = training.build_splink_accuracy_chart_from_records(recs, kind)
         assert len(spec) > 0
 
 
@@ -556,3 +557,321 @@ def test_jaccard_null_level_empty_strings_and_settings_prob_tf_guards(ephemeral_
             settings._build_comparison_level_creator({"sql_condition": "l.fn = r.fn", "m_probability": bad_prob}, "fn")
         with pytest.raises((ValueError, TypeError)):
             settings.compile_settings({"link_type": "dedupe_only", "probability_two_random_records_match": bad_prob, "comparisons": [_cmp("fn")]})
+
+
+def test_t5_01_non_string_column_type_restores_tf_adjustment_column(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify T5-01: _unwrap_exact_null_casts restores tf_adjustment_column on BIGINT/numeric columns across fuzzy, email, name, postcode, and forename/surname builders."""
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE zip_tf (unique_id INT, zip_code BIGINT); INSERT INTO zip_tf VALUES (1, 10001), (2, 10001), (3, 90210), (4, 90210), (5, 90210);")
+    specs: list[tuple[str, str, dict[str, Any], set[str]]] = [
+        ("jaro_winkler", "zip_code", {"column_type": "BIGINT", "term_frequency_adjustments": True}, {"zip_code"}),
+        ("EmailComparison", "acct_num", {"column_type": "BIGINT", "term_frequency_adjustments": True}, {"acct_num"}),
+        ("NameComparison", "num_name", {"column_type": "BIGINT", "term_frequency_adjustments": True}, {"num_name"}),
+        ("PostcodeComparison", "postal_int", {"column_type": "BIGINT", "term_frequency_adjustments": True}, {"postal_int"}),
+        ("ForenameSurnameComparison", "fn_code", {"surname_col_name": "sn_code", "column_type": "BIGINT", "surname_column_type": "BIGINT", "term_frequency_adjustments": True}, {"fn_code", "sn_code"}),
+    ]
+    for ctype, col, kw, exp_tf_cols in specs:
+        d = settings.build_splink_comparison(ctype, col, **kw).create_comparison_dict("duckdb")
+        got_tf = {str(lv["tf_adjustment_column"]) for lv in d["comparison_levels"] if lv.get("tf_adjustment_column")}
+        assert got_tf == exp_tf_cols
+
+    cfg = settings.compile_settings_dict({"link_type": "dedupe_only", "comparisons": [{"comparison_type": "jaro_winkler", "column_name": "zip_code", "column_type": "BIGINT", "term_frequency_adjustments": True}]}, sql_dialect=DuckDBAPI())
+    scored = slt_scoring.score_pairs_wide(
+        con, cfg, tmp_path / "t5_01_sw", [({"unique_id": 1, "zip_code": 10001}, {"unique_id": 2, "zip_code": 10001}), ({"unique_id": 3, "zip_code": 90210}, {"unique_id": 4, "zip_code": 90210})], input_tables={"zip_tf": "zip_tf"}
+    )
+    assert scored[0]["match_weight"] > scored[1]["match_weight"]
+
+
+def test_t5_05_p2_a5_01_pa2_a5_04_and_pa1_a5_08_settings_and_sanitizer(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify T5-05 scalar zero thresholds, P2-A5-01 _l/_r-suffixed columns, PA2-A5-04 YAML/em_convergence guards, and PA1-A5-08 _sanitize_sbl_sources."""
+    con = ephemeral_duckdb_con
+    # T5-05: scalar 0 / 0.0 thresholds preserved across all five comparison builders
+    lev0 = settings.build_splink_comparison("LevenshteinAtThresholds", "sn", distance_thresholds=0).create_comparison_dict("duckdb")
+    pw0 = settings.build_splink_comparison("PairwiseStringDistanceFunctionAtThresholds", "sn", distance_function_name="levenshtein", distance_thresholds=0).create_comparison_dict("duckdb")
+    df0 = settings.build_splink_comparison("DistanceFunctionAtThresholds", "sn", distance_function_name="levenshtein", distance_thresholds=0).create_comparison_dict("duckdb")
+    cos0 = settings.build_splink_comparison("CosineSimilarityAtThresholds", "vec", score_thresholds=0.0).create_comparison_dict("duckdb")
+    assert len(lev0["comparison_levels"]) == 4
+    assert "<= 0" in str(lev0["comparison_levels"][2]["sql_condition"])
+    assert any("<= 0" in str(lv.get("sql_condition")) for lv in pw0["comparison_levels"])
+    assert any("<= 0" in str(lv.get("sql_condition")) for lv in df0["comparison_levels"])
+    assert any(">= 0.0" in str(lv.get("sql_condition")) for lv in cos0["comparison_levels"])
+    arr0 = settings.build_splink_comparison("ArrayIntersectAtSizes", "tags", size_thresholds=0).create_comparison_dict("duckdb")
+    assert any(">= 0" in str(lv.get("sql_condition")) for lv in arr0["comparison_levels"])
+
+    # P2-A5-01: l.<col_l> / r.<col_r> table-qualified columns ending in _l/_r append side suffix cleanly
+    assert settings.normalize_custom_level_sql("l.code_l = r.code_l") == '"code_l_l" = "code_l_r"'
+    assert settings.normalize_custom_level_sql("l.val_r = r.val_r") == '"val_r_l" = "val_r_r"'
+    con.execute("CREATE TABLE sfx_tbl (unique_id INT, code_l VARCHAR); INSERT INTO sfx_tbl VALUES (1, 'X1'), (2, 'X1');")
+    sfx_cfg = settings.compile_settings_dict(
+        {"link_type": "dedupe_only", "comparisons": [{"comparison_type": "CustomComparison", "column_name": "code_l", "comparison_levels": [{"sql_condition": "l.code_l = r.code_l"}, {"sql_condition": "ELSE"}]}]}
+    )
+    sfx_lnk = predict.create_splink_linker(con, "sfx_tbl", sfx_cfg, validate_settings=False)
+    assert len(sfx_lnk.inference.predict().as_record_list()) == 1
+
+    # PA2-A5-04: uppercase .YAML supported, empty YAML raises ValueError, NaN/inf/<=0 em_convergence rejected
+    upper_yaml = tmp_path / "MODEL.YAML"
+    upper_yaml.write_text("link_type: dedupe_only\ncomparisons:\n  - column_name: fn\n    comparison_type: ExactMatch\n", encoding="utf-8")
+    assert settings.compile_settings_dict(upper_yaml)["link_type"] == "dedupe_only"
+    empty_yaml = tmp_path / "EMPTY.YAML"
+    empty_yaml.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="mapping"):
+        settings.compile_settings_dict(empty_yaml)
+    for bad_emc in (float("nan"), float("inf"), float("-inf"), 0.0, -1e-4, True):
+        with pytest.raises(ValueError, match="em_convergence"):
+            settings.compile_settings({"link_type": "dedupe_only", "em_convergence": bad_emc, "comparisons": [_cmp("fn")]})
+
+    # PA1-A5-08: _sanitize_sbl_sources deduplicates, guards empty string, and maps unknown/NULL to NULL (never 's_0')
+    assert cluster._sanitize_sbl_sources([], "src") == ([], "src")
+    assert cluster._sanitize_sbl_sources(["alpha", "alpha", "", "beta_2"], "src_expr") == (["alpha", "beta_2"], "NULLIF(src_expr, '')")
+    safe_s, case_sql = cluster._sanitize_sbl_sources(["crm-a", "crm-a", "erp.b"], "src_expr")
+    assert safe_s == ["s_0", "s_1"]
+    assert "ELSE NULL END" in case_sql
+    assert "ELSE 's_0'" not in case_sql
+
+
+def test_settings_datetime_geo_config_inputs_and_validation_branches() -> None:
+    """Cover datetime, distance-km, JSON/YAML/model_dump config parsers, block_on dicts, and validation error branches."""
+    from types import SimpleNamespace
+
+    import splink.comparison_level_library as cll
+
+    dt_cmp = settings.build_splink_comparison("AbsoluteDateDifferenceAtThresholds", "dob", thresholds=[10], metrics="day", datetime_format="%Y-%m-%d").create_comparison_dict("duckdb")
+    tm_cmp = settings.build_splink_comparison("AbsoluteTimeDifferenceAtThresholds", "ts", thresholds=[30, 120], metrics=["second", "minute"]).create_comparison_dict("duckdb")
+    km_cmp = settings.build_splink_comparison("DistanceInKMAtThresholds", "lat", long_col="lon", km_thresholds=[2.5, 10.0]).create_comparison_dict("duckdb")
+    assert len(dt_cmp["comparison_levels"]) == 4
+    assert len(tm_cmp["comparison_levels"]) == 5
+    assert len(km_cmp["comparison_levels"]) == 4
+
+    json_cfg = '{"link_type": "dedupe_only", "linker_uid": "u1", "blocking_rules": [{"columns": ["fn"]}, {"rule_sql": "1 > array_length(list_intersect(l.tags, r.tags))"}], "comparisons": [{"comparison_levels": []}]}'
+    with pytest.raises(ValueError, match="output_column_name"):
+        settings.compile_settings(json_cfg)
+
+    yaml_str = "link_type: dedupe_only\nlinker_uid: u1\nblocking_rules:\n  - columns: fn\n  - blocking_rule: l.sn = r.sn\n    enabled: false\ncomparisons:\n  - output_column_name: fn\n    comparison_levels:\n      - is_null_level: true\n      - sql_condition: l.fn = r.fn\n        tf_adjustment: true\n        tf_minimum_u_value: 0.001\n        disable_tf_exact_match_detection: true\n      - sql_condition: ELSE\n"
+    compiled_yaml = settings.compile_settings_dict(yaml_str)
+    assert compiled_yaml["linker_uid"] == "u1"
+    assert len(compiled_yaml["blocking_rules_to_generate_predictions"]) == 1
+
+    model_obj = SimpleNamespace(
+        model_dump=lambda: {"link_type": "dedupe_only", "comparisons": [SimpleNamespace(output_column_name="fn", comparison_description="d", comparison_levels=[cll.CustomLevel("l.fn = r.fn"), SimpleNamespace(sql_condition="ELSE")])]}
+    )
+    assert settings.compile_settings_dict(model_obj)["comparisons"][0]["output_column_name"] == "fn"
+
+    for bad_call in (
+        lambda: settings.build_splink_comparison("UnknownMetricXYZ", "fn"),
+        lambda: settings.build_splink_comparison("DistanceInKMAtThresholds", "lat"),
+        lambda: settings.build_splink_comparison("ForenameSurnameComparison", "fn"),
+        lambda: settings.build_splink_comparison("PairwiseStringDistanceFunctionAtThresholds", "fn", distance_function_name="bad"),
+        lambda: settings.build_splink_comparison("DistanceFunctionAtThresholds", "fn", distance_function_name="bad;fn"),
+        lambda: settings.build_splink_comparison("AbsoluteDateDifferenceAtThresholds", "dob", datetime_format="bad'fmt"),
+        lambda: settings.build_splink_comparison("AbsoluteDateDifferenceAtThresholds", "dob", metrics="decade"),
+        lambda: settings.build_splink_comparison("LevenshteinAtThresholds", "fn", distance_thresholds=[True]),
+        lambda: settings.compile_settings(12345),
+        lambda: settings.compile_settings({"link_type": "dedupe_only", "unique_id_column_name": "bad-id", "comparisons": [_cmp("fn")]}),
+        lambda: settings.compile_settings({"link_type": "dedupe_only", "blocking_rules": [""], "comparisons": [_cmp("fn")]}),
+        lambda: settings.compile_settings({"link_type": "dedupe_only", "blocking_rules": [123], "comparisons": [_cmp("fn")]}),
+        lambda: settings._build_cmp(123),
+        lambda: settings._build_comparison_level_creator(123, "fn"),
+        lambda: settings._validate_tf_col(123),
+        lambda: settings._validate_tf_col("bad;col"),
+    ):
+        with pytest.raises((ValueError, TypeError)):
+            bad_call()
+
+
+def test_w3_s5_01_prior_only_predict_wide_eval_and_incremental(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify W3-S5-01 comparisons=[] prior-only scoring across chunk, pool, waterfall, wide, holdout/eval, and incremental scoring."""
+    from fused_engine.cluster import incremental_scoring as inc_sc
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE pr_a (unique_id INT, fn VARCHAR); INSERT INTO pr_a VALUES (1, 'Ada'), (2, 'Ada'), (3, 'Bob'); "
+        "CREATE TABLE pr_b (unique_id INT, fn VARCHAR); INSERT INTO pr_b VALUES (10, 'Ada'), (20, 'Carol'); "
+        "CREATE TABLE pr_lbl (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); INSERT INTO pr_lbl VALUES (1, 2, 1.0), (1, 3, 0.0);"
+    )
+    cfg_1 = {"link_type": "dedupe_only", "probability_two_random_records_match": 0.2, "comparisons": [], "blocking_rules_to_generate_predictions": ["l.fn = r.fn"]}
+    cfg_2 = {"link_type": "link_only", "probability_two_random_records_match": 0.2, "comparisons": [], "blocking_rules_to_generate_predictions": ["l.fn = r.fn"]}
+    lnk1 = predict.create_splink_linker(con, {"a": "pr_a"}, cfg_1, tmp_path / "pr1", validate_settings=False)
+    lnk2 = predict.create_splink_linker(con, {"a": "pr_a", "b": "pr_b"}, cfg_2, tmp_path / "pr2", validate_settings=False)
+
+    b1 = predict.compute_blocked_pairs_for_chunk(lnk1, (1, 1), (1, 1), tmp_path / "b1.parquet")
+    s1 = predict.score_blocked_pairs_chunk(lnk1, b1, tmp_path / "s1.parquet", threshold_match_weight=-10.0)
+    s1_empty = predict.score_blocked_pairs_chunk(lnk1, b1, tmp_path / "s1_hi.parquet", threshold_match_weight=0.0)
+    b2 = predict.compute_blocked_pairs_for_chunk(lnk2, (1, 1), (1, 1), tmp_path / "b2.parquet")
+    s2 = predict.score_blocked_pairs_chunk(lnk2, b2, tmp_path / "s2.parquet", threshold_match_weight=-10.0)
+    p1 = predict.score_pool_pairs(lnk1, b1, tmp_path / "p1.parquet", threshold_match_weight=-10.0)
+    p2 = predict.score_pool_pairs(lnk2, b2, tmp_path / "p2.parquet", threshold_match_weight=-10.0)
+
+    r1 = con.read_parquet(str(s1)).fetchall()
+    assert len(r1) == 1
+    assert r1[0][0] == pytest.approx(-2.0)
+    assert r1[0][1] == pytest.approx(0.2)
+    assert con.read_parquet(str(s1_empty)).fetchall() == []
+    assert len(con.read_parquet(str(s2)).fetchall()) == 2
+    assert len(con.read_parquet(str(p1)).fetchall()) == 1
+    assert len(con.read_parquet(str(p2)).fetchall()) == 2
+
+    wf = slt_scoring.score_pair_waterfall(lnk1, {"unique_id": 1, "fn": "Ada"}, {"unique_id": 2, "fn": "Ada"})
+    micro = slt_scoring._score_wide_microbatches(lnk1, [({"unique_id": 1, "fn": "Ada"}, {"unique_id": 2, "fn": "Ada"})], {"unique_id": None, "fn": None}, "unique_id")
+    ho = training.score_holdout_labels_with_linker(lnk1, "pr_lbl")
+    ev = training.evaluate_thresholds_from_labels(lnk1, "pr_lbl")
+    assert isinstance(wf, dict)
+    assert micro[("__fuse_l_0", "__fuse_r_0")]["match_weight"] == pytest.approx(-2.0)
+    assert ho[0]["match_weight"] == pytest.approx(-2.0)
+    assert len(ev) >= 1
+
+    new_sdf = lnk1._db_api.register(con.sql("SELECT 4 AS unique_id, 'delta' AS source_dataset, 'Ada' AS fn UNION ALL SELECT 5, 'delta', 'Ada'"), table_name="__splink__inc_pr_t")
+    try:
+        assert inc_sc._run_splink_predict_calls(lnk1, {"a": "pr_a"}, new_sdf, 2, threshold_weight=0.0) == (None, None)
+        w_sdf, bt_sdf = inc_sc._run_splink_predict_calls(lnk1, {"a": "pr_a"}, new_sdf, 2, threshold_weight=-5.0)
+        assert w_sdf is not None
+        assert bt_sdf is not None
+        assert len(w_sdf.as_record_list()) == 1
+        assert len(bt_sdf.as_record_list()) == 4
+        _compat.drop_sdfs(w_sdf, bt_sdf, force=True, evict_linker=lnk1)
+    finally:
+        _compat.drop_sdfs(new_sdf, force=True, evict_linker=lnk1)
+
+
+def test_w3_r2_incremental_scoring_omits_matching_and_intermediate_cols(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify incremental scoring settings and _run_splink_predict_calls omit matching and intermediate columns by default."""
+    from fused_engine.cluster import incremental_scoring as inc_sc
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE inc_ret_a (unique_id INT, fn VARCHAR); INSERT INTO inc_ret_a VALUES (1, 'Ada'), (2, 'Ada');")
+    fb_s = inc_sc._build_fallback_splink_settings({"fn": ("fn", "VARCHAR")}, [{"unique_id": 4, "fn": "Ada"}], link_type="dedupe_only", uid_col="unique_id")
+    prep_s = inc_sc._prepare_linker_settings(
+        {"comparisons": fb_s["comparisons"], "retain_matching_columns": True, "retain_intermediate_calculation_columns": True}, {"fn": ("fn", "VARCHAR")}, [{"unique_id": 4, "fn": "Ada"}], None, is_ms=False, n_ex=1, uid_col="unique_id"
+    )
+    assert fb_s["retain_matching_columns"] is False
+    assert fb_s["retain_intermediate_calculation_columns"] is False
+    assert prep_s is not None
+    assert prep_s["retain_matching_columns"] is False
+    assert prep_s["retain_intermediate_calculation_columns"] is False
+
+    lnk_ret = predict.create_splink_linker(
+        con,
+        {"a": "inc_ret_a"},
+        {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")], "blocking_rules_to_generate_predictions": ["l.fn = r.fn"], "retain_matching_columns": True, "retain_intermediate_calculation_columns": True},
+        tmp_path / "inc_ret",
+        validate_settings=False,
+    )
+    inc_new = lnk_ret._db_api.register(con.sql("SELECT 4 AS unique_id, 'Ada' AS fn UNION ALL SELECT 5, 'Ada'"), table_name="__splink__inc_ret_t")
+    try:
+        w_ret, bt_ret = inc_sc._run_splink_predict_calls(lnk_ret, {"a": "inc_ret_a"}, inc_new, 2, threshold_weight=-10.0)
+        assert w_ret is not None
+        assert bt_ret is not None
+        for sdf_out in (w_ret, bt_ret):
+            assert {"fn_l", "fn_r", "gamma_fn", "bf_fn"}.isdisjoint(con.table(sdf_out.physical_name).columns)
+        _compat.drop_sdfs(w_ret, bt_ret, force=True, evict_linker=lnk_ret)
+    finally:
+        _compat.drop_sdfs(inc_new, force=True, evict_linker=lnk_ret)
+
+
+def test_w3_s5_01_check_splink_compat_ast_bans_mutations_and_settings_obj(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify tools/check_splink_compat.py bans splink.* writes/setattr everywhere and bans _settings_obj outside _compat.py."""
+    import importlib
+    import sys
+    from types import SimpleNamespace
+
+    tools_dir = str(next(p / "tools" for p in type(tmp_path)(__file__).resolve().parents if (p / "tools" / "check_splink_compat.py").is_file()))
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    mod: Any = importlib.import_module("check_splink_compat")
+
+    assert mod._lookup_splink_symbol("") is None
+    assert mod._lookup_splink_symbol("os.path") is None
+    assert mod._lookup_splink_symbol("splink.no_such_pkg_a.no_such_pkg_b") is None
+    assert mod._lookup_splink_symbol("splink.Linker") is not None
+
+    pkg = tmp_path / "pkg"
+    (pkg / "splink_layer").mkdir(parents=True)
+    (pkg / "splink_layer" / "_compat.py").write_text(
+        "import builtins\nimport os\nimport splink\nimport splink.internals.misc as _m\n"
+        "from splink import *\nfrom splink import Linker\nfrom os import path\nfrom . import sibling\n"
+        "def bad_patch(lnk):\n"
+        "    splink.Linker.patched = 1\n"
+        "    builtins.setattr(_m, 'x', 2)\n"
+        "    delattr(splink.Linker, 'x')\n"
+        "    delattr(lnk._settings_obj, 'x')\n"
+        "    lnk._settings_obj = None\n"
+        "    lnk._settings_obj._retain_matching_columns = False\n"
+        "    lnk._settings_obj.sub.flag = True\n"
+        "    setattr(lnk, '_settings_obj', None)\n"
+        "    ok_a = lnk._settings_obj\n"
+        "    ok_b = getattr(lnk, '_settings_obj', None)\n"
+        "    ok_c = getattr(lnk, 'other_attr', None)\n"
+        "    ok_d = getattr()\n"
+        "    return ok_a, ok_b, ok_c, ok_d\n",
+        encoding="utf-8",
+    )
+    (pkg / "feature.py").write_text(
+        "import builtins\nimport splink\nimport splink.internals\nimport splink.internals.misc as _im\nimport splink.no_such_mod\n"
+        "from splink import Linker, no_such_sym\nfrom splink.no_such_mod import X\n"
+        "import splink.comparison_library as cl\n"
+        "def bad_feat(lnk):\n"
+        "    a = lnk._settings_obj\n"
+        "    b = getattr(lnk, '_settings_obj', None)\n"
+        "    b2 = builtins.hasattr(lnk, '_settings_obj')\n"
+        "    c = _im.ascii_uid\n"
+        "    d = splink.no_such_attr\n"
+        "    e = splink.block_on('fn')\n"
+        "    f = cl.ExactMatch('fn', bogus_kw=1)\n"
+        "    return a, b, b2, c, d, e, f\n",
+        encoding="utf-8",
+    )
+    issues = mod.scan_splink_compat(pkg)
+    expected_issues = sorted(
+        [
+            "feature.py:3: forbidden splink.internals import 'splink.internals' outside splink_layer/_compat.py",
+            "feature.py:4: forbidden splink.internals import 'splink.internals.misc' outside splink_layer/_compat.py",
+            "feature.py:5: missing Splink module 'splink.no_such_mod'",
+            "feature.py:6: missing Splink symbol 'splink.no_such_sym'",
+            "feature.py:7: missing Splink module 'splink.no_such_mod'",
+            "feature.py:10: forbidden '_settings_obj' access outside splink_layer/_compat.py",
+            "feature.py:11: forbidden '_settings_obj' access outside splink_layer/_compat.py",
+            "feature.py:12: forbidden '_settings_obj' access outside splink_layer/_compat.py",
+            "feature.py:13: forbidden splink.internals access 'splink.internals.misc.ascii_uid' outside splink_layer/_compat.py",
+            "feature.py:14: missing Splink attribute 'splink.no_such_attr'",
+            "feature.py:16: unsupported keyword argument 'bogus_kw' in call to 'splink.comparison_library.ExactMatch'",
+            "splink_layer/_compat.py:10: forbidden mutation of Splink attribute 'splink.Linker.patched'",
+            "splink_layer/_compat.py:10: missing Splink attribute 'splink.Linker.patched'",
+            "splink_layer/_compat.py:11: forbidden setattr on Splink object 'splink.internals.misc'",
+            "splink_layer/_compat.py:12: forbidden delattr on Splink object 'splink.Linker'",
+            "splink_layer/_compat.py:13: forbidden delattr on '_settings_obj'",
+            "splink_layer/_compat.py:14: forbidden mutation of '_settings_obj'",
+            "splink_layer/_compat.py:15: forbidden mutation of '_settings_obj' attribute '_retain_matching_columns'",
+            "splink_layer/_compat.py:16: forbidden mutation of '_settings_obj' attribute 'flag'",
+            "splink_layer/_compat.py:17: forbidden setattr on '_settings_obj'",
+        ]
+    )
+    assert issues == expected_issues
+    ok_dir = tmp_path / "ok_pkg"
+    ok_dir.mkdir()
+    (ok_dir / "clean.py").write_text("import splink\nx = splink.SettingsCreator(link_type='dedupe_only')\n", encoding="utf-8")
+    assert mod.scan_splink_compat(ok_dir) == []
+    monkeypatch.setattr(mod, "_DEFAULT_TARGET_DIR", ok_dir)
+    assert mod.main([str(tmp_path / "no_such_dir")]) == 1
+    assert mod.main([str(pkg)]) == 1
+    assert mod.main([str(ok_dir)]) == 0
+    assert mod.main([]) == 0
+
+    stub = SimpleNamespace(_settings_obj=SimpleNamespace(_probability_two_random_records_match=0.0, as_dict=lambda: {"comparisons": []}))
+    assert _compat.linker_has_comparisons(stub) is False
+    assert _compat.linker_prior_mw_mp(stub)[1] == pytest.approx(1e-9)
+    _compat.clamp_linker_prior(stub)
+    assert stub._settings_obj._probability_two_random_records_match == pytest.approx(1e-9)
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE cln_t (unique_id INT, fn VARCHAR); INSERT INTO cln_t VALUES (1, 'Ada'), (2, 'Ada');")
+    lnk = predict.create_splink_linker(con, "cln_t", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn").configure(term_frequency_adjustments=True)]}, validate_settings=False)
+    tf_sdf = _compat.register_linker_tf_lookup(lnk, con, con.sql("SELECT 'Ada' AS fn, 0.5::DOUBLE AS tf_fn"), "fn")
+    try:
+        same = _compat.clone_linker_with_settings(lnk, link_type="dedupe_only")
+        cloned = _compat.clone_linker_with_settings(lnk, retain_matching_columns=False, retain_intermediate_calculation_columns=False)
+        assert same is lnk
+        assert cloned is not lnk
+        assert "__splink__df_tf_fn" in cloned._intermediate_table_cache
+        _compat.sync_trained_linker_params(cloned, lnk)
+        _compat.sync_trained_linker_params(lnk, lnk)
+    finally:
+        _compat.drop_sdfs(tf_sdf, force=True, evict_linker=lnk)

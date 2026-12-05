@@ -1584,3 +1584,173 @@ def test_fallback_cfg_source_count_and_compute_source_row_counts(t_store: Projec
     con = t_store.get_duckdb_connection()
     cfg = {"sources": ["not_a_mapping", {"table": "tbl_only", "row_count": 13}]}
     assert tr_mod._compute_source_row_counts(con, t_store, cfg, {}) == {"tbl_only": 13}
+
+
+def test_holdout_quarantine_and_seen_pairs_strip_source_prefixes_and_parse_tokens(t_store: ProjectStore) -> None:
+    """Verify P2-A4-01 and PA1-A4-04 strip <src>:/src_<src>:/norm_src_<src>:/default: prefixes across quarantine and seen_pairs."""
+    cfg = {"sources": [{"name": "alpha"}, {"name": "beta"}], "link_mode": "link_and_dedupe"}
+    t_store.write_config(cfg)
+    with t_store.get_sqlite_session() as s:
+        s.add_all([ModelVersion(version="v1", kind="em", applied=True, settings_json={"comparisons": []}), LabelSet(id="ls_ho_q", name="HoldoutQ", kind="holdout"), LabelSet(id="ls_hu_q", name="HumanQ", kind="human")])
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(id="rr_ho_q", label_set_id="ls_ho_q", model_in_version="v1", status="completed", record_ids_json=["src_alpha:1:::src_beta:2", "norm_src_alpha:3:::src_alpha:4"]),
+                Label(id="lh_q1", label_set_id="ls_hu_q", uid_l="alpha:1", src_l="alpha", uid_r="beta:2", src_r="beta", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                Label(id="lh_q2", label_set_id="ls_hu_q", uid_l="norm_src_alpha:3", src_l="alpha", uid_r="4", src_r="alpha", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                Label(id="lh_keep", label_set_id="ls_hu_q", uid_l="src_alpha:9", src_l="alpha", uid_r="src_beta:10", src_r="beta", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+            ]
+        )
+        s.commit()
+
+    with t_store.get_sqlite_session() as s:
+        rows = tr_mod._query_retrain_label_rows(s, "ls_hu_q")
+    assert len(rows) == 1
+    assert (rows[0]["unique_id_l"], rows[0]["unique_id_r"]) == ("src_alpha:9", "src_beta:10")
+
+    seen = set(tr_mod._collect_non_holdout_seen_pairs(t_store, "alpha"))
+    assert ("alpha", "9", "beta", "10") in seen
+    assert ("alpha", "1", "beta", "2") in seen
+    assert ("alpha", "3", "alpha", "4") in seen
+
+    ks = tr_mod.known_token_sources(cfg, {"alpha": "src_alpha"})
+    assert tr_mod.parse_review_pair_token("src_alpha:::11:::norm_src_beta:::22", "alpha", ks) == ("src_alpha", "11", "norm_src_beta", "22")
+    assert tr_mod.parse_review_pair_token("alpha:11:beta:22", "alpha", ks) == ("alpha", "11", "beta", "22")
+    assert tr_mod.parse_review_pair_token("alpha:11:99", "alpha", ks) is None
+    assert tr_mod.parse_review_pair_token("   ", "alpha", ks) is None
+
+
+def test_retrain_label_alignment_handles_norm_src_prefix_variants(t_store: ProjectStore) -> None:
+    """Verify PA3-A4-01 delegates _strip_src_prefix to canonical_source_name so norm_src_<name> tables align with all label variants."""
+    assert tr_mod._strip_src_prefix("NORM_SRC_People") == "People"
+    assert tr_mod._strip_src_prefix("norm_people") == "people"
+    assert tr_mod._strip_src_prefix("src_people") == "people"
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE norm_src_people (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO norm_src_people VALUES (1, 'Alice', 'Smith'), (2, 'Alice', 'Smith'), (3, 'Bob', 'Jones'), (4, 'Cara', 'Jones');")
+    t_store.write_config({**t_store.read_config(), "sources": [{"name": "people", "table": "norm_src_people"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json={"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "blocking_rules_to_generate_predictions": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]},
+                ),
+                LabelSet(id="ls_norm_src", name="NormSrcLS", kind="human"),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                Label(id="lns1", label_set_id="ls_norm_src", uid_l="norm_src_people:1", src_l="NORM_SRC_PEOPLE", uid_r="src_people:2", src_r="src_people", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                Label(id="lns2", label_set_id="ls_norm_src", uid_l="3", src_l="people", uid_r="4", src_r="norm_people", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+            ]
+        )
+        s.commit()
+
+    _run_job(t_store, "j_rt_norm_src", "retrain_round", {"label_set_id": "ls_norm_src"}, tr_mod.run_retrain_round_job)
+    with t_store.get_sqlite_session() as s:
+        mv2 = s.get(ModelVersion, "v2")
+        assert mv2 is not None
+        assert mv2.label_count == 2
+
+
+def test_holdout_quarantine_catches_default_source_labels_with_prefixed_uids_and_default_only_single_source(tmp_path: Path) -> None:
+    """Verify W2-R3 fix: src='default' labels with '<src>:<id>' UIDs hit multi-source holdout quarantine while default-only single-source quarantine still works."""
+    with ProjectStore(tmp_path / "ms_def_q") as ms_store:
+        ms_store.initialize_layout("MultiSourceDefaultQuarantine")
+        ms_store.write_config({"sources": [{"name": "alpha"}, {"name": "beta"}], "link_mode": "link_and_dedupe"})
+        with ms_store.get_sqlite_session() as s:
+            s.add_all([ModelVersion(version="v1", kind="em", applied=True, settings_json={"comparisons": []}), LabelSet(id="ls_ho_def", name="HoldoutDef", kind="holdout"), LabelSet(id="ls_hu_def", name="HumanDef", kind="human")])
+            s.flush()
+            s.add_all(
+                [
+                    ReviewRound(id="rr_ho_def", label_set_id="ls_ho_def", model_in_version="v1", status="completed", record_ids_json=["src_alpha:1:::src_beta:2"]),
+                    Label(id="ld_leak", label_set_id="ls_hu_def", uid_l="alpha:1", src_l="default", uid_r="beta:2", src_r="default", clerical_match_score=1.0, reviewer="r", queue_source="import"),
+                    Label(id="ld_safe", label_set_id="ls_hu_def", uid_l="alpha:7", src_l="default", uid_r="beta:8", src_r="default", clerical_match_score=0.0, reviewer="r", queue_source="import"),
+                ]
+            )
+            s.commit()
+
+        with ms_store.get_sqlite_session() as s:
+            kept = tr_mod._query_retrain_label_rows(s, "ls_hu_def")
+        assert [(r["source_dataset_l"], r["unique_id_l"], r["source_dataset_r"], r["unique_id_r"]) for r in kept] == [("default", "alpha:7", "default", "beta:8")]
+
+    with ProjectStore(tmp_path / "ss_def_q") as ss_store:
+        ss_store.initialize_layout("SingleSourceDefaultOnlyQuarantine")
+        ss_store.write_config({})
+        with ss_store.get_sqlite_session() as s:
+            s.add_all([ModelVersion(version="v1", kind="em", applied=True, settings_json={"comparisons": []}), LabelSet(id="ls_ho_ss", name="HoldoutSS", kind="holdout"), LabelSet(id="ls_hu_ss", name="HumanSS", kind="human")])
+            s.flush()
+            s.add_all(
+                [
+                    ReviewRound(id="rr_ho_ss", label_set_id="ls_ho_ss", model_in_version="v1", status="completed", record_ids_json=["10:::20"]),
+                    Label(id="lss_q", label_set_id="ls_hu_ss", uid_l="10", src_l="default", uid_r="20", src_r="default", clerical_match_score=1.0, reviewer="r", queue_source="al"),
+                    Label(id="lss_ok", label_set_id="ls_hu_ss", uid_l="10", src_l="default", uid_r="30", src_r="default", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                ]
+            )
+            s.commit()
+
+        with ss_store.get_sqlite_session() as s:
+            quarantined_ss, only_src_ss = tr_mod._collect_holdout_quarantine_pairs(s, [{"source_dataset_l": "default", "source_dataset_r": "default"}])
+            kept_ss = tr_mod._query_retrain_label_rows(s, "ls_hu_ss")
+        assert only_src_ss is None
+        assert quarantined_ss == {("default", "10", "default", "20")}
+        assert [(r["source_dataset_l"], r["unique_id_l"], r["source_dataset_r"], r["unique_id_r"]) for r in kept_ss] == [("default", "10", "default", "30")]
+
+
+def test_holdout_quarantine_uses_configured_sources_for_only_src_in_single_and_multisource(tmp_path: Path) -> None:
+    """Verify W2-R3b fix: configured single-source sets only_src='alpha' while two-source link_and_dedupe keeps only_src=None."""
+    with ProjectStore(tmp_path / "case_a_ss_cfg") as ca_store:
+        ca_store.initialize_layout("CaseASingleSourceCfg")
+        ca_store.write_config({"sources": [{"name": "alpha"}], "link_mode": "dedupe_only"})
+        with ca_store.get_sqlite_session() as s:
+            s.add_all([ModelVersion(version="v1", kind="em", applied=True, settings_json={"comparisons": []}), LabelSet(id="ls_ho_ca", name="HoldoutCA", kind="holdout"), LabelSet(id="ls_hu_ca", name="HumanCA", kind="human")])
+            s.flush()
+            s.add_all(
+                [
+                    ReviewRound(id="rr_ho_ca", label_set_id="ls_ho_ca", model_in_version="v1", status="completed", record_ids_json=["10:::20"]),
+                    Label(id="lca_leak", label_set_id="ls_hu_ca", uid_l="alpha:10", src_l="default", uid_r="alpha:20", src_r="default", clerical_match_score=1.0, reviewer="r", queue_source="import"),
+                    Label(id="lca_keep", label_set_id="ls_hu_ca", uid_l="alpha:10", src_l="default", uid_r="alpha:30", src_r="default", clerical_match_score=0.0, reviewer="r", queue_source="import"),
+                ]
+            )
+            s.commit()
+
+        with ca_store.get_sqlite_session() as s:
+            q_ca, only_ca = tr_mod._collect_holdout_quarantine_pairs(s, [{"source_dataset_l": "default", "source_dataset_r": "default"}])
+            kept_ca = tr_mod._query_retrain_label_rows(s, "ls_hu_ca")
+        assert only_ca == "alpha"
+        assert q_ca == {("alpha", "10", "alpha", "20")}
+        assert [(r["source_dataset_l"], r["unique_id_l"], r["source_dataset_r"], r["unique_id_r"]) for r in kept_ca] == [("default", "alpha:10", "default", "alpha:30")]
+
+    with ProjectStore(tmp_path / "case_b_ms_cfg") as cb_store:
+        cb_store.initialize_layout("CaseBMultiSourceCfg")
+        cb_store.write_config({"sources": [{"name": "alpha"}, {"name": "beta"}], "link_mode": "link_and_dedupe"})
+        with cb_store.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    ModelVersion(version="v1", kind="em", applied=True, settings_json={"comparisons": []}),
+                    LabelSet(id="ls_ho_cb", name="HoldoutCB", kind="holdout"),
+                    LabelSet(id="ls_hu_cb", name="HumanCB", kind="human"),
+                    LabelSet(id="ls_im_cb", name="ImportedCB", kind="imported"),
+                ]
+            )
+            s.flush()
+            s.add_all(
+                [
+                    Label(id="lcb_ho", label_set_id="ls_ho_cb", uid_l="alpha:1", src_l="default", uid_r="beta:2", src_r="default", clerical_match_score=1.0, reviewer="r", queue_source="holdout"),
+                    Label(id="lcb_intra", label_set_id="ls_hu_cb", uid_l="5", src_l="alpha", uid_r="6", src_r="alpha", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                    Label(id="lcb_imp", label_set_id="ls_im_cb", uid_l="src_alpha:1", src_l="default", uid_r="src_beta:2", src_r="default", clerical_match_score=1.0, reviewer="r", queue_source="import"),
+                ]
+            )
+            s.commit()
+
+        with cb_store.get_sqlite_session() as s:
+            q_cb, only_cb = tr_mod._collect_holdout_quarantine_pairs(s, [{"source_dataset_l": "alpha", "source_dataset_r": "alpha"}, {"source_dataset_l": "default", "source_dataset_r": "default"}])
+            kept_cb = tr_mod._query_retrain_label_rows(s, "ls_hu_cb")
+        assert only_cb is None
+        assert q_cb == {("alpha", "1", "beta", "2")}
+        assert [(r["source_dataset_l"], r["unique_id_l"], r["source_dataset_r"], r["unique_id_r"]) for r in kept_cb] == [("alpha", "5", "alpha", "6")]

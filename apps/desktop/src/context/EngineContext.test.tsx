@@ -1,0 +1,291 @@
+import React from 'react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { renderHook, act, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { http, HttpResponse } from 'msw';
+import { server } from '@/test/setup';
+import { buildHealthResponse, typedProblemResponse } from '@/test/mswTyped';
+import { showToast } from '@/lib/toast';
+import { useJobProgressStore } from '@/state/useJobProgressStore';
+import { useJobStore } from '@/state/useJobStore';
+import { useReviewStore } from '@/state/useReviewStore';
+import { useUIStore } from '@/state/useUIStore';
+import { EngineProvider, useEngine } from './EngineContext';
+
+type TauriListenCb = (ev: { payload: unknown }) => void;
+
+const tauriMocks = vi.hoisted(() => ({
+  isTauri: vi.fn<() => boolean>(() => false),
+  listen: vi.fn<(evt: string, cb: TauriListenCb) => Promise<() => void>>(async () => () => {}),
+  getEngineEndpoint: vi.fn<() => Promise<unknown>>(async () => ({ status: 'error', error: 'mocked' })),
+  restartEngine: vi.fn<() => Promise<unknown>>(async () => ({ status: 'error', error: 'mocked' })),
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => tauriMocks.isTauri() }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: (evt: string, cb: TauriListenCb) => tauriMocks.listen(evt, cb),
+}));
+vi.mock('../bindings', () => ({
+  commands: {
+    getEngineEndpoint: () => tauriMocks.getEngineEndpoint(),
+    restartEngine: () => tauriMocks.restartEngine(),
+  },
+}));
+
+function seedActiveWorkspaceAndJobs(): void {
+  useUIStore.getState().setSelectedProject('proj_crash', {
+    id: 'proj_crash',
+    name: 'Locked Hospital ER',
+    path: 'C:/Workspaces/locked_hospital',
+    linkMode: 'dedupe_only',
+    activeModelVersion: 1,
+    isModelApplied: true,
+    hasSources: true,
+    isProfiled: true,
+    isNormalized: true,
+    hasModel: true,
+    hasPredictions: true,
+    hasClusters: true,
+    labelCount: 2,
+  });
+  useReviewStore.getState().setActiveRound('r_active', 'ls_1', ['default:1:default:2']);
+  useJobStore.getState().handleJobEvent({
+    event_type: 'job.started',
+    job_id: 'job_ghost_1',
+    kind: 'predict_full',
+    progress: 0.45,
+  });
+  useJobProgressStore.getState().updateProgress({
+    jobId: 'job_ghost_1',
+    progress: 0.45,
+    status: 'running',
+  });
+}
+
+function resetAll(): void {
+  vi.restoreAllMocks();
+  tauriMocks.isTauri.mockReset().mockReturnValue(false);
+  tauriMocks.listen.mockReset().mockImplementation(async () => () => {});
+  tauriMocks.getEngineEndpoint.mockReset().mockImplementation(async () => ({ status: 'error', error: 'mocked' }));
+  tauriMocks.restartEngine.mockReset().mockImplementation(async () => ({ status: 'error', error: 'mocked' }));
+  useUIStore.getState().resetUIStore();
+  useReviewStore.getState().resetReviewStore();
+  useJobStore.getState().resetJobStore();
+  useJobProgressStore.getState().resetProgress();
+}
+
+describe('EngineContext sidecar-restart reopen failure recovery (PA1-A8-06 & PA2-A8-03)', () => {
+  beforeEach(resetAll);
+  afterEach(resetAll);
+
+  it('clears ghost jobs, resets UI/review stores, and shows error toast when manual restartEngine fails to reopen workspace', async () => {
+    const errToastSpy = vi.spyOn(showToast, 'error').mockReturnValue('toast-id');
+    seedActiveWorkspaceAndJobs();
+
+    let healthHealthy = false;
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/health', () =>
+        healthHealthy ? HttpResponse.json(buildHealthResponse()) : new HttpResponse(null, { status: 503 }),
+      ),
+      http.post('http://127.0.0.1:8001/api/v1/projects/open', () =>
+        typedProblemResponse({ status: 423, title: 'Workspace Locked', detail: 'Lockfile held by another process' }),
+      ),
+    );
+
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.getEngineEndpoint.mockResolvedValue({
+      status: 'ok',
+      data: { port: 8001, token: 'stale-tok', pid: 100 },
+    });
+    tauriMocks.restartEngine.mockImplementation(async () => {
+      healthHealthy = true;
+      return {
+        status: 'ok',
+        data: { port: 8001, token: 'fresh-tok', pid: 101, base_url: 'http://127.0.0.1:8001/api/v1' },
+      };
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+
+    const { result, unmount } = renderHook(() => useEngine(), { wrapper });
+
+    await waitFor(() => {
+      expect(result.current.status).toBe('online');
+      expect(result.current.endpoint?.token).toBe('fresh-tok');
+    });
+
+    expect(useUIStore.getState().selectedProject).toBeNull();
+    expect(useUIStore.getState().activeStage).toBe('projects');
+    expect(useReviewStore.getState().activeRoundId).toBeNull();
+    expect(useJobStore.getState().jobs).toEqual({});
+    expect(useJobStore.getState().recentJobIds).toEqual([]);
+    expect(useJobProgressStore.getState().activeJobId).toBeNull();
+    expect(errToastSpy).toHaveBeenCalledWith(
+      'Failed to reopen workspace "Locked Hospital ER" after engine restart: Lockfile held by another process',
+      'Remediation: Inspect request parameters and retry.',
+    );
+    unmount();
+  });
+
+  it('clears ghost jobs, resets UI/review stores, and shows error toast when watchdog engine-restarted fails to reopen workspace', async () => {
+    const errToastSpy = vi.spyOn(showToast, 'error').mockReturnValue('toast-id');
+    let onRestarted: ((ev: { payload: { port: number; token: string; pid: number } }) => void) | undefined;
+
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/health', () => HttpResponse.json(buildHealthResponse())),
+      http.post('http://127.0.0.1:8001/api/v1/projects/open', () =>
+        typedProblemResponse({ status: 404, title: 'Missing Project', detail: 'Project directory was moved' }),
+      ),
+    );
+
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.getEngineEndpoint.mockResolvedValue({
+      status: 'ok',
+      data: { port: 8001, token: 'tok-initial', pid: 200 },
+    });
+    tauriMocks.listen.mockImplementation(async (evt, cb) => {
+      if (evt === 'engine-restarted') {
+        onRestarted = cb as (ev: { payload: { port: number; token: string; pid: number } }) => void;
+      }
+      return () => {};
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+
+    const { result, unmount } = renderHook(() => useEngine(), { wrapper });
+    await waitFor(() => {
+      expect(result.current.status).toBe('online');
+      expect(onRestarted).toBeTypeOf('function');
+    });
+
+    seedActiveWorkspaceAndJobs();
+
+    await act(async () => {
+      onRestarted?.({ payload: { port: 8001, token: 'tok-watchdog', pid: 201 } });
+    });
+
+    await waitFor(() => {
+      expect(result.current.endpoint?.token).toBe('tok-watchdog');
+      expect(useUIStore.getState().selectedProject).toBeNull();
+    });
+
+    expect(useUIStore.getState().activeStage).toBe('projects');
+    expect(useReviewStore.getState().activeRoundId).toBeNull();
+    expect(useJobStore.getState().jobs).toEqual({});
+    expect(useJobStore.getState().recentJobIds).toEqual([]);
+    expect(errToastSpy).toHaveBeenCalledWith(
+      'Failed to reopen workspace "Locked Hospital ER" after engine restart: Project directory was moved',
+      'Remediation: Inspect request parameters and retry.',
+    );
+    unmount();
+  });
+
+  it('deduplicates engine-restarted emitted before and after manual restartEngine resolves, and surfaces watchdog health failure (W3-S5-03)', async () => {
+    seedActiveWorkspaceAndJobs();
+    const origHandleJobEvent = useJobStore.getState().handleJobEvent;
+    const seenJobEvents: string[] = [];
+    useJobStore.setState({
+      handleJobEvent: (ev) => {
+        seenJobEvents.push(ev.event_type);
+        origHandleJobEvent(ev);
+      },
+    });
+
+    let onRestarted: ((ev: { payload: { port: number; token: string; pid: number } }) => void) | undefined;
+    let resolveListenersReady!: () => void;
+    const listenersReady = new Promise<void>((r) => {
+      resolveListenersReady = r;
+    });
+    let healthHealthy = false;
+    let openCalls = 0;
+
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/health', () =>
+        healthHealthy ? HttpResponse.json(buildHealthResponse()) : new HttpResponse(null, { status: 503 }),
+      ),
+      http.post('http://127.0.0.1:8001/api/v1/projects/open', () => {
+        openCalls += 1;
+        return HttpResponse.json({ id: 'proj_crash', path: 'C:/Workspaces/locked_hospital' });
+      }),
+    );
+
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.listen.mockImplementation(async (evt, cb) => {
+      if (evt === 'engine-restarted') {
+        onRestarted = cb as (ev: { payload: { port: number; token: string; pid: number } }) => void;
+        resolveListenersReady();
+      }
+      return () => {};
+    });
+    tauriMocks.getEngineEndpoint.mockImplementation(async () => {
+      await listenersReady;
+      return { status: 'ok', data: { port: 8001, token: 'dead-tok', pid: 300 } };
+    });
+    tauriMocks.restartEngine.mockImplementation(async () => {
+      healthHealthy = true;
+      // Fire Tauri engine-restarted BEFORE restartEngine() resolves (in-flight manual restart)
+      onRestarted?.({ payload: { port: 8001, token: 'dedup-tok', pid: 301 } });
+      return {
+        status: 'ok',
+        data: { port: 8001, token: 'dedup-tok', pid: 301, base_url: 'http://127.0.0.1:8001/api/v1' },
+      };
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+
+    try {
+      const { result, unmount } = renderHook(() => useEngine(), { wrapper });
+
+      await waitFor(() => {
+        expect(result.current.status).toBe('online');
+        expect(result.current.endpoint?.token).toBe('dedup-tok');
+      });
+
+      // Fire duplicate Tauri engine-restarted AFTER connect() finishes with identical endpoint key
+      await act(async () => {
+        onRestarted?.({ payload: { port: 8001, token: 'dedup-tok', pid: 301 } });
+        await Promise.resolve();
+      });
+
+      expect(openCalls).toBe(1);
+      expect(seenJobEvents.filter((t) => t === 'engine.restarted')).toHaveLength(1);
+      expect(result.current.restartSeq).toBe(1);
+
+      // Genuine watchdog engine-restarted with failing health probe sets status='error' and clears key for retry
+      healthHealthy = false;
+      await act(async () => {
+        onRestarted?.({ payload: { port: 8001, token: 'watchdog-tok', pid: 302 } });
+      });
+      await waitFor(() => {
+        expect(result.current.status).toBe('error');
+        expect(result.current.endpoint).toBeNull();
+      });
+
+      healthHealthy = true;
+      await act(async () => {
+        onRestarted?.({ payload: { port: 8001, token: 'watchdog-tok', pid: 302 } });
+      });
+      await waitFor(() => {
+        expect(result.current.status).toBe('online');
+        expect(result.current.endpoint?.token).toBe('watchdog-tok');
+      });
+      expect(openCalls).toBe(2);
+      expect(result.current.restartSeq).toBe(2);
+      unmount();
+    } finally {
+      useJobStore.setState({ handleJobEvent: origHandleJobEvent });
+    }
+  });
+
+  it('throws when useEngine is called outside EngineProvider', () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(() => renderHook(() => useEngine())).toThrow('useEngine must be used within an EngineProvider');
+    errSpy.mockRestore();
+  });
+});

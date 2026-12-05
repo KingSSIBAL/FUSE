@@ -5,6 +5,7 @@ import { GripVertical, Sliders, Sparkles, Trash2 } from 'lucide-react';
 import type { ComparisonLevelMeta } from '@/api/generated/model';
 import { GlossaryTerm } from '@/components/common/GlossaryTerm';
 import { SortableList } from '@/components/common/SortableList';
+import { asStr } from '@/lib/format';
 
 export interface ComparisonLevelItem {
   id: string; label: string; sqlCondition: string; mProbability: number; uProbability: number; matchWeight: number;
@@ -29,8 +30,6 @@ const QUICK_LEVEL_OPTIONS: Array<{ kind: QuickLevelKind; label: string }> = [
   { kind: 'exact', label: 'Exact' }, { kind: 'jaro_winkler', label: 'Jaro-Winkler' }, { kind: 'levenshtein', label: 'Levenshtein' },
   { kind: 'dmetaphone', label: 'Metaphone' }, { kind: 'columns_reversed', label: 'Reversed' }, { kind: 'date_diff', label: 'Date <= 30d' },
 ];
-
-export const asStr = (v: unknown, fb: string): string => (typeof v === 'string' && v ? v : typeof v === 'number' ? String(v) : fb);
 
 const NON_STRING_TYPE_RE = /^(DATE|TIMESTAMP|TIME|INTERVAL|BOOL|BOOLEAN|TINYINT|SMALLINT|INT|INTEGER|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|UHUGEINT|INT1|INT2|INT4|INT8|FLOAT|DOUBLE|REAL|DECIMAL|NUMERIC)\b/i;
 
@@ -133,8 +132,8 @@ function normalizeLevelSql(sqlStr: string): string {
   const clean = sqlStr.trim();
   if (clean.toUpperCase() === 'ELSE') return 'ELSE';
   const rewrite = (seg: string) => seg
-    .replace(/\b([lr])\."((?:""|[^"])+)"/gi, (_, s: string, n: string) => (n.toLowerCase().endsWith(`_${s.toLowerCase()}`) ? `"${n}"` : `"${n}_${s.toLowerCase()}"`))
-    .replace(/\b([lr])\.([a-zA-Z_][a-zA-Z0-9_]*)\b/gi, (_, s: string, n: string) => (n.toLowerCase().endsWith(`_${s.toLowerCase()}`) ? `"${n}"` : `"${n}_${s.toLowerCase()}"`));
+    .replace(/\b([lr])\."((?:""|[^"])+)"/gi, (_, s: string, n: string) => `"${n}_${s.toLowerCase()}"`)
+    .replace(/\b([lr])\.([a-zA-Z_][a-zA-Z0-9_]*)\b/gi, (_, s: string, n: string) => `"${n}_${s.toLowerCase()}"`);
   return clean.split(/('(?:''|[^'])*')/g).map((part, i) => (i % 2 === 1 ? part : rewrite(part))).join('');
 }
 

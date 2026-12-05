@@ -117,10 +117,10 @@ export function MatchingView(): React.JSX.Element {
           </Alert>
         )}
         <Tabs.Panel value="blocking" pt="sm">
-          <fieldset disabled={isMatchingLocked} className="min-w-0 border-0 p-0 m-0"><BlockingEditor /></fieldset>
+          <fieldset disabled={isMatchingLocked} className="min-w-0 border-0 p-0 m-0"><BlockingEditor disabled={isMatchingLocked} /></fieldset>
         </Tabs.Panel>
         <Tabs.Panel value="comparisons" pt="sm">
-          <fieldset disabled={isMatchingLocked} className="min-w-0 border-0 p-0 m-0"><ComparisonBuilder /></fieldset>
+          <fieldset disabled={isMatchingLocked} className="min-w-0 border-0 p-0 m-0"><ComparisonBuilder disabled={isMatchingLocked} /></fieldset>
         </Tabs.Panel>
         <Tabs.Panel value="training" pt="sm" keepMounted>
           <fieldset disabled={isMatchingLocked} className="min-w-0 border-0 p-0 m-0">

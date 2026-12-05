@@ -615,7 +615,10 @@ describe('ProjectsView preset error and filter interactions', () => {
     vi.mocked(open).mockResolvedValueOnce('C:/Data/bad_dir');
     await user.click(screen.getByRole('button', { name: 'Open Folder' }));
     await waitFor(() => {
-      expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('Failed to open project directory'));
+      expect(errSpy).toHaveBeenCalledWith(
+        'Failed to open project directory: Corrupt sqlite',
+        'Remediation: Inspect request parameters and retry.',
+      );
     });
     expect(openCalls).toBe(1);
 
@@ -623,7 +626,10 @@ describe('ProjectsView preset error and filter interactions', () => {
     await user.click(screen.getByTestId('open-preset-modal-btn'));
     await user.click(await screen.findByTestId('load-preset-fake_1000-btn'));
     await waitFor(() => {
-      expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('Failed to load preset'));
+      expect(errSpy).toHaveBeenCalledWith(
+        'Failed to load preset: Disk full',
+        'Remediation: Inspect request parameters and retry.',
+      );
     });
     expect(useUIStore.getState().selectedProject).toBeNull();
 

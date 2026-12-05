@@ -47,11 +47,12 @@ def get_current_store() -> ProjectStore:
 
 
 def verify_token(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)] = None, authorization: Annotated[str | None, Header()] = None) -> bool:
-    if not (expected := os.environ.get("FUSED_TOKEN")):
-        return True
-    tok = credentials.credentials.strip() if credentials else (authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else None)
+    expected = (os.environ.get("FUSED_TOKEN") or "").strip()
+    if not expected:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing authentication token", headers={"WWW-Authenticate": "Bearer"})
+    tok = credentials.credentials.strip() if credentials else (authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else "")
     try:
-        ok = tok is not None and secrets.compare_digest(tok.encode("utf-8"), expected.encode("utf-8"))
+        ok = bool(tok) and secrets.compare_digest(tok.encode("utf-8"), expected.encode("utf-8"))
     except (TypeError, UnicodeEncodeError):
         ok = False
     if not ok:
@@ -115,9 +116,12 @@ def parse_blocking_rules(cfg: Mapping[str, Any]) -> list[BlockingRule]:
 
 
 def save_config_models(store: ProjectStore, key: str, items: Sequence[FuseBaseModel]) -> None:
-    cfg = store.read_config()
-    cfg[key] = [x.model_dump(mode="json") for x in items]
-    store.write_config(cfg)
+    dumped = [x.model_dump(mode="json") for x in items]
+
+    def _apply(cfg: dict[str, Any]) -> None:
+        cfg[key] = dumped
+
+    store.update_config(_apply)
 
 
 def paginate_stmt[T](session: Any, q: Any, cq: Any, offset: int, limit: int, mapper: Callable[[Any], T]) -> PagedResponse[T]:
@@ -126,41 +130,16 @@ def paginate_stmt[T](session: Any, q: Any, cq: Any, offset: int, limit: int, map
     return PagedResponse[T](rows=rows, total=total, next_offset=offset + len(rows) if offset + len(rows) < total else None)
 
 
-def _latest_ver_dir_files(files_with_base: list[tuple[Path, Path]], ver_key: Callable[[Path], tuple[int, int, str]]) -> list[Path]:
-    if not files_with_base:
-        return []
-    by_dir: dict[Path, list[Path]] = {}
-    for base, f in files_with_base:
-        rel = f.relative_to(base)
-        vdir = base / rel.parts[0] if len(rel.parts) > 1 or ver_key(f)[0] else base
-        by_dir.setdefault(vdir, []).append(f)
-    best_dir = max(by_dir, key=lambda d: (ver_key(d), str(d)))
-    return by_dir[best_dir]
-
-
 def _version_tags(model_version: str) -> list[str]:
-    from fused_engine.cluster.runner import _model_version_variants
+    from fused_engine.storage.store import scored_version_tags
 
-    return list(dict.fromkeys(v if v.startswith("v") else f"v{v}" for v in _model_version_variants(model_version)))
+    return scored_version_tags(model_version)
 
 
 def find_scored_parquets(store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True) -> list[Path]:
-    pdir = store.project_dir / "pairs"
-    if store.in_memory or not pdir.is_dir():
-        return []
-    from fused_engine.sqlutil import is_valid_parquet
-    from fused_engine.storage.store import _scored_bases, _ver_key
+    from fused_engine.storage.store import find_scored_parquets as _find_scored_parquets
 
-    ah = store.read_config().get("active_blocking_hash")
-    found_pairs = [(b, f) for b in _scored_bases(pdir, ah) for f in sorted(b.glob("**/*.parquet")) if is_valid_parquet(f)]
-    if not found_pairs:
-        return []
-    if not model_version:
-        return _latest_ver_dir_files(found_pairs, _ver_key)
-    forms = _version_tags(model_version)
-    tags = set(forms) | {f"scored_{f}" for f in forms}
-    scoped = [(b, f) for b, f in found_pairs if any(t in f.relative_to(b).parts or f.stem == t or f.stem.endswith(f"_{t}") for t in tags)]
-    return _latest_ver_dir_files(scoped, _ver_key) if scoped else (_latest_ver_dir_files(found_pairs, _ver_key) if fallback_any else [])
+    return _find_scored_parquets(store, model_version, fallback_any=fallback_any)
 
 
 def find_pool_parquets(store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True) -> list[Path]:
@@ -172,7 +151,7 @@ def find_pool_parquets(store: ProjectStore, model_version: str | None = None, *,
 
     ah = str(store.read_config().get("active_blocking_hash") or "")
     bases = [pdir / ah / "pool"] if ah and (pdir / ah / "pool").is_dir() else [pdir / "pool", *(s / "pool" for s in sorted(pdir.iterdir()) if s.is_dir() and s.name != "pool")]
-    found = [f for b in bases if b.is_dir() for f in sorted(b.glob("**/*.parquet")) if is_valid_parquet(f)]
+    found = [f for b in bases if b.is_dir() for f in sorted(b.glob("**/*.parquet")) if f.is_file() and is_valid_parquet(f)]
     if not found:
         return []
     if not model_version:
@@ -273,13 +252,10 @@ def mount_scored_table(con: Any, store: ProjectStore, mv_version: str | None, *,
         yield scored_src.strip('"'), scored_src
 
 
-def reconcile_link_type(settings_dict: Mapping[str, Any], cfg: Mapping[str, Any], num_tables: int) -> str:
-    from fused_engine.sqlutil import normalize_link_mode, resolve_link_type
+def reconcile_link_type(settings_or_lt: Any, cfg: Mapping[str, Any], num_tables: int) -> str:
+    from fused_engine.sqlutil import reconcile_link_type as _reconcile_link_type
 
-    stored_lt = settings_dict.get("link_type")
-    if num_tables >= 2 and normalize_link_mode(stored_lt) in ("dedupe", "dedupe_only"):
-        return resolve_link_type(dict(cfg), num_tables)
-    return resolve_link_type({"link_mode": stored_lt or cfg.get("link_mode", "dedupe_only")}, num_tables)
+    return _reconcile_link_type(settings_or_lt, cfg, num_tables)
 
 
 def count_decided_labels(session: Any) -> int:
@@ -293,41 +269,9 @@ def count_decided_labels(session: Any) -> int:
 
 
 def preferred_uid_from_cfg(cfg: Mapping[str, Any]) -> str | None:
-    top = str(cfg.get("unique_id_column_name") or "").strip()
-    if top and top != "unique_id":
-        return top
-    uids = {str(s["unique_id_col"]).strip() for s in (cfg.get("sources") or ()) if isinstance(s, dict) and s.get("unique_id_col") and str(s["unique_id_col"]).strip()}
-    return (next(iter(uids)) if len(uids) == 1 else None) or (top or None)
+    from fused_engine.sqlutil import preferred_uid_from_cfg as _preferred_uid_from_cfg
 
-
-def _validate_export_path_syntax(raw_dest: str, allowed_suffixes: tuple[str, ...]) -> Path:
-    from pathlib import Path
-
-    dest_str = raw_dest.strip()
-    if not dest_str or "\x00" in dest_str:
-        raise ValueError("Destination path cannot be empty or contain null bytes.")
-    p = Path(dest_str)
-    if ".." in p.parts or (bool(p.drive) and not p.is_absolute()):
-        raise ValueError("Path traversal or drive-relative paths are not allowed in destination path.")
-    if p.suffix.lower() not in allowed_suffixes:
-        raise ValueError(f"Destination path '{dest_str}' must end with {' or '.join(allowed_suffixes)}.")
-    return p
-
-
-def _resolve_in_project_export_dest(p: Path, store: ProjectStore) -> Path:
-    from fused_engine.export import resolve_export_destination
-
-    proj_dir = store.project_dir.resolve()
-    exp_dir = (store.project_dir / "exports").resolve()
-    if p.is_absolute():
-        res = resolve_export_destination(p, None)
-        if res.is_relative_to(proj_dir) and not res.is_relative_to(exp_dir):
-            raise ValueError("In-project exports must be saved inside the project exports/ directory.")
-        return res
-    cand = (exp_dir / p).resolve()
-    if not cand.is_relative_to(exp_dir):
-        raise ValueError("Relative destination path must remain inside exports/.")
-    return resolve_export_destination(cand, None)
+    return _preferred_uid_from_cfg(cfg)
 
 
 def write_safe_text_export(raw_dest: str, allowed_suffixes: tuple[str, ...], content: str, store: ProjectStore, *, error_code: str = "INVALID_EXPORT_DESTINATION") -> Path:
@@ -335,9 +279,7 @@ def write_safe_text_export(raw_dest: str, allowed_suffixes: tuple[str, ...], con
     from fused_engine.sqlutil import replace_atomic
 
     try:
-        p = _validate_export_path_syntax(raw_dest, allowed_suffixes)
-        has_proj = hasattr(store, "project_dir") and not getattr(store, "in_memory", False)
-        dest = _resolve_in_project_export_dest(p, store) if has_proj else resolve_export_destination(p, None)
+        dest = resolve_export_destination(raw_dest, store, allowed_suffixes=allowed_suffixes)
         tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp")
         try:
             tmp.write_text(content, encoding="utf-8")
@@ -398,7 +340,7 @@ def fetch_records_by_uids(  # noqa: C901  # ponytail: split when next touched
             if fallback_ucol == "unique_id":
                 fallback_ucol = u_col
             proj = ", ".join(f"_src.{escape_identifier(c)}" for c in cols)
-            sql = f"WITH __fuse_uid_set(__fuse_uid) AS (SELECT DISTINCT UNNEST(?::VARCHAR[])) SELECT {proj} FROM {escape_identifier(tbl_name)} AS _src JOIN __fuse_uid_set ON CAST(_src.{escape_identifier(u_col)} AS VARCHAR) = __fuse_uid_set.__fuse_uid"
+            sql = f"WITH __fuse_uid_set(__fuse_uid) AS (SELECT DISTINCT UNNEST(?::VARCHAR[])) SELECT {proj} FROM {escape_identifier(tbl_name)} AS _src JOIN __fuse_uid_set ON CAST(_src.{escape_identifier(u_col)} AS VARCHAR) = __fuse_uid_set.__fuse_uid"  # noqa: S608
             for d in con.execute(sql, [clean_uids]).to_arrow_table().to_pylist():
                 raw_u = d.get(u_col)
                 if raw_u is None:
@@ -425,14 +367,15 @@ def persist_project_seed(store: ProjectStore, seed: int) -> bool:
     from fused_engine.sqlutil import resolve_project_seed
 
     new_seed = int(seed)
-    with store._lock:
-        cfg = store.read_config()
+
+    def _mutate(cfg: dict[str, Any]) -> bool:
         changed = new_seed != resolve_project_seed(cfg)
         cfg["seed"] = new_seed
-        store.write_config(cfg)
-        if changed:
-            mark_seed_dependents_stale(store, new_seed, clear_caches=False)
+        return changed
+
+    changed = store.update_config(_mutate)
     if changed:
+        mark_seed_dependents_stale(store, new_seed, clear_caches=False)
         invalidate_cache_sync("profile")
         invalidate_cache_sync("charts")
     return changed

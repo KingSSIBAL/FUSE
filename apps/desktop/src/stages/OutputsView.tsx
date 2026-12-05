@@ -9,23 +9,22 @@ import { save } from '@tauri-apps/plugin-dialog';
 import { useQuery } from '@tanstack/react-query';
 import { idleOpenapiQuery, waitForJob, withQueryKey } from '@/api/client';
 import { queryKeys } from '@/api/queryKeys';
+import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useUIStore } from '@/state/useUIStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
 import { useEngine } from '@/context/EngineContext';
-import { formatInt, formatWeight } from '@/lib/format';
+import { formatInt, formatWeight, normalizeModelVer } from '@/lib/format';
 import { showToast } from '@/lib/toast';
-import { ClusterExplorer, type ClusterMetrics } from '@/features/dashboard/ClusterExplorer';
+import { CLUSTER_PAGE_SIZE, ClusterExplorer, type ClusterMetrics } from '@/features/dashboard/ClusterExplorer';
 import { IncrementalMatchingView } from '@/features/outputs/IncrementalMatchingView';
 
 export { IncrementalMatchingView };
 
 const EXCEL_ROW_LIMIT = 1_048_575;
-const normalizeModelVer = (raw: string | number): string => {
-  const s = String(raw).trim().replace(/^v+/i, '');
-  const m = /^0*(\d+)$/.exec(s);
-  return (m?.[1] ?? s) || '1';
-};
+// shortcut: caps client weight aggregation at /outputs/clusters max limit=5000, upgrade to server-side SQL weight summary if >5k multi-record clusters need KPIs
+const MAX_CLUSTER_SUMMARY_LIMIT = 5000;
+
 function getPairsExportMeta(
   exportType: 'clusters' | 'pairs',
   activeModelVersion: string | number,
@@ -69,35 +68,42 @@ export function ExportPanel({
   totalRows?: number | undefined; scoredPairsCount?: number | undefined; fullReady?: boolean | undefined; exportType?: 'clusters' | 'pairs' | undefined; onExportTypeChange?: ((next: 'clusters' | 'pairs') => void) | undefined; activeModelVersion?: string | number | undefined; clustersModelVersion?: string | number | undefined;
 }): React.JSX.Element {
   const { client } = useEngine();
-  const selectedProject = useUIStore((s) => s.selectedProject);
   const projectMetadata = useUIStore((s) => s.projectMetadata);
   const [internalExportType, setInternalExportType] = useState<'clusters' | 'pairs'>('clusters');
   const exportType = controlledExportType ?? internalExportType;
   const setExportType = onExportTypeChange ?? setInternalExportType;
-  const { activeVer, targetVer, needsFallbackPairs } = getPairsExportMeta(exportType, activeModelVersion, clustersModelVersion, scoredPairsCount, fullReady);
-  const fallbackPairsTotal = useFallbackPairsTotal(needsFallbackPairs, clustersModelVersion, selectedProject);
-  const effectiveRows = exportType === 'pairs' ? (needsFallbackPairs ? (fallbackPairsTotal ?? 0) : (scoredPairsCount ?? 0)) : totalRows;
-  const isExcelDisabled = effectiveRows > EXCEL_ROW_LIMIT;
 
   const [format, setFormat] = useState<'parquet' | 'csv' | 'xlsx'>('parquet');
   const [sanitizeOwasp, setSanitizeOwasp] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
+  const [isDownloadingPkg, setIsDownloadingPkg] = useState(false);
   const [completedMsg, setCompletedMsg] = useState<string | null>(null);
-  const mountedRef = useRef(true);
-  const projectRef = useRef(selectedProject);
   const exportingRef = useRef(false);
   const exportSeqRef = useRef(0);
-  projectRef.current = selectedProject;
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; exportingRef.current = false; exportSeqRef.current += 1; };
-  }, []);
-  useEffect(() => {
+  const downloadingRef = useRef(false);
+  const pkgSeqRef = useRef(0);
+
+  const { selectedProject, captureGuard } = useProjectGuard(() => {
     exportSeqRef.current += 1;
     exportingRef.current = false;
+    pkgSeqRef.current += 1;
+    downloadingRef.current = false;
     setIsExporting(false);
+    setIsDownloadingPkg(false);
     setCompletedMsg(null);
-  }, [selectedProject]);
+  });
+
+  useEffect(() => () => {
+    exportingRef.current = false;
+    exportSeqRef.current += 1;
+    downloadingRef.current = false;
+    pkgSeqRef.current += 1;
+  }, []);
+
+  const { activeVer, targetVer, needsFallbackPairs } = getPairsExportMeta(exportType, activeModelVersion, clustersModelVersion, scoredPairsCount, fullReady);
+  const fallbackPairsTotal = useFallbackPairsTotal(needsFallbackPairs, clustersModelVersion, selectedProject);
+  const effectiveRows = exportType === 'pairs' ? (needsFallbackPairs ? (fallbackPairsTotal ?? 0) : (scoredPairsCount ?? 0)) : totalRows;
+  const isExcelDisabled = effectiveRows > EXCEL_ROW_LIMIT;
 
   const q = client?.query ?? idleOpenapiQuery;
   const { data: pkgRaw } = useQuery({
@@ -111,9 +117,9 @@ export function ExportPanel({
   const handleExport = async () => {
     if (!client || exportingRef.current || (format === 'xlsx' && isExcelDisabled)) return;
     exportingRef.current = true;
+    const isProjectStale = captureGuard();
     const seq = ++exportSeqRef.current;
-    const reqProject = projectRef.current;
-    const isStale = () => !mountedRef.current || projectRef.current !== reqProject || exportSeqRef.current !== seq;
+    const isStale = () => isProjectStale() || exportSeqRef.current !== seq;
     setIsExporting(true); setCompletedMsg(null);
     let chosenPath = `${exportType}_v${targetVer}.${format}`;
     const projectDir = projectMetadata?.path?.trim().replace(/[\\/]+$/, '');
@@ -128,7 +134,7 @@ export function ExportPanel({
         if (!isStale()) {
           exportingRef.current = false;
           setIsExporting(false);
-          showToast.error('Failed to open file picker.', e instanceof Error ? e.message : 'Dialog error');
+          showToast.problem('Failed to open file picker', e instanceof Error ? e : 'Dialog error');
         }
         return;
       }
@@ -163,14 +169,18 @@ export function ExportPanel({
       if (jobId) {
         const st = (e as { status?: string } | null)?.status;
         useJobProgressStore.getState().updateProgress({ jobId, step: 'export', progress: 0, status: st === 'cancelled' || st === 'interrupted' ? st : 'failed', message: msg });
-        showToast.error(msg || 'Export job terminated with error');
-      } else showToast.error('Export failed.', msg);
+        showToast.problem('', e instanceof Error && !e.message.trim() ? 'Export job terminated with error' : (e || 'Export job terminated with error'));
+      } else showToast.problem('Export failed', e);
     }
   };
 
   const handleDownloadModelPackage = async () => {
-    if (!client) return;
-    const reqProject = projectRef.current;
+    if (!client || downloadingRef.current) return;
+    downloadingRef.current = true;
+    setIsDownloadingPkg(true);
+    const isProjectStale = captureGuard();
+    const seq = ++pkgSeqRef.current;
+    const isStale = () => isProjectStale() || pkgSeqRef.current !== seq;
     const cleanVer = targetVer.trim().replace(/^v+/i, '') || '1';
     const defaultFilename = `fuse_model_v${cleanVer}_package.json`;
     const projectDir = projectMetadata?.path?.trim().replace(/[\\/]+$/, '');
@@ -178,14 +188,14 @@ export function ExportPanel({
     try {
       if (isTauri()) {
         const pickedPath = await save({ defaultPath: defaultSavePath, filters: [{ name: 'JSON', extensions: ['json'] }] });
-        if (!mountedRef.current || projectRef.current !== reqProject || !pickedPath) return;
+        if (isStale() || !pickedPath) return;
         await client.get('/api/v1/outputs/model-package', { model_version: cleanVer, destination_path: pickedPath });
-        if (!mountedRef.current || projectRef.current !== reqProject) return;
+        if (isStale()) return;
         showToast.success(`Downloaded ${pickedPath}.`);
         return;
       }
       const data = targetVer === activeVer && pkg ? pkg : await client.get<Record<string, unknown>>('/api/v1/outputs/model-package', { model_version: cleanVer });
-      if (!mountedRef.current || projectRef.current !== reqProject) return;
+      if (isStale()) return;
       if (typeof URL.createObjectURL === 'function') {
         const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
         const objUrl = URL.createObjectURL(blob);
@@ -199,8 +209,13 @@ export function ExportPanel({
       }
       showToast.success(`Downloaded ${defaultFilename}.`);
     } catch (e: unknown) {
-      if (mountedRef.current && projectRef.current === reqProject) {
-        showToast.error('Failed to download model package.', e instanceof Error ? e.message : String(e));
+      if (!isStale()) {
+        showToast.problem('Failed to download model package', e);
+      }
+    } finally {
+      if (!isStale()) {
+        downloadingRef.current = false;
+        setIsDownloadingPkg(false);
       }
     }
   };
@@ -242,7 +257,7 @@ export function ExportPanel({
               : `est. ~${((effectiveRows * 120) / (1024 * 1024)).toFixed(1)} MB (${formatInt(effectiveRows)} ${exportType === 'pairs' ? 'pairs' : 'records'})`}
           </Text>
           <Group gap="xs">
-            <Button size="xs" variant="default" data-testid="export-model-package-btn" leftSection={<FileText size={14} />} onClick={() => { void handleDownloadModelPackage(); }}>Download Model Package (.json)</Button>
+            <Button size="xs" variant="default" data-testid="export-model-package-btn" loading={isDownloadingPkg} disabled={isDownloadingPkg} leftSection={<FileText size={14} />} onClick={() => { void handleDownloadModelPackage(); }}>Download Model Package (.json)</Button>
             <Button size="xs" data-testid="export-dataset-btn" loading={isExporting} disabled={format === 'xlsx' && isExcelDisabled} leftSection={<DownloadCloud size={14} />} onClick={() => { void handleExport(); }}>{isExporting ? 'Streaming Export...' : `Export as ${format.toUpperCase()}`}</Button>
           </Group>
         </Group>
@@ -295,12 +310,32 @@ function resolveClusterEdgeCount(r: ClusterWeightSummaryRow): number {
   return Math.max(1, r.size - 1);
 }
 
-function ClusterWeightSummaryPanel({ rows }: { rows: ClusterWeightSummaryRow[] }): React.JSX.Element {
+function resolveMultiRecordClusterCount(clusterMetrics?: ClusterMetrics | null): number | undefined {
+  if (typeof clusterMetrics?.multi_record_clusters === 'number') return clusterMetrics.multi_record_clusters;
+  if (typeof clusterMetrics?.total_clusters === 'number' && typeof clusterMetrics?.singletons === 'number') {
+    return Math.max(0, clusterMetrics.total_clusters - clusterMetrics.singletons);
+  }
+  return undefined;
+}
+
+function ClusterWeightSummaryPanel({
+  rows, clusterMetrics,
+}: {
+  rows: ClusterWeightSummaryRow[];
+  clusterMetrics?: ClusterMetrics | null | undefined;
+}): React.JSX.Element {
   const weighted = useMemo(
     () => rows.filter((r) => typeof r.min_weight === 'number' || typeof r.max_weight === 'number' || typeof r.mean_weight === 'number'),
     [rows],
   );
   const { minW, meanW, maxW } = useMemo(() => {
+    const multiCount = resolveMultiRecordClusterCount(clusterMetrics);
+    const isTruncated = multiCount !== undefined
+      ? multiCount > MAX_CLUSTER_SUMMARY_LIMIT || (rows.length >= CLUSTER_PAGE_SIZE && multiCount > rows.length)
+      : rows.length >= CLUSTER_PAGE_SIZE && (clusterMetrics?.total_clusters === undefined || clusterMetrics.total_clusters > rows.length);
+    if (isTruncated) {
+      return { minW: null, meanW: null, maxW: null };
+    }
     const mins = weighted.map((r) => r.min_weight).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
     const maxs = weighted.map((r) => r.max_weight).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
     let wSum = 0, eSum = 0;
@@ -316,7 +351,7 @@ function ClusterWeightSummaryPanel({ rows }: { rows: ClusterWeightSummaryRow[] }
       meanW: eSum > 0 ? wSum / eSum : null,
       maxW: maxs.length > 0 ? Math.max(...maxs) : null,
     };
-  }, [weighted]);
+  }, [clusterMetrics, rows.length, weighted]);
   return (
     <Stack gap="sm">
       <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="sm" data-testid="cluster-weight-summary-cards">
@@ -372,9 +407,16 @@ export function OutputsView(): React.JSX.Element {
 
   const { data: metricsData } = useQuery({ ...withQueryKey([...queryKeys.dashboard.clusterMetrics(clustersVerStr), selectedProject] as const, q.queryOptions('get', '/api/v1/dashboard/cluster-metrics', mQuery)), enabled: Boolean(client), retry: false });
   const { data: kpisData } = useQuery({ ...withQueryKey([...queryKeys.dashboard.kpis(clustersVerStr), selectedProject] as const, q.queryOptions('get', '/api/v1/dashboard/kpis', mQuery)), enabled: Boolean(client), retry: false });
+  const clusterMetrics = useMemo<ClusterMetrics | null>(() => (!metricsData && !kpisData ? null : { ...kpisData, ...metricsData, ...(typeof kpisData?.total_records === 'number' ? { total_records: kpisData.total_records } : {}) }), [metricsData, kpisData]);
+  const multiClusterCount = clusterMetrics?.multi_record_clusters ?? 0;
+  const summaryLimit = multiClusterCount > CLUSTER_PAGE_SIZE ? Math.min(MAX_CLUSTER_SUMMARY_LIMIT, multiClusterCount) : CLUSTER_PAGE_SIZE;
+  const initialClusterParams = useMemo(
+    () => ({ ...(clustersVerStr ? { model_version: clustersVerStr } : {}), limit: summaryLimit, offset: 0 }),
+    [clustersVerStr, summaryLimit],
+  );
   const { data: clusterSummaryData } = useQuery({
-    queryKey: queryKeys.outputs.clusters(clustersVerStr, selectedProject),
-    queryFn: async () => (client ? client.get<ClusterWeightSummaryRow[]>('/api/v1/outputs/clusters', clustersVerStr ? { model_version: clustersVerStr } : undefined) : []),
+    queryKey: [...queryKeys.outputs.clusters(clustersVerStr, selectedProject), 0, summaryLimit, 0],
+    queryFn: async ({ signal }) => (client ? client.get<ClusterWeightSummaryRow[]>('/api/v1/outputs/clusters', initialClusterParams, { signal }) : []),
     enabled: Boolean(client) && currentTab === 'clusters',
     retry: false,
   });
@@ -383,7 +425,6 @@ export function OutputsView(): React.JSX.Element {
   const [exportType, setExportType] = useState<'clusters' | 'pairs'>('clusters');
   const { needsFallbackPairs } = getPairsExportMeta(exportType, projectMetadata?.activeModelVersion ?? 1, rawClustersVer ?? undefined, predictStatus?.scored_pairs_count, predictStatus?.full_ready);
   const fallbackPairsTotal = useFallbackPairsTotal(needsFallbackPairs, rawClustersVer ?? undefined, selectedProject);
-  const clusterMetrics = useMemo<ClusterMetrics | null>(() => (!metricsData && !kpisData ? null : { ...kpisData, ...metricsData, ...(typeof kpisData?.total_records === 'number' ? { total_records: kpisData.total_records } : {}) }), [metricsData, kpisData]);
   const totalRows = clusterMetrics?.total_records ?? (projectMetadata as { totalRows?: number } | null)?.totalRows ?? clusterMetrics?.total_clusters ?? 0;
   const exportRowCount = exportType === 'pairs' ? (needsFallbackPairs ? (fallbackPairsTotal ?? 0) : (predictStatus?.scored_pairs_count ?? 0)) : totalRows;
 
@@ -392,7 +433,7 @@ export function OutputsView(): React.JSX.Element {
       <div><Group gap="xs"><DownloadCloud size={20} className="text-primary" aria-hidden="true" /><Title order={1} fz={24} lh="32px" fw={600}>Clusters, Incremental Linkage &amp; Output Export</Title></Group><Text size="xs" c="dimmed">Inspect resolved entity clusters, perform incremental matching, or export datasets with provenance metadata</Text></div>
       <Tabs keepMounted={false} value={currentTab} onChange={(v) => { if (v) setActiveSubStep('outputs', v); }}>
         <Tabs.List><Tabs.Tab value="clusters" leftSection={<Network size={14} />}>Clusters &amp; Graph</Tabs.Tab><Tabs.Tab value="export" leftSection={<DownloadCloud size={14} />}>Export Datasets</Tabs.Tab><Tabs.Tab value="incremental" leftSection={<GitMerge size={14} />}>Incremental Matching</Tabs.Tab></Tabs.List>
-        <Tabs.Panel value="clusters" pt="md"><Stack gap="md"><ClusterWeightSummaryPanel rows={clusterSummaryRows} /><ClusterExplorer {...(clustersVerStr ? { modelVersion: clustersVerStr } : {})} clusterMetrics={clusterMetrics} /></Stack></Tabs.Panel>
+        <Tabs.Panel value="clusters" pt="md"><Stack gap="md"><ClusterWeightSummaryPanel rows={clusterSummaryRows} clusterMetrics={clusterMetrics} /><ClusterExplorer {...(clustersVerStr ? { modelVersion: clustersVerStr } : {})} clusterMetrics={clusterMetrics} /></Stack></Tabs.Panel>
         <Tabs.Panel value="export" pt="md"><Stack gap="md"><ExportProgressBanner totalRows={exportRowCount} /><ExportPanel totalRows={totalRows} scoredPairsCount={predictStatus?.scored_pairs_count} fullReady={predictStatus?.full_ready} exportType={exportType} onExportTypeChange={setExportType} activeModelVersion={projectMetadata?.activeModelVersion ?? 1} {...(predictStatus?.clusters_model_version != null ? { clustersModelVersion: predictStatus.clusters_model_version } : {})} /></Stack></Tabs.Panel>
         <Tabs.Panel value="incremental" pt="md"><IncrementalMatchingView /></Tabs.Panel>
       </Tabs>

@@ -1,9 +1,11 @@
-"""Unit tests for gated k-truss hairball cascade and MaxST bottleneck confidence."""
+"""Unit and Hypothesis property tests for gated k-truss hairball cascade and MaxST bottleneck confidence."""
 
 from __future__ import annotations
 
 import igraph as ig  # type: ignore[import-untyped]
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from fused_engine.cluster import correlation as corr_mod
 from fused_engine.cluster.correlation import compute_edge_trussness, compute_maxst_bottleneck_confidence, detect_hairball_ktruss_cascade
@@ -19,34 +21,28 @@ def _complete_bipartite(left: int, right: int) -> ig.Graph:
 
 
 def test_edge_trussness_handles_empty_invalid_and_duplicate_edges() -> None:
-    # Arrange / Act / Assert
     assert compute_edge_trussness([], 0) == {}
     assert compute_edge_trussness([], 5) == {}
     assert compute_edge_trussness([(0, 0), (-1, 2), (1, 9)], 3) == {}
 
-    # Reversed and duplicate edges of a triangle collapse to canonical (u < v)
     truss = compute_edge_trussness([(2, 0), (0, 1), (1, 2), (1, 0), (0, 0)], 3)
     assert truss == {(0, 1): 3, (0, 2): 3, (1, 2): 3}
 
 
 def test_edge_trussness_exact_on_pair_diamond_cliques_and_bipartite() -> None:
-    # Arrange
     k2_edges = [(0, 1)]
     diamond_edges = [(0, 1), (0, 2), (1, 2), (0, 3), (1, 3)]
     k4_edges = _clique_edges(0, 4)
     k5_edges = _clique_edges(0, 5)
     k33_edges = [(i, 3 + j) for i in range(3) for j in range(3)]
 
-    # Act
     truss_k2 = compute_edge_trussness(k2_edges, 2)
     truss_diamond = compute_edge_trussness(diamond_edges, 4)
     truss_k4 = compute_edge_trussness(k4_edges, 4)
     truss_k5 = compute_edge_trussness(k5_edges, 5)
     truss_k33 = compute_edge_trussness(k33_edges, 6)
 
-    # Assert
     assert truss_k2 == {(0, 1): 2}
-    # Shared diagonal (0, 1) has initial support 2, but peels to 3-truss once outer edges peel
     assert all(k == 3 for k in truss_diamond.values())
     assert len(truss_diamond) == 5
     assert all(k == 4 for k in truss_k4.values())
@@ -55,13 +51,8 @@ def test_edge_trussness_exact_on_pair_diamond_cliques_and_bipartite() -> None:
 
 
 def test_edge_trussness_distinguishes_bridges_from_cliques() -> None:
-    # Arrange: two K4 cliques linked by 2 parallel bridges (0, 4) and (1, 5)
     edges = _clique_edges(0, 4) + _clique_edges(4, 4) + [(0, 4), (1, 5)]
-
-    # Act
     truss = compute_edge_trussness(edges, 8)
-
-    # Assert
     assert truss[(0, 4)] == 2
     assert truss[(1, 5)] == 2
     for e in _clique_edges(0, 4) + _clique_edges(4, 4):
@@ -69,7 +60,6 @@ def test_edge_trussness_distinguishes_bridges_from_cliques() -> None:
 
 
 def test_hairball_cascade_preserves_pairs_small_graphs_and_clean_cliques() -> None:
-    # Arrange
     empty_4 = ig.Graph(n=4, edges=[], directed=False)
     pair = ig.Graph(n=2, edges=[(0, 1)], directed=False)
     triangle = ig.Graph.Full(3)
@@ -77,7 +67,6 @@ def test_hairball_cascade_preserves_pairs_small_graphs_and_clean_cliques() -> No
     k4 = ig.Graph.Full(4)
     k6 = ig.Graph.Full(6)
 
-    # Act / Assert
     assert detect_hairball_ktruss_cascade(empty_4) is False
     assert detect_hairball_ktruss_cascade(pair) is False
     assert detect_hairball_ktruss_cascade(triangle) is False
@@ -86,22 +75,23 @@ def test_hairball_cascade_preserves_pairs_small_graphs_and_clean_cliques() -> No
     assert detect_hairball_ktruss_cascade(k6) is False
 
 
-def test_hairball_cascade_preserves_clean_bipartite_blocks() -> None:
-    # Arrange: bridge-free complete bipartite blocks with density >= 0.45
+def test_hairball_cascade_preserves_clean_bipartite_blocks_including_asymmetric_k26() -> None:
+    """Verify W3-S3-02: bipartite density |E| / (n0 * n1) >= 0.75 preserves K_{2,6} (overall simple density 12/28 < 0.45)."""
     k22 = _complete_bipartite(2, 2)
     k23 = _complete_bipartite(2, 3)
     k33 = _complete_bipartite(3, 3)
     k44 = _complete_bipartite(4, 4)
+    k26 = _complete_bipartite(2, 6)
 
-    # Act / Assert
     assert detect_hairball_ktruss_cascade(k22) is False
     assert detect_hairball_ktruss_cascade(k23) is False
     assert detect_hairball_ktruss_cascade(k33) is False
     assert detect_hairball_ktruss_cascade(k44) is False
+    assert k26.density() < 0.45
+    assert detect_hairball_ktruss_cascade(k26) is False
 
 
 def test_hairball_cascade_detects_bowties_parallel_bridges_and_chains() -> None:
-    # Arrange
     bowtie_k3 = ig.Graph(n=6, edges=_clique_edges(0, 3) + _clique_edges(3, 3) + [(0, 3)], directed=False)
     bowtie_k4 = ig.Graph(n=8, edges=_clique_edges(0, 4) + _clique_edges(4, 4) + [(0, 4)], directed=False)
     parallel_bridge = ig.Graph(n=8, edges=_clique_edges(0, 4) + _clique_edges(4, 4) + [(0, 4), (1, 5)], directed=False)
@@ -109,7 +99,6 @@ def test_hairball_cascade_detects_bowties_parallel_bridges_and_chains() -> None:
     chain_3_parallel = ig.Graph(n=12, edges=_clique_edges(0, 4) + _clique_edges(4, 4) + _clique_edges(8, 4) + [(0, 4), (1, 5), (6, 8), (7, 9)], directed=False)
     sparse_ring = ig.Graph.Ring(6)
 
-    # Act / Assert
     assert detect_hairball_ktruss_cascade(bowtie_k3) is True
     assert detect_hairball_ktruss_cascade(bowtie_k4) is True
     assert len(parallel_bridge.bridges()) == 0
@@ -121,46 +110,73 @@ def test_hairball_cascade_detects_bowties_parallel_bridges_and_chains() -> None:
 
 
 def test_hairball_cascade_fiedler_fallback_detects_triangle_supported_bridge() -> None:
-    # Arrange: two K4 cliques joined by triangle-supported bridge (0, 4), (0, 5)
-    # Neither g.bridges() nor trussness <= 2 peeling disconnects this graph.
     edges = _clique_edges(0, 4) + _clique_edges(4, 4) + [(0, 4), (0, 5)]
     g = ig.Graph(n=8, edges=edges, directed=False)
     truss = compute_edge_trussness(edges, 8)
 
-    # Act
     is_hairball = detect_hairball_ktruss_cascade(g)
 
-    # Assert
     assert len(g.bridges()) == 0
     assert min(truss.values()) >= 3
     assert is_hairball is True
 
 
 def test_maxst_bottleneck_edge_cases_and_validation() -> None:
-    # Arrange
     empty = ig.Graph(n=0, edges=[], directed=False)
     singleton = ig.Graph(n=1, edges=[], directed=False)
     two_isolated = ig.Graph(n=2, edges=[], directed=False)
     disjoint_pairs = ig.Graph(n=4, edges=[(0, 1), (2, 3)], directed=False)
     pair = ig.Graph(n=2, edges=[(0, 1)], directed=False)
 
-    # Act / Assert
     assert compute_maxst_bottleneck_confidence(empty, []) == pytest.approx(1.0)
     assert compute_maxst_bottleneck_confidence(singleton, []) == pytest.approx(1.0)
     assert compute_maxst_bottleneck_confidence(two_isolated, []) == pytest.approx(0.0)
     assert compute_maxst_bottleneck_confidence(disjoint_pairs, [0.95, 0.95]) == pytest.approx(0.0)
     assert compute_maxst_bottleneck_confidence(pair, [0.87]) == pytest.approx(0.87)
+    assert compute_maxst_bottleneck_confidence(pair, [0.0]) == 0.0
+    assert compute_maxst_bottleneck_confidence(pair, [1.0]) == 1.0
 
     with pytest.raises(ValueError, match="edge_probs length"):
         compute_maxst_bottleneck_confidence(pair, [0.8, 0.9])
-    with pytest.raises(ValueError, match="finite"):
-        compute_maxst_bottleneck_confidence(pair, [float("nan")])
-    with pytest.raises(ValueError, match="finite"):
-        compute_maxst_bottleneck_confidence(pair, [float("inf")])
+    for bad_p in (float("nan"), float("inf"), -0.01, 1.01, True):
+        with pytest.raises(ValueError, match="finite"):
+            compute_maxst_bottleneck_confidence(pair, [bad_p])
+
+
+def test_simple_undirected_graph_validation_and_size_caps() -> None:
+    """Verify W3-S3-01 vertex/edge caps + active vertex compression and W3-S3-02 simple undirected graph guards."""
+    g_dir = ig.Graph(n=4, edges=[(0, 1), (1, 2)], directed=True)
+    g_loop = ig.Graph(n=4, edges=[(0, 0), (0, 1)], directed=False)
+    g_multi = ig.Graph(n=4, edges=[(0, 1), (0, 1)], directed=False)
+    for bad_g, match in ((g_dir, "undirected"), (g_loop, "self-loops"), (g_multi, "multiple")):
+        with pytest.raises(ValueError, match=match):
+            detect_hairball_ktruss_cascade(bad_g)
+        with pytest.raises(ValueError, match=match):
+            compute_maxst_bottleneck_confidence(bad_g, [0.5, 0.5])
+
+    # Active vertex compression: sparse triangle inside n_vertices = 49_999 runs without allocating 50k sets
+    sparse_tri = compute_edge_trussness([(0, 25_000), (25_000, 49_998), (0, 49_998)], 49_999)
+    assert sparse_tri == {(0, 25_000): 3, (0, 49_998): 3, (25_000, 49_998): 3}
+
+    with pytest.raises(ValueError, match="exceeds trussness cap"):
+        compute_edge_trussness([(0, 1)], 10, max_vertices=5)
+    with pytest.raises(ValueError, match="exceeds trussness cap"):
+        compute_edge_trussness([(0, 1), (1, 2), (0, 2)], 4, max_edges=2)
+    with pytest.raises(ValueError, match="max_vertices"):
+        compute_edge_trussness([(0, 1)], 2, max_vertices=0)
+    with pytest.raises(ValueError, match="n_vertices"):
+        compute_edge_trussness([(0, 1)], True)
+    with pytest.raises(ValueError, match="Edge endpoints"):
+        compute_edge_trussness([(True, 1)], 3)
+
+    g_k4 = ig.Graph.Full(4)
+    assert detect_hairball_ktruss_cascade(g_k4, max_vertices=3) is True
+    assert detect_hairball_ktruss_cascade(g_k4, max_edges=5) is True
+    with pytest.raises(ValueError, match="max_vertices"):
+        detect_hairball_ktruss_cascade(g_k4, max_vertices=True)
 
 
 def test_maxst_bottleneck_separates_clean_cliques_from_bridged_barbells() -> None:
-    # Arrange: clean K4 clique with one weak noisy edge vs bridged barbells and 3-clique chain
     k4_edges = _clique_edges(0, 4)
     g_clean = ig.Graph(n=4, edges=k4_edges, directed=False)
     clean_probs = [0.95] * len(k4_edges)
@@ -178,14 +194,12 @@ def test_maxst_bottleneck_separates_clean_cliques_from_bridged_barbells() -> Non
     g_chain = ig.Graph(n=12, edges=chain_edges, directed=False)
     chain_probs = [0.95] * 18 + [0.70, 0.35]
 
-    # Act
     conf_clean = compute_maxst_bottleneck_confidence(g_clean, clean_probs)
     conf_noisy_clique = compute_maxst_bottleneck_confidence(g_clean, noisy_clique_probs)
     conf_barbell = compute_maxst_bottleneck_confidence(g_barbell, barbell_probs)
     conf_parallel = compute_maxst_bottleneck_confidence(g_parallel, parallel_probs)
     conf_chain = compute_maxst_bottleneck_confidence(g_chain, chain_probs)
 
-    # Assert
     assert conf_clean == pytest.approx(0.95)
     assert conf_noisy_clique == pytest.approx(0.95)
     assert conf_barbell == pytest.approx(0.42)
@@ -195,26 +209,21 @@ def test_maxst_bottleneck_separates_clean_cliques_from_bridged_barbells() -> Non
 
 
 def test_ktruss_gating_n4_boundary_two_k3_bridge_and_sparse_bipartite() -> None:
-    """Verify exact n==4 gate, two K3 triangles joined by 2-truss bridge, and sparse bipartite (<0.45) hairball detection."""
-    # n=4 path (0-1-2-3): must be flagged (kills n < 4 -> n < 5)
     g_p4 = ig.Graph(n=4, edges=[(0, 1), (1, 2), (2, 3)])
     assert detect_hairball_ktruss_cascade(g_p4) is True
 
-    # Two K3 triangles joined by 2 parallel edges (no 1-edge bridges, trussness of bridge edges == 2, triangles == 3)
     g_2k3 = ig.Graph(n=6, edges=[(0, 1), (1, 2), (0, 2), (3, 4), (4, 5), (3, 5), (0, 3), (1, 4)])
     tr = compute_edge_trussness(g_2k3.get_edgelist(), g_2k3.vcount())
     assert tr[(0, 3)] == 2
     assert tr[(0, 1)] == 3
     assert detect_hairball_ktruss_cascade(g_2k3) is True
 
-    # Sparse bipartite cycle C8 (density = 8/28 = 0.286 < 0.45, no bridges): must be flagged as hairball
     g_c8 = ig.Graph.Ring(8, circular=True)
     assert g_c8.is_bipartite()
     assert detect_hairball_ktruss_cascade(g_c8) is True
 
 
 def test_normalized_laplacian_fiedler_exact_spectra_and_edge_cases() -> None:
-    """Verify exact Fiedler values on non-regular graphs, disconnected graphs, K2, and K1."""
     g_star = ig.Graph.Star(5, mode="undirected")
     g_path4 = ig.Graph(n=4, edges=[(0, 1), (1, 2), (2, 3)], directed=False)
     g_disconn = ig.Graph(n=4, edges=[(0, 1), (2, 3)], directed=False)
@@ -232,14 +241,11 @@ def test_normalized_laplacian_fiedler_exact_spectra_and_edge_cases() -> None:
     assert 0.0 < corr_mod._normalized_laplacian_fiedler(g_p40) < 0.05
 
 
-def test_truss_cascading_peel_oob_boundaries_and_non_disconnecting_two_truss() -> None:
-    """Verify multi-decrement cascading peeling, exact OOB bounds, 3-truss + 2-truss chord, and exact 0.45 bipartite."""
-    # Exact u == n_vertices and v == n_vertices out-of-bounds edges must be ignored
+def test_truss_cascading_peel_oob_boundaries_and_bipartite_075_boundary() -> None:
+    """Verify cascading peel, OOB bounds, 3-truss + 2-truss chord, exact 0.75 bipartite density gate, and disconnected bipartite."""
     assert compute_edge_trussness([(3, 1), (1, 3), (-1, 0), (0, -1)], 3) == {}
     assert compute_edge_trussness([(0, 1), (3, 0), (1, 3)], 3) == {(0, 1): 2}
 
-    # Overlapping 4-truss (K4 on 0..3) + two 3-truss triangles sharing (0, 1):
-    # (0, 1) starts with support 4 and cascades down twice to trussness 4 as outer 3-truss edges peel.
     cascade_edges = [*_clique_edges(0, 4), (0, 4), (1, 4), (0, 5), (1, 5)]
     tr_cascade = compute_edge_trussness(cascade_edges, 6)
     for e in _clique_edges(0, 4):
@@ -247,20 +253,58 @@ def test_truss_cascading_peel_oob_boundaries_and_non_disconnecting_two_truss() -
     for e in [(0, 4), (1, 4), (0, 5), (1, 5)]:
         assert tr_cascade[e] == 3
 
-    # Clean connected 3-truss strip with one non-disconnecting 2-truss chord (0, 5)
     edges_3t = [(0, 1), (0, 2), (1, 2), (1, 3), (2, 3), (2, 4), (3, 4), (3, 5), (4, 5), (0, 5)]
     g_3t = ig.Graph(n=6, edges=edges_3t, directed=False)
     tr_3t = compute_edge_trussness(edges_3t, 6)
     assert tr_3t[(0, 5)] == 2
     assert all(k == 3 for e, k in tr_3t.items() if e != (0, 5))
-    assert len(g_3t.bridges()) == 0
     assert detect_hairball_ktruss_cascade(g_3t) is False
 
-    # Exact density == 0.45 bridge-free bipartite (n=16, m=54 => 54/120 == 0.45)
-    bip_edges = [(i, 8 + j) for i in range(8) for j in range(8) if not (i == j or (i == 0 and j == 1) or (i == 1 and j == 2))]
-    g_bip45 = ig.Graph(n=16, edges=bip_edges, directed=False)
-    assert g_bip45.ecount() == 54
-    assert g_bip45.density() == pytest.approx(0.45)
-    assert g_bip45.is_bipartite()
-    assert len(g_bip45.bridges()) == 0
-    assert detect_hairball_ktruss_cascade(g_bip45) is False
+    # Exact bipartite density == 48 / 64 == 0.75 (6-regular 8x8 bridge-free bipartite) -> False, vs 47 / 64 < 0.75 -> True
+    bip_48 = [(i, 8 + j) for i in range(8) for j in range(8) if (j - i) % 8 not in (0, 1)]
+    g_bip75 = ig.Graph(n=16, edges=bip_48, directed=False)
+    assert g_bip75.ecount() == 48
+    assert detect_hairball_ktruss_cascade(g_bip75) is False
+
+    g_bip_below = ig.Graph(n=16, edges=bip_48[:-1], directed=False)
+    assert g_bip_below.ecount() == 47
+    assert detect_hairball_ktruss_cascade(g_bip_below) is True
+
+    # Disconnected K_{10,10} + K_{2,2} has bipartite density 104 / 144 < 0.75, and K_{20,20} + K_{2,2} has 404 / 484 > 0.75 -> still hairball!
+    disconn_edges = [(i, 20 + j) for i in range(20) for j in range(20)] + [(40 + i, 42 + j) for i in range(2) for j in range(2)]
+    g_disconn_bip = ig.Graph(n=44, edges=disconn_edges, directed=False)
+    assert detect_hairball_ktruss_cascade(g_disconn_bip) is True
+
+
+@st.composite
+def _simple_graph_and_probs(draw: st.DrawFn) -> tuple[int, list[tuple[int, int]], list[float], int, int]:
+    n = draw(st.integers(min_value=2, max_value=9))
+    all_pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
+    chosen = draw(st.lists(st.sampled_from(all_pairs), min_size=1, max_size=len(all_pairs), unique=True))
+    probs = [draw(st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False)) for _ in chosen]
+    a = draw(st.integers(min_value=2, max_value=6))
+    b = draw(st.integers(min_value=2, max_value=6))
+    return n, chosen, probs, a, b
+
+
+@given(data=_simple_graph_and_probs())
+@settings(max_examples=40, deadline=None)
+def test_property_trussness_maxst_and_complete_bipartite_invariants(data: tuple[int, list[tuple[int, int]], list[float], int, int]) -> None:
+    """Property (W3-S3-06): trussness >= 2 & reversal-invariant, MaxST bottleneck in [min(p), max(p)], and K_{a,b} never flagged hairball."""
+    n, edges, probs, a, b = data
+    tr = compute_edge_trussness(edges, n)
+    tr_rev = compute_edge_trussness([(v, u) for u, v in reversed(edges)], n)
+    assert tr == tr_rev
+    assert len(tr) == len(edges)
+    assert all(2 <= k <= n for k in tr.values())
+
+    g = ig.Graph(n=n, edges=edges, directed=False)
+    conf = compute_maxst_bottleneck_confidence(g, probs)
+    if bool(g.is_connected()):
+        assert min(probs) - 1e-12 <= conf <= max(probs) + 1e-12
+        boosted = [min(1.0, p + 0.05) for p in probs]
+        assert compute_maxst_bottleneck_confidence(g, boosted) >= conf - 1e-12
+    else:
+        assert conf == 0.0
+
+    assert detect_hairball_ktruss_cascade(_complete_bipartite(a, b)) is False

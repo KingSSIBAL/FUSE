@@ -937,7 +937,7 @@ def test_score_pairs_chunked_mtime_and_retention_defaults(ephemeral_duckdb_con: 
         ctx.record_checkpoint("score_chunk", s_target.name, str(s_target), 1, 1)
         assert pred_mod._is_score_chunk_cached(ctx, s_target, "slice_1_part_1", dat_pq) is True
 
-    # score_pairs_chunked resets _settings_obj retention flags, passes overwrite=True, and uses default (500, 900) progress_range
+    # score_pairs_chunked passes skinny retention flags to score_blocked_pairs_chunk without mutating fake_lnk._settings_obj
     sobj = type("_S", (), {"_retain_matching_columns": True, "_retain_intermediate_calculation_columns": True})()
     fake_lnk: Any = MagicMock(_settings_obj=sobj)
     seen_kw: list[dict[str, Any]] = []
@@ -958,9 +958,9 @@ def test_score_pairs_chunked_mtime_and_retention_defaults(ephemeral_duckdb_con: 
         b2 = tmp_path / "blocked_slice_2_part_1.parquet"
         pq.write_table(pa.table({"unique_id_l": [3], "unique_id_r": [4], "match_weight": [1.0]}), b2)
         pred_mod.score_pairs_chunked(con, tmp_path, tmp_path / "out_sp2", linker=fake_lnk, ctx=ctx2, blocked_files=[dat_pq, b2])
-    assert sobj._retain_matching_columns is False
-    assert sobj._retain_intermediate_calculation_columns is False
-    assert all(k["overwrite"] is True for k in seen_kw)
+    assert sobj._retain_matching_columns is True
+    assert sobj._retain_intermediate_calculation_columns is True
+    assert all(k["retain_matching_columns"] is False and k["retain_intermediate_calculation_columns"] is False and k["overwrite"] is True for k in seen_kw)
     assert prog_s == [(700, 1000), (900, 1000)]
 
 

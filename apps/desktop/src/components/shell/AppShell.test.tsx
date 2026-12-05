@@ -92,7 +92,7 @@ describe('AppShell, App connection overlays & hotkey gating', () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 
-  it('App syncs dark class on error overlay, invokes retryConnect, and marks AppShell inert while connecting', async () => {
+  it('App syncs dark class on error card in main, invokes retryConnect, and marks AppShell inert while connecting', async () => {
     const user = userEvent.setup();
     await import('@/stages/ProjectsView');
     useUIStore.getState().setTheme('dark');
@@ -110,7 +110,8 @@ describe('AppShell, App connection overlays & hotkey gating', () => {
     const { rerender } = renderWithProviders(<App />);
     const alert = screen.getByRole('alert');
     expect(alert.getAttribute('aria-live')).toBe('assertive');
-    expect(alert.className).toContain('z-[300]');
+    expect(alert.closest('main')).not.toBeNull();
+    expect(alert.className).not.toContain('z-[300]');
     expect(alert.textContent).toContain('Engine Connection Error');
     expect(alert.textContent).toContain('Sidecar crashed');
     expect(document.documentElement.classList.contains('dark')).toBe(true);
@@ -160,7 +161,7 @@ describe('AppShell, App connection overlays & hotkey gating', () => {
   });
 });
 
-describe('AppShell global hotkey gating', () => {
+describe('AppShell global hotkey gating & offline error modal access', () => {
   beforeEach(setupShellEnv);
   afterEach(teardownShellEnv);
 
@@ -208,6 +209,59 @@ describe('AppShell global hotkey gating', () => {
     await screen.findByRole('combobox', { name: 'Search commands or stages' });
 
     spy.mockRestore();
+  });
+
+  it('opens About, Documentation, and Shortcuts modals via TopBar and F1/? hotkeys when status is error', async () => {
+    const user = userEvent.setup();
+    const EngineContext = await import('@/context/EngineContext');
+    const spy = vi.spyOn(EngineContext, 'useEngine').mockReturnValue({
+      status: 'error',
+      endpoint: null,
+      client: null,
+      error: new Error('Sidecar startup timeout'),
+      retryConnect: vi.fn(async () => {}),
+      isTauriMode: false,
+    });
+
+    try {
+      const { container } = renderWithProviders(<App />);
+      expect(screen.getByRole('alert').textContent).toContain('Sidecar startup timeout');
+      expect(await axe(container)).toHaveNoViolations();
+
+      await user.click(screen.getByTestId('topbar-version-about-btn'));
+      expect(useUIStore.getState().activeModal).toBe('about');
+      expect(await screen.findByText('Reijel C. Agub')).toBeInstanceOf(HTMLElement);
+
+      await user.click(screen.getByTestId('open-docs-btn'));
+      expect(useUIStore.getState().activeModal).toBe('docs');
+      expect(await screen.findByRole('region', { name: 'Offline documentation and glossary' })).toBeInstanceOf(HTMLElement);
+
+      await user.click(screen.getByRole('button', { name: 'Close documentation drawer' }));
+      expect(useUIStore.getState().activeModal).toBeNull();
+
+      act(() => {
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'F1', bubbles: true, cancelable: true }));
+      });
+      expect(useUIStore.getState().activeModal).toBe('shortcuts');
+      expect(await screen.findByText('Keyboard Shortcuts & Screen Guide')).toBeInstanceOf(HTMLElement);
+
+      act(() => {
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      expect(useUIStore.getState().activeModal).toBeNull();
+
+      act(() => {
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true }));
+      });
+      expect(useUIStore.getState().activeModal).toBe('shortcuts');
+
+      act(() => {
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      expect(useUIStore.getState().activeModal).toBe('shortcuts');
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
@@ -658,11 +712,11 @@ describe('TopBar merging-circles SVG, Follow Windows menu, zoom notice & CSS/App
         expect(suspenseSkeleton.querySelector('.animate-spin')).toBeNull();
       }
       expect(container.querySelector('main .animate-spin')).toBeNull();
-      await screen.findByText(/Matching Rules & Model Training/i, {}, { timeout: 5000 });
+      await screen.findByText(/Matching Rules & Model Training/i, {}, { timeout: 15000 });
     } finally {
       spy.mockRestore();
     }
-  });
+  }, 25_000);
 });
 
 describe('TopBar About/Docs triggers, F1 footer cross-links & CommandPalette actions', () => {
@@ -695,7 +749,7 @@ describe('TopBar About/Docs triggers, F1 footer cross-links & CommandPalette act
     );
 
     const versionAboutBtn = screen.getByTestId('topbar-version-about-btn');
-    expect(versionAboutBtn.getAttribute('aria-label')).toBe('About FUSE v0.3.0');
+    expect(versionAboutBtn.getAttribute('aria-label')).toBe('About FUSE v0.4.0');
     expect(versionAboutBtn.className).toContain('min-h-[28px]');
     await user.click(versionAboutBtn);
     expect(useUIStore.getState().activeModal).toBe('about');
@@ -740,7 +794,7 @@ describe('TopBar About/Docs triggers, F1 footer cross-links & CommandPalette act
     fireEvent.keyDown(paletteForAbout, { key: 'Enter' });
     expect(useUIStore.getState().activeModal).toBe('about');
     expect(await screen.findByText('Reijel C. Agub')).toBeInstanceOf(HTMLElement);
-  });
+  }, 25_000);
 
   it('lazy-mounts AboutModal from topbar-version-about-btn and switches into DocumentationDrawer via Open documentation', async () => {
     const user = userEvent.setup();

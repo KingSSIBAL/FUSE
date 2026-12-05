@@ -337,7 +337,7 @@ def test_resume_job_id_reservation_race_and_active_guard(temp_project_store: Pro
     act_started = threading.Event()
     act_release = threading.Event()
 
-    def _gated_resolve(_kind: str) -> Any:
+    def _gated_resolve(_kind: str, _params: Any = None) -> Any:
         in_resolve.set()
         release_resolve.wait(timeout=5.0)
         return lambda _c: None
@@ -462,5 +462,162 @@ def test_execute_ctx_invalidates_cache_on_failed_and_cancelled_jobs(temp_project
         jm.submit_job(st, "predict", {}, lambda _c: (_ for _ in ()).throw(JobCancelledException("runner cancelled")), job_id="j_cache_canc")
         assert jm.wait_for_job_idle("j_cache_canc", timeout=5.0)
         assert get_cache_size() == 0
+    finally:
+        jm.shutdown()
+
+
+def test_resume_interrupted_export_jobs_across_csv_parquet_clusters_and_excel(temp_project_store: ProjectStore) -> None:
+    """Verify resuming interrupted export jobs dispatches CSV/Parquet pairs to run_export_job and clusters/Excel to execute_clusters_export_job."""
+    import pyarrow.parquet as pq
+
+    st = temp_project_store
+    con = st.get_duckdb_connection()
+    con.execute(
+        "CREATE OR REPLACE TABLE src_people AS SELECT 1 AS __row, '1' AS unique_id, 'Ada' AS first_name UNION ALL SELECT 2, '2', 'Ada'; "
+        "CREATE OR REPLACE TABLE scored_pairs AS SELECT '1' AS unique_id_l, '2' AS unique_id_r, 5.5 AS match_weight, 0.98 AS match_probability; "
+        "CREATE OR REPLACE TABLE clusters AS SELECT 'c1' AS cluster_id, '1' AS unique_id UNION ALL SELECT 'c1', '2';"
+    )
+    st.write_config({**st.read_config(), "sources": [{"name": "people", "unique_id_col": "unique_id"}]})
+
+    cases = [
+        ("exp_res_csv", {"export_type": "pairs", "format": "csv", "destination_path": "resumed_pairs.csv"}),
+        ("exp_res_pq", {"export_type": "pairs", "format": "parquet", "destination_path": "resumed_pairs.parquet"}),
+        ("exp_res_cls", {"export_type": "clusters", "format": "parquet", "destination_path": "resumed_clusters.parquet"}),
+        ("exp_res_xlsx", {"export_type": "excel", "format": "xlsx", "destination_path": "resumed_clusters.xlsx"}),
+    ]
+    with st.get_sqlite_session() as s:
+        for jid, params in cases:
+            s.add(Job(id=jid, kind="export", params_json=params, status="interrupted"))
+        s.commit()
+
+    jm = JobManager()
+    try:
+        for jid, _ in cases:
+            assert jm.resume_job(st, jid) == jid
+        for jid, _ in cases:
+            assert jm.wait_for_job_idle(jid, timeout=10.0)
+
+        with st.get_sqlite_session() as s:
+            for jid, _ in cases:
+                row = s.get(Job, jid)
+                assert row is not None
+                assert row.status == "done", f"{jid} failed: {row.error}"
+    finally:
+        jm.shutdown()
+
+    assert (st.exports_dir / "resumed_pairs.csv").is_file()
+    assert pq.read_metadata(st.exports_dir / "resumed_pairs.parquet").num_rows == 1
+    cls_tbl = pq.read_table(st.exports_dir / "resumed_clusters.parquet")
+    assert cls_tbl.num_rows == 2
+    assert {"cluster_id", "unique_id", "min_weight", "max_weight", "mean_weight"} <= set(cls_tbl.column_names)
+    assert (st.exports_dir / "resumed_clusters.xlsx").is_file()
+
+
+def test_worker_releases_lock_across_mark_status_and_runs_cleanup_once(temp_project_store: ProjectStore) -> None:
+    """Verify _worker_loop does not hold JobManager._lock during _mark_job_status and _execute_ctx runs cleanup/cache invalidation once."""
+    from fused_engine.cache import invalidate_cache_sync as orig_inv
+    from fused_engine.jobs.context import JobCancelledException, JobContext
+
+    st = temp_project_store
+    jm = JobManager()
+    in_mark = threading.Event()
+    release_mark = threading.Event()
+    orig_mark = jm._mark_job_status
+    lock_free_during_mark: list[bool] = []
+
+    def _slow_mark(store: ProjectStore, job_id: str, status: str, **kw: Any) -> bool:
+        if job_id == "j_no_hold" and status == "running":
+            in_mark.set()
+            release_mark.wait(timeout=5.0)
+        return orig_mark(store, job_id, status, **kw)
+
+    cleanup_counts: dict[str, int] = {"done": 0, "fail": 0, "canc": 0}
+    inv_counts = 0
+    orig_cleanup = JobContext.cleanup
+
+    def _spy_cleanup(self_ctx: JobContext) -> None:
+        if self_ctx.job_id in cleanup_counts:
+            cleanup_counts[self_ctx.job_id] += 1
+        orig_cleanup(self_ctx)
+
+    def _spy_inv(ns: str | None = None) -> int:
+        nonlocal inv_counts
+        inv_counts += 1
+        return orig_inv(ns)
+
+    try:
+        with patch.object(jm, "_mark_job_status", side_effect=_slow_mark):
+            jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_no_hold")
+            assert in_mark.wait(timeout=5.0)
+            t_probe = threading.Thread(target=lambda: lock_free_during_mark.append(jm.is_job_tracked("j_no_hold")))
+            t_probe.start()
+            t_probe.join(timeout=0.5)
+            assert not t_probe.is_alive()
+            assert lock_free_during_mark == [True]
+            release_mark.set()
+            assert jm.wait_for_job_idle("j_no_hold", timeout=5.0)
+
+        inv_counts = 0
+        with patch.object(JobContext, "cleanup", _spy_cleanup), patch.object(manager_mod, "invalidate_cache_sync", side_effect=_spy_inv):
+            jm.submit_job(st, "predict", {}, lambda _c: None, job_id="done")
+            jm.submit_job(st, "predict", {}, lambda _c: (_ for _ in ()).throw(RuntimeError("boom")), job_id="fail")
+            jm.submit_job(st, "predict", {}, lambda _c: (_ for _ in ()).throw(JobCancelledException("stop")), job_id="canc")
+            for jid in ("done", "fail", "canc"):
+                assert jm.wait_for_job_idle(jid, timeout=5.0)
+        assert cleanup_counts == {"done": 1, "fail": 1, "canc": 1}
+        assert inv_counts == 3
+    finally:
+        release_mark.set()
+        jm.shutdown()
+
+
+def test_cancel_and_resume_in_worker_handoff_window_completes_resumed_job(temp_project_store: ProjectStore) -> None:
+    """Verify cancelling + resuming a job between lock release and _mark_job_status('running') runs the resumed attempt cleanly."""
+    st = temp_project_store
+    jm = JobManager()
+    orig_mark = jm._mark_job_status
+    first_attempt_intercepted = False
+    first_mark_results: list[bool] = []
+    executed_attempts: list[str] = []
+
+    def _race_handoff_mark(store: ProjectStore, job_id: str, status: str, **kw: Any) -> bool:
+        nonlocal first_attempt_intercepted
+        if job_id == "j_handoff" and status == "running" and not first_attempt_intercepted:
+            first_attempt_intercepted = True
+            assert jm.cancel_job("j_handoff") is True
+            assert jm.resume_job(store, "j_handoff") == "j_handoff"
+            res = orig_mark(store, job_id, status, **kw)
+            first_mark_results.append(res)
+            return res
+        return orig_mark(store, job_id, status, **kw)
+
+    def _fake_predict(ctx: Any) -> None:
+        executed_attempts.append(ctx.job_id)
+
+    try:
+        with patch.object(jm, "_mark_job_status", side_effect=_race_handoff_mark), patch("fused_engine.predict.run_predict_job", _fake_predict):
+            jm.submit_job(st, "predict", {}, _fake_predict, job_id="j_handoff")
+            assert jm.wait_for_job_idle("j_handoff", timeout=5.0)
+        assert first_mark_results == [False]
+        assert executed_attempts == ["j_handoff"]
+        with st.get_sqlite_session() as s:
+            j = s.get(Job, "j_handoff")
+            assert j is not None
+            assert j.status == "done"
+            assert j.progress == 1.0
+
+        # Direct transition guard boundary checks (_can_transition_job & _mark_job_status)
+        set_ev = threading.Event()
+        set_ev.set()
+        clear_ev = threading.Event()
+        assert JobManager._can_transition_job(None, "running", None) is False
+        assert JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status="queued"), "running", set_ev) is False
+        assert JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status="queued"), "running", clear_ev) is True
+        for non_q in ("running", "cancelled", "done", "failed", "interrupted"):
+            assert JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status=non_q), "running", None) is False
+        assert JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status="running"), "failed", set_ev) is False
+        assert JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status="running"), "failed", clear_ev) is True
+        assert JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status="cancelled"), "failed", None) is False
+        assert JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status="done"), "failed", None) is False
     finally:
         jm.shutdown()

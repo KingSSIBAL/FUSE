@@ -1495,3 +1495,156 @@ def test_link_only_incremental_missing_scored_pairs_preserves_incumbent_when_ove
 
     # Assert: A:3 claims B:1, A:1 becomes singleton, and untouched incumbent {A:2, B:2} stays paired (not split into singletons)
     assert parts == {frozenset({"A:3", "B:1"}), frozenset({"A:1"}), frozenset({"A:2", "B:2"})}
+
+
+def test_incremental_inmem_rollback_overlay_cols_case_uids_stale_batch_and_nonactive_mv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify P3-A6-01, P6-A6-01, P6-A6-02, P8-A6-01, P11-A6-01, PA2-A6-01, and PA4-A6-02 in cluster/incremental*.py."""
+    # 1) P3-A6-01: in-memory persist_incremental_results rolls back clusters table via backup.inmem_cl_snap on error
+    with ProjectStore(":memory:", in_memory=True) as st_mem:
+        st_mem.initialize_layout("InMemRollback")
+        con_m = st_mem.get_duckdb_cursor()
+        try:
+            con_m.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'u1');")
+
+            def _boom_bridges(*_a: Any, **_kw: Any) -> list[str]:
+                raise RuntimeError("bridge_db_fail")
+
+            with monkeypatch.context() as mp:
+                mp.setattr(incremental, "_persist_bridge_resolutions", _boom_bridges)
+                with pytest.raises(RuntimeError, match="bridge_db_fail"):
+                    incremental.persist_incremental_results(
+                        con_m, st_mem, [{"unique_id": "u2", "cluster_id": "c1", "source_dataset": "default"}], [{"uid": "u3", "candidate_cluster_ids": ["c1", "c2"]}], clusters_table="clusters", job_id="j_mem_fail"
+                    )
+            assert con_m.execute("SELECT cluster_id, unique_id FROM clusters ORDER BY unique_id").fetchall() == [("c1", "u1")]
+        finally:
+            con_m.close()
+
+    # 2) P6-A6-01 + P6-A6-02: _stage_incremental_edges_overlay preserves UID-body case and _edge_overlay_col_expr keeps non-ID *_l/*_r NULL
+    with ProjectStore(tmp_path / "inc_cols_case") as st_cc:
+        st_cc.initialize_layout("IncColsCase")
+        st_cc.write_config({**st_cc.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "a"}]})
+        con_c = st_cc.get_duckdb_cursor()
+        try:
+            con_c.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('cA', 'A1'), ('ca', 'a1'), ('c2', 'B2'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, first_name_l VARCHAR, first_name_r VARCHAR, tf_name_l DOUBLE, match_weight DOUBLE);"
+            )
+            recs_case = [{"unique_id": "A1", "candidate_links": [{"target_uid": "B2", "match_weight": 5.0}]}, {"unique_id": "a1", "candidate_links": [{"target_uid": "B2", "match_weight": 6.0}]}]
+            res_cc = incremental.match_incremental_subgraph(con_c, st_cc, recs_case, clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, persist=False, force_rescore=True)
+            incremental.persist_incremental_results(con_c, st_cc, res_cc["assigned"], res_cc["bridges_queued"], clusters_table="clusters", existing_edges_table="scored_pairs")
+            rows_sp = con_c.execute("SELECT unique_id_l, unique_id_r, first_name_l, first_name_r, tf_name_l, match_weight FROM scored_pairs ORDER BY match_weight").fetchall()
+            assert len(rows_sp) == 2
+            assert {frozenset((r[0], r[1])) for r in rows_sp} == {frozenset(("A1", "B2")), frozenset(("a1", "B2"))}
+            assert all(r[2] is None and r[3] is None and r[4] is None for r in rows_sp)
+        finally:
+            con_c.close()
+
+
+def test_incremental_stale_batch_skip_hub_upsert_and_nonactive_mv_parquet(tmp_path: Path) -> None:
+    """Verify P8-A6-01, P11-A6-01, PA2-A6-01, and PA4-A6-02."""
+    import pyarrow as pa
+
+    from fused_engine.storage.models import ModelVersion
+
+    # 3) P8-A6-01 + PA2-A6-01: rescored batch records do NOT match stale pre-update rows of other records in the same batch; hub _upsert_edge_link O(1) max-weight
+    edges_hub: dict[str, list[dict[str, Any]]] = {}
+    edge_idx: dict[str, dict[str, dict[str, Any]]] = {}
+    for w in (1.5, 4.5, 2.5):
+        incremental._upsert_edge_link(edges_hub, "CRM:1", "ERP:9", w, {"crm": "CRM", "erp": "ERP"}, is_ms=True, keep_max=True, edge_idx=edge_idx)
+    assert len(edges_hub["CRM:1"]) == 1
+    assert edges_hub["CRM:1"][0]["match_weight"] == 4.5
+
+    class _FakeSDF:
+        physical_name = "_fake_between_sdf"
+
+    with duckdb.connect(":memory:") as con_b:
+        con_b.execute("CREATE TABLE _fake_between_sdf (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); INSERT INTO _fake_between_sdf VALUES ('1', '2', 9.5, 0.999), ('1', '3', 6.0, 0.98);")
+        eb: dict[str, list[dict[str, Any]]] = {}
+        ov: list[tuple[str, str, str, str, str, str, float, float]] = []
+        q_to_raw = {"1": "1", "2": "2"}
+        incremental._record_scored_sdf_edges(con_b, _FakeSDF(), uid_col="unique_id", is_ms=False, src_canon_map={}, q_to_raw=q_to_raw, edges_by_uid=eb, within=False, persisted_rows=ov, default_src="a")
+        assert "2" not in eb
+        assert [e["target_uid"] for e in eb.get("1", [])] == ["3"]
+
+    # 4) P11-A6-01 + PA4-A6-02: non-active model_version persists incremental_edges.parquet into scored/v1 without returning early or crashing on .parquet dir
+    with ProjectStore(tmp_path / "inc_nonactive_mv") as st_mv:
+        st_mv.initialize_layout("IncNonActiveMV")
+        st_mv.write_config({**st_mv.read_config(), "link_mode": "dedupe_only", "active_blocking_hash": "bh_mv", "active_model_version": "v2", "sources": [{"name": "a"}]})
+        with st_mv.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    ModelVersion(version="v1", kind="em", blocking_hash="bh_mv", applied=False, threshold_weight=0.0, settings_json={}),
+                    ModelVersion(version="v2", kind="em", blocking_hash="bh_mv", applied=True, threshold_weight=0.0, settings_json={}),
+                ]
+            )
+            s.commit()
+        v1_dir = st_mv.pairs_dir / "bh_mv" / "scored" / "v1"
+        v1_dir.mkdir(parents=True, exist_ok=True)
+        (v1_dir / "folder_trap.parquet").mkdir()
+        v1_pq = v1_dir / "part_0.parquet"
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [5.0]}), v1_pq)
+        con_mv = st_mv.get_duckdb_cursor()
+        try:
+            st_mv.write_parquet_atomic("SELECT 'c1' AS cluster_id, '1' AS unique_id UNION ALL SELECT 'c1', '2'", st_mv.cache_dir / "clusters_v1.parquet", con=con_mv, mount_view_as="clusters_v1")
+            con_mv.execute(f"CREATE OR REPLACE VIEW scored_v1 AS SELECT * FROM read_parquet('{v1_pq.as_posix()}')")
+            res_mv = incremental.match_incremental_subgraph(
+                con_mv, st_mv, [{"unique_id": "3", "candidate_links": [{"target_uid": "1", "match_weight": 7.0}]}], clusters_table="clusters_v1", existing_edges_table="scored_v1", threshold_weight=0.0, model_version="v1", persist=False
+            )
+            incremental.persist_incremental_results(con_mv, st_mv, res_mv["assigned"], res_mv["bridges_queued"], clusters_table="clusters_v1", existing_edges_table="scored_v1", model_version="v1")
+            incremental._stage_incremental_edges_overlay(con_mv, [("a", "3", "3", "a", "1", "1", 7.0, 0.99)], is_ms=False, src_canon_map={})
+            incremental.persist_incremental_results(con_mv, st_mv, [], [], clusters_table="clusters_v1", existing_edges_table="scored_v1", model_version="v1")
+            assert (v1_dir / "incremental_edges.parquet").is_file()
+            assert not (st_mv.pairs_dir / "bh_mv" / "scored" / "v2" / "incremental_edges.parquet").exists()
+        finally:
+            con_mv.close()
+
+
+def test_incremental_persist_inmem_edges_existing_inc_merge_and_bridge_weights(tmp_path: Path) -> None:
+    """Cover _persist_inmem_scored_edges, had_inc merge in _write_merged_inc_edges_file, empty overlay cleanup, and bridge weight serialization."""
+    import pyarrow.parquet as pq
+
+    # 1) In-memory _persist_inmem_scored_edges creates scored_v0001 and VIEW scored_pairs + serializes bridge match_weights
+    with ProjectStore(":memory:", in_memory=True) as st_m:
+        st_m.initialize_layout("InMemEdges")
+        con_m = st_m.get_duckdb_cursor()
+        try:
+            con_m.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'u1'), ('c2', 'u2');")
+            incremental._stage_incremental_edges_overlay(con_m, [("default", "u3", "u3", "default", "u1", "u1", 5.5, 0.97)], is_ms=False, src_canon_map={})
+            incremental.persist_incremental_results(
+                con_m,
+                st_m,
+                [{"unique_id": "u3", "cluster_id": "c1", "source_dataset": "default"}],
+                [{"uid": "u4", "src": "default", "candidate_cluster_ids": ["c1", "c2", {"id": "c3", "weight": 1.2}], "match_weights": {"c1": 6.12345}}],
+                clusters_table="clusters",
+                model_version="v1",
+            )
+            assert con_m.execute("SELECT COUNT(*) FROM scored_v1").fetchone() == (1,)
+            assert con_m.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (1,)
+
+            # Empty overlay table early cleanup path
+            con_m.execute(
+                "CREATE TEMP TABLE _fused_inc_edges_overlay (source_dataset_l VARCHAR, unique_id_l VARCHAR, qual_uid_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, qual_uid_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)"
+            )
+            incremental.persist_incremental_results(con_m, st_m, [], [], clusters_table="clusters", model_version="v1")
+        finally:
+            con_m.close()
+
+    # 2) Disk had_inc=True merge in _write_merged_inc_edges_file (with no sibling part_0.parquet + rescored + overlay)
+    with ProjectStore(tmp_path / "inc_had_inc") as st_d:
+        st_d.initialize_layout("HadInc")
+        st_d.write_config({**st_d.read_config(), "active_blocking_hash": "bh_hi", "active_model_version": "v1", "sources": [{"name": "a"}]})
+        con_d = st_d.get_duckdb_cursor()
+        try:
+            con_d.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', '1');")
+            incremental._stage_incremental_edges_overlay(con_d, [("a", "1", "1", "a", "2", "2", 4.0, 0.94), ("a", "2", "2", "a", "3", "3", 5.0, 0.96)], is_ms=False, src_canon_map={})
+            incremental.persist_incremental_results(con_d, st_d, [], [], clusters_table="clusters", model_version="v1")
+
+            inc_pq = st_d.pairs_dir / "bh_hi" / "scored" / "v1" / "incremental_edges.parquet"
+            assert inc_pq.is_file()
+            incremental._stage_rescored_uids(con_d, [("1", "1")], {}, is_ms=False)
+            incremental._stage_incremental_edges_overlay(con_d, [("a", "1", "1", "a", "4", "4", 8.0, 0.99)], is_ms=False, src_canon_map={})
+            incremental.persist_incremental_results(con_d, st_d, [], [], clusters_table="clusters", model_version="v1")
+            assert pq.read_metadata(inc_pq).num_rows == 2
+        finally:
+            con_d.close()

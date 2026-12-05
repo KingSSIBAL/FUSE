@@ -1,7 +1,7 @@
 """Unit tests for API guards and schemas.
 
 Covers:
-- FUSED_TOKEN Bearer timing-safe authentication
+- FUSED_TOKEN Bearer timing-safe fail-closed authentication and Host header allowlist
 - S-10 RFC 9457 application/problem+json exception handlers and remediation
 - CustomORJSONResponse >64-bit integer / NaN / dataclass coercion
 - S-03 / G-02 TicketStore, CSP, and blinding guards
@@ -111,7 +111,7 @@ def test_s10_rfc9457_problem_details_and_orjson_bigint_coercion(exc: Exception, 
     """Verify S-10 RFC 9457 application/problem+json + remediation and CustomORJSONResponse >64-bit integer coercion."""
     app = create_app()
     app.add_api_route("/err_test", lambda: (_ for _ in ()).throw(exc))
-    resp = TestClient(app, raise_server_exceptions=False).get("/err_test")
+    resp = TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False).get("/err_test")
     body = resp.json()
     assert resp.status_code == status_code
     assert resp.headers["content-type"].startswith("application/problem+json")
@@ -133,20 +133,30 @@ def test_s10_rfc9457_problem_details_and_orjson_bigint_coercion(exc: Exception, 
 
 
 @pytest.mark.asyncio
-async def test_bearer_auth_profile_query_and_s03_g02_slt_ticket_csp(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify timing-safe FUSED_TOKEN Bearer auth, project-open check, and S-03/G-02 TicketStore nonce/CSP/blinding."""
+async def test_h03_host_header_allowlist_and_fail_closed_bearer_auth(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify H-03 strict loopback Host header allowlist, fail-closed FUSED_TOKEN Bearer auth, and project-open check."""
+    for ok_host in ("127.0.0.1:8123", "localhost:8000", "[::1]:9000", "[::1]"):
+        assert (await client.get("/health", headers={"Host": ok_host})).status_code == 200
+    for bad_host in ("evil.example", "testserver", "[::2]:8000", "127.0.0.1:abc", ""):
+        r_host = await client.get("/health", headers={"Host": bad_host})
+        assert r_host.status_code == 400
+        assert r_host.json()["code"] == "INVALID_HOST_HEADER"
+
     monkeypatch.setenv("FUSED_TOKEN", "tok-secret-1")
     r401 = await client.get("/api/v1/system/info")
     assert r401.status_code == 401
     assert r401.headers.get("www-authenticate") == "Bearer"
     assert r401.json()["code"] == "FUSE_UNAUTHORIZED"
+    assert (await client.get("/api/v1/system/info", headers={"Authorization": "Bearer wrong-tok"})).status_code == 401
+    assert (await client.get("/api/v1/system/info", headers={"Authorization": "Bearer tok-secret-1"})).status_code == 200
 
-    r_bad = await client.get("/api/v1/system/info", headers={"Authorization": "Bearer wrong-tok"})
-    assert r_bad.status_code == 401
-
-    r_ok = await client.get("/api/v1/system/info", headers={"Authorization": "Bearer tok-secret-1"})
-    assert r_ok.status_code == 200
     monkeypatch.delenv("FUSED_TOKEN", raising=False)
+    r_unset = await client.get("/api/v1/system/info", headers={"Authorization": "Bearer tok-secret-1"})
+    assert r_unset.status_code == 401
+    assert r_unset.headers.get("www-authenticate") == "Bearer"
+    monkeypatch.setenv("FUSED_TOKEN", "   ")
+    assert (await client.get("/api/v1/system/info")).status_code == 401
+    monkeypatch.setenv("FUSED_TOKEN", "pytest-default-fused-token")
 
     try:
         set_active_store(None)
@@ -156,6 +166,10 @@ async def test_bearer_auth_profile_query_and_s03_g02_slt_ticket_csp(client: Asyn
     finally:
         set_active_store(temp_project_store)
 
+
+@pytest.mark.asyncio
+async def test_s03_g02_slt_ticket_csp_and_blinding(client: AsyncClient) -> None:
+    """Verify S-03/G-02 TicketStore nonce/CSP/blinding and pair splitting."""
     assert split_pair_id("srcA:u1:srcB:u:2") == ("srcA", "u1", "srcB", "u:2")
 
     ts = TicketStore(max_capacity=8)
@@ -168,8 +182,7 @@ async def test_bearer_auth_profile_query_and_s03_g02_slt_ticket_csp(client: Asyn
     assert ts.validate_and_consume(tid) is None
 
     for bad_round in ("../x", "a;b", "a" * 65):
-        r_bad_round = await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2", "round_id": bad_round})
-        assert r_bad_round.status_code == 422
+        assert (await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2", "round_id": bad_round})).status_code == 422
 
     tk_resp = await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2", "round_id": "r_ok-1", "show_predictions": False})
     tk = tk_resp.json()
@@ -181,9 +194,7 @@ async def test_bearer_auth_profile_query_and_s03_g02_slt_ticket_csp(client: Asyn
     assert "frame-ancestors http://tauri.localhost" in csp
     assert "x-frame-options" not in pg.headers
     assert "scores-hidden" in pg.text
-
-    replay_resp = await client.get(tk["url"])
-    assert replay_resp.status_code == 401
+    assert (await client.get(tk["url"])).status_code == 401
 
 
 def test_duckdb_drop_rel_catalog_error_prevention(temp_project_store: ProjectStore) -> None:

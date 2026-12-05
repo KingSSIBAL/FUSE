@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Alert, Badge, Button, Card, Group, NativeSelect, Stack, Text, TextInput, Title } from '@mantine/core';
 import { Check, Link2, Save, Unlink } from 'lucide-react';
 import type { ApiClient } from '@/api/client';
+import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
-import { useUIStore } from '@/state/useUIStore';
+import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { isGroundTruthOrInternalColumn, markDownstreamStale } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
@@ -74,20 +76,35 @@ function pairsToMappingRecords(pairs: ColumnMappingPair[]): { mappingL: Record<s
 
 export function ColumnMappingEditor(): React.JSX.Element {
   const { client } = useEngine();
-  const selectedProject = useUIStore((s) => s.selectedProject), doneAt = useJobProgressStore((s) => (s.status === 'done' ? s.lastUpdated : 0));
+  const queryClient = useQueryClient();
+  const doneAt = useJobProgressStore((s) => (s.status === 'done' ? s.lastUpdated : 0));
   const [mappings, setMappings] = useState<ColumnMappingPair[]>([]), [sourceNames, setSourceNames] = useState({ left: '', right: '' });
   const [secondarySources, setSecondarySources] = useState<string[]>([]), [availableRCols, setAvailableRCols] = useState<string[]>([]);
   const [isSaving, setIsSaving] = useState(false), [isSingleSource, setIsSingleSource] = useState(false);
   const leftRef = useRef<Record<string, string>>({}), spokesRef = useRef<Record<string, Record<string, string>>>({}), dirtyRef = useRef(false), rightRef = useRef('');
-  const prevProjRef = useRef(selectedProject), projEpochRef = useRef(0), loadSeqRef = useRef(0), savingCountRef = useRef(0), prevDoneAtRef = useRef(doneAt);
+  const loadSeqRef = useRef(0), saveSeqRef = useRef(0), editSeqRef = useRef(0), savingRef = useRef(false), prevDoneAtRef = useRef(doneAt);
   rightRef.current = sourceNames.right;
+
+  const { selectedProject, captureGuard } = useProjectGuard(() => {
+    loadSeqRef.current += 1;
+    saveSeqRef.current += 1;
+    editSeqRef.current = 0;
+    savingRef.current = false;
+    setIsSaving(false);
+    setMappings([]);
+    setSecondarySources([]);
+    setAvailableRCols([]);
+    leftRef.current = {};
+    spokesRef.current = {};
+    dirtyRef.current = false;
+  });
 
   const loadMappings = useCallback(async (targetR?: string) => {
     if (!client) return;
-    const ep = projEpochRef.current, seq = ++loadSeqRef.current;
+    const isProjStale = captureGuard(), seq = ++loadSeqRef.current;
     try {
       const sources = (await client.get<{ sources?: Array<{ name: string; mapping?: Record<string, string>; columns?: string[] }> }>('/api/v1/projects/config'))?.sources ?? [];
-      if (ep !== projEpochRef.current || seq !== loadSeqRef.current) return;
+      if (isProjStale() || seq !== loadSeqRef.current) return;
       if (sources.length < 2) { setIsSingleSource(true); setSecondarySources([]); setSourceNames({ left: sources[0]?.name ?? 'default', right: '' }); setMappings([]); return; }
       setIsSingleSource(false);
       const srcLObj = sources[0], srcL = srcLObj?.name ?? 'source_1', spokes = sources.slice(1).map((s) => s.name).filter(Boolean);
@@ -96,23 +113,25 @@ export function ColumnMappingEditor(): React.JSX.Element {
       const activeR = targetR && spokes.includes(targetR) ? targetR : (spokes[0] ?? 'source_2'), srcRObj = sources.find((s) => s.name === activeR) ?? sources[1];
       setSourceNames({ left: srcL, right: activeR });
       const [colsL, colsR] = await Promise.all([resolveSchemaCols(client, srcL, srcLObj?.columns, Object.keys(srcLObj?.mapping ?? {})), resolveSchemaCols(client, activeR, srcRObj?.columns, Object.keys(srcRObj?.mapping ?? {}))]);
-      if (ep !== projEpochRef.current || seq !== loadSeqRef.current) return;
+      if (isProjStale() || seq !== loadSeqRef.current) return;
       setAvailableRCols(colsR); setMappings(buildLoadedPairs(colsL, srcLObj?.mapping ?? {}, srcRObj?.mapping ?? {}, colsR));
-    } catch { if (ep === projEpochRef.current && seq === loadSeqRef.current) setMappings([]); }
-  }, [client]);
+    } catch { if (!isProjStale() && seq === loadSeqRef.current) setMappings([]); }
+  }, [client, captureGuard]);
 
   useEffect(() => {
-    if (prevProjRef.current !== selectedProject) { prevProjRef.current = selectedProject; projEpochRef.current += 1; setIsSaving(false); }
-    loadSeqRef.current += 1; setMappings([]); setSecondarySources([]); setAvailableRCols([]); leftRef.current = {}; spokesRef.current = {}; dirtyRef.current = false; void loadMappings();
+    loadSeqRef.current += 1;
+    setMappings([]); setSecondarySources([]); setAvailableRCols([]); leftRef.current = {}; spokesRef.current = {}; dirtyRef.current = false;
+    void loadMappings();
   }, [loadMappings, selectedProject]);
   useEffect(() => {
     const prev = prevDoneAtRef.current;
     prevDoneAtRef.current = doneAt;
-    if (doneAt > 0 && doneAt !== prev && !dirtyRef.current && savingCountRef.current === 0) void loadMappings(rightRef.current || undefined);
+    if (doneAt > 0 && doneAt !== prev && !dirtyRef.current && !savingRef.current) void loadMappings(rightRef.current || undefined);
   }, [doneAt, loadMappings]);
   const duplicateRCols = useMemo(() => findDuplicateRightColumns(mappings), [mappings]);
 
   const handleSaveMappings = async () => {
+    if (savingRef.current) return;
     if (!client || !sourceNames.left || !sourceNames.right) { showToast.error('Two data sources must be present to save cross-source mappings.'); return; }
     if (duplicateRCols.length > 0) { showToast.error(`Duplicate target column mapping (${duplicateRCols.join(', ')}).`); return; }
     const leftName = sourceNames.left, rightName = sourceNames.right;
@@ -129,19 +148,31 @@ export function ColumnMappingEditor(): React.JSX.Element {
     const seenMerged = new Set<string>();
     for (const c of Object.values(mergedL)) { const k = c.toLowerCase(); if (seenMerged.has(k)) dupCanons.add(c); else seenMerged.add(k); }
     if (dupCanons.size > 0) { showToast.error(`Duplicate canonical column name (${Array.from(dupCanons).join(', ')}).`); return; }
-    const ep = projEpochRef.current, seq = loadSeqRef.current, reqProj = useUIStore.getState().selectedProject;
-    const isStale = () => ep !== projEpochRef.current || seq !== loadSeqRef.current || useUIStore.getState().selectedProject !== reqProj;
-    savingCountRef.current += 1; setIsSaving(true);
+    const isProjStale = captureGuard(), loadSeq = loadSeqRef.current, saveSeq = ++saveSeqRef.current, startEditSeq = editSeqRef.current;
+    const isStale = () => isProjStale() || loadSeq !== loadSeqRef.current || saveSeq !== saveSeqRef.current;
+    savingRef.current = true;
+    setIsSaving(true);
     try {
       await client.put('/api/v1/sources/mapping', { source_name: leftName, mapping: mergedL });
       if (isStale()) return;
       await client.put('/api/v1/sources/mapping', { source_name: rightName, mapping: mappingR });
       if (isStale()) return;
-      spokesRef.current = nextSpokes; leftRef.current = mergedL; dirtyRef.current = false;
+      spokesRef.current = nextSpokes;
+      leftRef.current = mergedL;
+      if (editSeqRef.current === startEditSeq) dirtyRef.current = false;
+      for (const queryKey of [queryKeys.projects.config(), queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.tables.all]) {
+        void queryClient.invalidateQueries({ queryKey });
+      }
       markDownstreamStale('ingest', 'Column mappings modified');
       showToast.success(`Saved column mappings for '${leftName}' and '${rightName}'.`);
-    } catch (err: unknown) { if (!isStale()) showToast.error(`Failed to save mappings: ${err instanceof Error ? err.message : String(err)}`); }
-    finally { savingCountRef.current -= 1; if (savingCountRef.current === 0) setIsSaving(false); }
+    } catch (err: unknown) {
+      if (!isStale()) showToast.problem('Failed to save mappings', err);
+    } finally {
+      if (!isStale()) {
+        savingRef.current = false;
+        setIsSaving(false);
+      }
+    }
   };
 
   const saveRef = useRef(handleSaveMappings);
@@ -155,11 +186,11 @@ export function ColumnMappingEditor(): React.JSX.Element {
   const toggleMapped = (id: string) => setMappings((p) => p.map((m) => {
     if (m.id !== id) return m;
     const next = Boolean(m.sourceLCol && m.sourceRCol) && !m.isMapped;
-    if (next !== m.isMapped) dirtyRef.current = true;
+    if (next !== m.isMapped) { editSeqRef.current += 1; dirtyRef.current = true; }
     return { ...m, isMapped: next };
   }));
-  const updateMappingRCol = (id: string, col: string) => { dirtyRef.current = true; setMappings((p) => p.map((m) => (m.id === id ? { ...m, sourceRCol: col, isMapped: Boolean(m.sourceLCol && col) } : m))); };
-  const updateCanonicalName = (id: string, canonicalName: string) => { dirtyRef.current = true; setMappings((p) => p.map((m) => (m.id === id ? { ...m, canonicalName } : m))); };
+  const updateMappingRCol = (id: string, col: string) => { editSeqRef.current += 1; dirtyRef.current = true; setMappings((p) => p.map((m) => (m.id === id ? { ...m, sourceRCol: col, isMapped: Boolean(m.sourceLCol && col) } : m))); };
+  const updateCanonicalName = (id: string, canonicalName: string) => { editSeqRef.current += 1; dirtyRef.current = true; setMappings((p) => p.map((m) => (m.id === id ? { ...m, canonicalName } : m))); };
 
   return (
     <Card withBorder padding="sm" radius="md">
@@ -168,7 +199,7 @@ export function ColumnMappingEditor(): React.JSX.Element {
           <Group gap="xs">
             <Link2 className="w-4 h-4 text-primary" /><Title order={2} fz={18} lh="28px" fw={600}>Cross-Source Column Alignment</Title>
             {sourceNames.left && sourceNames.right && (secondarySources.length > 1
-              ? <Group gap={6}><Badge variant="outline" size="xs">{sourceNames.left} (anchor)</Badge><span className="text-xs text-muted-foreground">↔</span><NativeSelect size="xs" aria-label="Select secondary source to align" value={sourceNames.right} data={secondarySources} onChange={(e) => { dirtyRef.current = false; void loadMappings(e.currentTarget.value); }} /></Group>
+              ? <Group gap={6}><Badge variant="outline" size="xs">{sourceNames.left} (anchor)</Badge><span className="text-xs text-muted-foreground">↔</span><NativeSelect size="xs" aria-label="Select secondary source to align" value={sourceNames.right} data={secondarySources} onChange={(e) => { editSeqRef.current += 1; saveSeqRef.current += 1; savingRef.current = false; setIsSaving(false); dirtyRef.current = false; void loadMappings(e.currentTarget.value); }} /></Group>
               : <Badge variant="outline" size="xs">{sourceNames.left} ↔ {sourceNames.right}</Badge>)}
           </Group>
           <Text size="xs" c="dimmed" mt={2}>Align attributes across sources against your primary anchor table.</Text>

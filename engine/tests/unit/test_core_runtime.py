@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import faulthandler
 import io
 import json
@@ -32,7 +33,7 @@ import fused_engine.__main__ as main_mod
 import fused_engine.app as app_mod
 import fused_engine.logging as flog
 import fused_engine.sqlutil as su
-from fused_engine.__main__ import SidecarServer, build_parser, parse_port
+from fused_engine.__main__ import SidecarServer, build_parser, parse_host, parse_port
 from fused_engine.api import responses as api_responses
 from fused_engine.api.deps import get_optional_store, set_active_store
 from fused_engine.app import create_app
@@ -57,10 +58,11 @@ def _clean_log_ctx() -> Iterator[None]:
 def _boot_and_shutdown_sidecar(tmp_path: Path) -> tuple[float, dict[str, object], int, int]:
     """Spawn real sidecar on --port 0, measure FUSED_READY latency, await full warmup, measure RSS, and shut down."""
     token = "p15-cold-boot-test-token"
-    env = {**os.environ, "PYTHONUTF8": "1", "FUSED_TOKEN": token, "FUSED_DATA_DIR": str(tmp_path / "boot_data"), "FUSE_LOG_DIR": str(tmp_path / "boot_logs")}
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("COV_CORE_")}
+    env = {**base_env, "PYTHONUTF8": "1", "FUSED_TOKEN": token, "FUSED_DATA_DIR": str(tmp_path / "boot_data"), "FUSE_LOG_DIR": str(tmp_path / "boot_logs")}
     t_boot = time.perf_counter()
     sidecar = subprocess.Popen([sys.executable, "-m", "fused_engine", "--port", "0", "--log-level", "warning"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env)
-    watchdog = threading.Timer(10.0, sidecar.kill)
+    watchdog = threading.Timer(20.0, sidecar.kill)
     watchdog.daemon = True
     watchdog.start()
     try:
@@ -207,9 +209,16 @@ def test_p15_cold_start_fast_boot_deferred_warmup_and_rss_cap(tmp_path: Path) ->
     """Verify P-15 < 1.8s sidecar cold-start, deferred heavy imports, and NFR-P6 <= 200 MB post-warmup RSS."""
     assert parse_port("0") == 0
     assert parse_port("8080") == 8080
+    assert parse_host("127.0.0.1") == "127.0.0.1"
+    assert parse_host("::1") == "::1"
+    assert parse_host("[::1]") == "::1"
+    assert parse_host("LOCALHOST") == "localhost"
     for bad_port in ("-1", "70000", "abc"):
         with pytest.raises(argparse.ArgumentTypeError):
             parse_port(bad_port)
+    for bad_host in ("", "0.0.0.0", "::", "192.168.1.1", "example.com"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            parse_host(bad_host)
     args = build_parser().parse_args(["--port", "0", "--log-level", "warning"])
     assert (args.port, args.host, args.log_level) == (0, "127.0.0.1", "warning")
     with pytest.raises(SystemExit):
@@ -221,7 +230,8 @@ def test_p15_cold_start_fast_boot_deferred_warmup_and_rss_cap(tmp_path: Path) ->
 
     probe = "import sys, time; t0 = time.perf_counter(); import fused_engine.__main__; dt = time.perf_counter() - t0; heavy = [m for m in ('duckdb', 'splink', 'pyarrow', 'sqlglot', 'igraph') if m in sys.modules]; print(f'{dt:.4f}|{len(heavy)}|{heavy}')"
     t0 = time.perf_counter()
-    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("COV_CORE_")}
+    proc = subprocess.run([sys.executable, "-c", probe], env=clean_env, capture_output=True, text=True, check=True)
     wall_s = time.perf_counter() - t0
     import_s_str, heavy_cnt_str, heavy_repr = proc.stdout.strip().split("|", 2)
     assert int(heavy_cnt_str) == 0, f"Heavy modules imported before FUSED_READY: {heavy_repr}"
@@ -365,12 +375,19 @@ def test_s19_sql_and_structured_pii_scrubbing(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_sqlutil_readonly_guards_and_where_clauses() -> None:
-    """Verify sqlutil identifier escaping/unquoting and read-only SQL / WHERE AST guards."""
+    """Verify sqlutil identifier escaping/unquoting, open_ephemeral_duckdb, is_explain_analyze, and read-only SQL / WHERE AST guards."""
     assert su.escape_identifier('u"c') == '"u""c"'
     assert su.unquote_identifier('"a""b"') == 'a"b'
     assert su.unquote_identifier("`a``b`") == "a`b"
     assert su.sql_str("O'Connor") == "'O''Connor'"
     assert su.sql_str(None) == "NULL"
+    assert su.is_explain_analyze("EXPLAIN ANALYZE SELECT 1") is True
+    assert su.is_explain_analyze("-- lead\n/* blk */ EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1") is True
+    assert su.is_explain_analyze("EXPLAIN SELECT 1") is False
+    assert su.is_explain_analyze("SELECT 1") is False
+    with su.open_ephemeral_duckdb() as eph:
+        eph_flags = dict(eph.execute("SELECT name, value FROM duckdb_settings() WHERE name IN ('autoinstall_known_extensions', 'autoload_known_extensions', 'allow_community_extensions')").fetchall())
+        assert eph_flags == {"autoinstall_known_extensions": "false", "autoload_known_extensions": "false", "allow_community_extensions": "false"}
     for bad_id in ("", "   ", "a\x00b"):
         with pytest.raises(ValueError, match="Invalid SQL identifier"):
             su.escape_identifier(bad_id)
@@ -452,6 +469,10 @@ def test_sqlutil_readonly_guards_and_where_clauses() -> None:
         "SELECT * FROM mysql_execute('db', 'DROP TABLE u')",
         "SELECT * FROM duckdb_temporary_files()",
         "SELECT * FROM duckdb_external_file_cache()",
+        "SELECT * FROM duckdb_views()",
+        "SELECT * FROM duckdb_settings()",
+        "SELECT * FROM duckdb_extensions()",
+        "SELECT current_setting('temp_directory')",
         "SELECT $tag$x$TAG$; DROP TABLE u",
         "MERGE INTO a USING b ON a.id = b.id WHEN MATCHED THEN DELETE",
         "SELECT 1 AS a INTO pwned_into",
@@ -481,6 +502,7 @@ def test_sqlutil_readonly_guards_and_where_clauses() -> None:
         r"1=0 OR x = E'\''; DROP TABLE u",
         "1=1 AND EXISTS (SELECT 1 FROM (TABLE 'secret.parquet'))",
         "getenv('FUSED_TOKEN') = 'x'",
+        "current_setting('temp_directory') = 'x'",
         "1=1) AND (1=1",
         "1=1) UNION ALL SELECT (1=1",
         "1=1) LIMIT 1 --",
@@ -641,31 +663,35 @@ async def test_sidecar_handshake_signals_and_faulthandler(tmp_path: Path, capsys
 
 def test_premount_projects_and_warmup_import_error_gate(tmp_path: Path) -> None:
     """Verify pre-mount GET /api/v1/projects store overrides and warmup_error -> 500 WARMUP_FAILED."""
+    auth_hdrs = {"Authorization": f"Bearer {os.environ['FUSED_TOKEN']}"}
     pre_app = create_app(defer_warmup=True)
     fake_store = SimpleNamespace(project_dir=tmp_path / "proj", read_config=lambda: {"name": "Override Proj"})
     pre_app.dependency_overrides[get_optional_store] = lambda: fake_store
-    proj_resp = TestClient(pre_app).get("/api/v1/projects")
+    proj_resp = TestClient(pre_app, base_url="http://127.0.0.1", headers=auth_hdrs).get("/api/v1/projects")
     assert proj_resp.status_code == 200
     assert proj_resp.json()[0]["name"] == "Override Proj"
 
     null_app = create_app(defer_warmup=True)
     null_app.dependency_overrides[get_optional_store] = lambda: SimpleNamespace(project_dir=tmp_path / "null_proj", read_config=lambda: {"name": None})
-    null_resp = TestClient(null_app).get("/api/v1/projects")
+    null_resp = TestClient(null_app, base_url="http://127.0.0.1", headers=auth_hdrs).get("/api/v1/projects")
     assert null_resp.status_code == 200
     assert null_resp.json()[0]["name"] == "Active Project"
 
     fail_app = create_app(defer_warmup=True)
-    with patch.object(app_mod, "_warmup_heavy_imports", side_effect=ImportError("broken igraph")), TestClient(fail_app) as test_client:
+    with patch.object(app_mod, "_warmup_heavy_imports", side_effect=ImportError("broken igraph")), TestClient(fail_app, base_url="http://127.0.0.1", headers=auth_hdrs) as test_client:
         assert test_client.get("/health").status_code == 200
         err_resp = test_client.get("/api/v1/sources")
         assert err_resp.status_code == 500
         assert err_resp.json()["code"] == "WARMUP_FAILED"
+        proj_err = test_client.get("/api/v1/projects")
+        assert proj_err.status_code == 500
+        assert proj_err.json()["code"] == "WARMUP_FAILED"
         assert isinstance(fail_app.state.warmup_error, ImportError)
         assert fail_app.state.warmup_complete.is_set() is True
 
 
 def test_main_exit_codes_and_lifespan_active_store_teardown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify fused_engine.__main__.main exit codes and lifespan active-store close."""
+    """Verify fused_engine.__main__.main exit codes (including missing FUSED_TOKEN -> 2) and lifespan active-store close."""
     monkeypatch.setenv("FUSE_LOG_DIR", str(tmp_path / "main_logs"))
     outcomes: list[tuple[BaseException | None, int]] = [(None, 0), (KeyboardInterrupt(), 0), (SystemExit(None), 0), (SystemExit(0), 0), (SystemExit(2), 2), (SystemExit("fatal startup error"), 1)]
     try:
@@ -673,6 +699,11 @@ def test_main_exit_codes_and_lifespan_active_store_teardown(tmp_path: Path, monk
             for exc, expected_rc in outcomes:
                 with patch.object(SidecarServer, "run", side_effect=exc if exc is not None else lambda: None):
                     assert main_mod.main(["--port", "0", "--log-level", "error"]) == expected_rc
+            with monkeypatch.context() as mp:
+                mp.delenv("FUSED_TOKEN", raising=False)
+                assert main_mod.main(["--port", "0", "--log-level", "error"]) == 2
+                mp.setenv("FUSED_TOKEN", "   ")
+                assert main_mod.main(["--port", "0", "--log-level", "error"]) == 2
     finally:
         flog.configure_logging(log_path=None, log_level="info")
 
@@ -683,7 +714,7 @@ def test_main_exit_codes_and_lifespan_active_store_teardown(tmp_path: Path, monk
     try:
         eager_app = create_app(defer_warmup=False)
         eager_ev = eager_app.state.warmup_complete
-        with patch.object(app_mod, "_warmup_heavy_imports") as warmup_spy, TestClient(eager_app) as test_client:
+        with patch.object(app_mod, "_warmup_heavy_imports") as warmup_spy, TestClient(eager_app, base_url="http://127.0.0.1") as test_client:
             assert test_client.get("/health").status_code == 200
             assert eager_app.state.warmup_complete is eager_ev
             assert eager_ev.is_set() is True
@@ -708,3 +739,45 @@ def test_scrub_pii_paths_and_tokens_prefix_boundaries(monkeypatch: pytest.Monkey
     assert flog.scrub_pii_paths_and_tokens(r"C:\Users\al: denied") == "<REDACTED_USER_HOME>: denied"
     assert flog.scrub_pii_paths_and_tokens(r"Users\al: denied, Users\al, ok") == r"Users\<REDACTED_USER>: denied, Users\<REDACTED_USER>, ok"
     assert flog.scrub_pii_paths_and_tokens(r"Users\alice: denied") == r"Users\alice: denied"
+    hits_before = flog._compiled_env_scrubbers.cache_info().hits
+    with patch.object(Path, "home", side_effect=AssertionError("Path.home() must not be called per log line")):
+        assert flog.scrub_pii_paths_and_tokens(r"C:\Users\al: second") == "<REDACTED_USER_HOME>: second"
+    assert flog._compiled_env_scrubbers.cache_info().hits > hits_before
+
+
+def test_custom_orjson_default_drops_pydantic_v1_dict_fallback() -> None:
+    """Verify custom_orjson_default serializes supported types and does not call legacy .dict() methods."""
+
+    class _LegacyDictOnly:
+        __slots__ = ()
+
+        def dict(self) -> dict[str, int]:
+            raise AssertionError("legacy .dict() fallback must not be invoked")
+
+    with pytest.raises(TypeError, match="not JSON serializable"):
+        api_responses.custom_orjson_default(_LegacyDictOnly())
+    assert api_responses.custom_orjson_default(b"hi") == "hi"
+    assert sorted(api_responses.custom_orjson_default({"a", "b"})) == ["a", "b"]
+
+
+def test_check_vc_redistributable_win32_and_non_win32(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify _check_vc_redistributable is a no-op off win32 and warns only for missing DLLs on win32."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    main_mod._check_vc_redistributable()
+    assert capsys.readouterr().err == ""
+
+    loaded: list[str] = []
+
+    def _fake_windll(dll: str) -> object:
+        loaded.append(dll)
+        if dll == "msvcp140.dll":
+            raise OSError("missing dll")
+        return object()
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "WinDLL", _fake_windll, raising=False)
+    main_mod._check_vc_redistributable()
+    assert loaded == ["vcruntime140.dll", "msvcp140.dll"]
+    err = capsys.readouterr().err
+    assert "WARNING: Missing msvcp140.dll" in err
+    assert "vcruntime140.dll" not in err

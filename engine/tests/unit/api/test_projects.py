@@ -522,3 +522,234 @@ async def test_closed_project_summary_handles_hash_and_percent_in_path(client: A
     match = next(x for x in items if x["path"] == str(proj_dir.resolve()))
     assert match["name"] == "Hash Percent Canonical"
     assert match["link_mode"] == "link_only"
+
+
+@pytest.mark.asyncio
+async def test_project_win_drive_in_memory_close_and_parquet_dir_guards(client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify T1-02 lowercase drive root via public endpoints, PA1-A1-01 in-memory close, P2-A1-01 .is_file() parquet guards, and PA4-A1-01 status bytes."""
+    import os
+    from pathlib import PosixPath
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    with monkeypatch.context() as mp:
+        if os.name != "nt":
+            mp.setattr("fused_engine.api.routers.projects.Path", PosixPath)
+        mp.setattr(os, "name", "nt")
+        mp.setattr(os.path, "realpath", lambda p: r"\\evil\share\proj" if "sym" in str(p) else str(p))
+        mp.setattr(os.path, "normpath", lambda p: str(p))
+        r_ok_drive = await client.post("/api/v1/projects/open", json={"path": r"c:\Users\alice\missing_proj"})
+        assert r_ok_drive.status_code == 404
+        r_sym_unc = await client.post("/api/v1/projects/create", json={"name": "SymUnc", "path": r"c:\Users\alice\sym_proj"})
+        assert r_sym_unc.status_code == 400
+        assert "local drive root" in r_sym_unc.json()["detail"]
+
+    mem_store = ProjectStore(":memory:", in_memory=True)
+    mem_store.initialize_layout("Transient Mem")
+    closed_calls: list[bool] = []
+    orig_close = mem_store.close
+
+    def _track_close() -> None:
+        closed_calls.append(True)
+        orig_close()
+
+    monkeypatch.setattr(mem_store, "close", _track_close)
+    set_active_store(mem_store)
+    try:
+        proj_dir = tmp_path / "disk_proj_guards"
+        r_cr = await client.post("/api/v1/projects/create", json={"name": "DiskGuards", "path": str(proj_dir), "description": "desc1"})
+        assert r_cr.status_code == 200
+        assert closed_calls == [True]
+        assert (r_cr.json()["has_clusters"], r_cr.json()["is_profiled"]) == (False, False)
+
+        (proj_dir / "cache" / "clusters.parquet").mkdir(parents=True, exist_ok=True)
+        (proj_dir / "cache" / "profile_s1.parquet").mkdir(parents=True, exist_ok=True)
+        st_dir = (await client.get("/api/v1/projects/status")).json()
+        cur_proj = next(x for x in (await client.get("/api/v1/projects")).json() if x["path"] == str(proj_dir.resolve()))
+        assert (cur_proj["has_clusters"], cur_proj["is_profiled"], st_dir["duckdb_size_bytes"]) == (False, False, 0)
+
+        real_pq = proj_dir / "pairs" / "scored" / "part0.parquet"
+        real_pq.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({"x": [1, 2, 3]}), real_pq)
+        assert (await client.get("/api/v1/projects/status")).json()["duckdb_size_bytes"] == real_pq.stat().st_size
+        assert (await client.post("/api/v1/projects/close")).status_code == 200
+    finally:
+        if (rem := get_optional_store()) is not None:
+            set_active_store(None)
+            rem.close()
+        orig_close()
+
+
+@pytest.mark.asyncio
+async def test_preset_reload_lock_release_orphan_cleanup_and_store_switch(client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify P5-A1-01 orphan regex, active-preset lock release on reload, and load_project_dataset store-switch conditions via HTTP."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    data_dir, res_dir = tmp_path / "preset_data", tmp_path / "res_bundle"
+    presets_dir = data_dir / "presets"
+    orphan_hex = presets_dir / "preset_febrl3_a1b2c3"
+    keep_sibling = presets_dir / "preset_febrl3_link_and_dedupe"
+    orphan_hex.mkdir(parents=True)
+    keep_sibling.mkdir(parents=True)
+    res_dir.mkdir(parents=True)
+    for fname in ("febrl3.parquet", "fake_1000.parquet"):
+        pq.write_table(pa.table({"unique_id": ["u1", "u2"], "given_name": ["Ada", "Bob"], "cluster": ["c1", "c2"]}), res_dir / fname)
+
+    monkeypatch.setenv("FUSED_DATA_DIR", str(data_dir))
+    set_active_store(None)
+    try:
+        with patch("fused_engine.api.routers.projects.resolve_resources_dir", return_value=res_dir), patch("fused_engine.profile.submit_profile_job", return_value="jp_febrl3"):
+            r1 = await client.post("/api/v1/projects/datasets/febrl3/load", params={"create_or_switch": "true"})
+            assert r1.status_code == 200
+            assert not orphan_hex.exists()
+            assert keep_sibling.exists()
+            first_store = get_optional_store()
+            assert first_store is not None
+            first_closed: list[bool] = []
+            orig_first_close = first_store.close
+
+            def _close_first() -> None:
+                first_closed.append(True)
+                orig_first_close()
+
+            monkeypatch.setattr(first_store, "close", _close_first)
+
+            r2 = await client.post("/api/v1/projects/datasets/febrl3/load", params={"create_or_switch": "true"})
+            assert r2.status_code == 200
+            assert first_closed == [True]
+            assert r1.json()["path"] == r2.json()["path"]
+
+            active_preset = get_optional_store()
+            r_in_place = await client.post("/api/v1/projects/datasets/fake_1000/load", json={"create_or_switch": False})
+            assert r_in_place.status_code == 200
+            assert get_optional_store() is active_preset
+
+            custom_dir = tmp_path / "custom_ds_dir"
+            r_custom = await client.post("/api/v1/projects/datasets/fake_1000/load", json={"create_or_switch": False, "path": str(custom_dir)})
+            assert r_custom.status_code == 200
+            assert r_custom.json()["path"] == str(custom_dir.resolve())
+            assert (await client.post("/api/v1/projects/datasets/fake_1000/load", json={"path": str(custom_dir)})).status_code == 409
+            assert (await client.post("/api/v1/projects/datasets/no_such_dataset/load")).status_code == 404
+    finally:
+        if (cur := get_optional_store()) is not None:
+            set_active_store(None)
+            cur.close()
+
+
+@pytest.mark.asyncio
+async def test_in_memory_flags_and_query_timeout_watchdog(client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify closed status, in-memory DuckDB artifact flags, elapsed-ms math, cursor closed guard, and real/boundary query timeouts via HTTP."""
+    import time
+    from types import SimpleNamespace
+
+    set_active_store(None)
+    assert (await client.get("/api/v1/projects/status")).json()["is_open"] is False
+
+    mem = ProjectStore(":memory:", in_memory=True)
+    mem.initialize_layout("MemFlags")
+    mem.get_duckdb_connection().execute("CREATE TABLE src_m (id INT); CREATE TABLE profile_m (c VARCHAR); CREATE TABLE scored_pairs (l INT); CREATE TABLE clusters (c VARCHAR)")
+    orig_get_cur = mem.get_duckdb_cursor
+    interrupt_after_close: list[bool] = []
+
+    class _TrackedCursor:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.closed = False
+
+        def interrupt(self) -> None:
+            if self.closed:
+                interrupt_after_close.append(True)
+                return
+            self._inner.interrupt()
+
+        def close(self) -> None:
+            self.closed = True
+            self._inner.close()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(mem, "get_duckdb_cursor", lambda: _TrackedCursor(orig_get_cur()))
+    set_active_store(mem)
+    try:
+        st = (await client.get("/api/v1/projects/status")).json()
+        assert (st["has_sources"], st["is_profiled"], st["has_predictions"], st["has_clusters"]) == (True, True, True, True)
+        assert (await client.get("/api/v1/projects/stages")).status_code == 200
+
+        with monkeypatch.context() as mp:
+            mp.setattr("fused_engine.api.routers.projects.time", SimpleNamespace(perf_counter=iter([10.0, 10.1234]).__next__))
+            r_fast = await client.post("/api/v1/queries/execute", json={"sql": "SELECT 42 AS v", "limit": 5, "offset": 0, "timeout_s": 5.0})
+        assert r_fast.status_code == 200
+        assert (r_fast.json()["rows"], r_fast.json()["duration_ms"]) == ([{"v": 42}], 123.4)
+
+        r_slow = await client.post("/api/v1/queries/execute", json={"sql": "SELECT sum(i) FROM range(50000000) t(i), range(200) u(j)", "limit": 5, "offset": 0, "timeout_s": 1.0})
+        assert r_slow.status_code == 400
+        assert interrupt_after_close == []
+
+        with monkeypatch.context() as mp:
+
+            def _slow_page(_c: Any, _s: str, _p: Any = None) -> tuple[list[str], list[dict[str, Any]]]:
+                time.sleep(1.03)
+                return ["v"], [{"v": 1}]
+
+            mp.setattr("fused_engine.api.routers.projects.fetch_arrow_page", _slow_page)
+            r_late = await client.post("/api/v1/queries/execute", json={"sql": "SELECT 1 AS v", "limit": 5, "offset": 0, "timeout_s": 1.0})
+        assert r_late.status_code == 400
+        assert "timed out" in r_late.json()["detail"]
+        assert interrupt_after_close == []
+    finally:
+        set_active_store(None)
+        mem.close()
+
+
+@pytest.mark.asyncio
+async def test_project_settings_validation_and_table_route_edges(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify settings validation bounds, create guards, table list filters, missing schema 404, and table_counts row fallback."""
+    temp_project_store.get_duckdb_connection().execute("CREATE TABLE tbl_edge (id INT); INSERT INTO tbl_edge VALUES (1)")
+    assert (await client.get("/api/v1/projects/datasets")).status_code == 200
+    assert (await client.put("/api/v1/projects/settings", json={"link_mode": "not_a_mode"})).status_code == 400
+    from fused_engine.errors import FuseProblemError
+
+    assert (await client.put("/api/v1/projects/settings", json={"seed": -1})).status_code == 422
+    with pytest.raises(FuseProblemError):
+        update_project_settings(ProjectSettings.model_construct(seed=-1, _fields_set={"seed"}), store=temp_project_store)
+    assert (await client.post("/api/v1/projects/create", json={"name": "Blank", "path": "   "})).status_code == 422
+    f_path = tmp_path / "is_a_file.txt"
+    f_path.write_text("x", encoding="utf-8")
+    ne_dir = tmp_path / "non_empty_proj"
+    ne_dir.mkdir()
+    (ne_dir / "keep.txt").write_text("x", encoding="utf-8")
+    assert (await client.post("/api/v1/projects/create", json={"name": "FileP", "path": str(f_path)})).status_code == 400
+    assert (await client.post("/api/v1/projects/create", json={"name": "NonEmp", "path": str(ne_dir)})).status_code == 400
+    for b_mode in ("all", "duckdb", "sqlite"):
+        assert (await client.get("/api/v1/tables", params={"backend": b_mode})).status_code == 200
+    assert any(t["name"] == "tbl_edge" for t in (await client.get("/api/v1/tables", params={"backend": "all", "table_type": "table"})).json())
+    assert (await client.get("/api/v1/tables/no_such_tbl/schema")).status_code == 404
+    assert (await client.post("/api/v1/grid/query", json={"table_name": "tbl_edge", "sort_col": "missing_col"})).status_code == 400
+    temp_project_store.update_config(lambda c: c.update({"sources": [{"name": "tbl_edge"}]}))
+    temp_project_store.set_table_count("tbl_edge", 7)
+    assert (await client.get("/api/v1/projects/status")).json()["total_rows"] == 7
+
+
+@pytest.mark.asyncio
+async def test_m05_explain_analyze_pagination_and_non_select_rejection(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify M-05: EXPLAIN ANALYZE bounds inner SELECT/UNION via LIMIT/OFFSET and rejects EXPLAIN ANALYZE on non-SELECT statements."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE big_scan AS SELECT i AS x FROM range(500) t(i)")
+
+    r_bounded = await client.post("/api/v1/queries/execute", json={"sql": "-- lead\nEXPLAIN ANALYZE SELECT x FROM big_scan", "limit": 5, "offset": 2})
+    assert r_bounded.status_code == 200
+    plan_text = str(r_bounded.json()["rows"])
+    assert "LIMIT" in plan_text.upper()
+
+    r_union = await client.post("/api/v1/queries/execute", json={"sql": "/* c */ EXPLAIN (ANALYZE) SELECT 1 AS x UNION ALL SELECT 2 AS x", "limit": 1, "offset": 0})
+    assert r_union.status_code == 200
+
+    for bad_ea in ("EXPLAIN ANALYZE SUMMARIZE big_scan", "EXPLAIN ANALYZE DESCRIBE big_scan"):
+        r_bad = await client.post("/api/v1/queries/execute", json={"sql": bad_ea})
+        assert r_bad.status_code == 403
+        assert r_bad.json()["code"] == "SQL_READ_ONLY_VIOLATION"
+
+    assert (await client.post("/api/v1/queries/execute", json={"sql": "SUMMARIZE big_scan", "limit": 5})).status_code == 200

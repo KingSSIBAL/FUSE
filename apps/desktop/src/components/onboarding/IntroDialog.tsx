@@ -5,8 +5,8 @@ import { ShieldCheck, Cpu, Layers, Sparkles, ArrowRight, ArrowLeft } from 'lucid
 import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
 import { useUIStore } from '@/state/useUIStore';
+import { OVERLAY_SHADOW } from '@/theme';
 
-const OVERLAY_SHADOW = '0 4px 16px rgb(15 23 42 / 0.08)';
 export interface IntroDialogProps { isOpen?: boolean | undefined; onClose?: (() => void) | undefined; onComplete?: ((reviewerName: string) => void) | undefined; }
 
 const SCREENS = [

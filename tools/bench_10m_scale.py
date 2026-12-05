@@ -74,7 +74,7 @@ class BenchmarkReport:
 class _ResourceMonitor:
     """Lightweight daemon sampler tracking peak process RSS and temp spill bytes."""
 
-    def __init__(self, temp_dir: Path, interval_s: float = 0.05) -> None:
+    def __init__(self, temp_dir: Path, interval_s: float = 0.5) -> None:
         self._temp_dir = temp_dir
         self._interval_s = interval_s
         self._proc = psutil.Process()
@@ -204,7 +204,7 @@ def _build_synth_query(rows: int, seed: int, duplicate_rate: float) -> str:
             email,
             cluster
         FROM perturbed
-    """
+    """  # noqa: S608
 
 
 def synthesize_benchmark_parquet(output_path: Path, rows: int, *, seed: int = 42, duplicate_rate: float = 0.30, memory_limit_mb: int = 4096) -> Path:

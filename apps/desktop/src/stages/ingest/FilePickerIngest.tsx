@@ -1,14 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Alert, Badge, Button, Card, Group, NativeSelect, Stack, Text, TextInput } from '@mantine/core';
 import { AlertTriangle, FileText, FolderOpen, Save, UploadCloud } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { isTauri } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
+import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { persistLinkModeChange, useUIStore, type LinkMode } from '@/state/useUIStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
 import { markDownstreamStale } from '@/lib/columnUtils';
+import { asStr } from '@/lib/format';
 import { showToast } from '@/lib/toast';
 import { normalizePath } from '../ProjectsView';
 import { PreIngestPreviewModal, type ConfirmedIngestItem, type StagedIngestItem } from './PreIngestPreviewModal';
@@ -25,7 +29,6 @@ interface SourceFileItem {
 }
 
 const ALLOWED_EXTS = ['.csv', '.tsv', '.tab', '.parquet', '.pq', '.xlsx'];
-const asStr = (v: unknown, fb = ''): string => (typeof v === 'string' && v ? v : fb);
 const inferFormat = (p: string): SourceFileItem['format'] => {
   const ext = p.split('.').pop()?.toLowerCase();
   return ext === 'parquet' || ext === 'pq' ? 'parquet' : ext === 'xlsx' ? 'xlsx' : ext === 'tsv' || ext === 'tab' ? 'tsv' : 'csv';
@@ -34,8 +37,8 @@ const isTermJob = (st?: string): boolean => st === 'completed' || st === 'done' 
 
 export function FilePickerIngest(): React.JSX.Element {
   const { client } = useEngine();
+  const queryClient = useQueryClient();
   const linkMode = useUIStore((s) => s.projectMetadata?.linkMode ?? 'dedupe_only');
-  const selectedProject = useUIStore((s) => s.selectedProject);
   const termAt = useJobProgressStore((s) => (isTermJob(s.status) ? s.lastUpdated : 0));
   const [sources, setSources] = useState<SourceFileItem[]>([]);
   const [selectedSource, setSelectedSource] = useState<string | null>(null);
@@ -47,20 +50,40 @@ export function FilePickerIngest(): React.JSX.Element {
   const selectedSourceRef = useRef<string | null>(null);
   const sourcesRef = useRef<SourceFileItem[]>([]);
   const dirtyRef = useRef({ uid: false, truth: false });
-  const prevProjectRef = useRef(selectedProject);
-  const projectEpochRef = useRef(0);
+  const uidEditSeqRef = useRef(0);
+  const truthEditSeqRef = useRef(0);
+  const savingDesigRef = useRef(false);
+  const pickingNativeRef = useRef(false);
   const loadSeqRef = useRef(0);
   const prevTermAtRef = useRef(termAt);
   const pendingByPathRef = useRef(new Map<string, { item: SourceFileItem; jobId?: string | undefined; optimistic: boolean }>());
   selectedSourceRef.current = selectedSource;
   sourcesRef.current = sources;
 
+  const { selectedProject, captureGuard } = useProjectGuard(() => {
+    loadSeqRef.current += 1;
+    uidEditSeqRef.current += 1;
+    truthEditSeqRef.current += 1;
+    savingDesigRef.current = false;
+    pickingNativeRef.current = false;
+    pendingByPathRef.current.clear();
+    sourcesRef.current = [];
+    setSources([]);
+    setSelectedSource(null);
+    selectedSourceRef.current = null;
+    setUniqueIdCol('id');
+    setTruthCol('');
+    setFormatError(null);
+    setStagedItems([]);
+    dirtyRef.current = { uid: false, truth: false };
+  });
+
   const loadSources = useCallback(async () => {
     if (!client) return;
-    const ep = projectEpochRef.current, seq = ++loadSeqRef.current;
+    const isProjStale = captureGuard(), seq = ++loadSeqRef.current;
     try {
       const srcs = (await client.get<{ sources?: Array<Record<string, unknown>> }>('/api/v1/projects/config'))?.sources ?? [];
-      if (ep !== projectEpochRef.current || seq !== loadSeqRef.current) return;
+      if (isProjStale() || seq !== loadSeqRef.current) return;
       const hydrated: SourceFileItem[] = srcs.map((s, i) => {
         const name = asStr(s.name, `source_${String(i + 1)}`), p = asStr(s.file_path) || asStr(s.path) || name, truth = asStr(s.truth_col);
         const format = (asStr(s.format) || inferFormat(p)) as SourceFileItem['format'];
@@ -81,14 +104,9 @@ export function FilePickerIngest(): React.JSX.Element {
       if (!dirtyRef.current.truth) setTruthCol(active?.truthCol || '');
       useUIStore.getState().updateProjectMetadata({ hasSources: merged.length > 0, totalRows: merged.reduce((acc, s) => acc + (s.rowCount ?? 0), 0) });
     } catch { /* ignore */ }
-  }, [client]);
+  }, [client, captureGuard]);
 
   useEffect(() => {
-    if (prevProjectRef.current !== selectedProject) {
-      prevProjectRef.current = selectedProject;
-      projectEpochRef.current += 1; loadSeqRef.current += 1; pendingByPathRef.current.clear();
-      sourcesRef.current = []; setSources([]); setSelectedSource(null); setUniqueIdCol('id'); setTruthCol(''); setFormatError(null); setStagedItems([]); dirtyRef.current = { uid: false, truth: false };
-    }
     void loadSources();
   }, [loadSources, selectedProject]);
   useEffect(() => {
@@ -103,26 +121,34 @@ export function FilePickerIngest(): React.JSX.Element {
 
   const handleSelectSource = (srcName: string | null) => {
     setSelectedSource(srcName);
+    selectedSourceRef.current = srcName;
     const active = srcName ? sources.find((s) => s.name === srcName) : sources[0];
     setUniqueIdCol(active?.uniqueIdCol || 'id'); setTruthCol(active?.truthCol || '');
+    uidEditSeqRef.current += 1;
+    truthEditSeqRef.current += 1;
     dirtyRef.current = { uid: false, truth: false };
   };
 
   const handleSaveDesignations = useCallback(async () => {
-    if (!client) return;
-    const ep = projectEpochRef.current, reqProj = useUIStore.getState().selectedProject;
-    const isStale = () => ep !== projectEpochRef.current || useUIStore.getState().selectedProject !== reqProj;
+    if (!client || savingDesigRef.current) return;
+    const isStale = captureGuard();
     const sendUid = dirtyRef.current.uid, sendTruth = dirtyRef.current.truth;
     if (!sendUid && !sendTruth) return;
+    const startUidSeq = uidEditSeqRef.current, startTruthSeq = truthEditSeqRef.current;
+    const reqSource = selectedSource;
+    const nextUid = uniqueIdCol.trim() || 'id', nextTruth = truthCol.trim() || null;
+    savingDesigRef.current = true;
     try {
       const srcs = (await client.get<{ sources?: Array<{ name: string }> }>('/api/v1/projects/config'))?.sources ?? [];
       if (isStale() || srcs.length === 0) return;
-      const targets = selectedSource ? srcs.filter((s) => s.name === selectedSource) : srcs;
+      const targets = reqSource ? srcs.filter((s) => s.name === reqSource) : srcs;
       if (targets.length === 0) return;
-      const nextUid = uniqueIdCol.trim() || 'id', nextTruth = truthCol.trim() || null;
       for (const s of targets) {
         if (sendUid) { await client.put('/api/v1/sources/unique-id', { source_name: s.name, unique_id_col: nextUid }); if (isStale()) return; }
         if (sendTruth) { await client.put('/api/v1/sources/truth-column', { source_name: s.name, truth_col: nextTruth }); if (isStale()) return; }
+      }
+      for (const queryKey of [queryKeys.projects.config(), queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.tables.all]) {
+        void queryClient.invalidateQueries({ queryKey });
       }
       showToast.success(targets.length === 1 ? `Updated column designations for '${targets[0]?.name ?? ''}'.` : `Updated column designations for ${String(targets.length)} sources.`);
       if (sendUid) {
@@ -130,11 +156,15 @@ export function FilePickerIngest(): React.JSX.Element {
       } else if (useUIStore.getState().isStageUnlocked('review')) {
         useUIStore.getState().setStageStatus('review', 'stale', 'Ground-truth column updated');
       }
-      if (sendUid) dirtyRef.current.uid = false;
-      if (sendTruth) dirtyRef.current.truth = false;
+      if (sendUid && uidEditSeqRef.current === startUidSeq && selectedSourceRef.current === reqSource) dirtyRef.current.uid = false;
+      if (sendTruth && truthEditSeqRef.current === startTruthSeq && selectedSourceRef.current === reqSource) dirtyRef.current.truth = false;
       await loadSources();
-    } catch (err: unknown) { if (!isStale()) showToast.problem('Failed to update designations', err); }
-  }, [client, selectedSource, uniqueIdCol, truthCol, loadSources]);
+    } catch (err: unknown) {
+      if (!isStale()) showToast.problem('Failed to update designations', err);
+    } finally {
+      if (!isStale()) savingDesigRef.current = false;
+    }
+  }, [client, queryClient, selectedSource, uniqueIdCol, truthCol, loadSources, captureGuard]);
 
   useEffect(() => { const fn = (e: Event) => { e.preventDefault(); void handleSaveDesignations(); }; window.addEventListener('fuse:save-active', fn); return () => window.removeEventListener('fuse:save-active', fn); }, [handleSaveDesignations]);
 
@@ -150,8 +180,8 @@ export function FilePickerIngest(): React.JSX.Element {
         });
       }
     }
+    const isStale = captureGuard();
     void (async () => {
-      const ep = projectEpochRef.current;
       const added: SourceFileItem[] = [], queuedJobIds: string[] = [];
       try {
         for (const entry of confirmed) {
@@ -164,7 +194,7 @@ export function FilePickerIngest(): React.JSX.Element {
               unique_id_col: entry.uniqueIdCol,
               truth_col: entry.truthCol,
             });
-            if (ep !== projectEpochRef.current) return;
+            if (isStale()) return;
             if (res?.job_id && !isTermJob(useJobStore.getState().jobs[res.job_id]?.status)) {
               queuedJobIds.push(res.job_id);
               pendingByPathRef.current.set(normP, { item, jobId: res.job_id, optimistic: true });
@@ -172,12 +202,12 @@ export function FilePickerIngest(): React.JSX.Element {
             } else pendingByPathRef.current.delete(normP);
             added.push(item);
           } catch (err: unknown) {
-            if (ep === projectEpochRef.current) pendingByPathRef.current.delete(normP);
-            if (ep !== projectEpochRef.current) return;
+            if (!isStale()) pendingByPathRef.current.delete(normP);
+            if (isStale()) return;
             showToast.problem(`Failed to ingest ${item.name}`, err);
           }
         }
-        if (ep !== projectEpochRef.current) return;
+        if (isStale()) return;
         if (added.length > 0) {
           loadSeqRef.current += 1; markDownstreamStale('ingest', 'Source files modified');
           const next = [...sourcesRef.current];
@@ -187,14 +217,14 @@ export function FilePickerIngest(): React.JSX.Element {
           }
           sourcesRef.current = next; setSources(next);
           useUIStore.getState().updateProjectMetadata({ hasSources: next.length > 0, totalRows: next.reduce((acc, s) => acc + (s.rowCount ?? 0), 0) });
-          if (queuedJobIds.length === 0) { await loadSources(); if (ep !== projectEpochRef.current) return; }
+          if (queuedJobIds.length === 0) { await loadSources(); if (isStale()) return; }
           showToast.success(`Added ${String(added.length)} source file(s) for ingestion.`);
         }
       } finally {
-        if (ep === projectEpochRef.current) for (const entry of confirmed) { const k = normalizePath(entry.item.path); if (!pendingByPathRef.current.get(k)?.optimistic) pendingByPathRef.current.delete(k); }
+        if (!isStale()) for (const entry of confirmed) { const k = normalizePath(entry.item.path); if (!pendingByPathRef.current.get(k)?.optimistic) pendingByPathRef.current.delete(k); }
       }
     })();
-  }, [client, loadSources]);
+  }, [client, loadSources, captureGuard]);
 
   const acceptPaths = useCallback((rawPaths: string[]) => {
     setFormatError(null);
@@ -233,8 +263,19 @@ export function FilePickerIngest(): React.JSX.Element {
   }, [acceptPaths]);
 
   const handlePickNative = async () => {
-    try { const sel = await open({ multiple: true, filters: [{ name: 'Supported Data', extensions: ['csv', 'tsv', 'tab', 'parquet', 'pq', 'xlsx'] }] }); if (Array.isArray(sel)) acceptPaths(sel); else if (typeof sel === 'string') acceptPaths([sel]); }
-    catch (err: unknown) { showToast.problem('Failed to open file dialog', err); }
+    if (pickingNativeRef.current) return;
+    const isStale = captureGuard();
+    pickingNativeRef.current = true;
+    try {
+      const sel = await open({ multiple: true, filters: [{ name: 'Supported Data', extensions: ['csv', 'tsv', 'tab', 'parquet', 'pq', 'xlsx'] }] });
+      if (isStale()) return;
+      if (Array.isArray(sel)) acceptPaths(sel);
+      else if (typeof sel === 'string') acceptPaths([sel]);
+    } catch (err: unknown) {
+      if (!isStale()) showToast.problem('Failed to open file dialog', err);
+    } finally {
+      if (!isStale()) pickingNativeRef.current = false;
+    }
   };
 
   return (
@@ -244,8 +285,8 @@ export function FilePickerIngest(): React.JSX.Element {
         <Group justify="space-between" align="flex-end" wrap="wrap" gap="sm">
           <Group gap="sm" wrap="wrap" align="flex-end">
             <NativeSelect size="xs" label="Link Mode" data-testid="ingest-link-mode-select" value={linkMode} data={[{ value: 'dedupe_only', label: 'Dedupe Only' }, { value: 'link_only', label: 'Link Only' }, { value: 'link_and_dedupe', label: 'Link & Dedupe' }]} onChange={(e) => void persistLinkModeChange(client, e.currentTarget.value as LinkMode)} />
-            <TextInput size="xs" label="Unique ID Column" data-testid="unique-id-input" value={uniqueIdCol} onChange={(e) => { dirtyRef.current.uid = true; setUniqueIdCol(e.currentTarget.value); }} placeholder="id" className="w-36 font-mono" />
-            <TextInput size="xs" label="Ground-Truth Cluster Column (Optional)" data-testid="truth-column-input" value={truthCol} onChange={(e) => { dirtyRef.current.truth = true; setTruthCol(e.currentTarget.value); }} placeholder="e.g. cluster or entity_id" className="w-56 font-mono" />
+            <TextInput size="xs" label="Unique ID Column" data-testid="unique-id-input" value={uniqueIdCol} onChange={(e) => { dirtyRef.current.uid = true; uidEditSeqRef.current += 1; setUniqueIdCol(e.currentTarget.value); }} placeholder="id" className="w-36 font-mono" />
+            <TextInput size="xs" label="Ground-Truth Cluster Column (Optional)" data-testid="truth-column-input" value={truthCol} onChange={(e) => { dirtyRef.current.truth = true; truthEditSeqRef.current += 1; setTruthCol(e.currentTarget.value); }} placeholder="e.g. cluster or entity_id" className="w-56 font-mono" />
           </Group>
           <Button size="xs" variant="default" data-testid="save-column-designations-btn" leftSection={<Save className="w-3.5 h-3.5" />} onClick={() => void handleSaveDesignations()}>Save Designations</Button>
         </Group>

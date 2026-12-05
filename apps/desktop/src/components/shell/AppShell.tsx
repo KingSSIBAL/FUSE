@@ -1,6 +1,7 @@
 import React, { Suspense, useEffect } from 'react';
 import { ErrorBoundary } from 'react-error-boundary';
 import { ActionIcon, Badge, Button, Modal, Popover, SegmentedControl, Switch, Tooltip } from '@mantine/core';
+import { useWindowEvent } from '@mantine/hooks';
 import {
   HelpCircle, Sun, Moon, Monitor, Archive, ArrowRight, Sparkles, AlertTriangle, RefreshCw,
   Keyboard, Compass, Info, FolderOpen, Upload, Cpu, CheckSquare, Download, X, Check, Terminal, BookOpen, type LucideIcon,
@@ -30,8 +31,7 @@ import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useReviewStore } from '@/state/useReviewStore';
 import { useGlobalHotkeys } from '@/hooks/useGlobalHotkeys';
 import { useJobEventSync } from '@/hooks/useJobEventSync';
-
-const OVERLAY_SHADOW = '0 4px 16px rgb(15 23 42 / 0.08)';
+import { OVERLAY_SHADOW } from '@/theme';
 
 function FuseBinaryOrbitLogo(): React.JSX.Element {
   return (
@@ -55,7 +55,7 @@ export function TopBar(): React.JSX.Element {
   const toggleTheme = useUIStore((s) => s.toggleTheme);
   const fitToScreenZoom = useUIStore((s) => s.fitToScreenZoom);
   const setFitToScreenZoom = useUIStore((s) => s.setFitToScreenZoom);
-  const versionStr = endpoint?.version || '0.3.0';
+  const versionStr = endpoint?.version || '0.4.0';
 
   return (
     <header className="flex items-center justify-between px-6 py-3 border-b border-border bg-card sticky top-0 z-40 select-none">
@@ -289,6 +289,25 @@ export function KeyboardShortcutsModal(): React.JSX.Element | null {
   );
 }
 
+const isEditableTarget = (el: EventTarget | null): boolean =>
+  el instanceof HTMLElement && (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || el.isContentEditable);
+
+function OfflineHelpHotkeys(): null {
+  useWindowEvent('keydown', (e: KeyboardEvent) => {
+    if (e.defaultPrevented || typeof e.key !== 'string') return;
+    const ui = useUIStore.getState(), jobs = useJobStore.getState(), mod = e.ctrlKey || e.metaKey;
+    if (e.key === 'Escape') {
+      if (ui.activeModal) { e.preventDefault(); ui.closeModal(); }
+      else if (jobs.isDrawerOpen) { e.preventDefault(); jobs.setDrawerOpen(false); }
+      return;
+    }
+    if (isEditableTarget(e.target)) return;
+    if (e.key === 'F1') { e.preventDefault(); ui.openModal('shortcuts', { isContextHelp: true }); return; }
+    if (!mod && !e.altKey && e.key === '?') { e.preventDefault(); ui.openModal('shortcuts'); }
+  });
+  return null;
+}
+
 function OnlineHotkeys(): null {
   useGlobalHotkeys();
   return null;
@@ -306,6 +325,7 @@ export function AppShell({ children }: AppShellProps): React.JSX.Element {
   const isFocusMode = useUIStore((s) => s.isFocusMode);
   const setSidebarCollapsed = useUIStore((s) => s.setSidebarCollapsed);
   const isLowMemory = useJobStore((s) => s.isLowMemory);
+  const hideChrome = isFocusMode && status !== 'error';
   useJobEventSync();
 
   useEffect(() => { if (typeof document !== 'undefined') document.documentElement.classList.toggle('reduce-motion', isLowMemory); }, [isLowMemory]);
@@ -319,39 +339,40 @@ export function AppShell({ children }: AppShellProps): React.JSX.Element {
 
   return (
     <div className="flex flex-col h-screen overflow-hidden bg-background text-foreground selection:bg-primary selection:text-primary-foreground">
-      {!isFocusMode && <TopBar />}
+      {!hideChrome && <TopBar />}
       <div className="flex flex-1 overflow-hidden">
-        {!isFocusMode && <StageSidebar />}
+        {!hideChrome && <StageSidebar />}
         <main className="flex-1 flex flex-col overflow-y-auto bg-background scroll-smooth scroll-pt-16 scroll-pb-12">
-          <DisplayZoomNotice /><NextStepBanner /><StalenessBanner />
+          <DisplayZoomNotice />{status !== 'error' && <><NextStepBanner /><StalenessBanner /></>}
           <div key={activeStage} className="flex-1 p-6 max-w-7xl w-full mx-auto transition-opacity duration-150 ease-out">
             <ErrorBoundary FallbackComponent={StageErrorFallback}>{children}</ErrorBoundary>
           </div>
         </main>
       </div>
-      {!isFocusMode && <JobBar />}<JobDrawer />
+      {!hideChrome && <JobBar />}<JobDrawer />
+      <KeyboardShortcutsModal />
+      {docsOpen && (
+        <Suspense fallback={null}>
+          <LazyDocumentationDrawer />
+        </Suspense>
+      )}
+      {aboutOpen && (
+        <Suspense fallback={null}>
+          <LazyAboutModal
+            opened
+            onClose={closeModal}
+            onOpenDocs={() => openModal('docs', { tab: 'stages', stage: activeStage })}
+          />
+        </Suspense>
+      )}
+      {status === 'error' && <OfflineHelpHotkeys />}
       {status === 'online' && (
         <>
           <OnlineHotkeys />
           <CommandPalette />
-          <KeyboardShortcutsModal />
           {sqlConsoleOpen && (
             <Suspense fallback={null}>
               <LazySqlConsoleModal />
-            </Suspense>
-          )}
-          {docsOpen && (
-            <Suspense fallback={null}>
-              <LazyDocumentationDrawer />
-            </Suspense>
-          )}
-          {aboutOpen && (
-            <Suspense fallback={null}>
-              <LazyAboutModal
-                opened
-                onClose={closeModal}
-                onOpenDocs={() => openModal('docs', { tab: 'stages', stage: activeStage })}
-              />
             </Suspense>
           )}
         </>

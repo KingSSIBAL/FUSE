@@ -467,3 +467,59 @@ def test_synonym_replace_full_uax15_nfkc_compat_chars_via_preview(temp_project_s
     m = MacroDefinition(id="m_nfkc_syn", name="CompatSyn", input_column="v", output_column="vo", steps=[MacroStep(type="synonym_replace", params={"category": "nfkc_compat"})])
     res = preview_macro_transformations(m, ["Acme \u2122", "\u2116 5", "Henry \u2161", "item \u00b2", "rank \u2460", None], synonym_store=st)
     assert res.output_values == ["Acme Trademark", "Number 5", "Henry Second", "item Two", "rank One", None]
+
+
+def test_libraries_eszett_given_names_global_canonical_preservation_and_owasp_csv(temp_project_store: ProjectStore, lib_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify T3-03 (German Eszett), T3-07 (given_names listing), P2-A3-01 (global group preserved), M-01 (LF + scope OWASP formula escaping), and H-01 (exports/ confinement)."""
+    import csv
+    import io
+
+    st = SynonymStore(temp_project_store)
+    st.create_synonym("address_terms", "straße", "strasse", scope="project")
+    addr_map = st.get_canonical_mapping("address_terms")
+    assert addr_map.get("straße") == "strasse"
+    sql_expr = compile_synonym_replace_sql("col", addr_map)
+    assert lib_con.execute(f"SELECT {sql_expr} FROM (SELECT 'Haupt Straße 5' AS col)").fetchone() == ("Haupt strasse 5",)
+
+    st.create_synonym("given_names", "al", "Alexander", variants=["alex"], scope="project")
+    gn_rows, _ = st.list_synonyms(category="given_names", scope="project")
+    assert any(r.term == "al" and r.canonical == "Alexander" for r in gn_rows)
+
+    st.seed_default_libraries()
+    st.create_synonym("person_names", "robby_custom", "Robert", scope="project")
+    pn_map = st.get_canonical_mapping("person_names")
+    assert pn_map.get("robby_custom") == "Robert"
+    assert pn_map.get("bob") == "Robert"
+
+    payloads = ("=CMD|' /C calc'!A0", "+SUM(1,2)", "-2+3", "@SUM(A1)", "\t=1+1", "\n=1+1", "\r=1+1", "  =1+1", " +99")
+    for idx, payload in enumerate(payloads):
+        st.create_synonym(f"=cat_{idx}", f"term_{idx}", payload, scope="project")
+    st.create_synonym("owasp_terms", "  @mal_term", "SafeCanon", scope="project")
+    assert lib_mod._sanitize_formula("\n=scope_cmd") == "'\n=scope_cmd"
+
+    out_csv = tmp_path / "safe_export.csv"
+    temp_project_store.project_dir.mkdir(parents=True, exist_ok=True)
+    exported_text = st.export_library_to_csv(category=None)
+    assert isinstance(exported_text, str)
+    parsed_rows = list(csv.DictReader(io.StringIO(exported_text)))
+    owasp_rows = [r for r in parsed_rows if r["category"].startswith("'=cat_") or r["category"] == "owasp_terms"]
+    assert len(owasp_rows) == len(payloads) + 1
+    for r in owasp_rows:
+        for field_name in ("category", "term", "canonical", "scope"):
+            val = r[field_name]
+            assert not val.startswith(("=", "+", "-", "@", "\t", "\n", "\r"))
+            assert not val.lstrip().startswith(("=", "+", "-", "@"))
+
+    with pytest.raises(FuseProblemError) as exc_inproj:
+        st.export_library_to_csv(destination_path=temp_project_store.project_dir / "lib_atomic.csv")
+    assert (exc_inproj.value.status_code, exc_inproj.value.code) == (400, "INVALID_EXPORT_PATH")
+
+    proj_csv = temp_project_store.project_dir / "exports" / "lib_atomic.csv"
+    res_path = st.export_library_to_csv(destination_path=proj_csv)
+    assert res_path == proj_csv.resolve()
+    assert proj_csv.is_file()
+    assert not list(proj_csv.parent.glob(".lib_atomic.csv.*.tmp"))
+
+    ext_res = st.export_library_to_csv(destination_path=out_csv)
+    assert ext_res == out_csv.resolve()
+    assert out_csv.is_file()

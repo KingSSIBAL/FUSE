@@ -1,17 +1,19 @@
 //! Property-based invariants (`proptest`, 256 cases/property) for FUSE Rust shell:
 //! 1. `parse_handshake_line` panic-freedom, prefix gating, lossless roundtrip, and bounds errors.
 //! 2. Native Rust diagnostics & boot-log PII/token scrubbing (`0` canary leaks) + `ENGINE_LOG_TAIL_BYTES` bounds.
-//! 3. `build_diagnostics_bundle` hostile output path rejection (empty, dirs, non-`.zip`, reserved/whitespace stems).
+//! 3. `build_diagnostics_bundle` hostile output path rejection (empty, dirs, non-`.zip`, reserved/whitespace stems, `..`, UNC).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
 
+mod common;
+
+use common::{read_zip_entries_with_py, require_python_interpreter, unique_temp_dir, ENV_LOCK};
 use fuse_desktop_lib::diagnostics::{
     read_log_tail, scrub_json_log_line, scrub_sensitive_text, ENGINE_LOG_TAIL_BYTES,
 };
 use fuse_desktop_lib::supervisor::{
-    drain_stderr_capped, parse_handshake_line, resolve_python_path, SupervisorError,
-    MAX_HANDSHAKE_STDERR_LINES,
+    drain_stderr_capped, parse_handshake_line, SupervisorError, MAX_HANDSHAKE_STDERR_LINES,
 };
 use fuse_desktop_lib::{build_diagnostics_bundle, is_valid_diagnostics_zip_path, EngineEndpoint};
 use proptest::prelude::{
@@ -20,25 +22,7 @@ use proptest::prelude::{
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-fn unique_temp_dir(label: &str) -> Result<PathBuf, std::io::Error> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "fuse_proptest_{label}_{}_{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
 
 #[derive(Debug, Clone)]
 struct RedactionCase {
@@ -111,6 +95,17 @@ enum HostilePathKind {
         zip_ext: String,
     },
     IllegalFilenameChar(String, char),
+    ParentTraversal {
+        sub: String,
+        sep: char,
+        stem: String,
+    },
+    UncShare {
+        prefix: String,
+        server: String,
+        share: String,
+        stem: String,
+    },
 }
 
 fn hostile_path_strategy() -> impl Strategy<Value = HostilePathKind> {
@@ -152,6 +147,32 @@ fn hostile_path_strategy() -> impl Strategy<Value = HostilePathKind> {
             prop::sample::select(vec!['<', '>', ':', '"', '|', '?', '*', '\x07']),
         )
             .prop_map(|(stem, bad_ch)| HostilePathKind::IllegalFilenameChar(stem, bad_ch)),
+        (
+            "[A-Za-z0-9_]{0,8}",
+            prop::sample::select(vec!['/', '\\']),
+            "[A-Za-z0-9_-]{1,12}",
+        )
+            .prop_map(|(sub, sep, stem)| HostilePathKind::ParentTraversal {
+                sub,
+                sep,
+                stem
+            }),
+        (
+            prop::sample::select(vec![
+                r"\\".to_string(),
+                "//".to_string(),
+                r"\\?\UNC\".to_string(),
+            ]),
+            "[A-Za-z0-9-]{1,12}",
+            "[A-Za-z0-9_-]{1,12}",
+            "[A-Za-z0-9_-]{1,12}",
+        )
+            .prop_map(|(prefix, server, share, stem)| HostilePathKind::UncShare {
+                prefix,
+                server,
+                share,
+                stem,
+            }),
     ]
 }
 
@@ -181,6 +202,25 @@ impl HostilePathKind {
                 zip_ext,
             } => base_dir.join(format!("{reserved}.{zip_ext}")),
             Self::IllegalFilenameChar(stem, bad) => base_dir.join(format!("{stem}{bad}.zip")),
+            Self::ParentTraversal { sub, sep, stem } => {
+                if sub.is_empty() {
+                    PathBuf::from(format!("..{sep}{stem}.zip"))
+                } else {
+                    PathBuf::from(format!(
+                        "{}{sep}{sub}{sep}..{sep}{stem}.zip",
+                        base_dir.display()
+                    ))
+                }
+            }
+            Self::UncShare {
+                prefix,
+                server,
+                share,
+                stem,
+            } => {
+                let sep = if prefix == "//" { '/' } else { '\\' };
+                PathBuf::from(format!("{prefix}{server}{sep}{share}{sep}{stem}.zip"))
+            }
         }
     }
 }
@@ -234,7 +274,7 @@ proptest! {
             .map_err(|e| proptest::test_runner::TestCaseError::fail(format!("Unexpected parse err: {e}")))?;
         prop_assert_eq!(ready.port, port);
         prop_assert_eq!(ready.pid, pid);
-        let expected_ver = if omit_version { "0.3.0" } else { version.as_str() };
+        let expected_ver = if omit_version { env!("CARGO_PKG_VERSION") } else { version.as_str() };
         prop_assert_eq!(ready.version.as_str(), expected_ver);
     }
 
@@ -408,24 +448,13 @@ proptest! {
 }
 
 #[test]
-fn test_diagnostics_bundle_native_redacts_canaries_end_to_end(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn test_diagnostics_bundle_native_redacts_canaries_end_to_end() -> common::TestResult {
     let _env_lock = ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let python = resolve_python_path();
-    if !Command::new(&python)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        if std::env::var("CI").as_deref() == Ok("true") {
-            return Err("Python interpreter missing in CI".into());
-        }
+    let Some(python) = require_python_interpreter()? else {
         return Ok(());
-    }
+    };
     let dir = unique_temp_dir("e2e_redaction")?;
     let logs_dir = dir.join("logs");
     fs::create_dir_all(&logs_dir)?;
@@ -459,13 +488,7 @@ fn test_diagnostics_bundle_native_redacts_canaries_end_to_end(
     drop(held);
     assert_eq!(built?, out_zip);
 
-    let reader_py = "import json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps({n:z.read(n).decode('utf-8','replace') for n in z.namelist()}))";
-    let out = Command::new(&python)
-        .args(["-c", reader_py, &out_zip.to_string_lossy()])
-        .env("PYTHONUTF8", "1")
-        .output()?;
-    assert!(out.status.success());
-    let entries: std::collections::BTreeMap<String, String> = serde_json::from_slice(&out.stdout)?;
+    let entries = read_zip_entries_with_py(&python, &out_zip)?;
     let elog = entries
         .get("fused_engine.log")
         .ok_or("missing fused_engine.log")?;

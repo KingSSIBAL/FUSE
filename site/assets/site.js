@@ -25,7 +25,7 @@ function getLiveAnnouncer() {
   return region;
 }
 
-export function announcePolite(message) {
+function announcePolite(message) {
   const region = getLiveAnnouncer();
   region.textContent = '';
   window.requestAnimationFrame(() => {

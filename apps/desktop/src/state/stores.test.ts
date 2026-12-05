@@ -7,7 +7,7 @@ import { buildJobResponse, getGetJobApiV1JobsJobIdGetMockHandler } from '@/test/
 import { markDownstreamStale, getRegisteredProjectId } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
 import { useJobProgressStore } from './useJobProgressStore';
-import { useUIStore, clampSeed, closeActiveWorkspace, detectCompactScaledScreen, invalidateMatchingCaches, persistLinkModeChange, persistSeedChange } from './useUIStore';
+import { useUIStore, clampSeed, closeActiveWorkspace, detectCompactScaledScreen, invalidateMatchingCaches, persistLinkModeChange, persistSeedChange, setActiveQueryClient } from './useUIStore';
 import { useJobStore, selectRunningCount, selectQueuedCount, selectFilteredJobs } from './useJobStore';
 import {
   useReviewStore,
@@ -705,18 +705,15 @@ describe('useJobStore: job events, hydration, selectors & watcher isolation', ()
     const termSf = js.hydrateJobs([{ id: 'j_hyd_sf', kind: 'score_full', status: 'completed', progress: 1, created_at: '2026-11-01T00:00:00Z' }]);
     expect(termSf).toEqual([{ id: 'j_hyd_sf', kind: 'score_full', status: 'completed', error: null }]);
     expect(useJobProgressStore.getState().activeJobId).toBeNull();
-    expect(useUIStore.getState().stageStatuses.review.status).toBe('ready');
+    // PA1-A8-03: useJobStore no longer duplicates useJobEventSync stage transitions via syncDone
+    expect(useUIStore.getState().stageStatuses.review.status).toBe('locked');
     expect(useUIStore.getState().stageStatuses.outputs.status).toBe('locked');
 
     ui.setStageStatus('matching', 'stale', 'Blocking edited');
-    for (const kind of ['score_pool', 'incremental_match', 'match_incremental', 'predict', 'score_full', 'score']) {
+    for (const kind of ['score_pool', 'incremental_match', 'match_incremental', 'predict', 'score_full', 'score', 'cluster']) {
       js.handleJobEvent({ event_type: 'job.done', job_id: `j_${kind}`, kind, progress: 1 });
       expect(useUIStore.getState().stageStatuses.matching.status).toBe('stale');
     }
-
-    js.handleJobEvent({ event_type: 'job.done', job_id: 'j_cluster', kind: 'cluster', progress: 1 });
-    expect(useUIStore.getState().stageStatuses.matching.status).toBe('done');
-    expect(useUIStore.getState().stageStatuses.outputs.status).toBe('ready');
   });
 });
 
@@ -1740,8 +1737,8 @@ describe('useJobStore: activeJobIds/recentJobIds dedup, done hydration, focus gu
     expect(useJobStore.getState().jobs['j_a']).toMatchObject({ isCancelling: false, isResuming: false });
     expect(useJobStore.getState().activeJobIds).toEqual(['j_b']);
     expect(useJobStore.getState().activeJobId).toBe('j_b');
-    expect(useUIStore.getState().projectMetadata).toMatchObject({ hasPredictions: true, hasClusters: true });
-    expect(useUIStore.getState().stageStatuses.outputs.status).toBe('ready');
+    expect(useUIStore.getState().projectMetadata).toMatchObject({ hasPredictions: false, hasClusters: false });
+    expect(useUIStore.getState().stageStatuses.outputs.status).toBe('locked');
 
     // Re-queue & re-complete j_a does not duplicate recentJobIds
     js.handleJobEvent({ event_type: 'job.queued', job_id: 'j_a', kind: 'profile' });
@@ -1784,7 +1781,7 @@ describe('useJobStore: activeJobIds/recentJobIds dedup, done hydration, focus gu
     expect(useJobStore.getState().recentJobIds).toContain('j_term_keep');
     expect(useJobStore.getState().selectedJobId).toBe('j_term_keep');
     expect(useJobProgressStore.getState()).toMatchObject({ status: 'done', progress: 1, message: 'Scoring' });
-    expect(useUIStore.getState().stageStatuses.outputs.status).toBe('ready');
+    expect(useUIStore.getState().stageStatuses.outputs.status).toBe('locked');
 
     // Unrelated activeJobId in progressStore is NOT touched by hydrateJobs; evicted selectedJobId becomes null
     js.handleJobEvent({ event_type: 'job.started', job_id: 'j_bg_done', kind: 'profile', progress: 0.3 });
@@ -2127,5 +2124,261 @@ describe('useReviewStore: started_at ordering, prefix bounds, forward clock & st
       }
     });
     expect(retried).toEqual(['3']);
+  });
+});
+
+describe('useJobStore: hydrateJobs resumable terminal transitions (T8-01)', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('transitions resumed interrupted/failed/cancelled jobs to queued, running, completed, or newer failed while blocking stale pre-cancel snapshots', () => {
+    const js = useJobStore.getState();
+    js.handleJobEvent({
+      event_type: 'job.interrupted',
+      job_id: 'j_res_q',
+      kind: 'predict_full',
+      message: 'Interrupted on crash',
+      timestamp: '2026-11-01T00:00:05Z',
+    });
+    js.setJobResuming('j_res_q', true);
+
+    js.handleJobEvent({
+      event_type: 'job.failed',
+      job_id: 'j_res_done',
+      kind: 'cluster',
+      error: 'Old OOM',
+      timestamp: '2026-11-01T00:00:05Z',
+    });
+
+    js.handleJobEvent({
+      event_type: 'job.started',
+      job_id: 'j_stale_run',
+      kind: 'profile',
+      timestamp: '2026-11-01T00:00:01Z',
+    });
+    js.handleJobEvent({
+      event_type: 'job.cancelled',
+      job_id: 'j_stale_run',
+      kind: 'profile',
+      timestamp: '2026-11-01T00:00:05Z',
+    });
+
+    const terminated = js.hydrateJobs([
+      { id: 'j_res_q', kind: 'predict_full', status: 'queued', progress: 0, created_at: '2026-11-01T00:00:00Z' },
+      {
+        id: 'j_res_done',
+        kind: 'cluster',
+        status: 'completed',
+        progress: 1,
+        created_at: '2026-11-01T00:00:00Z',
+        finished_at: '2026-11-01T00:00:12Z',
+      },
+      {
+        id: 'j_stale_run',
+        kind: 'profile',
+        status: 'running',
+        progress: 0.4,
+        created_at: '2026-11-01T00:00:00Z',
+        started_at: '2026-11-01T00:00:01Z',
+      },
+    ]);
+
+    expect(terminated).toEqual([{ id: 'j_res_done', kind: 'cluster', status: 'completed', error: null }]);
+    expect(useJobStore.getState().jobs['j_res_q']).toMatchObject({
+      status: 'queued',
+      progress: 0,
+      error: null,
+      finishedAt: null,
+      isResuming: false,
+    });
+    expect(useJobStore.getState().activeJobIds).toContain('j_res_q');
+    expect(useJobStore.getState().recentJobIds).not.toContain('j_res_q');
+    expect(useJobStore.getState().jobs['j_res_done']).toMatchObject({ status: 'completed', progress: 1, error: null });
+    expect(useJobStore.getState().jobs['j_stale_run']?.status).toBe('cancelled');
+
+    const term2 = js.hydrateJobs([
+      {
+        id: 'j_stale_run',
+        kind: 'profile',
+        status: 'running',
+        progress: 0.3,
+        created_at: '2026-11-01T00:00:00Z',
+        started_at: '2026-11-01T00:00:15Z',
+      },
+    ]);
+    expect(term2).toEqual([]);
+    expect(useJobStore.getState().jobs['j_stale_run']?.status).toBe('running');
+  });
+});
+
+describe('workspacePersistence: cache eviction, linkMode invalidation & rapid rollback baselines (PA1-A8-01, PA2-A8-01, P2-A8-02)', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    setActiveQueryClient(null);
+    vi.restoreAllMocks();
+  });
+
+  it('cancels and removes project-scoped caches in closeActiveWorkspace while keeping shell caches and respecting close errors', async () => {
+    const qc = new QueryClient();
+    qc.setQueryData(queryKeys.projects.config(), { name: 'OldProj' });
+    qc.setQueryData(queryKeys.tables.all, [{ name: 'raw_a' }]);
+    qc.setQueryData(queryKeys.outputs.all, [{ cluster_id: 'c1' }]);
+    qc.setQueryData(['get', '/api/v1/comparisons', undefined], [{ column: 'first_name' }]);
+    qc.setQueryData(queryKeys.system.info(), { version: '0.4.0' });
+    qc.setQueryData(queryKeys.projects.list(), []);
+    qc.setQueryData(['get', '/api/v1/projects/datasets', undefined], [{ id: 'fake_1000' }]);
+
+    const cancelSpy = vi.spyOn(qc, 'cancelQueries');
+    const removeSpy = vi.spyOn(qc, 'removeQueries');
+    vi.spyOn(showToast, 'info').mockReturnValue('i');
+    vi.spyOn(showToast, 'error').mockReturnValue('e');
+
+    useUIStore.getState().setSelectedProject('p_mem', {
+      id: 'p_mem', name: 'MemProj', path: 'C:/mem', linkMode: 'dedupe_only',
+      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true,
+      isNormalized: true, hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 0,
+    });
+
+    expect(await closeActiveWorkspace({ post: async () => { throw new Error('locked'); } } as never, qc)).toBe(false);
+    expect(qc.getQueryData(queryKeys.tables.all)).toEqual([{ name: 'raw_a' }]);
+
+    expect(await closeActiveWorkspace({ post: async () => ({}) } as never, qc)).toBe(true);
+    expect(cancelSpy).toHaveBeenCalled();
+    expect(removeSpy).toHaveBeenCalled();
+    expect(qc.getQueryData(queryKeys.projects.config())).toBeUndefined();
+    expect(qc.getQueryData(queryKeys.tables.all)).toBeUndefined();
+    expect(qc.getQueryData(queryKeys.outputs.all)).toBeUndefined();
+    expect(qc.getQueryData(['get', '/api/v1/comparisons', undefined])).toBeUndefined();
+    expect(qc.getQueryData(queryKeys.system.info())).toEqual({ version: '0.4.0' });
+    expect(qc.getQueryData(['get', '/api/v1/projects/datasets', undefined])).toEqual([{ id: 'fake_1000' }]);
+  });
+
+  it('invalidates config & matching caches in persistLinkModeChange and preserves confirmed rollback baseline across rapid toggles', async () => {
+    vi.spyOn(showToast, 'success').mockReturnValue('ok');
+    vi.spyOn(showToast, 'error').mockReturnValue('err');
+    const qc = new QueryClient();
+    setActiveQueryClient(qc);
+    const invSpy = vi.spyOn(qc, 'invalidateQueries');
+
+    useUIStore.getState().setSelectedProject('p_rapid', {
+      id: 'p_rapid', name: 'Rapid', path: 'C:/r', linkMode: 'dedupe_only', seed: 42,
+      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true,
+      isNormalized: true, hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 0,
+    });
+    useUIStore.getState().setStageStatus('matching', 'done');
+
+    await persistLinkModeChange({ put: async () => ({}) } as never, 'link_only');
+    for (const key of [queryKeys.projects.config(), queryKeys.training.all, queryKeys.charts.all, queryKeys.dashboard.all, queryKeys.outputs.all, queryKeys.predict.all]) {
+      expect(invSpy).toHaveBeenCalledWith({ queryKey: key });
+    }
+
+    // Confirmed baseline is now link_only + matching='stale'; set matching='done' to verify status restoration too
+    useUIStore.getState().setStageStatus('matching', 'done');
+    let rejectFirstLm!: (e: Error) => void;
+    const pLm1 = persistLinkModeChange({ put: () => new Promise((_, r) => { rejectFirstLm = r; }) } as never, 'link_and_dedupe');
+    const pLm2 = persistLinkModeChange({ put: async () => { throw new Error('fail-c'); } } as never, 'dedupe_only');
+    await pLm2;
+    rejectFirstLm(new Error('late-b'));
+    await pLm1;
+    expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_only');
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('done');
+
+    // Same rapid A -> B -> C test for persistSeedChange (42 -> 100 pending -> 200 fails => rolls back to confirmed 42)
+    let rejectFirstSeed!: (e: Error) => void;
+    const pSd1 = persistSeedChange({ put: () => new Promise((_, r) => { rejectFirstSeed = r; }) } as never, 100, qc);
+    const pSd2 = persistSeedChange({ put: async () => { throw new Error('fail-seed-c'); } } as never, 200, qc);
+    await pSd2;
+    rejectFirstSeed(new Error('late-seed-b'));
+    await pSd1;
+    expect(useUIStore.getState().projectMetadata?.seed).toBe(42);
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('done');
+  });
+});
+
+describe('useUIStore: single store write on system theme resetUIStore (PA2-A8-05)', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('commits a single Zustand state update when resetUIStore restores system theme preference', () => {
+    localStorage.setItem('fuse_theme', 'system');
+    let updates = 0;
+    const unsub = useUIStore.subscribe(() => {
+      updates += 1;
+    });
+    useUIStore.getState().resetUIStore();
+    unsub();
+    expect(updates).toBe(1);
+    expect(useUIStore.getState().themePreference).toBe('system');
+  });
+});
+
+describe('workspacePersistence: out-of-order PUT failure then older PUT success', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    setActiveQueryClient(null);
+    vi.restoreAllMocks();
+  });
+
+  it('restores seq 1 state, marks downstream stale, updates baseline, and invalidates caches when seq 2 fails before seq 1 succeeds', async () => {
+    vi.spyOn(showToast, 'success').mockReturnValue('ok');
+    vi.spyOn(showToast, 'error').mockReturnValue('err');
+    const qc = new QueryClient();
+    setActiveQueryClient(qc);
+    const invSpy = vi.spyOn(qc, 'invalidateQueries');
+
+    useUIStore.getState().setSelectedProject('p_ooo', {
+      id: 'p_ooo', name: 'OutOfOrder', path: 'C:/ooo', linkMode: 'dedupe_only', seed: 42,
+      activeModelVersion: 1, isModelApplied: true, hasSources: true, isProfiled: true,
+      isNormalized: true, hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 0,
+    });
+    useUIStore.getState().setStageStatus('matching', 'done');
+    useUIStore.getState().setStageStatus('outputs', 'ready');
+
+    let resolveLm1!: (v: unknown) => void;
+    let rejectLm2!: (e: Error) => void;
+    const pLm1 = persistLinkModeChange({ put: () => new Promise((r) => { resolveLm1 = r; }) } as never, 'link_only', qc);
+    const pLm2 = persistLinkModeChange({ put: () => new Promise((_, r) => { rejectLm2 = r; }) } as never, 'link_and_dedupe', qc);
+
+    // seq 2 (B -> C) fails first -> rolls back to A ('dedupe_only') & restores 'done'/'ready'
+    rejectLm2(new Error('fail-seq2'));
+    await pLm2;
+    expect(useUIStore.getState().projectMetadata?.linkMode).toBe('dedupe_only');
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('done');
+    expect(invSpy).not.toHaveBeenCalled();
+
+    // seq 1 (A -> B) succeeds later -> applies B ('link_only'), marks downstream stale, invalidates caches
+    resolveLm1({});
+    await pLm1;
+    expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_only');
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('stale');
+    expect(useUIStore.getState().stageStatuses.outputs.status).toBe('stale');
+    expect(invSpy).toHaveBeenCalledWith({ queryKey: queryKeys.projects.config() });
+    expect(invSpy).toHaveBeenCalledWith({ queryKey: queryKeys.predict.all });
+
+    // Subsequent failure (B -> C) rolls back to confirmed B ('link_only'), not A
+    await persistLinkModeChange({ put: async () => { throw new Error('fail-seq3'); } } as never, 'link_and_dedupe', qc);
+    expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_only');
+
+    // Same out-of-order seq 2 fail -> seq 1 succeed verification for persistSeedChange
+    invSpy.mockClear();
+    useUIStore.getState().setStageStatus('matching', 'done');
+    let resolveSd1!: (v: unknown) => void;
+    let rejectSd2!: (e: Error) => void;
+    const pSd1 = persistSeedChange({ put: () => new Promise((r) => { resolveSd1 = r; }) } as never, 777, qc);
+    const pSd2 = persistSeedChange({ put: () => new Promise((_, r) => { rejectSd2 = r; }) } as never, 999, qc);
+    rejectSd2(new Error('fail-seed-seq2'));
+    await pSd2;
+    expect(useUIStore.getState().projectMetadata?.seed).toBe(42);
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('done');
+
+    resolveSd1({});
+    await pSd1;
+    expect(useUIStore.getState().projectMetadata?.seed).toBe(777);
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('stale');
+    expect(invSpy).toHaveBeenCalledWith({ queryKey: queryKeys.projects.config() });
   });
 });

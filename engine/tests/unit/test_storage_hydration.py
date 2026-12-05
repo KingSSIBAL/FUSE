@@ -502,7 +502,8 @@ def test_hydrate_sources_uses_file_row_number_and_falls_back_when_column_exists(
         assert con.execute("SELECT __row, id, fn FROM src_unmapped ORDER BY __row").fetchall() == [(1, 10, "G"), (2, 20, "H")]
 
         for vname, expected_vals in (("src_has_frn", [(1, 70, "Cat"), (2, 80, "Dan")]), ("src_has_frn_ci", [(1, 90, "Eve"), (2, 95, "Fay")])):
-            assert "row_number() OVER () AS __row" in vdefs[vname]
+            assert "row_number() OVER (ORDER BY " in vdefs[vname]
+            assert ") AS __row" in vdefs[vname]
             assert "file_row_number=true" not in vdefs[vname]
             assert con.execute(f"SELECT * FROM {vname} ORDER BY __row").fetchall() == expected_vals
 
@@ -518,3 +519,48 @@ def test_hydrate_sources_applies_mapping_in_fallback_branch(tmp_path: Path) -> N
         desc = [(r[0], r[1]) for r in con.execute("DESCRIBE src_mapped_frn").fetchall()]
         assert desc == [("__row", "BIGINT"), ("file_row_number", "BIGINT"), ("unique_id", "VARCHAR")]
         assert con.execute("SELECT __row, file_row_number, unique_id FROM src_mapped_frn ORDER BY __row").fetchall() == [(1, 70, "m1"), (2, 80, "m2")]
+
+
+def test_hydrate_views_ignores_parquet_dirs_logs_corrupt_files_and_lazy_udfs(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Verify _valid_pqs skips .parquet directories (PA2-A2-01), hydrate_views logs corrupt artifacts & propagates closed con (PA1-A2-02), and store.py defers UDF imports (PA1-A2-06)."""
+    import logging
+    import subprocess
+    import sys
+
+    proj_dir = tmp_path / "dir_and_corrupt_hydrate"
+    with ProjectStore.open_project(proj_dir, hydrate=False) as st:
+        # Directory ending with .parquet must be ignored cleanly
+        (st.sources_dir / "partitioned.parquet").mkdir(parents=True)
+        (st.cache_dir / "dir_cache.parquet").mkdir(parents=True)
+
+        # Healthy source + corrupt source/cache/scored Parquets
+        pq.write_table(pa.table({"id": [1], "name": ["Ada"]}), st.sources_dir / "healthy.parquet")
+        bad_src = st.sources_dir / "broken_src.parquet"
+        bad_cache = st.cache_dir / "broken_cache.parquet"
+        bad_pair_dir = st.pairs_dir / "h1" / "scored" / "v1"
+        bad_pair_dir.mkdir(parents=True)
+        bad_pair = bad_pair_dir / "broken_pair.parquet"
+        bad_src.write_bytes(b"not_parquet")
+        bad_cache.write_bytes(b"not_parquet")
+        bad_pair.write_bytes(b"not_parquet")
+
+        con = st.get_duckdb_connection()
+        with caplog.at_level(logging.WARNING, logger="fused_engine.storage.store"):
+            mounted = st.hydrate_views(con)
+
+        assert "src_healthy" in mounted
+        assert "src_partitioned" not in mounted
+        assert "dir_cache" not in mounted
+        assert "broken_src" not in mounted
+        assert str(bad_src.resolve()) in caplog.text
+        assert str(bad_cache.resolve()) in caplog.text
+        assert str(bad_pair_dir) in caplog.text
+
+        closed_con = duckdb.connect(":memory:")
+        closed_con.close()
+        with pytest.raises(duckdb.ConnectionException):
+            st.hydrate_views(closed_con)
+
+    probe = "import sys, fused_engine.storage.store; print(int('phonenumbers' in sys.modules), int('doublemetaphone' in sys.modules))"
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
+    assert proc.stdout.strip() == "0 0"

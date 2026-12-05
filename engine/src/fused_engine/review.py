@@ -16,26 +16,30 @@ import pyarrow as pa
 from fused_engine import sqlutil as su
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
+
+
+def _valid_pq_list(paths: Iterable[Any]) -> list[Path]:
+    return [q.resolve() for raw in paths if (q := Path(raw)).is_file() and su.is_valid_parquet(q)]
+
+
+def _resolve_review_src_sql(src: Any) -> str:
+    if isinstance(src, (list, tuple)):
+        if not (ps := _valid_pq_list(src)):
+            raise ValueError("No valid Parquet files found in sequence")
+        return f"read_parquet([{', '.join(su.sql_str(p) for p in ps)}], union_by_name=true)"
+    s, p = str(src), Path(str(src))
+    if p.is_dir():
+        if not (fs := sorted(_valid_pq_list(p.glob("**/*.parquet")))):
+            raise ValueError(f"No Parquet files found in directory '{p}'")
+        return f"read_parquet([{', '.join(su.sql_str(f) for f in fs)}], union_by_name=true)"
+    if s.endswith(".parquet") or p.is_file():
+        return f"read_parquet({su.sql_str(p.resolve())})"
+    return su.escape_identifier(s)
 
 
 def _source_meta(con: Any, src: Any, *, preferred_uid: str | None = None) -> tuple[str, dict[str, str], str, str, str, str, str, str]:
-    if isinstance(src, (list, tuple)):
-        ps = [Path(p).resolve() for p in src if Path(p).is_file() and su.is_valid_parquet(Path(p))]
-        if not ps:
-            raise ValueError("No valid Parquet files found in sequence")
-        src_sql = f"read_parquet([{', '.join(su.sql_str(p) for p in ps)}], union_by_name=true)"
-    else:
-        s, p = str(src), Path(str(src))
-        if s.endswith(".parquet") or p.is_file():
-            src_sql = f"read_parquet({su.sql_str(p.resolve())})"
-        elif p.is_dir():
-            fs = sorted(f.resolve() for f in p.glob("**/*.parquet") if su.is_valid_parquet(f))
-            if not fs:
-                raise ValueError(f"No Parquet files found in directory '{p}'")
-            src_sql = f"read_parquet([{', '.join(su.sql_str(f) for f in fs)}], union_by_name=true)"
-        else:
-            src_sql = su.escape_identifier(s)
+    src_sql = _resolve_review_src_sql(src)
     cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE (FROM {src_sql})").fetchall()}
     col_names = list(cols.values())
     uid_l = su.resolve_pair_id_col(col_names, "l", preferred_uid=preferred_uid, default="unique_id_l") or "unique_id_l"
@@ -92,7 +96,7 @@ def _uid_cond(uid_meta: tuple[str | None, bool, bool], uid_expr: str, src_expr: 
     if tbl_name is None:
         return ("" if negate else "FALSE"), False
     q_tbl = su.escape_identifier(tbl_name)
-    plain_sub, comp_sub, raw_comp_sub = f"SELECT tok FROM {q_tbl} WHERE NOT is_comp", f"SELECT tok FROM {q_tbl} WHERE is_comp", f"SELECT raw_tok FROM {q_tbl} WHERE is_comp"
+    plain_sub, comp_sub, raw_comp_sub = f"SELECT tok FROM {q_tbl} WHERE NOT is_comp", f"SELECT tok FROM {q_tbl} WHERE is_comp", f"SELECT raw_tok FROM {q_tbl} WHERE is_comp"  # noqa: S608
     src_is_default = src_expr.strip() == "'default'"
     src_norm = "'default'" if src_is_default else f"regexp_replace(LOWER(COALESCE(CAST({src_expr} AS VARCHAR), 'default')), '^(norm_|src_)', '')"
     op = "NOT IN" if negate else "IN"
@@ -138,7 +142,7 @@ def _pair_excl_sql(pair_tbl: str | None, uid_l_expr: str, src_l_expr: str, uid_r
     ns_r = "'default'" if src_r_expr.strip() == "'default'" else f"regexp_replace(LOWER({src_r_expr}), '^(norm_|src_)', '')"
     m1 = f"({uid_l_expr} = p.u1 AND {uid_r_expr} = p.u2 AND (p.s1 = 'default' OR {ns_l} = 'default' OR {ns_l} = p.s1) AND (p.s2 = 'default' OR {ns_r} = 'default' OR {ns_r} = p.s2))"
     m2 = f"({uid_l_expr} = p.u2 AND {uid_r_expr} = p.u1 AND (p.s2 = 'default' OR {ns_l} = 'default' OR {ns_l} = p.s2) AND (p.s1 = 'default' OR {ns_r} = 'default' OR {ns_r} = p.s1))"
-    return f" AND NOT EXISTS (SELECT 1 FROM {q_tbl} p WHERE {m1} OR {m2})"
+    return f" AND NOT EXISTS (SELECT 1 FROM {q_tbl} p WHERE {m1} OR {m2})"  # noqa: S608
 
 
 def apportion_batch_quotas(batch_size: int, mix_uncertain: float, mix_random: float, mix_suspicious: float) -> tuple[tuple[int, int, int], tuple[float, float, float]]:
@@ -198,7 +202,7 @@ def _build_review_batch_sql(
         ""
         if dedup_pairs
         else (
-            " UNION ALL SELECT unique_id, source_dataset, best_candidate_id, best_candidate_src, "
+            " UNION ALL SELECT unique_id, source_dataset, best_candidate_id, best_candidate_src, "  # noqa: S608
             "match_weight, match_probability, dist_to_thresh, "
             "CASE WHEN is_susp THEN 'suspicious' ELSE 'uncertain' END AS stratum, dist_to_thresh AS priority_metric, "
             f"ROW_NUMBER() OVER (ORDER BY dist_to_thresh ASC, hash(source_dataset, unique_id, {sd}) ASC) AS srn, "
@@ -297,7 +301,7 @@ def _build_review_batch_sql(
         FROM quota_selected
         ORDER BY fb ASC, (CAST(srn AS DOUBLE) - 0.5) / sq ASC, dist_to_thresh ASC, hash(source_dataset, unique_id, {sd}) ASC
         LIMIT {int(batch_size)}
-    """
+    """  # noqa: S608
 
 
 def sample_review_batch_cte(
@@ -373,7 +377,7 @@ def materialize_round_candidates(con: Any, scored_dir_or_table: Any, sampled_uid
             SELECT {f_proj} FROM union_sides
             QUALIFY ROW_NUMBER() OVER (PARTITION BY anchor_uid ORDER BY {ord_sql}) <= {int(top_k)}
             ORDER BY anchor_uid, {ord_sql}
-        """
+        """  # noqa: S608
         su.copy_parquet_atomic(con, q, target)
     return target
 
@@ -428,7 +432,7 @@ def _holdout_norm_rel_sql(con: Any, src: Any, *, preferred_uid: str | None, defa
     mp_expr = f"CAST({mp} AS DOUBLE)" if with_scores and mw.lower() in cols else "NULL::DOUBLE"
     pair_excl = _pair_excl_sql(pair_tbl, u_l, s_l, u_r, s_r)
     return (
-        "SELECT hash(canon_src_l, uid_l, canon_src_r, uid_r)::UBIGINT AS pair_id, "
+        "SELECT hash(canon_src_l, uid_l, canon_src_r, uid_r)::UBIGINT AS pair_id, "  # noqa: S608
         "canon_src_l, uid_l, canon_src_r, uid_r, match_weight, match_probability FROM ("
         "SELECT CASE WHEN is_canon THEN raw_src_l ELSE raw_src_r END AS canon_src_l, "
         "CASE WHEN is_canon THEN raw_uid_l ELSE raw_uid_r END AS uid_l, "
@@ -459,7 +463,7 @@ def _format_band_sample_rows(fetched: Sequence[tuple[Any, ...]], band: int, seed
 def _sample_band_rows(con: Any, rel_sql: str, band: int, limit_k: int, seed: int, *, default_mw: float) -> list[dict[str, Any]]:
     s_tok = int(seed + band)
     q = (
-        "SELECT canon_src_l, uid_l, canon_src_r, uid_r, match_weight, match_probability "
+        "SELECT canon_src_l, uid_l, canon_src_r, uid_r, match_weight, match_probability "  # noqa: S608
         f"FROM ({rel_sql}) "
         f"ORDER BY hash(hash({s_tok}, canon_src_l, uid_l, canon_src_r, uid_r)) ASC, canon_src_l ASC, uid_l ASC, canon_src_r ASC, uid_r ASC "
         f"LIMIT {int(limit_k)}"
@@ -468,7 +472,7 @@ def _sample_band_rows(con: Any, rel_sql: str, band: int, limit_k: int, seed: int
 
 
 def _sample_band0_count_and_rows(con: Any, b0_sql: str, limit_k: int, seed: int, *, default_mw: float) -> tuple[int, list[dict[str, Any]]]:
-    cnt = int((con.execute(f"SELECT COUNT(*) FROM ({b0_sql})").fetchone() or (0,))[0])
+    cnt = int((con.execute(f"SELECT COUNT(*) FROM ({b0_sql})").fetchone() or (0,))[0])  # noqa: S608
     if cnt <= 0 or limit_k <= 0:
         return cnt, []
     return cnt, _sample_band_rows(con, b0_sql, 0, limit_k, seed, default_mw=default_mw)
@@ -491,14 +495,14 @@ def _band0_rel_sql(con: Any, blocked_src: Any, scored_norm_sql: str, q_ho_scored
     if has_blocked:
         blocked_norm, _ = _holdout_norm_rel_sql(con, blocked_src, preferred_uid=preferred_uid, default_source=default_source, pair_tbl=pair_tbl, with_scores=False, split_join_key=split_join_key)
         return (
-            "SELECT b.pair_id, ANY_VALUE(b.canon_src_l) AS canon_src_l, ANY_VALUE(b.uid_l) AS uid_l, "
+            "SELECT b.pair_id, ANY_VALUE(b.canon_src_l) AS canon_src_l, ANY_VALUE(b.uid_l) AS uid_l, "  # noqa: S608
             "ANY_VALUE(b.canon_src_r) AS canon_src_r, ANY_VALUE(b.uid_r) AS uid_r, "
             "MAX(b.match_weight) AS match_weight, MAX(b.match_probability) AS match_probability "
             f"FROM ({blocked_norm}) b ANTI JOIN {q_ho_scored} s ON b.pair_id = s.pair_id "
             "GROUP BY b.pair_id"
         )
     return (
-        "SELECT pair_id, ANY_VALUE(canon_src_l) AS canon_src_l, ANY_VALUE(uid_l) AS uid_l, "
+        "SELECT pair_id, ANY_VALUE(canon_src_l) AS canon_src_l, ANY_VALUE(uid_l) AS uid_l, "  # noqa: S608
         "ANY_VALUE(canon_src_r) AS canon_src_r, ANY_VALUE(uid_r) AS uid_r, "
         "MAX(match_weight) AS match_weight, MAX(match_probability) AS match_probability "
         f"FROM ({scored_norm_sql}) WHERE match_weight < {c0} GROUP BY pair_id"
@@ -510,7 +514,7 @@ def _infer_holdout_multi_source(con: Any, q_ho: str, has_src_cols: bool, def_src
         return bool(multi_source)
     if not has_src_cols:
         return False
-    rows = con.execute(f"SELECT DISTINCT canon_src_l FROM {q_ho} UNION SELECT DISTINCT canon_src_r FROM {q_ho}").fetchall()
+    rows = con.execute(f"SELECT DISTINCT canon_src_l FROM {q_ho} UNION SELECT DISTINCT canon_src_r FROM {q_ho}").fetchall()  # noqa: S608
     srcs = {su.canonical_source_name(str(r[0])).lower() for r in rows if r and r[0] is not None and str(r[0]).strip()}
     def_canon = su.canonical_source_name(def_src).lower()
     if len(srcs) > 1:
@@ -547,7 +551,7 @@ def sample_holdout_bands(
         has_src_cols = bool((scored_cols.get("source_dataset_l") or scored_cols.get("src_l")) and (scored_cols.get("source_dataset_r") or scored_cols.get("src_r")))
         try:
             con.execute(
-                f"CREATE OR REPLACE TEMP TABLE {q_ho} AS "
+                f"CREATE OR REPLACE TEMP TABLE {q_ho} AS "  # noqa: S608
                 "SELECT pair_id, ANY_VALUE(canon_src_l) AS canon_src_l, ANY_VALUE(uid_l) AS uid_l, "
                 "ANY_VALUE(canon_src_r) AS canon_src_r, ANY_VALUE(uid_r) AS uid_r, "
                 "MAX(match_weight) AS match_weight, MAX(match_probability) AS match_probability, "
@@ -555,11 +559,11 @@ def sample_holdout_bands(
                 f"FROM ({scored_norm}) WHERE match_weight >= {c0} GROUP BY pair_id"
             )
             is_multi = _infer_holdout_multi_source(con, q_ho, has_src_cols, def_src, multi_source)
-            for b_val, cnt_val in con.execute(f"SELECT band, COUNT(*) FROM {q_ho} GROUP BY band").fetchall():
+            for b_val, cnt_val in con.execute(f"SELECT band, COUNT(*) FROM {q_ho} GROUP BY band").fetchall():  # noqa: S608
                 n_h[int(b_val)] = int(cnt_val)
             for b in (1, 2, 3):
                 if n_h[b] > 0:
-                    b_sql = f"SELECT canon_src_l, uid_l, canon_src_r, uid_r, match_weight, match_probability FROM {q_ho} WHERE band = {b}"
+                    b_sql = f"SELECT canon_src_l, uid_l, canon_src_r, uid_r, match_weight, match_probability FROM {q_ho} WHERE band = {b}"  # noqa: S608
                     band_samples[b] = _sample_band_rows(con, b_sql, b, limit_k, sd, default_mw=c0)
             b0_sql = _band0_rel_sql(con, blocked_src, scored_norm, q_ho, c0, preferred_uid=pref_uid, default_source=def_src, pair_tbl=pair_tbl, split_join_key=is_multi)
             n_h[0], band_samples[0] = _sample_band0_count_and_rows(con, b0_sql, limit_k, sd, default_mw=c0 - 2.0)
@@ -595,49 +599,100 @@ def materialize_holdout_candidates(con: Any, pairs: Sequence[Mapping[str, Any]],
             con.unregister(tmp_tbl)
 
 
+def _finite_float(val: object, name: str = "value") -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Invalid non-real {name}")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"Invalid non-finite {name}")
+    return f
+
+
+def _non_bool_int(val: object, name: str = "value") -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Invalid non-integer {name}")
+    return val
+
+
 def _clip_prob(p: float, eps: float = 1e-6) -> float:
-    return min(1.0 - eps, max(eps, float(p)))
+    pf = _finite_float(p, "probability")
+    ef = _finite_float(eps, "eps")
+    if not (0.0 < ef < 0.5):
+        raise ValueError("Invalid eps outside (0, 0.5)")
+    return min(1.0 - ef, max(ef, pf))
 
 
 def _sigmoid(z: float) -> float:
-    if z >= 0.0:
-        return 1.0 / (1.0 + math.exp(-min(z, 500.0)))
-    ez = math.exp(max(z, -500.0))
+    zf = _finite_float(z, "z")
+    if zf >= 0.0:
+        return 1.0 / (1.0 + math.exp(-min(zf, 500.0)))
+    ez = math.exp(max(zf, -500.0))
     return ez / (1.0 + ez)
 
 
-def compute_oasis_f1_propensities(probs: Sequence[float], threshold_p: float = 0.5, *, exploration_floor: float = 0.15) -> list[float]:
-    if not (0.0 <= threshold_p <= 1.0) or not (0.0 <= exploration_floor <= 1.0):
-        raise ValueError("threshold_p and exploration_floor must lie in [0, 1]")
+def _oasis_f1_baseline(probs: Sequence[float], thr: float) -> float:
+    e_tp = sum_yh = sum_p = 0.0
+    for raw_p in probs:
+        p = min(1.0, max(0.0, _finite_float(raw_p, "probs")))
+        sum_p += p
+        if p >= thr:
+            e_tp += p
+            sum_yh += 1.0
+    f1_den = sum_yh + sum_p
+    return (2.0 * e_tp / f1_den) if f1_den > 0.0 else 0.0
+
+
+def compute_oasis_f1_propensities(probs: Sequence[float], threshold_p: float = 0.5, *, exploration_floor: float = 0.15, max_population: int = 1_000_000) -> list[float]:
+    thr = _finite_float(threshold_p, "threshold_p")
+    flr = _finite_float(exploration_floor, "exploration_floor")
+    cap = _non_bool_int(max_population, "max_population")
+    if not (0.0 <= thr <= 1.0) or not (0.0 <= flr <= 1.0) or cap < 1:
+        raise ValueError("threshold_p and exploration_floor must lie in [0, 1] and max_population >= 1")
     n = len(probs)
+    if n > cap:
+        raise ValueError(f"probs length ({n}) exceeds max_population ({cap})")
     if n == 0:
         return []
-    ps = [min(1.0, max(0.0, float(p))) for p in probs]
-    yhats = [1.0 if p >= threshold_p else 0.0 for p in ps]
-    e_tp = sum(p * yh for p, yh in zip(ps, yhats, strict=True))
-    f1_den = sum(yhats) + sum(ps)
-    f1_0 = (2.0 * e_tp / f1_den) if f1_den > 0.0 else 0.0
+    f1_0 = _oasis_f1_baseline(probs, thr)
     w_pos, w_neg = 1.0 - 0.5 * f1_0, 0.5 * f1_0
-    u_vals = [(yh * w_pos + (1.0 - yh) * w_neg) * math.sqrt(max(1e-4, p * (1.0 - p))) for p, yh in zip(ps, yhats, strict=True)]
+    u_vals = [((w_pos if (p := min(1.0, max(0.0, float(rp)))) >= thr else w_neg) * math.sqrt(max(1e-4, p * (1.0 - p)))) for rp in probs]
     u_sum = sum(u_vals)
     if u_sum <= 0.0:
         return [1.0 / n] * n
-    unif = exploration_floor / n
-    scale = (1.0 - exploration_floor) / u_sum
+    unif = flr / n
+    scale = (1.0 - flr) / u_sum
     return [scale * u + unif for u in u_vals]
 
 
-def _active_inference_corrections(ps: Sequence[float], yhats: Sequence[float], sample_indices: Sequence[int], sample_labels: Sequence[int], sample_probs: Sequence[float]) -> tuple[float, float]:
-    n_pop = len(ps)
+def _accumulate_pop_plugin(pop_probs: Sequence[float], thr: float) -> tuple[float, float, float, float]:
+    tp = fp = fn = total_matches = 0.0
+    for raw_p in pop_probs:
+        p = min(1.0, max(0.0, _finite_float(raw_p, "pop_probs")))
+        total_matches += p
+        if p >= thr:
+            tp += p
+            fp += 1.0 - p
+        else:
+            fn += p
+    return tp, fp, fn, total_matches
+
+
+def _active_inference_corrections(pop_probs: Sequence[float], thr: float, sample_indices: Sequence[int], sample_labels: Sequence[int], sample_probs: Sequence[float]) -> tuple[float, float]:
+    n_pop = len(pop_probs)
     n_samp = len(sample_indices)
     corr_tp = corr_fn = 0.0
-    for idx, y_raw, prob_raw in zip(sample_indices, sample_labels, sample_probs, strict=True):
-        if not (0 <= idx < n_pop) or prob_raw <= 0.0:
+    for idx_raw, y_raw, prob_raw in zip(sample_indices, sample_labels, sample_probs, strict=True):
+        idx = _non_bool_int(idx_raw, "sample index")
+        y_f = _finite_float(y_raw, "sample_labels")
+        prob_f = _finite_float(prob_raw, "sample_probs")
+        if not (0 <= idx < n_pop) or prob_f <= 0.0:
             raise ValueError("Invalid sample index or non-positive sampling probability")
-        delta = (float(y_raw) - ps[idx]) / (n_samp * float(prob_raw))
-        yh = yhats[idx]
-        corr_tp += yh * delta
-        corr_fn += (1.0 - yh) * delta
+        p_idx = min(1.0, max(0.0, float(pop_probs[idx])))
+        delta = (y_f - p_idx) / (n_samp * prob_f)
+        if p_idx >= thr:
+            corr_tp += delta
+        else:
+            corr_fn += delta
     return corr_tp, corr_fn
 
 
@@ -650,19 +705,22 @@ def _classification_ratios(tp: float, fp: float, fn: float) -> tuple[float, floa
     return precision, recall, f1
 
 
-def estimate_active_inference_metrics(pop_probs: Sequence[float], sample_indices: Sequence[int], sample_labels: Sequence[int], sample_probs: Sequence[float], *, threshold_p: float = 0.5) -> dict[str, float]:
+def estimate_active_inference_metrics(pop_probs: Sequence[float], sample_indices: Sequence[int], sample_labels: Sequence[int], sample_probs: Sequence[float], *, threshold_p: float = 0.5, max_population: int = 1_000_000) -> dict[str, float]:
+    thr = _finite_float(threshold_p, "threshold_p")
+    cap = _non_bool_int(max_population, "max_population")
+    if not (0.0 <= thr <= 1.0) or cap < 1:
+        raise ValueError("threshold_p must lie in [0, 1] and max_population >= 1")
     if not (len(sample_indices) == len(sample_labels) == len(sample_probs)):
         raise ValueError("sample_indices, sample_labels, and sample_probs must have equal length")
+    if len(pop_probs) > cap:
+        raise ValueError(f"pop_probs length ({len(pop_probs)}) exceeds max_population ({cap})")
     if not pop_probs:
+        if sample_indices:
+            raise ValueError("Invalid sample index on empty population")
         return {"tp": 0.0, "fp": 0.0, "fn": 0.0, "total_matches": 0.0, "precision": 0.0, "recall": 0.0, "f1": 0.0}
-    ps = [min(1.0, max(0.0, float(p))) for p in pop_probs]
-    yhats = [1.0 if p >= threshold_p else 0.0 for p in ps]
-    tp = sum(p * yh for p, yh in zip(ps, yhats, strict=True))
-    fp = sum((1.0 - p) * yh for p, yh in zip(ps, yhats, strict=True))
-    fn = sum(p * (1.0 - yh) for p, yh in zip(ps, yhats, strict=True))
-    total_matches = sum(ps)
+    tp, fp, fn, total_matches = _accumulate_pop_plugin(pop_probs, thr)
     if sample_indices:
-        corr_tp, corr_fn = _active_inference_corrections(ps, yhats, sample_indices, sample_labels, sample_probs)
+        corr_tp, corr_fn = _active_inference_corrections(pop_probs, thr, sample_indices, sample_labels, sample_probs)
         tp += corr_tp
         fp -= corr_tp
         fn += corr_fn
@@ -741,26 +799,39 @@ def _stratified_fold_ids(labels: Sequence[int], k: int) -> list[int]:
     return fold_ids
 
 
+def _clean_cl_inputs(features: Sequence[Sequence[float]], labels: Sequence[int]) -> tuple[list[list[float]], list[int]]:
+    d = len(features[0])
+    clean_x: list[list[float]] = []
+    for row in features:
+        if len(row) != d:
+            raise ValueError("Invalid inconsistent feature dimensions")
+        clean_x.append([_finite_float(x, "features") for x in row])
+    bin_y = [1 if int(_finite_float(y, "labels")) else 0 for y in labels]
+    return clean_x, bin_y
+
+
 def detect_noisy_labels_confident_learning(features: Sequence[Sequence[float]], labels: Sequence[int], *, folds: int = 5, l2: float = 2.0) -> tuple[list[bool], list[float]]:
-    if len(features) != len(labels) or folds < 2 or l2 < 0.0:
+    folds_i = _non_bool_int(folds, "folds")
+    l2_f = _finite_float(l2, "l2")
+    if len(features) != len(labels) or folds_i < 2 or l2_f < 0.0:
         raise ValueError("Invalid features/labels length, folds < 2, or negative l2")
     n = len(labels)
     if n == 0:
         return [], []
-    bin_y = [1 if int(y) else 0 for y in labels]
+    clean_x, bin_y = _clean_cl_inputs(features, labels)
     n_pos = sum(bin_y)
     if n_pos < 2 or (n - n_pos) < 2:
         return [True] * n, [1.0] * n
-    k = min(folds, n)
+    k = min(folds_i, n)
     fold_ids = _stratified_fold_ids(bin_y, k)
     oof_p = [0.5] * n
     for f in range(k):
-        tr_x = [features[i] for i in range(n) if fold_ids[i] != f]
+        tr_x = [clean_x[i] for i in range(n) if fold_ids[i] != f]
         tr_y = [bin_y[i] for i in range(n) if fold_ids[i] != f]
-        theta = _fit_l2_logistic(tr_x, tr_y, l2)
+        theta = _fit_l2_logistic(tr_x, tr_y, l2_f)
         for i in range(n):
             if fold_ids[i] == f:
-                oof_p[i] = _sigmoid(theta[0] + sum(t * x for t, x in zip(theta[1:], features[i], strict=True)))
+                oof_p[i] = _sigmoid(theta[0] + sum(t * x for t, x in zip(theta[1:], clean_x[i], strict=True)))
     pos_scores = [oof_p[i] for i in range(n) if bin_y[i] == 1]
     neg_scores = [1.0 - oof_p[i] for i in range(n) if bin_y[i] == 0]
     t_1, t_0 = sum(pos_scores) / len(pos_scores), sum(neg_scores) / len(neg_scores)
@@ -770,7 +841,10 @@ def detect_noisy_labels_confident_learning(features: Sequence[Sequence[float]], 
 
 
 def apply_beta_calibration(raw_probs: Sequence[float], a: float, b: float, c: float) -> list[float]:
-    return [_sigmoid(a * math.log(_clip_prob(p)) - b * math.log(1.0 - _clip_prob(p)) + c) for p in raw_probs]
+    a_f = _finite_float(a, "a")
+    b_f = _finite_float(b, "b")
+    c_f = _finite_float(c, "c")
+    return [_sigmoid(a_f * math.log(cp := _clip_prob(p)) - b_f * math.log(1.0 - cp) + c_f) for p in raw_probs]
 
 
 def _beta_nll(params: Sequence[float], lp: Sequence[float], l1p: Sequence[float], ys: Sequence[float], max_eta: float) -> float:
@@ -827,18 +901,19 @@ def _run_beta_nelder_mead(start: Sequence[float], lp: Sequence[float], l1p: Sequ
 
 
 def fit_noise_aware_beta_calibration(raw_probs: Sequence[float], labels: Sequence[int], *, max_eta: float = 0.30) -> tuple[float, float, float, float]:
-    if len(raw_probs) != len(labels) or not (0.0 <= max_eta < 0.5):
+    eta_f = _finite_float(max_eta, "max_eta")
+    if len(raw_probs) != len(labels) or not (0.0 <= eta_f < 0.5):
         raise ValueError("raw_probs and labels must match in length and max_eta must lie in [0, 0.5)")
     if not raw_probs:
         return 1.0, 1.0, 0.0, 0.0
     clipped = [_clip_prob(p) for p in raw_probs]
     lp = [math.log(p) for p in clipped]
     l1p = [math.log(1.0 - p) for p in clipped]
-    ys = [1.0 if int(y) else 0.0 for y in labels]
-    cand_a = _run_beta_nelder_mead((1.0, 1.0, 0.0, 0.0), lp, l1p, ys, max_eta)
-    cand_b = _run_beta_nelder_mead((1.0, 1.0, 0.0, min(0.10, max_eta)), lp, l1p, ys, max_eta)
+    ys = [1.0 if int(_finite_float(y, "labels")) else 0.0 for y in labels]
+    cand_a = _run_beta_nelder_mead((1.0, 1.0, 0.0, 0.0), lp, l1p, ys, eta_f)
+    cand_b = _run_beta_nelder_mead((1.0, 1.0, 0.0, min(0.10, eta_f)), lp, l1p, ys, eta_f)
     _, best = cand_a if cand_a[0] <= cand_b[0] else cand_b
-    return max(0.0, best[0]), max(0.0, best[1]), best[2], min(max_eta, max(0.0, best[3]))
+    return max(0.0, best[0]), max(0.0, best[1]), best[2], min(eta_f, max(0.0, best[3]))
 
 
 def _binom_cdf_le(k: int, n: int, alpha: float) -> float:
@@ -853,11 +928,37 @@ def _binom_cdf_le(k: int, n: int, alpha: float) -> float:
     return min(1.0, math.exp(m_log) * sum(math.exp(t - m_log) for t in log_terms))
 
 
-def _fst_certify_upper(pairs: Sequence[tuple[float, int]], *, alpha: float, delta_half: float) -> float | None:
+def _resolve_ltt_grid(upper_grid: Sequence[float] | None) -> tuple[float, ...]:
+    if upper_grid is None:
+        return tuple(step / 100.0 for step in range(99, 50, -1))
+    if not upper_grid:
+        raise ValueError("upper_grid must be non-empty")
+    vals = sorted({_finite_float(g, "upper_grid") for g in upper_grid}, reverse=True)
+    if any(not (0.5 < g < 1.0) for g in vals):
+        raise ValueError("upper_grid thresholds must lie strictly in (0.5, 1.0)")
+    return tuple(vals)
+
+
+def _validate_uniform_weights(sample_weights: Sequence[float] | None, n_probs: int) -> None:
+    if sample_weights is None:
+        return
+    if len(sample_weights) != n_probs:
+        raise ValueError("sample_weights and cal_probs must have equal length")
+    if not sample_weights:
+        return
+    ws = [_finite_float(w, "sample_weights") for w in sample_weights]
+    if any(w <= 0.0 for w in ws):
+        raise ValueError("sample_weights must be strictly positive")
+    w0 = ws[0]
+    if any(abs(w - w0) > 1e-9 * max(1.0, abs(w0)) for w in ws):
+        # shortcut: exact Binomial LTT requires uniform i.i.d. calibration draws, upgrade to weighted Hoeffding/Bentkus e-values for stratified weights
+        raise ValueError("certify_ltt_3zone_thresholds requires uniform i.i.d. sample_weights")
+
+
+def _fst_certify_upper(pairs: Sequence[tuple[float, int]], grid: Sequence[float], *, alpha: float, delta_half: float) -> float | None:
     m_min = math.ceil(math.log(delta_half) / math.log(1.0 - alpha))
     certified: float | None = None
-    for step in range(99, 50, -1):
-        tau = step / 100.0
+    for tau in grid:
         m = k_err = 0
         for p, y in pairs:
             if p >= tau:
@@ -871,24 +972,32 @@ def _fst_certify_upper(pairs: Sequence[tuple[float, int]], *, alpha: float, delt
     return certified
 
 
-def _validate_ltt_args(n_probs: int, n_labels: int, alpha_fdr: float, alpha_fnr: float, delta: float) -> None:
+def _validate_ltt_args(n_probs: int, n_labels: int, alpha_fdr: float, alpha_fnr: float, delta: float) -> tuple[float, float, float]:
+    a_fdr = _finite_float(alpha_fdr, "alpha_fdr")
+    a_fnr = _finite_float(alpha_fnr, "alpha_fnr")
+    d_val = _finite_float(delta, "delta")
     if n_probs != n_labels:
         raise ValueError("cal_probs and labels must have equal length")
-    if not (0.0 < alpha_fdr < 1.0) or not (0.0 < alpha_fnr < 1.0) or not (0.0 < delta < 1.0):
+    if not (0.0 < a_fdr < 1.0) or not (0.0 < a_fnr < 1.0) or not (0.0 < d_val < 1.0):
         raise ValueError("alpha_fdr, alpha_fnr, and delta must lie in (0, 1)")
+    return a_fdr, a_fnr, d_val
 
 
-def certify_ltt_3zone_thresholds(cal_probs: Sequence[float], labels: Sequence[int], *, alpha_fdr: float = 0.05, alpha_fnr: float = 0.05, delta: float = 0.05) -> tuple[float, float] | None:
-    """Certify 3-zone (tau_lo, tau_hi) thresholds; alpha_fnr bounds auto-non-match False Omission Rate (FOR = FN / (TN + FN)) on p <= tau_lo."""
-    _validate_ltt_args(len(cal_probs), len(labels), alpha_fdr, alpha_fnr, delta)
-    if not labels or ((alpha_fdr < 0.05 or alpha_fnr < 0.05) and len(labels) < 1000):
+def certify_ltt_3zone_thresholds(
+    cal_probs: Sequence[float], labels: Sequence[int], *, alpha_fdr: float = 0.05, alpha_fnr: float = 0.05, delta: float = 0.05, upper_grid: Sequence[float] | None = None, sample_weights: Sequence[float] | None = None
+) -> tuple[float, float] | None:
+    """Certify i.i.d. 3-zone (tau_lo, tau_hi) thresholds; alpha_fnr bounds auto-non-match False Omission Rate (FOR = FN / (TN + FN)) on p <= tau_lo."""
+    a_fdr, a_fnr, d_val = _validate_ltt_args(len(cal_probs), len(labels), alpha_fdr, alpha_fnr, delta)
+    grid = _resolve_ltt_grid(upper_grid)
+    _validate_uniform_weights(sample_weights, len(cal_probs))
+    pairs = [(min(1.0, max(0.0, _finite_float(p, "cal_probs"))), 1 if int(_finite_float(y, "labels")) else 0) for p, y in zip(cal_probs, labels, strict=True)]
+    if not pairs or ((a_fdr < 0.05 or a_fnr < 0.05) and len(pairs) < 1000):
         return None
-    pairs = [(min(1.0, max(0.0, float(p))), 1 if int(y) else 0) for p, y in zip(cal_probs, labels, strict=True)]
-    tau_hi = _fst_certify_upper(pairs, alpha=alpha_fdr, delta_half=delta / 2.0)
+    tau_hi = _fst_certify_upper(pairs, grid, alpha=a_fdr, delta_half=d_val / 2.0)
     if tau_hi is None:
         return None
     dual_pairs = [(1.0 - p, 1 - y) for p, y in pairs]
-    tau_lo_dual = _fst_certify_upper(dual_pairs, alpha=alpha_fnr, delta_half=delta / 2.0)
+    tau_lo_dual = _fst_certify_upper(dual_pairs, grid, alpha=a_fnr, delta_half=d_val / 2.0)
     if tau_lo_dual is None:
         return None
-    return round(1.0 - tau_lo_dual, 2), tau_hi
+    return round(1.0 - tau_lo_dual, 2 if upper_grid is None else 12), tau_hi

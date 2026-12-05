@@ -448,3 +448,21 @@ def test_profile_distinct_fallback_sql_and_junk_default_scale(mem_db: duckdb.Duc
     with patch("fused_engine.profile._try_rows", side_effect=_force_fallback):
         _, j_smp = profile_column_metrics_and_junk(mem_db, "tp_fb", "c", total_rows=500_001, breakdown_table="tp_fb", breakdown_sample_rows=3)
     assert j_smp.mixed_script_count == 1
+
+
+def test_profile_columns_loop_preserves_prof_rows_after_zero_row_fallback(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Verify T3-06: _run_profile_columns_loop keeps prof_rows > 0 when a single column returns eff_rows == 0."""
+    from types import SimpleNamespace
+
+    from fused_engine.profile import _run_profile_columns_loop
+
+    seen_rows: list[int] = []
+    dummy_ctx = SimpleNamespace(is_checkpoint_done=lambda *_a: False, check_cancelled=lambda: None, report_progress=lambda **_kw: None)
+
+    def _fake_single(_ctx: Any, _cur: Any, _src: str, col_name: str, _dt: str, _pt: str, prof_rows: int, *_args: Any) -> int:
+        seen_rows.append(prof_rows)
+        return 0 if col_name == "bad_col" else prof_rows
+
+    with patch("fused_engine.profile._batch_profile_metrics_and_junk", return_value={}), patch("fused_engine.profile._profile_single_column", side_effect=_fake_single):
+        _run_profile_columns_loop(dummy_ctx, mem_db, "t", {"bad_col": "VARCHAR", "ok_col": "VARCHAR"}, ["bad_col", "ok_col"], "src_t", 600_000, "src_t", None, 42, "profile_t", 600_000, 3)
+    assert seen_rows == [600_000, 600_000]

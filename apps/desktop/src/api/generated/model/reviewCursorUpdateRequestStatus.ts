@@ -3,7 +3,7 @@
  * Do not edit manually.
  * FUSE Engine API
  * FUSE record linkage, deduplication, and entity resolution engine REST API
- * OpenAPI spec version: 0.3.0
+ * OpenAPI spec version: 0.4.0
  */
 
 export type ReviewCursorUpdateRequestStatus = typeof ReviewCursorUpdateRequestStatus[keyof typeof ReviewCursorUpdateRequestStatus] | null;

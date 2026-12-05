@@ -23,6 +23,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from fused_engine import sqlutil as su
+from fused_engine.errors import FuseProblemError
 from fused_engine.export import EXCEL_MAX_DATA_ROWS, export_to_csv, export_to_excel, export_to_parquet, resolve_export_destination, run_export_job, sanitize_sheet_name, write_guild_lineage_json
 from fused_engine.ingest import (
     OLE2_MAGIC,
@@ -160,7 +161,7 @@ def test_resolve_preview_ref_ensures_excel_extension_for_xlsx(tmp_path: Path) ->
 
 
 def test_owasp_formula_sanitization_excel_row_cap_and_path_traversal(tmp_path: Path) -> None:
-    """Verify F-04 OWASP formula sanitization (=, +, -, @, \\t, \\r), G-15 >1,048,575 Excel row cap, and export confinement."""
+    """Verify F-04/M-01 OWASP formula sanitization (=, +, -, @, \\t, \\n, \\r), G-15 >1,048,575 Excel row cap, and H-01 export confinement."""
     assert EXCEL_MAX_DATA_ROWS == 1_048_575
     assert sanitize_sheet_name("Sales/Q1:2024*Report?[UK]") == "Sales_Q1_2024_Report__UK_"
     assert sanitize_sheet_name("A" * 50) == "A" * 31
@@ -168,11 +169,11 @@ def test_owasp_formula_sanitization_excel_row_cap_and_path_traversal(tmp_path: P
 
     con = duckdb.connect(":memory:")
     try:
-        con.execute("CREATE TABLE sc (id INT, f VARCHAR); INSERT INTO sc VALUES (1,'=SUM(A1)'),(2,'+cmd'),(3,'-123'),(4,'@mac'),(5,'\tcmd'),(6,'\rcmd'),(7,'Ok'); CREATE VIEW big_v AS SELECT 1 AS id FROM range(1048576);")
+        con.execute("CREATE TABLE sc (id INT, f VARCHAR); INSERT INTO sc VALUES (1,'=SUM(A1)'),(2,'+cmd'),(3,'-123'),(4,'@mac'),(5,'\tcmd'),(6,'\rcmd'),(7,'Ok'),(8,'\n=lf'); CREATE VIEW big_v AS SELECT 1 AS id FROM range(1048576);")
         csv_p = tmp_path / "san.csv"
         export_to_csv(csv_p, con=con, table_name="sc", sanitize_formulas=True)
         csv_txt = csv_p.read_text(encoding="utf-8")
-        assert all(tok in csv_txt for tok in ("'=SUM(A1)", "'+cmd", "'-123", "'@mac", "'\tcmd", "Ok"))
+        assert all(tok in csv_txt for tok in ("'=SUM(A1)", "'+cmd", "'-123", "'@mac", "'\tcmd", "'\n=lf", "Ok"))
 
         xlsx_p = export_to_excel(tmp_path / "exports" / "out.xlsx", con=con, table_name="sc", sheet_name="Export", sanitize_formulas=True)
         with zipfile.ZipFile(xlsx_p, "r") as zf:
@@ -185,16 +186,19 @@ def test_owasp_formula_sanitization_excel_row_cap_and_path_traversal(tmp_path: P
 
         pq_p = tmp_path / "out.parquet"
         export_to_parquet(pq_p, con=con, table_name="sc")
-        assert con.execute(f"SELECT COUNT(*) FROM read_parquet('{pq_p.as_posix()}')").fetchone() == (7,)
+        assert con.execute(f"SELECT COUNT(*) FROM read_parquet('{pq_p.as_posix()}')").fetchone() == (8,)
     finally:
         con.close()
 
     with ProjectStore(tmp_path / "proj_exp") as st:
         exp_dir = (tmp_path / "proj_exp" / "exports").resolve()
-        assert resolve_export_destination("../../secret.csv", st) == exp_dir / "secret.csv"
-        assert resolve_export_destination(tmp_path / "outside" / "evil.xlsx", st) == exp_dir / "evil.xlsx"
-        inside = tmp_path / "proj_exp" / "custom" / "v.parquet"
-        assert resolve_export_destination(inside, st) == inside.resolve()
+        assert resolve_export_destination("secret.csv", st) == exp_dir / "secret.csv"
+        with pytest.raises(ValueError, match="traversal"):
+            resolve_export_destination("../../secret.csv", st)
+        ext_xlsx = tmp_path / "outside" / "ok.xlsx"
+        assert resolve_export_destination(ext_xlsx, st) == ext_xlsx.resolve()
+        with pytest.raises(ValueError, match="exports/"):
+            resolve_export_destination(tmp_path / "proj_exp" / "custom" / "v.parquet", st)
 
     lin = write_guild_lineage_json(tmp_path / "lin.xlsx")
     assert json.loads(lin.read_text(encoding="utf-8"))["standard"] == "GUILD"
@@ -214,7 +218,9 @@ def test_export_destination_sheet_name_and_error_guards(tmp_path: Path) -> None:
     default_mem_store = SimpleNamespace(project_dir=tmp_path / "proj_def")
     outside = tmp_path / "anywhere" / "nested" / "out.csv"
     assert resolve_export_destination(outside, in_mem_store) == outside.resolve()  # type: ignore[arg-type]
-    assert resolve_export_destination(outside, default_mem_store) == (tmp_path / "proj_def" / "exports" / "out.csv").resolve()  # type: ignore[arg-type]
+    assert resolve_export_destination(outside, default_mem_store) == outside.resolve()  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="exports/"):
+        resolve_export_destination(tmp_path / "proj_def" / "root_leak.csv", default_mem_store)  # type: ignore[arg-type]
     assert outside.parent.is_dir()
 
     with ProjectStore(tmp_path / "proj_rel") as st:
@@ -787,12 +793,14 @@ def _write_mixed_and_hidden_xlsx(path: Path) -> None:
         )
         zf.writestr(
             "_rels/.rels",
-            '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+            '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
         )
         zf.writestr(
             "xl/workbook.xml",
-            '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-            '<sheets><sheet name="HiddenFirst" sheetId="1" state="hidden" r:id="rId1"/><sheet name="VisibleData" sheetId="2" r:id="rId2"/></sheets></workbook>',
+            '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+            '<sheet name="HiddenCover" sheetId="1" state="hidden" r:id="rId1"/>'
+            '<sheet name="VisibleData" sheetId="2" r:id="rId2"/></sheets></workbook>',
         )
         zf.writestr(
             "xl/_rels/workbook.xml.rels",
@@ -807,9 +815,9 @@ def _write_mixed_and_hidden_xlsx(path: Path) -> None:
 def test_post64k_cp1252_csv_xlsx_mixed_bigint_ids_and_raw_catalog_cols(tmp_path: Path) -> None:
     """Verify post-64KB CP1252 CSV retry, XLSX mixed-type + integral DOUBLE->BIGINT IDs + visible sheet preview, and raw catalog columns."""
     late_cp1252 = tmp_path / "late_cp1252.csv"
-    late_cp1252.write_bytes(b"id,name\n" + b"1,John Smith\n" * 6000 + "6001,René Descartes — €100\n".encode("cp1252"))
+    late_cp1252.write_bytes(b"id,name\n" + "".join(f"{i},John Smith\n" for i in range(1, 6001)).encode("ascii") + "6001,René Descartes — €100\n".encode("cp1252"))
     bom_corrupt = tmp_path / "bom_corrupt.csv"
-    bom_corrupt.write_bytes(b"\xef\xbb\xbfid,name\n" + b"1,John Smith\n" * 6000 + b"6001,\xff\xfe\n")
+    bom_corrupt.write_bytes(b"\xef\xbb\xbfid,name\n" + "".join(f"{i},John Smith\n" for i in range(1, 6001)).encode("ascii") + b"6001,\xff\xfe\n")
 
     int_xlsx = tmp_path / "int_ids.xlsx"
     con0 = duckdb.connect(":memory:")
@@ -992,9 +1000,11 @@ _CP1252_HIGH_CHARS = bytes(b for b in range(0x80, 0x100) if b not in {0x81, 0x8D
 _SAFE_COL_STRAT = st.from_regex(r"[a-z][a-z0-9_]{1,8}", fullmatch=True).filter(lambda s: s not in {"id", "__row", "file_row_number"})
 _UNICODE_CELL_STRAT = st.text(alphabet=st.characters(blacklist_categories=("Cc", "Cs"), blacklist_characters='\r\n\0\ufeff,"'), min_size=1, max_size=24).map(lambda s: f"v_{s}")
 _CP1252_CELL_STRAT = st.text(alphabet=st.sampled_from(list("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-" + _CP1252_HIGH_CHARS)), min_size=1, max_size=24).map(lambda s: f"\u20ac_{s}")
-_OWASP_PREFIX_STRAT = st.sampled_from(["=", "+", "-", "@", "\t", "\r"])
+_OWASP_PREFIX_STRAT = st.sampled_from(["=", "+", "-", "@", "\t", "\n", "\r"])
 _EXPORT_BODY_STRAT = st.text(alphabet=st.characters(blacklist_categories=("Cc", "Cs"), blacklist_characters="\0"), max_size=20)
-_BENIGN_EXPORT_STRAT = st.text(alphabet=st.characters(blacklist_categories=("Cc", "Cs"), blacklist_characters="\0"), min_size=1, max_size=20).filter(lambda s: s[0] not in ("=", "+", "-", "@", "\t", "\r"))
+_BENIGN_EXPORT_STRAT = st.text(alphabet=st.characters(blacklist_categories=("Cc", "Cs"), blacklist_characters="\0"), min_size=1, max_size=20).filter(
+    lambda s: s[0] not in ("=", "+", "-", "@", "\t", "\n", "\r") and (not s.lstrip() or s.lstrip()[0] not in ("=", "+", "-", "@"))
+)
 
 
 def _encode_csv_payload(csv_text: str, mode: str) -> bytes:
@@ -1044,7 +1054,7 @@ def test_prop_ingest_charset_bom_lossless_roundtrip(mode: str, col_name: str, da
 @given(prefix=_OWASP_PREFIX_STRAT, danger_body=_EXPORT_BODY_STRAT, benign=_BENIGN_EXPORT_STRAT)
 @settings(deadline=None)
 def test_prop_export_owasp_formula_sanitization(prefix: str, danger_body: str, benign: str) -> None:
-    """Property: export.py prefixes (=, +, -, @, \\t, \\r) with a single quote when enabled and leaves benign strings untouched."""
+    """Property: export.py prefixes (=, +, -, @, \\t, \\n, \\r) with a single quote when enabled and leaves benign strings untouched."""
     dangerous = f"{prefix}{danger_body}"
     with tempfile.TemporaryDirectory() as td, duckdb.connect(":memory:") as con:
         con.execute("CREATE TABLE prop_exp (id INT, val VARCHAR)")
@@ -1062,7 +1072,7 @@ def test_prop_export_owasp_formula_sanitization(prefix: str, danger_body: str, b
 
         assert san_rows[0] == ["id", "val"]
         assert san_rows[1][1] == f"'{dangerous}"
-        assert san_rows[1][1][0] not in ("=", "+", "-", "@", "\t", "\r")
+        assert san_rows[1][1][0] not in ("=", "+", "-", "@", "\t", "\n", "\r")
         assert san_rows[2][1] == benign
         assert raw_rows[1][1] == dangerous
         assert raw_rows[2][1] == benign
@@ -1085,6 +1095,9 @@ def test_sniff_csv_charset_boundaries_and_build_source_view_sql_guards(tmp_path:
     cp1251_64.write_bytes(cp1251_full[:64])
     assert sniff_csv_charset(cp1251_63) == "cp1252"
     assert sniff_csv_charset(cp1251_64) == "cp1251"
+    euro_cp1252 = tmp_path / "euro_cp1252.csv"
+    euro_cp1252.write_bytes("id,val_col\n1,\u20ac_0\n2,\u20ac_0\n3,\u20ac_0\n4,\u20ac_000\n5,\u20ac_00000000\n6,\u20ac_000000000000\n".encode("cp1252"))
+    assert sniff_csv_charset(euro_cp1252) == "cp1252"
 
     no_nul_non_utf8 = tmp_path / "no_nul_u16_guess.csv"
     no_nul_non_utf8.write_bytes(b"col\n\x80abc")
@@ -1098,7 +1111,7 @@ def test_sniff_csv_charset_boundaries_and_build_source_view_sql_guards(tmp_path:
     assert "file_row_number + 1 AS __row" in alpha_sql
     assert "file_row_number=true" in alpha_sql
     frn_sql = build_source_view_select_sql(tmp_path / "b.parquet", ["FILE_ROW_NUMBER", "alpha"], {})
-    assert "row_number() OVER () AS __row" in frn_sql
+    assert 'row_number() OVER (ORDER BY "FILE_ROW_NUMBER", "alpha") AS __row' in frn_sql
     assert "file_row_number=true" not in frn_sql
 
     with ProjectStore(tmp_path / "proj_view_guards") as st:
@@ -1113,3 +1126,98 @@ def test_sniff_csv_charset_boundaries_and_build_source_view_sql_guards(tmp_path:
         pq.write_table(pa.table({"ID": [10, 20]}), upper_pq)
         register_source_view(st, "upper_col", upper_pq, con=con)
         assert con.execute('SELECT __row, "ID" FROM "src_upper_col" ORDER BY __row').fetchall() == [(1, 10), (2, 20)]
+
+
+def test_reingest_preserves_none_truth_col_mappings_and_restores_backup(tmp_path: Path) -> None:
+    """Verify IngestPipeline re-ingest preserves '__none__' truth_col & active column mappings, restores backup_pq before commit, and keeps data after commit."""
+    v1_csv = tmp_path / "re_v1.csv"
+    v2_csv = tmp_path / "re_v2.csv"
+    v3_csv = tmp_path / "re_v3.csv"
+    v1_csv.write_text("id,first,old_col,cluster\n1,Ada,x,c1\n2,Bob,y,c2\n", encoding="utf-8")
+    v2_csv.write_text("id,first,cluster\n10,Eve,c9\n", encoding="utf-8")
+    v3_csv.write_text("id,first,cluster\n99,Zoe,c8\n", encoding="utf-8")
+
+    with ProjectStore(tmp_path / "proj_reingest") as store:
+        store.initialize_layout("ReIngest")
+        pipe = IngestPipeline(store)
+        pipe.ingest_source("re_src", v1_csv, unique_id_col="id")
+        store.update_config(lambda c: c["sources"][0].update({"truth_col": "__" + "none__", "mapping": {"first": "given_name", "old_col": "legacy"}}))
+
+        pipe.ingest_source("re_src", v2_csv, unique_id_col="id")
+        src_cfg = store.read_config()["sources"][0]
+        assert src_cfg["truth_col"] == "__" + "none__"
+        assert src_cfg["mapping"] == {"first": "given_name"}
+
+        with patch("fused_engine.ingest.register_source_view", side_effect=RuntimeError("view boom")), pytest.raises(RuntimeError, match="view boom"):
+            pipe.ingest_source("re_src", v3_csv, unique_id_col="id")
+        target_pq = store.sources_dir / "re_src.parquet"
+        assert target_pq.is_file()
+        assert pq.read_table(target_pq).to_pydict()["id"] == [10]
+        assert list(store.sources_dir.glob("*.bak*")) == []
+
+        with patch("fused_engine.ingest.IngestSourceResult", side_effect=RuntimeError("post commit")), pytest.raises(RuntimeError, match="post commit"):
+            pipe.ingest_source("re_src", v3_csv, unique_id_col="id")
+        assert pq.read_table(target_pq).to_pydict()["id"] == [99]
+
+
+def test_ingest_format_and_identifier_error_branches(tmp_path: Path) -> None:
+    """Verify detect_file_format, validate_local_file_path, preview source validation, H-05 duplicate/null unique_id rejection, and identifier guards."""
+    from fused_engine.ingest import UnsupportedFormatError, validate_local_file_path
+
+    for bad_arg in ("", "a\0b", "CON.csv", str(tmp_path)):
+        with pytest.raises(FuseProblemError):
+            validate_local_file_path(bad_arg)
+
+    with pytest.raises(FileNotFoundError):
+        detect_file_format(tmp_path / "missing.csv")
+    empty_f = tmp_path / "empty.csv"
+    empty_f.write_bytes(b"")
+    with pytest.raises(EmptyFileError):
+        detect_file_format(empty_f)
+    ole_f = tmp_path / "legacy.csv"
+    ole_f.write_bytes(OLE2_MAGIC + b"12345678")
+    with pytest.raises(LegacyExcelFormatError):
+        detect_file_format(ole_f)
+    unsup_f = tmp_path / "notes.json"
+    unsup_f.write_text('{"a": 1}', encoding="utf-8")
+    with pytest.raises(UnsupportedFormatError):
+        detect_file_format(unsup_f)
+
+    dup_csv = tmp_path / "dup_uid.csv"
+    dup_csv.write_text("id,name\n1,Ada\n1,Bob\n", encoding="utf-8")
+    null_csv = tmp_path / "null_uid.csv"
+    null_csv.write_text("id,name\n1,Ada\n,Bob\n", encoding="utf-8")
+
+    with ProjectStore(tmp_path / "proj_ing_errs") as store:
+        store.initialize_layout("IngErrs")
+        pipe = IngestPipeline(store)
+        for bad_uid_csv in (dup_csv, null_csv):
+            with pytest.raises(FuseProblemError) as exc_dup:
+                pipe.ingest_source("dup_src", bad_uid_csv, unique_id_col="id")
+            assert (exc_dup.value.status_code, exc_dup.value.code) == (422, "DUPLICATE_UNIQUE_ID")
+            assert not (store.sources_dir / "dup_src.parquet").exists()
+
+        # Ingesting with unique_id_col="__row" succeeds even when raw 'id' has duplicates
+        row_uid_res = pipe.ingest_source("row_uid_src", dup_csv, unique_id_col="__row")
+        assert row_uid_res.row_count == 2
+        assert row_uid_res.unique_id_col == "__row"
+
+        with pytest.raises(ValueError, match="Invalid source name"):
+            pipe.ingest_source("bad-name!", unsup_f)
+        with pytest.raises(FileNotFoundError):
+            pipe.ingest_source("ok_name", tmp_path / "does_not_exist.csv")
+        bad_ctx = SimpleNamespace(store=store, params={"name": "bad-name!", "file_path": str(unsup_f)})
+        with pytest.raises(ValueError, match="Invalid source identifier"):
+            run_ingest_job(bad_ctx)
+        assert sniff_csv_charset(empty_f) == "utf-8"
+        with pytest.raises(ValueError, match="Invalid source name"):
+            get_source_preview(store, source_name="bad-name!")
+        with pytest.raises(EmptyFileError):
+            get_source_preview(store, file_path=empty_f)
+        xls_f = tmp_path / "old.xls"
+        xls_f.write_bytes(b"not_empty")
+        for leg_f in (xls_f, ole_f):
+            with pytest.raises(LegacyExcelFormatError):
+                get_source_preview(store, file_path=leg_f)
+        with pytest.raises(FuseProblemError):
+            get_source_preview(store, file_path=unsup_f)

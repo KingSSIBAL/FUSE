@@ -170,6 +170,7 @@ export function PreIngestPreviewModal({
   }, [items, drafts]);
 
   const isAnyLoading = items.some((it) => !drafts[it.id] || drafts[it.id]?.status === 'loading');
+  const hasPreviewErrors = items.some((it) => drafts[it.id]?.status === 'error');
   const hasInvalidNames = items.some((it) => Boolean(nameErrors[it.id]));
 
   const updateActiveDraft = (patch: Partial<DraftFileState>) => {
@@ -188,7 +189,7 @@ export function PreIngestPreviewModal({
   };
 
   const handleConfirm = () => {
-    if (isAnyLoading || hasInvalidNames) return;
+    if (isAnyLoading || hasPreviewErrors || hasInvalidNames) return;
     onConfirm(items.map((item) => {
       const d = drafts[item.id];
       const name = (d?.name ?? item.name).trim();
@@ -384,7 +385,7 @@ export function PreIngestPreviewModal({
 
         <Group justify="flex-end" gap="xs" mt="xs">
           <Button size="xs" variant="default" onClick={onCancel}>Cancel</Button>
-          <Button size="xs" data-testid="confirm-ingest-btn" disabled={isAnyLoading || hasInvalidNames} onClick={handleConfirm}>
+          <Button size="xs" data-testid="confirm-ingest-btn" disabled={isAnyLoading || hasPreviewErrors || hasInvalidNames} onClick={handleConfirm}>
             Confirm &amp; Import
           </Button>
         </Group>

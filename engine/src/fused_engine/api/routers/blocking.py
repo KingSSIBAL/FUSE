@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
+import logging
 import uuid
 from typing import Any
 
@@ -12,21 +12,26 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fused_engine.api.deps import get_current_store, parse_blocking_rules, prob, save_config_models, verify_token
 from fused_engine.blocking import (
     ComparisonCountResult,
+    blocking_cache_prefix,
+    blocking_rule_cache_key,
     build_blocking_chart_spec_from_counts,
     compute_total_possible_pairs,
     count_comparisons_with_records,
     count_or_rule_union,
     detect_block_skew,
     filter_branch_arrays,
+    upsert_blocking_cache,
     validate_arrays_to_explode,
     validate_blocking_sql,
 )
+from fused_engine.errors import FuseProblemError
 from fused_engine.schemas import BlockingAnalysisRequest, BlockingRule, BlockingSuggestion, BlockingValidateRequest, BlockingValidateResponse
 from fused_engine.schemas.matching_models import BlockingAnalyseResponse, BlockingRuleAnalysisResult
 from fused_engine.sqlutil import TRUTH_COL_CANDIDATES, count_table_rows, describe_cols, drop_rel, escape_identifier, project_select_sql, resolve_input_tables, resolve_link_type, resolve_project_seed, split_top_level_or_rules
 from fused_engine.storage.models import BlockingCache
 from fused_engine.storage.store import ProjectStore
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/blocking", tags=["Blocking"], dependencies=[Depends(verify_token)])
 
 
@@ -75,17 +80,8 @@ def save_blocking_rules(rules: list[BlockingRule], store: ProjectStore = Depends
 _SKEW_SAMPLE_LIMIT = 500_000
 
 
-def _skew_fingerprint(rule: BlockingRule, prefix: str) -> str:
-    if rule.arrays_to_explode is not None:
-        arr = [c for c in rule.arrays_to_explode if c]
-        fp = f"{rule.rule_sql}|arr={','.join(arr)}"
-    else:
-        fp = rule.rule_sql
-    return f"{prefix}|{fp}"
-
-
 def skew_cache_key(rule: BlockingRule, prefix: str) -> str:
-    return hashlib.sha256(_skew_fingerprint(rule, prefix).encode()).hexdigest()
+    return blocking_rule_cache_key(prefix, rule.rule_sql, rule.arrays_to_explode)[0]
 
 
 def _read_skew_cache(store: ProjectStore, hashes: list[str], total_rows: int) -> dict[str, float]:
@@ -129,10 +125,10 @@ def _sug_part(t: str, cm: dict[str, str], key_cols: list[str], smp: str, *, with
     sel = ", ".join(f"{qc} AS {escape_identifier(c)}" for qc, c in zip(raw_cols, key_cols, strict=True))
     nn = " AND ".join(f"{qc} IS NOT NULL" for qc in raw_cols)
     if not with_cnt:
-        return f"SELECT {sel} FROM {escape_identifier(t)} WHERE {nn}{smp}"
+        return f"SELECT {sel} FROM {escape_identifier(t)} WHERE {nn}{smp}"  # noqa: S608
     raw_list = ", ".join(raw_cols)
-    src = f"(SELECT {raw_list} FROM {escape_identifier(t)} WHERE {nn}{smp})" if smp else f"{escape_identifier(t)} WHERE {nn}"
-    return f"SELECT {sel}, COUNT(*)::BIGINT AS cnt FROM {src} GROUP BY {raw_list}"
+    src = f"(SELECT {raw_list} FROM {escape_identifier(t)} WHERE {nn}{smp})" if smp else f"{escape_identifier(t)} WHERE {nn}"  # noqa: S608
+    return f"SELECT {sel}, COUNT(*)::BIGINT AS cnt FROM {src} GROUP BY {raw_list}"  # noqa: S608
 
 
 def _suggestion_sql(tbls: list[str], key_cols: list[str], link_type: str, col_maps: list[dict[str, str]], smp: str) -> str:
@@ -141,23 +137,21 @@ def _suggestion_sql(tbls: list[str], key_cols: list[str], link_type: str, col_ma
         tcols = [escape_identifier(col_maps[0][c.lower()]) for c in key_cols]
         nn = " AND ".join(f"{qc} IS NOT NULL" for qc in tcols)
         tcol_list = ", ".join(tcols)
-        src = f"(SELECT {tcol_list} FROM {escape_identifier(tbls[0])} WHERE {nn}{smp})" if smp else f"{escape_identifier(tbls[0])} WHERE {nn}"
-        return f"SELECT COALESCE(SUM(cnt * (cnt - 1) / 2), 0)::BIGINT FROM (SELECT COUNT(*)::BIGINT AS cnt FROM {src} GROUP BY {tcol_list})"
+        src = f"(SELECT {tcol_list} FROM {escape_identifier(tbls[0])} WHERE {nn}{smp})" if smp else f"{escape_identifier(tbls[0])} WHERE {nn}"  # noqa: S608
+        return f"SELECT COALESCE(SUM(cnt * (cnt - 1) / 2), 0)::BIGINT FROM (SELECT COUNT(*)::BIGINT AS cnt FROM {src} GROUP BY {tcol_list})"  # noqa: S608
     if link_type == "link_only":
         parts = [_sug_part(t, cm, key_cols, smp, with_cnt=True) for t, cm in zip(tbls, col_maps, strict=True)]
-        return f"WITH grp AS ({' UNION ALL '.join(parts)}), tot AS (SELECT SUM(cnt)::BIGINT AS tc, SUM(cnt * cnt)::BIGINT AS sq FROM grp GROUP BY {key_exprs}) SELECT COALESCE(SUM((tc * tc - sq) / 2), 0)::BIGINT FROM tot"
+        return f"WITH grp AS ({' UNION ALL '.join(parts)}), tot AS (SELECT SUM(cnt)::BIGINT AS tc, SUM(cnt * cnt)::BIGINT AS sq FROM grp GROUP BY {key_exprs}) SELECT COALESCE(SUM((tc * tc - sq) / 2), 0)::BIGINT FROM tot"  # noqa: S608
     parts = [_sug_part(t, cm, key_cols, smp, with_cnt=False) for t, cm in zip(tbls, col_maps, strict=True)]
-    return f"SELECT COALESCE(SUM(cnt * (cnt - 1) / 2), 0)::BIGINT FROM (SELECT COUNT(*)::BIGINT AS cnt FROM ({' UNION ALL '.join(parts)}) GROUP BY {key_exprs})"
+    return f"SELECT COALESCE(SUM(cnt * (cnt - 1) / 2), 0)::BIGINT FROM (SELECT COUNT(*)::BIGINT AS cnt FROM ({' UNION ALL '.join(parts)}) GROUP BY {key_exprs})"  # noqa: S608
 
 
 def estimate_suggestion_pairs(con: Any, tbls: list[str], key_cols: list[str], link_type: str, col_maps: list[dict[str, str]], *, seed: int = 42, store: Any = None) -> int:
-    with contextlib.suppress(Exception):
-        sampled = any(count_table_rows(con, t, store) > 1_000_000 for t in tbls)
-        smp = f" USING SAMPLE bernoulli(5 PERCENT) REPEATABLE ({int(seed)})" if sampled else ""
-        row = con.execute(_suggestion_sql(tbls, key_cols, link_type, col_maps, smp)).fetchone()
-        raw_est = (max(0, int(row[0])) * (400 if sampled else 1)) if row and row[0] is not None else 0
-        return min(raw_est, compute_total_possible_pairs(con, tbls, link_type=link_type, store=store)) if sampled else raw_est
-    return 0
+    sampled = any(count_table_rows(con, t, store) > 1_000_000 for t in tbls)
+    smp = f" USING SAMPLE bernoulli(5 PERCENT) REPEATABLE ({int(seed)})" if sampled else ""
+    row = con.execute(_suggestion_sql(tbls, key_cols, link_type, col_maps, smp)).fetchone()
+    raw_est = (max(0, int(row[0])) * (400 if sampled else 1)) if row and row[0] is not None else 0
+    return min(raw_est, compute_total_possible_pairs(con, tbls, link_type=link_type, store=store)) if sampled else raw_est
 
 
 def _excluded_suggestion_cols(cfg: dict[str, Any]) -> set[str]:
@@ -174,64 +168,66 @@ def _excluded_suggestion_cols(cfg: dict[str, Any]) -> set[str]:
 
 @router.get("/suggestions", response_model=list[BlockingSuggestion])
 def get_blocking_suggestions(store: ProjectStore = Depends(get_current_store)) -> list[BlockingSuggestion]:
-    with contextlib.suppress(Exception), contextlib.closing(store.get_duckdb_cursor()) as con:
+    try:
         cfg = store.read_config()
-        if not (input_tables := resolve_input_tables(con, cfg)):
-            return []
-        excluded = _excluded_suggestion_cols(cfg)
-        tbls = list(input_tables.values())
-        tbl_cols = [describe_cols(con, t) for t in tbls]
-        col_maps = [{c.lower(): c for c in tcols} for tcols in tbl_cols]
-        common = set.intersection(*(set(cm) for cm in col_maps[1:])) if len(tbls) > 1 else None
-        cols = [c for c in tbl_cols[0] if not c.startswith("__") and c.lower() not in excluded and (common is None or c.lower() in common)]
-        link_type = resolve_link_type(cfg, len(tbls))
-        seed = resolve_project_seed(cfg)
-        suggestions: list[BlockingSuggestion] = []
-        if len(cols) >= 2:
-            c0, c1 = escape_identifier(cols[0]), escape_identifier(cols[1])
-            est2 = estimate_suggestion_pairs(con, tbls, cols[:2], link_type, col_maps, seed=seed, store=store)
-            suggestions.append(BlockingSuggestion(rule_sql=f"l.{c0} = r.{c0} AND l.{c1} = r.{c1}", description=f"Exact match on {cols[0]} and {cols[1]}", estimated_pairs=est2))
-        for c in cols[:2]:
-            est1 = estimate_suggestion_pairs(con, tbls, [c], link_type, col_maps, seed=seed, store=store)
-            suggestions.append(BlockingSuggestion(rule_sql=f"l.{escape_identifier(c)} = r.{escape_identifier(c)}", description=f"Exact match on {c}", estimated_pairs=est1))
-        return suggestions
-    return []
-
-
-def _persist_skew_cache(store: ProjectStore, to_write: list[tuple[str, str, dict[str, Any]]]) -> None:
-    if not to_write:
-        return
-    with contextlib.suppress(Exception), store.uow() as u:
-        for h, fp, payload in to_write:
-            if (existing := u.get(BlockingCache, h)) is not None:
-                existing.largest_block_json = payload
-            else:
-                u.merge(BlockingCache(rule_hash=h, input_fingerprint=fp, largest_block_json=payload))
+        with contextlib.closing(store.get_duckdb_cursor()) as con:
+            if not (input_tables := resolve_input_tables(con, cfg)):
+                return []
+            excluded = _excluded_suggestion_cols(cfg)
+            tbls = list(input_tables.values())
+            tbl_cols = [describe_cols(con, t) for t in tbls]
+            col_maps = [{c.lower(): c for c in tcols} for tcols in tbl_cols]
+            common = set.intersection(*(set(cm) for cm in col_maps[1:])) if len(tbls) > 1 else None
+            cols = [c for c in tbl_cols[0] if not c.startswith("__") and c.lower() not in excluded and (common is None or c.lower() in common)]
+            link_type = resolve_link_type(cfg, len(tbls))
+            seed = resolve_project_seed(cfg)
+            suggestions: list[BlockingSuggestion] = []
+            if len(cols) >= 2:
+                c0, c1 = escape_identifier(cols[0]), escape_identifier(cols[1])
+                est2 = estimate_suggestion_pairs(con, tbls, cols[:2], link_type, col_maps, seed=seed, store=store)
+                suggestions.append(BlockingSuggestion(rule_sql=f"l.{c0} = r.{c0} AND l.{c1} = r.{c1}", description=f"Exact match on {cols[0]} and {cols[1]}", estimated_pairs=est2))
+            for c in cols[:2]:
+                est1 = estimate_suggestion_pairs(con, tbls, [c], link_type, col_maps, seed=seed, store=store)
+                suggestions.append(BlockingSuggestion(rule_sql=f"l.{escape_identifier(c)} = r.{escape_identifier(c)}", description=f"Exact match on {c}", estimated_pairs=est1))
+            return suggestions
+    except (HTTPException, FuseProblemError):
+        raise
+    except Exception as exc:
+        logger.warning("Failed to compute blocking suggestions: %s", exc, exc_info=True)
+        raise prob(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "BLOCKING_SUGGESTIONS_FAILED",
+            f"Failed to compute blocking rule suggestions: {exc}",
+            "Verify that project source datasets and normalized views are readable in DuckDB.",
+            title="Blocking Suggestions Error",
+        ) from exc
 
 
 def _compute_rule_skews(con: Any, store: ProjectStore, input_tables: dict[str, str], targets: list[str], validated_rules: list[BlockingRule], pfx: str, tot_raw: int, seed: int, link_type: str) -> dict[str, float]:
     total_rows = max(1, tot_raw)
-    fps = [_skew_fingerprint(rule, pfx) for rule in validated_rules]
-    keys = [hashlib.sha256(fp.encode()).hexdigest() for fp in fps]
-    cached_skew = _read_skew_cache(store, [h for rule, h in zip(validated_rules, keys, strict=True) if rule.enabled], total_rows)
-    misses = [(rule, h, fp) for rule, h, fp in zip(validated_rules, keys, fps, strict=True) if rule.enabled and h not in cached_skew]
+    key_pairs = [blocking_rule_cache_key(pfx, rule.rule_sql, rule.arrays_to_explode) for rule in validated_rules]
+    cached_skew = _read_skew_cache(store, [h for rule, (h, _) in zip(validated_rules, key_pairs, strict=True) if rule.enabled], total_rows)
+    misses = [(rule, h, fp) for rule, (h, fp) in zip(validated_rules, key_pairs, strict=True) if rule.enabled and h not in cached_skew]
     if not misses:
         return cached_skew
-    to_write: list[tuple[str, str, dict[str, Any]]] = []
+    to_write: list[BlockingCache] = []
     skew_tables, denom, temp_names = _prepare_skew_tables(con, input_tables, targets, tot_raw, seed, store)
     try:
         for rule, h, fp in misses:
-            skew, block_list = 0.0, list[dict[str, Any]]()
-            with contextlib.suppress(Exception):
-                if blocks := detect_block_skew(con=con, input_tables=skew_tables, rule=rule, limit=5, link_type=link_type):
-                    skew = round(min(1.0, blocks[0].block_size / denom), 4)
-                    block_list = [{"block_key": b.block_key, "block_size": b.block_size} for b in blocks]
+            try:
+                blocks = detect_block_skew(con=con, input_tables=skew_tables, rule=rule, limit=5, link_type=link_type)
+            except Exception as exc:
+                logger.warning("Block skew detection failed for rule '%s': %s", rule.id, exc)
+                cached_skew[h] = 0.0
+                continue
+            skew = round(min(1.0, blocks[0].block_size / denom), 4) if blocks else 0.0
+            block_list = [{"block_key": b.block_key, "block_size": b.block_size} for b in blocks]
             cached_skew[h] = skew
-            to_write.append((h, fp, {"skew_estimate": skew, "blocks": block_list}))
+            to_write.append(BlockingCache(rule_hash=h, input_fingerprint=fp, est_pairs=None, largest_block_json={"skew_estimate": skew, "blocks": block_list}))
     finally:
         for tmp in temp_names:
             drop_rel(con, tmp)
-    _persist_skew_cache(store, to_write)
+    upsert_blocking_cache(store, to_write)
     return cached_skew
 
 
@@ -301,7 +297,7 @@ def analyse_blocking_rules(req: BlockingAnalysisRequest, store: ProjectStore = D
             counts_by_id = {(res.rule_id, res.rule_sql): res.pair_count for res in cnt_res}
             counts_by_sql = {res.rule_sql: res.pair_count for res in cnt_res}
             or_unions = _compute_or_union_counts(con, input_tables, grouped, cnt_res, link_type, sample_prop, seed, store)
-            pfx = f"{','.join(targets)}|{link_type}|{sample_prop if sample_prop < 1.0 else None}|{seed}|{tot_raw}"
+            pfx = blocking_cache_prefix(targets, link_type, sample_prop, seed, tot_raw, con=con, store=store)
             cached_skew = _compute_rule_skews(con, store, input_tables, targets, validated_rules, pfx, tot_raw, seed, link_type)
             total_possible_pairs = compute_total_possible_pairs(con, input_tables, link_type=link_type, store=store)
             cap = total_possible_pairs if eff_prop < 1.0 else None

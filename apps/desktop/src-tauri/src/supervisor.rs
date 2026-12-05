@@ -6,17 +6,18 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
 
-use crate::resolve_logs_dir;
+use crate::{format_utc_now, resolve_logs_dir};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write as _};
-use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use wait_timeout::ChildExt;
 
 #[cfg(windows)]
@@ -28,6 +29,9 @@ pub const MAX_HANDSHAKE_STDERR_LINES: usize = 50;
 /// Graceful shutdown wait on `Supervisor::drop` (exceeds Python `JobManager` 2s cancel window).
 pub const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 
+const BOOT_LOG_PREFIX: &str = "sidecar_boot.log";
+const MAX_BOOT_LOG_FILES: usize = 7;
+
 /// Lightweight summary of an active (`running` or `queued`) Python engine job.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ActiveJobSummary {
@@ -38,8 +42,8 @@ pub struct ActiveJobSummary {
 
 #[derive(Debug, Deserialize)]
 struct ActiveJobsPage {
-    #[serde(default)]
-    items: Vec<ActiveJobSummary>,
+    #[serde(default, alias = "items")]
+    rows: Vec<ActiveJobSummary>,
 }
 
 /// Typed errors emitted by the sidecar supervisor and diagnostics subsystem.
@@ -70,6 +74,8 @@ pub enum SupervisorError {
     HandshakeTimeout(String),
     #[error("Application state lock poisoned")]
     LockPoisoned,
+    #[error("Application is shutting down")]
+    ShuttingDown,
     #[error("Python engine is not ready yet")]
     NotReady,
     #[error("Diagnostics I/O error: {0}")]
@@ -113,7 +119,7 @@ pub struct ReadyPayload {
 }
 
 fn default_version() -> String {
-    "0.3.0".to_string()
+    env!("CARGO_PKG_VERSION").to_string()
 }
 
 /// Endpoint metadata exposed to Tauri IPC and frontend webview.
@@ -131,36 +137,52 @@ pub struct EngineEndpoint {
 pub struct AppState {
     pub endpoint: Arc<RwLock<Option<EngineEndpoint>>>,
     pub supervisor: Arc<Mutex<Option<Supervisor>>>,
+    pub shutting_down: Arc<AtomicBool>,
+    pub manual_restart_gen: Arc<AtomicU64>,
 }
 
 impl AppState {
-    /// Restart the Python engine sidecar under the supervisor mutex.
+    /// Restart the Python engine sidecar under the supervisor mutex and advance `manual_restart_gen`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the supervisor lock is poisoned or starting the new sidecar fails.
+    /// Returns an error if the supervisor lock is poisoned, shutdown is in progress, or starting
+    /// the new sidecar fails.
     pub fn restart_sidecar(&self) -> Result<EngineEndpoint, SupervisorError> {
         let mut sup_guard = self
             .supervisor
             .lock()
             .map_err(|_| SupervisorError::LockPoisoned)?;
-        Self::restart_with_guard(&mut sup_guard, &self.endpoint)
+        let ep = Self::restart_with_guard(&mut sup_guard, &self.endpoint, &self.shutting_down)?;
+        self.manual_restart_gen.fetch_add(1, Ordering::Release);
+        Ok(ep)
     }
 
-    /// Restart the sidecar given an already-acquired supervisor guard.
+    /// Restart the sidecar given an already-acquired supervisor guard while respecting `shutting_down`.
     ///
     /// # Errors
     ///
-    /// Returns an error if starting the new sidecar fails.
+    /// Returns an error if `shutting_down` is set or starting the new sidecar fails.
     pub fn restart_with_guard(
         sup_guard: &mut Option<Supervisor>,
         endpoint: &RwLock<Option<EngineEndpoint>>,
+        shutting_down: &AtomicBool,
     ) -> Result<EngineEndpoint, SupervisorError> {
+        if shutting_down.load(Ordering::Acquire) {
+            return Err(SupervisorError::ShuttingDown);
+        }
         if let Ok(mut g) = endpoint.write() {
             *g = None;
         }
         *sup_guard = None;
+        if shutting_down.load(Ordering::Acquire) {
+            return Err(SupervisorError::ShuttingDown);
+        }
         let new_sup = Supervisor::start()?;
+        if shutting_down.load(Ordering::Acquire) {
+            drop(new_sup);
+            return Err(SupervisorError::ShuttingDown);
+        }
         let ep = new_sup.endpoint.clone();
         if let Ok(mut g) = endpoint.write() {
             *g = Some(ep.clone());
@@ -198,16 +220,22 @@ pub async fn restart_engine<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: tauri::State<'_, AppState>,
 ) -> Result<EngineEndpoint, String> {
-    let (sup, ep_lock) = (Arc::clone(&state.supervisor), Arc::clone(&state.endpoint));
-    let ep = tauri::async_runtime::spawn_blocking(move || {
+    let (sup, ep_lock, shutting_down, restart_gen) = (
+        Arc::clone(&state.supervisor),
+        Arc::clone(&state.endpoint),
+        Arc::clone(&state.shutting_down),
+        Arc::clone(&state.manual_restart_gen),
+    );
+    tauri::async_runtime::spawn_blocking(move || {
         let mut guard = sup.lock().map_err(|_| SupervisorError::LockPoisoned)?;
-        AppState::restart_with_guard(&mut guard, &ep_lock)
+        let ep = AppState::restart_with_guard(&mut guard, &ep_lock, &shutting_down)?;
+        restart_gen.fetch_add(1, Ordering::Release);
+        let _ = tauri::Emitter::emit(&app, "engine-restarted", &ep);
+        Ok::<EngineEndpoint, SupervisorError>(ep)
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-    let _ = tauri::Emitter::emit(&app, "engine-restarted", &ep);
-    Ok(ep)
+    .map_err(|e| e.to_string())
 }
 
 /// Tauri IPC command to export a PII-redacted `.zip` diagnostic bundle.
@@ -226,13 +254,9 @@ pub async fn export_diagnostics_bundle(
         .map_err(|_| SupervisorError::LockPoisoned.to_string())?
         .clone();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::build_diagnostics_bundle(
-            std::path::Path::new(&output_path),
-            &resolve_logs_dir(),
-            ep.as_ref(),
-        )
-        .map(|p| p.to_string_lossy().into_owned())
-        .map_err(|e| e.to_string())
+        crate::build_diagnostics_bundle(Path::new(&output_path), &resolve_logs_dir(), ep.as_ref())
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -241,87 +265,120 @@ pub async fn export_diagnostics_bundle(
 /// Generate a cryptographically random 256-bit hex token (64 characters).
 #[must_use]
 pub fn generate_secret_token() -> String {
+    use std::fmt::Write;
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
-    hex::encode(bytes)
+    bytes.iter().fold(String::with_capacity(64), |mut acc, b| {
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
 }
 
-/// Resolve the Python executable path across environments.
+fn resolve_release_python_path(exe: Option<&Path>) -> PathBuf {
+    exe.and_then(Path::parent)
+        .map_or_else(PathBuf::new, |p| p.join("python/python.exe"))
+}
+
+fn resolve_release_resources_dir(exe: Option<&Path>) -> PathBuf {
+    exe.and_then(Path::parent)
+        .map_or_else(|| PathBuf::from("resources"), |p| p.join("resources"))
+}
+
+/// Resolve the Python executable path across portable release and dev environments.
 #[must_use]
 pub fn resolve_python_path() -> PathBuf {
-    if let Some(p) = std::env::var("FUSED_PYTHON_PATH")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
+    #[cfg(debug_assertions)]
     {
-        return p;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(b) = exe
-            .parent()
-            .map(|p| p.join("python/python.exe"))
+        if let Some(p) = std::env::var("FUSED_PYTHON_PATH")
+            .ok()
+            .map(PathBuf::from)
             .filter(|p| p.exists())
         {
-            return b;
+            return p;
         }
-        #[cfg(debug_assertions)]
+        let exe = std::env::current_exe().ok();
+        let bundled = resolve_release_python_path(exe.as_deref());
+        if !bundled.as_os_str().is_empty() && bundled.exists() {
+            return bundled;
+        }
         if let Some(v) = exe
-            .ancestors()
-            .skip(1)
+            .as_deref()
+            .into_iter()
+            .flat_map(|e| e.ancestors().skip(1))
             .map(|a| a.join("engine/.venv/Scripts/python.exe"))
             .find(|p| p.exists())
         {
             return v;
         }
-    }
-    for rel in [
-        "engine/.venv/Scripts/python.exe",
-        "../engine/.venv/Scripts/python.exe",
-        "../../engine/.venv/Scripts/python.exe",
-        "../../../engine/.venv/Scripts/python.exe",
-    ] {
-        let p = PathBuf::from(rel);
-        if p.exists() {
-            return p;
+        for rel in [
+            "engine/.venv/Scripts/python.exe",
+            "../engine/.venv/Scripts/python.exe",
+            "../../engine/.venv/Scripts/python.exe",
+            "../../../engine/.venv/Scripts/python.exe",
+        ] {
+            let p = PathBuf::from(rel);
+            if p.exists() {
+                return p;
+            }
         }
+        PathBuf::from(if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python3"
+        })
     }
-    PathBuf::from(if cfg!(windows) {
-        "python.exe"
-    } else {
-        "python3"
-    })
+    #[cfg(not(debug_assertions))]
+    {
+        let exe = std::env::current_exe().ok();
+        resolve_release_python_path(exe.as_deref())
+    }
 }
 
-/// Resolve the bundled resources directory across portable and dev layouts.
+/// Resolve the bundled resources directory across portable release and dev layouts.
 #[must_use]
 pub fn resolve_resources_dir() -> PathBuf {
-    if let Some(p) = std::env::var("FUSE_RESOURCES_DIR")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
+    #[cfg(debug_assertions)]
     {
-        return p;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(c) = exe
-            .ancestors()
-            .skip(1)
+        if let Some(p) = std::env::var("FUSE_RESOURCES_DIR")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+        {
+            return p;
+        }
+        let exe = std::env::current_exe().ok();
+        let portable = resolve_release_resources_dir(exe.as_deref());
+        if portable.exists() {
+            return portable;
+        }
+        if let Some(anc) = exe
+            .as_deref()
+            .into_iter()
+            .flat_map(|e| e.ancestors().skip(2))
             .map(|a| a.join("resources"))
             .find(|p| p.exists())
         {
-            return c;
+            return anc;
         }
+        if let Some(rel) = [
+            "resources",
+            "../resources",
+            "../../resources",
+            "../../../resources",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+        {
+            return rel;
+        }
+        portable
     }
-    [
-        "resources",
-        "../resources",
-        "../../resources",
-        "../../../resources",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .find(|p| p.exists())
-    .unwrap_or_else(|| PathBuf::from("resources"))
+    #[cfg(not(debug_assertions))]
+    {
+        let exe = std::env::current_exe().ok();
+        resolve_release_resources_dir(exe.as_deref())
+    }
 }
 
 /// Parse a single line from stdout for the `FUSED_READY` handshake.
@@ -336,6 +393,80 @@ pub fn parse_handshake_line(line: &str) -> Option<Result<ReadyPayload, Superviso
             }
         })
     })
+}
+
+struct DailyBootLogWriter {
+    logs_dir: PathBuf,
+    current_date: String,
+    file: Option<File>,
+}
+
+impl DailyBootLogWriter {
+    fn new(logs_dir: PathBuf) -> Self {
+        let mut writer = Self {
+            logs_dir,
+            current_date: String::new(),
+            file: None,
+        };
+        let (_, iso) = format_utc_now();
+        writer.rotate_if_needed(&iso[..10]);
+        writer
+    }
+
+    fn rotate_if_needed(&mut self, date: &str) {
+        if self.current_date == date && self.file.is_some() {
+            return;
+        }
+        let _ = fs::create_dir_all(&self.logs_dir);
+        let path = self.logs_dir.join(format!("{BOOT_LOG_PREFIX}.{date}"));
+        self.file = OpenOptions::new().create(true).append(true).open(path).ok();
+        self.current_date.clear();
+        self.current_date.push_str(date);
+        prune_old_boot_logs(&self.logs_dir, MAX_BOOT_LOG_FILES);
+    }
+
+    fn write_line(&mut self, line: &str) {
+        let (_, iso) = format_utc_now();
+        self.rotate_if_needed(&iso[..10]);
+        if let Some(ref mut f) = self.file {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+        }
+    }
+}
+
+fn is_dated_boot_log(name: &str) -> bool {
+    let Some(date) = name.strip_prefix("sidecar_boot.log.") else {
+        return false;
+    };
+    date.len() == 10
+        && date.as_bytes()[4] == b'-'
+        && date.as_bytes()[7] == b'-'
+        && date
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 4 | 7) || b.is_ascii_digit())
+}
+
+fn prune_old_boot_logs(logs_dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(logs_dir) else {
+        return;
+    };
+    let mut logs: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            is_dated_boot_log(&name).then(|| (name, e.path()))
+        })
+        .collect();
+    if logs.len() <= keep {
+        return;
+    }
+    logs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, old_path) in logs.iter().take(logs.len() - keep) {
+        let _ = fs::remove_file(old_path);
+    }
 }
 
 /// Sidecar supervisor managing child process lifecycle and RAII `win32job::Job` (`C-13`).
@@ -385,29 +516,36 @@ fn fetch_jobs_by_status(
     resp.body_mut()
         .read_json::<ActiveJobsPage>()
         .ok()
-        .map(|page| page.items)
+        .map(|page| page.rows)
+}
+
+/// Try querying active (`running` and `queued`) jobs from the local Python sidecar.
+/// Returns `None` if either status query fails or times out.
+#[must_use]
+pub fn try_fetch_active_jobs(
+    endpoint: &EngineEndpoint,
+    timeout: Duration,
+) -> Option<Vec<ActiveJobSummary>> {
+    let agent = loopback_agent(timeout);
+    let mut jobs = fetch_jobs_by_status(&agent, endpoint, "running")?;
+    for job in fetch_jobs_by_status(&agent, endpoint, "queued")? {
+        if !jobs.iter().any(|existing| existing.id == job.id) {
+            jobs.push(job);
+        }
+    }
+    Some(jobs)
 }
 
 /// Query active (`running` and `queued`) jobs from the local Python sidecar.
 /// Returns an empty list if no project is open or the sidecar is unreachable.
 #[must_use]
 pub fn fetch_active_jobs(endpoint: &EngineEndpoint, timeout: Duration) -> Vec<ActiveJobSummary> {
-    let agent = loopback_agent(timeout);
-    let Some(mut jobs) = fetch_jobs_by_status(&agent, endpoint, "running") else {
-        return Vec::new();
-    };
-    if let Some(queued) = fetch_jobs_by_status(&agent, endpoint, "queued") {
-        for job in queued {
-            if !jobs.iter().any(|existing| existing.id == job.id) {
-                jobs.push(job);
-            }
-        }
-    }
-    jobs
+    try_fetch_active_jobs(endpoint, timeout).unwrap_or_default()
 }
 
 /// Request cancellation for all `jobs` and wait up to `drain_timeout` for them to finish cleanly.
-/// Returns `true` when no active jobs remain before the deadline.
+/// Returns `true` when both `running` and `queued` queries succeed with zero active jobs before
+/// `drain_timeout`; keeps polling across transient HTTP errors or timeouts.
 #[must_use]
 pub fn cancel_and_drain_jobs(
     endpoint: &EngineEndpoint,
@@ -431,7 +569,10 @@ pub fn cancel_and_drain_jobs(
     }
     let deadline = Instant::now() + drain_timeout;
     loop {
-        if fetch_active_jobs(endpoint, Duration::from_millis(500)).is_empty() {
+        if matches!(
+            try_fetch_active_jobs(endpoint, Duration::from_millis(500)),
+            Some(ref active) if active.is_empty()
+        ) {
             return true;
         }
         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
@@ -476,6 +617,41 @@ fn drain_join(stderr_rx: &Receiver<String>, buf: &mut VecDeque<String>) -> Strin
     Vec::from(std::mem::take(buf)).join("\n")
 }
 
+fn spawn_pipe_readers(
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    logs_dir: PathBuf,
+    stderr_token: String,
+) -> (Receiver<String>, Receiver<String>) {
+    let (stdout_tx, stdout_rx) = channel();
+    let (stderr_tx, stderr_rx) = channel();
+
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        while let Some(line) = read_lossy_line(&mut reader, &mut buf) {
+            if stdout_tx.send(line).is_err() {
+                let _ = std::io::copy(&mut reader, &mut std::io::sink());
+                break;
+            }
+        }
+    });
+
+    std::thread::spawn(move || {
+        let mut boot_log = DailyBootLogWriter::new(logs_dir);
+        let mut reader = BufReader::new(stderr);
+        let mut buf = Vec::new();
+        while let Some(line) = read_lossy_line(&mut reader, &mut buf) {
+            let scrubbed = line.replace(&stderr_token, "[REDACTED_TOKEN]");
+            boot_log.write_line(&scrubbed);
+            eprintln!("[engine:stderr] {scrubbed}");
+            let _ = stderr_tx.send(scrubbed);
+        }
+    });
+
+    (stdout_rx, stderr_rx)
+}
+
 impl Supervisor {
     /// Spawn sidecar in Windows Job Object, wait for handshake, and return `Supervisor`.
     ///
@@ -502,7 +678,7 @@ impl Supervisor {
         let logs_dir = resolve_logs_dir();
         let exe_dir = std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
         let app_data_dir = std::env::var("FUSED_DATA_DIR")
             .ok()
@@ -529,6 +705,10 @@ impl Supervisor {
             .env("PYTHONNOUSERSITE", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(debug_assertions)]
+        cmd.env("FUSE_DEV_MODE", "1");
+        #[cfg(not(debug_assertions))]
+        cmd.env_remove("FUSE_DEV_MODE");
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW (C-18)
 
@@ -548,40 +728,7 @@ impl Supervisor {
             .stderr
             .take()
             .ok_or(SupervisorError::MissingPipe("stderr"))?;
-        let (stdout_tx, stdout_rx) = channel();
-        let (stderr_tx, stderr_rx) = channel();
-
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut buf = Vec::new();
-            while let Some(line) = read_lossy_line(&mut reader, &mut buf) {
-                if stdout_tx.send(line).is_err() {
-                    let _ = std::io::copy(&mut reader, &mut std::io::sink());
-                    break;
-                }
-            }
-        });
-
-        let stderr_token = token.clone();
-        std::thread::spawn(move || {
-            let mut boot_log = RollingFileAppender::builder()
-                .rotation(Rotation::DAILY)
-                .filename_prefix("sidecar_boot.log")
-                .max_log_files(7)
-                .build(&logs_dir)
-                .ok();
-            let mut reader = BufReader::new(stderr);
-            let mut buf = Vec::new();
-            while let Some(line) = read_lossy_line(&mut reader, &mut buf) {
-                let scrubbed = line.replace(&stderr_token, "[REDACTED_TOKEN]");
-                if let Some(ref mut appender) = boot_log {
-                    let _ = writeln!(appender, "{scrubbed}");
-                    let _ = appender.flush();
-                }
-                eprintln!("[engine:stderr] {scrubbed}");
-                let _ = stderr_tx.send(scrubbed);
-            }
-        });
+        let (stdout_rx, stderr_rx) = spawn_pipe_readers(stdout, stderr, logs_dir, token.clone());
 
         let endpoint = Self::await_handshake(&mut child, &stdout_rx, &stderr_rx, &token, timeout)
             .inspect_err(|_| kill_and_wait(&mut child))?;
@@ -667,25 +814,27 @@ pub fn drain_stderr_capped(stderr_rx: &Receiver<String>, buf: &mut VecDeque<Stri
 impl Drop for Supervisor {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = loopback_agent(Duration::from_millis(500))
-                .post(&format!(
-                    "http://127.0.0.1:{}/api/v1/system/shutdown",
-                    self.endpoint.port
-                ))
-                .header("Authorization", &format!("Bearer {}", self.endpoint.token))
-                .send_empty();
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = loopback_agent(Duration::from_millis(500))
+                    .post(&format!(
+                        "http://127.0.0.1:{}/api/v1/system/shutdown",
+                        self.endpoint.port
+                    ))
+                    .header("Authorization", &format!("Bearer {}", self.endpoint.token))
+                    .send_empty();
 
-            if child
-                .wait_timeout(GRACEFUL_SHUTDOWN_WAIT)
-                .ok()
-                .flatten()
-                .is_none()
-            {
-                #[cfg(windows)]
+                if child
+                    .wait_timeout(GRACEFUL_SHUTDOWN_WAIT)
+                    .ok()
+                    .flatten()
+                    .is_none()
                 {
-                    let _ = self.job.take();
+                    #[cfg(windows)]
+                    {
+                        let _ = self.job.take();
+                    }
+                    let _ = child.kill();
                 }
-                let _ = child.kill();
             }
             let _ = child.wait();
         }
@@ -695,6 +844,7 @@ impl Drop for Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn drain_join_caps_lines_and_joins_with_newlines() {
@@ -731,5 +881,91 @@ mod tests {
         kill_and_wait(&mut child);
         assert!(matches!(child.try_wait(), Ok(Some(_))));
         Ok(())
+    }
+
+    #[test]
+    fn daily_boot_log_writer_rotates_by_date_and_retains_seven_files() -> Result<(), std::io::Error>
+    {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("fuse_boot_log_unit_{}_{nanos}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let res = (|| -> Result<(), std::io::Error> {
+            // Unrelated files and non-dated directories must never be deleted by retention pruning.
+            fs::create_dir_all(dir.join("sidecar_boot.log.dir"))?;
+            fs::write(dir.join("startup_error.log"), "keep")?;
+
+            let mut writer = DailyBootLogWriter {
+                logs_dir: dir.clone(),
+                current_date: String::new(),
+                file: None,
+            };
+            for day in 1..=9 {
+                let date = format!("2026-10-{day:02}");
+                writer.rotate_if_needed(&date);
+                if let Some(ref mut f) = writer.file {
+                    writeln!(f, "entry-{day}")?;
+                }
+            }
+            drop(writer);
+
+            let mut dated: Vec<String> = fs::read_dir(&dir)?
+                .filter_map(Result::ok)
+                .filter(|e| e.path().is_file())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| is_dated_boot_log(n))
+                .collect();
+            dated.sort();
+            assert_eq!(dated.len(), 7);
+            assert_eq!(
+                dated.first().map(String::as_str),
+                Some("sidecar_boot.log.2026-10-03")
+            );
+            assert_eq!(
+                dated.last().map(String::as_str),
+                Some("sidecar_boot.log.2026-10-09")
+            );
+            assert!(dir.join("startup_error.log").is_file());
+            assert!(dir.join("sidecar_boot.log.dir").is_dir());
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn restart_with_guard_rejects_when_shutting_down() {
+        let state = AppState::default();
+        state.shutting_down.store(true, Ordering::SeqCst);
+        let err = state
+            .restart_sidecar()
+            .expect_err("must reject during shutdown");
+        assert!(matches!(err, SupervisorError::ShuttingDown));
+    }
+
+    #[test]
+    fn release_resolvers_bind_strictly_to_exe_dir_and_fail_closed_when_missing() {
+        let exe_dir = std::env::temp_dir().join("fuse_release_resolver_nonexistent");
+        let exe = exe_dir.join("FUSE.exe");
+        let py = resolve_release_python_path(Some(&exe));
+        let res = resolve_release_resources_dir(Some(&exe));
+        assert_eq!(py, exe_dir.join("python/python.exe"));
+        assert_eq!(res, exe_dir.join("resources"));
+        assert_eq!(resolve_release_python_path(None), PathBuf::new());
+        assert_eq!(
+            resolve_release_resources_dir(None),
+            PathBuf::from("resources")
+        );
+        let spawn_err = Command::new(&py)
+            .spawn()
+            .map_err(|source| SupervisorError::Spawn {
+                path: py.clone(),
+                source,
+            })
+            .expect_err("missing bundled python must fail closed with SupervisorError::Spawn");
+        assert!(matches!(spawn_err, SupervisorError::Spawn { path, .. } if path == py));
     }
 }

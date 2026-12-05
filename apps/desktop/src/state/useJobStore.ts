@@ -15,16 +15,13 @@ export interface JobStoreActions { handleJobEvent: (event: JobEventEnvelope) => 
 
 const EVENTS = new Set(['job.queued', 'job.started', 'job.step', 'job.done', 'job.failed', 'job.cancelled', 'job.interrupted']);
 const isTerm = (s: JobStatus) => s === 'completed' || s === 'done' || s === 'failed' || s === 'cancelled' || s === 'interrupted';
+const isResumableTerm = (s: JobStatus) => s === 'failed' || s === 'cancelled' || s === 'interrupted';
 const clamp = (v: unknown, fb = 0) => Math.min(1, Math.max(0, typeof v === 'number' && Number.isFinite(v) ? v : fb));
-const syncDone = (raw?: string | null) => {
-  const k = (raw || '').toLowerCase(), ui = useUIStore.getState();
-  if (k.includes('score_pool') || k.includes('incremental_match') || k.includes('match_incremental')) return;
-  if (!['predict', 'score', 'cluster', 'match'].some((w) => k.includes(w))) return;
-  const isCluster = ['cluster', 'predict_full', 'match'].some((w) => k.includes(w));
-  ui.updateProjectMetadata(isCluster ? { hasPredictions: true, hasClusters: true } : { hasPredictions: true });
-  const nextUi = useUIStore.getState();
-  if (isCluster && nextUi.isStageUnlocked('matching')) nextUi.setStageStatus('matching', 'done');
-  if (isCluster && nextUi.isStageUnlocked('outputs')) nextUi.setStageStatus('outputs', 'ready');
+const isNewerTs = (nextTs?: string | null, prevTs?: string | null): boolean => {
+  if (!nextTs) return false;
+  if (!prevTs) return true;
+  const a = Date.parse(nextTs), b = Date.parse(prevTs);
+  return Number.isFinite(a) && Number.isFinite(b) ? a > b : nextTs > prevTs;
 };
 const INITIAL: JobStoreState = { jobs: {}, activeJobId: null, activeJobIds: [], recentJobIds: [], isDrawerOpen: false, activeFilter: 'all', selectedJobId: null, isLowMemory: false };
 
@@ -62,7 +59,6 @@ export const useJobStore = create<JobStoreState & JobStoreActions>()((set, get) 
   setJobResuming: (id, v) => set((s) => (s.jobs[id] ? { jobs: { ...s.jobs, [id]: { ...s.jobs[id], isResuming: v } } } : s)),
   clearCompletedJobs: () => set((s) => { const jobs = Object.fromEntries(Object.entries(s.jobs).filter(([, j]) => j.status !== 'completed' && j.status !== 'done' && j.status !== 'cancelled')); return { jobs, activeJobIds: s.activeJobIds.filter((id) => id in jobs), recentJobIds: s.recentJobIds.filter((id) => id in jobs), activeJobId: s.activeJobId && s.activeJobId in jobs ? s.activeJobId : null, selectedJobId: s.selectedJobId && s.selectedJobId in jobs ? s.selectedJobId : null }; }),
   hydrateJobs: (rawJobs) => {
-    const doneKinds: string[] = [];
     const newlyTerminated: HydratedTerminatedJob[] = [];
     set((s) => {
       const jobs: Record<string, JobItemState> = {}, activeJobIds: string[] = [], recent: string[] = [];
@@ -74,16 +70,50 @@ export const useJobStore = create<JobStoreState & JobStoreActions>()((set, get) 
       }
       for (const r of rawJobs) {
         const ex = s.jobs[r.id], status = (r.status as JobStatus) || 'queued';
-        if (ex && isTerm(ex.status)) { jobs[r.id] = ex; recent.push(r.id); continue; }
-        jobs[r.id] = { id: r.id, kind: r.kind, status, progress: ex ? Math.max(ex.progress, clamp(r.progress)) : clamp(r.progress), currentStep: ex?.currentStep ?? null, step: ex?.step ?? null, message: ex?.message ?? null, error: r.error ?? ex?.error ?? null, eta_s: r.eta_s ?? ex?.eta_s ?? null, createdAt: r.created_at, startedAt: r.started_at ?? ex?.startedAt ?? null, finishedAt: r.finished_at ?? null, params: r.params, unitsDone: ex?.unitsDone, unitsTotal: ex?.unitsTotal, rowsOut: ex?.rowsOut, isCancelling: ex?.isCancelling, isResuming: ex?.isResuming };
+        const wasTerm = Boolean(ex && isTerm(ex.status));
+        if (ex && wasTerm) {
+          const canRevive =
+            isResumableTerm(ex.status) &&
+            (status === 'queued' ||
+              status === 'completed' ||
+              status === 'done' ||
+              (!isTerm(status) && (Boolean(ex.isResuming) || !r.started_at || (r.started_at !== ex.startedAt && isNewerTs(r.started_at, ex.finishedAt)))) ||
+              (isTerm(status) && isNewerTs(r.finished_at, ex.finishedAt)));
+          if (!canRevive) {
+            jobs[r.id] = ex;
+            recent.push(r.id);
+            continue;
+          }
+        }
+        const prev = wasTerm ? undefined : ex;
+        const doneStatus = status === 'completed' || status === 'done';
+        jobs[r.id] = {
+          id: r.id,
+          kind: r.kind || ex?.kind || 'task',
+          status,
+          progress: wasTerm ? (doneStatus ? 1 : clamp(r.progress)) : (prev ? Math.max(prev.progress, clamp(r.progress)) : clamp(r.progress)),
+          currentStep: prev?.currentStep ?? null,
+          step: prev?.step ?? null,
+          message: prev?.message ?? null,
+          error: doneStatus || !isTerm(status) ? (r.error ?? null) : (r.error ?? ex?.error ?? null),
+          eta_s: r.eta_s ?? prev?.eta_s ?? null,
+          createdAt: r.created_at,
+          startedAt: r.started_at ?? prev?.startedAt ?? null,
+          finishedAt: isTerm(status) ? (r.finished_at ?? null) : null,
+          params: r.params ?? ex?.params,
+          unitsDone: prev?.unitsDone,
+          unitsTotal: prev?.unitsTotal,
+          rowsOut: prev?.rowsOut,
+          isCancelling: isTerm(status) || wasTerm ? false : prev?.isCancelling,
+          isResuming: isTerm(status) || wasTerm ? false : prev?.isResuming,
+        };
         if (isTerm(status)) {
           recent.push(r.id);
           const activeIdx = activeJobIds.indexOf(r.id);
           if (activeIdx !== -1) activeJobIds.splice(activeIdx, 1);
-          if (ex && !isTerm(ex.status)) {
+          if (ex) {
             const kind = r.kind || ex.kind;
-            if (status === 'done' || status === 'completed') doneKinds.push(kind);
-            newlyTerminated.push({ id: r.id, kind, status, error: r.error ?? ex.error ?? null });
+            newlyTerminated.push({ id: r.id, kind, status, error: doneStatus ? null : (r.error ?? ex.error ?? null) });
           }
         } else if (!activeJobIds.includes(r.id)) {
           activeJobIds.push(r.id);
@@ -100,11 +130,9 @@ export const useJobStore = create<JobStoreState & JobStoreActions>()((set, get) 
         prog.updateProgress({ jobId: tj.id, progress: ps === 'done' ? 1 : 0, status: ps, ...(ps !== 'done' && tj.error ? { message: tj.error } : {}) });
       }
     }
-    doneKinds.forEach(syncDone);
     return newlyTerminated;
   },
   handleJobEvent: (ev) => {
-    let doneKind: string | undefined;
     set((s) => {
       const ts = ev.timestamp || new Date().toISOString();
       if (ev.event_type === 'governor.low_memory') return { isLowMemory: true };
@@ -120,7 +148,6 @@ export const useJobStore = create<JobStoreState & JobStoreActions>()((set, get) 
       if (ex && isTerm(ex.status) && ev.event_type !== 'job.queued') return s;
       const updated = nextItem(ex, ev, ts);
       if (!updated) return s;
-      if (ev.event_type === 'job.done') doneKind = ev.kind ?? updated.kind;
       const term = isTerm(updated.status), activeJobIds = term ? s.activeJobIds.filter((id) => id !== ev.job_id) : [...s.activeJobIds.filter((id) => id !== ev.job_id), ev.job_id];
       const rawRecent = term ? [ev.job_id, ...s.recentJobIds.filter((id) => id !== ev.job_id)] : s.recentJobIds.filter((id) => id !== ev.job_id), recentJobIds = rawRecent.slice(0, 50);
       const jobs = { ...s.jobs, [ev.job_id]: updated };
@@ -128,7 +155,6 @@ export const useJobStore = create<JobStoreState & JobStoreActions>()((set, get) 
       const fb = activeJobIds[activeJobIds.length - 1] ?? null;
       return { jobs, activeJobIds, recentJobIds, activeJobId: ev.event_type === 'job.started' ? ev.job_id : term && (s.activeJobId === ev.job_id || (s.activeJobId && !activeJobIds.includes(s.activeJobId))) ? fb : (s.activeJobId ?? fb), selectedJobId: s.selectedJobId && jobs[s.selectedJobId] ? s.selectedJobId : null };
     });
-    if (ev.event_type === 'job.done') syncDone(doneKind);
   },
 }));
 export const selectRunningCount = (s: JobStoreState): number => s.activeJobIds.filter((id) => s.jobs[id]?.status === 'running').length;

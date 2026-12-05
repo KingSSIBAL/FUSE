@@ -7,7 +7,7 @@ const isEditable = (el: EventTarget | null): boolean => el instanceof HTMLElemen
 
 export function useGlobalHotkeys(): void {
   useWindowEvent('keydown', (e: KeyboardEvent) => {
-    if (e.defaultPrevented) return;
+    if (e.defaultPrevented || typeof e.key !== 'string') return;
     const ui = useUIStore.getState(), jobs = useJobStore.getState(), mod = e.ctrlKey || e.metaKey, key = e.key.toLowerCase();
     if (e.key === 'Escape') {
       if (ui.activeModal) { e.preventDefault(); ui.closeModal(); }
@@ -22,7 +22,8 @@ export function useGlobalHotkeys(): void {
     if (mod && !e.altKey && key === 'k') { e.preventDefault(); ui.openModal('command_palette'); return; }
     if (mod && !e.altKey && (key === 'j' || key === 'b')) { e.preventDefault(); jobs.toggleDrawer(); return; }
     if (((mod && !e.altKey) || (e.altKey && !mod)) && !e.shiftKey) {
-      const stage = STAGE_HOTKEYS[e.key] ?? STAGE_HOTKEYS[e.code.replace(/^(Digit|Numpad)/, '')];
+      const codeDigit = typeof e.code === 'string' ? e.code.replace(/^(Digit|Numpad)/, '') : '';
+      const stage = STAGE_HOTKEYS[e.key] ?? STAGE_HOTKEYS[codeDigit];
       if (stage && !ui.activeModal) { e.preventDefault(); ui.setActiveStage(stage); }
     }
   });

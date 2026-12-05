@@ -14,11 +14,12 @@ import type {
 } from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
+import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useUIStore } from '@/state/useUIStore';
 import { isGroundTruthOrInternalColumn, markDownstreamStale, useProjectColumns } from '@/lib/columnUtils';
+import { asStr } from '@/lib/format';
 import { showToast } from '@/lib/toast';
 import {
-  asStr,
   ComparisonLevelEditor,
   computeUpdatedComparisons,
   inferPresetForColumn,
@@ -74,11 +75,10 @@ function levelsForCol(list: Array<Record<string, unknown>>, col: string): Compar
     : [];
 }
 
-export function ComparisonBuilder(): React.JSX.Element {
+export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | undefined } = {}): React.JSX.Element {
   const { client } = useEngine();
   const qc = useContext(QueryClientContext);
   const projectCols = useProjectColumns(client);
-  const selectedProject = useUIStore((s) => s.selectedProject);
   const [compList, setCompList] = useState<Array<Record<string, unknown>>>([]);
   const compListRef = useRef<Array<Record<string, unknown>>>(compList);
   compListRef.current = compList;
@@ -86,13 +86,13 @@ export function ComparisonBuilder(): React.JSX.Element {
   const [levels, setLevels] = useState<ComparisonLevelItem[]>([]);
   const levelsRef = useRef<ComparisonLevelItem[]>(levels);
   levelsRef.current = levels;
-  const mountedRef = useRef(true);
-  const projectRef = useRef(selectedProject);
-  projectRef.current = selectedProject;
   const saveSeqRef = useRef(0);
   const committedSeqRef = useRef(0);
   const rolledBackSeqRef = useRef(0);
   const compiledEnvelopeRef = useRef(false);
+  const compilingRef = useRef(false);
+  const compileSeqRef = useRef(0);
+  const jsonSeqRef = useRef(0);
   const [compCols, setCompCols] = useState<string[]>([]);
   const [selectedCol, setSelectedCol] = useState('');
   const selectedColRef = useRef(selectedCol);
@@ -117,12 +117,15 @@ export function ComparisonBuilder(): React.JSX.Element {
   const [jsonLoading, setJsonLoading] = useState(false);
   const [jsonError, setJsonError] = useState<string | null>(null);
 
-  useEffect(() => {
+  const { selectedProject, captureGuard } = useProjectGuard(() => {
     saveSeqRef.current += 1;
     committedSeqRef.current = saveSeqRef.current;
     committedCompListRef.current = [];
     rolledBackSeqRef.current = 0;
     compiledEnvelopeRef.current = false;
+    compilingRef.current = false;
+    compileSeqRef.current += 1;
+    jsonSeqRef.current += 1;
     compListRef.current = [];
     setCompList([]);
     setCompCols([]);
@@ -141,7 +144,13 @@ export function ComparisonBuilder(): React.JSX.Element {
     setSplinkJson(null);
     setJsonLoading(false);
     setJsonError(null);
-  }, [selectedProject]);
+  });
+
+  useEffect(() => () => {
+    compilingRef.current = false;
+    compileSeqRef.current += 1;
+    jsonSeqRef.current += 1;
+  }, []);
 
   useEffect(() => {
     if (!client) return;
@@ -174,11 +183,11 @@ export function ComparisonBuilder(): React.JSX.Element {
   }, [client]);
 
   useEffect(() => {
-    const reqProject = selectedProject;
-    mountedRef.current = true;
-    if (!client) return () => { mountedRef.current = false; };
+    const isStale = captureGuard();
+    if (!client) return;
+    let cancelled = false;
     void client.get<Array<Record<string, unknown>>>('/api/v1/comparisons').then((res) => {
-      if (!mountedRef.current || projectRef.current !== reqProject || !Array.isArray(res)) return;
+      if (cancelled || isStale() || !Array.isArray(res)) return;
       saveSeqRef.current += 1;
       committedSeqRef.current = saveSeqRef.current;
       committedCompListRef.current = res;
@@ -194,9 +203,9 @@ export function ComparisonBuilder(): React.JSX.Element {
       const mapped = col ? levelsForCol(res, col) : [];
       setLevels(mapped); levelsRef.current = mapped;
       setCompCols(cols);
-    }).catch((err: unknown) => { if (mountedRef.current && projectRef.current === reqProject) showToast.error(`Failed to load comparisons: ${err instanceof Error ? err.message : String(err)}`); });
+    }).catch((err: unknown) => { if (!cancelled && !isStale()) showToast.problem('Failed to load comparisons', err); });
     void client.get('/api/v1/profile').catch(() => []).then((res) => {
-      if (!mountedRef.current || projectRef.current !== reqProject) return;
+      if (cancelled || isStale()) return;
       const rawCols = Array.isArray(res) ? res : (res && typeof res === 'object' && Array.isArray((res as { columns?: unknown }).columns) ? (res as { columns: unknown[] }).columns : []);
       const nextTypes: Record<string, string> = {};
       for (const item of rawCols) {
@@ -209,14 +218,17 @@ export function ComparisonBuilder(): React.JSX.Element {
       colTypesRef.current = nextTypes;
       setColTypes(nextTypes);
     });
-    return () => { mountedRef.current = false; };
-  }, [client, selectedProject]);
+    return () => { cancelled = true; };
+  }, [captureGuard, client, selectedProject]);
 
   const allCols = useMemo(() => Array.from(new Set([...compCols, ...projectCols])), [compCols, projectCols]);
   const activeOptionCol = allCols.includes(selectedCol) ? selectedCol : (allCols[0] ?? '');
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const selectColumn = useCallback((col: string) => {
     compiledEnvelopeRef.current = false;
+    compileSeqRef.current += 1;
+    compilingRef.current = false;
+    setCompiling(false);
     setSelectedCol(col);
     selectedColRef.current = col;
     setPreset(inferPresetForColumn(col));
@@ -277,7 +289,7 @@ export function ComparisonBuilder(): React.JSX.Element {
     errorPrefix: string,
     updateCols = false,
   ) => {
-    const reqProject = selectedProject;
+    const isStale = captureGuard();
     const seq = ++saveSeqRef.current;
     rolledBackSeqRef.current = 0;
     markDownstreamStale('comparisons', reason);
@@ -296,7 +308,7 @@ export function ComparisonBuilder(): React.JSX.Element {
     if (!client) return;
     client.put<unknown[]>('/api/v1/comparisons', updatedComps)
       .then(() => {
-        if (mountedRef.current && projectRef.current === reqProject && seq > committedSeqRef.current) {
+        if (!isStale() && seq > committedSeqRef.current) {
           committedSeqRef.current = seq;
           committedCompListRef.current = updatedComps;
           void qc?.invalidateQueries({ queryKey: ['comparisons'] });
@@ -314,7 +326,7 @@ export function ComparisonBuilder(): React.JSX.Element {
         }
       })
       .catch((err: unknown) => {
-        if (mountedRef.current && projectRef.current === reqProject && seq === saveSeqRef.current) {
+        if (!isStale() && seq === saveSeqRef.current) {
           rolledBackSeqRef.current = seq;
           const committed = committedCompListRef.current;
           compListRef.current = committed;
@@ -325,10 +337,10 @@ export function ComparisonBuilder(): React.JSX.Element {
           const rolledBack = levelsForCol(committed, selectedColRef.current);
           setLevels(rolledBack);
           levelsRef.current = rolledBack;
-          showToast.error(`${errorPrefix}: ${err instanceof Error ? err.message : String(err)}`);
+          showToast.problem(errorPrefix, err);
         }
       });
-  }, [client, qc, selectedProject]);
+  }, [captureGuard, client, qc]);
 
   const syncLevels = useCallback((nextLevels: ComparisonLevelItem[], preserveCompiled = false, comparisonDescription?: string) => {
     const col = selectedColRef.current;
@@ -353,7 +365,7 @@ export function ComparisonBuilder(): React.JSX.Element {
   };
 
   const handleCompileComparator = async () => {
-    if (!client || !selectedCol || !selectedComparator || compiling) return;
+    if (!client || !selectedCol || !selectedComparator || compilingRef.current) return;
     let parsedParams: Record<string, unknown> | undefined;
     if (paramsJson.trim()) {
       try {
@@ -368,8 +380,11 @@ export function ComparisonBuilder(): React.JSX.Element {
         return;
       }
     }
-    const reqProject = selectedProject;
+    const isProjectStale = captureGuard();
     const reqCol = selectedCol;
+    const seq = ++compileSeqRef.current;
+    const isStale = () => isProjectStale() || compileSeqRef.current !== seq || selectedColRef.current !== reqCol;
+    compilingRef.current = true;
     setCompiling(true);
     try {
       const body: Record<string, unknown> = {
@@ -379,7 +394,7 @@ export function ComparisonBuilder(): React.JSX.Element {
         ...(parsedParams ? { params: parsedParams } : {}),
       };
       const res = await client.post<ComparisonCompileResponse>('/api/v1/comparisons/compile', body);
-      if (!mountedRef.current || projectRef.current !== reqProject || selectedColRef.current !== reqCol) return;
+      if (isStale()) return;
       const rawLevels = Array.isArray(res?.comparison_levels) ? (res.comparison_levels as unknown as Array<Record<string, unknown>>) : [];
       const mapped = rawLevels.map((lv, idx) => mapRawLevel(lv, idx));
       if (mapped.length === 0) {
@@ -392,11 +407,14 @@ export function ComparisonBuilder(): React.JSX.Element {
       const updatedComps = computeUpdatedComparisons(compListRef.current, targetCol, mapped, true, compiledDesc, colTypesRef.current[targetCol]);
       persistComparisons(updatedComps, targetCol, mapped, 'Comparison levels modified', 'Saved comparison levels.', 'Failed to save comparison levels', true);
     } catch (err: unknown) {
-      if (mountedRef.current && projectRef.current === reqProject) {
-        showToast.error(`Failed to compile comparator: ${err instanceof Error ? err.message : String(err)}`);
+      if (!isStale()) {
+        showToast.problem('Failed to compile comparator', err);
       }
     } finally {
-      if (mountedRef.current && projectRef.current === reqProject) setCompiling(false);
+      if (!isStale()) {
+        compilingRef.current = false;
+        setCompiling(false);
+      }
     }
   };
 
@@ -427,6 +445,7 @@ export function ComparisonBuilder(): React.JSX.Element {
 
   useEffect(() => {
     const onSave = (e: Event) => {
+      if (disabled || jsonModalOpen || useUIStore.getState().activeModal !== null) return;
       if (levelsRef.current.length > 0) {
         e.preventDefault();
         syncLevels(levelsRef.current, compiledEnvelopeRef.current);
@@ -434,11 +453,13 @@ export function ComparisonBuilder(): React.JSX.Element {
     };
     window.addEventListener('fuse:save-active', onSave);
     return () => { window.removeEventListener('fuse:save-active', onSave); };
-  }, [syncLevels]);
+  }, [disabled, jsonModalOpen, syncLevels]);
 
   const handleViewSplinkJson = async () => {
     if (!client) return;
-    const reqProject = selectedProject;
+    const isProjectStale = captureGuard();
+    const seq = ++jsonSeqRef.current;
+    const isStale = () => isProjectStale() || jsonSeqRef.current !== seq;
     setJsonModalOpen(true);
     setJsonLoading(true);
     setJsonError(null);
@@ -452,14 +473,14 @@ export function ComparisonBuilder(): React.JSX.Element {
       } else {
         data = await (client as ApiClient).get<SplinkSettingsJsonResponse>('/api/v1/comparisons/settings-json');
       }
-      if (!mountedRef.current || projectRef.current !== reqProject) return;
+      if (isStale()) return;
       setSplinkJson(data);
     } catch (err: unknown) {
-      if (!mountedRef.current || projectRef.current !== reqProject) return;
+      if (isStale()) return;
       setSplinkJson(null);
       setJsonError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (mountedRef.current && projectRef.current === reqProject) setJsonLoading(false);
+      if (!isStale()) setJsonLoading(false);
     }
   };
 
@@ -471,7 +492,7 @@ export function ComparisonBuilder(): React.JSX.Element {
       else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) await navigator.clipboard.writeText(formatted);
       showToast.success('Copied Splink settings JSON to clipboard.');
     } catch (err: unknown) {
-      showToast.error(`Failed to copy JSON: ${err instanceof Error ? err.message : String(err)}`);
+      showToast.problem('Failed to copy JSON', err);
     }
   };
 
@@ -573,7 +594,7 @@ export function ComparisonBuilder(): React.JSX.Element {
           </Card>
         )}
       </Stack>
-      <Modal opened={jsonModalOpen} onClose={() => setJsonModalOpen(false)} title="Compiled Splink 5 Settings JSON" size="lg" withinPortal={false} transitionProps={{ duration: 0 }} closeButtonProps={{ 'aria-label': 'Close Splink settings JSON modal' }}>
+      <Modal opened={jsonModalOpen} onClose={() => { jsonSeqRef.current += 1; setJsonLoading(false); setJsonModalOpen(false); }} title="Compiled Splink 5 Settings JSON" size="lg" withinPortal={false} transitionProps={{ duration: 0 }} closeButtonProps={{ 'aria-label': 'Close Splink settings JSON modal' }}>
         <Stack gap="sm">
           {jsonLoading ? (
             <Text size="xs" c="dimmed">Compiling Splink 5 settings dictionary...</Text>

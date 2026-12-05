@@ -30,7 +30,8 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.contract
 
 _FUZZ_TOKEN = "contract-fuzz-secret-token"
-_AUTH_HEADERS: dict[str, str] = {"Authorization": f"Bearer {_FUZZ_TOKEN}"}
+_LOOPBACK_HOST_HEADERS: dict[str, str] = {"Host": "127.0.0.1"}
+_AUTH_HEADERS: dict[str, str] = {"Authorization": f"Bearer {_FUZZ_TOKEN}", "Host": "127.0.0.1"}
 _JAIL_COUNTER = itertools.count(1)
 _BUNDLED_PRESET_IDS: tuple[str, ...] = ("fake_1000", "febrl3", "febrl3_link_and_dedupe", "febrl4", "historical_50k", "transactions_origin_destination")
 _HTTP_METHODS: frozenset[str] = frozenset({"get", "post", "put", "delete", "patch", "options", "head"})
@@ -158,7 +159,7 @@ def _is_negative_auth_case(case: schemathesis.Case[Any]) -> bool:
     return isinstance(param, str) and param.lower() == "authorization"
 
 
-def _prepare_case(case: schemathesis.Case[Any], sandbox: Path) -> dict[str, str] | None:
+def _prepare_case(case: schemathesis.Case[Any], sandbox: Path) -> dict[str, str]:
     if isinstance(case.body, (dict, list)):
         case.body = _jail_escaped_paths(case.body, sandbox)
     if isinstance(case.query, dict):
@@ -166,9 +167,14 @@ def _prepare_case(case: schemathesis.Case[Any], sandbox: Path) -> dict[str, str]
     if isinstance(case.path_parameters, dict):
         case.path_parameters = _jail_escaped_paths(case.path_parameters, sandbox)
     if _is_negative_auth_case(case):
-        return None
+        if case.headers is not None:
+            case.headers.pop("Authorization", None)
+            case.headers.pop("authorization", None)
+            case.headers["Host"] = "127.0.0.1"
+        return dict(_LOOPBACK_HOST_HEADERS)
     if case.headers is not None:
         case.headers["Authorization"] = _AUTH_HEADERS["Authorization"]
+        case.headers["Host"] = "127.0.0.1"
     case._has_explicit_auth = True
     return dict(_AUTH_HEADERS)
 
@@ -194,8 +200,9 @@ def _verify_contract_response(case: schemathesis.Case[Any], response: Any, call_
     if response.status_code >= 400:
         ct_str = _extract_content_type(response.headers.get("content-type", ""))
         _assert_rfc9457_problem_details(response.status_code, ct_str, response.json(), ctx)
-    transport_kw = {"headers": call_headers} if call_headers is not None else None
-    case.validate_response(response, headers=call_headers, transport_kwargs=transport_kw)
+    eff_headers = None if _is_negative_auth_case(case) else call_headers
+    transport_kw = {"headers": eff_headers} if eff_headers is not None else None
+    case.validate_response(response, headers=eff_headers, transport_kwargs=transport_kw)
 
 
 @schema.parametrize()
@@ -206,7 +213,7 @@ def test_openapi_contract_fuzz(case: schemathesis.Case[Any]) -> None:
     call_headers = _prepare_case(case, sandbox)
 
     # Act
-    response = case.call(headers=call_headers) if call_headers is not None else case.call()
+    response = case.call(headers=call_headers)
 
     # Assert
     _verify_contract_response(case, response, call_headers)
@@ -230,7 +237,7 @@ def _workflow_before_call(_machine: Any, case: schemathesis.Case[Any]) -> None:
 
 def _workflow_get_call_kwargs(_machine: Any, case: schemathesis.Case[Any]) -> dict[str, Any]:
     if _is_negative_auth_case(case):
-        return {}
+        return {"headers": dict(_LOOPBACK_HOST_HEADERS)}
     return {"headers": dict(_AUTH_HEADERS)}
 
 
@@ -241,7 +248,7 @@ def _workflow_validate_response(_machine: Any, response: Any, case: schemathesis
         ct_str = _extract_content_type(response.headers.get("content-type", ""))
         _assert_rfc9457_problem_details(response.status_code, ct_str, response.json(), ctx)
     call_headers = None if _is_negative_auth_case(case) else dict(_AUTH_HEADERS)
-    transport_kw = kwargs or ({"headers": call_headers} if call_headers is not None else None)
+    transport_kw = {"headers": call_headers} if call_headers is not None else None
     case.validate_response(response, additional_checks=additional_checks, headers=call_headers, transport_kwargs=transport_kw)
 
 
@@ -297,7 +304,7 @@ async def test_sse_unauthenticated_returns_rfc9457_401() -> None:
     transport = ASGITransport(app=_fuzz_app, raise_app_exceptions=False)
 
     # Act
-    async with AsyncClient(transport=transport, base_url="http://test") as sse_client:
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as sse_client:
         response = await sse_client.get(sse_path, params={"limit": 0})
 
     # Assert
@@ -312,7 +319,7 @@ async def test_sse_authenticated_streams_event_stream() -> None:
     transport = ASGITransport(app=_fuzz_app, raise_app_exceptions=False)
 
     # Act
-    async with AsyncClient(transport=transport, base_url="http://test") as sse_client:
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as sse_client:
         response = await sse_client.get(sse_path, params={"limit": 0}, headers=_AUTH_HEADERS)
 
     # Assert

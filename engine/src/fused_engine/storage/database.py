@@ -57,7 +57,8 @@ def create_sqlite_engine(db_path: Path | str, timeout: float = 15.0, pool_size: 
     cargs = {"check_same_thread": False, "timeout": timeout}
     kw: dict[str, Any] = {"connect_args": cargs, "future": True}
     kw.update({"poolclass": poolclass or StaticPool} if poolclass or is_mem else {"pool_size": pool_size, "max_overflow": max_overflow})
-    eng, busy_ms = create_engine(url, **kw), max(1, int(timeout * 1000))
+    eng = create_engine(url, **kw)
+    busy_ms = max(1, int(timeout * 1000))
     event.listen(eng, "connect", set_sqlite_pragmas if busy_ms == 15000 else lambda c, r: set_sqlite_pragmas(c, r, busy_ms))
     return eng
 
@@ -83,7 +84,10 @@ def _is_sqlite_lock_contention(exc: BaseException) -> bool:
 
 class _SQLiteWaitBackoff(wait_base):
     def __init__(self, base_delay: float, max_delay: float, backoff_factor: float, jitter: bool) -> None:
-        self.base_delay, self.max_delay, self.backoff_factor, self.jitter = (base_delay, max_delay, backoff_factor, jitter)
+        self.base_delay = base_delay
+        self.max_delay = max_delay
+        self.backoff_factor = backoff_factor
+        self.jitter = jitter
 
     def __call__(self, rs: RetryCallState) -> float:
         d = min(self.base_delay * (self.backoff_factor ** (rs.attempt_number - 1)), self.max_delay)
@@ -98,10 +102,12 @@ def _rollback_sessions(objs: tuple[Any, ...]) -> None:
                     cand.rollback()
 
 
-def retry_sqlite(max_retries: int = 5, base_delay: float = 0.05, max_delay: float = 1.0, backoff_factor: float = 2.0, jitter: bool = True, rollback_on_retry: bool = True) -> Callable[[Callable[P, R]], Callable[P, R]]:
+def retriable_uow(max_retries: int = 5, base_delay: float = 0.05, max_delay: float = 1.0, backoff_factor: float = 2.0, jitter: bool = True, rollback_on_retry: bool = True) -> Callable[[Callable[P, R]], Callable[P, R]]:
     if max_retries < 1:
         raise ValueError("max_retries must be at least 1")
-    wait_s, stop_s, retry_s = (_SQLiteWaitBackoff(base_delay, max_delay, backoff_factor, jitter), stop_after_attempt(max_retries), retry_if_exception(_is_sqlite_lock_contention))
+    wait_s = _SQLiteWaitBackoff(base_delay, max_delay, backoff_factor, jitter)
+    stop_s = stop_after_attempt(max_retries)
+    retry_s = retry_if_exception(_is_sqlite_lock_contention)
 
     def _on_sleep(rs: RetryCallState, a: tuple[Any, ...], kw: dict[str, Any]) -> None:
         if rollback_on_retry:
@@ -119,10 +125,11 @@ def retry_sqlite(max_retries: int = 5, base_delay: float = 0.05, max_delay: floa
     return decorator
 
 
-with_db_retry = retriable_uow = retry_sqlite
+# ponytail: keep with_db_retry alias until Wave 2 routers/modules migrate to retriable_uow
+with_db_retry = retriable_uow
 
 
-@retry_sqlite()
+@retriable_uow()
 def backup_sqlite(engine: Engine, backup_path: Path | str) -> None:
     if str(backup_path) == ":memory:":
         return

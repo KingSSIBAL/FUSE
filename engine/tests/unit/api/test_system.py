@@ -56,3 +56,31 @@ async def test_jobs_endpoints_unknown_job_404(client: AsyncClient, temp_project_
 
     r_cancel = await client.post("/api/v1/jobs/missing_job_999/cancel")
     assert r_cancel.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_snapshot_small_job_log_and_cached_system_info(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify T1-01 (<=32 KiB job logs returned), PA4-A1-02 (cached read_config on /system/info), and PA1-A1-06 scrubbing."""
+    from fused_engine.storage.models import Job
+
+    temp_project_store.update_config(lambda c: c.update({"link_mode": "link", "calibration": {"recommended_threads": 4}}))
+    r_info = await client.get("/api/v1/system/info")
+    assert r_info.status_code == 200
+    assert r_info.json()["calibration"]["recommended_threads"] == 4
+
+    monkeypatch.setattr(temp_project_store, "get_sqlite_session", lambda: (_ for _ in ()).throw(AssertionError("should use cached read_config")))
+    assert (await client.get("/api/v1/system/info")).status_code == 200
+    monkeypatch.undo()
+
+    logs_dir = temp_project_store.logs_dir
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (logs_dir / "job-small-t1.log").write_text("line one\nline two\n", encoding="utf-8")
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(Job(id="job_small_t1", kind="profile", status="failed", error="Bearer secret-token-123"))
+        sess.commit()
+
+    snap = (await client.get("/api/v1/system/diagnostics-snapshot")).json()
+    assert snap["project"]["link_type"] == "link_only"
+    assert snap["recent_job_logs"]["job-small-t1.log"] == ["line one", "line two"]
+    err_msg = snap["recent_jobs"][0]["error"]
+    assert "secret-token-123" not in err_msg

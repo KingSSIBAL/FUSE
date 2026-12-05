@@ -12,7 +12,7 @@ import { formatInt, formatProb, formatWeight } from '@/lib/format';
 import { useUIStore } from '@/state/useUIStore';
 
 export interface ClusterMetrics {
-  total_clusters?: number | undefined; singletons?: number | undefined; total_records?: number | undefined;
+  total_clusters?: number | undefined; singletons?: number | undefined; multi_record_clusters?: number | undefined; total_records?: number | undefined;
   f1?: number | undefined; b3_f1?: number | undefined; truth_col?: string | null | undefined;
   suspicious_clusters?: Array<Record<string, unknown>> | undefined;
   density_summary?: { mean_density?: number | null | undefined; min_density?: number | null | undefined; max_density?: number | null | undefined } | null | undefined;
@@ -79,7 +79,7 @@ const parseSuspiciousClusters = (rawList: Array<Record<string, unknown>> | undef
   return out;
 };
 
-const PAGE_SIZE = 20;
+export const CLUSTER_PAGE_SIZE = 20;
 
 export function ClusterExplorer({
   modelVersion, clusterMetrics,
@@ -87,26 +87,27 @@ export function ClusterExplorer({
   modelVersion?: string | undefined; clusterMetrics?: ClusterMetrics | null | undefined;
 }): React.JSX.Element {
   const { client } = useEngine(), selectedProject = useUIStore((s) => s.selectedProject);
-  const [density, setDensity] = useState(0), [pageIdx, setPageIdx] = useState(0), [selCluster, setSelCluster] = useState<string | null>(null);
+  const [density, setDensity] = useState(0), [draftDensity, setDraftDensity] = useState(0);
+  const [pageIdx, setPageIdx] = useState(0), [selCluster, setSelCluster] = useState<string | null>(null);
   const mParams = modelVersion ? { model_version: modelVersion } : undefined;
-  useEffect(() => { setSelCluster(null); setPageIdx(0); }, [selectedProject]);
+  useEffect(() => { setSelCluster(null); setPageIdx(0); setDensity(0); setDraftDensity(0); }, [selectedProject]);
   useEffect(() => { setPageIdx(0); }, [modelVersion]);
 
   const clusterQueryParams = useMemo(
     () =>
       density === 0
-        ? { ...(modelVersion ? { model_version: modelVersion } : {}), limit: PAGE_SIZE, offset: pageIdx * PAGE_SIZE }
-        : { ...(modelVersion ? { model_version: modelVersion } : {}), limit: PAGE_SIZE + 1, offset: pageIdx * PAGE_SIZE, min_density: density },
+        ? { ...(modelVersion ? { model_version: modelVersion } : {}), limit: CLUSTER_PAGE_SIZE, offset: pageIdx * CLUSTER_PAGE_SIZE }
+        : { ...(modelVersion ? { model_version: modelVersion } : {}), limit: CLUSTER_PAGE_SIZE + 1, offset: pageIdx * CLUSTER_PAGE_SIZE, min_density: density },
     [density, modelVersion, pageIdx],
   );
   const { data: clusterListData, error: clErr } = useQuery({
-    queryKey: [...queryKeys.outputs.clusters(modelVersion, selectedProject), pageIdx, PAGE_SIZE, density],
-    queryFn: async () => (client ? client.get<ClusterSummaryRow[]>('/api/v1/outputs/clusters', clusterQueryParams) : []),
+    queryKey: [...queryKeys.outputs.clusters(modelVersion, selectedProject), pageIdx, CLUSTER_PAGE_SIZE, density],
+    queryFn: async ({ signal }) => (client ? client.get<ClusterSummaryRow[]>('/api/v1/outputs/clusters', clusterQueryParams, { signal }) : []),
     enabled: Boolean(client), retry: false,
   });
   const { data: detail, isLoading: detailLoading, error: detailErr } = useQuery({
     queryKey: [...queryKeys.outputs.all, 'cluster-detail', selectedProject, modelVersion ?? 'active', selCluster],
-    queryFn: async () => (client && selCluster ? client.get<ClusterDetailResponse>(`/api/v1/outputs/clusters/${encodeURIComponent(selCluster)}`, mParams) : null),
+    queryFn: async ({ signal }) => (client && selCluster ? client.get<ClusterDetailResponse>(`/api/v1/outputs/clusters/${encodeURIComponent(selCluster)}`, mParams, { signal }) : null),
     enabled: Boolean(client && selCluster), retry: false,
   });
 
@@ -118,16 +119,16 @@ export function ClusterExplorer({
 
   const { displayRows, totalRows } = useMemo(() => {
     if (density === 0) {
-      const isUnpaginatedMock = clusterList.length > PAGE_SIZE;
-      const pageRows = isUnpaginatedMock ? clusterList.slice(pageIdx * PAGE_SIZE, (pageIdx + 1) * PAGE_SIZE) : clusterList;
-      const rowsTotal = Math.max(clusterMetrics?.total_clusters ?? 0, isUnpaginatedMock ? clusterList.length : pageIdx * PAGE_SIZE + pageRows.length);
+      const isUnpaginatedMock = clusterList.length > CLUSTER_PAGE_SIZE;
+      const pageRows = isUnpaginatedMock ? clusterList.slice(pageIdx * CLUSTER_PAGE_SIZE, (pageIdx + 1) * CLUSTER_PAGE_SIZE) : clusterList;
+      const rowsTotal = Math.max(clusterMetrics?.total_clusters ?? 0, isUnpaginatedMock ? clusterList.length : pageIdx * CLUSTER_PAGE_SIZE + pageRows.length);
       return { displayRows: pageRows, totalRows: rowsTotal };
     }
     const filteredRaw = clusterList.filter((c) => (typeof c.density === 'number' && Number.isFinite(c.density) ? c.density : 0) >= density);
-    const isUnpaginatedMock = clusterList.length > PAGE_SIZE + 1;
-    const pageRows = isUnpaginatedMock ? filteredRaw.slice(pageIdx * PAGE_SIZE, (pageIdx + 1) * PAGE_SIZE) : filteredRaw.slice(0, PAGE_SIZE);
-    const hasMore = isUnpaginatedMock ? filteredRaw.length > (pageIdx + 1) * PAGE_SIZE : filteredRaw.length > PAGE_SIZE;
-    const rowsTotal = hasMore ? (pageIdx + 2) * PAGE_SIZE : pageIdx * PAGE_SIZE + pageRows.length;
+    const isUnpaginatedMock = clusterList.length > CLUSTER_PAGE_SIZE + 1;
+    const pageRows = isUnpaginatedMock ? filteredRaw.slice(pageIdx * CLUSTER_PAGE_SIZE, (pageIdx + 1) * CLUSTER_PAGE_SIZE) : filteredRaw.slice(0, CLUSTER_PAGE_SIZE);
+    const hasMore = isUnpaginatedMock ? filteredRaw.length > (pageIdx + 1) * CLUSTER_PAGE_SIZE : filteredRaw.length > CLUSTER_PAGE_SIZE;
+    const rowsTotal = hasMore ? (pageIdx + 2) * CLUSTER_PAGE_SIZE : pageIdx * CLUSTER_PAGE_SIZE + pageRows.length;
     return { displayRows: pageRows, totalRows: rowsTotal };
   }, [clusterList, clusterMetrics?.total_clusters, density, pageIdx]);
 
@@ -220,15 +221,16 @@ export function ClusterExplorer({
             <Sliders size={14} aria-hidden="true" />
             <Text size="xs" fw={600}>Minimum cluster density filter</Text>
           </Group>
-          <Text size="xs" fw={700} ff="monospace" className="tabular-nums">{density.toFixed(2)}</Text>
+          <Text size="xs" fw={700} ff="monospace" className="tabular-nums">{draftDensity.toFixed(2)}</Text>
         </Group>
         <Slider
           size="sm"
           min={0}
           max={1}
           step={0.05}
-          value={density}
-          onChange={(val) => { setDensity(val); setPageIdx(0); }}
+          value={draftDensity}
+          onChange={setDraftDensity}
+          onChangeEnd={(val) => { setDraftDensity(val); setDensity(val); setPageIdx(0); }}
           thumbLabel="Minimum cluster density filter"
           label={(val) => val.toFixed(2)}
         />
@@ -287,7 +289,7 @@ export function ClusterExplorer({
           </Table>
         </Paper>
       )}
-      <DataGrid data={displayRows} columns={columns} totalRows={totalRows} pageSize={PAGE_SIZE} pageIndex={pageIdx} onPageChange={setPageIdx} onRowClick={(r) => setSelCluster(r.cluster_id)} />
+      <DataGrid data={displayRows} columns={columns} totalRows={totalRows} pageSize={CLUSTER_PAGE_SIZE} pageIndex={pageIdx} onPageChange={setPageIdx} onRowClick={(r) => setSelCluster(r.cluster_id)} />
       <Modal opened={selCluster !== null} onClose={() => setSelCluster(null)} title={`Cluster ${selCluster ?? ''} Member Records`} size="xl" closeButtonProps={{ 'aria-label': 'Close cluster member records modal' }}>
         {detailLoading ? <Text size="xs" c="dimmed" p="md">Loading member records...</Text> : detailErr ? <Alert color="orange" icon={<AlertTriangle size={16} />} role="alert">Failed to load cluster member records: {detailErr instanceof Error ? detailErr.message : String(detailErr)}</Alert> : (
           <Stack gap="md">

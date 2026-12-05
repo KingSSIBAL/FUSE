@@ -20,14 +20,15 @@ from sqlalchemy import select
 from fused_engine.governor import LOW_MEMORY_THRESHOLD_BYTES
 from fused_engine.jobs.events import event_bus
 from fused_engine.logging import _format_utc_z, _utc_now, redact_sql_literals
-from fused_engine.storage.database import with_db_retry
+from fused_engine.storage.database import retriable_uow
 from fused_engine.storage.models import Job, JobCheckpoint
 
 if TYPE_CHECKING:
     from fused_engine.storage.store import ProjectStore
 
 logger = logging.getLogger(__name__)
-SSE_PROGRESS_MIN_INTERVAL_S, SLOW_QUERY_THRESHOLD_MS = 0.25, 2000.0
+SSE_PROGRESS_MIN_INTERVAL_S = 0.25
+SLOW_QUERY_THRESHOLD_MS = 2000.0
 _SQL_TRACE_LOCK = threading.Lock()
 _SQL_TRACE_BUFFER: deque[dict[str, Any]] = deque(maxlen=25)
 
@@ -62,15 +63,19 @@ class JobCancelledException(Exception):
 
 class CancellableCursor:
     def __init__(self, raw_cursor: Any, ctx: Any) -> None:
-        self._raw, self._ctx = raw_cursor, ctx
-        self._closed, self._lock, self._pulsing = threading.Event(), threading.Lock(), False
+        self._raw = raw_cursor
+        self._ctx = ctx
+        self._closed = threading.Event()
+        self._lock = threading.Lock()
+        self._pulsing = False
 
     def _ram_summary(self) -> dict[str, Any]:
         if (gov := getattr(getattr(self._ctx, "store", None), "governor", None)) is not None:
             with suppress(Exception):
                 m = gov.get_memory_info()
                 rss = gov.get_process_rss_bytes() if hasattr(gov, "get_process_rss_bytes") else None
-                av, tot = getattr(m, "available_bytes", None), getattr(m, "total_bytes", None)
+                av = getattr(m, "available_bytes", None)
+                tot = getattr(m, "total_bytes", None)
                 return {"available_bytes": av, "total_bytes": tot, "process_rss_bytes": rss}
         return {}
 
@@ -89,7 +94,8 @@ class CancellableCursor:
     def _run_tracked(self, method_name: str, *args: Any, **kwargs: Any) -> CancellableCursor:
         self._ctx.check_cancelled()
         raw_sql = str(args[0]) if args else ""
-        job_id, t0 = getattr(self._ctx, "job_id", None), time.perf_counter()
+        job_id = getattr(self._ctx, "job_id", None)
+        t0 = time.perf_counter()
         try:
             getattr(self._raw, method_name)(*args, **kwargs)
             if self._ctx.is_cancelled():
@@ -181,7 +187,7 @@ class JobContext:
     cancel_flag: threading.Event
     _active_cursors: list[Any] = field(default_factory=list, repr=False)
     _temp_files: list[Path] = field(default_factory=list)
-    _last_low_memory_time: float = 0.0
+    _last_low_memory_time: float = float("-inf")
     _last_progress: float = 0.0
     _last_eta_s: int | None = None
     _last_sse_emit_time: float = 0.0
@@ -243,16 +249,18 @@ class JobContext:
     def report_progress(self, units_done: int, units_total: int, eta_s: int | None = None, rows_out: int | None = None, *, commit_db: bool = False) -> None:
         self.check_cancelled()
         eff = max(self._last_progress, min(1.0, max(0.0, float(units_done) / max(units_total, 1))))
-        self._last_progress, self._last_eta_s = eff, eta_s
+        self._last_progress = eff
+        self._last_eta_s = eta_s
         now = time.monotonic()
         done = eff >= 1.0 or (units_total > 0 and units_done >= units_total)
         if commit_db or done:
 
-            @with_db_retry()
+            @retriable_uow()
             def _upd() -> None:
                 with self.store.get_sqlite_session() as s:
                     if job := s.get(Job, self.job_id):
-                        job.progress, job.eta_s = eff, eta_s
+                        job.progress = eff
+                        job.eta_s = eta_s
                         s.add(job)
 
             _upd()
@@ -260,7 +268,7 @@ class JobContext:
         if commit_db or done or due:
             self._last_sse_emit_time = now
             event_bus.publish_job_event("job.progress", self.job_id, self.kind, eff, f"Step progress: {units_done}/{units_total}", units_done=units_done, units_total=units_total, eta_s=eta_s, rows_out=rows_out)
-        if self.store.governor.is_low_memory() and (now - self._last_low_memory_time) >= 5.0:
+        if (now - self._last_low_memory_time) >= 5.0 and self.store.governor.is_low_memory():
             self._last_low_memory_time = now
             event_bus.publish_job_event(
                 "governor.low_memory", self.job_id, self.kind, eff, "Available system memory below threshold", available_bytes=self.store.governor.get_memory_info().available_bytes, threshold_bytes=LOW_MEMORY_THRESHOLD_BYTES
@@ -289,13 +297,16 @@ class JobContext:
     def record_checkpoint(self, step: str, chunk_key: str, output_path: str, row_count: int, duration_ms: int, status: str = "done") -> None:
         self.check_cancelled()
 
-        @with_db_retry()
+        @retriable_uow()
         def _save() -> None:
             with self.store.get_sqlite_session() as s:
                 q = select(JobCheckpoint).where(JobCheckpoint.job_id == self.job_id, JobCheckpoint.step == step, JobCheckpoint.chunk_key == chunk_key)
                 if (cp := s.execute(q).scalar_one_or_none()) is not None:
-                    cp.status, cp.output_path = status, output_path
-                    cp.row_count, cp.duration_ms, cp.finished_at = (row_count, duration_ms, _utc_now())
+                    cp.status = status
+                    cp.output_path = output_path
+                    cp.row_count = row_count
+                    cp.duration_ms = duration_ms
+                    cp.finished_at = _utc_now()
                     s.add(cp)
                 else:
                     s.add(JobCheckpoint(job_id=self.job_id, step=step, chunk_key=chunk_key, status=status, output_path=output_path, row_count=row_count, duration_ms=duration_ms, finished_at=_utc_now()))

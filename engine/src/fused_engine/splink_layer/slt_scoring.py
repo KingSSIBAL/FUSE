@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import html
 import logging
 import math
 import re
 import uuid
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import duckdb
@@ -19,12 +21,19 @@ from sqlglot import exp
 from fused_engine.sqlutil import canonical_source_name, drop_rel, escape_identifier, normalize_link_mode, resolve_link_type, resolve_resources_dir, resolve_unique_id_col, table_exists, unquote_identifier
 
 from . import _compat as _c
+from .charts import normalize_splink_chart_spec
 from .predict import create_splink_linker
 from .tf import materialize_tf_tables, register_term_frequency_lookup, tf_table_name
+from .type_align import _resolve_tbl as _resolve_tbl
+from .type_align import _widen_type as _widen_type
+from .type_align import drop_temp_views as drop_temp_views
+from .type_align import prepare_widened_multisource_views as prepare_widened_multisource_views
+from .type_align import union_proj_exprs as union_proj_exprs
+from .type_align import widen_type as widen_type
+from .type_align import widened_union_cols as widened_union_cols
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
-    from pathlib import Path
 
     from splink import Linker
 
@@ -33,10 +42,9 @@ type _Con = duckdb.DuckDBPyConnection
 logger = logging.getLogger(__name__)
 _SKIP_PFX = ("tf_", "gamma_", "bf_", "__row")
 _FIXED_ARRAY_RE = re.compile(r"\[\d+\]$")
-_ARRAY_DIMS_RE = re.compile(r"(?:\[\d*\])+$")
-_ARRAY_TOK_RE = re.compile(r"\[\d*\]")
 _FIXED_ARRAY_FNS = frozenset({"array_cosine_similarity", "array_cosine_distance", "array_distance", "array_inner_product", "array_negative_inner_product"})
 _FIXED_ARRAY_FN_RE = re.compile(r"\b(?:" + "|".join(sorted(_FIXED_ARRAY_FNS)) + r")\s*\(", re.I)
+_SLT_SLOT_SPLIT_RE = re.compile(r"@@\{(pairwise_comparison_data|splink_settings_data|fuse_nonce|fuse_nonce_json|fuse_body_header|fuse_body_tail)\}")
 _FUSE_SLT_CSS = (
     '<style id="fuse-slt-dark-theme">'
     ":root{--fuse-bg:#020617;--fuse-surface:#0F172A;--fuse-surface-alt:#1E293B;--fuse-border:#1E293B;"
@@ -77,288 +85,19 @@ _FUSE_SLT_CSS = (
 _GF1 = r"<link[^>]+fonts\.g(?:oogleapis|static)\.com[^>]*>"
 _GF2 = r"@import\s+url\([^)]*fonts\.g(?:oogleapis|static)\.com[^)]*\);?"
 
-
-def _resolve_tbl(con: _Con, ref: str) -> str:
-    for cand in (ref, f"src_{ref[5:]}") if ref.startswith("norm_") else (ref,):
-        with contextlib.suppress(Exception):
-            con.execute(f"DESCRIBE {escape_identifier(cand)}")
-            return cand
-    return ref
-
-
-_TYPE_FAMILIES: dict[str, str] = {
-    **dict.fromkeys(
-        (
-            "TINYINT",
-            "SMALLINT",
-            "INTEGER",
-            "INT",
-            "INT1",
-            "INT2",
-            "INT4",
-            "INT8",
-            "BIGINT",
-            "HUGEINT",
-            "INT128",
-            "UTINYINT",
-            "USMALLINT",
-            "UINTEGER",
-            "UBIGINT",
-            "UHUGEINT",
-            "UINT128",
-            "FLOAT",
-            "FLOAT4",
-            "REAL",
-            "DOUBLE",
-            "FLOAT8",
-            "DOUBLE PRECISION",
-            "DECIMAL",
-            "NUMERIC",
-            "DEC",
-            "VARINT",
-            "BIGNUM",
-        ),
-        "numeric",
-    ),
-    **dict.fromkeys(("DATE", "DATETIME", "TIMESTAMP", "TIMESTAMPTZ", "TIMESTAMP_TZ", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS", "TIMESTAMP_SEC", "TIMESTAMP_US"), "datetime"),
-    **dict.fromkeys(("TIME", "TIMETZ", "TIME_TZ", "TIME WITH TIME ZONE", "TIME WITHOUT TIME ZONE"), "time"),
-    "INTERVAL": "interval",
-    **dict.fromkeys(("BOOL", "BOOLEAN"), "boolean"),
-    "UUID": "uuid",
-    **dict.fromkeys(("BLOB", "BYTEA", "BINARY", "VARBINARY"), "blob"),
-    **dict.fromkeys(("BIT", "BITSTRING"), "bit"),
-    **dict.fromkeys(("VARCHAR", "TEXT", "STRING", "CHAR", "BPCHAR", "CHARACTER VARYING", "NVARCHAR", "ENUM"), "string"),
-    "STRUCT": "struct",
-    "MAP": "map",
-    "UNION": "union",
-}
-
-
-_NULL_TYPES = frozenset({"SQLNULL", "NULL", '"NULL"'})
-_LIST_DTYPES = frozenset({exp.DataType.Type.ARRAY, exp.DataType.Type.LIST})
-
-
-def _type_family(base_type: str) -> str:
-    head = base_type.split("(", 1)[0].strip().upper()
-    return _TYPE_FAMILIES.get(head, head)
-
-
-def _split_array_type(ctype: str) -> tuple[str, str]:
-    s = ctype.strip()
-    if m := _ARRAY_DIMS_RE.search(s):
-        return s[: m.start()].strip(), m.group(0)
-    return s, ""
-
-
-def _sanitize_null_type(ctype: str) -> str:
-    base, sfx = _split_array_type(ctype)
-    return f"VARCHAR{sfx}" if base.upper() in _NULL_TYPES else ctype.strip()
-
-
-def _array_dim_suffix(sfx1: str, sfx2: str) -> str | None:
-    if not sfx1 and not sfx2:
-        return ""
-    if not sfx1 or not sfx2:
-        return None
-    d1, d2 = _ARRAY_TOK_RE.findall(sfx1), _ARRAY_TOK_RE.findall(sfx2)
-    if len(d1) != len(d2):
-        return None
-    return "".join(a if a == b else "[]" for a, b in zip(d1, d2, strict=True))
-
-
-def _parse_dtype(type_str: str) -> exp.DataType | None:
-    with contextlib.suppress(Exception):
-        return exp.DataType.build(type_str, dialect="duckdb")
-    return None
-
-
-def _canonical_typeof(con: _Con, type_str: str) -> str | None:
-    with contextlib.suppress(Exception):
-        if row := con.execute(f"SELECT typeof(NULL::{type_str})").fetchone():
-            return str(row[0])
-    return None
-
-
-def _struct_fields(dt: exp.DataType) -> dict[str, exp.DataType] | None:
-    fields: dict[str, exp.DataType] = {}
-    for col in dt.expressions:
-        if not isinstance(col, exp.ColumnDef) or not isinstance(col.kind, exp.DataType) or not col.name:
-            return None
-        fields[col.name.lower()] = col.kind
-    return fields
-
-
-def _children_compatible(con: _Con, e1: Sequence[exp.Expression], e2: Sequence[exp.Expression], n: int) -> bool:
-    if len(e1) != n or len(e2) != n:
-        return False
-    return all(isinstance(a, exp.DataType) and isinstance(b, exp.DataType) and _dt_compatible(con, a, b) for a, b in zip(e1, e2, strict=True))
-
-
-def _dt_compatible(con: _Con, dt1: exp.DataType, dt2: exp.DataType) -> bool:  # noqa: C901  # ponytail: split when next touched
-    t1, t2 = dt1.this, dt2.this
-    if exp.DataType.Type.NULL in (t1, t2):
-        return True
-    if t1 in _LIST_DTYPES or t2 in _LIST_DTYPES:
-        if t1 not in _LIST_DTYPES or t2 not in _LIST_DTYPES or (dt1.args.get("values") or []) != (dt2.args.get("values") or []):
-            return False
-        return _children_compatible(con, dt1.expressions, dt2.expressions, 1)
-    if t1 == exp.DataType.Type.MAP or t2 == exp.DataType.Type.MAP:
-        return t1 == t2 and _children_compatible(con, dt1.expressions, dt2.expressions, 2)
-    if t1 == exp.DataType.Type.STRUCT or t2 == exp.DataType.Type.STRUCT:
-        if t1 != t2 or (f1 := _struct_fields(dt1)) is None or (f2 := _struct_fields(dt2)) is None:
-            return False
-        return all(_dt_compatible(con, f1[k], f2[k]) for k in f1.keys() & f2.keys())
-    if t1 == exp.DataType.Type.UNION or t2 == exp.DataType.Type.UNION:
-        if t1 != t2:
-            return False
-        c1 = _canonical_typeof(con, dt1.sql(dialect="duckdb"))
-        return c1 is not None and c1 == _canonical_typeof(con, dt2.sql(dialect="duckdb"))
-    return _type_family(dt1.sql(dialect="duckdb")) == _type_family(dt2.sql(dialect="duckdb"))
-
-
-def _bases_compatible(con: _Con, b1: str, b2: str) -> bool:
-    if (dt1 := _parse_dtype(b1)) is not None and (dt2 := _parse_dtype(b2)) is not None:
-        return _dt_compatible(con, dt1, dt2)
-    return _type_family(b1) == _type_family(b2)
-
-
-def widen_type(con: _Con, t1: str, t2: str) -> str:
-    """Widen two DuckDB SQL types across multi-source columns, preserving matching array dimensions."""
-    s1, s2 = t1.strip(), t2.strip()
-    u1, u2 = s1.upper(), s2.upper()
-    if u1 in _NULL_TYPES:
-        return _sanitize_null_type(s2)
-    if u2 in _NULL_TYPES or u1 == u2:
-        return _sanitize_null_type(t1)
-    b1, sfx1 = _split_array_type(s1)
-    b2, sfx2 = _split_array_type(s2)
-    if (sfx := _array_dim_suffix(sfx1, sfx2)) is None:
-        return "VARCHAR"
-    nb1, nb2 = b1.upper() in _NULL_TYPES, b2.upper() in _NULL_TYPES
-    if nb1 or nb2:
-        return f"VARCHAR{sfx}" if nb1 and nb2 else f"{b2 if nb1 else b1}{sfx}"
-    if not _bases_compatible(con, b1, b2):
-        return "VARCHAR"
-    if _type_family(b1) == "union":
-        canon = _canonical_typeof(con, b1)
-        return f"{canon}{sfx}" if canon is not None and canon == _canonical_typeof(con, b2) else "VARCHAR"
-    q1, q2 = f"{b1}{sfx}", f"{b2}{sfx}"
-    with contextlib.suppress(Exception):
-        if row := con.execute(f"SELECT typeof(u) FROM (SELECT NULL::{q1} AS u UNION ALL SELECT NULL::{q2} AS u) LIMIT 1").fetchone():
-            return str(row[0])
-    return "VARCHAR"
-
-
-_widen_type = widen_type
-
-
-def widened_union_cols(con: _Con, keys: Sequence[str], t_desc: Mapping[str, Sequence[tuple[str, str]]], *, skip_col_low: str | frozenset[str] | set[str] | None = None) -> dict[str, tuple[str, str]]:
-    """Compute case-insensitive union of columns with widened DuckDB types across sources."""
-    skip_set = {skip_col_low} if isinstance(skip_col_low, str) else (skip_col_low or frozenset())
-    union_cols: dict[str, tuple[str, str]] = {}
-    for k in keys:
-        for cname, ctype in t_desc[k]:
-            clow = cname.lower()
-            if clow in skip_set:
-                continue
-            if clow not in union_cols:
-                union_cols[clow] = (cname, ctype)
-            else:
-                prev_name, prev_type = union_cols[clow]
-                if prev_type.strip().upper() != ctype.strip().upper():
-                    union_cols[clow] = (prev_name, widen_type(con, prev_type, ctype))
-    return union_cols
-
-
-def union_proj_exprs(union_cols: Mapping[str, tuple[str, str]], cols_types: Sequence[tuple[str, str]], *, col_override: tuple[str, str, str] | None = None) -> list[str]:
-    """Build SQL projection expressions aligning a source's columns and types to union_cols."""
-    tmap = {cname.lower(): (cname, ctype) for cname, ctype in cols_types}
-    if col_override is not None:
-        tmap[col_override[0]] = (col_override[1], col_override[2])
-    exprs: list[str] = []
-    for clow, (cname, ctype) in union_cols.items():
-        safe_ct = _sanitize_null_type(ctype)
-        qc = escape_identifier(cname)
-        if clow in tmap:
-            src_name, src_type = tmap[clow]
-            qsrc = escape_identifier(src_name)
-            if src_type.strip().upper() != safe_ct.strip().upper():
-                exprs.append(f"TRY_CAST({qsrc} AS {safe_ct}) AS {qc}")
-            elif src_name != cname:
-                exprs.append(f"{qsrc} AS {qc}")
-            else:
-                exprs.append(qsrc)
-        else:
-            exprs.append(f"NULL::{safe_ct} AS {qc}")
-    return exprs
-
-
-def drop_temp_views(con: _Con | None, temp_views: Sequence[str]) -> None:
-    """Drop temporary DuckDB views created for multi-source schema alignment."""
-    if con is None or not temp_views:
-        return
-    for vn in temp_views:
-        with contextlib.suppress(Exception):
-            con.execute(f"DROP VIEW IF EXISTS {escape_identifier(vn)}")
-
-
-def _widened_uid_overrides(con: _Con, resolved: Mapping[str, str], t_desc: Mapping[str, Sequence[tuple[str, str]]], cfg: Mapping[str, Any] | None, uid_col: str | None) -> tuple[dict[str, tuple[str, str]], str | None]:
-    if cfg is None or not uid_col:
-        return {}, None
-    uid_low = uid_col.lower()
-    cols_map = {k: {cn.lower(): (cn, ct) for cn, ct in t_desc[k]} for k in resolved}
-    cfg_src_uids = {str(u).strip().lower() for s in (cfg.get("sources") or ()) if isinstance(s, Mapping) and isinstance(u := s.get("unique_id_col"), str) and u.strip()}
-    if uid_low not in cfg_src_uids and all(uid_low in cm for cm in cols_map.values()):
-        return {}, None
-    src_pks = {k: cols_map[k][su_l] for k, act in resolved.items() if (su_l := resolve_unique_id_col(con, act, cfg=cfg, source_name=k).lower()) in cols_map[k]}
-    if not src_pks or not any(pk.lower() != uid_low for pk, _ in src_pks.values()):
-        return {}, None
-    pk_types = [ct for _, ct in src_pks.values()]
-    pk_type = pk_types[0]
-    for ct in pk_types[1:]:
-        if pk_type.strip().upper() != ct.strip().upper():
-            pk_type = widen_type(con, pk_type, ct)
-    return {k: pk for k, pk in src_pks.items() if pk[0].lower() != uid_low}, pk_type
-
-
-def prepare_widened_multisource_views(con: _Con, input_tables: Mapping[str, str] | Sequence[str], temp_views: list[str], *, cfg: Mapping[str, Any] | None = None, uid_col: str | None = None) -> dict[str, str]:
-    """Create widened TEMP VIEWs for multi-source tables when schemas differ, preserving alias keys."""
-    it_map = dict(input_tables) if isinstance(input_tables, Mapping) else {t: t for t in input_tables}
-    if len(it_map) < 2:
-        return it_map
-    resolved = {k: _resolve_tbl(con, v) for k, v in it_map.items()}
-    t_desc: dict[str, list[tuple[str, str]]] = {}
-    for k, act in resolved.items():
-        try:
-            t_desc[k] = [(str(r[0]), str(r[1])) for r in con.execute(f"DESCRIBE {escape_identifier(act)}").fetchall()]
-        except Exception:
-            return it_map
-    overrides, pk_type = _widened_uid_overrides(con, resolved, t_desc, cfg, uid_col)
-    src_col_low = str((cfg or {}).get("source_dataset_column_name") or "source_dataset").lower()
-    skip_src = frozenset({src_col_low, "source_dataset"})
-    has_src_col = any(c.lower() in skip_src for cs in t_desc.values() for c, _ in cs)
-    if not overrides and not has_src_col and len({frozenset((c.lower(), ct.upper()) for c, ct in cs) for cs in t_desc.values()}) <= 1:
-        return it_map
-    union_cols = widened_union_cols(con, list(it_map), t_desc, skip_col_low=skip_src) or widened_union_cols(con, list(it_map), t_desc)
-    if overrides and uid_col and pk_type is not None:
-        uid_low = uid_col.lower()
-        union_cols[uid_low] = (union_cols[uid_low][0] if uid_low in union_cols else uid_col, pk_type)
-    tok = uuid.uuid4().hex[:8]
-    out: dict[str, str] = {}
-    created_by_act: dict[tuple[str, tuple[str, str, str] | None], str] = {}
-    for i, (k, act) in enumerate(resolved.items()):
-        ovr = (uid_col.lower(), *overrides[k]) if (uid_col and k in overrides) else None
-        cache_key = (act, ovr)
-        if cache_key in created_by_act:
-            out[k] = created_by_act[cache_key]
-            continue
-        exprs = union_proj_exprs(union_cols, t_desc[k], col_override=ovr)
-        vn = f"_fuse_wide_v_{i}_{tok}"
-        con.execute(f"CREATE OR REPLACE TEMP VIEW {escape_identifier(vn)} AS SELECT {', '.join(exprs)} FROM {escape_identifier(act)}")
-        temp_views.append(vn)
-        created_by_act[cache_key] = vn
-        out[k] = vn
-    return out
+__all__ = [
+    "_resolve_tbl",
+    "_widen_type",
+    "drop_temp_views",
+    "prepare_widened_multisource_views",
+    "render_labelling_tool_html",
+    "score_pair_waterfall",
+    "score_pair_waterfall_from_settings",
+    "score_pairs_wide",
+    "union_proj_exprs",
+    "widen_type",
+    "widened_union_cols",
+]
 
 
 def _register_wide_tf_lookups(con: _Con, lnk: Linker, tf_sources: Sequence[str] | None, temp_tf_tables: list[str]) -> list[Any]:
@@ -480,7 +219,7 @@ def _cols_from_fixed_array_sql(sql_cond: str) -> set[str]:
 
 def _fixed_array_cmp_cols(linker: Linker) -> set[str]:
     cols: set[str] = set()
-    for cmp in getattr(getattr(linker, "_settings_obj", None), "comparisons", None) or ():
+    for cmp in getattr(_c.get_settings_obj(linker), "comparisons", None) or ():
         for lv in (cmp.get("comparison_levels") if isinstance(cmp, dict) else getattr(cmp, "comparison_levels", None)) or ():
             sql_cond = lv.get("sql_condition") if isinstance(lv, dict) else getattr(lv, "sql_condition", None)
             if isinstance(sql_cond, str):
@@ -508,15 +247,6 @@ def _infer_fixed_double_arrays(pa_l: pa.Table, pa_r: pa.Table, recs_l: list[_Rec
             if len(lens) == 1 and (n := next(iter(lens))) > 0:
                 inferred[col] = f"DOUBLE[{n}]"
     return inferred
-
-
-def _linker_uid_col(linker: Linker) -> str:
-    so = getattr(linker, "_settings_obj", None)
-    cis = getattr(so, "column_info_settings", None)
-    for cand in (getattr(cis, "unique_id_column_name", None), getattr(so, "_unique_id_column_name", None)):
-        if isinstance(cand, str) and cand:
-            return cand
-    return "unique_id"
 
 
 def _typed_rel(
@@ -558,7 +288,7 @@ def _score_typed_batch(linker: Linker, recs_l: list[_Rec], recs_r: list[_Rec], *
     types_r = {c: str(t) for c, t in zip(rel_r.columns, rel_r.types, strict=True) if c not in null_r}
     st = _linker_schema_types(linker, con)
     fa = _infer_fixed_double_arrays(pa_l, pa_r, recs_l, recs_r, st, _fixed_array_cmp_cols(linker))
-    uid_col = _linker_uid_col(linker)
+    uid_col = _c.linker_uid_and_src_cols(linker)[0]
     api: Any = linker._db_api
     sdf_l: _c.SplinkDataFrame | None = None
     sdf_r: _c.SplinkDataFrame | None = None
@@ -570,28 +300,33 @@ def _score_typed_batch(linker: Linker, recs_l: list[_Rec], recs_r: list[_Rec], *
         _c.drop_sdfs(sdf_l, sdf_r, force=True, evict_linker=linker)
 
 
-def score_pair_waterfall(linker: Linker, record_l: _Rec, record_r: _Rec) -> _Rec:
-    from .training import normalize_splink_chart_spec
+def _format_waterfall_spec(th: _Rec, num_recs: int) -> _Rec:
+    if "height" in th:
+        th["height"] = 210
+    for ly in th.get("layer", ()) if isinstance(th.get("layer"), list) else ():
+        if isinstance(ly, dict) and "height" in ly:
+            ly["height"] = 210
+    ps = th.get("params")
+    for p in ps if (num_recs <= 1 and isinstance(ps, list)) else ():
+        if isinstance(p, dict) and p.get("name") == "record_number":
+            p.pop("bind", None)
+    return th
 
-    g1 = _c.override_retain_columns(linker, retain_matching=True, retain_intermediate=True)
+
+def score_pair_waterfall(linker: Linker, record_l: _Rec, record_r: _Rec) -> _Rec:
+    eff_lnk = _c.clone_linker_with_settings(linker, retain_matching_columns=True, retain_intermediate_calculation_columns=True)
     pad = dict.fromkeys(record_l.keys() | record_r.keys())
     rec_l, rec_r = {**pad, **record_l}, {**pad, **record_r}
     res = None
     try:
-        with g1, _c.prior_only_prediction_guard(linker):
-            res = _score_typed_batch(linker, [rec_l], [rec_r], single=True)
+        if _c.linker_has_comparisons(eff_lnk):
+            res = _score_typed_batch(eff_lnk, [rec_l], [rec_r], single=True)
             recs = res.as_record_list()
-            th = normalize_splink_chart_spec(linker.visualisations.waterfall_chart(recs))
-            if "height" in th:
-                th["height"] = 210
-            for ly in th.get("layer", ()) if isinstance(th.get("layer"), list) else ():
-                if isinstance(ly, dict) and "height" in ly:
-                    ly["height"] = 210
-            ps = th.get("params")
-            for p in ps if (len(recs) <= 1 and isinstance(ps, list)) else ():
-                if isinstance(p, dict) and p.get("name") == "record_number":
-                    p.pop("bind", None)
-            return th
+        else:
+            mw, mp = _c.linker_prior_mw_mp(eff_lnk)
+            uc, _ = _c.linker_uid_and_src_cols(eff_lnk, default_src=None)
+            recs = [{"match_weight": mw, "match_probability": mp, f"{uc}_l": rec_l.get(uc, 0), f"{uc}_r": rec_r.get(uc, 1), **{f"{k}_l": v for k, v in rec_l.items()}, **{f"{k}_r": v for k, v in rec_r.items()}}]
+        return _format_waterfall_spec(normalize_splink_chart_spec(eff_lnk.visualisations.waterfall_chart(recs)), len(recs))
     finally:
         _c.drop_sdfs(res)
 
@@ -603,29 +338,28 @@ def _pick_rec(rec: _Rec, col: str) -> Any:
     return next((v for k, v in rec.items() if k.lower() == clow and v is not None), None)
 
 
-def _is_id_like_name(name: str) -> bool:
-    nl = name.lower()
-    return nl in {"unique_id", "id", "uid", "rec_id", "record_id", "pk"} or nl.endswith(("_id", "_uid", "_key", "_pk"))
+def _collect_cfg_uid_hints(project_cfg: Mapping[str, Any], cfg_by_src: dict[str, str], extras: list[str]) -> None:
+    for s in project_cfg.get("sources") or ():
+        if isinstance(s, Mapping) and isinstance(su := s.get("unique_id_col"), str) and (pk := su.strip()):
+            extras.append(pk)
+            for k in ("name", "alias"):
+                if isinstance(v := s.get(k), str) and v.strip():
+                    cfg_by_src[canonical_source_name(v.strip().lower())] = pk
+    if isinstance(top := project_cfg.get("unique_id_column_name"), str) and top.strip():
+        extras.append(top.strip())
 
 
-def _wide_uid_hints(con: _Con, project_cfg: Mapping[str, Any] | None, input_tables: Any) -> tuple[dict[str, str], dict[str, str], list[str]]:  # noqa: C901  # ponytail: split when next touched
+def _wide_uid_hints(con: _Con, project_cfg: Mapping[str, Any] | None, input_tables: Any) -> tuple[dict[str, str], dict[str, str], list[str]]:
     cfg_by_src: dict[str, str] = {}
     tbl_by_src: dict[str, str] = {}
     extras: list[str] = []
     if isinstance(project_cfg, Mapping):
-        for s in project_cfg.get("sources") or ():
-            if isinstance(s, Mapping) and isinstance(su := s.get("unique_id_col"), str) and (pk := su.strip()):
-                extras.append(pk)
-                for k in ("name", "alias"):
-                    if isinstance(v := s.get(k), str) and v.strip():
-                        cfg_by_src[canonical_source_name(v.strip().lower())] = pk
-        if isinstance(top := project_cfg.get("unique_id_column_name"), str) and top.strip():
-            extras.append(top.strip())
+        _collect_cfg_uid_hints(project_cfg, cfg_by_src, extras)
     if isinstance(input_tables, Mapping):
         for alias, tbl in input_tables.items():
             if isinstance(tbl, str):
                 pk = resolve_unique_id_col(con, tbl, project_cfg, source_name=str(alias))
-                if _is_id_like_name(pk):
+                if _c.is_id_like_col(pk):
                     tbl_by_src.setdefault(canonical_source_name(str(alias).strip().lower()), pk)
                     extras.append(pk)
     return cfg_by_src, tbl_by_src, list(dict.fromkeys(extras))
@@ -672,7 +406,50 @@ def score_pair_waterfall_from_settings(con: _Con, settings: _Rec, temp_dir: Path
         return score_pair_waterfall(lnk, {**pad, **_canon_rec(record_l, cmap)}, {**pad, **_canon_rec(record_r, cmap)})
 
 
-def score_pairs_wide(con: _Con, settings: _Rec, temp_dir: Path | str | None, pairs: Sequence[tuple[_Rec, _Rec]], **kw: Any) -> list[_Rec]:  # noqa: C901  # ponytail: split when next touched
+def _score_wide_microbatches(lnk: Linker, canon_pairs: Sequence[tuple[_Rec, _Rec]], pad: _Rec, uc: str) -> dict[tuple[str, str], _Rec]:
+    scored: dict[tuple[str, str], _Rec] = {}
+    if not _c.linker_has_comparisons(lnk):
+        mw, mp = _c.linker_prior_mw_mp(lnk)
+        for j, (clr, crr) in enumerate(canon_pairs):
+            scored[(f"__fuse_l_{j}", f"__fuse_r_{j}")] = {"match_weight": mw, "match_probability": mp, **{f"{k}_l": v for k, v in clr.items()}, **{f"{k}_r": v for k, v in crr.items()}}
+        return scored
+    for i in range(0, len(canon_pairs), 20):
+        chk = canon_pairs[i : i + 20]
+        l_in = [{**pad, **clr, uc: f"__fuse_l_{j}"} for j, (clr, _) in enumerate(chk, start=i)]
+        r_in = [{**pad, **crr, uc: f"__fuse_r_{j}"} for j, (_, crr) in enumerate(chk, start=i)]
+        df = None
+        try:
+            df = _score_typed_batch(lnk, l_in, r_in)
+            for rec in df.as_record_list():
+                scored[(str(rec.get(f"{uc}_l", "")), str(rec.get(f"{uc}_r", "")))] = dict(rec)
+        except Exception as e:
+            logger.debug("Micro-batch score_pairs failed at %d: %s", i, e)
+        finally:
+            _c.drop_sdfs(df)
+    return scored
+
+
+def _merge_scored_wide_pair(row: _Rec, lr: _Rec, rr: _Rec, sc: str, uc: str, uid_l: Any, uid_r: Any) -> _Rec:
+    for sfx, rec in (("_l", lr), ("_r", rr)):
+        for k, v in rec.items():
+            row.setdefault(f"{k}{sfx}", v)
+        for sk_base in dict.fromkeys(("source_dataset", sc)):
+            sk = f"{sk_base}{sfx}"
+            if (sv := _pick_rec(rec, sk_base)) is not None:
+                row[sk] = sv
+            elif row.get(sk) == "new_record":
+                row[sk] = None
+    row[f"{uc}_l"], row[f"{uc}_r"] = uid_l, uid_r
+    return row
+
+
+def _prior_mw_mp_from_settings(settings: _Rec) -> tuple[float, float]:
+    f = _finite_score(settings.get("probability_two_random_records_match"))
+    p = max(1e-9, min(1.0 - 1e-9, f)) if f is not None else 0.0001
+    return math.log2(p / (1.0 - p)), p
+
+
+def score_pairs_wide(con: _Con, settings: _Rec, temp_dir: Path | str | None, pairs: Sequence[tuple[_Rec, _Rec]], **kw: Any) -> list[_Rec]:
     if not pairs:
         return []
     uc = str(settings.get("unique_id_column_name") or "unique_id")
@@ -683,46 +460,35 @@ def score_pairs_wide(con: _Con, settings: _Rec, temp_dir: Path | str | None, pai
     project_cfg = kw.get("cfg") if isinstance(kw.get("cfg"), Mapping) else None
     input_tables = kw.get("input_tables")
     cfg_by_src, tbl_by_src, extras = _wide_uid_hints(con, project_cfg, input_tables)
+    if not (settings.get("comparisons") or []):
+        mw, mp = _prior_mw_mp_from_settings(settings)
+        return [
+            _merge_scored_wide_pair(
+                {"match_weight": mw, "match_probability": mp, **{f"{k}_l": v for k, v in clr.items()}, **{f"{k}_r": v for k, v in crr.items()}},
+                lr,
+                rr,
+                sc,
+                uc,
+                _resolve_wide_uid(lr, idx, uc, sc, cfg_by_src, tbl_by_src, extras),
+                _resolve_wide_uid(rr, idx, uc, sc, cfg_by_src, tbl_by_src, extras),
+            )
+            for idx, ((lr, rr), (clr, crr)) in enumerate(zip(pairs, canon_pairs, strict=True))
+        ]
     with _wide_linker(con, settings, temp_dir, keys, input_tables, project_cfg=project_cfg) as lnk:
-        scored: dict[tuple[str, str], _Rec] = {}
-        for i in range(0, len(canon_pairs), 20):
-            chk = canon_pairs[i : i + 20]
-            l_in = [{**pad, **clr, uc: f"__fuse_l_{j}"} for j, (clr, _) in enumerate(chk, start=i)]
-            r_in = [{**pad, **crr, uc: f"__fuse_r_{j}"} for j, (_, crr) in enumerate(chk, start=i)]
-            df = None
-            try:
-                with _c.prior_only_prediction_guard(lnk):
-                    df = _score_typed_batch(lnk, l_in, r_in)
-                for rec in df.as_record_list():
-                    scored[(str(rec.get(f"{uc}_l", "")), str(rec.get(f"{uc}_r", "")))] = dict(rec)
-            except Exception as e:
-                logger.debug("Micro-batch score_pairs failed at %d: %s", i, e)
-            finally:
-                _c.drop_sdfs(df)
+        scored = _score_wide_microbatches(lnk, canon_pairs, pad, uc)
         out: list[_Rec] = []
         for idx, ((lr, rr), (clr, crr)) in enumerate(zip(pairs, canon_pairs, strict=True)):
             uid_l = _resolve_wide_uid(lr, idx, uc, sc, cfg_by_src, tbl_by_src, extras)
             uid_r = _resolve_wide_uid(rr, idx, uc, sc, cfg_by_src, tbl_by_src, extras)
-            fb_k = (str(uid_l), str(uid_r))
-            hit = scored.get((f"__fuse_l_{idx}", f"__fuse_r_{idx}")) or scored.get(fb_k)
+            hit = scored.get((f"__fuse_l_{idx}", f"__fuse_r_{idx}")) or scored.get((str(uid_l), str(uid_r)))
             row, sr = (dict(hit) if hit is not None else {}), None
             if hit is None:
-                with contextlib.suppress(Exception), _c.prior_only_prediction_guard(lnk):
+                with contextlib.suppress(Exception):
                     sr = _score_typed_batch(lnk, [{**pad, **clr}], [{**pad, **crr}], single=True)
                     if rl := sr.as_record_list():
                         row = dict(rl[0])
                 _c.drop_sdfs(sr)
-            for sfx, rec in (("_l", lr), ("_r", rr)):
-                for k, v in rec.items():
-                    row.setdefault(f"{k}{sfx}", v)
-                for sk_base in dict.fromkeys(("source_dataset", sc)):
-                    sk = f"{sk_base}{sfx}"
-                    if (sv := _pick_rec(rec, sk_base)) is not None:
-                        row[sk] = sv
-                    elif row.get(sk) == "new_record":
-                        row[sk] = None
-            row[f"{uc}_l"], row[f"{uc}_r"] = uid_l, uid_r
-            out.append(row)
+            out.append(_merge_scored_wide_pair(row, lr, rr, sc, uc, uid_l, uid_r))
         return out
 
 
@@ -733,13 +499,20 @@ def _finite_score(val: Any) -> float | None:
     return f if math.isfinite(f) else None
 
 
+def _first_nonempty(r: _Rec, *keys: str, default: str) -> str:
+    for k in keys:
+        if (v := r.get(k)) is not None and v != "":
+            return str(v)
+    return default
+
+
 def _slt_row(row: _Rec, uc: str, sc: str, pcols: set[str], hidden_low: frozenset[str] = frozenset()) -> _Rec:
     r = {k: v for k, v in row.items() if not k.startswith(("__row", "gamma_", "bf_")) and not (k.endswith(("_l", "_r")) and k[:-2].lower() in hidden_low)}
-    r[f"{uc}_l"] = str(r.get(f"{uc}_l") or r.get("unique_id_l") or r.get("uid_l") or "0")
-    r[f"{uc}_r"] = str(r.get(f"{uc}_r") or r.get("unique_id_r") or r.get("uid_r") or "0")
+    r[f"{uc}_l"] = _first_nonempty(r, f"{uc}_l", "unique_id_l", "uid_l", default="0")
+    r[f"{uc}_r"] = _first_nonempty(r, f"{uc}_r", "unique_id_r", "uid_r", default="0")
     if f"{sc}_l" in r or f"{sc}_r" in r or "source_dataset_l" in r:
-        r[f"{sc}_l"] = str(r.get(f"{sc}_l") or r.get("source_dataset_l") or "default")
-        r[f"{sc}_r"] = str(r.get(f"{sc}_r") or r.get("source_dataset_r") or "default")
+        r[f"{sc}_l"] = _first_nonempty(r, f"{sc}_l", "source_dataset_l", default="default")
+        r[f"{sc}_r"] = _first_nonempty(r, f"{sc}_r", "source_dataset_r", default="default")
     mw_val = _finite_score(r.get("match_weight"))
     mw = mw_val if mw_val is not None else 0.0
     r["match_weight"] = mw
@@ -822,34 +595,45 @@ def _normalize_slt_inputs(comparisons_recs: list[_Rec], settings: _Rec, hidden_c
     return self_rows + oriented, sn
 
 
-def _extract_model_columns(nset: _Rec) -> list[str]:  # noqa: C901  # ponytail: split when next touched
+def _comp_as_dict_or_none(comp: Any) -> dict[str, Any] | None:
+    if isinstance(comp, dict):
+        return comp
+    if callable(gc := getattr(comp, "get_comparison", None)):
+        with contextlib.suppress(Exception):
+            res = gc("duckdb").as_dict()
+            return res if isinstance(res, dict) else None
+    return None
+
+
+def _extract_level_columns(lv: Any, mc: list[str]) -> None:
+    if not isinstance(lv, dict):
+        return
+    if isinstance(tfc := lv.get("tf_adjustment_column"), str) and tfc and tfc not in mc:
+        mc.append(tfc)
+    for m in re.findall(r'"?([A-Za-z0-9_]+)_(?:l|r)"?', str(lv.get("sql_condition") or "")):
+        if m not in mc and not m.startswith(_SKIP_PFX[:3]):
+            mc.append(m)
+
+
+def _extract_model_columns(nset: _Rec) -> list[str]:
     mc: list[str] = []
-    for comp in nset.get("comparisons") or ():
-        if not isinstance(comp, dict) and callable(gc := getattr(comp, "get_comparison", None)):
-            with contextlib.suppress(Exception):
-                comp = gc("duckdb").as_dict()
-        if not isinstance(comp, dict):
+    for raw_comp in nset.get("comparisons") or ():
+        if (comp := _comp_as_dict_or_none(raw_comp)) is None:
             continue
         cn = comp.get("output_column_name") or comp.get("column_name")
         if isinstance(cn, str) and cn and cn not in mc:
             mc.append(cn)
         for lv in comp.get("comparison_levels") or ():
-            if not isinstance(lv, dict):
-                continue
-            if isinstance(tfc := lv.get("tf_adjustment_column"), str) and tfc and tfc not in mc:
-                mc.append(tfc)
-            cond_s = str(lv.get("sql_condition") or "")
-            for m in re.findall(r'"?([A-Za-z0-9_]+)_(?:l|r)"?', cond_s):
-                if m not in mc and not m.startswith(_SKIP_PFX[:3]):
-                    mc.append(m)
+            _extract_level_columns(lv, mc)
     return mc
 
 
-def _slt_bridge_js(n_json: str, ac_j: str, vc_j: str, uc_j: str, sc_j: str, *, initial_scores_visible: bool = False, holdout_locked: bool = False) -> str:
+def _slt_bridge_js(n_json: str, ac_j: str, vc_j: str, uc_j: str, sc_j: str, po_j: str, *, initial_scores_visible: bool = False, holdout_locked: bool = False) -> str:
     hl_j = "true" if holdout_locked else "false"
     iv_j = "true" if initial_scores_visible and not holdout_locked else "false"
     return (
         f"const FUSE_HOLDOUT_LOCKED = {hl_j}; "
+        f"const FUSE_PARENT_ORIGIN = {po_j}; "
         f"window.FUSE_NONCE = {n_json}; window.FUSE_SCORES_VISIBLE = FUSE_HOLDOUT_LOCKED ? false : Boolean({iv_j}); "
         f"window.FUSE_ALL_COLUMNS = {ac_j}; window.FUSE_VISIBLE_COLUMNS = {vc_j}; "
         f"const FUSE_UID_COL = {uc_j}, FUSE_SRC_COL = {sc_j}; "
@@ -879,7 +663,7 @@ def _slt_bridge_js(n_json: str, ac_j: str, vc_j: str, uc_j: str, sc_j: str, *, i
         '(Array.isArray(window.FUSE_ALL_COLUMNS) ? window.FUSE_ALL_COLUMNS : []).forEach(col => { const show = visSet.has(col), safeCol = (typeof CSS !== "undefined" && typeof CSS.escape === "function") ? CSS.escape(col) : String(col).replace(/[^a-zA-Z0-9_-]/g, "\\\\$&"); '
         'document.querySelectorAll("#main-interface-table .col_" + safeCol).forEach(el => el.classList.toggle("fuse-col-hidden", !show)); '
         'ths.forEach(th => { if (th.textContent && th.textContent.trim() === col) th.classList.toggle("fuse-col-hidden", !show); }); }); } '
-        'function notifyAvailableColumns() { if (window.parent && window.parent !== window) window.parent.postMessage({ type: "FUSE.columns", nonce: window.FUSE_NONCE, scores_visible: Boolean(window.FUSE_SCORES_VISIBLE), all_columns: window.FUSE_ALL_COLUMNS, visible_columns: window.FUSE_VISIBLE_COLUMNS }, "*"); } '
+        'function notifyAvailableColumns() { if (window.parent && window.parent !== window) window.parent.postMessage({ type: "FUSE.columns", nonce: window.FUSE_NONCE, scores_visible: Boolean(window.FUSE_SCORES_VISIBLE), all_columns: window.FUSE_ALL_COLUMNS, visible_columns: window.FUSE_VISIBLE_COLUMNS }, FUSE_PARENT_ORIGIN); } '
         'function isSelfRow(row) { return !row || (rowUid(row, "l") === rowUid(row, "r") && rowSrc(row, "l") === rowSrc(row, "r")); } '
         'function rowPairKey(row) { return `${rowSrc(row, "l")}:${rowUid(row, "l")}:${rowSrc(row, "r")}:${rowUid(row, "r")}`; } '
         'function trUid(d) { if (!d) return ""; const v = d[FUSE_UID_COL] ?? d.unique_id ?? d.uid; return v !== undefined && v !== null ? String(v) : ""; } '
@@ -890,11 +674,11 @@ def _slt_bridge_js(n_json: str, ac_j: str, vc_j: str, uc_j: str, sc_j: str, *, i
         "function postFuseLabels(rows) { const allRows = Array.isArray(rows) ? rows : []; "
         "if (!hasSeededInitialOutput && rows === window.__fuse_output_data) { hasSeededInitialOutput = true; allRows.forEach(r => { if (r && !isSelfRow(r) && r.clerical_match_score !== undefined) emittedLabelScores.set(rowPairKey(r), r.clerical_match_score); }); setTimeout(() => { enhanceSltTable(); applyColumnVisibility(window.FUSE_VISIBLE_COLUMNS); notifyAvailableColumns(); }, 0); return; } "
         'if (window.parent && window.parent !== window) { const changed = allRows.filter(r => { if (!r || isSelfRow(r) || r.clerical_match_score === undefined) return false; const k = rowPairKey(r); if (emittedLabelScores.get(k) === r.clerical_match_score) return false; emittedLabelScores.set(k, r.clerical_match_score); return true; }).map(r => Object.assign({}, r, { unique_id_l: rowUid(r, "l"), unique_id_r: rowUid(r, "r"), source_dataset_l: rowSrc(r, "l"), source_dataset_r: rowSrc(r, "r") })); if (!changed.length) return; '
-        'const sv = Boolean(window.FUSE_SCORES_VISIBLE); window.parent.postMessage({ type: "FUSE.labels", nonce: window.FUSE_NONCE, scores_visible: sv, rows: changed }, "*"); } } '
+        'const sv = Boolean(window.FUSE_SCORES_VISIBLE); window.parent.postMessage({ type: "FUSE.labels", nonce: window.FUSE_NONCE, scores_visible: sv, rows: changed }, FUSE_PARENT_ORIGIN); } } '
         "window.postFuseLabels = postFuseLabels; "
         'window.dispatchFuseLabel = function(uid_l, uid_r, score, src_l, src_r) { hasSeededInitialOutput = true; const rows = Array.isArray(window.__fuse_output_data) ? window.__fuse_output_data.slice() : [], uL = String(uid_l ?? ""), uR = String(uid_r ?? ""), hasSrc = hasSrcArgs(src_l, src_r), sL = src_l ? String(src_l) : "default", sR = src_r ? String(src_r) : "default", idx = rows.findIndex(r => pairMatch(r, uL, uR, sL, sR, hasSrc)); let rowObj; '
         'if (idx >= 0) { emittedLabelScores.delete(rowPairKey(rows[idx])); rowObj = Object.assign({}, rows[idx], { clerical_match_score: score }); rows[idx] = rowObj; } else { rowObj = { unique_id_l: uid_l, unique_id_r: uid_r, source_dataset_l: sL, source_dataset_r: sR, clerical_match_score: score }; rowObj[FUSE_UID_COL + "_l"] = uid_l; rowObj[FUSE_UID_COL + "_r"] = uid_r; rowObj[FUSE_SRC_COL + "_l"] = sL; rowObj[FUSE_SRC_COL + "_r"] = sR; emittedLabelScores.delete(rowPairKey(rowObj)); rows.push(rowObj); } window.__fuse_output_data = rows; postFuseLabels([rowObj]); '
-        'if (window.parent && window.parent !== window) window.parent.postMessage({ type: "label_decision", nonce: window.FUSE_NONCE, uid_l, uid_r, src_l: sL, src_r: sR, clerical_match_score: score, scores_visible: Boolean(window.FUSE_SCORES_VISIBLE) }, "*"); }; '
+        'if (window.parent && window.parent !== window) window.parent.postMessage({ type: "label_decision", nonce: window.FUSE_NONCE, uid_l, uid_r, src_l: sL, src_r: sR, clerical_match_score: score, scores_visible: Boolean(window.FUSE_SCORES_VISIBLE) }, FUSE_PARENT_ORIGIN); }; '
         'window.addEventListener("DOMContentLoaded", () => { const tableEl = document.querySelector("#observablehq-table-interface"); if (tableEl) { tableEl.addEventListener("change", e => { if (e.isTrusted) { hasSeededInitialOutput = true; postFuseLabels(window.__fuse_output_data); } }); let rafId = 0; new MutationObserver(() => { if (isEnhancingDom || rafId) return; rafId = requestAnimationFrame(() => { rafId = 0; if (!isEnhancingDom) { enhanceSltTable(); applyColumnVisibility(window.FUSE_VISIBLE_COLUMNS); } }); }).observe(tableEl, { childList: true, subtree: true }); } enhanceSltTable(); applyColumnVisibility(window.FUSE_VISIBLE_COLUMNS); notifyAvailableColumns(); }); '
         'window.addEventListener("message", event => { if (event.source !== window.parent) return; const data = event.data; if (!data || data.nonce !== window.FUSE_NONCE) return; '
         'if (data.type === "FUSE.set_theme") { const l = data.theme === "light"; document.documentElement.classList.toggle("fuse-light", l); document.body.classList.toggle("fuse-light", l); return; } '
@@ -912,7 +696,7 @@ def _slt_bridge_js(n_json: str, ac_j: str, vc_j: str, uc_j: str, sc_j: str, *, i
         'const t = e.target, tag = t && typeof t.tagName === "string" ? t.tagName.toUpperCase() : ""; '
         'if ((tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(t && t.isContentEditable)) && low !== "escape") return; '
         'if (typeof e.preventDefault === "function") e.preventDefault(); '
-        'window.parent.postMessage({ type: "FUSE.hotkey", nonce: window.FUSE_NONCE, key: isModZ ? "mod+z" : rawKey }, "*"); });'
+        'window.parent.postMessage({ type: "FUSE.hotkey", nonce: window.FUSE_NONCE, key: isModZ ? "mod+z" : rawKey }, FUSE_PARENT_ORIGIN); });'
     )
 
 
@@ -927,7 +711,32 @@ def _stamp_script_nonces(raw_html: str, n_attr: str) -> str:
     return re.sub(r"<script(?![^>]*\bnonce=)(?=\s|>)", f'<script nonce="{n_attr}"', raw_html, flags=re.I)
 
 
-def render_labelling_tool_html(comparisons_recs: list[_Rec], settings: _Rec, nonce: str, show_predictions: bool = False, *, hidden_columns: Iterable[str] = (), holdout_locked: bool = False) -> str:
+@functools.lru_cache(maxsize=8)
+def _cached_slt_template_parts(lt_dir_str: str, mount_preds: bool) -> tuple[str, ...]:
+    lt_dir = Path(lt_dir_str)
+    jfh: Any = _c.json_for_html
+    assets = {fn: p.read_text("utf-8") if (p := lt_dir / fn).is_file() else _c.read_splink_labelling_resource(fn) for fn in ("slt.js", "d3.js", "stdlib.js")}
+    tpl_path = lt_dir / "template.html"
+    tpl = tpl_path.read_text(encoding="utf-8") if tpl_path.is_file() else _c.read_splink_labelling_resource("template.html")
+    tpl = tpl.replace('"@@{fuse_nonce}"', "@@{fuse_nonce_json}")
+    tpl = _stamp_script_nonces(tpl, "@@{fuse_nonce}")
+    tpl = tpl.replace("<title>Splink Clerical Labelling Tool (FUSE Offline Bundle)</title>", "<title>FUSE Labelling Tool</title>")
+    tpl = tpl.replace("<body>", "@@{fuse_body_header}", 1).replace("</body>", "@@{fuse_body_tail}", 1)
+    static_td: dict[str, str] = {
+        "slt": assets["slt.js"],
+        "d3": assets["d3.js"],
+        "stdlib": assets["stdlib.js"],
+        **_c.labelling_template_fragments(view_in_jupyter=False, show_splink_predictions_in_interface=mount_preds),
+        "show_predictions": str(jfh(mount_preds)),
+    }
+    rendered = re.sub(r"@@\{(\w+)\}", lambda m: static_td.get(m.group(1), m.group(0)), tpl)
+    cleaned = re.sub(_GF2, "", re.sub(_GF1, "", rendered, flags=re.I), flags=re.I)
+    return tuple(_SLT_SLOT_SPLIT_RE.split(cleaned))
+
+
+def render_labelling_tool_html(
+    comparisons_recs: list[_Rec], settings: _Rec, nonce: str, show_predictions: bool = False, *, hidden_columns: Iterable[str] = (), holdout_locked: bool = False, parent_origin: str = "http://tauri.localhost"
+) -> str:
     jfh: Any = _c.json_for_html
     mc = _extract_model_columns(settings)
     recs, nset = _normalize_slt_inputs(comparisons_recs, settings, hidden_columns, model_cols=mc)
@@ -940,27 +749,21 @@ def render_labelling_tool_html(comparisons_recs: list[_Rec], settings: _Rec, non
     ac = [c for k in r0 if k.endswith("_l") and not k.startswith(_SKIP_PFX) and (c := k[:-2]) not in sys_c]
     vc = ([c for c in ac if c.lower() in mc_low] or list(ac)) if mc_low else list(ac)
     n_attr, n_json = html.escape(str(nonce), quote=True), str(jfh(str(nonce)))
+    s_orig = (parent_origin or "").strip()
+    eff_origin = s_orig if s_orig and s_orig != "*" else "http://tauri.localhost"
     lt_dir = resolve_resources_dir() / "labelling_tool"
-    assets = {fn: p.read_text("utf-8") if (p := lt_dir / fn).is_file() else _c.read_splink_labelling_resource(fn) for fn in ("slt.js", "d3.js", "stdlib.js")}
     mount_preds = not holdout_locked
     initial_vis = bool(show_predictions) and not holdout_locked
-    td: _Rec = {
-        "slt": assets["slt.js"],
-        "d3": assets["d3.js"],
-        "stdlib": assets["stdlib.js"],
-        **_c.labelling_template_fragments(view_in_jupyter=False, show_splink_predictions_in_interface=mount_preds),
-        "pairwise_comparison_data": jfh(recs, cls=_c.EverythingEncoder),
-        "splink_settings_data": jfh(nset, cls=_c.EverythingEncoder),
-        "show_predictions": jfh(mount_preds),
+    parts = _cached_slt_template_parts(str(lt_dir), mount_preds)
+    hdr = _slt_body_header(n_attr, initial_vis=initial_vis, holdout_locked=holdout_locked)
+    bridge = _slt_bridge_js(n_json, str(jfh(ac)), str(jfh(vc)), str(jfh(uc)), str(jfh(sc)), str(jfh(eff_origin)), initial_scores_visible=initial_vis, holdout_locked=holdout_locked)
+    tail = f'{_FUSE_SLT_CSS}<script nonce="{n_attr}">\n{bridge}\n</script></body>'
+    slots = {
+        "pairwise_comparison_data": str(jfh(recs, cls=_c.EverythingEncoder)),
+        "splink_settings_data": str(jfh(nset, cls=_c.EverythingEncoder)),
         "fuse_nonce": n_attr,
         "fuse_nonce_json": n_json,
+        "fuse_body_header": hdr,
+        "fuse_body_tail": tail,
     }
-    tpl = (lt_dir / "template.html").read_text(encoding="utf-8") if (lt_dir / "template.html").is_file() else _c.read_splink_labelling_resource("template.html")
-    rendered = _stamp_script_nonces(tpl, n_attr).replace('"@@{fuse_nonce}"', "@@{fuse_nonce_json}")
-    rendered = re.sub(r"@@\{(\w+)\}", lambda m: str(td.get(m.group(1), m.group(0))), rendered)
-    rendered = rendered.replace("<title>Splink Clerical Labelling Tool (FUSE Offline Bundle)</title>", "<title>FUSE Labelling Tool</title>")
-    hdr = _slt_body_header(n_attr, initial_vis=initial_vis, holdout_locked=holdout_locked)
-    bridge = _slt_bridge_js(n_json, str(jfh(ac)), str(jfh(vc)), str(jfh(uc)), str(jfh(sc)), initial_scores_visible=initial_vis, holdout_locked=holdout_locked)
-    tail = f'{_FUSE_SLT_CSS}<script nonce="{n_attr}">\n{bridge}\n</script></body>'
-    rendered = rendered.replace("<body>", hdr, 1).replace("</body>", tail, 1)
-    return re.sub(_GF2, "", re.sub(_GF1, "", rendered, flags=re.I), flags=re.I)
+    return "".join(slots[p] if idx % 2 else p for idx, p in enumerate(parts))

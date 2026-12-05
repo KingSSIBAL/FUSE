@@ -10,8 +10,27 @@ import { useJobProgressStore } from '../state/useJobProgressStore';
 import { useUIStore } from '../state/useUIStore';
 import { queryKeys } from '../api/queryKeys';
 
-type ModelRow = { version?: number | string; applied?: boolean; threshold_weight?: number | null };
+type ModelRow = {
+  version?: number | string;
+  kind?: string | null;
+  parent_version?: string | null;
+  applied?: boolean;
+  threshold_weight?: number | null;
+};
 let modelSyncSeq = 0;
+
+function parseModelVersion(raw: number | string | undefined, fallback: number): number {
+  return typeof raw === 'number'
+    ? raw
+    : typeof raw === 'string'
+      ? parseInt(raw.replace(/^v/i, ''), 10) || fallback
+      : fallback;
+}
+
+function isReviewRetrainKind(kind: string | null | undefined): boolean {
+  const k = (kind ?? '').trim().toLowerCase();
+  return k === 'labels' || k.includes('retrain');
+}
 
 export async function syncActiveModelMetadata(
   client: Pick<ApiClient, 'get'>,
@@ -26,15 +45,21 @@ export async function syncActiveModelMetadata(
     const activeModel = list.find((item) => item.applied) ?? list[0];
     if (!activeModel) return;
     const idx = list.indexOf(activeModel);
-    const ver = typeof activeModel.version === 'number'
-      ? activeModel.version
-      : typeof activeModel.version === 'string'
-        ? parseInt(activeModel.version.replace(/^v/i, ''), 10) || (idx + 1)
-        : (idx + 1);
+    const ver = parseModelVersion(activeModel.version, idx + 1);
+    const outStage = useUIStore.getState().stageStatuses.outputs;
+    const wasRolledBack = outStage.origin === 'train' || /rolled back/i.test(outStage.reason ?? '');
+    const hasNewerUnapplied =
+      !wasRolledBack &&
+      list.some(
+        (item, i) =>
+          item.applied === false &&
+          isReviewRetrainKind(item.kind) &&
+          parseModelVersion(item.version, i + 1) > ver,
+      );
     useUIStore.getState().updateProjectMetadata({
       activeModelVersion: ver,
       hasModel: true,
-      isModelApplied: activeModel.applied ?? true,
+      isModelApplied: hasNewerUnapplied ? false : (activeModel.applied ?? true),
       ...(typeof activeModel.threshold_weight === 'number' && Number.isFinite(activeModel.threshold_weight)
         ? { decisionThreshold: activeModel.threshold_weight }
         : {}),
@@ -51,13 +76,14 @@ function invalidateByKind(qc: ReturnType<typeof useQueryClient>, rawKind: string
   else if (k.includes('norm')) { inv(queryKeys.normalize.all); inv(queryKeys.charts.all); setMeta({ isNormalized: true }); }
   else if (k.includes('ingest') || k.includes('import')) { [queryKeys.tables.all, queryKeys.sources.all, queryKeys.projects.config(), queryKeys.charts.all].forEach(inv); setMeta({ hasSources: true }); }
   else if (k.includes('train') || k.includes('retrain')) {
+    const isRetrain = k.includes('retrain');
     inv(queryKeys.training.all);
     inv(queryKeys.predict.all);
-    setMeta({ hasModel: true, isModelApplied: true });
+    setMeta({ hasModel: true, isModelApplied: !isRetrain });
     markDownstreamStale(
-      k.includes('retrain') ? 'review' : 'train',
-      k.includes('retrain')
-        ? 'Model retrained — re-run Predict & Cluster to update clusters.'
+      isRetrain ? 'review' : 'train',
+      isRetrain
+        ? 'Model retrained — apply updated weights in Review before re-scoring.'
         : 'Model trained — re-run Predict & Cluster to update clusters.',
     );
     invDownstream();
@@ -124,13 +150,23 @@ export function useJobEventSync(endpointProp?: EngineEndpoint | null): void {
     if (status !== 'online' || !baseUrl) { disconnectRef.current?.(); disconnectRef.current = null; return; }
     let disposed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    const hydrateCtrls = new Set<AbortController>();
     initialHydrationProjectRef.current = useUIStore.getState().selectedProject;
     const syncModels = (): void => { void syncActiveModelMetadata(new ApiClient({ port: 0, baseUrl, token: token ?? '' }), () => disposed); };
     const hydrateNow = (): void => {
       const targetProj = useUIStore.getState().selectedProject;
-      void fetchJobsSnapshot(baseUrl, token).then((rows) => {
-        if (rows && !disposed && useUIStore.getState().selectedProject === targetProj) applyHydratedJobs(rows, () => disposed);
-      }).catch(() => {});
+      const ctrl = new AbortController();
+      hydrateCtrls.add(ctrl);
+      void fetchJobsSnapshot(baseUrl, token, ctrl.signal)
+        .then((rows) => {
+          if (rows && !disposed && !ctrl.signal.aborted && useUIStore.getState().selectedProject === targetProj) {
+            applyHydratedJobs(rows, () => disposed || useUIStore.getState().selectedProject !== targetProj);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          hydrateCtrls.delete(ctrl);
+        });
     };
     const scheduleReconnect = (): void => {
       if (disposed || reconnectTimer !== null) return;
@@ -184,15 +220,18 @@ export function useJobEventSync(endpointProp?: EngineEndpoint | null): void {
     };
     disconnectRef.current = connectSSE(baseUrl, token, onEvent, {
       maxRetries: 8,
-      onJobsHydrated: (jobs) => { applyHydratedJobs(jobs, () => disposed); },
       onStatusChange: (s) => {
-        if (s !== 'error' || disposed || status !== 'online') return;
+        if (disposed || status !== 'online') return;
+        if (s === 'connected') { hydrateNow(); return; }
+        if (s !== 'error') return;
         if (endpointProp === undefined && isTauriMode) void retryConnect().finally(scheduleReconnect);
         else scheduleReconnect();
       },
     });
     return () => {
       disposed = true;
+      hydrateCtrls.forEach((c) => c.abort());
+      hydrateCtrls.clear();
       if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
       disconnectRef.current?.();
       disconnectRef.current = null;

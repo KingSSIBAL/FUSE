@@ -586,3 +586,96 @@ def test_fake_1000_low_threshold_improves_bcubed_f1_over_cc(tmp_path: Path) -> N
         b3_cc = compute_bcubed_metrics(con, clustered_table="cl_cc", truth_table=f"src_{src_name}", truth_col="cluster", cfg=cfg)
         b3_corr = compute_bcubed_metrics(con, clustered_table="cl_corr", truth_table=f"src_{src_name}", truth_col="cluster", cfg=cfg)
         assert b3_corr["b3_f1"] > b3_cc["b3_f1"] + 0.01
+
+
+def test_correlation_duckdb_node_filtering_constraint_bucketing_and_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PA1-A6-04, PA1-A6-05, PA2-A6-05, and PA4-A6-03 in cluster/correlation.py."""
+    import fused_engine.cluster.correlation as corr_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        # 500 singletons + 2 multi-node components + dangling ML/CL endpoints + chained CL splits
+        nodes = [*(f"s{i}" for i in range(500)), "c1", "c2", "c3", "c4", "d1", "d2", "d3"]
+        edges = [("c1", "c2", 8.0), ("c2", "c3", 8.0), ("c3", "c4", 8.0), ("c1", "c4", 8.0), ("d1", "d2", 7.0), ("d2", "d3", 7.0), ("c1", "missing_node", 9.0)]
+        _register_graph(con, nodes, edges)
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="t_scale_corr", threshold_match_weight=0.0, must_link_pairs=[("d1", "d3"), ("c1", "ghost_ml")], cannot_link_pairs=[("c1", "c2"), ("c2", "c3"), ("c3", "c4"), ("d1", "ghost_cl")], seed=42
+        )
+        cmap = _cluster_map(con, "t_scale_corr")
+        assert len(cmap) == len(nodes)
+        assert cmap["d1"] == cmap["d2"] == cmap["d3"]
+        assert cmap["c1"] != cmap["c2"]
+        assert cmap["c2"] != cmap["c3"]
+        assert cmap["c3"] != cmap["c4"]
+
+        # PA4-A6-03: cancellation check inside _partition_all_components stops promptly
+        calls = 0
+
+        def _abort_on_second_component(_con: Any) -> None:
+            nonlocal calls
+            calls += 1
+            if calls >= 2:
+                raise duckdb.InterruptException("Correlation clustering cancelled")
+
+        monkeypatch.setattr(corr_mod, "_check_con_cancelled", _abort_on_second_component)
+        with pytest.raises(duckdb.InterruptException, match="cancelled"):
+            cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_cancel_corr", threshold_match_weight=0.0, seed=42)
+    finally:
+        con.close()
+
+
+def test_m02_streaming_window_batching_fallback_counts_and_bool_guards(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """Verify M-02 bounded batch windows, chunked flushing, returned fallback counts, warning summary, and bool guards."""
+    import logging
+
+    import fused_engine.cluster.correlation as corr_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        bad_cases: tuple[tuple[dict[str, Any], str], ...] = (
+            ({"threshold_match_weight": True}, "threshold_match_weight"),
+            ({"resolution": False}, "resolution"),
+            ({"n_iterations": True}, "n_iterations"),
+            ({"max_component_nodes": True}, "max_component_nodes"),
+        )
+        for kw, match in bad_cases:
+            with pytest.raises(ValueError, match=match):
+                cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="bad_b", **kw)
+
+        # Force multiple streaming windows (_CORR_BATCH_BUDGET=4) and multiple PyArrow flushes (_CORR_FLUSH_SIZE=3)
+        monkeypatch.setattr(corr_mod, "_CORR_BATCH_BUDGET", 4)
+        monkeypatch.setattr(corr_mod, "_CORR_FLUSH_SIZE", 3)
+        nodes = ["a0", "a1", "a2", "b0", "b1", "b2", "c0", "c1", "c2", "s0"]
+        edges = [("a0", "a1", 8.0), ("a1", "a2", 8.0), ("a0", "a2", 8.0), ("b0", "b1", 8.0), ("b1", "b2", 8.0), ("c0", "c1", 8.0), ("c1", "c2", 8.0)]
+        _register_graph(con, nodes, edges)
+
+        fb0 = cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_win", threshold_match_weight=0.0, seed=42)
+        assert fb0 == 0
+        cmap = _cluster_map(con, "t_win")
+        assert cmap["a0"] == cmap["a1"] == cmap["a2"]
+        assert cmap["b0"] == cmap["b1"] == cmap["b2"]
+        assert cmap["c0"] == cmap["c1"] == cmap["c2"]
+
+        # Trigger both SQL-only unconstrained node-cap fallback and constrained edge-cap fallback
+        with caplog.at_level(logging.WARNING, logger="fused_engine.cluster.correlation"):
+            fb_cnt = cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_fb", threshold_match_weight=0.0, cannot_link_pairs=[("a0", "a2")], max_component_nodes=2, max_component_edges=1, seed=42)
+        assert fb_cnt == 3
+        assert "completed with 3 oversized CC fallback" in caplog.text
+    finally:
+        con.close()
+
+
+@given(graph=_random_graph())
+@settings(max_examples=40, deadline=None)
+def test_property_correlation_fallback_count_and_singleton_completeness(graph: tuple[list[str], list[tuple[str, str, float]]]) -> None:
+    """Property (W3-S3-06): cluster_correlation_leiden returns 0 fallbacks under default caps and covers all nodes bijectively."""
+    nodes, edges = graph
+    con = duckdb.connect(":memory:")
+    try:
+        _register_graph(con, nodes, edges)
+        fb = cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="p_out", threshold_match_weight=0.0, seed=42)
+        assert fb == 0
+        cmap = _cluster_map(con, "p_out")
+        assert set(cmap) == set(nodes)
+    finally:
+        con.close()

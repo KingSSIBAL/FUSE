@@ -1,103 +1,40 @@
 //! Consolidated integration tests for FUSE Rust shell: Job Object, sidecar handshake,
 //! crash/restart lifecycle, PII redaction, `.zip` diagnostics bundles, and `Specta` bindings.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used)]
+
+mod common;
+
+use common::{
+    read_zip_entries, require_python_interpreter, unique_temp_dir, EnvVarGuard, TestResult,
+    ENV_LOCK,
+};
 use fuse_desktop_lib::diagnostics::{scrub_json_log_line, scrub_sensitive_text};
 #[cfg(windows)]
 use fuse_desktop_lib::supervisor::{assign_process_to_job, create_kill_on_close_job};
 use fuse_desktop_lib::supervisor::{
     cancel_and_drain_jobs, check_health, drain_stderr_capped, fetch_active_jobs,
-    generate_secret_token, parse_handshake_line, resolve_python_path, ActiveJobSummary, AppState,
+    generate_secret_token, parse_handshake_line, try_fetch_active_jobs, ActiveJobSummary, AppState,
     Supervisor, SupervisorError, GRACEFUL_SHUTDOWN_WAIT, MAX_HANDSHAKE_STDERR_LINES,
 };
 use fuse_desktop_lib::{
     build_diagnostics_bundle, build_diagnostics_bundle_with_timeout, evaluate_close_guard,
     export_ts_bindings, find_drop_in_webview2_dir, format_epoch_utc, install_panic_hook,
-    record_startup_error, resolve_logs_dir, run_health_watchdog, run_health_watchdog_with_liveness,
-    CloseGuardOutcome, EngineEndpoint, WatchdogExitReason, ENGINE_LOG_TAIL_BYTES,
-    WATCHDOG_LIVE_HANG_TIMEOUT,
+    record_startup_error, resolve_logs_dir, run_health_watchdog_with_liveness, CloseGuardOutcome,
+    EngineEndpoint, WatchdogExitReason, ENGINE_LOG_TAIL_BYTES, WATCHDOG_LIVE_HANG_TIMEOUT,
 };
-use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::ffi::OsString;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
+#[cfg(windows)]
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvVarGuard {
-    key: &'static str,
-    prev: Option<OsString>,
-}
-
-impl EnvVarGuard {
-    fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
-        let prev = std::env::var_os(key);
-        std::env::set_var(key, val);
-        Self { key, prev }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match self.prev.take() {
-            Some(v) => std::env::set_var(self.key, v),
-            None => std::env::remove_var(self.key),
-        }
-    }
-}
-
-fn unique_temp_dir(label: &str) -> Result<PathBuf, std::io::Error> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "fuse_diag_test_{label}_{}_{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
-fn require_python_interpreter() -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
-    let python = resolve_python_path();
-    let ok = Command::new(&python)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if ok {
-        return Ok(Some(python));
-    }
-    if std::env::var("CI").as_deref() == Ok("true") {
-        return Err("Python interpreter missing in CI".into());
-    }
-    eprintln!(
-        "Python interpreter failed `--version` probe ({}); skipping test outside CI",
-        python.display()
-    );
-    Ok(None)
-}
-
-fn read_zip_entries(
-    zip_path: &Path,
-) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
-    let py = "import json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps({n:z.read(n).decode('utf-8','replace') for n in z.namelist()}))";
-    let out = Command::new(resolve_python_path())
-        .args(["-c", py, &zip_path.to_string_lossy()])
-        .env("PYTHONUTF8", "1")
-        .output()?;
-    assert!(out.status.success(), "python zipfile reader failed");
-    Ok(serde_json::from_slice(&out.stdout)?)
-}
+use std::time::{Duration, Instant};
 
 #[test]
 fn test_export_ts_bindings_exists_and_is_deterministic() -> TestResult {
@@ -209,6 +146,10 @@ fn test_build_diagnostics_bundle_rejects_invalid_output_paths() -> TestResult {
             dir.join("   .zip"),
             dir.join("CON.zip"),
             dir.join("nul.tar.zip"),
+            PathBuf::from("../escape.zip"),
+            PathBuf::from(r"..\escape.zip"),
+            PathBuf::from(r"\\server\share\bundle.zip"),
+            PathBuf::from("//server/share/bundle.zip"),
             existing_txt.clone(),
         ];
         for bad in &invalid_paths {
@@ -437,13 +378,16 @@ fn test_generate_secret_token_and_uniqueness() {
     for _ in 0..1000 {
         let token = generate_secret_token();
         assert_eq!(token.len(), 64);
-        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(token
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert!(tokens.insert(token), "Generated token collision detected");
     }
 }
 
 #[test]
 fn test_parse_handshake_valid_and_hostile_inputs() -> TestResult {
+    let pkg_ver = env!("CARGO_PKG_VERSION");
     let p1 =
         parse_handshake_line(r#"FUSED_READY {"port": 51234, "pid": 9876, "version": "0.1.0"}"#)
             .ok_or("Expected Some")??;
@@ -456,7 +400,7 @@ fn test_parse_handshake_valid_and_hostile_inputs() -> TestResult {
         .ok_or("Expected Some")??;
     assert_eq!(
         (p2.port, p2.pid, p2.version.as_str()),
-        (8000, 1234, "0.3.0")
+        (8000, 1234, pkg_ver)
     );
 
     for input in [
@@ -475,7 +419,7 @@ fn test_parse_handshake_valid_and_hostile_inputs() -> TestResult {
             let parsed = result.ok_or("Expected Some for FUSED_READY prefix")?;
             if input.contains("\"unexpected\"") {
                 let payload = parsed?;
-                assert_eq!((payload.port, payload.pid, payload.version.as_str()), (8000, 123, "0.3.0"));
+                assert_eq!((payload.port, payload.pid, payload.version.as_str()), (8000, 123, pkg_ver));
             } else {
                 assert!(parsed.is_err(), "Malformed FUSED_READY input should fail: {input}");
             }
@@ -544,6 +488,11 @@ fn test_supervisor_premature_exit_surfaces_stderr() -> TestResult {
         "#!/bin/sh\necho boom >&2\nexit 2\n"
     };
     fs::write(&fake_py, script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755))?;
+    }
     let res = {
         let _log_guard = EnvVarGuard::set("FUSE_LOG_DIR", &dir);
         let _py_guard = EnvVarGuard::set("FUSED_PYTHON_PATH", &fake_py);
@@ -569,16 +518,34 @@ fn test_supervisor_start_restart_and_drain_resilience() -> TestResult {
     let _env_lock = ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(_python) = require_python_interpreter()? else {
+    let Some(real_py) = require_python_interpreter()? else {
         return Ok(());
     };
+    // Verify `import fused_engine` is available in this interpreter before running live engine boot.
+    if !std::process::Command::new(&real_py)
+        .args(["-c", "import fused_engine"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        if std::env::var("CI").as_deref() == Ok("true") {
+            return Err("fused_engine missing in CI python".into());
+        }
+        return Ok(());
+    }
     let dir = unique_temp_dir("live_supervisor")?;
     let res = (|| -> TestResult {
         let _log_guard = EnvVarGuard::set("FUSE_LOG_DIR", dir.join("logs"));
         let _data_guard = EnvVarGuard::set("FUSED_DATA_DIR", dir.join("data"));
         let state = AppState::default();
         let ep1 = state.restart_sidecar()?;
-        assert!(ep1.port > 0 && ep1.token.len() == 64 && ep1.pid > 0 && ep1.version == "0.3.0");
+        assert!(
+            ep1.port > 0
+                && ep1.token.len() == 64
+                && ep1.pid > 0
+                && ep1.version == env!("CARGO_PKG_VERSION")
+        );
         assert!(check_health(ep1.port));
         let ep2 = state.restart_sidecar()?;
         assert!(ep2.pid > 0 && ep2.pid != ep1.pid && check_health(ep2.port));
@@ -610,7 +577,7 @@ fn test_supervisor_survives_non_utf8_stdout_and_stderr() -> TestResult {
         &format!("sys.stdout.buffer.write(('FUSED_READY ' + json.dumps(dict(port={ack_port}, pid=os.getpid(), version='0.1.0')) + '\\n').encode()); sys.stdout.buffer.flush()"),
         "blob = (b'post-\\xff\\xfe-' * 512 + b'\\n') * 64",
         "sys.stdout.buffer.write(blob); sys.stdout.buffer.flush()",
-        "sys.stderr.buffer.write(blob); sys.stderr.buffer.flush()",
+        "sys.stderr.buffer.write(blob); sys.stdout.buffer.flush()",
         &format!("s = socket.create_connection(('127.0.0.1', {ack_port}), timeout=5); s.sendall(b'ok'); s.recv(1); s.close()"),
     ]
     .join("\n");
@@ -634,6 +601,11 @@ fn test_supervisor_survives_non_utf8_stdout_and_stderr() -> TestResult {
         )
     };
     fs::write(&fake_py, wrapper)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755))?;
+    }
 
     let res = (|| -> TestResult {
         let _log_guard = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
@@ -656,9 +628,9 @@ fn test_supervisor_survives_non_utf8_stdout_and_stderr() -> TestResult {
             .find(|e| {
                 e.file_name()
                     .to_string_lossy()
-                    .starts_with("sidecar_boot.log")
+                    .starts_with("sidecar_boot.log.")
             })
-            .ok_or("missing sidecar_boot.log")?;
+            .ok_or("missing sidecar_boot.log.YYYY-MM-DD")?;
         let log_body = fs::read_to_string(boot_log.path())?;
         assert!(log_body.contains("pre-stderr-[REDACTED_TOKEN]-\u{FFFD}\u{FFFD}"));
         assert!(log_body.contains("post-\u{FFFD}\u{FFFD}-"));
@@ -745,9 +717,10 @@ fn test_health_watchdog_recovery_and_stop_signal() -> TestResult {
     let mut idx = 0usize;
     let mut restarts = 0u32;
 
-    run_health_watchdog(
+    run_health_watchdog_with_liveness(
         &stop_rx,
         Duration::ZERO,
+        WATCHDOG_LIVE_HANG_TIMEOUT,
         &supervisor_lock,
         || {
             let healthy = responses.get(idx).copied().unwrap_or(true);
@@ -757,6 +730,7 @@ fn test_health_watchdog_recovery_and_stop_signal() -> TestResult {
             }
             healthy
         },
+        |_| false,
         |guard| {
             *guard += 1;
             restarts += 1;
@@ -770,9 +744,10 @@ fn test_health_watchdog_recovery_and_stop_signal() -> TestResult {
     let (shutdown_send, shutdown_recv) = sync_channel::<()>(1);
     let mut checks2 = 0usize;
     let mut restarts2 = 0u32;
-    run_health_watchdog(
+    run_health_watchdog_with_liveness(
         &shutdown_recv,
         Duration::ZERO,
+        WATCHDOG_LIVE_HANG_TIMEOUT,
         &supervisor_lock,
         || {
             checks2 += 1;
@@ -781,6 +756,7 @@ fn test_health_watchdog_recovery_and_stop_signal() -> TestResult {
             }
             false
         },
+        |_| false,
         |_| {
             restarts2 += 1;
         },
@@ -805,17 +781,23 @@ fn test_supervisor_propagates_trimmed_fuse_log_dir() -> TestResult {
     });
     let script = if cfg!(windows) {
         format!(
-            "@echo off\r\necho(%FUSE_LOG_DIR%>\"{}\"\r\necho(%FUSED_DATA_DIR%>>\"{}\"\r\necho boom 1>&2\r\nexit /b 2\r\n",
+            "@echo off\r\n>\"{}\" echo(%FUSE_LOG_DIR%\r\n>>\"{}\" echo(%FUSED_DATA_DIR%\r\n>>\"{}\" echo(%FUSE_DEV_MODE%\r\necho boom 1>&2\r\nexit /b 2\r\n",
+            out_file.display(),
             out_file.display(),
             out_file.display()
         )
     } else {
         format!(
-            "#!/bin/sh\nprintf '%s\\n%s\\n' \"$FUSE_LOG_DIR\" \"$FUSED_DATA_DIR\" > \"{}\"\necho boom >&2\nexit 2\n",
+            "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$FUSE_LOG_DIR\" \"$FUSED_DATA_DIR\" \"$FUSE_DEV_MODE\" > \"{}\"\necho boom >&2\nexit 2\n",
             out_file.display()
         )
     };
     fs::write(&fake_py, script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755))?;
+    }
     let _ws_guard = EnvVarGuard::set("FUSE_LOG_DIR", "   ");
     let _data_guard = EnvVarGuard::set("FUSED_DATA_DIR", &custom_data_dir);
     let expected_logs_dir = resolve_logs_dir();
@@ -839,6 +821,9 @@ fn test_supervisor_propagates_trimmed_fuse_log_dir() -> TestResult {
         lines.next(),
         Some(custom_data_dir.to_string_lossy().as_ref())
     );
+    if cfg!(debug_assertions) {
+        assert_eq!(lines.next(), Some("1"));
+    }
     Ok(())
 }
 
@@ -849,9 +834,10 @@ fn test_watchdog_exponential_backoff_and_circuit_breaker() -> TestResult {
     let supervisor_lock = Mutex::new(0u32);
     let restarts = std::cell::Cell::new(0u32);
     let mut injected_healthy = false;
-    let exit_reason = run_health_watchdog(
+    let exit_reason = run_health_watchdog_with_liveness(
         &stop_rx,
         Duration::ZERO,
+        WATCHDOG_LIVE_HANG_TIMEOUT,
         &supervisor_lock,
         || {
             if restarts.get() == 4 && !injected_healthy {
@@ -860,6 +846,7 @@ fn test_watchdog_exponential_backoff_and_circuit_breaker() -> TestResult {
             }
             false
         },
+        |_| false,
         |guard| {
             *guard += 1;
             restarts.set(restarts.get() + 1);
@@ -872,16 +859,17 @@ fn test_watchdog_exponential_backoff_and_circuit_breaker() -> TestResult {
     assert_eq!(restarts.get(), 9);
     assert_eq!(*supervisor_lock.lock().map_err(|_| "poisoned")?, 9);
 
-    // 2. Non-zero poll_interval applies exponential backoff AND still trips at 5 restarts
-    // (proving circuit breaker is reachable under production poll_interval semantics).
+    // 2. Non-zero poll_interval applies exponential backoff AND still trips at 5 restarts.
     let (_stop_tx2, stop_rx2) = sync_channel::<()>(1);
     let mut prod_restarts = 0u32;
     let start_prod = Instant::now();
-    let exit_prod = run_health_watchdog(
+    let exit_prod = run_health_watchdog_with_liveness(
         &stop_rx2,
         Duration::from_millis(2),
+        WATCHDOG_LIVE_HANG_TIMEOUT,
         &supervisor_lock,
         || false,
+        |_| false,
         |_| {
             prod_restarts += 1;
         },
@@ -899,11 +887,13 @@ fn test_watchdog_exponential_backoff_and_circuit_breaker() -> TestResult {
     // 3. Stop signal during backoff exits immediately without waiting for the backoff window.
     let (cancel_send, cancel_recv) = sync_channel::<()>(1);
     let mut restart_at: Option<Instant> = None;
-    let exit_reason2 = run_health_watchdog(
+    let exit_reason2 = run_health_watchdog_with_liveness(
         &cancel_recv,
         Duration::from_millis(80),
+        WATCHDOG_LIVE_HANG_TIMEOUT,
         &supervisor_lock,
         || false,
+        |_| false,
         |_| {
             restart_at = Some(Instant::now());
             let _ = cancel_send.try_send(());
@@ -919,7 +909,7 @@ fn test_watchdog_exponential_backoff_and_circuit_breaker() -> TestResult {
 }
 
 #[test]
-fn test_find_drop_in_webview2_dir_bounds_search_to_exe_directory() -> TestResult {
+fn test_find_drop_in_webview2_dir_bounds_search_and_rejects_relative_or_unc_env() -> TestResult {
     let _env_lock = ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -927,20 +917,60 @@ fn test_find_drop_in_webview2_dir_bounds_search_to_exe_directory() -> TestResult
     let parent_wv2 = dir.join("WebView2");
     let exe_dir = dir.join("nested").join("app");
     let exe_path = exe_dir.join("FUSE.exe");
+    let env_wv2 = dir.join("airgapped_wv2");
     fs::create_dir_all(&parent_wv2)?;
     fs::create_dir_all(&exe_dir)?;
+    fs::create_dir_all(&env_wv2)?;
     fs::write(parent_wv2.join("msedgewebview2.exe"), b"MZ")?;
+    fs::write(env_wv2.join("msedgewebview2.exe"), b"MZ")?;
     fs::write(&exe_path, b"MZ")?;
 
     let res = (|| -> TestResult {
-        let _unset_env = EnvVarGuard::set("FUSE_WEBVIEW2_DIR", "");
-        // Parent ancestor WebView2/ must NEVER be picked up.
-        assert_eq!(find_drop_in_webview2_dir(Some(&exe_path)), None);
+        {
+            let _unset_env = EnvVarGuard::set("FUSE_WEBVIEW2_DIR", "");
+            // Parent ancestor WebView2/ must NEVER be picked up.
+            assert_eq!(find_drop_in_webview2_dir(Some(&exe_path)), None);
+        }
 
-        // Executable's own directory WebView2/ IS picked up.
+        // Relative FUSE_WEBVIEW2_DIR (even when valid relative to CWD) must be rejected.
+        let orig_cwd = std::env::current_dir()?;
+        std::env::set_current_dir(&dir)?;
+        let rel_res = {
+            let _rel_env = EnvVarGuard::set("FUSE_WEBVIEW2_DIR", "airgapped_wv2");
+            find_drop_in_webview2_dir(Some(&exe_path))
+        };
+        std::env::set_current_dir(orig_cwd)?;
+        assert_eq!(rel_res, None);
+
+        // UNC / double-slash prefixes must be rejected even if the underlying path exists.
+        for unc_val in [
+            r"\\server\share\WebView2".to_string(),
+            "//server/share/WebView2".to_string(),
+            r"\\?\UNC\server\share\WebView2".to_string(),
+            format!("/{}", env_wv2.display()),
+        ] {
+            let _unc_env = EnvVarGuard::set("FUSE_WEBVIEW2_DIR", &unc_val);
+            assert_eq!(
+                find_drop_in_webview2_dir(Some(&exe_path)),
+                None,
+                "Expected None for UNC FUSE_WEBVIEW2_DIR={unc_val}"
+            );
+        }
+
+        // Local absolute FUSE_WEBVIEW2_DIR IS accepted when <exe_dir>/WebView2 is absent.
+        {
+            let _abs_env = EnvVarGuard::set("FUSE_WEBVIEW2_DIR", &env_wv2);
+            assert_eq!(
+                find_drop_in_webview2_dir(Some(&exe_path)),
+                Some(env_wv2.clone())
+            );
+        }
+
+        // Executable's own directory WebView2/ takes precedence over FUSE_WEBVIEW2_DIR.
         let local_wv2 = exe_dir.join("WebView2");
         fs::create_dir_all(&local_wv2)?;
         fs::write(local_wv2.join("msedgewebview2.exe"), b"MZ")?;
+        let _abs_env = EnvVarGuard::set("FUSE_WEBVIEW2_DIR", &env_wv2);
         assert_eq!(find_drop_in_webview2_dir(Some(&exe_path)), Some(local_wv2));
         Ok(())
     })();
@@ -1281,12 +1311,12 @@ fn handle_mock_jobs_request(
     if req.starts_with("GET /api/v1/jobs?status=running") && job_active.load(Ordering::Acquire) {
         return (
             "HTTP/1.1 200 OK",
-            r#"{"items":[{"id":"job_active_1","kind":"score_full","status":"running"}],"total":1,"offset":0,"limit":50}"#.to_string(),
+            r#"{"rows":[{"id":"job_active_1","kind":"score_full","status":"running"}],"total":1,"offset":0,"limit":50}"#.to_string(),
         );
     }
     (
         "HTTP/1.1 200 OK",
-        r#"{"items":[],"total":0,"offset":0,"limit":50}"#.to_string(),
+        r#"{"rows":[],"total":0,"offset":0,"limit":50}"#.to_string(),
     )
 }
 
@@ -1411,24 +1441,24 @@ fn handle_dedup_drain_request(
     if !still_active {
         return (
             "HTTP/1.1 200 OK",
-            r#"{"items":[],"total":0,"offset":0,"limit":50}"#.to_string(),
+            r#"{"rows":[],"total":0,"offset":0,"limit":50}"#.to_string(),
         );
     }
     if req.starts_with("GET /api/v1/jobs?status=running") {
         return (
             "HTTP/1.1 200 OK",
-            r#"{"items":[{"id":"j_run","kind":"score_full","status":"running"}],"total":1,"offset":0,"limit":50}"#.to_string(),
+            r#"{"rows":[{"id":"j_run","kind":"score_full","status":"running"}],"total":1,"offset":0,"limit":50}"#.to_string(),
         );
     }
     if req.starts_with("GET /api/v1/jobs?status=queued") {
         return (
             "HTTP/1.1 200 OK",
-            r#"{"items":[{"id":"j_run","kind":"score_full","status":"running"},{"id":"j_q","kind":"train_em","status":"queued"}],"total":2,"offset":0,"limit":50}"#.to_string(),
+            r#"{"rows":[{"id":"j_run","kind":"score_full","status":"running"},{"id":"j_q","kind":"train_em","status":"queued"}],"total":2,"offset":0,"limit":50}"#.to_string(),
         );
     }
     (
         "HTTP/1.1 200 OK",
-        r#"{"items":[],"total":0,"offset":0,"limit":50}"#.to_string(),
+        r#"{"rows":[],"total":0,"offset":0,"limit":50}"#.to_string(),
     )
 }
 
@@ -1498,6 +1528,85 @@ fn test_fetch_active_jobs_deduplicates_and_cancel_waits_for_drain() -> TestResul
 }
 
 #[test]
+fn test_cancel_and_drain_jobs_polls_past_transient_http_errors() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let always_fail = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::new(AtomicBool::new(false));
+
+    let s_hits = Arc::clone(&get_hits);
+    let s_fail = Arc::clone(&always_fail);
+    let s_stop = Arc::clone(&stop_srv);
+    let srv = std::thread::spawn(move || {
+        while !s_stop.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if s_stop.load(Ordering::Acquire) {
+                break;
+            }
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let (status_line, body) = if req.starts_with("POST ") {
+                ("HTTP/1.1 200 OK", r#"{"cancelled":true}"#)
+            } else {
+                let hit = s_hits.fetch_add(1, Ordering::AcqRel);
+                if s_fail.load(Ordering::Acquire) || hit < 2 {
+                    ("HTTP/1.1 503 Service Unavailable", r#"{"title":"busy"}"#)
+                } else {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"rows":[],"total":0,"offset":0,"limit":50}"#,
+                    )
+                }
+            };
+            let resp = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let ep = EngineEndpoint {
+        port,
+        token: "stall_drain_tok".to_string(),
+        pid: 77,
+        base_url: format!("http://127.0.0.1:{port}/api/v1"),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let jobs = vec![ActiveJobSummary {
+        id: "j_stall".to_string(),
+        kind: "score_full".to_string(),
+        status: "running".to_string(),
+    }];
+
+    // First 2 GETs return 503 (`None`), followed by 200 OK empty (`Some([])`).
+    assert!(try_fetch_active_jobs(&ep, Duration::from_millis(200)).is_none());
+    get_hits.store(0, Ordering::Release);
+    assert!(cancel_and_drain_jobs(&ep, &jobs, Duration::from_secs(2)));
+    assert!(
+        get_hits.load(Ordering::Acquire) >= 4,
+        "must keep polling past transient 503 errors until both running+queued succeed empty"
+    );
+
+    // Persistent 503 errors until drain_timeout must return false (never falsely report drained).
+    always_fail.store(true, Ordering::Release);
+    assert!(!cancel_and_drain_jobs(
+        &ep,
+        &jobs,
+        Duration::from_millis(220)
+    ));
+
+    stop_srv.store(true, Ordering::Release);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = srv.join();
+    Ok(())
+}
+
+#[test]
 fn test_supervisor_drop_waits_for_slow_graceful_shutdown() -> TestResult {
     let _env_lock = ENV_LOCK
         .lock()
@@ -1553,6 +1662,11 @@ fn test_supervisor_drop_waits_for_slow_graceful_shutdown() -> TestResult {
         )
     };
     fs::write(&wrapper, wrapper_body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
+    }
 
     let res = (|| -> TestResult {
         let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
@@ -1564,6 +1678,66 @@ fn test_supervisor_drop_waits_for_slow_graceful_shutdown() -> TestResult {
         assert!(
             sentinel.is_file(),
             "Supervisor::drop must wait >1.3s (3s cap) for graceful shutdown before kill"
+        );
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+#[test]
+fn test_supervisor_drop_skips_http_shutdown_when_child_already_exited() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = unique_temp_dir("exited_child_drop")?;
+    let logs_dir = dir.join("logs");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&logs_dir)?;
+    fs::create_dir_all(&data_dir)?;
+
+    let canary_listener = TcpListener::bind("127.0.0.1:0")?;
+    canary_listener.set_nonblocking(true)?;
+    let canary_port = canary_listener.local_addr()?.port();
+
+    let fast_exit = dir.join(if cfg!(windows) {
+        "fast_exit.cmd"
+    } else {
+        "fast_exit.sh"
+    });
+    let script = if cfg!(windows) {
+        format!(
+            "@echo off\r\necho FUSED_READY {{\"port\": {canary_port}, \"pid\": 1234}}\r\nexit /b 0\r\n"
+        )
+    } else {
+        format!(
+            "#!/bin/sh\necho 'FUSED_READY {{\"port\": {canary_port}, \"pid\": 1234}}'\nexit 0\n"
+        )
+    };
+    fs::write(&fast_exit, script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fast_exit, fs::Permissions::from_mode(0o755))?;
+    }
+
+    let res = (|| -> TestResult {
+        let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
+        let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
+        let _py_g = EnvVarGuard::set("FUSED_PYTHON_PATH", &fast_exit);
+        let mut sup = Supervisor::start()?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sup.is_child_alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !sup.is_child_alive(),
+            "fast_exit sidecar should have exited"
+        );
+        drop(sup);
+        assert!(
+            canary_listener.accept().is_err(),
+            "Supervisor::drop must not POST bearer token to port after child exited"
         );
         Ok(())
     })();

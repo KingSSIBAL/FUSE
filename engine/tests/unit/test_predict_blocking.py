@@ -604,6 +604,10 @@ def test_resolve_predict_rules_and_settings_reject_null_yaml_lists_with_value_er
         pred_mod._resolve_predict_rules(con, {"blocking": None}, ["norm_null_pred"])
     with pytest.raises(ValueError, match="Comparisons are required for prediction"):
         pred_mod._build_predict_settings(con, None, {"comparisons": None}, "norm_null_pred", "dedupe_only", ["l.surname = r.surname"])
+    mv_ret = SimpleNamespace(settings_json={"comparisons": [_sn_cmp()], "retain_matching_columns": True, "retain_intermediate_calculation_columns": True})
+    built = pred_mod._build_predict_settings(con, mv_ret, {}, "norm_null_pred", "dedupe_only", ["l.surname = r.surname"])  # type: ignore[arg-type]
+    assert built["retain_matching_columns"] is False
+    assert built["retain_intermediate_calculation_columns"] is False
 
 
 def test_estimate_predict_resources_reraises_cancellation_and_interrupt(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -682,6 +686,7 @@ def test_pool_fast_path_syncs_active_blocking_hash_on_rule_revert(tmp_path: Path
         pred_mod.run_predict_job(JobContext("ja", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0}, st, threading.Event()))
         assert st.read_config()["active_blocking_hash"] == bhash_a
         assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (4,)
+        assert {"surname_l", "surname_r", "gamma_surname", "bf_surname"}.isdisjoint(su.describe_cols(con, "scored_pairs"))
 
         st.write_config({**st.read_config(), "blocking": rule_b})
         pred_mod.run_predict_job(JobContext("jb", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0}, st, threading.Event()))
@@ -732,12 +737,15 @@ def test_pool_fast_path_rebuilds_when_link_type_changes(tmp_path: Path, monkeypa
         assert pq.read_metadata(pdir / "review_pool_v1.parquet").num_rows == 2
 
         st.write_config({**st.read_config(), "link_mode": "link_and_dedupe"})
+        bhash_ld = pred_mod.compute_blocking_hash(con, {"a": "norm_a", "b": "norm_b"}, rl, link_type="link_and_dedupe")
+        assert bhash_ld != bhash
+        pdir_ld = st.project_dir / "pairs" / bhash_ld / "pool"
         pred_mod.run_predict_job(JobContext("j2", "score_pool", {"mode": "pool", "model_version": "v2", "num_chunks": 1, "threshold": -15.0, "pool_size": 50}, st, threading.Event()))
-        assert pq.read_metadata(pdir / "review_pool_v2.parquet").num_rows == 3
+        assert pq.read_metadata(pdir_ld / "review_pool_v2.parquet").num_rows == 3
 
         monkeypatch.setattr(pred_mod, "block_pairs_chunked", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("block_pairs_chunked should not run")))
         pred_mod.run_predict_job(JobContext("j3", "score_pool", {"mode": "pool", "model_version": "v3", "pool_size": 50}, st, threading.Event()))
-        assert pq.read_metadata(pdir / "review_pool_v3.parquet").num_rows == 3
+        assert pq.read_metadata(pdir_ld / "review_pool_v3.parquet").num_rows == 3
 
 
 def test_predict_preflight_preserves_rule_dicts_and_passes_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1146,3 +1154,109 @@ def test_prop_1d_slice_partitioning_exact_disjoint_union(records: list[tuple[int
         part_list = _read_pair_tuples(part_paths)
         assert len(part_list) == len(expected_set)
         assert set(part_list) == expected_set
+
+
+def test_blocking_hash_link_type_2d_slice_partitions_jk_precedence_and_prune(tmp_path: Path) -> None:
+    """Verify P2-A6-01, P9-A6-01, PA1-A6-03, PA2-A6-04, and PA4-A6-02 in predict.py and review.py."""
+    import fused_engine.review as rev_mod
+
+    with duckdb.connect(":memory:") as con:
+        con.execute("CREATE TABLE a (unique_id VARCHAR, surname VARCHAR); INSERT INTO a VALUES ('1', 'S'), ('2', 'S')")
+        con.execute("CREATE TABLE b (unique_id VARCHAR, surname VARCHAR); INSERT INTO b VALUES ('1', 'S'), ('2', 'S')")
+        tbls_2 = {"a": "a", "b": "b"}
+        rules = ["l.surname = r.surname"]
+        h_def = pred_mod.compute_blocking_hash(con, tbls_2, rules)
+        h_lo = pred_mod.compute_blocking_hash(con, tbls_2, rules, link_type="link_only")
+        h_ld = pred_mod.compute_blocking_hash(con, tbls_2, rules, link_type="link_and_dedupe")
+        h_do = pred_mod.compute_blocking_hash(con, tbls_2, rules, link_type="dedupe_only")
+        assert h_def == h_lo
+        assert len({h_lo, h_ld, h_do}) == 3
+        assert pred_mod.compute_blocking_hash(con, {"a": "a"}, rules) == pred_mod.compute_blocking_hash(con, {"a": "a"}, rules, link_type="dedupe_only")
+        assert pred_mod.compute_blocking_hash(con, {"a": "a"}, rules, link_type="link_and_dedupe") == pred_mod.compute_blocking_hash(con, {"a": "a"}, rules)
+
+        # PA1-A6-03: multi_source _jk_expr prioritizes concat(source_dataset, ':', uid) even when join_key_l exists
+        jk_sql = pred_mod._jk_expr(["join_key_l", "source_dataset_l", "unique_id_l"], {"join_key_l": "join_key_l", "source_dataset_l": "source_dataset_l", "unique_id_l": "unique_id_l"}, "l", multi_source=True)
+        assert jk_sql.startswith("concat(")
+
+        # PA4-A6-02: review.py ignores .parquet directories cleanly
+        fake_pq_dir = tmp_path / "dir_trap.parquet"
+        fake_pq_dir.mkdir()
+        real_pq = tmp_path / "real_pool.parquet"
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [0.2]}), real_pq)
+        sampled = rev_mod.sample_review_batch_cte(con, [str(fake_pq_dir), str(real_pq)], batch_size=2, threshold_weight=0.0, seed=42, dedup_pairs=True)
+        assert len(sampled) == 1
+
+    # PA2-A6-04 + PA4-A6-02: _prune_stale_pair_files deletes stale files, preserves active chunks, and ignores .parquet directories
+    sdir = tmp_path / "scored_prune"
+    sdir.mkdir()
+    keep_f = sdir / "scored_0.parquet"
+    stale_f = sdir / "scored_1.parquet"
+    dir_f = sdir / "scored_2.parquet"
+    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), keep_f)
+    pq.write_table(pa.table({"unique_id_l": ["3"], "unique_id_r": ["4"], "match_weight": [1.0]}), stale_f)
+    dir_f.mkdir()
+    pred_mod._prune_stale_pair_files(tmp_path / "missing_bdir", [], sdir, [keep_f])
+    assert keep_f.is_file()
+    assert not stale_f.exists()
+    assert dir_f.is_dir()
+
+
+def test_2d_slice_partition_overflow_preserves_siblings_and_skips_1d_ckpt(tmp_path: Path) -> None:
+    """Verify P9-A6-01: 2D chunk overflow writes blocked_slice_{i}_{j}_part_*.parquet without overwriting siblings."""
+    with ProjectStore(tmp_path / "proj_2d_part") as st:
+        st.initialize_layout("Part2D")
+        con = st.get_duckdb_connection()
+        con.execute("CREATE TABLE p2d (unique_id BIGINT, k VARCHAR); INSERT INTO p2d VALUES (1,'x'),(2,'x'),(3,'x'),(4,'x'),(5,'x'),(6,'x')")
+        sc = SettingsCreator(link_type="dedupe_only", probability_two_random_records_match=0.05, comparisons=[cl.ExactMatch("k")], blocking_rules_to_generate_predictions=[block_on("k")])
+        linker = create_splink_linker(con, {"p2d": "p2d"}, sc, tmp_path / "splink_2d")
+        out_2d = tmp_path / "blocked_2d"
+        out_2d.mkdir()
+        sibling_1d = out_2d / "blocked_slice_1_part_1.parquet"
+        pq.write_table(pa.table({"join_key_l": [99], "join_key_r": [100]}), sibling_1d)
+        (out_2d / "blocked_slice_1_2_part_99.parquet").mkdir()
+        ctx = JobContext("j_2d", "score_full", {}, st, threading.Event())
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_2d", kind="score_full", status="running"))
+            s.commit()
+
+        parts_2d = pred_mod.block_pairs_chunked(con, "p2d", out_2d, left_chunk=(1, 1), right_chunk=(1, 2), chunk_size=2, linker=linker, ctx=ctx)
+        assert all(p.name.startswith("blocked_slice_1_1_part_") for p in parts_2d)
+        assert sibling_1d.is_file()
+        assert pq.read_metadata(sibling_1d).num_rows == 1
+        assert ctx.is_checkpoint_done("block", "1_1") is True
+        assert ctx.is_checkpoint_done("block_slice", "slice_1_of_1") is False
+
+        resumed_2d = pred_mod.block_pairs_chunked(con, "p2d", out_2d, left_chunk=(1, 1), right_chunk=(1, 2), chunk_size=2, linker=linker, ctx=ctx)
+        assert [p.name for p in resumed_2d] == [p.name for p in parts_2d]
+
+
+def test_m03_review_pool_pair_id_tiebreaker_and_l01_atomic_link_type(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify M-03 deterministic pair_id tie-breaker in generate_review_pool and L-01 atomic write_pool_link_type."""
+    con = ephemeral_duckdb_con
+    rows = [
+        {"source_dataset_l": "a", "unique_id_l": "1", "source_dataset_r": "b", "unique_id_r": "1", "match_weight": 1.5, "match_probability": 0.74},
+        {"source_dataset_l": "a", "unique_id_l": "1", "source_dataset_r": "c", "unique_id_r": "1", "match_weight": 1.5, "match_probability": 0.74},
+    ]
+    sc_fwd = tmp_path / "scored_fwd.parquet"
+    sc_rev = tmp_path / "scored_rev.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), sc_fwd)
+    pq.write_table(pa.Table.from_pylist(list(reversed(rows))), sc_rev)
+
+    pool_fwd = pred_mod.generate_review_pool(con, [sc_fwd], tmp_path / "pool_fwd.parquet", pool_size=2, seed=42)
+    pool_rev = pred_mod.generate_review_pool(con, [sc_rev], tmp_path / "pool_rev.parquet", pool_size=2, seed=42)
+    got_fwd = con.execute(f"SELECT pair_id, source_dataset_l, source_dataset_r FROM read_parquet({su.sql_str(pool_fwd)})").fetchall()
+    got_rev = con.execute(f"SELECT pair_id, source_dataset_l, source_dataset_r FROM read_parquet({su.sql_str(pool_rev)})").fetchall()
+    assert len(got_fwd) == 2
+    assert got_fwd == got_rev
+
+    pool_file = tmp_path / "pool_atomic.parquet"
+    pool_file.write_bytes(b"PAR1")
+    pred_mod.write_pool_link_type(pool_file, "link_only", seed=42)
+    meta_path = pool_file.with_suffix(".link_type")
+    assert meta_path.read_text(encoding="utf-8") == "link_only|42"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    monkeypatch.setattr(su, "replace_atomic", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+    pred_mod.write_pool_link_type(pool_file, "link_and_dedupe", seed=99)
+    assert meta_path.read_text(encoding="utf-8") == "link_only|42"
+    assert list(tmp_path.glob("*.tmp")) == []

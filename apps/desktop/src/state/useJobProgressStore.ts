@@ -10,6 +10,21 @@ const clearPending = () => { if (timer) { clearTimeout(timer); timer = null; } p
 const isBad = (s?: JobProgressStatus) => s === 'cancelled' || s === 'interrupted' || s === 'failed';
 const mono = (prev: number) => Math.max(Date.now(), prev + 1);
 
+function mergePending(prev: JobProgressPayload | null, next: JobProgressPayload): JobProgressPayload {
+  if (!prev || prev.jobId !== next.jobId) return next;
+  const keepNextProg = next.status === 'queued' || next.status === 'done' || isBad(next.status);
+  return {
+    jobId: next.jobId,
+    progress: keepNextProg ? next.progress : Math.max(Number.isFinite(prev.progress) ? prev.progress : 0, Number.isFinite(next.progress) ? next.progress : 0),
+    eta_s: next.eta_s !== undefined ? next.eta_s : prev.eta_s,
+    message: next.message !== undefined ? next.message : prev.message,
+    step: next.step !== undefined ? next.step : prev.step,
+    unitsDone: next.unitsDone !== undefined ? next.unitsDone : prev.unitsDone,
+    unitsTotal: next.unitsTotal !== undefined ? next.unitsTotal : prev.unitsTotal,
+    status: next.status !== undefined ? next.status : prev.status,
+  };
+}
+
 export const useJobProgressStore = create<JobProgressState>((set, get) => {
   const apply = (p: JobProgressPayload) => {
     const prog = Math.max(0, Math.min(1, Number.isFinite(p.progress) ? p.progress : 0));
@@ -37,8 +52,9 @@ export const useJobProgressStore = create<JobProgressState>((set, get) => {
   return {
     ...INITIAL,
     updateProgress: (payloadOrStatus, progress, eta_s, step) => {
-      const curId = get().activeJobId, p: JobProgressPayload = typeof payloadOrStatus === 'string' ? { jobId: curId || 'active', status: payloadOrStatus, progress: progress ?? 0, eta_s, step } : payloadOrStatus;
-      if (p.jobId !== curId) lastTs = 0;
+      const curId = get().activeJobId, raw: JobProgressPayload = typeof payloadOrStatus === 'string' ? { jobId: curId || 'active', status: payloadOrStatus, progress: progress ?? 0, eta_s, step } : payloadOrStatus;
+      if (raw.jobId !== curId) { clearPending(); lastTs = 0; }
+      const p = mergePending(pending, raw);
       if (p.status === 'done' || isBad(p.status) || p.progress >= 1.0) { clearPending(); lastTs = Date.now(); apply(p); return; }
       const elapsed = Date.now() - lastTs;
       if (elapsed >= 250) { clearPending(); lastTs = Date.now(); apply(p); return; }

@@ -24,15 +24,7 @@ from sqlalchemy import text
 import fused_engine.predict as pred_mod
 import fused_engine.review as rev_mod
 import fused_engine.training as tr_mod
-from fused_engine.api.routers.dashboard import (
-    compute_ht_f1_ci95,
-    compute_ht_f1_ci95_bounds,
-    compute_ht_manski_f1_bounds,
-    compute_ht_precision_recall_ci95,
-    ht_linearized_f1_variance,
-    ht_linearized_precision_variance,
-    ht_linearized_recall_variance,
-)
+from fused_engine.api.routers.dashboard import compute_ht_f1_ci95_bounds, compute_ht_manski_f1_bounds, compute_ht_precision_recall_ci95, ht_linearized_f1_variance, ht_linearized_precision_variance, ht_linearized_recall_variance
 from fused_engine.errors import FuseProblemError
 from fused_engine.jobs.context import JobContext
 from fused_engine.jobs.manager import job_manager
@@ -499,14 +491,14 @@ def test_compute_ht_f1_ci95_finite_population_and_incomplete_band_guards() -> No
         {"band_id": 1, "clerical_match_score": 1.0, "match_weight": 2.0, "found_by_blocking_rules": True},
         {"band_id": 1, "clerical_match_score": 0.0, "match_weight": 1.5, "found_by_blocking_rules": True},
     ]
-    assert compute_ht_f1_ci95(rows, [2.0, 2.0, 0.0, 0.0], 0.0) == 0.0
-    ci_pos = compute_ht_f1_ci95(rows, [200.0, 100.0, 0.0, 0.0], 0.0)
+    assert compute_ht_f1_ci95_bounds(rows, [2.0, 2.0, 0.0, 0.0], 0.0)[0] == 0.0
+    ci_pos = compute_ht_f1_ci95_bounds(rows, [200.0, 100.0, 0.0, 0.0], 0.0)[0]
     assert ci_pos is not None
     assert 0.0 < ci_pos <= 1.0
-    assert compute_ht_f1_ci95(rows, [200.0, 100.0, 50.0, 0.0], 0.0) is None
-    assert compute_ht_f1_ci95(rows, [], 0.0) is None
-    assert compute_ht_f1_ci95([rows[0], rows[2], rows[3]], [200.0, 100.0, 0.0, 0.0], 0.0) is None
-    assert compute_ht_f1_ci95([rows[0], rows[1]], [200.0, 0.0, 0.0, 0.0], 0.0) is None
+    assert compute_ht_f1_ci95_bounds(rows, [200.0, 100.0, 50.0, 0.0], 0.0)[0] is None
+    assert compute_ht_f1_ci95_bounds(rows, [], 0.0)[0] is None
+    assert compute_ht_f1_ci95_bounds([rows[0], rows[2], rows[3]], [200.0, 100.0, 0.0, 0.0], 0.0)[0] is None
+    assert compute_ht_f1_ci95_bounds([rows[0], rows[1]], [200.0, 0.0, 0.0, 0.0], 0.0)[0] is None
 
 
 @pytest.mark.asyncio
@@ -668,7 +660,6 @@ def test_h1_zero_hit_band0_guards_var_zero_and_folds_clopper_pearson_lower_bound
     # Exhausted Band 3 (FPC=0) + 0/250 hits in Band 0 (N0=100250): var_f1 == 0 with incomplete sampling -> f1_ci95 is None, ci_95 carries CP bound
     sym, bounds = compute_ht_f1_ci95_bounds(rows_exhausted, [100_250.0, 0.0, 0.0, 50.0], 0.0)
     assert sym is None
-    assert compute_ht_f1_ci95(rows_exhausted, [100_250.0, 0.0, 0.0, 50.0], 0.0) is None
     assert bounds is not None
     e_zero = 100_000.0 * (1.0 - math.pow(0.05, 1.0 / 250.0))
     exp_lo = round(80.0 / (90.0 + e_zero), 4)
@@ -1102,10 +1093,9 @@ def test_recall_band0_clopper_pearson_with_fp_and_all_fp_strata() -> None:
     p_ci, r_ci = compute_ht_precision_recall_ci95(b0_tn_fp + b3_rows, [5000.0, 0.0, 0.0, 400.0], 0.0)
     assert p_ci is not None
     assert r_ci is not None
-    e_zero = (5000.0 - 100.0) * (-math.expm1(math.log(0.05) / 100.0))
-    exp_lo = round(320.0 / (320.0 + e_zero), 4)
-    assert r_ci[0] == pytest.approx(0.6867, abs=1e-4)
-    assert r_ci[0] <= exp_lo
+    # Exact Wendell-Schmee hypergeometric 95% upper bound for N=5000, n=100 is 146.
+    exp_lo = round(320.0 / (320.0 + 146.0), 4)
+    assert r_ci[0] == pytest.approx(exp_lo, abs=1e-4)
     assert r_ci[1] == pytest.approx(1.0, abs=1e-4)
 
     # [100, 0, 100, 0]: 0 TNs, all 100 sampled pairs are FP -> no TN pool for hidden FNs, must NOT trigger CP
@@ -1243,3 +1233,17 @@ def test_sample_holdout_bands_defaults_and_partial_source_col_guard() -> None:
         assert res_part["pairs"][0]["canon_src_l"] == "default"
     finally:
         con.close()
+
+
+def test_precision_zero_fp_incomplete_tp_stratum_unaffected_by_band0_negatives() -> None:
+    """Verify W3-S2-04: zero-FP incomplete TP stratum yields valid Precision CI while Band-0 all-negative TNs never widen Precision."""
+    b0_neg = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True}] * 100
+    b3_tp_only = [{"band_id": 3, "clerical_match_score": 1.0, "match_weight": 6.0, "found_by_blocking_rules": True}] * 100
+    p_ci_big_b0, r_ci_big_b0 = compute_ht_precision_recall_ci95(b0_neg + b3_tp_only, [5000.0, 0.0, 0.0, 400.0], 0.0)
+    p_ci_census_b0, _ = compute_ht_precision_recall_ci95(b0_neg + b3_tp_only, [100.0, 0.0, 0.0, 400.0], 0.0)
+    assert p_ci_big_b0 is not None
+    assert p_ci_big_b0 == p_ci_census_b0
+    assert 0.90 < p_ci_big_b0[0] < 0.98
+    assert p_ci_big_b0[1] == 1.0
+    assert r_ci_big_b0 is not None
+    assert r_ci_big_b0[0] < 1.0

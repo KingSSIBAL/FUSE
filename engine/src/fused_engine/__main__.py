@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("fused_engine.sidecar")
 _FAULT_LOG_HANDLE: TextIO | None = None
+_LOOPBACK_HOSTS: dict[str, str] = {"127.0.0.1": "127.0.0.1", "::1": "::1", "[::1]": "::1", "localhost": "localhost"}
 
 
 def _enable_native_faulthandler() -> None:
@@ -52,10 +53,17 @@ def parse_port(value: str) -> int:
     return port
 
 
+def parse_host(value: str) -> str:
+    norm = value.strip().lower()
+    if norm not in _LOOPBACK_HOSTS:
+        raise argparse.ArgumentTypeError(f"Host must be loopback (127.0.0.1, ::1, or localhost), got {value!r}")
+    return _LOOPBACK_HOSTS[norm]
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="fused-engine", description="FUSE backend engine sidecar.")
     p.add_argument("--port", type=parse_port, default=0)
-    p.add_argument("--host", type=str, default="127.0.0.1")
+    p.add_argument("--host", type=parse_host, default="127.0.0.1")
     lvls = ["critical", "error", "warning", "info", "debug", "trace"]
     p.add_argument("--log-level", type=str, default="info", choices=lvls)
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -105,6 +113,9 @@ def _check_vc_redistributable() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if not (os.environ.get("FUSED_TOKEN") or "").strip():
+        sys.stderr.write("ERROR: FUSED_TOKEN environment variable must be set and non-empty.\n")
+        return 2
     _enable_native_faulthandler()
     _check_vc_redistributable()
     from fused_engine.app import create_app

@@ -7,7 +7,9 @@ import io
 import json
 import os
 import re
+import threading
 import unicodedata
+import uuid
 import weakref
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -19,13 +21,15 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from fused_engine.errors import FuseProblemError
 from fused_engine.export import resolve_export_destination
 from fused_engine.ingest import sniff_csv_charset, validate_local_file_path
-from fused_engine.sqlutil import resolve_resources_dir, sql_str
+from fused_engine.sqlutil import replace_atomic, resolve_resources_dir, sql_str
 from fused_engine.storage.database import create_session_factory, create_sqlite_engine, init_db, with_db_retry
 from fused_engine.storage.models import Synonym, _utc_now, _uuid7_str
 
 _G_FAC: Any = None
+_G_FAC_LOCK = threading.Lock()
 _SEEDS: dict[str, str] = {"company_suffixes": "company_legal_forms.csv", "address_terms": "address_terms.csv", "person_names": "person_given_names.csv"}
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+_FORMULA_OPS = ("=", "+", "-", "@")
 _NFKC_COMPAT_FROM = "".join(chr(c) for c in range(0xFF01, 0xFF5F)) + "\u3000\u00a0"
 _NFKC_COMPAT_TO = "".join(chr(c) for c in range(0x21, 0x7F)) + "  "
 _NFKC_LIGATURES: tuple[tuple[str, str], ...] = (("\ufb00", "ff"), ("\ufb01", "fi"), ("\ufb02", "fl"), ("\ufb03", "ffi"), ("\ufb04", "ffl"), ("\ufb05", "st"), ("\ufb06", "st"))
@@ -40,11 +44,11 @@ def compile_nfkc_sql(input_expr: str) -> str:
 
 
 def _sanitize_formula(val: str) -> str:
-    return f"'{val}" if val and val.startswith(_FORMULA_PREFIXES) else val
+    return f"'{val}" if val and (val.startswith(_FORMULA_PREFIXES) or val.lstrip().startswith(_FORMULA_OPS)) else val
 
 
 def _norm_term(s: str) -> str:
-    return unicodedata.normalize("NFKC", str(s)).casefold().strip()
+    return unicodedata.normalize("NFKC", str(s)).lower().strip()
 
 
 def _ph_sql(idx: int) -> str:
@@ -83,9 +87,9 @@ def compile_synonym_replace_sql(input_expr: str, mapping: Any, *, chunk_size: in
     cur = f"REPLACE({compile_nfkc_sql(input_expr)}, chr(1), chr(1) || chr(2))"
     step = max(1, int(chunk_size))
     for i in range(0, len(its), step):
-        cur = f"(SELECT {_compile_match_chunk_expr(its[i : i + step])} FROM (SELECT {cur} AS __v))"
+        cur = f"(SELECT {_compile_match_chunk_expr(its[i : i + step])} FROM (SELECT {cur} AS __v))"  # noqa: S608
     for i in range(0, len(its), step):
-        cur = f"(SELECT {_compile_unshield_chunk_expr(its[i : i + step])} FROM (SELECT {cur} AS __v))"
+        cur = f"(SELECT {_compile_unshield_chunk_expr(its[i : i + step])} FROM (SELECT {cur} AS __v))"  # noqa: S608
     return f"CAST(REPLACE({cur}, chr(1) || chr(2), chr(1)) AS VARCHAR)"
 
 
@@ -133,46 +137,69 @@ def _register_test_engine_cleanup(project_store: Any, engine: Any) -> None:
     engines.append(engine)
 
 
+def _resolve_pytest_global_factory(project_store: Any, dd: str) -> Any:
+    cache = getattr(project_store, "_test_global_cache", None) if project_store is not None else None
+    if cache is not None and cache[0] == dd:
+        return cache[1]
+    if dd:
+        b = _global_data_dir(dd)
+        b.mkdir(parents=True, exist_ok=True)
+        db_target: str | Path = b / "global_libraries.sqlite"
+    else:
+        db_target = ":memory:"
+    e = create_sqlite_engine(db_target)
+    init_db(e)
+    fac = create_session_factory(e)
+    if project_store is not None:
+        project_store._test_global_cache = (dd, fac)
+        _register_test_engine_cleanup(project_store, e)
+    return fac
+
+
+def _ensure_global_factory(dd: str) -> Any:
+    global _G_FAC
+    if _G_FAC is not None:
+        return _G_FAC
+    with _G_FAC_LOCK:
+        if _G_FAC is None:
+            b = _global_data_dir(dd)
+            b.mkdir(parents=True, exist_ok=True)
+            e = create_sqlite_engine(b / "global_libraries.sqlite")
+            init_db(e)
+            _G_FAC = create_session_factory(e)
+        return _G_FAC
+
+
 def resolve_library_export_path(destination_path: str | Path, project_store: Any) -> Path:
     try:
-        dest = resolve_export_destination(destination_path, project_store)
-        if dest.suffix.lower() != ".csv":
-            raise ValueError(f"Destination path must end with '.csv': {str(destination_path).strip()}")
-        return dest
+        return resolve_export_destination(destination_path, project_store, allowed_suffixes=(".csv",))
     except (ValueError, OSError) as exc:
         raise FuseProblemError(status_code=400, detail=str(exc), code="INVALID_EXPORT_PATH", remediation="Provide a valid destination path ending in .csv.") from exc
 
 
+def _write_library_csv_atomic(dest: Path, csv_data: str) -> Path:
+    tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(csv_data, encoding="utf-8", newline="")
+        replace_atomic(tmp, dest)
+        return dest
+    except OSError as exc:
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise FuseProblemError(status_code=400, detail=str(exc), code="INVALID_EXPORT_PATH", remediation="Provide a valid destination path ending in .csv.") from exc
+
+
+def _canon_cat(cat: Any) -> Any:
+    return "person_names" if cat == "given_names" else cat
+
+
 class SynonymStore:
     def __init__(self, project_store: Any, global_session_factory: Any = None) -> None:
-        global _G_FAC
         self.project_store, f = project_store, global_session_factory
-        pt = "PYTEST_CURRENT_TEST" in os.environ
         dd = (os.environ.get("FUSED_DATA_DIR") or "").strip()
         if not f:
-            if pt:
-                cache = getattr(project_store, "_test_global_cache", None) if project_store is not None else None
-                if cache is not None and cache[0] == dd:
-                    f = cache[1]
-                else:
-                    if dd:
-                        b = _global_data_dir(dd)
-                        b.mkdir(parents=True, exist_ok=True)
-                        db_target: str | Path = b / "global_libraries.sqlite"
-                    else:
-                        db_target = ":memory:"
-                    e = create_sqlite_engine(db_target)
-                    init_db(e)
-                    f = create_session_factory(e)
-                    if project_store is not None:
-                        project_store._test_global_cache = (dd, f)
-                        _register_test_engine_cleanup(project_store, e)
-            elif not _G_FAC:
-                b = _global_data_dir(dd)
-                b.mkdir(parents=True, exist_ok=True)
-                e = create_sqlite_engine(b / "global_libraries.sqlite")
-                init_db(e)
-                f = _G_FAC = create_session_factory(e)
+            f = _resolve_pytest_global_factory(project_store, dd) if "PYTEST_CURRENT_TEST" in os.environ else _ensure_global_factory(dd)
         self.global_session_factory = g = f or _G_FAC
         self._s = ("project", "global") if g else ("project",)
         self.last_export_count = 0
@@ -184,17 +211,16 @@ class SynonymStore:
             yield s
 
     def _all(self, *scs: str, k: str = "") -> list[Synonym]:
-        c, out = ("person_names" if k == "given_names" else k), list[Synonym]()
+        c, out = _canon_cat(k), list[Synonym]()
         if c in _SEEDS:
             with self._get_session("global") as s:
                 has_seed = s.scalars(select(Synonym.id).where(Synonym.category == c).limit(1)).first() is not None
             if not has_seed:
                 self.seed_default_libraries()
+        cats = ("person_names", "given_names") if c == "person_names" else ((c,) if c else ())
         for sc in scs or self._s:
             with self._get_session(sc) as s:
-                stmt = select(Synonym)
-                if c:
-                    stmt = stmt.where(Synonym.category.in_([c, k]))
+                stmt = select(Synonym).where(Synonym.category.in_(cats)) if cats else select(Synonym)
                 out.extend(s.scalars(stmt))
         return out
 
@@ -204,9 +230,10 @@ class SynonymStore:
         proj_heads = {_norm_term(p.term) for p in projs if p.term}
         proj_terms = {_norm_term(v) for p in projs for v in (p.term, *(p.variants_json or ())) if v}
         proj_canons = {_norm_term(p.canonical) for p in projs if p.canonical}
-        kept_globs = [g for g in globs if _norm_term(g.term) not in proj_heads and _norm_term(g.canonical) not in proj_terms and not ({_norm_term(v) for v in (g.term, *(g.variants_json or ())) if v} & proj_canons)]
-        raw = {_norm_term(v): e.canonical for e in (*kept_globs, *projs) for v in (e.term, *(e.variants_json or ())) if v}
-        d = {k: v for k, v in raw.items() if _norm_term(k) != _norm_term(v)}
+        kept_globs = [g for g in globs if _norm_term(g.term) not in proj_heads and _norm_term(g.canonical) not in proj_terms]
+        raw = {nv: g.canonical for g in kept_globs for v in (g.term, *(g.variants_json or ())) if v and (nv := _norm_term(v)) and not (nv in proj_canons and nv != _norm_term(g.canonical))}
+        raw.update({_norm_term(v): p.canonical for p in projs for v in (p.term, *(p.variants_json or ())) if v})
+        d = {k: v for k, v in raw.items() if k and k != _norm_term(v)}
         return dict(sorted(d.items(), key=lambda kv: -len(kv[0])))
 
     @with_db_retry()
@@ -226,13 +253,14 @@ class SynonymStore:
             return s.scalars(q).first()
 
     def list_synonyms(self, category: Any = None, scope: Any = None, **kw: Any) -> Any:
-        category = "person_names" if category == "given_names" else category
+        cc = _canon_cat(category)
         q, o, d = _norm_term(kw.get("search") or ""), kw.get("offset", 0), dict[Any, Synonym]()
         for i, e in enumerate(self._all(*((scope,) if scope else ()), k=category or "")):
-            if category in (None, e.category) and scope in (None, e.scope):
-                d.setdefault(i if scope else (e.category, _norm_term(e.term)), e)
+            ec = _canon_cat(e.category)
+            if cc in (None, ec) and scope in (None, e.scope):
+                d.setdefault(i if scope else (ec, _norm_term(e.term)), e)
         rows = [e for e in d.values() if not q or q in _norm_term(f"{e.term}\0{e.canonical}\0{e.category}\0" + "\0".join(str(v) for v in (e.variants_json or ())))]
-        u = sorted(rows, key=lambda x: (x.category, _norm_term(x.term)))
+        u = sorted(rows, key=lambda x: (_canon_cat(x.category), _norm_term(x.term)))
         uncon = bool(kw.get("unconstrained_export", False))
         lim = None if uncon else kw.get("limit", 50)
         end = None if lim is None else o + lim
@@ -306,13 +334,10 @@ class SynonymStore:
         writer = csv.DictWriter(buf, fieldnames=["category", "term", "canonical", "variants", "scope"], lineterminator="\n")
         writer.writeheader()
         for item in items:
-            writer.writerow({"category": _sanitize_formula(item.category), "term": _sanitize_formula(item.term), "canonical": _sanitize_formula(item.canonical), "variants": json.dumps(item.variants_json or []), "scope": item.scope})
+            writer.writerow(
+                {"category": _sanitize_formula(item.category), "term": _sanitize_formula(item.term), "canonical": _sanitize_formula(item.canonical), "variants": json.dumps(item.variants_json or []), "scope": _sanitize_formula(item.scope)}
+            )
         csv_data = buf.getvalue()
         if destination_path is not None:
-            dest = resolve_library_export_path(destination_path, self.project_store)
-            try:
-                dest.write_text(csv_data, encoding="utf-8", newline="")
-                return dest
-            except OSError as exc:
-                raise FuseProblemError(status_code=400, detail=str(exc), code="INVALID_EXPORT_PATH", remediation="Provide a valid destination path ending in .csv.") from exc
+            return _write_library_csv_atomic(resolve_library_export_path(destination_path, self.project_store), csv_data)
         return csv_data

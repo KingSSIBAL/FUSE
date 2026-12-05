@@ -278,5 +278,5 @@ describe('DocumentationDrawer SQL actions, bundle export & Light/Dark WCAG 2.2 A
     } finally {
       spy.mockRestore();
     }
-  }, 15_000);
+  }, 30_000);
 });

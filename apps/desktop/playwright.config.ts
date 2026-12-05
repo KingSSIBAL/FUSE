@@ -78,7 +78,7 @@ export default defineConfig({
       url: `${backendUrl}/api/v1/health`,
       reuseExistingServer: false,
       timeout: 60_000,
-      env: { ...process.env, FUSED_TOKEN: backendToken, FUSED_DATA_DIR: dataDir, FUSE_LOG_DIR: logDir },
+      env: { ...process.env, FUSE_DEV_MODE: '1', FUSED_TOKEN: backendToken, FUSED_DATA_DIR: dataDir, FUSE_LOG_DIR: logDir },
     },
     {
       command: frontendCommand,

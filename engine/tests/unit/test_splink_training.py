@@ -4,20 +4,29 @@ from __future__ import annotations
 
 import math
 import tempfile
+import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
 import splink.comparison_library as cl
+import sqlglot
 from hypothesis import given
 from hypothesis import settings as hyp_settings
 from hypothesis import strategies as st
+from sqlglot import exp
 
-from fused_engine.splink_layer import _compat, predict, training
+from fused_engine.splink_layer import _compat, evaluation, predict, training, type_align
 
 if TYPE_CHECKING:
     import duckdb
+
+
+def _pw_metrics(con: duckdb.DuckDBPyConnection, scored_table: str, truth_table: str, uid_col: str, clean_truth_sql: str, **kw: Any) -> dict[str, float]:
+    tw = kw.pop("threshold_weight", 0.0)
+    recs = training.compute_splink_pairwise_truth_space(con, scored_table, truth_table, uid_col, clean_truth_sql, **kw)
+    return training.extract_truth_space_metrics_at_threshold(recs, threshold_weight=tw)
 
 
 def test_dirichlet_shrinkage_prior_preserves_default_m_probabilities(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
@@ -298,7 +307,7 @@ def test_dirichlet_shrinkage_rejects_invalid_fixed_m_probabilities(ephemeral_duc
     levels = [lv for lv in linker._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
     for lv, prob in zip(levels, fixed_values, strict=True):
         if prob is not None:
-            _compat.set_level_probability(lv, "m", prob)
+            lv.__dict__["_m_probability"] = prob
             lv._fix_m_probability = True
     with pytest.raises(ValueError, match="Fixed m probabilities"):
         training.estimate_m_from_pairwise_labels(linker, "lbl_inv_fix")
@@ -479,9 +488,9 @@ def test_training_normalizes_link_type_variants(ephemeral_duckdb_con: duckdb.Duc
     c_up = training.count_splink_comparisons_from_blocking_rules(con, ["lt_a", "lt_b"], ["l.fn = r.fn"], link_type="LINK_AND_DEDUPE")
     c_lo = training.count_splink_comparisons_from_blocking_rules(con, ["lt_a", "lt_b"], ["l.fn = r.fn"], link_type="LINK_ONLY")
     c_de = training.count_splink_comparisons_from_blocking_rules(con, ["lt_a", "lt_b"], ["l.fn = r.fn"], link_type="dedupe")
-    m_ld = training.compute_splink_pairwise_truth_metrics(con, "lt_scored", "lt_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_dedupe")
-    m_up = training.compute_splink_pairwise_truth_metrics(con, "lt_scored", "lt_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="LINK_AND_DEDUPE")
-    m_lo = training.compute_splink_pairwise_truth_metrics(con, "lt_scored", "lt_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="LINK_ONLY")
+    m_ld = _pw_metrics(con, "lt_scored", "lt_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_dedupe")
+    m_up = _pw_metrics(con, "lt_scored", "lt_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="LINK_AND_DEDUPE")
+    m_lo = _pw_metrics(con, "lt_scored", "lt_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="LINK_ONLY")
 
     # Assert
     assert c_ld[0]["marginal_comparison_count"] == 3
@@ -693,7 +702,7 @@ def test_pairwise_truth_metrics_single_dedupe_ignores_provenance_source_dataset(
     )
 
     # Act
-    metrics = training.compute_splink_pairwise_truth_metrics(con, "hosp_scored", "hosp_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe_only", single_dedupe=True, threshold_weight=0.0)
+    metrics = _pw_metrics(con, "hosp_scored", "hosp_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="dedupe_only", single_dedupe=True, threshold_weight=0.0)
 
     # Assert
     assert metrics["precision"] == pytest.approx(1.0)
@@ -977,14 +986,14 @@ def test_compute_pr_auc_davis_goadrich_nonlinear_ties_and_fallbacks() -> None:
     pure_tp = [{"truth_threshold": 2.0, "recall": 0.5, "precision": 0.5, "tp": 1.0, "fp": 1.0, "p": 2.0}, {"truth_threshold": 1.0, "recall": 1.0, "precision": 2.0 / 3.0, "tp": 2.0, "fp": 1.0, "p": 2.0}]
     assert training.compute_pr_auc(pure_tp) == pytest.approx(0.547267, abs=1e-5)
 
-    # Count-less rows fall back cleanly to step-rule; NaN and non-increasing recall rows skipped
+    # Count-less rows fall back cleanly to step-rule (0.5*1.0 + 0.5*0.5 = 0.75); NaN and non-increasing recall rows skipped
     no_counts = [
         {"truth_threshold": 2.0, "recall": float("nan"), "precision": 1.0},
         {"truth_threshold": 1.5, "recall": 0.5, "precision": 1.0},
         {"truth_threshold": 1.0, "recall": 0.5, "precision": 0.2},
         {"truth_threshold": 0.0, "recall": 1.0, "precision": 0.5},
     ]
-    assert training.compute_pr_auc(no_counts) == pytest.approx(1.0)
+    assert training.compute_pr_auc(no_counts) == pytest.approx(0.75)
 
 
 def test_compute_pr_auc_pure_fp_intermediate_and_mutation_guards() -> None:
@@ -1005,3 +1014,197 @@ def test_compute_pr_auc_pure_fp_intermediate_and_mutation_guards() -> None:
         {"truth_threshold": 1.0, "recall": 0.8, "precision": 0.5, "tp": 0.0, "fp": 2.0},
     ]
     assert training.compute_pr_auc(step_fb) == pytest.approx(0.5 * 0.8 + 0.3 * 0.5, abs=1e-5)
+
+
+def test_t5_02_p2_a5_02_and_p2_a5_03_multi_source_block_skew_fixes(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify T5-02 auto-inferred array explosion, P2-A5-02 _format_table_where suffix preservation, and P2-A5-03 3+ source asymmetric block counts."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE arr3_a (unique_id INT, tags VARCHAR[]); INSERT INTO arr3_a VALUES (1, ['tok1', 'tok2']); "
+        "CREATE TABLE arr3_b (unique_id INT, tags VARCHAR[]); INSERT INTO arr3_b VALUES (10, ['tok1', 'other']); "
+        "CREATE TABLE arr3_c (unique_id INT, tags VARCHAR[]); INSERT INTO arr3_c VALUES (20, ['tok1', 'third']);"
+    )
+    arr_blocks = dict(training.compute_splink_n_largest_blocks(con, ["arr3_a", "arr3_b", "arr3_c"], "array_has_any(l.tags, r.tags)", "", 1, link_type="link_only", arrays_to_explode=None))
+    assert arr_blocks.get("tok1") == 3
+
+    t_cols = {"unique_id", "code_l", "fn"}
+    assert training._format_table_where("code_l IS NOT NULL AND l.code_l = 'A'", t_cols, 0, multi=True) == "NOT code_l IS NULL AND code_l = 'A'"
+    assert training._format_table_where("r.code_l = 'B'", t_cols, 1, multi=True) == "code_l = 'B'"
+    assert training._format_table_where("fn_l IS NOT NULL", t_cols, 0, multi=True) == "NOT fn IS NULL"
+
+    con.execute(
+        "CREATE TABLE asym3_a (unique_id INT, code VARCHAR, parent_code VARCHAR); INSERT INTO asym3_a VALUES (1, 'K1', 'NONE'); "
+        "CREATE TABLE asym3_b (unique_id INT, code VARCHAR, parent_code VARCHAR); INSERT INTO asym3_b VALUES (2, 'K2', 'K1'), (3, 'K1', 'K1'); "
+        "CREATE TABLE asym3_c (unique_id INT, code VARCHAR, parent_code VARCHAR); INSERT INTO asym3_c VALUES (4, 'NONE', 'K2'), (5, 'NONE', 'K1');"
+    )
+    asym_blocks = dict(training.compute_splink_n_largest_blocks(con, ["asym3_a", "asym3_b", "asym3_c"], "l.code = r.parent_code", "", 1, link_type="link_only"))
+    assert asym_blocks == {"K1": 4, "K2": 2}
+
+
+def test_t5_03_pa1_a5_09_pa2_a5_03_pa2_a5_06_and_pa2_a5_07_evaluation_fixes(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify T5-03 custom source_dataset holdout join, PA1-A5-09 lock-free HT eval, PA2-A5-03 float guards, PA2-A5-06 pure-EQ joins, and PA2-A5-07 SQL helpers."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE ho_concat (unique_id INT, origin_src VARCHAR, fn VARCHAR); "
+        "INSERT INTO ho_concat VALUES (1, 'ho_ca', 'Alice'), (2, 'ho_ca', 'Bob'), (1, 'ho_cb', 'Alice'), (2, 'ho_cb', 'Carol'); "
+        "CREATE TABLE ho_clbl (unique_id_l INT, source_dataset_l VARCHAR, unique_id_r INT, source_dataset_r VARCHAR, clerical_match_score DOUBLE, band_id INT); "
+        "INSERT INTO ho_clbl VALUES (1, 'ho_ca', 1, 'ho_cb', 1.0, 3), (1, 'ho_ca', 2, 'ho_cb', 0.0, 0);"
+    )
+    lnk_cust_src = predict.create_splink_linker(
+        con, "ho_concat", {"link_type": "link_only", "source_dataset_column_name": "origin_src", "probability_two_random_records_match": 0.2, "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False
+    )
+    ho_rows = training.score_holdout_labels_with_linker(lnk_cust_src, "ho_clbl", require_bands=True)
+    assert {(r["uid_l"], r["src_l"], r["uid_r"], r["src_r"], r["band_id"]) for r in ho_rows} == {("1", "ho_ca", "1", "ho_cb", 3), ("1", "ho_ca", "2", "ho_cb", 0)}
+    _, ho_m = training.evaluate_holdout_with_linker(lnk_cust_src, "ho_clbl", {0: 5, 3: 5})
+    assert ho_m["f1"] == pytest.approx(1.0)
+
+    ht_sql = "SELECT 0 AS band_id, 1.0::DOUBLE AS clerical_match_score, 2.5::DOUBLE AS match_weight, TRUE AS found_by_blocking_rules"
+    ready = threading.Event()
+    release = threading.Event()
+
+    def _hold_lock() -> None:
+        with training.SPLINK_BLOCKING_ANALYSIS_LOCK:
+            ready.set()
+            release.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_lock)
+    holder.start()
+    try:
+        assert ready.wait(timeout=2.0)
+        ht_out = training.compute_horvitz_thompson_truth_space_from_scored(con, ht_sql, {0: 4.0})
+        assert len(ht_out) == 1
+    finally:
+        release.set()
+        holder.join(timeout=2.0)
+    assert con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '_fuse_ht_lbls_%'").fetchall() == []
+
+    for bad_pops in ({0: float("nan")}, {0: float("inf")}, {0: True}, [float("-inf")]):
+        with pytest.raises(ValueError, match="Band population"):
+            training.compute_horvitz_thompson_truth_space_from_scored(con, ht_sql, bad_pops)
+    for bad_ta in (float("nan"), float("inf"), False):
+        with pytest.raises(ValueError, match="threshold_actual"):
+            training.compute_horvitz_thompson_truth_space_from_scored(con, ht_sql, {0: 2.0}, threshold_actual=bad_ta)
+    for bad_rn in (0.0, -0.5, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="match_weight_round_to_nearest"):
+            training.compute_horvitz_thompson_truth_space_from_scored(con, ht_sql, {0: 2.0}, match_weight_round_to_nearest=bad_rn)
+
+
+def test_pa2_a5_06_and_pa2_a5_07_pairwise_truth_ast_and_sql_helpers(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify PA2-A5-06 pure column-equality ON predicates and PA2-A5-07 SQL helper functions."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE eq_truth (unique_id VARCHAR, source_dataset VARCHAR, cluster INT); INSERT INTO eq_truth VALUES ('1', 'a', 1), ('2', 'b', 1); "
+        "CREATE TABLE eq_scored (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO eq_scored VALUES ('1', 'a', '2', 'b', 4.0);"
+    )
+    ctes_sql, _ = evaluation._pairwise_truth_ctes_sql(con, "eq_scored", "eq_truth", "unique_id", "CAST(cluster AS VARCHAR)", link_type="link_only")
+    parsed_q = sqlglot.parse_one(f"{ctes_sql} SELECT * FROM sn", read="duckdb")
+    sn_cte = next(c for c in parsed_q.find_all(exp.CTE) if c.alias_or_name == "sn")
+    joins = list(sn_cte.find_all(exp.Join))
+    assert len(joins) == 6
+    for jn in joins:
+        on_expr = jn.args.get("on")
+        assert isinstance(on_expr, exp.EQ)
+        assert isinstance(on_expr.left, exp.Column)
+        assert isinstance(on_expr.right, exp.Column)
+
+    assert training.resolve_int_uid_sql_type([]) is None
+    assert training.resolve_int_uid_sql_type(["BIGINT", "VARCHAR"]) is None
+    assert training.resolve_int_uid_sql_type(["INT", "BIGINT"]) == "BIGINT"
+    assert training.resolve_int_uid_sql_type(["UBIGINT", "UBIGINT"]) == "UBIGINT"
+    assert training.resolve_int_uid_sql_type(["UBIGINT", "INTEGER"]) == "HUGEINT"
+    assert training.resolve_int_uid_sql_type(["HUGEINT", "INT"]) == "HUGEINT"
+    assert training.resolve_int_uid_sql_type(["UHUGEINT", "UBIGINT"]) == "UHUGEINT"
+    assert training.resolve_int_uid_sql_type(["UHUGEINT", "BIGINT"]) == "HUGEINT"
+
+    assert training.cutpoint_band_case_sql("w", ()) == "0::INTEGER"
+    cp_sql = training.cutpoint_band_case_sql("w", (-4.0, 0.0, 4.0))
+    got_bands = [int(r[0]) for r in con.execute(f"SELECT {cp_sql} FROM (VALUES (-4.1), (-4.0), (-0.1), (0.0), (3.9), (4.0)) AS t(w)").fetchall()]
+    assert got_bands == [0, 1, 1, 2, 2, 3]
+
+
+def test_em_and_prior_validation_and_simplex_edge_branches(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Cover simplex k=0/1/floor, EM tolerance/max_iterations & missing-rule guards, and prior synth-UID & error branches in em.py."""
+    con = ephemeral_duckdb_con
+    assert training._project_bounded_simplex([], 1.0) == []
+    assert training._project_bounded_simplex([0.5], 0.8) == [pytest.approx(0.8)]
+    assert training._project_bounded_simplex([0.5, 0.5], 1e-7, floor=1e-6) == [1e-6, 1e-6]
+
+    con.execute("CREATE TABLE no_uid_tbl (fn VARCHAR, sn VARCHAR); INSERT INTO no_uid_tbl VALUES ('Ada', 'Lovelace'), ('Ada', 'Byron');")
+    con.execute("CREATE TABLE empty_prior_tbl (unique_id INT, fn VARCHAR);")
+    p_nouid = training.estimate_probability_two_random_records_match(con, "no_uid_tbl", "l.fn = r.fn")
+    assert p_nouid > 0.1
+    p_seq = training.estimate_probability_two_random_records_match(con, "no_uid_tbl", "l.fn = r.fn", input_tables=["no_uid_tbl", "no_uid_tbl"], link_type="link_only")
+    assert p_seq > 0.1
+
+    lnk = predict.create_splink_linker(con, {"u": con.sql("SELECT 1 AS unique_id, 'Ada' AS fn UNION ALL SELECT 2, 'Ada'")}, {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False)
+    training.estimate_parameters_using_expectation_maximisation(lnk, "l.fn = r.fn", max_iterations=5, tolerance=1e-3)
+
+    for bad_call in (
+        lambda: training.estimate_parameters_using_expectation_maximisation(lnk, None),
+        lambda: training.estimate_m_from_pairwise_labels(lnk, None),
+        lambda: training.estimate_m_from_pairwise_labels(lnk, "missing_lbl_tbl"),
+        lambda: training.estimate_m_from_pairwise_labels(lnk, "empty_prior_tbl"),
+        lambda: training.estimate_probability_two_random_records_match(con, "no_uid_tbl", "l.fn = r.fn", recall=0.0),
+        lambda: training.estimate_probability_two_random_records_match(con, "empty_prior_tbl", "l.fn = r.fn"),
+        lambda: training.estimate_probability_two_random_records_match(con, "missing_prior_tbl", "l.fn = r.fn"),
+    ):
+        with pytest.raises(ValueError, match=r"(blocking_rule|labels_table_name|Failed to query|0 records|must be in)"):
+            bad_call()
+
+
+@st.composite
+def _pr_auc_row_strategy(draw: st.DrawFn) -> dict[str, Any]:
+    val_s = st.one_of(st.floats(-5.0, 25.0, allow_nan=False, allow_infinity=False), st.sampled_from([float("nan"), float("inf"), float("-inf")]), st.booleans(), st.none())
+    row: dict[str, Any] = {"truth_threshold": draw(val_s), "recall": draw(val_s), "precision": draw(val_s)}
+    if draw(st.booleans()):
+        row["tp"] = draw(val_s)
+        row["fp"] = draw(val_s)
+    if draw(st.booleans()):
+        row["p"] = draw(val_s)
+    return row
+
+
+@hyp_settings(max_examples=40, deadline=None)
+@given(rows=st.lists(_pr_auc_row_strategy(), min_size=0, max_size=12))
+def test_compute_pr_auc_finite_bounded_and_permutation_invariant_property(rows: list[dict[str, Any]]) -> None:
+    """Verify W3-S2-06 / W3-S3-06: compute_pr_auc is always finite in [0, 1] and invariant to row reversal."""
+    auc = training.compute_pr_auc(rows)
+    rev_auc = training.compute_pr_auc(list(reversed(rows)))
+    assert math.isfinite(auc)
+    assert 0.0 <= auc <= 1.0
+    assert auc == pytest.approx(rev_auc, abs=1e-9)
+
+
+def test_compute_pr_auc_nonfinite_fields_and_deterministic_synth_uid(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify W3-S2-06 non-finite PR-AUC field guards and M-03 deterministic synthetic __fuse_uid anchoring."""
+    con = ephemeral_duckdb_con
+    bad_rows = [
+        {"truth_threshold": float("nan"), "recall": 0.5, "precision": float("inf"), "tp": float("nan"), "fp": 0.0, "p": float("nan")},
+        {"truth_threshold": float("inf"), "recall": 0.5, "precision": 0.8, "tp": 5.0, "fp": float("inf"), "p": float("inf")},
+        {"truth_threshold": 0.0, "recall": 1.0, "precision": 0.6, "tp": 10.0, "fp": 5.0, "p": float("nan")},
+    ]
+    auc = training.compute_pr_auc(bad_rows)
+    assert math.isfinite(auc)
+    assert 0.0 <= auc <= 1.0
+
+    con.execute("CREATE TABLE row_anchor_tbl (__row BIGINT, fn VARCHAR); INSERT INTO row_anchor_tbl VALUES (7, 'Ada'), (3, 'Ada');")
+    p_row = training.estimate_probability_two_random_records_match(con, "row_anchor_tbl", "l.fn = r.fn")
+    assert p_row > 0.1
+    assert type_align.deterministic_synth_uid_expr([("__row", "BIGINT"), ("fn", "VARCHAR")]) == '"__row" AS __fuse_uid'
+    ord_uid = type_align.deterministic_synth_uid_expr([("fn", "VARCHAR"), ("vec", "DOUBLE[2]")])
+    assert ord_uid == 'row_number() OVER (ORDER BY "fn", "vec") AS __fuse_uid'
+    assert type_align.deterministic_synth_uid_expr([("__fuse_uid", "VARCHAR")]) == "row_number() OVER (ORDER BY 1) AS __fuse_uid"
+
+
+def test_em_override_clone_preserves_multi_session_history_and_charts(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify multi-rule EM with max_iterations/tolerance overrides preserves _trained_m_probabilities and _em_training_sessions."""
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE em_hist (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO em_hist VALUES (1,'Ada','Lovelace'), (2,'Ada','Lovelace'), (3,'Bob','Jones'), (4,'Carol','Smith');")
+    lnk = predict.create_splink_linker(con, "em_hist", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn"), cl.ExactMatch("sn")]}, validate_settings=False)
+    training.estimate_u_using_random_sampling(lnk, max_pairs=100, seed=42)
+    training.estimate_parameters_using_expectation_maximisation(lnk, "l.fn = r.fn", max_iterations=4, tolerance=1e-3)
+    training.estimate_parameters_using_expectation_maximisation(lnk, "l.sn = r.sn", max_iterations=4, tolerance=1e-3)
+    assert len(lnk._em_training_sessions) == 2
+    charts = training.generate_model_charts(lnk)
+    assert "parameter_estimate_comparisons_chart" in charts

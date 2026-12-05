@@ -81,7 +81,10 @@ describe('NewProjectWizard step navigation and create error recovery', () => {
     await user.type(await screen.findByLabelText('Default Reviewer Handle'), 'erin');
     await user.click(screen.getByRole('button', { name: 'Create Workspace' }));
     await waitFor(() => {
-      expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('Failed to create project'));
+      expect(errSpy).toHaveBeenCalledWith(
+        'Failed to create project: Path locked',
+        'Remediation: Inspect request parameters and retry.',
+      );
     });
     expect(onClose).not.toHaveBeenCalled();
     expect(useUIStore.getState().selectedProject).toBeNull();
@@ -355,14 +358,14 @@ describe('ProjectsView Close Workspace & stale normalize reopen gate', () => {
   });
 });
 
-describe('ProjectsView unified seed: wizard Step 3, reopen hydration & Active Workspace seed input', () => {
+describe('ProjectsView unified seed: wizard Step 3, reopen hydration, Active Workspace seed input & fuse:save-active (W3-S5-06)', () => {
   beforeEach(() => {
     localStorage.setItem('fuse_intro_completed', 'true');
     useUIStore.getState().resetUIStore();
     vi.clearAllMocks();
   });
 
-  it('submits custom wizard seed when non-42 and passes Step 3 vitest-axe', async () => {
+  it('submits custom wizard seed when non-42, wires Step 3 fuse:save-active (Ctrl+S), and passes Step 3 vitest-axe', async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
     let savedSettings: Record<string, unknown> | null = null;
@@ -380,6 +383,12 @@ describe('ProjectsView unified seed: wizard Step 3, reopen hydration & Active Wo
 
     const { container } = renderWithProviders(<NewProjectWizard isOpen onClose={onClose} />);
     await user.type(await screen.findByLabelText('Project Name'), 'Seeded Wizard');
+
+    // Step 1 ignores fuse:save-active
+    const step1SaveEv = new Event('fuse:save-active', { cancelable: true });
+    window.dispatchEvent(step1SaveEv);
+    expect(step1SaveEv.defaultPrevented).toBe(false);
+
     await user.click(screen.getByRole('button', { name: 'Continue' }));
     await user.click(await screen.findByRole('button', { name: 'Continue' }));
 
@@ -389,7 +398,11 @@ describe('ProjectsView unified seed: wizard Step 3, reopen hydration & Active Wo
 
     await user.clear(wizSeedInput);
     await user.type(wizSeedInput, '1337');
-    await user.click(screen.getByRole('button', { name: 'Create Workspace' }));
+
+    // Step 3 submits via fuse:save-active (Ctrl+S)
+    const step3SaveEv = new Event('fuse:save-active', { cancelable: true });
+    window.dispatchEvent(step3SaveEv);
+    expect(step3SaveEv.defaultPrevented).toBe(true);
 
     await waitFor(() => {
       expect(onClose).toHaveBeenCalledTimes(1);
@@ -413,7 +426,16 @@ describe('ProjectsView unified seed: wizard Step 3, reopen hydration & Active Wo
     expect(useUIStore.getState().projectMetadata?.seed).toBe(42);
   });
 
-  it('hydrates cfg.seed on open and commits active-project-seed-input on Enter and blur with vitest-axe', async () => {
+});
+
+describe('ProjectsView active workspace seed & fuse:save-active (W3-S5-06)', () => {
+  beforeEach(() => {
+    localStorage.setItem('fuse_intro_completed', 'true');
+    useUIStore.getState().resetUIStore();
+    vi.clearAllMocks();
+  });
+
+  it('hydrates cfg.seed on open and commits active-project-seed-input on Enter, blur, and fuse:save-active (Ctrl+S) with vitest-axe', async () => {
     const user = userEvent.setup();
     const settingsCalls: Array<Record<string, unknown>> = [];
 
@@ -475,5 +497,23 @@ describe('ProjectsView unified seed: wizard Step 3, reopen hydration & Active Wo
       expect(settingsCalls).toEqual([{ seed: 99 }, { seed: 2026 }]);
     });
     expect(useUIStore.getState().projectMetadata?.seed).toBe(2026);
+
+    // Edit draftSeed without blurring and commit via fuse:save-active (Ctrl+S), ignoring while modal open
+    await user.clear(seedInput);
+    await user.type(seedInput, '4096');
+    useUIStore.getState().openModal('about');
+    const suppressedEv = new Event('fuse:save-active', { cancelable: true });
+    window.dispatchEvent(suppressedEv);
+    expect(suppressedEv.defaultPrevented).toBe(false);
+    expect(settingsCalls).toHaveLength(2);
+
+    useUIStore.getState().closeModal();
+    const saveEv = new Event('fuse:save-active', { cancelable: true });
+    window.dispatchEvent(saveEv);
+    expect(saveEv.defaultPrevented).toBe(true);
+    await waitFor(() => {
+      expect(settingsCalls).toEqual([{ seed: 99 }, { seed: 2026 }, { seed: 4096 }]);
+    });
+    expect(useUIStore.getState().projectMetadata?.seed).toBe(4096);
   });
 });

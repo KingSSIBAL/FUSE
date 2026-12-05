@@ -6,18 +6,23 @@ import contextlib
 import hashlib
 import json
 import uuid
+import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import duckdb
+import pyarrow.parquet as pq
+import sqlglot
+from sqlglot import exp
 
 from fused_engine.sqlutil import SAFE_IDENTIFIER_REGEX, copy_parquet_atomic, drop_rel, escape_identifier, is_valid_parquet, project_select_sql, replace_atomic, sql_str, table_exists, unquote_identifier
 
 from . import _compat as _c
 
 type _Con = duckdb.DuckDBPyConnection
-_INMEM_TF_SIGS: dict[tuple[int, str], str] = {}
+_INMEM_TF_SIGS: weakref.WeakKeyDictionary[Any, dict[str, str]] = weakref.WeakKeyDictionary()
+_SELECT_MODS = ("joins", "where", "group", "having", "limit", "offset", "sample", "distinct")
 
 
 def tf_table_name(column: str) -> str:
@@ -66,22 +71,154 @@ def _read_tf_meta_sig(meta_path: Path) -> str | None:
     return None
 
 
-def _table_col_fingerprint(con: _Con, tbl: str, qc: str) -> tuple[int, int, str]:
+def _get_inmem_sig(con: _Con, tf_view: str) -> str | None:
+    raw = getattr(con, "_raw", con)
+    with contextlib.suppress(TypeError):
+        return (_INMEM_TF_SIGS.get(raw) or {}).get(tf_view)
+    return None
+
+
+def _set_inmem_sig(con: _Con, tf_view: str, sig: str) -> None:
+    raw = getattr(con, "_raw", con)
+    with contextlib.suppress(TypeError):
+        _INMEM_TF_SIGS.setdefault(raw, {})[tf_view] = sig
+
+
+def _extract_parquet_paths(from_expr: Any) -> list[str] | None:
+    node = from_expr.this if isinstance(from_expr, exp.Table) else from_expr
+    if not isinstance(node, exp.ReadParquet) and not (isinstance(node, exp.Anonymous) and node.name.lower() == "read_parquet"):
+        return None
+    first = node.expressions[0] if node.expressions else node.this
+    inner = first.expression if isinstance(first, exp.Dot) else first
+    is_list = isinstance(inner, (exp.Array, exp.Tuple)) or (isinstance(inner, exp.Anonymous) and inner.name.lower() in {"list_value", "array_value"})
+    lits = list(inner.expressions) if is_list and inner is not None else ([first] if first is not None else [])
+    paths = [str(lit.this) for lit in lits if isinstance(lit, exp.Literal) and lit.is_string]
+    return paths if paths and len(paths) == len(lits) else None
+
+
+def _trace_select_column(sel: exp.Select, col_low: str) -> tuple[str | None, str | None, bool]:
+    has_star = False
+    for e in sel.expressions:
+        if isinstance(e, exp.Star) or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star)):
+            has_star = True
+            continue
+        if e.alias_or_name.lower() != col_low:
+            continue
+        inner = e.this if isinstance(e, exp.Alias) else e
+        if isinstance(inner, exp.Column):
+            return inner.name, None, True
+        if isinstance(inner, (exp.Cast, exp.TryCast)):
+            cast_sql = inner.to.sql(dialect="duckdb")
+            if isinstance(inner.this, exp.Null):
+                return None, cast_sql, True
+            if isinstance(inner.this, exp.Column):
+                return inner.this.name, cast_sql, True
+        return None, None, False
+    return (col_low, None, True) if has_star else (None, None, False)
+
+
+def _parse_simple_view_select(ddl: str) -> tuple[exp.Select, exp.From] | None:
+    ast = sqlglot.parse_one(ddl, read="duckdb")
+    sel = ast.expression if isinstance(ast, exp.Create) else ast
+    if not isinstance(sel, exp.Select) or any(sel.args.get(k) for k in _SELECT_MODS):
+        return None
+    from_clause = sel.args.get("from_") or sel.args.get("from")
+    return (sel, from_clause) if isinstance(from_clause, exp.From) else None
+
+
+def _step_parquet_view(ddl: str, cur_col: str, cast_chain: list[str]) -> tuple[str | None, str | None, list[str] | None]:
+    parsed = _parse_simple_view_select(ddl)
+    if parsed is None:
+        return None, None, None
+    sel, from_clause = parsed
+    next_col, cast_t, ok = _trace_select_column(sel, cur_col.lower())
+    if not ok:
+        return None, None, None
+    if cast_t:
+        cast_chain.insert(0, cast_t)
+    if next_col is None:
+        return None, None, []
+    if (pq_paths := _extract_parquet_paths(from_clause.this)) is not None:
+        return None, next_col, pq_paths
+    if isinstance(from_clause.this, exp.Table) and from_clause.this.name:
+        return from_clause.this.name, next_col, None
+    return None, None, None
+
+
+def _resolve_parquet_view_target(tbl: str, col: str, view_sqls: Mapping[str, str]) -> tuple[list[str] | None, str | None, str | None]:
+    cur_tbl = unquote_identifier(tbl)
+    cur_col = col
+    cast_chain: list[str] = []
+    for _ in range(4):
+        if (ddl := view_sqls.get(cur_tbl.lower())) is None:
+            return None, None, None
+        next_tbl, next_col, pq_paths = _step_parquet_view(ddl, cur_col, cast_chain)
+        if pq_paths is not None:
+            return pq_paths, next_col, "->".join(cast_chain) or ("SQLNULL" if not pq_paths else "")
+        if next_tbl is None or next_col is None:
+            return None, None, None
+        cur_tbl, cur_col = next_tbl, next_col
+    return None, None, None
+
+
+def _parquet_file_col_meta(pq_path: Path, col_low: str) -> tuple[Any, ...]:
+    st = pq_path.stat()
+    meta = pq.read_metadata(pq_path)
+    names_low = [str(n).lower() for n in meta.schema.names]
+    col_idx = names_low.index(col_low) if col_low in names_low else -1
+    chunks: list[tuple[int, int, int, int | None]] = []
+    if col_idx >= 0:
+        for i in range(meta.num_row_groups):
+            cc = meta.row_group(i).column(col_idx)
+            nc = getattr(cc.statistics, "null_count", None) if cc.is_stats_set else None
+            chunks.append((int(cc.num_values), int(cc.total_compressed_size), int(cc.total_uncompressed_size), int(nc) if nc is not None else None))
+    return pq_path.as_posix(), int(st.st_mtime_ns), int(st.st_size), int(meta.num_rows), chunks
+
+
+def _parquet_view_fingerprint(tbl: str, col: str, view_sqls: Mapping[str, str]) -> tuple[int, int, str] | None:
+    if not view_sqls:
+        return None
+    with contextlib.suppress(Exception):
+        pq_paths, src_col, cast_sig = _resolve_parquet_view_target(tbl, col, view_sqls)
+        if pq_paths is None:
+            return None
+        if not pq_paths:
+            return 0, 0, f"null:{cast_sig}"
+        resolved = [Path(p).resolve() for p in pq_paths]
+        if not all(p.is_file() for p in resolved) or src_col is None:
+            return None
+        fmetas = [_parquet_file_col_meta(p, src_col.lower()) for p in resolved]
+        tot_rows = sum(int(m[3]) for m in fmetas)
+        payload = json.dumps({"cast": cast_sig or "", "files": fmetas}, sort_keys=True)
+        return tot_rows, tot_rows, hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return None
+
+
+def _table_col_fingerprint(con: _Con, tbl: str, col: str, qc: str, view_sqls: Mapping[str, str]) -> tuple[int, int, str]:
+    if (pq_fp := _parquet_view_fingerprint(tbl, col, view_sqls)) is not None:
+        return pq_fp
     qt = escape_identifier(tbl)
     try:
-        row = con.execute(f"SELECT COUNT(*), COUNT({qc}), COALESCE(SUM(CAST(hash({qc}) AS HUGEINT)), 0)::VARCHAR FROM {qt}").fetchone()
+        row = con.execute(f"SELECT COUNT(*), COUNT({qc}), COALESCE(SUM(CAST(hash({qc}) AS HUGEINT)), 0)::VARCHAR FROM {qt}").fetchone()  # noqa: S608
         if row is not None:
             return int(row[0] or 0), int(row[1] or 0), str(row[2] or "0")
     except Exception:
-        row = con.execute(f"SELECT COUNT(*), COUNT({qc}) FROM {qt}").fetchone()
+        row = con.execute(f"SELECT COUNT(*), COUNT({qc}) FROM {qt}").fetchone()  # noqa: S608
         if row is not None:
             return int(row[0] or 0), int(row[1] or 0), tbl
     return 0, 0, tbl
 
 
+def _load_view_sqls(con: _Con) -> dict[str, str]:
+    with contextlib.suppress(Exception):
+        return {str(v).lower(): str(s) for v, s in con.execute("SELECT view_name, sql FROM duckdb_views() WHERE NOT internal").fetchall() if v and s}
+    return {}
+
+
 def _compute_tf_signature(con: _Con, tbl_list: Sequence[str], col: str) -> str:
     qc = escape_identifier(col)
-    fps = sorted(_table_col_fingerprint(con, t, qc) for t in tbl_list)
+    view_sqls = _load_view_sqls(con)
+    fps = sorted(_table_col_fingerprint(con, t, col, qc, view_sqls) for t in tbl_list)
     raw = json.dumps({"col": col.lower(), "n": len(tbl_list), "fps": fps}, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -99,8 +236,7 @@ def _mount_cached_tf_parquet(con: _Con, tf_view: str, qtf: str, cache_dir: Path 
 
 def _can_reuse_existing_tf(con: _Con, tf_view: str, qtf: str, cache_dir: Path | None, sig: str) -> bool:
     if cache_dir is None:
-        raw_id = id(getattr(con, "_raw", con))
-        return table_exists(con, tf_view) and _INMEM_TF_SIGS.get((raw_id, tf_view)) == sig
+        return table_exists(con, tf_view) and _get_inmem_sig(con, tf_view) == sig
     tf_pq = cache_dir / f"{tf_view}.parquet"
     if not (tf_pq.is_file() and is_valid_parquet(tf_pq)):
         return False
@@ -120,8 +256,8 @@ def compute_tf_table(con: _Con, tables: Mapping[str, str] | Sequence[str] | str,
     if not force and _can_reuse_existing_tf(con, tf_view, qtf, cdir, sig):
         return tf_view
     qc = escape_identifier(col)
-    src_sql = escape_identifier(tbl_list[0]) if len(tbl_list) == 1 else f"({' UNION ALL '.join(f'SELECT {qc} FROM {escape_identifier(t)}' for t in tbl_list)})"
-    tf_sql = f"SELECT {qc}, CAST(COUNT(*) AS DOUBLE) / NULLIF(CAST(SUM(COUNT(*)) OVER () AS DOUBLE), 0.0) AS {qtf} FROM {src_sql} WHERE {qc} IS NOT NULL GROUP BY {qc}"
+    src_sql = escape_identifier(tbl_list[0]) if len(tbl_list) == 1 else f"({' UNION ALL '.join(f'SELECT {qc} FROM {escape_identifier(t)}' for t in tbl_list)})"  # noqa: S608
+    tf_sql = f"SELECT {qc}, CAST(COUNT(*) AS DOUBLE) / NULLIF(CAST(SUM(COUNT(*)) OVER () AS DOUBLE), 0.0) AS {qtf} FROM {src_sql} WHERE {qc} IS NOT NULL GROUP BY {qc}"  # noqa: S608
     if cdir is not None:
         tf_pq = cdir / f"{tf_view}.parquet"
         copy_parquet_atomic(con, tf_sql, tf_pq)
@@ -131,7 +267,7 @@ def compute_tf_table(con: _Con, tables: Mapping[str, str] | Sequence[str] | str,
     else:
         drop_rel(con, tf_view)
         con.execute(f"CREATE OR REPLACE TABLE {qtf} AS {tf_sql}")
-        _INMEM_TF_SIGS[(id(getattr(con, "_raw", con)), tf_view)] = sig
+        _set_inmem_sig(con, tf_view, sig)
     return tf_view
 
 
