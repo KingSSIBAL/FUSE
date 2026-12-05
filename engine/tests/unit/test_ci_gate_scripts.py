@@ -7,6 +7,7 @@ import importlib.util
 import json
 import re
 import sqlite3
+import subprocess
 import sys
 import tomllib
 from contextlib import closing
@@ -538,3 +539,14 @@ def test_w3_s5_08_sbom_cargo_toml_fallback_and_040_version_defaults(tmp_path: Pa
     security = (_REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
     assert "`0.4.x`" in security
     assert "`< 0.4.0`" in security
+
+
+def test_check_drift_bundle_only_runs_without_third_party_packages(tmp_path: Path) -> None:
+    """Verify tools/check_drift.py --bundle-only stays stdlib-only for bare-Python verify-ui CI."""
+    assets = tmp_path / "apps/desktop/dist/assets"
+    assets.mkdir(parents=True)
+    (assets / "index-abc123.js").write_bytes(b"x" * 1024)
+    tools_dir = (Path(__file__).resolve().parents[3] / "tools").resolve()
+    script = f"import sys; sys.path.insert(0, {str(tools_dir)!r}); import check_drift; from pathlib import Path; check_drift.check_bundle_budget(Path({str(tmp_path)!r}))"
+    proc = subprocess.run([sys.executable, "-S", "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr

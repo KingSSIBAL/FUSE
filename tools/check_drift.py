@@ -12,8 +12,6 @@ import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-import yaml
-
 _TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = _TOOLS.parent
 BUNDLE_CEILING_BYTES = 300 * 1024
@@ -60,6 +58,8 @@ def _extract_manifest_version(manifest_path: Path) -> str:
 
 
 def _load_cff_metadata(repo_root: Path) -> tuple[str, str]:
+    import yaml
+
     cff = yaml.safe_load((repo_root / "CITATION.cff").read_text(encoding="utf-8"))
     if not isinstance(cff, dict):
         raise RuntimeError("CITATION.cff root document must be a mapping")

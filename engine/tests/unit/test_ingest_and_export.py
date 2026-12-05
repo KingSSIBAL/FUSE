@@ -1095,6 +1095,9 @@ def test_sniff_csv_charset_boundaries_and_build_source_view_sql_guards(tmp_path:
     cp1251_64.write_bytes(cp1251_full[:64])
     assert sniff_csv_charset(cp1251_63) == "cp1252"
     assert sniff_csv_charset(cp1251_64) == "cp1251"
+    euro_cp1252 = tmp_path / "euro_cp1252.csv"
+    euro_cp1252.write_bytes("id,val_col\n1,\u20ac_0\n2,\u20ac_0\n3,\u20ac_0\n4,\u20ac_000\n5,\u20ac_00000000\n6,\u20ac_000000000000\n".encode("cp1252"))
+    assert sniff_csv_charset(euro_cp1252) == "cp1252"
 
     no_nul_non_utf8 = tmp_path / "no_nul_u16_guess.csv"
     no_nul_non_utf8.write_bytes(b"col\n\x80abc")

@@ -255,7 +255,7 @@ def _sniff_with_normalizer(header: bytes, *, has_nul: bool) -> str | None:
         return None
     if enc in _ALIASES or enc.startswith(_MULTIBYTE):
         return _ALIASES.get(enc, enc)
-    if not has_nul and not enc.startswith(_LATIN) and len(header) >= 64 and not any(m.encoding.lower() in ("cp1252", "latin_1", "iso8859_1") for m in matches):
+    if not has_nul and not enc.startswith(_LATIN) and len(header) >= 64 and best.coherence > 0 and not any(m.encoding.lower() in ("cp1252", "latin_1", "iso8859_1") for m in matches):
         return enc
     return None
 

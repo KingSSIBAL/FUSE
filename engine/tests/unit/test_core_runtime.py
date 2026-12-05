@@ -230,7 +230,8 @@ def test_p15_cold_start_fast_boot_deferred_warmup_and_rss_cap(tmp_path: Path) ->
 
     probe = "import sys, time; t0 = time.perf_counter(); import fused_engine.__main__; dt = time.perf_counter() - t0; heavy = [m for m in ('duckdb', 'splink', 'pyarrow', 'sqlglot', 'igraph') if m in sys.modules]; print(f'{dt:.4f}|{len(heavy)}|{heavy}')"
     t0 = time.perf_counter()
-    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("COV_CORE_")}
+    proc = subprocess.run([sys.executable, "-c", probe], env=clean_env, capture_output=True, text=True, check=True)
     wall_s = time.perf_counter() - t0
     import_s_str, heavy_cnt_str, heavy_repr = proc.stdout.strip().split("|", 2)
     assert int(heavy_cnt_str) == 0, f"Heavy modules imported before FUSED_READY: {heavy_repr}"
