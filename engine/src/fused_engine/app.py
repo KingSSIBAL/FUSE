@@ -8,6 +8,7 @@ import importlib
 import logging
 import os
 import sqlite3
+import sys
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING
 
@@ -39,6 +40,7 @@ _ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
 _EXCEPTION_MAP: dict[str, tuple[int, str, str, str]] = {
     "ReadOnlySQLViolationError": (403, "Read-Only SQL Violation", "SQL_READ_ONLY_VIOLATION", "Only read-only SELECT expressions and approved macros are permitted."),
     "ProjectLockError": (409, "Project Locked", "PROJECT_LOCKED", "Close any other FUSE window or process using this project directory."),
+    "ProjectStoreClosedError": (409, "Project Closed", "PROJECT_CLOSED", "Reopen the project and retry the operation."),
     "UnsupportedFormatError": (400, "Unsupported File Format", "UNSUPPORTED_FORMAT", "Provide .csv, .tsv, .parquet, .jsonl, .ndjson, or .xlsx."),
     "LegacyExcelFormatError": (422, "Legacy Excel Format", "LEGACY_EXCEL_FORMAT", "Convert legacy binary .xls files to .xlsx or CSV."),
     "EmptyFileError": (422, "Empty File", "EMPTY_FILE", "Provide a non-empty data file containing at least one header or row."),
@@ -71,6 +73,10 @@ def _mount_all_routers(app: FastAPI) -> None:
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Initializing FUSE Engine API v%s", __version__)
     event_bus.reset()
+    if "fused_engine.jobs.manager" in sys.modules:
+        from fused_engine.jobs.manager import job_manager
+
+        job_manager.reset()
     invalidate_cache_sync()
     app.state.shutdown_event = asyncio.Event()
     warmup_task: asyncio.Task[None] | None = None
@@ -102,7 +108,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     with suppress(Exception):
         from fused_engine.jobs.manager import job_manager
 
-        job_manager.shutdown()
+        job_manager.shutdown(permanent=True)
     with suppress(Exception):
         if (store := get_optional_store()) is not None:
             store.close()
@@ -256,6 +262,10 @@ def create_app(title: str = "FUSE Engine API", version: str = __version__, docs_
     app.state.warmup_error = None
     if not defer_warmup:
         event_bus.reset()
+        if "fused_engine.jobs.manager" in sys.modules:
+            from fused_engine.jobs.manager import job_manager
+
+            job_manager.reset()
         app.state.warmup_complete.set()
     app.state.shutdown_event = asyncio.Event()
     app.state.routers_mounted = False

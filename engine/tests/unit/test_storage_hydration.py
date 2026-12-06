@@ -567,3 +567,76 @@ def test_hydrate_views_ignores_parquet_dirs_logs_corrupt_files_and_lazy_udfs(tmp
     probe = "import sys, fused_engine.storage.store; print(int('phonenumbers' in sys.modules), int('doublemetaphone' in sys.modules))"
     proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
     assert proc.stdout.strip() == "0 0"
+
+
+def test_f083_blocking_hash_change_drops_and_blocks_stale_scored_and_pool(tmp_path: Path) -> None:
+    """Verify F-083: changing active_blocking_hash drops live stale views and never mounts/serves older hash artifacts."""
+    from fused_engine.storage.store import find_pool_parquets, find_scored_parquets, find_scored_source_for_con
+
+    proj_dir = tmp_path / "f083_bhash"
+    with ProjectStore.open_project(proj_dir, project_name="HashScope") as st:
+        old_scored = st.pairs_dir / "hash_old" / "scored" / "v0001"
+        old_pool = st.pairs_dir / "hash_old" / "pool"
+        old_scored.mkdir(parents=True)
+        old_pool.mkdir(parents=True)
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [4.0]}), old_scored / "part_0.parquet")
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [4.0]}), old_pool / "review_pool_v0001.parquet")
+
+        st.write_config({**st.read_config(), "active_blocking_hash": "hash_old", "active_model_version": "v0001"})
+        con = st.get_duckdb_connection()
+        st.hydrate_views(con)
+        assert "scored_pairs" in st.hydrated_views
+        assert len(find_scored_parquets(st, "v0001")) == 1
+        assert len(find_pool_parquets(st, "v0001")) == 1
+
+        st.write_config({**st.read_config(), "active_blocking_hash": "hash_new"})
+        assert "scored_pairs" not in st.hydrated_views
+        assert find_scored_parquets(st, "v0001") == []
+        assert find_pool_parquets(st, "v0001") == []
+        assert find_scored_source_for_con(con, st, "v0001", fallback_any=True, include_pool=True) is None
+        views = {str(r[0]) for r in con.execute("SELECT view_name FROM duckdb_views() WHERE schema_name = 'main'").fetchall()}
+        assert "scored_pairs" not in views
+        assert "scored_v0001" not in views
+
+    with ProjectStore.open_project(proj_dir, hydrate=True) as reopened:
+        assert "scored_pairs" not in reopened.hydrated_views
+        assert find_scored_parquets(reopened) == []
+        assert find_pool_parquets(reopened) == []
+
+
+def test_f102_clean_orphan_spills_preserves_resumable_train_checkpoints_and_validates_json(tmp_path: Path) -> None:
+    """Verify F-102: clean_orphan_spills keeps active/interrupted train_ckpt/retrain_ckpt JSON while sweeping done leftovers and spills."""
+    import threading
+
+    from fused_engine.jobs.context import JobContext
+    from fused_engine.jobs.manager import boot_recover
+    from fused_engine.storage.models import Job
+
+    proj_dir = tmp_path / "f102_ckpts"
+    with ProjectStore.open_project(proj_dir, project_name="TrainResume") as st:
+        with st.uow() as s:
+            s.add_all([Job(id="j_train_run", kind="train_em", status="running"), Job(id="j_retrain_int", kind="retrain_round", status="interrupted"), Job(id="j_train_done", kind="train_em", status="done")])
+        t_keep = st.temp_dir / "train_ckpt_j_train_run.json"
+        r_keep = st.temp_dir / "retrain_ckpt_j_retrain_int.json"
+        d_sweep = st.temp_dir / "train_ckpt_j_train_done.json"
+        spill = st.temp_dir / "duckdb_temp_spill.tmp"
+        t_keep.write_text('{"stage": "em_done"}', encoding="utf-8")
+        r_keep.write_text('{"stage": "m_updated"}', encoding="utf-8")
+        d_sweep.write_text('{"stage": "done"}', encoding="utf-8")
+        spill.write_bytes(b"orphan")
+
+        ctx = JobContext(job_id="j_train_run", kind="train_em", params={}, store=st, cancel_flag=threading.Event())
+        ctx.record_checkpoint("estimate_u", "0", str(t_keep), row_count=10, duration_ms=5)
+        assert ctx.is_checkpoint_done("estimate_u", "0") is True
+
+    with ProjectStore.open_project(proj_dir, hydrate=False) as reopened:
+        boot_recover(reopened)
+        assert (reopened.temp_dir / "train_ckpt_j_train_run.json").is_file()
+        assert (reopened.temp_dir / "retrain_ckpt_j_retrain_int.json").is_file()
+        assert not (reopened.temp_dir / "train_ckpt_j_train_done.json").exists()
+        assert not (reopened.temp_dir / "duckdb_temp_spill.tmp").exists()
+
+        ctx2 = JobContext(job_id="j_train_run", kind="train_em", params={}, store=reopened, cancel_flag=threading.Event())
+        assert ctx2.is_checkpoint_done("estimate_u", "0") is True
+        (reopened.temp_dir / "train_ckpt_j_train_run.json").write_text("{corrupt", encoding="utf-8")
+        assert ctx2.is_checkpoint_done("estimate_u", "0") is False

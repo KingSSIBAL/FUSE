@@ -1268,7 +1268,7 @@ def test_batch_table_counts_padded_model_lookup_and_close_reset(tmp_path: Path) 
         assert (m_p1.version if m_p1 else None) == "v01"
         assert (m_p1_4d.version if m_p1_4d else None) == "v01"
         assert (m_p2.version if m_p2 else None) == "v0002"
-        assert (m_non_num.version if m_non_num else None) == "v3"
+        assert m_non_num is None
         st.update_config(lambda c: c.__setitem__("active_model_version", "v1"))
         m_cfg = st.get_active_or_latest_model()
         assert (m_cfg.version if m_cfg else None) == "v01"
@@ -1466,3 +1466,117 @@ def test_w3_store_version_community_ext_inmem_cleanup_and_deterministic_row(tmp_
     mem_st.close()
     assert not scratch.exists()
     assert not hasattr(mem_st, "_in_memory_base_dir")
+
+
+def test_f001_explicit_nonexistent_model_version_returns_none(tmp_path: Path) -> None:
+    """Verify F-001: get_active_or_latest_model never falls back when an explicit nonexistent version is requested."""
+    with ProjectStore.open_project(tmp_path / "f001_mv") as st:
+        with st.uow() as s:
+            s.add(mdl.ModelVersion(version="v0001", kind="em", applied=True))
+        st.update_config(lambda c: c.__setitem__("active_model_version", "v0001"))
+
+        assert st.get_active_or_latest_model("v999") is None
+        assert st.get_active_or_latest_model("nonexistent") is None
+        applied = st.get_active_or_latest_model()
+        assert applied is not None
+        assert applied.version == "v0001"
+        blank = st.get_active_or_latest_model("   ")
+        assert blank is not None
+        assert blank.version == "v0001"
+
+
+def test_f018_metadata_and_invalidation_errors_propagate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-018: store metadata, invalidation, and view hydration propagate real DB errors instead of silently suppressing them."""
+    with ProjectStore.open_project(tmp_path / "f018_err") as st:
+        st.update_table_count("src_ok", 10)
+        _ = st.get_duckdb_connection()
+
+        def _boom(*_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("sqlite_io_failure")
+
+        monkeypatch.setattr(st, "get_sqlite_session", _boom)
+        with pytest.raises(RuntimeError, match="sqlite_io_failure"):
+            st.get_active_or_latest_model()
+        with pytest.raises(RuntimeError, match="sqlite_io_failure"):
+            st.update_table_count("src_ok", 99)
+        assert st._table_counts_cache["src_ok"] == 10
+        with pytest.raises(RuntimeError, match="sqlite_io_failure"):
+            st.clear_table_counts("src_ok")
+        assert st._table_counts_cache["src_ok"] == 10
+        st._table_counts_loaded = False
+        with pytest.raises(RuntimeError, match="sqlite_io_failure"):
+            st.get_table_counts()
+        monkeypatch.undo()
+
+        monkeypatch.setattr(st, "uow", _boom)
+        with pytest.raises(RuntimeError, match="sqlite_io_failure"):
+            st.invalidate_normalization_artifacts()
+        monkeypatch.undo()
+
+        pq.write_table(pa.table({"id": [1]}), st.cache_dir / "clusters_v1.parquet")
+        closed_con = duckdb.connect(":memory:")
+        closed_con.close()
+        with pytest.raises(duckdb.ConnectionException):
+            st.hydrate_views(closed_con)
+
+
+def test_f058_closed_store_never_recreates_engines_or_bypasses_lock(tmp_path: Path) -> None:
+    """Verify F-058: closed ProjectStore permanently raises ProjectStoreClosedError without recreating SQLite/DuckDB."""
+    from fused_engine.storage.store import ProjectStoreClosedError
+
+    proj_dir = tmp_path / "f058_closed"
+    st = ProjectStore.open_project(proj_dir, project_name="ClosedCheck")
+    _ = st.get_duckdb_connection()
+    st.close()
+
+    assert st.is_closed is True
+    assert st.holds_lock is False
+    for call in (st.get_sqlite_engine, st.get_duckdb_connection, st.get_duckdb_cursor, st.read_config, lambda: st.write_config({"name": "Illegal"}), lambda: st.acquire_lock(allow_reentrant=True), st.get_active_or_latest_model):
+        with pytest.raises(ProjectStoreClosedError):
+            call()
+    assert st._sqlite_engine is None
+    assert st._duckdb_con is None
+    assert st.holds_lock is False
+
+
+def test_f062_uow_and_close_preserve_lock_order_without_deadlock(tmp_path: Path) -> None:
+    """Verify F-062: uow() calling read_config()/get_duckdb_cursor() concurrently with close() has no AB-BA deadlock."""
+    proj_dir = tmp_path / "f062_lock_order"
+    st = ProjectStore.open_project(proj_dir, project_name="LockOrder")
+    _ = st.get_duckdb_connection()
+    in_uow = threading.Event()
+    close_started = threading.Event()
+    errors: list[BaseException] = []
+
+    def _uow_worker() -> None:
+        try:
+            with st.uow() as sess:
+                in_uow.set()
+                assert close_started.wait(timeout=5.0)
+                cfg = st.read_config()
+                assert cfg["name"] == "LockOrder"
+                cur = st.get_duckdb_cursor()
+                cur.close()
+                sess.add(mdl.AuditLog(actor="f062", action="uow_ok", target="lock"))
+        except BaseException as exc:
+            errors.append(exc)
+
+    def _close_worker() -> None:
+        try:
+            assert in_uow.wait(timeout=5.0)
+            close_started.set()
+            st.close()
+        except BaseException as exc:
+            errors.append(exc)
+
+    t_uow = threading.Thread(target=_uow_worker)
+    t_close = threading.Thread(target=_close_worker)
+    t_uow.start()
+    t_close.start()
+    t_uow.join(timeout=5.0)
+    t_close.join(timeout=5.0)
+
+    assert not t_uow.is_alive()
+    assert not t_close.is_alive()
+    assert errors == []
+    assert st.is_closed is True

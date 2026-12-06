@@ -15,7 +15,7 @@ import pyarrow as pa
 from fastapi import status
 from sqlalchemy import select
 
-from fused_engine.api.deps import find_scored_source, preferred_uid_from_cfg, prob, reconcile_link_type
+from fused_engine.api.deps import preferred_uid_from_cfg, prob, reconcile_link_type
 from fused_engine.api.routers.dashboard_stats import attach_holdout_intervals
 from fused_engine.cache import get_cache_generation
 from fused_engine.review import estimate_active_inference_metrics_duckdb
@@ -27,6 +27,7 @@ from fused_engine.splink_layer.tf import materialize_tf_tables
 from fused_engine.splink_layer.training import compute_horvitz_thompson_truth_space_from_scored, compute_splink_truth_space_from_scored, cutpoint_band_case_sql, extract_truth_space_metrics_at_threshold, score_holdout_labels_with_linker
 from fused_engine.sqlutil import canonical_source_name, escape_identifier, project_select_sql, resolve_input_tables, resolve_pair_id_col, resolve_unique_id_col
 from fused_engine.storage.models import ModelVersion
+from fused_engine.storage.store import find_scored_source_for_con
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -492,16 +493,16 @@ def _resolve_scored_holdout_bands(holdout_ctx: HoldoutEvalContext, single_src: s
     return bands, strict_bands
 
 
-def _find_holdout_scored_src(store: ProjectStore, mv: ModelVersion | None) -> str | None:
+def _find_holdout_scored_src(con: Any, store: ProjectStore, mv: ModelVersion | None) -> str | None:
     mv_ver = mv.version if mv is not None else None
-    return find_scored_source(store, mv_ver, fallback_any=mv_ver is None, include_pool=True)
+    return find_scored_source_for_con(con, store, mv_ver, fallback_any=mv_ver is None, include_pool=True)
 
 
 def _evaluate_holdout_via_scored(
     con: Any, store: ProjectStore, mv: ModelVersion | None, cfg: Mapping[str, Any], holdout_ctx: HoldoutEvalContext, single_src: str | None, threshold_w: float, include_errors: bool
 ) -> tuple[list[dict[str, Any]], dict[str, float], list[BenchmarkErrorPair], int]:
     bands, strict_bands = _resolve_scored_holdout_bands(holdout_ctx, single_src)
-    scored_src = _find_holdout_scored_src(store, mv)
+    scored_src = _find_holdout_scored_src(con, store, mv)
     if scored_src is None:
         return [], extract_truth_space_metrics_at_threshold([], threshold_weight=threshold_w), [], 0
     all_pairs = [*holdout_ctx.rows, *((u_l, u_r, _UNSURE_SCORE_SENTINEL, s_l, s_r) for u_l, u_r, s_l, s_r in holdout_ctx.unsure_rows)]
@@ -531,13 +532,14 @@ def _evaluate_holdout_via_scored(
     return _eval_from_scored_holdout_rows(con, scored_rows, holdout_ctx.band_populations, threshold_w, include_errors, n_unsure=holdout_ctx.n_unsure, expected_unsure_by_band=exp_uns, stratified_bands=strat_bands, scored_src=scored_src)
 
 
-def _holdout_cache_key(store: ProjectStore, mv: ModelVersion | None, clean_settings: Mapping[str, Any], input_tables: Mapping[str, str], eff_lt: str, holdout_ctx: HoldoutEvalContext) -> tuple[Any, ...]:
+def _holdout_cache_key(store: ProjectStore, mv: ModelVersion | None, clean_settings: Mapping[str, Any], input_tables: Mapping[str, str], eff_lt: str, holdout_ctx: HoldoutEvalContext, *, active_bhash: str = "") -> tuple[Any, ...]:
     proj_tok = str(store.project_dir.resolve()) if not store.in_memory else f"mem:{id(store)}"
     settings_sig = json.dumps(clean_settings, sort_keys=True, default=str)
     return (
         get_cache_generation(),
         proj_tok,
         mv.version if mv else "",
+        active_bhash,
         eff_lt,
         tuple(sorted(input_tables.items())),
         settings_sig,
@@ -562,8 +564,9 @@ def compute_holdout_evaluation(
     clean_settings = {k: v for k, v in (mv.settings_json or {}).items() if not str(k).startswith("__fuse_")} if mv is not None else {}
     if clean_settings and input_tables:
         eff_lt = reconcile_link_type(clean_settings, cfg, len(input_tables))
-        ckey = _holdout_cache_key(store, mv, clean_settings, input_tables, eff_lt, holdout_ctx)
-        scored_src = _find_holdout_scored_src(store, mv)
+        active_bhash = str(cfg.get("active_blocking_hash") or "").strip()
+        ckey = _holdout_cache_key(store, mv, clean_settings, input_tables, eff_lt, holdout_ctx, active_bhash=active_bhash)
+        scored_src = _find_holdout_scored_src(con, store, mv)
         with _HOLDOUT_CACHE_LOCK:
             cached_rows = _HOLDOUT_SCORED_CACHE.get(ckey)
         if cached_rows is not None:
@@ -657,7 +660,7 @@ def evaluate_clerical_kpis(
 ) -> dict[str, float] | None:
     if (unfl := score_clerical_labels_unfloored(con, store, session, mv, cfg, label_set_id, require_positive=True)) is not None:
         return extract_truth_space_metrics_at_threshold(truth_space_from_scored_rows(con, unfl), threshold_weight=threshold_w)
-    lbl_src = full_scored_src or find_scored_source(store, mv_version, fallback_any=mv_version is None, include_pool=True)
+    lbl_src = full_scored_src or find_scored_source_for_con(con, store, mv_version, fallback_any=mv_version is None, include_pool=True)
     if not lbl_src:
         return None
     return compute_metrics_from_sqlite_labels(con, session, threshold_w, label_set_id=label_set_id, scored_src=lbl_src, preferred_uid=preferred_uid_from_cfg(cfg))

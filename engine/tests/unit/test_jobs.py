@@ -656,3 +656,66 @@ def test_report_progress_5s_cooldown_skips_low_memory_probe(monkeypatch: pytest.
     assert low_calls == 3
     assert ctx._last_low_memory_time == 6.0
     assert len(emitted_low) == 2
+
+
+@pytest.mark.asyncio
+async def test_f061_event_bus_scopes_project_events_and_clears_buffer_on_switch() -> None:
+    """Verify F-061: switching active project clears Project A replay buffer and drops late Project A events."""
+    bus = EventBus()
+    bus.set_active_project("C:/work/proj_a")
+    ev_a = bus.publish_job_event("job.done", "j_proj_a", "predict", 1.0, "A done", project_id="C:/work/proj_a")
+    assert ev_a.project_id == "C:/work/proj_a"
+    assert ev_a.data["project_id"] == "C:/work/proj_a"
+
+    bus.set_active_project("C:/work/proj_b")
+    replayed_b, _gap = bus.get_replay_window(0)
+    assert replayed_b == []
+
+    received: list[EngineEvent] = []
+    ready = asyncio.Event()
+
+    async def _collect() -> None:
+        gen = bus.subscribe_events()
+        ready.set()
+        async for ev in gen:
+            received.append(ev)
+            if ev.data.get("job_id") == "j_proj_b":
+                break
+        await gen.aclose()
+
+    task = asyncio.create_task(_collect())
+    await asyncio.wait_for(ready.wait(), timeout=2.0)
+    await asyncio.sleep(0)
+
+    bus.publish_job_event("job.done", "j_proj_a_late", "train", 1.0, "Late A", project_id="C:\\work\\proj_a")
+    ev_b = bus.publish_job_event("job.done", "j_proj_b", "profile", 1.0, "B done", project_id="C:/work/proj_b")
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert ev_b.seq > ev_a.seq
+    assert [e.data.get("job_id") for e in received] == ["j_proj_b"]
+    assert bus.get_replay_events(0) == [ev_b]
+
+
+@pytest.mark.asyncio
+async def test_f064_subscribe_events_emits_engine_resync_on_replay_gap() -> None:
+    """Verify F-064: subscribe_events emits synthetic engine.resync before replayed events when ring buffer evicted events."""
+    bus = EventBus(replay_buffer_size=4)
+    for i in range(1, 8):
+        bus.publish_sync("job.progress", {"job_id": "j_gap", "step_n": i})
+
+    gen_gap = bus.subscribe_events(last_event_id=1)
+    first = await anext(gen_gap)
+    second = await anext(gen_gap)
+    await gen_gap.aclose()
+
+    assert first.event_type == "engine.resync"
+    assert first.seq == 0
+    assert first.data["reason"] == "replay_gap"
+    assert first.data["oldest_available_seq"] == 4
+    assert second.seq == 4
+
+    gen_ok = bus.subscribe_events(last_event_id=5)
+    no_gap_first = await anext(gen_ok)
+    await gen_ok.aclose()
+    assert no_gap_first.event_type == "job.progress"
+    assert no_gap_first.seq == 6

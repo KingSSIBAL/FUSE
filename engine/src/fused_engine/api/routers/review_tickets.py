@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse
 from sqlalchemy import select
 
-from fused_engine.api.deps import fetch_records_by_uids, get_current_store, preferred_uid_from_cfg, reconcile_link_type, verify_token
+from fused_engine.api.deps import fetch_records_by_uids, get_current_store, preferred_uid_from_cfg, prob, reconcile_link_type, verify_token
 from fused_engine.api.routers.dashboard import has_blind_locked_holdout_round
 from fused_engine.api.routers.review_common import (
     candidate_uid_fragments,
@@ -166,7 +166,10 @@ def issue_tool_ticket(
 ) -> ReviewTicketResponse:
     parent_origin = _resolve_ticket_parent_origin(request)
     store = get_current_store()
-    tid, nonce = ticket_store.issue_ticket_with_nonce(record_id, model_version, round_id, 60.0, scores_visible, queue_source=queue_source, bridge_id=bridge_id, project_key=store_identity(store), parent_origin=parent_origin)
+    req_mv = model_version.strip() if model_version is not None else ""
+    if req_mv and store.get_active_or_latest_model(req_mv) is None:
+        raise prob(status.HTTP_404_NOT_FOUND, "MODEL_NOT_FOUND", f"Model version '{req_mv}' not found.", "Specify an existing model version or omit model_version.")
+    tid, nonce = ticket_store.issue_ticket_with_nonce(record_id, req_mv or None, round_id, 60.0, scores_visible, queue_source=queue_source, bridge_id=bridge_id, project_key=store_identity(store), parent_origin=parent_origin)
     return ReviewTicketResponse(ticket_id=tid, nonce=nonce, url=f"/api/v1/review/tool/{tid}", expires_in_s=60)
 
 
@@ -190,7 +193,10 @@ def _load_active_review_settings(store: ProjectStore, cfg: dict[str, Any], reque
     srcs = [s for s in (cfg.get("sources") or ()) if isinstance(s, dict)]
     uid_col = preferred_uid_from_cfg(cfg) or "unique_id"
     settings: dict[str, Any] = {"unique_id_column_name": uid_col, "link_type": resolve_link_type(cfg, len(srcs)), "comparisons": cfg.get("comparisons") or [], "blocking_rules_to_generate_predictions": cfg.get("blocking") or []}
-    mv = store.get_active_or_latest_model(str(requested_mv) if requested_mv else None)
+    req_mv = str(requested_mv).strip() if requested_mv is not None else ""
+    mv = store.get_active_or_latest_model(req_mv or None)
+    if req_mv and mv is None:
+        raise prob(status.HTTP_404_NOT_FOUND, "MODEL_NOT_FOUND", f"Model version '{req_mv}' not found.", "Specify an existing model version or omit model_version.")
     if mv is not None and mv.settings_json:
         cleaned_mv = {k: v for k, v in mv.settings_json.items() if not str(k).startswith("__fuse_")}
         settings = {**settings, **cleaned_mv}

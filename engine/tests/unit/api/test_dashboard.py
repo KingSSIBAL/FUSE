@@ -23,13 +23,12 @@ from fused_engine.api.routers.dashboard import (
     sqlite_labels_predictions_sql,
 )
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound
+from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from httpx import AsyncClient
-
-    from fused_engine.storage.store import ProjectStore
 
 
 def test_dashboard_custom_uid_labels_and_errors_sql(temp_project_store: ProjectStore) -> None:
@@ -1988,3 +1987,42 @@ async def test_dashboard_curves_truth_explosion_and_view_signature_fallbacks(cli
         mp.setattr(dc_mod, "compute_pairwise_truth_space", lambda **_kw: (_ for _ in ()).throw(ValueError("minor truth error")))
         r_fb = await client.get("/api/v1/dashboard/curves")
         assert r_fb.status_code == 200
+
+
+def test_f083_dashboard_holdout_eval_ignores_stale_blocking_hash_pool(tmp_path: Path) -> None:
+    """Verify F-083: evaluate_clerical_kpis and compute_holdout_evaluation ignore older blocking hash review_pool/scored files."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.api.routers.dashboard_holdout_context import HoldoutEvalContext
+    from fused_engine.api.routers.dashboard_holdout_eval import compute_holdout_evaluation, evaluate_clerical_kpis
+
+    with ProjectStore.open_project(tmp_path / "f083_dash") as st:
+        old_bh = "3" * 16
+        new_bh = "4" * 16
+        pool_dir = st.project_dir / "pairs" / old_bh / "pool"
+        pool_dir.mkdir(parents=True)
+        pq.write_table(pa.table({"unique_id_l": ["1", "3"], "unique_id_r": ["2", "4"], "match_weight": [5.0, -5.0], "match_probability": [0.97, 0.03]}), pool_dir / "review_pool_v0001.parquet")
+        with st.uow() as s:
+            s.add(ModelVersion(version="v0001", kind="em", blocking_hash=old_bh, settings_json={}, applied=True))
+            s.add(LabelSet(id="ls_f083", name="Clerical", kind="clerical"))
+            s.flush()
+            s.add(Label(label_set_id="ls_f083", uid_l="1", src_l="default", uid_r="2", src_r="default", clerical_match_score=1.0, reviewer="u", queue_source="uncertainty"))
+            s.add(Label(label_set_id="ls_f083", uid_l="3", src_l="default", uid_r="4", src_r="default", clerical_match_score=0.0, reviewer="u", queue_source="uncertainty"))
+
+        st.write_config({**st.read_config(), "active_blocking_hash": old_bh, "active_model_version": "v0001"})
+        con = st.get_duckdb_connection()
+        mv = st.get_active_or_latest_model("v0001")
+        ctx_ho = HoldoutEvalContext(round_id="r1", label_set_id="ls_f083", cutpoints=[-4.0, 0.0, 4.0], band_populations=[], pair_band_ci={}, rows=[("1", "2", 1.0, "default", "default"), ("3", "4", 0.0, "default", "default")])
+        with st.get_sqlite_session() as s:
+            kpis_old = evaluate_clerical_kpis(con, st, s, mv, st.read_config(), "v0001", "ls_f083", 0.0, None)
+            assert kpis_old is not None
+            assert kpis_old["f1"] == pytest.approx(1.0)
+        recs_old, _m_old, _e_old, _t_old = compute_holdout_evaluation(con, st, mv, st.read_config(), ctx_ho, threshold_w=0.0)
+        assert len(recs_old) > 0
+
+        st.write_config({**st.read_config(), "active_blocking_hash": new_bh, "active_model_version": "v0001"})
+        with st.get_sqlite_session() as s:
+            assert evaluate_clerical_kpis(con, st, s, mv, st.read_config(), "v0001", "ls_f083", 0.0, None) is None
+        recs_new, _m_new, _e_new, _t_new = compute_holdout_evaluation(con, st, mv, st.read_config(), ctx_ho, threshold_w=0.0)
+        assert recs_new == []

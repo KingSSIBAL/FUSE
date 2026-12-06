@@ -686,9 +686,10 @@ def holdout_sample(req: Annotated[HoldoutSampleRequest | None, Body()] = None, s
     eff_req, cuts, per_band = _parse_holdout_sample_request(req)
     cfg = store.read_config()
     eff_seed = resolve_project_seed(cfg, eff_req.seed)
-    mv = store.get_active_or_latest_model(eff_req.model_version)
-    if eff_req.model_version and mv is None:
-        raise prob(status.HTTP_404_NOT_FOUND, "MODEL_NOT_FOUND", f"Model version '{eff_req.model_version}' not found.", "Specify an existing model version or omit model_version.")
+    req_mv = eff_req.model_version.strip() if eff_req.model_version else None
+    mv = store.get_active_or_latest_model(req_mv)
+    if req_mv and mv is None:
+        raise prob(status.HTTP_404_NOT_FOUND, "MODEL_NOT_FOUND", f"Model version '{req_mv}' not found.", "Specify an existing model version or omit model_version.")
     with contextlib.closing(store.get_duckdb_cursor()) as con:
         if not resolve_input_tables(con, cfg):
             raise prob(status.HTTP_409_CONFLICT, "NO_INPUT_SOURCES", "No ingested source tables found in project.", "Ingest at least one dataset before building a measuring sample.")

@@ -161,12 +161,10 @@ def test_resolve_predict_model_not_found_and_fallbacks(tmp_path: Path, monkeypat
         assert center == -7.5
         assert floor == -13.5
 
-        mv2, mver2, center2, floor2 = pred_mod._resolve_predict_model(ctx, {"model_version": "v999", "mode": "full"})
-        assert mv2 is not None
-        assert mv2.version == "v1"
-        assert mver2 == "v1"
-        assert center2 == -7.5
-        assert floor2 == -13.5
+        with pytest.raises(FuseProblemError) as missing_exc:
+            pred_mod._resolve_predict_model(ctx, {"model_version": "v999", "mode": "full"})
+        assert missing_exc.value.status_code == 404
+        assert missing_exc.value.code == "MODEL_NOT_FOUND"
 
         _, _, _, floor_pool = pred_mod._resolve_predict_model(ctx, {"mode": "pool"})
         assert floor_pool == -13.5
@@ -976,8 +974,11 @@ def test_model_resolution_link_type_seed_and_prior_pool_ordering(ephemeral_duckd
         with st.get_sqlite_session() as s:
             s.add(ModelVersion(version="", kind="em", applied=True, threshold_weight=0.0, settings_json={"comparisons": [_sn_cmp()]}))
             s.commit()
-        _, mver_req, _, _ = pred_mod._resolve_predict_model(ctx, {"model_version": "2"})
-        assert mver_req == "v2"
+        with pytest.raises(FuseProblemError) as req_missing:
+            pred_mod._resolve_predict_model(ctx, {"model_version": "2"})
+        assert req_missing.value.status_code == 404
+        _, mver_req, _, _ = pred_mod._resolve_predict_model(ctx, {})
+        assert mver_req == "v1"
 
     p_dir = tmp_path / "p_ord"
     p_dir.mkdir()

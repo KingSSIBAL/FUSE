@@ -107,6 +107,18 @@ function invalidateByKind(qc: ReturnType<typeof useQueryClient>, rawKind: string
 
 const SSE_RECONNECT_DELAY_MS = 2000;
 
+function normalizeProjectId(value: string): string {
+  return value.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function isEventForCurrentProject(ev: JobEventEnvelope): boolean {
+  const rawPid = ev['project_id'];
+  if (typeof rawPid !== 'string' || !rawPid.trim()) return true;
+  const selected = useUIStore.getState().selectedProject;
+  if (!selected) return false;
+  return normalizeProjectId(rawPid) === normalizeProjectId(selected);
+}
+
 export function useJobEventSync(endpointProp?: EngineEndpoint | null): void {
   const queryClient = useQueryClient();
   const { endpoint: engineEndpoint, status: engineStatus, isTauriMode, restartSeq, retryConnect } = useEngine();
@@ -177,6 +189,13 @@ export function useJobEventSync(endpointProp?: EngineEndpoint | null): void {
       }, SSE_RECONNECT_DELAY_MS);
     };
     const onEvent = (ev: JobEventEnvelope): void => {
+      if (!isEventForCurrentProject(ev)) return;
+      if (ev.event_type === 'engine.resync') {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.jobs.all });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.projects.status() });
+        hydrateNow();
+        return;
+      }
       if (ev.event_type !== 'job.progress') handleJobEvent(ev);
       if (ev.event_type === 'engine.restarted') {
         useJobProgressStore.getState().resetProgress();

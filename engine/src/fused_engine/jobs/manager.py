@@ -21,6 +21,7 @@ from fused_engine.jobs.events import event_bus
 from fused_engine.logging import bind_context_vars, job_file_log_context, redact_sql_literals, scrub_pii_paths_and_tokens, unbind_context_vars
 from fused_engine.storage.database import retriable_uow
 from fused_engine.storage.models import Job, _uuid7_str
+from fused_engine.storage.store import ProjectStoreClosedError
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -101,11 +102,22 @@ def _cancel_in_db(store: ProjectStore, job_id: str) -> tuple[bool, str, float, b
         return True, j.kind, j.progress, False
 
 
+def _store_project_id(store: ProjectStore | None) -> str | None:
+    p = getattr(store, "project_dir", None)
+    return str(p) if p is not None else None
+
+
+@retriable_uow()
+def _job_status_in_db(store: ProjectStore, job_id: str) -> str | None:
+    with store.get_sqlite_session() as s:
+        return str(j.status) if (j := s.get(Job, job_id)) is not None else None
+
+
 def _cancel_queued_in_db(store: ProjectStore, job_id: str) -> None:
     with suppress(Exception):
         ok, c_kind, c_prog, is_queued = _cancel_in_db(store, job_id)
         if ok and is_queued:
-            event_bus.publish_job_event("job.cancelled", job_id, c_kind, c_prog, "Job cancelled while queued")
+            event_bus.publish_job_event("job.cancelled", job_id, c_kind, c_prog, "Job cancelled while queued", project_id=_store_project_id(store))
 
 
 @retriable_uow()
@@ -153,7 +165,7 @@ def _emit_cancelled(mgr: JobManager, store: ProjectStore, ctx: JobContext, msg: 
     m = f"Job {ctx.job_id} was cancelled ({msg})"
     _set_thread_sleep_prevention(False)
     mgr._cleanup_active(ctx.job_id, ctx.cancel_flag)
-    event_bus.publish_job_event("job.cancelled", ctx.job_id, ctx.kind, ctx._last_progress, m)
+    event_bus.publish_job_event("job.cancelled", ctx.job_id, ctx.kind, ctx._last_progress, m, project_id=_store_project_id(store))
 
 
 def _format_job_error(exc: Exception) -> str:
@@ -183,7 +195,7 @@ def _execute_ctx(mgr: JobManager, store: ProjectStore, ctx: JobContext, runner: 
                 m = f"Job {ctx.job_id} completed successfully"
                 _set_thread_sleep_prevention(False)
                 mgr._cleanup_active(ctx.job_id, cancel_ev)
-                event_bus.publish_job_event("job.done", ctx.job_id, ctx.kind, 1.0, m)
+                event_bus.publish_job_event("job.done", ctx.job_id, ctx.kind, 1.0, m, project_id=_store_project_id(store))
         except (JobCancelledException, duckdb.InterruptException):
             _emit_cancelled(mgr, store, ctx, "via interruption", cleaned)
         except Exception as exc:
@@ -197,7 +209,7 @@ def _execute_ctx(mgr: JobManager, store: ProjectStore, ctx: JobContext, runner: 
                 m = f"Job {ctx.job_id} failed: {safe_err}"
                 _set_thread_sleep_prevention(False)
                 mgr._cleanup_active(ctx.job_id, cancel_ev)
-                event_bus.publish_job_event("job.failed", ctx.job_id, ctx.kind, ctx._last_progress, m, error=safe_err)
+                event_bus.publish_job_event("job.failed", ctx.job_id, ctx.kind, ctx._last_progress, m, error=safe_err, project_id=_store_project_id(store))
         finally:
             _teardown_ctx_once(ctx, cleaned)
             _set_thread_sleep_prevention(False)
@@ -206,8 +218,6 @@ def _execute_ctx(mgr: JobManager, store: ProjectStore, ctx: JobContext, runner: 
 
 
 def boot_recover(store: ProjectStore) -> None:
-    store.clean_orphan_spills()
-
     @retriable_uow()
     def _recover() -> list[str]:
         with store.get_sqlite_session() as s:
@@ -221,10 +231,12 @@ def boot_recover(store: ProjectStore) -> None:
                 s.add(j)
             return ids
 
-    if ids := _recover():
+    ids = _recover()
+    store.clean_orphan_spills()
+    if ids:
         logger.info("Recovered %d orphaned jobs on boot", len(ids))
         msg = f"Recovered {len(ids)} orphaned jobs on engine restart"
-        event_bus.publish_job_event("engine.restarted", None, None, None, msg, interrupted_jobs=ids)
+        event_bus.publish_job_event("engine.restarted", None, None, None, msg, project_id=_store_project_id(store), interrupted_jobs=ids)
 
 
 def _store_matches(target: ProjectStore, candidate: ProjectStore | None) -> bool:
@@ -246,14 +258,48 @@ class JobManager:
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
         self._stop_event = threading.Event()
+        self._shutdown_in_progress = False
+        self._shutdown_permanent = False
         self._cancel_events: dict[str, threading.Event] = {}
         self._job_stores: dict[str, ProjectStore] = {}
         self._pending_ids: set[str] = set()
+        self._pending_stores: dict[str, ProjectStore] = {}
+        self._closing_stores: set[int] = set()
         self._active_ctx: JobContext | None = None
         self._worker_thread: threading.Thread | None = None
 
     # ponytail: keep staticmethod alias until Wave 2 migrates projects.py:403 and integration tests to boot_recover(store)
     boot_recover = staticmethod(boot_recover)
+
+    @property
+    def _shutting_down(self) -> bool:
+        return self._shutdown_in_progress or self._shutdown_permanent
+
+    def reset(self) -> None:
+        with self._condition:
+            self._shutdown_permanent = False
+            self._condition.notify_all()
+
+    def _ensure_accepting(self, store: ProjectStore) -> None:
+        if self._shutting_down:
+            raise FuseProblemError(409, "Job manager is shutting down.", code="JOB_WORKER_SHUTTING_DOWN", remediation="Wait for shutdown to finish or restart the engine before submitting a new job.")
+        if getattr(store, "_closed", False) or id(store) in self._closing_stores:
+            raise ProjectStoreClosedError(f"ProjectStore is closed or closing: {store.project_dir}")
+
+    @contextmanager
+    def closing_store(self, store: ProjectStore | None) -> Iterator[None]:
+        if store is None:
+            yield
+            return
+        sid = id(store)
+        with self._condition:
+            self._closing_stores.add(sid)
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._closing_stores.discard(sid)
+                self._condition.notify_all()
 
     def _effective_wait_timeout(self) -> float:
         return self._active_wait_timeout_s if self._active_wait_timeout_s is not None else _ACTIVE_WAIT_TIMEOUT_S
@@ -288,16 +334,20 @@ class JobManager:
             return False
 
     @contextmanager
-    def _reserve_id(self, job_id: str) -> Iterator[None]:
+    def _reserve_id(self, job_id: str, store: ProjectStore) -> Iterator[None]:
         with self._condition:
-            if not self._condition.wait_for(lambda: self._is_id_free(job_id), timeout=self._effective_wait_timeout()):
+            self._ensure_accepting(store)
+            if not self._condition.wait_for(lambda: self._shutting_down or self._is_id_free(job_id), timeout=self._effective_wait_timeout()):
                 raise FuseProblemError(409, f"Job '{job_id}' is currently active or queued.", code="JOB_ALREADY_ACTIVE", remediation="Wait for the previous job to finish or cancel it before resubmitting.")
+            self._ensure_accepting(store)
             self._pending_ids.add(job_id)
+            self._pending_stores[job_id] = store
         try:
             yield
         finally:
             with self._condition:
                 self._pending_ids.discard(job_id)
+                self._pending_stores.pop(job_id, None)
                 self._condition.notify_all()
 
     @property
@@ -312,7 +362,7 @@ class JobManager:
 
     def has_store_jobs(self, store: ProjectStore) -> bool:
         with self._condition:
-            return any(_store_matches(store, st) for st in self._job_stores.values()) or bool(self._active_ctx and _store_matches(store, self._active_ctx.store))
+            return any(_store_matches(store, st) for st in self._job_stores.values()) or any(_store_matches(store, st) for st in self._pending_stores.values()) or bool(self._active_ctx and _store_matches(store, self._active_ctx.store))
 
     def cancel_store_jobs(self, store: ProjectStore, timeout: float = 2.0) -> bool:
         with self._condition:
@@ -348,7 +398,7 @@ class JobManager:
                 job.eta_s = None
                 return kind, params, runner
 
-        with self._reserve_id(job_id):
+        with self._reserve_id(job_id, store):
             kind, params, runner = _validate()
             return self._enqueue(job_id, kind, params, runner, store)
 
@@ -399,10 +449,19 @@ class JobManager:
                 store.apply_governor_limits()
             if store.governor.is_low_memory():
                 invalidate_cache_sync()
-                event_bus.publish_job_event("governor.low_memory", jid, kind, 0.0, "Available system memory below threshold", available_bytes=store.governor.get_memory_info().available_bytes, threshold_bytes=LOW_MEMORY_THRESHOLD_BYTES)
+                event_bus.publish_job_event(
+                    "governor.low_memory",
+                    jid,
+                    kind,
+                    0.0,
+                    "Available system memory below threshold",
+                    project_id=_store_project_id(store),
+                    available_bytes=store.governor.get_memory_info().available_bytes,
+                    threshold_bytes=LOW_MEMORY_THRESHOLD_BYTES,
+                )
             if (ctx := self._activate_job_context(store, jid, kind, params, cancel_ev)) is None:
                 return
-            event_bus.publish_job_event("job.started", jid, kind, 0.0, f"Job {jid} started")
+            event_bus.publish_job_event("job.started", jid, kind, 0.0, f"Job {jid} started", project_id=_store_project_id(store))
             _execute_ctx(self, store, ctx, runner, cancel_ev)
         except Exception as exc:
             logger.exception("Unexpected error in JobWorker loop for job %s: %s", jid, exc)
@@ -412,7 +471,7 @@ class JobManager:
                 emit_failed = self._mark_job_status(store, jid, "failed", error=err, finished_at=_utc_now(), cancel_ev=cancel_ev)
             if emit_failed:
                 with suppress(Exception):
-                    event_bus.publish_job_event("job.failed", jid, kind, 0.0, f"Job {jid} failed: {err}", error=err)
+                    event_bus.publish_job_event("job.failed", jid, kind, 0.0, f"Job {jid} failed: {err}", error=err, project_id=_store_project_id(store))
             self._cleanup_active(jid, cancel_ev)
 
     def _worker_loop(self, stop_ev: threading.Event) -> None:
@@ -427,11 +486,15 @@ class JobManager:
 
     def _ensure_worker_alive(self) -> None:
         with self._lock:
+            if self._shutting_down:
+                raise FuseProblemError(409, "Job manager is shutting down.", code="JOB_WORKER_SHUTTING_DOWN", remediation="Wait for shutdown to finish or restart the engine before submitting a new job.")
             existing = self._worker_thread
             stopping = self._stop_event.is_set()
         if existing is not None and existing.is_alive() and stopping and existing is not threading.current_thread():
             existing.join(timeout=self._effective_wait_timeout())
         with self._lock:
+            if self._shutting_down:
+                raise FuseProblemError(409, "Job manager is shutting down.", code="JOB_WORKER_SHUTTING_DOWN", remediation="Wait for shutdown to finish or restart the engine before submitting a new job.")
             if self._worker_thread is not None and self._worker_thread.is_alive():
                 if self._stop_event.is_set():
                     raise FuseProblemError(409, "Previous worker thread is still shutting down.", code="JOB_WORKER_SHUTTING_DOWN", remediation="Wait for the cancelled job to finish shutting down before submitting a new job.")
@@ -444,12 +507,15 @@ class JobManager:
     def _enqueue(self, job_id: str, kind: str, params: dict[str, Any], runner: Callable[[JobContext], Any], store: ProjectStore) -> str:
         cancel_ev = threading.Event()
         try:
+            with self._condition:
+                self._ensure_accepting(store)
             self._ensure_worker_alive()
             with self._condition:
+                self._ensure_accepting(store)
                 self._cancel_events[job_id] = cancel_ev
                 self._job_stores[job_id] = store
-            event_bus.publish_job_event("job.queued", job_id, kind, 0.0, f"Job {job_id} queued", params=params)
-            self._work_queue.put((job_id, runner, store, cancel_ev))
+                self._work_queue.put((job_id, runner, store, cancel_ev))
+            event_bus.publish_job_event("job.queued", job_id, kind, 0.0, f"Job {job_id} queued", project_id=_store_project_id(store), params=params)
         except Exception as exc:
             with suppress(Exception):
                 self._mark_job_status(store, job_id, "failed", error=redact_sql_literals(str(exc)), finished_at=_utc_now())
@@ -459,21 +525,29 @@ class JobManager:
 
     def submit_job(self, store: ProjectStore, kind: str, params: dict[str, Any], runner: Callable[[JobContext], Any], job_id: str | None = None) -> str:
         actual_id = job_id or _uuid7_str()
-        with self._reserve_id(actual_id):
+        with self._reserve_id(actual_id, store):
             _upsert_queued(store, actual_id, kind, params)
             return self._enqueue(actual_id, kind, params, runner, store)
 
-    def _lookup_cancel_target(self, job_id: str) -> tuple[ProjectStore | None, threading.Event | None, JobContext | None]:
+    def _lookup_cancel_target(self, job_id: str) -> tuple[ProjectStore | None, threading.Event | None, JobContext | None, bool]:
         with self._lock:
             active_ctx = self._active_ctx if self._active_ctx and self._active_ctx.job_id == job_id else None
             store = self._job_stores.get(job_id) or (active_ctx.store if active_ctx else None)
             cancel_ev = self._cancel_events.get(job_id)
-            if cancel_ev:
+            claimed_cancel = bool(cancel_ev is not None and not cancel_ev.is_set())
+            if cancel_ev is not None:
                 cancel_ev.set()
-            return store, cancel_ev, active_ctx
+            return store, cancel_ev, active_ctx, claimed_cancel
+
+    def _finish_running_cancel(self, job_id: str, active_ctx: JobContext | None) -> None:
+        with self._lock:
+            if self._active_ctx and self._active_ctx.job_id == job_id:
+                active_ctx = self._active_ctx
+        if active_ctx:
+            active_ctx.cancel()
 
     def cancel_job(self, job_id: str) -> bool:
-        store, cancel_ev, active_ctx = self._lookup_cancel_target(job_id)
+        store, cancel_ev, active_ctx, claimed_cancel = self._lookup_cancel_target(job_id)
         if store is None:
             return False
         try:
@@ -482,49 +556,70 @@ class JobManager:
             logger.warning("Error cancelling job %s in SQLite: %s", job_id, exc)
             return False
         if not ok:
+            if claimed_cancel:
+                with suppress(Exception):
+                    return _job_status_in_db(store, job_id) == "cancelled"
             return False
         if cancel_ev:
             cancel_ev.set()
         if is_queued:
             self._cleanup_active(job_id, cancel_ev)
-            event_bus.publish_job_event("job.cancelled", job_id, c_kind, c_prog, "Job cancelled while queued")
+            event_bus.publish_job_event("job.cancelled", job_id, c_kind, c_prog, "Job cancelled while queued", project_id=_store_project_id(store))
             return True
-        with self._lock:
-            if self._active_ctx and self._active_ctx.job_id == job_id:
-                active_ctx = self._active_ctx
-        if active_ctx:
-            active_ctx.cancel()
+        self._finish_running_cancel(job_id, active_ctx)
         return True
 
-    def shutdown(self) -> None:
-        with self._lock:
+    def _drain_pending_queue(self) -> list[tuple[str, ProjectStore, threading.Event]]:
+        drained: list[tuple[str, ProjectStore, threading.Event]] = []
+        while True:
+            try:
+                q_jid, _, q_store, q_ev = self._work_queue.get_nowait()
+                if q_jid:
+                    drained.append((q_jid, q_store, q_ev))
+            except queue.Empty:
+                return drained
+
+    def _cancel_drained_queue(self) -> None:
+        for q_jid, q_store, q_ev in self._drain_pending_queue():
+            q_ev.set()
+            if q_store is not None:
+                _cancel_queued_in_db(q_store, q_jid)
+            self._cleanup_active(q_jid, q_ev)
+
+    def shutdown(self, *, permanent: bool = False) -> None:
+        with self._condition:
+            self._shutdown_in_progress = True
+            if permanent:
+                self._shutdown_permanent = True
             jids = list(self._job_stores)
             if self._active_ctx and self._active_ctx.job_id not in jids:
                 jids.append(self._active_ctx.job_id)
             worker = self._worker_thread
             stop_ev = self._stop_event
-        for jid in jids:
-            self.cancel_job(jid)
-        stop_ev.set()
-        if worker is not None and worker.is_alive():
-            self._work_queue.put(("", lambda _c: None, None, threading.Event()))  # type: ignore[arg-type]
-            worker.join(timeout=self._effective_wait_timeout())
-        with self._lock:
-            while True:
-                try:
-                    q_jid, _, _, q_ev = self._work_queue.get_nowait()
-                    if q_jid:
-                        self._cleanup_active(q_jid, q_ev)
-                except queue.Empty:
-                    break
+        try:
+            for jid in jids:
+                self.cancel_job(jid)
+            stop_ev.set()
             if worker is not None and worker.is_alive():
-                logger.warning("JobWorker thread did not exit within %.2fs shutdown timeout; retaining active tracking until exit", self._effective_wait_timeout())
-                return
-            self._job_stores.clear()
-            self._cancel_events.clear()
-            self._pending_ids.clear()
-            self._active_context = None
-            self._worker_thread = None
+                self._work_queue.put(("", lambda _c: None, None, threading.Event()))  # type: ignore[arg-type]
+                worker.join(timeout=self._effective_wait_timeout())
+            self._cancel_drained_queue()
+            with self._condition:
+                if worker is not None and worker.is_alive():
+                    logger.warning("JobWorker thread did not exit within %.2fs shutdown timeout; retaining active tracking until exit", self._effective_wait_timeout())
+                    return
+                self._job_stores.clear()
+                self._cancel_events.clear()
+                self._pending_ids.clear()
+                self._pending_stores.clear()
+                self._active_context = None
+                self._worker_thread = None
+                if not permanent:
+                    self._shutdown_permanent = False
+        finally:
+            with self._condition:
+                self._shutdown_in_progress = False
+                self._condition.notify_all()
 
     def _cleanup_active(self, job_id: str, expected_cancel_ev: threading.Event | None = None) -> None:
         with self._condition:

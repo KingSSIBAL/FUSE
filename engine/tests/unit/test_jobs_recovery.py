@@ -463,3 +463,61 @@ def test_shutdown_timeout_allows_fresh_worker_for_subsequent_jobs(temp_project_s
         if "old" in seen_threads:
             seen_threads["old"].join(timeout=5.0)
         jm.shutdown()
+
+
+def test_f113_shutdown_blocks_concurrent_submit_resume_and_cancels_drained_queue(temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-113: concurrent submit_job/resume_job during shutdown fail cleanly without orphaning workers or stranding queued jobs."""
+    from fused_engine.errors import FuseProblemError
+
+    st = temp_project_store
+    jm = JobManager()
+    started = threading.Event()
+    in_shutdown = threading.Event()
+    release_shutdown = threading.Event()
+    release_job = threading.Event()
+    orig_cancel = jm.cancel_job
+
+    def _block_runner(ctx: JobContext) -> None:
+        started.set()
+        release_job.wait(timeout=5.0)
+        ctx.check_cancelled()
+
+    def _paused_cancel(jid: str) -> bool:
+        if jid == "j_sh_active":
+            in_shutdown.set()
+            assert release_shutdown.wait(timeout=5.0)
+        return orig_cancel(jid)
+
+    try:
+        with st.uow() as s:
+            s.add(Job(id="j_sh_res", kind="predict", params_json={}, status="interrupted"))
+        jm.submit_job(st, "predict", {}, _block_runner, job_id="j_sh_active")
+        assert started.wait(timeout=5.0)
+        jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_sh_queued")
+
+        monkeypatch.setattr(jm, "cancel_job", _paused_cancel)
+        t_sh = threading.Thread(target=jm.shutdown)
+        t_sh.start()
+        assert in_shutdown.wait(timeout=5.0)
+
+        with pytest.raises(FuseProblemError) as sub_exc:
+            jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_sh_race_sub")
+        assert sub_exc.value.code == "JOB_WORKER_SHUTTING_DOWN"
+        with pytest.raises(FuseProblemError) as res_exc:
+            jm.resume_job(st, "j_sh_res")
+        assert res_exc.value.code == "JOB_WORKER_SHUTTING_DOWN"
+
+        release_job.set()
+        release_shutdown.set()
+        t_sh.join(timeout=5.0)
+
+        assert jm._worker_thread is None
+        with st.get_sqlite_session() as s:
+            assert s.get(Job, "j_sh_race_sub") is None
+            jq = s.get(Job, "j_sh_queued")
+            assert jq is not None
+            assert jq.status == "cancelled"
+    finally:
+        release_job.set()
+        release_shutdown.set()
+        jm.shutdown()

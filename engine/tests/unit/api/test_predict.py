@@ -1039,3 +1039,29 @@ def test_preview_scored_pairs_single_duckdb_parquet_pass_and_pool_dir_guard(tmp_
         assert len(res.rows) == 2
         read_pq_queries = [q for q in executed_sql if "read_parquet" in q.lower()]
         assert len(read_pq_queries) == 1
+
+
+def test_f083_predict_status_and_pairs_ignore_older_blocking_hash_artifacts(tmp_path: Path) -> None:
+    """Verify F-083: switching active_blocking_hash to a new hash reports empty predict status and pairs instead of serving stale hash artifacts."""
+    with ProjectStore.open_project(tmp_path / "f083_predict_api") as st:
+        old_bh = "1" * 16
+        new_bh = "2" * 16
+        scored_dir = st.project_dir / "pairs" / old_bh / "scored" / "v0001"
+        pool_dir = st.project_dir / "pairs" / old_bh / "pool"
+        scored_dir.mkdir(parents=True)
+        pool_dir.mkdir(parents=True)
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [4.5], "match_probability": [0.95]}), scored_dir / "part_0.parquet")
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [4.5], "match_probability": [0.95]}), pool_dir / "review_pool_v0001.parquet")
+        with st.uow() as s:
+            s.add(ModelVersion(version="v0001", kind="em", blocking_hash=old_bh, settings_json={}, applied=True))
+
+        st.write_config({**st.read_config(), "active_blocking_hash": old_bh, "active_model_version": "v0001"})
+        st_old = get_predict_status(store=st)
+        assert (st_old.pool_ready, st_old.full_ready, st_old.scored_pairs_count) == (True, True, 1)
+        assert preview_scored_pairs(limit=10, offset=0, model_version="v0001", store=st).total == 1
+
+        st.write_config({**st.read_config(), "active_blocking_hash": new_bh, "active_model_version": "v0001"})
+        st_new = get_predict_status(store=st)
+        assert (st_new.pool_ready, st_new.full_ready, st_new.scored_pairs_count) == (False, False, 0)
+        res_new = preview_scored_pairs(limit=10, offset=0, model_version="v0001", store=st)
+        assert (res_new.total, res_new.rows) == (0, [])
