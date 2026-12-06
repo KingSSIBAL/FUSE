@@ -169,7 +169,7 @@ def retriable_uow(
     return decorator
 
 
-# ponytail: keep with_db_retry alias until Wave 2 routers/modules migrate to retriable_uow
+# ponytail: keep with_db_retry alias until Wave 4C routers/modules migrate to retriable_uow
 with_db_retry = retriable_uow
 
 

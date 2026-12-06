@@ -2,29 +2,19 @@
 
 from __future__ import annotations
 
-import copy
-import json
 import logging
-import os
 import shutil
-import sqlite3
 import threading
 import time
-from contextlib import closing, contextmanager, nullcontext, suppress
-from dataclasses import asdict
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 import duckdb
-import portalocker
-import yaml
-from sqlalchemy import delete, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import text
 
-from fused_engine import __version__
-from fused_engine.governor import MemoryGovernor
-from fused_engine.logging import _format_utc_z
-from fused_engine.sqlutil import drop_rel, invalidate_tf_cache, register_sql_macros
+from fused_engine.sqlutil import register_sql_macros
+from fused_engine.storage import store_metadata as _meta_ops
 from fused_engine.storage.database import (
     CURRENT_SCHEMA_VERSION,
     _is_sqlite_lock_contention,
@@ -67,8 +57,28 @@ from fused_engine.storage.duckdb_runtime import (
     sync_scored_views_for_blocking_hash as sync_scored_views_for_blocking_hash,
 )
 from fused_engine.storage.duckdb_runtime import write_parquet_atomic as write_parquet_atomic
+from fused_engine.storage.locking import _PROCESS_LOCKS as _PROCESS_LOCKS
+from fused_engine.storage.locking import _PROCESS_LOCKS_GUARD as _PROCESS_LOCKS_GUARD
+from fused_engine.storage.locking import ProjectLockError as ProjectLockError
+from fused_engine.storage.locking import ProjectStoreClosedError as ProjectStoreClosedError
+from fused_engine.storage.locking import acquire_project_lock as acquire_project_lock
+from fused_engine.storage.locking import is_path_locked_in_process as is_path_locked_in_process
+from fused_engine.storage.locking import release_project_lock as release_project_lock
 from fused_engine.storage.manifest import validate_existing_manifest, validate_or_create_manifest
-from fused_engine.storage.models import AuditLog, BlockingCache, Meta, ModelVersion, _utc_now, resolve_model_version
+from fused_engine.storage.models import Meta, ModelVersion, _utc_now
+from fused_engine.storage.parquet_backup import ParquetBackupStage as ParquetBackupStage
+from fused_engine.storage.staleness import DEFAULT_STALE_REASONS as DEFAULT_STALE_REASONS
+from fused_engine.storage.staleness import DOWNSTREAM_DEPENDENTS as DOWNSTREAM_DEPENDENTS
+from fused_engine.storage.staleness import StageName as StageName
+from fused_engine.storage.staleness import StalenessGraph as StalenessGraph
+from fused_engine.storage.staleness import default_stage_state as default_stage_state
+from fused_engine.storage.store_bootstrap import _ensure_calibration as _ensure_calibration
+from fused_engine.storage.store_bootstrap import _load_existing_meta as _load_existing_meta
+from fused_engine.storage.store_bootstrap import _load_initial_governor as _load_initial_governor
+from fused_engine.storage.store_bootstrap import _new_meta as _new_meta
+from fused_engine.storage.store_bootstrap import _read_sqlite_config_ro as _read_sqlite_config_ro
+from fused_engine.storage.store_bootstrap import _read_yaml_dict as _read_yaml_dict
+from fused_engine.storage.store_bootstrap import _seed_or_load_meta as _seed_or_load_meta
 from fused_engine.storage.udfs import _format_phone_e164 as _format_phone_e164
 from fused_engine.storage.udfs import double_metaphone as double_metaphone
 from fused_engine.storage.udfs import register_phonetic_udfs as register_phonetic_udfs
@@ -80,286 +90,9 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
     from sqlalchemy.orm import Session, sessionmaker
 
+    from fused_engine.governor import MemoryGovernor
+
 logger = logging.getLogger(__name__)
-StageName = Literal[
-    "ingest", "normalize", "blocking", "comparisons", "training", "predict", "review", "dashboard", "outputs", "export"
-]
-DOWNSTREAM_DEPENDENTS: dict[StageName, tuple[StageName, ...]] = {
-    "ingest": (
-        "normalize",
-        "blocking",
-        "comparisons",
-        "training",
-        "predict",
-        "review",
-        "dashboard",
-        "outputs",
-        "export",
-    ),
-    "normalize": ("blocking", "comparisons", "training", "predict", "review", "dashboard", "outputs", "export"),
-    "blocking": ("predict", "review", "dashboard", "outputs", "export"),
-    "comparisons": ("training", "predict", "review", "dashboard", "outputs", "export"),
-    "training": ("predict", "review", "dashboard", "outputs", "export"),
-    "predict": ("review", "dashboard", "outputs", "export"),
-    "review": ("dashboard", "outputs", "export"),
-    "dashboard": (),
-    "outputs": ("export",),
-    "export": (),
-}
-DEFAULT_STALE_REASONS: dict[StageName, str] = {
-    "ingest": "Source dataset modified",
-    "normalize": "Normalization macros or libraries modified",
-    "blocking": "Blocking rules modified",
-    "comparisons": "Comparison levels modified",
-    "training": "Active model or review round modified",
-    "predict": "Predictions or clustering modified",
-    "review": "Clerical review labels modified",
-    "dashboard": "Evaluation metrics modified",
-    "outputs": "Cluster outputs modified",
-    "export": "Export configuration modified",
-}
-_STAGE_INIT = (
-    ("ingest", "ready"),
-    ("normalize", "not_started"),
-    ("blocking", "not_started"),
-    ("comparisons", "not_started"),
-    ("training", "locked"),
-    ("predict", "locked"),
-    ("review", "locked"),
-    ("dashboard", "locked"),
-    ("outputs", "locked"),
-    ("export", "locked"),
-)
-_PROCESS_LOCKS_GUARD = threading.Lock()
-_PROCESS_LOCKS: dict[Path, portalocker.Lock] = {}
-
-
-class ProjectLockError(RuntimeError):
-    """Raised when <project>/.fuse.lock is already held by another process or handle (F-01)."""
-
-
-class ProjectStoreClosedError(RuntimeError):
-    """Raised when an operation is attempted on a closed ProjectStore."""
-
-
-def _is_missing_sqlite_table(exc: BaseException) -> bool:
-    return isinstance(exc, OperationalError) and "no such table" in str(exc).lower()
-
-
-def default_stage_state() -> dict[str, dict[str, Any]]:
-    return {k: {"status": st, "stale_reason": None, "stale_since": None} for k, st in _STAGE_INIT}
-
-
-_UNLOCK_ON_DONE: dict[StageName, tuple[StageName, ...]] = {
-    "ingest": ("normalize", "blocking", "comparisons"),
-    "training": ("predict", "outputs", "export"),
-    "predict": ("review", "dashboard", "outputs", "export"),
-}
-
-
-def _unlock_ready_stages(norm: dict[str, dict[str, Any]], stage: StageName) -> None:
-    targets: tuple[StageName, ...] = _UNLOCK_ON_DONE.get(stage, ())
-    if (
-        not targets
-        and stage in ("normalize", "blocking", "comparisons")
-        and norm["blocking"]["status"] == "done"
-        and norm["comparisons"]["status"] == "done"
-    ):
-        targets = ("training",)
-    for nxt in targets:
-        if norm[nxt]["status"] in ("not_started", "locked"):
-            norm[nxt]["status"] = "ready"
-
-
-class StalenessGraph:
-    @staticmethod
-    def ensure_initialized(state: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
-        base = default_stage_state()
-        for k, v in (state or {}).items():
-            if isinstance(v, dict):
-                st = str(v.get("status", base[k]["status"] if k in base else "stale"))
-                base[k] = {"status": st, "stale_reason": v.get("stale_reason"), "stale_since": v.get("stale_since")}
-        return base
-
-    @classmethod
-    def mark_stage_done(
-        cls,
-        state: dict[str, Any] | None,
-        stage: StageName,
-        *,
-        invalidate_downstream: bool = False,
-        reason: str | None = None,
-    ) -> dict[str, dict[str, Any]]:
-        norm = cls.ensure_initialized(state)
-        norm[stage] = {"status": "done", "stale_reason": None, "stale_since": None}
-        if invalidate_downstream:
-            norm = cls.invalidate_downstream(norm, stage, reason=reason)
-        _unlock_ready_stages(norm, stage)
-        return norm
-
-    @classmethod
-    def invalidate_downstream(
-        cls, state: dict[str, Any] | None, edited_stage: StageName, *, reason: str | None = None
-    ) -> dict[str, dict[str, Any]]:
-        norm = cls.ensure_initialized(state)
-        now_iso = _format_utc_z()
-        msg = reason or DEFAULT_STALE_REASONS.get(edited_stage, "Upstream stage modified")
-        for dep in DOWNSTREAM_DEPENDENTS.get(edited_stage, ()):
-            if norm[dep]["status"] == "done":
-                norm[dep] = {"status": "stale", "stale_reason": msg, "stale_since": now_iso}
-        return norm
-
-
-def acquire_project_lock(store: Any, *, allow_reentrant: bool = True) -> None:
-    if store.in_memory:
-        return
-    store.project_dir.mkdir(parents=True, exist_ok=True)
-    resolved = store.lock_path.resolve()
-    with _PROCESS_LOCKS_GUARD:
-        if store._holds_lock:
-            if not allow_reentrant:
-                raise ProjectLockError(f"Project folder is already locked: {store.project_dir}")
-            return
-        if resolved in _PROCESS_LOCKS:
-            raise ProjectLockError(f"Project folder is already locked: {store.project_dir}")
-        lk = portalocker.Lock(str(resolved), mode="a+", flags=portalocker.LOCK_EX | portalocker.LOCK_NB)
-        try:
-            fh = lk.acquire(timeout=0, check_interval=0.01, fail_when_locked=True)
-            with suppress(OSError):
-                fh.seek(0)
-                fh.truncate()
-                fh.write(f"{os.getpid()}\n")
-                fh.flush()
-        except (portalocker.exceptions.BaseLockException, OSError) as exc:
-            with suppress(portalocker.exceptions.BaseLockException, OSError):
-                lk.release()
-            raise ProjectLockError(f"Project folder is locked by another FUSE instance: {store.project_dir}") from exc
-        _PROCESS_LOCKS[resolved] = lk
-        store._holds_lock = True
-
-
-def release_project_lock(store: Any) -> None:
-    if not store.in_memory and store._holds_lock:
-        with _PROCESS_LOCKS_GUARD:
-            store._holds_lock = False
-            if (lk := _PROCESS_LOCKS.pop(store.lock_path.resolve(), None)) is not None:
-                with suppress(portalocker.exceptions.BaseLockException, OSError):
-                    lk.release()
-
-
-def is_path_locked_in_process(lock_path: Path | str) -> bool:
-    with _PROCESS_LOCKS_GUARD:
-        return Path(lock_path).resolve() in _PROCESS_LOCKS
-
-
-def _new_meta(cfg: dict[str, Any]) -> Meta:
-    return Meta(
-        id=1,
-        schema_version=CURRENT_SCHEMA_VERSION,
-        fused_version=__version__,
-        draft_config_json=cfg,
-        stage_state_json=default_stage_state(),
-        table_counts_json={},
-    )
-
-
-def _read_yaml_dict(yaml_path: Path) -> dict[str, Any] | None:
-    if not yaml_path.exists():
-        return None
-    with suppress(OSError, yaml.YAMLError), yaml_path.open(encoding="utf-8") as f:
-        if isinstance(loaded := yaml.safe_load(f), dict):
-            return loaded
-    return None
-
-
-def _read_sqlite_config_ro(sqlite_path: Path) -> dict[str, Any] | None:
-    if not sqlite_path.is_file():
-        return None
-    try:
-        with closing(sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as con:
-            if row := con.execute("SELECT draft_config_json FROM meta WHERE id = 1").fetchone():
-                raw = row[0]
-                parsed = (
-                    raw
-                    if isinstance(raw, dict)
-                    else (json.loads(raw) if isinstance(raw, str) and raw.strip() else None)
-                )
-                if isinstance(parsed, dict) and parsed:
-                    return parsed
-    except (sqlite3.Error, OSError, ValueError) as exc:
-        logger.debug("Read-only SQLite config probe skipped for %s: %s", sqlite_path, exc)
-    return None
-
-
-def _load_initial_governor(sqlite_path: Path, yaml_path: Path, *, in_memory: bool) -> MemoryGovernor:
-    mem_lim: int | None = None
-    threads: int | None = None
-    if not in_memory:
-        cfg = _read_sqlite_config_ro(sqlite_path) or _read_yaml_dict(yaml_path) or {}
-        try:
-            if cfg.get("governor_memory_limit_mb") is not None:
-                mem_lim = int(cfg["governor_memory_limit_mb"]) * 1024**2
-            threads = cfg.get("governor_threads")
-        except (ValueError, TypeError) as exc:
-            logger.warning("Ignoring invalid governor overrides in project config: %s", exc)
-    return MemoryGovernor(override_mem_limit=mem_lim, override_threads=threads)
-
-
-def _ensure_calibration(store: Any, cfg: dict[str, Any]) -> bool:
-    if "calibration" in cfg:
-        return False
-    try:
-        cfg["calibration"] = asdict(store.governor.calibrate_hardware())
-        return True
-    except Exception as exc:
-        logger.warning("Hardware calibration skipped during project open: %s", exc)
-        return False
-
-
-def _load_existing_meta(store: Any, meta: Meta) -> tuple[dict[str, Any], bool]:
-    cfg = dict(meta.draft_config_json or {})
-    cfg_dirty = False
-    if not cfg and not store.in_memory and (disk := _read_yaml_dict(store.yaml_path)):
-        cfg = dict(disk)
-        cfg_dirty = True
-    if _ensure_calibration(store, cfg):
-        cfg_dirty = True
-    if cfg_dirty:
-        meta.draft_config_json = cfg
-    stage_dirty = not meta.stage_state_json
-    if stage_dirty:
-        meta.stage_state_json = default_stage_state()
-    return cfg, cfg_dirty or stage_dirty
-
-
-def _seed_or_load_meta(store: Any, project_name: str) -> dict[str, Any]:
-    def_cfg: dict[str, Any] = {
-        "name": project_name,
-        "description": "",
-        "link_mode": "dedupe",
-        "sources": [],
-        "macros": [],
-        "blocking": [],
-        "comparisons": [],
-    }
-    counts: dict[str, int] = {}
-    with store.get_sqlite_session() as s:
-        if not (meta := s.get(Meta, 1)):
-            cfg = dict((None if store.in_memory else _read_yaml_dict(store.yaml_path)) or def_cfg)
-            _ensure_calibration(store, cfg)
-            s.add(_new_meta(cfg))
-            s.add(AuditLog(actor="system", action="project_created", target=project_name))
-        else:
-            cfg, dirty = _load_existing_meta(store, meta)
-            if isinstance(meta.table_counts_json, dict):
-                counts = {k: int(v) for k, v in meta.table_counts_json.items()}
-            if dirty:
-                s.add(meta)
-    with store._lock:
-        store._config_cache = copy.deepcopy(cfg)
-        store._table_counts_cache = counts
-        store._table_counts_loaded = True
-    return cfg
 
 
 @retriable_uow()
@@ -616,111 +349,22 @@ class ProjectStore:
         return write_parquet_atomic(self, query_sql, target_path, con=con, mount_view_as=mount_view_as)
 
     def get_active_or_latest_model(self, version: str | int | None = None) -> ModelVersion | None:
-        self._ensure_open()
-        if not self.in_memory and not self.sqlite_path.is_file():
-            return None
-        try:
-            with self.get_sqlite_session() as s:
-                vs = str(version).strip() if version is not None else ""
-                if vs:
-                    return resolve_model_version(s, vs)
-                cfg_av: str | None = None
-                if (meta := s.get(Meta, 1)) is not None and isinstance(meta.draft_config_json, dict):
-                    cfg_av = str(meta.draft_config_json.get("active_model_version") or "").strip() or None
-                return resolve_model_version(s, None, fallback_active=True, cfg_active_version=cfg_av)
-        except OperationalError as exc:
-            if _is_missing_sqlite_table(exc):
-                return None
-            raise
+        return _meta_ops.get_active_or_latest_model(self, version=version)
 
     def update_table_count(self, table_name: str, row_count: int) -> None:
-        rc = int(row_count)
+        _meta_ops.update_table_count(self, table_name, row_count)
 
-        @retriable_uow()
-        def _save() -> None:
-            with self.get_sqlite_session() as s:
-                if (meta := s.get(Meta, 1)) is not None:
-                    counts = dict(meta.table_counts_json or {})
-                    if counts.get(table_name) != rc:
-                        counts[table_name] = rc
-                        meta.table_counts_json = counts
-                        meta.updated_at = _utc_now()
-                        s.add(meta)
-
-        with self._lock:
-            self._ensure_open()
-            if self._table_counts_cache.get(table_name) == rc:
-                return
-            if not self.in_memory and not self.sqlite_path.is_file():
-                self._table_counts_cache[table_name] = rc
-                return
-            try:
-                _save()
-            except OperationalError as exc:
-                if not _is_missing_sqlite_table(exc):
-                    raise
-                logger.debug("Skipping SQLite table_counts persist for uninitialized store (%s): %s", table_name, exc)
-            self._table_counts_cache[table_name] = rc
-
-    # ponytail: keep set_table_count alias until Wave 2 callers standardize on update_table_count
+    # ponytail: keep set_table_count alias until Wave 4C callers standardize on update_table_count
     set_table_count = update_table_count
 
-    @retriable_uow()
-    def _clear_table_counts_in_db(self, table_names: tuple[str, ...]) -> None:
-        with self.get_sqlite_session() as s:
-            if (meta := s.get(Meta, 1)) is not None and isinstance(meta.table_counts_json, dict):
-                counts = dict(meta.table_counts_json)
-                if any(k in counts for k in table_names):
-                    for k in table_names:
-                        counts.pop(k, None)
-                    meta.table_counts_json = counts
-                    meta.updated_at = _utc_now()
-                    s.add(meta)
-
     def clear_table_counts(self, *table_names: str) -> None:
-        if not table_names:
-            return
-        with self._lock:
-            self._ensure_open()
-            had_cached = any(k in self._table_counts_cache for k in table_names)
-            if (had_cached or not self._table_counts_loaded) and (self.in_memory or self.sqlite_path.is_file()):
-                try:
-                    self._clear_table_counts_in_db(table_names)
-                except OperationalError as exc:
-                    if not _is_missing_sqlite_table(exc):
-                        raise
-                    logger.debug("Skipping SQLite table_counts clear for uninitialized store: %s", exc)
-            for k in table_names:
-                self._table_counts_cache.pop(k, None)
+        _meta_ops.clear_table_counts(self, *table_names)
 
     def get_table_counts(self) -> dict[str, int]:
-        with self._lock:
-            self._ensure_open()
-            if self._table_counts_loaded:
-                return dict(self._table_counts_cache)
-            if not self.in_memory and not self.sqlite_path.is_file():
-                return dict(self._table_counts_cache)
-            try:
-                with self.get_sqlite_session() as s:
-                    m = s.get(Meta, 1)
-                    loaded = (
-                        {k: int(v) for k, v in m.table_counts_json.items()}
-                        if m and isinstance(m.table_counts_json, dict)
-                        else {}
-                    )
-            except OperationalError as exc:
-                if not _is_missing_sqlite_table(exc):
-                    raise
-                return dict(self._table_counts_cache)
-            self._table_counts_cache = {**loaded, **self._table_counts_cache}
-            self._table_counts_loaded = True
-            return dict(self._table_counts_cache)
+        return _meta_ops.get_table_counts(self)
 
     def get_table_count(self, table_name: str) -> int | None:
-        with self._lock:
-            if table_name in self._table_counts_cache or self._table_counts_loaded:
-                return self._table_counts_cache.get(table_name)
-        return self.get_table_counts().get(table_name)
+        return _meta_ops.get_table_count(self, table_name)
 
     def get_stage_state(self) -> dict[str, dict[str, Any]]:
         with self.get_sqlite_session() as s:
@@ -751,102 +395,14 @@ class ProjectStore:
     ) -> dict[str, dict[str, Any]]:
         return self._mutate_stages(lambda c: StalenessGraph.invalidate_downstream(c, edited_stage, reason=reason))
 
-    def _unlink_cache_glob(self, pattern: str) -> set[str]:
-        stems: set[str] = set()
-        if not self.in_memory and self.cache_dir.is_dir():
-            for pq_f in self.cache_dir.glob(pattern):
-                stems.add(pq_f.stem)
-                try:
-                    pq_f.unlink(missing_ok=True)
-                except OSError as exc:
-                    logger.warning("Failed to remove cached parquet %s: %s", pq_f, exc)
-        return stems
-
-    def _clear_blocking_cache_rows(self) -> None:
-        if not self.in_memory and not self.sqlite_path.is_file():
-            return
-        try:
-            with self.uow() as u:
-                u.execute(delete(BlockingCache))
-        except OperationalError as exc:
-            if not _is_missing_sqlite_table(exc):
-                raise
-            logger.debug("Skipping BlockingCache clear on uninitialized store: %s", exc)
-
     def invalidate_normalization_artifacts(self, *, reason: str | None = None) -> dict[str, dict[str, Any]]:
-        self._ensure_open()
-        norm_names = {
-            f"norm_{s['name']}"
-            for s in (self.read_config().get("sources") or [])
-            if isinstance(s, dict) and s.get("name")
-        }
-        norm_names.update(self._unlink_cache_glob("norm_*.parquet"))
-        if self._duckdb_con is not None:
-            with closing(self.get_duckdb_cursor()) as cur:
-                rows = cur.execute(
-                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND starts_with(table_name, 'norm_')"
-                ).fetchall()
-                norm_names.update(str(r[0]) for r in rows)
-                for nt in norm_names:
-                    drop_rel(cur, nt)
-                invalidate_tf_cache(cur, None if self.in_memory else self.cache_dir)
-        else:
-            self._unlink_cache_glob("tf_*.parquet")
-        with self._lock:
-            self._hydrated_views.difference_update(norm_names)
-        if norm_names:
-            self.clear_table_counts(*sorted(norm_names))
-        self._clear_blocking_cache_rows()
-        return self.invalidate_downstream_stages("ingest", reason=reason or DEFAULT_STALE_REASONS["normalize"])
+        return _meta_ops.invalidate_normalization_artifacts(self, reason=reason)
 
     def read_config(self) -> dict[str, Any]:
-        @retriable_uow()
-        def _load() -> dict[str, Any]:
-            with self.get_sqlite_session() as s:
-                return (
-                    dict(m.draft_config_json) if (m := s.get(Meta, 1)) and isinstance(m.draft_config_json, dict) else {}
-                )
-
-        with self._lock:
-            self._ensure_open()
-            if self._config_cache is not None:
-                return copy.deepcopy(self._config_cache)
-            loaded = _load()
-            self._config_cache = copy.deepcopy(loaded)
-            return loaded
+        return _meta_ops.read_config(self)
 
     def write_config(self, config: dict[str, Any]) -> None:
-        payload = copy.deepcopy(config)
-
-        @retriable_uow()
-        def _save() -> None:
-            with self.get_sqlite_session() as s:
-                if meta := s.get(Meta, 1):
-                    meta.draft_config_json = payload
-                    meta.updated_at = _utc_now()
-                    s.add(meta)
-                else:
-                    s.add(_new_meta(payload))
-
-        with self._lock:
-            self._ensure_open()
-            prev_ah = (
-                str((self._config_cache or {}).get("active_blocking_hash") or "").strip()
-                if self._config_cache is not None
-                else None
-            )
-            self._config_cache = None
-            _save()
-            self._config_cache = copy.deepcopy(payload)
-            new_ah = str(payload.get("active_blocking_hash") or "").strip()
-            sync_pairs = (
-                not self.in_memory
-                and self._duckdb_con is not None
-                and (prev_ah is None or prev_ah != new_ah)
-                and bool(new_ah or prev_ah)
-            )
-        if sync_pairs:
-            sync_scored_views_for_blocking_hash(self)
+        _meta_ops.write_config(self, config)
 
     def update_config[T](self, mutator: Callable[[dict[str, Any]], T]) -> T:
         with self._lock:

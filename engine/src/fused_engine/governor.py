@@ -1,82 +1,135 @@
+"""System resource telemetry, hardware calibration, and DuckDB memory/thread governance."""
+
+from __future__ import annotations
+
 import os
 import shutil
-from collections import namedtuple
 from contextlib import suppress
-from dataclasses import make_dataclass as _md
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import gettempdir
 from time import gmtime, perf_counter, strftime
-from typing import Any
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import psutil
 
-LOW_MEMORY_THRESHOLD_BYTES, MIN_DUCKDB_MEMORY_BYTES = 600 << 20, 256 << 20
-MemoryInfo = namedtuple("MemoryInfo", "total_bytes available_bytes")
-_SRF = "cpu_percent ram_total_bytes ram_used_bytes ram_available_bytes "
-_SRF += "duckdb_memory_usage_bytes duckdb_memory_limit_bytes process_rss_bytes"
-SystemResources: Any = namedtuple("SystemResources", _SRF, defaults=(0,))  # type: ignore[misc]
-CalibrationResult = _md("CR", ("pairs_per_sec", "bytes_per_pair", "duration_ms", "calibrated_at"))
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    import duckdb
+
+LOW_MEMORY_THRESHOLD_BYTES: int = 600 << 20
+MIN_DUCKDB_MEMORY_BYTES: int = 256 << 20
 
 
-def _s(fn: Any, fb: Any = 0) -> Any:
+class MemoryInfo(NamedTuple):
+    total_bytes: int
+    available_bytes: int
+
+
+class SystemResources(NamedTuple):
+    cpu_percent: float
+    ram_total_bytes: int
+    ram_used_bytes: int
+    ram_available_bytes: int
+    duckdb_memory_usage_bytes: int
+    duckdb_memory_limit_bytes: int
+    process_rss_bytes: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class CalibrationResult:
+    pairs_per_sec: float
+    bytes_per_pair: float
+    duration_ms: float
+    calibrated_at: str
+
+
+def _safe_call[T](fn: Callable[[], T], fallback: T) -> T:
     with suppress(Exception):
         return fn()
-    return fb
+    return fallback
 
 
 class MemoryGovernor:
-    _cal: Any = None
+    _cal: ClassVar[CalibrationResult | None] = None
 
-    def __init__(self, override_mem_limit: Any = None, override_threads: Any = None) -> None:
-        self.override_mem_limit, self.override_threads = override_mem_limit, override_threads
+    def __init__(self, override_mem_limit: int | None = None, override_threads: int | None = None) -> None:
+        self.override_mem_limit = override_mem_limit
+        self.override_threads = override_threads
 
     @staticmethod
     def get_memory_info() -> MemoryInfo:
-        v = _s(psutil.virtual_memory, None)
-        return MemoryInfo(int(v.total), int(v.available)) if v else MemoryInfo(8 << 30, 4 << 30)
+        vm = _safe_call(psutil.virtual_memory, None)
+        if vm is None:
+            return MemoryInfo(8 << 30, 4 << 30)
+        return MemoryInfo(int(vm.total), int(vm.available))
 
     def get_cpu_percent(self) -> float:
         return round(max(0.0, min(100.0, float(psutil.cpu_percent(interval=None)))), 1)
 
     def get_process_rss_bytes(self) -> int:
-        return int(_s(lambda: psutil.Process().memory_info().rss))
+        return int(_safe_call(lambda: int(psutil.Process().memory_info().rss), 0))
 
-    def get_duckdb_memory_usage(self, con: Any = None) -> int:
-        q = "SELECT COALESCE(SUM(memory_usage_bytes),0) FROM duckdb_memory()"
-        return int(_s(lambda: (con.execute(q).fetchone() or [0])[0]) or 0) if con else 0
+    def get_duckdb_memory_usage(self, con: duckdb.DuckDBPyConnection | None = None) -> int:
+        if con is None:
+            return 0
+        query = "SELECT COALESCE(SUM(memory_usage_bytes),0) FROM duckdb_memory()"
+        raw = _safe_call(lambda: (con.execute(query).fetchone() or (0,))[0], 0)
+        return int(raw or 0)
 
-    def get_system_resources(self, duckdb_con: Any = None) -> Any:
-        t, a, u = *self.get_memory_info(), self.get_duckdb_memory_usage(duckdb_con)
-        lim, r = self.calculate_duckdb_memory_limit(), self.get_process_rss_bytes()
-        return SystemResources(self.get_cpu_percent(), t, max(0, t - a), a, u, lim, r)  # type: ignore[call-arg]
+    def get_system_resources(self, duckdb_con: duckdb.DuckDBPyConnection | None = None) -> SystemResources:
+        total, available = self.get_memory_info()
+        used_duckdb = self.get_duckdb_memory_usage(duckdb_con)
+        limit = self.calculate_duckdb_memory_limit()
+        rss = self.get_process_rss_bytes()
+        return SystemResources(
+            cpu_percent=self.get_cpu_percent(),
+            ram_total_bytes=total,
+            ram_used_bytes=max(0, total - available),
+            ram_available_bytes=available,
+            duckdb_memory_usage_bytes=used_duckdb,
+            duckdb_memory_limit_bytes=limit,
+            process_rss_bytes=rss,
+        )
 
-    def calibrate_hardware(self, con: Any = None, sample_pairs: int = 10000, **kw: Any) -> Any:
-        if not kw.get("force") and con is None and MemoryGovernor._cal:
+    def calibrate_hardware(
+        self, con: duckdb.DuckDBPyConnection | None = None, sample_pairs: int = 10000, *, force: bool = False
+    ) -> CalibrationResult:
+        if not force and con is None and MemoryGovernor._cal is not None:
             return MemoryGovernor._cal
-        b = con or __import__("duckdb").connect()
+        import duckdb
+
+        conn = con if con is not None else duckdb.connect()
         try:
             if con is None:
-                b.execute("PRAGMA autoinstall_known_extensions=false; PRAGMA autoload_known_extensions=false;")
-            n, t0 = max(1000, sample_pairs), perf_counter()
-            b.execute(f"SELECT AVG(jaro_winkler_similarity('a'||range,'b')) FROM range({n})")  # noqa: S608
-            p = round(min(5e6, max(5e3, n / (dt := max(1e-4, perf_counter() - t0)))), 1)
-            r = CalibrationResult(p, 48.0, round(dt * 1e3, 2), strftime("%Y-%m-%dT%H:%M:%SZ", gmtime()))
-            MemoryGovernor._cal = r if con is None else MemoryGovernor._cal
-            return r
+                conn.execute("PRAGMA autoinstall_known_extensions=false; PRAGMA autoload_known_extensions=false;")
+            n = max(1000, sample_pairs)
+            t0 = perf_counter()
+            conn.execute(f"SELECT AVG(jaro_winkler_similarity('a'||range,'b')) FROM range({n})")  # noqa: S608
+            dt = max(1e-4, perf_counter() - t0)
+            pairs_per_sec = round(min(5e6, max(5e3, n / dt)), 1)
+            result = CalibrationResult(
+                pairs_per_sec=pairs_per_sec,
+                bytes_per_pair=48.0,
+                duration_ms=round(dt * 1e3, 2),
+                calibrated_at=strftime("%Y-%m-%dT%H:%M:%SZ", gmtime()),
+            )
+            if con is None:
+                MemoryGovernor._cal = result
+            return result
         finally:
             if con is None:
-                b.close()
+                conn.close()
 
     def is_low_memory(self, threshold_bytes: int = LOW_MEMORY_THRESHOLD_BYTES) -> bool:
         return bool(self.get_memory_info().available_bytes < threshold_bytes)
 
     def calculate_duckdb_memory_limit(self) -> int:
-        t, a, m = *self.get_memory_info(), self.override_mem_limit
-        return (
-            max(MIN_DUCKDB_MEMORY_BYTES, int(m))
-            if m is not None
-            else max(MIN_DUCKDB_MEMORY_BYTES, min(int(0.45 * a), t - (1536 << 20)))
-        )
+        total, available = self.get_memory_info()
+        if self.override_mem_limit is not None:
+            return max(MIN_DUCKDB_MEMORY_BYTES, int(self.override_mem_limit))
+        return max(MIN_DUCKDB_MEMORY_BYTES, min(int(0.45 * available), total - (1536 << 20)))
 
     def calculate_threads(self) -> int:
         if self.override_threads is not None:
@@ -89,11 +142,16 @@ class MemoryGovernor:
         return f"{byte_count / 2**30:.2f}GiB" if byte_count >= 2**30 else f"{byte_count >> 20}MiB"
 
     def get_disk_free_bytes(self, p: str) -> int:
-        a = next((x for x in [Path(p).resolve(), *Path(p).resolve().parents] if x.exists()), p)
-        return int(_s(lambda: shutil.disk_usage(str(a))[2], 10 << 30))
+        resolved = Path(p).resolve()
+        anchor = next((cand for cand in (resolved, *resolved.parents) if cand.exists()), p)
+        return int(_safe_call(lambda: shutil.disk_usage(str(anchor))[2], 10 << 30))
 
-    def resolve_temp_directory(self, project_temp: Path, estimated_spill_bytes: int = 0) -> Any:
-        f, fb = self.get_disk_free_bytes(str(project_temp)), Path(gettempdir()) / "fused_temp"
-        if f < estimated_spill_bytes + (2 << 30) and (ff := self.get_disk_free_bytes(str(fb))) > f:
-            f, project_temp = ff, fb
-        return project_temp, max(256 << 20, f - (2 << 30))
+    def resolve_temp_directory(self, project_temp: Path, estimated_spill_bytes: int = 0) -> tuple[Path, int]:
+        free_bytes = self.get_disk_free_bytes(str(project_temp))
+        fallback_dir = Path(gettempdir()) / "fused_temp"
+        if free_bytes < estimated_spill_bytes + (2 << 30):
+            fallback_free = self.get_disk_free_bytes(str(fallback_dir))
+            if fallback_free > free_bytes:
+                free_bytes = fallback_free
+                project_temp = fallback_dir
+        return project_temp, max(256 << 20, free_bytes - (2 << 30))

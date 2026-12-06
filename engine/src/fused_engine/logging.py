@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TextIO
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -142,7 +142,7 @@ class ConsoleStderrFormatter(logging.Formatter):
         )
 
 
-class _DynamicStderrHandler(logging.StreamHandler):  # type: ignore[type-arg]
+class _DynamicStderrHandler(logging.StreamHandler[TextIO]):
     def emit(self, record: logging.LogRecord) -> None:
         if (stream := sys.stderr) is not None and not getattr(stream, "closed", False):
             self.stream = stream
