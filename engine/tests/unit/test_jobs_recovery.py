@@ -521,3 +521,31 @@ def test_f113_shutdown_blocks_concurrent_submit_resume_and_cancels_drained_queue
         release_job.set()
         release_shutdown.set()
         jm.shutdown()
+
+
+def test_f063_boot_recover_emits_engine_restarted_with_zero_orphaned_jobs(temp_project_store: ProjectStore) -> None:
+    """Verify F-063: boot_recover always emits engine.restarted (even with 0 orphaned jobs) so SSE idTracker resets."""
+    st = temp_project_store
+    seen: list[tuple[str, dict[str, Any]]] = []
+    orig_pub = event_bus.publish_sync
+
+    def _spy(et: str, d: dict[str, Any]) -> Any:
+        if et == "engine.restarted":
+            seen.append((et, dict(d)))
+        return orig_pub(et, d)
+
+    with patch.object(event_bus, "publish_sync", side_effect=_spy):
+        manager_mod.boot_recover(st)
+
+    assert len(seen) == 1
+    assert seen[0][0] == "engine.restarted"
+    assert seen[0][1]["interrupted_jobs"] == []
+    assert seen[0][1]["project_id"] == str(st.project_dir)
+
+    with st.uow() as s:
+        s.add(Job(id="j_orphan_f063", kind="predict", params_json={}, status="running"))
+    seen.clear()
+    with patch.object(event_bus, "publish_sync", side_effect=_spy):
+        manager_mod.boot_recover(st)
+    assert len(seen) == 1
+    assert seen[0][1]["interrupted_jobs"] == ["j_orphan_f063"]

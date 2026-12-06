@@ -657,3 +657,66 @@ def test_check_splink_compat_catches_aliased_settings_dict_setattr_and_private_c
     assert any(i.endswith("forbidden mutation of '_settings_obj'") for i in issues)
     assert sum("forbidden setattr on '_settings_obj'" in i for i in issues) >= 2
     assert any("forbidden mutation of '_settings_obj' attribute 'bad'" in i for i in issues)
+
+
+def test_f010_check_splink_compat_scans_decorators_defaults_and_class_bases(tmp_path: Path) -> None:
+    """Verify F-010: check_splink_compat inspects decorators, default args, kw-defaults, class bases, and class keywords."""
+    mod = _load_tool("fuse_test_splink_compat_f010", "check_splink_compat.py")
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "scope_headers.py").write_text(
+        "import splink\n"
+        "from splink import SettingsCreator\n"
+        "@splink.NonExistentDecorator99\n"
+        "def f_dec(x=SettingsCreator(bad_default_kw=1), *, y=splink.internals.misc):\n"
+        "    return (x, y)\n"
+        "async def f_async(z=splink.NonExistentAsyncDefault99):\n"
+        "    return z\n"
+        "class BadChild(splink.NonExistentBase99, metaclass=splink.NonExistentMeta99):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    issues = mod.scan_splink_compat(pkg)
+    assert any("NonExistentDecorator99" in i for i in issues)
+    assert any("bad_default_kw" in i for i in issues)
+    assert any("splink.internals.misc" in i for i in issues)
+    assert any("NonExistentAsyncDefault99" in i for i in issues)
+    assert any("NonExistentBase99" in i for i in issues)
+    assert any("NonExistentMeta99" in i for i in issues)
+
+
+def test_f011_f012_f022_f045_f105_tooling_and_sbom_regressions(tmp_path: Path) -> None:
+    """Verify F-011 pins/build_portable, F-012 Windows diff path order, F-022 dependabot, F-045 EngineContext parity, and F-105 SBOM."""
+    build_ps1 = (_REPO_ROOT / "tools/build_portable.ps1").read_text(encoding="utf-8")
+    assert "python-3.12.8-embed-amd64.zip" not in build_ps1
+    assert "[uri]$PythonEmbedUrl" in build_ps1
+
+    helpers_ps1 = (_REPO_ROOT / "tools/portable_helpers.ps1").read_text(encoding="utf-8")
+    assert "RequiredPinnedResourcePaths" not in helpers_ps1
+    assert "import json, re, sys, tomllib" in helpers_ps1
+
+    for rel in ("tools/run_mutation.ps1", "Justfile"):
+        txt = (_REPO_ROOT / rel).read_text(encoding="utf-8")
+        tp_idx = txt.index("Test-Path -LiteralPath $rawDiff -PathType Leaf")
+        rx_idx = txt.index("Invalid diff ref or path")
+        assert tp_idx < rx_idx, f"{rel} must check Test-Path before git-ref regex"
+
+    dep_yml = yaml.safe_load((_REPO_ROOT / ".github/dependabot.yml").read_text(encoding="utf-8"))
+    cargo_entries = [u for u in dep_yml["updates"] if u.get("package-ecosystem") == "cargo"]
+    assert cargo_entries
+    assert cargo_entries[0]["directory"] == "/"
+
+    drift = _load_tool("fuse_test_check_drift_f045", "check_drift.py")
+    _write_synthetic_version_tree(tmp_path, version="0.5.0", rel_date="2026-12-06")
+    ctx_file = tmp_path / "apps/desktop/src/context/EngineContext.tsx"
+    ctx_file.parent.mkdir(parents=True, exist_ok=True)
+    ctx_file.write_text("const v = '0.4.0-dev';\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"Version parity drift.*EngineContext\.tsx"):
+        drift.check_version_parity(tmp_path)
+    ctx_file.write_text("import pkg from '../../package.json';\nconst v = `${pkg.version}-dev`;\n", encoding="utf-8")
+    assert drift.check_version_parity(tmp_path) == "0.5.0"
+
+    sbom_mod = _load_tool("fuse_test_sbom_f105", "generate_sbom.py")
+    rust_comps, _ = sbom_mod._collect_rust_components(_REPO_ROOT)
+    rust_names = {c["name"] for c in rust_comps}
+    assert "specta-typescript" not in rust_names

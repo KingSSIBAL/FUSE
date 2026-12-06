@@ -3,7 +3,9 @@ import { QueryClientContext } from '@tanstack/react-query';
 import { isTauri } from '@tauri-apps/api/core';
 import { ApiClient, setActiveApiClient, type EngineEndpoint } from '../api/client';
 import { healthCheckApiV1HealthGet, openProjectApiV1ProjectsOpenPost } from '../api/generated/endpoints';
-import { commands } from '../bindings';
+import * as bindings from '../bindings';
+import type { EngineEndpoint as BindingsEngineEndpoint } from '../bindings';
+import pkg from '../../package.json';
 import { showToast } from '../lib/toast';
 import { useJobStore } from '../state/useJobStore';
 import { useJobProgressStore } from '../state/useJobProgressStore';
@@ -22,8 +24,14 @@ export interface EngineContextValue {
 }
 export interface EngineProviderProps { children: React.ReactNode; }
 
-interface RawEndpointIPC { port: number; token: string; pid: number; base_url?: string; baseUrl?: string; version?: string; }
-const toEndpoint = (raw: RawEndpointIPC): EngineEndpoint => ({ port: raw.port, token: raw.token, baseUrl: raw.baseUrl || raw.base_url || `http://127.0.0.1:${raw.port}/api/v1`, pid: raw.pid, version: raw.version || '0.4.0' });
+const APP_VERSION: string = pkg.version;
+const toEndpoint = (raw: BindingsEngineEndpoint): EngineEndpoint => ({
+  port: raw.port,
+  token: raw.token,
+  baseUrl: raw.base_url || `http://127.0.0.1:${raw.port}/api/v1`,
+  pid: raw.pid,
+  version: raw.version || APP_VERSION,
+});
 const endpointKey = (ep: EngineEndpoint): string => `${String(ep.port)}:${ep.token}:${String(ep.pid ?? '')}`;
 const EngineContext = createContext<EngineContextValue | null>(null);
 
@@ -70,7 +78,7 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
       let resolved: EngineEndpoint;
       try {
         if (isTauriMode) {
-          const res = await commands.getEngineEndpoint();
+          const res = await bindings.commands.getEngineEndpoint();
           if (!mountedRef.current || seq !== restartSeqRef.current) return;
           if (res.status === 'error') throw new Error(res.error);
           resolved = toEndpoint(res.data);
@@ -79,36 +87,36 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
           const rawUrl = (sp?.get('engine_url') || sp?.get('engineUrl') || (portParam ? `http://127.0.0.1:${portParam}` : '') || (import.meta.env.VITE_ENGINE_URL as string | undefined) || 'http://127.0.0.1:8001').replace(/\/+$/, '');
           const baseUrl = rawUrl.endsWith('/api/v1') ? rawUrl : `${rawUrl}/api/v1`;
           let port = 8001; try { const p = new URL(baseUrl).port; if (p) port = parseInt(p, 10); } catch { /* ignore */ }
-          resolved = { port, token: sp?.get('token') || (import.meta.env.VITE_ENGINE_TOKEN as string) || 'dev-token', baseUrl, version: '0.4.0-dev' };
+          resolved = { port, token: sp?.get('token') || (import.meta.env.VITE_ENGINE_TOKEN as string) || 'dev-token', baseUrl, version: `${APP_VERSION}-dev` };
         }
         await healthCheckApiV1HealthGet({ client: new ApiClient(resolved), skipAuth: true });
         if (!mountedRef.current || seq !== restartSeqRef.current) return;
         lastHandledEndpointKeyRef.current = endpointKey(resolved);
       } catch (probeErr) {
         if (!mountedRef.current || seq !== restartSeqRef.current) return;
-        if (!isTauriMode || typeof commands.restartEngine !== 'function') throw probeErr;
+        if (!isTauriMode || typeof bindings.commands.restartEngine !== 'function') throw probeErr;
         manualRestartInFlightRef.current = true;
         try {
-          const restartRes = await commands.restartEngine();
+          const restartRes = await bindings.commands.restartEngine();
           if (!mountedRef.current || seq !== restartSeqRef.current) return;
           if (restartRes.status === 'error') throw new Error(restartRes.error);
           resolved = toEndpoint(restartRes.data);
           lastHandledEndpointKeyRef.current = endpointKey(resolved);
-          const restartedClient = new ApiClient(resolved);
-          await healthCheckApiV1HealthGet({ client: restartedClient, skipAuth: true });
-          if (!mountedRef.current || seq !== restartSeqRef.current) return;
-          const ok = await recoverAfterRestart(
-            restartedClient,
-            'Engine sidecar restarted after health check failure',
-            () => !mountedRef.current || seq !== restartSeqRef.current,
-          );
-          if (!ok) return;
-          restartedRef.current = true;
-          setActiveApiClient(restartedClient);
-          setRestartCounter((n) => n + 1);
         } finally {
           manualRestartInFlightRef.current = false;
         }
+        const restartedClient = new ApiClient(resolved);
+        await healthCheckApiV1HealthGet({ client: restartedClient, skipAuth: true });
+        if (!mountedRef.current || seq !== restartSeqRef.current) return;
+        const ok = await recoverAfterRestart(
+          restartedClient,
+          'Engine sidecar restarted after health check failure',
+          () => !mountedRef.current || seq !== restartSeqRef.current,
+        );
+        if (!ok) return;
+        restartedRef.current = true;
+        setActiveApiClient(restartedClient);
+        setRestartCounter((n) => n + 1);
       }
       if (!mountedRef.current || seq !== restartSeqRef.current) return;
       setEndpoint((prev) => (prev && prev.port === resolved.port && prev.token === resolved.token && prev.baseUrl === resolved.baseUrl ? prev : resolved));
@@ -133,59 +141,70 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
     if (!isTauriMode) return;
     let cancelled = false;
     const unlisteners: Array<() => void> = [];
-    void import('@tauri-apps/api/event')
-      .then(({ listen }) =>
-        Promise.all([
-          listen<RawEndpointIPC>('engine-restarted', (ev) => {
-            if (cancelled || !mountedRef.current) return;
-            const next = toEndpoint(ev.payload);
-            const key = endpointKey(next);
-            if (manualRestartInFlightRef.current || key === lastHandledEndpointKeyRef.current) return;
-            lastHandledEndpointKeyRef.current = key;
-            const seq = ++restartSeqRef.current;
-            const isStale = () => cancelled || !mountedRef.current || seq !== restartSeqRef.current;
-            const restartedClient = new ApiClient(next);
-            void healthCheckApiV1HealthGet({ client: restartedClient, skipAuth: true })
-              .then(async () => {
-                if (isStale()) return;
-                const ok = await recoverAfterRestart(
-                  restartedClient,
-                  'Engine sidecar restarted after unexpected termination',
-                  isStale,
-                );
-                if (!ok) return;
-                restartedRef.current = true;
-                setActiveApiClient(restartedClient);
-                setEndpoint(next);
-                setError(null);
-                setStatus('online');
-                setRestartCounter((n) => n + 1);
-              })
-              .catch((err: unknown) => {
-                if (isStale()) return;
-                lastHandledEndpointKeyRef.current = null;
-                setEndpoint(null);
-                setError(err instanceof Error ? err : new Error(String(err)));
-                setStatus('error');
-              });
-          }),
-          listen<number>('engine-watchdog-tripped', (ev) => {
-            if (cancelled || !mountedRef.current) return;
-            restartSeqRef.current += 1;
-            lastHandledEndpointKeyRef.current = null;
-            const attempts = typeof ev.payload === 'number' && Number.isFinite(ev.payload) ? ev.payload : 5;
-            useJobProgressStore.getState().resetProgress();
-            setEndpoint(null);
-            setError(new Error(`Engine sidecar stopped responding after ${String(attempts)} restart attempts. Click Retry Connection to restart.`));
-            setStatus('error');
-          }),
-        ]),
-      )
+    const onEngineRestarted = (ev: { payload: BindingsEngineEndpoint }): void => {
+      if (cancelled || !mountedRef.current) return;
+      const next = toEndpoint(ev.payload);
+      const key = endpointKey(next);
+      if (manualRestartInFlightRef.current || key === lastHandledEndpointKeyRef.current) return;
+      lastHandledEndpointKeyRef.current = key;
+      const seq = ++restartSeqRef.current;
+      const isStale = () => cancelled || !mountedRef.current || seq !== restartSeqRef.current;
+      const restartedClient = new ApiClient(next);
+      void healthCheckApiV1HealthGet({ client: restartedClient, skipAuth: true })
+        .then(async () => {
+          if (isStale()) return;
+          const ok = await recoverAfterRestart(
+            restartedClient,
+            'Engine sidecar restarted after unexpected termination',
+            isStale,
+          );
+          if (!ok) return;
+          restartedRef.current = true;
+          setActiveApiClient(restartedClient);
+          setEndpoint(next);
+          setError(null);
+          setStatus('online');
+          setRestartCounter((n) => n + 1);
+        })
+        .catch((err: unknown) => {
+          if (isStale()) return;
+          lastHandledEndpointKeyRef.current = null;
+          setEndpoint(null);
+          setError(err instanceof Error ? err : new Error(String(err)));
+          setStatus('error');
+        });
+    };
+    const onWatchdogTripped = (ev: { payload: number }): void => {
+      if (cancelled || !mountedRef.current) return;
+      restartSeqRef.current += 1;
+      lastHandledEndpointKeyRef.current = null;
+      const attempts = Number.isFinite(ev.payload) ? ev.payload : 5;
+      useJobProgressStore.getState().resetProgress();
+      setEndpoint(null);
+      setError(new Error(`Engine sidecar stopped responding after ${String(attempts)} restart attempts. Click Retry Connection to restart.`));
+      setStatus('error');
+    };
+    const typedEvents = 'events' in bindings ? bindings.events : undefined;
+    const attachListeners = typedEvents
+      ? Promise.all([
+          typedEvents.engineRestarted.listen(onEngineRestarted),
+          typedEvents.engineWatchdogTripped.listen(onWatchdogTripped),
+        ])
+      : import('@tauri-apps/api/event').then(({ listen }) =>
+          Promise.all([
+            listen<BindingsEngineEndpoint>('engine-restarted', onEngineRestarted),
+            listen<number>('engine-watchdog-tripped', onWatchdogTripped),
+          ]),
+        );
+    void attachListeners
       .then((fns) => {
         if (cancelled) fns.forEach((fn) => fn());
         else unlisteners.push(...fns);
       })
-      .catch(() => {});
+      .catch((listenErr: unknown) => {
+        if (cancelled || !mountedRef.current) return;
+        console.error('[EngineContext] Failed to attach Tauri sidecar lifecycle listeners:', listenErr);
+      });
     return () => {
       cancelled = true;
       unlisteners.forEach((fn) => fn());

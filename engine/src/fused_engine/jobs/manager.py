@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from fused_engine.storage.store import ProjectStore
 
 logger = logging.getLogger(__name__)
+# Must stay well below Rust Supervisor::GRACEFUL_SHUTDOWN_WAIT (6s) to leave headroom for SQLite WAL truncation.
 _ACTIVE_WAIT_TIMEOUT_S = 2.0
 _RUNNER_GROUPS: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (("import", "ingest"), "fused_engine.ingest", "run_ingest_job"),
@@ -236,7 +237,9 @@ def boot_recover(store: ProjectStore) -> None:
     if ids:
         logger.info("Recovered %d orphaned jobs on boot", len(ids))
         msg = f"Recovered {len(ids)} orphaned jobs on engine restart"
-        event_bus.publish_job_event("engine.restarted", None, None, None, msg, project_id=_store_project_id(store), interrupted_jobs=ids)
+    else:
+        msg = "Engine restarted with no orphaned jobs"
+    event_bus.publish_job_event("engine.restarted", None, None, None, msg, project_id=_store_project_id(store), interrupted_jobs=ids)
 
 
 def _store_matches(target: ProjectStore, candidate: ProjectStore | None) -> bool:

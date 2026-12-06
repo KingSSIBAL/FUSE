@@ -44,7 +44,6 @@
     "@tauri-apps/api": "^2.0.3",
     "@tauri-apps/plugin-clipboard-manager": "^2.0.1",
     "@tauri-apps/plugin-dialog": "^2.0.1",
-    "@tauri-apps/plugin-window-state": "^2.0.0",
     "@uiw/react-codemirror": "^4.25.12",
     "dayjs": "^1.11.23",
     "lucide-react": "^0.453.0",
