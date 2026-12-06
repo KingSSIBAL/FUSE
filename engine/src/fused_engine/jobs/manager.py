@@ -596,10 +596,10 @@ class JobManager:
                 jids.append(self._active_ctx.job_id)
             worker = self._worker_thread
             stop_ev = self._stop_event
+            stop_ev.set()
         try:
             for jid in jids:
                 self.cancel_job(jid)
-            stop_ev.set()
             if worker is not None and worker.is_alive():
                 self._work_queue.put(("", lambda _c: None, None, threading.Event()))  # type: ignore[arg-type]
                 worker.join(timeout=self._effective_wait_timeout())
@@ -612,7 +612,7 @@ class JobManager:
                 self._cancel_events.clear()
                 self._pending_ids.clear()
                 self._pending_stores.clear()
-                self._active_context = None
+                self._active_ctx = None
                 self._worker_thread = None
                 if not permanent:
                     self._shutdown_permanent = False
