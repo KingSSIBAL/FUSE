@@ -686,10 +686,10 @@ def _compute_parent_baseline_f1(
         cleanup_linker_tables(con, p_linker)
 
 
-def _retrain_estimate_m_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcnt: int, has_pos: bool, parent_ver: Any, prior_thr: float, saved: dict[str, Any], ckpt_file: Path, *, baseline_fn: Any = None) -> None:
+def _retrain_estimate_m_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcnt: int, has_pos: bool, parent_ver: Any, prior_thr: float, saved: dict[str, Any], ckpt_file: Path, *, baseline_fn: Any = None) -> Any:
     pkg = _tr_pkg()
     if not pkg._begin(ctx, "estimate_m", 60):
-        return
+        return linker
     if "baseline_f1" not in saved:
         with contextlib.suppress(Exception):
             if baseline_fn is not None:
@@ -698,11 +698,12 @@ def _retrain_estimate_m_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcn
             elif in_recs := _st.evaluate_thresholds_from_labels(linker, labels_table_name=labels_tbl, match_weight_round_to_nearest=0.1):
                 saved["baseline_f1"] = sanitize_float(_rec_at_threshold(in_recs, prior_thr).get("f1", 0.0))
     if has_pos:
-        pkg.estimate_m_from_pairwise_labels(linker, labels_table_name=labels_tbl)
+        linker = pkg.estimate_m_from_pairwise_labels(linker, labels_table_name=labels_tbl) or linker
     saved.setdefault("parent_version", parent_ver)
     saved.setdefault("threshold_weight", round(prior_thr, 1))
     saved["settings_dict"] = _as_dict(linker)
     _done(ctx, "estimate_m", lcnt, ckpt=(ckpt_file, saved))
+    return linker
 
 
 def _clamp_shrunk_threshold(recs: Sequence[Mapping[str, Any]], raw_thr: float, candidate: float) -> float:
@@ -777,11 +778,13 @@ def _retrain_save_model_stage(
     if not pkg._begin(ctx, "save_model", 95):
         return
     if not (out_ver := str(saved.get("model_version") or "")):
-        _st.clamp_linker_probabilities(linker)
+        linker = cast("Any", _st.clamp_linker_probabilities(linker)) or linker
         meta = {
             "kind": "labels",
             "parent_version": saved.get("parent_version", parent_ver),
-            "blocking_hash": _model_blocking_hash(con, input_tables, _retrain_blocking_rules(con, aligned_tables, cfg, settings_dict), link_type=su.reconcile_link_type(settings_dict, cfg, len(input_tables))),
+            "blocking_hash": _model_blocking_hash(
+                con, input_tables, _retrain_blocking_rules(con, aligned_tables, cfg, settings_dict), link_type=su.reconcile_link_type(settings_dict, cfg, len(input_tables)), metablocking=cfg.get("metablocking")
+            ),
             "label_set_id": lsid,
             "label_count": lcnt,
             "threshold_weight": thr_w,
@@ -835,13 +838,13 @@ def run_retrain_round_job(ctx: JobContext) -> None:
         def _bf1() -> float | None:
             return _compute_parent_baseline_f1(con, store, aligned_tables, cfg, input_tables, params, linker, labels_tbl, parent_settings, prior_settings, parent_thr)
 
-        _retrain_estimate_m_stage(ctx, linker, labels_tbl, lcnt, pos_cnt > 0, parent_ver, eff_prior_thr, saved, ckpt_file, baseline_fn=_bf1)
+        linker = _retrain_estimate_m_stage(ctx, linker, labels_tbl, lcnt, pos_cnt > 0, parent_ver, eff_prior_thr, saved, ckpt_file, baseline_fn=_bf1) or linker
         metrics, thr_w = pkg._retrain_evaluate_thresholds_stage(ctx, linker, labels_tbl, lcnt, pos_cnt, neg_cnt, eff_prior_thr, saved, ckpt_file, anchor_thr=anchor_thr)
         applied = bool(params["applied"]) if "applied" in params else not bool(rid)
         _retrain_save_model_stage(ctx, con, store, linker, input_tables, aligned_tables, cfg, settings_dict, lsid, lcnt, seed, parent_ver, thr_w, metrics, saved, ckpt_file, applied=applied)
         out_ver = str(saved.get("model_version") or parent_ver or "")
         if rid and out_ver and pkg._begin(ctx, "update_round", 98):
-            _st.clamp_linker_probabilities(linker)
+            linker = cast("Any", _st.clamp_linker_probabilities(linker)) or linker
             _update_round_on_retrain(con, store, linker, rid, out_ver, thr_w, prev_thr=parent_thr, seed=seed, pos_cnt=pos_cnt, neg_cnt=neg_cnt)
             _done(ctx, "update_round", lcnt)
         _finish_job(ctx, store, backup=True, applied=applied)
@@ -864,7 +867,7 @@ def discover_holdout_pair_files(con: Any, store: ProjectStore, mv: ModelVersion 
     expanded = [b for r in raw_rules for b in bc.expand_blocking_rule(r)]
     rules = bc.filter_rules_for_tables(con, list(input_tables.values()), expanded) if input_tables else []
     eff_lt = su.reconcile_link_type(mv.settings_json, cfg, len(input_tables))
-    bhash = compute_blocking_hash(con, input_tables, rules, link_type=eff_lt) if (input_tables and rules) else str(cfg.get("active_blocking_hash") or mv.blocking_hash or "")
+    bhash = compute_blocking_hash(con, input_tables, rules, link_type=eff_lt, metablocking=cfg.get("metablocking")) if (input_tables and rules) else str(cfg.get("active_blocking_hash") or mv.blocking_hash or "")
     if not bhash or bhash in ("initial", "0000000000000000"):
         return "", [], []
     base_dir = store.project_dir if not getattr(store, "in_memory", False) else getattr(store, "_in_memory_base_dir", None)

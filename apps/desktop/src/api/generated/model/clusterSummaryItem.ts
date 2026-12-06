@@ -16,6 +16,8 @@ export interface ClusterSummaryItem {
      */
   density: number;
   is_oversized_hairball?: boolean;
+  is_ktruss_hairball?: boolean;
+  maxst_bottleneck_confidence?: number | null;
   canonical_label?: string | null;
   min_weight?: number | null;
   max_weight?: number | null;

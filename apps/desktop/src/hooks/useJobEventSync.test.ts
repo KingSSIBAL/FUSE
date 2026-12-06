@@ -445,12 +445,10 @@ describe('useJobEventSync syncActiveModelMetadata, invalidateByKind & SSE lifecy
     });
 
     // Array response: picks applied model over earlier unapplied item
-    await syncActiveModelMetadata({
-      get: async () => [
+    await syncActiveModelMetadata({ requestRaw: async () => ({ data: await (async () => [
         { version: 1, applied: false, threshold_weight: 0.5 },
         { version: 'v7', applied: true, threshold_weight: 3.25 },
-      ],
-    } as never);
+      ])(), status: 200, headers: new Headers() }) } as never);
     expect(useUIStore.getState().projectMetadata).toMatchObject({
       activeModelVersion: 7,
       hasModel: true,
@@ -459,9 +457,7 @@ describe('useJobEventSync syncActiveModelMetadata, invalidateByKind & SSE lifecy
     });
 
     // Fallback to list[0] when none applied, mid-string '1v2' keeps ^v anchor (parses as 1, not 12), omitted applied -> true
-    await syncActiveModelMetadata({
-      get: async () => ({ rows: [{ version: '1v2', threshold_weight: Number.NaN }] }),
-    } as never);
+    await syncActiveModelMetadata({ requestRaw: async () => ({ data: await (async () => ({ rows: [{ version: '1v2', threshold_weight: Number.NaN }] }))(), status: 200, headers: new Headers() }) } as never);
     expect(useUIStore.getState().projectMetadata).toMatchObject({
       activeModelVersion: 1,
       isModelApplied: true,
@@ -469,18 +465,14 @@ describe('useJobEventSync syncActiveModelMetadata, invalidateByKind & SSE lifecy
     });
 
     // Omitted version on second applied item -> idx + 1 = 2; non-numeric version on second applied item -> idx + 1 = 2
-    await syncActiveModelMetadata({
-      get: async () => ({ rows: [{ version: 1, applied: false }, { applied: true }] }),
-    } as never);
+    await syncActiveModelMetadata({ requestRaw: async () => ({ data: await (async () => ({ rows: [{ version: 1, applied: false }, { applied: true }] }))(), status: 200, headers: new Headers() }) } as never);
     expect(useUIStore.getState().projectMetadata?.activeModelVersion).toBe(2);
-    await syncActiveModelMetadata({
-      get: async () => ({ rows: [{ version: 1, applied: false }, { version: 'abc', applied: true }] }),
-    } as never);
+    await syncActiveModelMetadata({ requestRaw: async () => ({ data: await (async () => ({ rows: [{ version: 1, applied: false }, { version: 'abc', applied: true }] }))(), status: 200, headers: new Headers() }) } as never);
     expect(useUIStore.getState().projectMetadata?.activeModelVersion).toBe(2);
 
     // Cancelled guard ignores response
     await syncActiveModelMetadata(
-      { get: async () => [{ version: 99, applied: true, threshold_weight: 9.9 }] } as never,
+      { requestRaw: async () => ({ data: await (async () => [{ version: 99, applied: true, threshold_weight: 9.9 }])(), status: 200, headers: new Headers() }) } as never,
       () => true,
     );
     expect(useUIStore.getState().projectMetadata?.activeModelVersion).toBe(2);
@@ -488,7 +480,7 @@ describe('useJobEventSync syncActiveModelMetadata, invalidateByKind & SSE lifecy
     // Project switch during in-flight fetch ignores response
     let resolveFetch!: (v: unknown) => void;
     const inflight = syncActiveModelMetadata({
-      get: () => new Promise((r) => { resolveFetch = r; }),
+      requestRaw: async () => ({ data: await new Promise((r) => { resolveFetch = r; }), status: 200, headers: new Headers() }),
     } as never);
     useUIStore.getState().setSelectedProject('p_other');
     resolveFetch([{ version: 88, applied: true }]);
@@ -1381,14 +1373,12 @@ describe('syncActiveModelMetadata rollback vs review-retrain applied status', ()
     useUIStore.getState().setStageStatus('outputs', 'ready');
 
     // 1. Rolled-back EM v2 (applied: false, kind: 'em') -> v1 stays isModelApplied: true on reopen
-    await syncActiveModelMetadata({
-      get: async () => ({
+    await syncActiveModelMetadata({ requestRaw: async () => ({ data: await (async () => ({
         rows: [
           { version: 'v2', kind: 'em', parent_version: 'v1', applied: false, threshold_weight: 4.1 },
           { version: 'v1', kind: 'em', parent_version: null, applied: true, threshold_weight: 2.5 },
         ],
-      }),
-    } as never);
+      }))(), status: 200, headers: new Headers() }) } as never);
     expect(useUIStore.getState().projectMetadata).toMatchObject({
       activeModelVersion: 1,
       isModelApplied: true,
@@ -1402,17 +1392,17 @@ describe('syncActiveModelMetadata rollback vs review-retrain applied status', ()
         { version: 'v1', kind: 'em', parent_version: null, applied: true, threshold_weight: 2.5 },
       ],
     };
-    await syncActiveModelMetadata({ get: async () => labelsRows } as never);
+    await syncActiveModelMetadata({ requestRaw: async () => ({ data: await (async () => labelsRows)(), status: 200, headers: new Headers() }) } as never);
     expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(false);
 
     // 3. Explicit rollback to v1 in-session (outputs.origin === 'train') -> v1 stays isModelApplied: true
     useUIStore.getState().setStageStatus('outputs', 'stale', 'Model rolled back to version v1', 'train');
-    await syncActiveModelMetadata({ get: async () => labelsRows } as never);
+    await syncActiveModelMetadata({ requestRaw: async () => ({ data: await (async () => labelsRows)(), status: 200, headers: new Headers() }) } as never);
     expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(true);
 
     // 4. Reopened project where StalenessGraph restored rollback reason without origin -> v1 stays isModelApplied: true
     useUIStore.getState().setStageStatus('outputs', 'stale', 'Model version rolled back to v1');
-    await syncActiveModelMetadata({ get: async () => labelsRows } as never);
+    await syncActiveModelMetadata({ requestRaw: async () => ({ data: await (async () => labelsRows)(), status: 200, headers: new Headers() }) } as never);
     expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(true);
   });
 });

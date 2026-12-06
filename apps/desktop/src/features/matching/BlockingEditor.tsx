@@ -4,7 +4,15 @@ import { QueryBuilderMantine } from '@react-querybuilder/mantine';
 import 'react-querybuilder/dist/query-builder.css';
 import { ActionIcon, Alert, Badge, Button, Card, Code, Group, MultiSelect, NativeSelect, Popover, SimpleGrid, Stack, Switch, Text, Title } from '@mantine/core';
 import { AlertTriangle, CheckCircle2, Code2, Filter, GripVertical, Layers, PlusCircle, Trash2, Wand2 } from 'lucide-react';
-import type { BlockingAnalyseResponse, BlockingRule, BlockingSuggestion, BlockingValidateResponse } from '@/api/generated/model';
+import { unwrap } from '@/api/client';
+import {
+  analyseBlockingRulesApiV1BlockingAnalysePost,
+  getBlockingSuggestionsApiV1BlockingSuggestionsGet,
+  listBlockingRulesApiV1BlockingRulesGet,
+  saveBlockingRulesApiV1BlockingRulesPut,
+  validateBlockingRuleEndpointApiV1BlockingValidatePost,
+} from '@/api/generated/endpoints';
+import type { BlockingRule, BlockingSuggestion } from '@/api/generated/model';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useUIStore } from '@/state/useUIStore';
@@ -15,6 +23,7 @@ import { LazySqlCodeEditor } from '@/components/common/LazySqlCodeEditor';
 import { SortableList } from '@/components/common/SortableList';
 import { isGroundTruthOrInternalColumn, markDownstreamStale, useProjectColumns } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
+import { MetablockingPanel } from './MetablockingPanel';
 
 type BlockingPattern = 'exact' | 'prefix3' | 'prefix1' | 'year' | 'dmetaphone' | 'soundex' | 'token_sort' | 'array_intersect' | 'swapped';
 export interface BlockingRuleItem {
@@ -195,7 +204,7 @@ export function BlockingEditor({ disabled = false }: { disabled?: boolean | unde
     if (!trimmed) return { valid: false, normalizedRules: [] as string[], error: 'Blocking rule cannot be empty.' };
     if (!client) return { valid: true, normalizedRules: [trimmed], error: null };
     try {
-      const res = await client.post<BlockingValidateResponse>('/api/v1/blocking/validate', { rule_sql: trimmed });
+      const res = unwrap(await validateBlockingRuleEndpointApiV1BlockingValidatePost({ rule_sql: trimmed }, { client }));
       return { valid: res.valid, normalizedRules: Array.isArray(res.normalized_rules) && res.normalized_rules.length > 0 ? res.normalized_rules : [trimmed], error: res.error ?? null };
     } catch { return { valid: false, normalizedRules: [] as string[], error: 'Unable to validate blocking SQL.' }; }
   }, [client]);
@@ -213,7 +222,7 @@ export function BlockingEditor({ disabled = false }: { disabled?: boolean | unde
     const targetEnabled = new Map(valid.map((r) => [r.id, r.enabled]));
     setAnalysisError(null);
     try {
-      const res = await client.post<BlockingAnalyseResponse>('/api/v1/blocking/analyse', { rules: valid.map((r) => ({ id: r.id, rule_sql: r.sql, description: r.description, enabled: r.enabled, arrays_to_explode: r.arraysToExplode ?? null })) });
+      const res = unwrap(await analyseBlockingRulesApiV1BlockingAnalysePost({ rules: valid.map((r) => ({ id: r.id, rule_sql: r.sql, description: r.description, enabled: r.enabled, arrays_to_explode: r.arraysToExplode ?? null })) }, { client }));
       if (isProjectStale() || analysisSeqRef.current !== analysisSeq || !res) return;
       setAnalysisError(null);
       if (Array.isArray(res.results)) {
@@ -257,7 +266,8 @@ export function BlockingEditor({ disabled = false }: { disabled?: boolean | unde
     const isProjectStale = captureGuard();
     let cancelled = false;
     if (!client) return () => { cancelled = true; };
-    void client.get<Array<BlockingRule & Record<string, unknown>>>('/api/v1/blocking/rules').then(async (res) => {
+    void listBlockingRulesApiV1BlockingRulesGet({ client }).then(async (resp) => {
+      const res = unwrap(resp) as Array<BlockingRule & Record<string, unknown>>;
       if (cancelled || isProjectStale() || !Array.isArray(res)) return;
       const loaded: BlockingRuleItem[] = res.map((r, idx) => {
         const rawSql = r.rule_sql ?? r.sql;
@@ -304,7 +314,7 @@ export function BlockingEditor({ disabled = false }: { disabled?: boolean | unde
       setChartSpec(null);
     }
     if (!client) return;
-    client.put<BlockingRule[]>('/api/v1/blocking/rules', nextCopy.map((r) => ({ id: r.id, rule_sql: r.sql, description: r.description, enabled: r.enabled, arrays_to_explode: r.arraysToExplode ?? null })))
+    saveBlockingRulesApiV1BlockingRulesPut(nextCopy.map((r) => ({ id: r.id, rule_sql: r.sql, description: r.description, enabled: r.enabled, arrays_to_explode: r.arraysToExplode ?? null })), { client })
       .then(() => {
         if (isProjectStale()) return;
         if (seq > committedSeqRef.current) {
@@ -334,7 +344,7 @@ export function BlockingEditor({ disabled = false }: { disabled?: boolean | unde
     const isProjectStale = captureGuard();
     if (!client) return;
     try {
-      const suggestions = await client.get<BlockingSuggestion[]>('/api/v1/blocking/suggestions');
+      const suggestions = unwrap(await getBlockingSuggestionsApiV1BlockingSuggestionsGet({ client }));
       if (isProjectStale()) return;
       if (!Array.isArray(suggestions) || suggestions.length === 0) { showToast.info('No additional blocking suggestions available.'); return; }
       const seen = new Set(rulesRef.current.map((r) => r.sql.trim().toLowerCase()));
@@ -485,6 +495,7 @@ export function BlockingEditor({ disabled = false }: { disabled?: boolean | unde
           <Card withBorder padding="xs"><Text size="xs" c="dimmed">Estimated blocked pairs</Text><Text fw={700} ff="monospace" className="tabular-nums">{totalBlocked.toLocaleString()} pairs</Text></Card>
           <Card withBorder padding="xs"><Text size="xs" c="dimmed">Cartesian reduction</Text><Text fw={700} ff="monospace" className="tabular-nums">{reduction}%</Text></Card>
         </SimpleGrid>
+        <MetablockingPanel rules={rules} disabled={disabled} />
         {analysisError ? (
           <Alert color="orange" role="alert" variant="light" py="xs" data-testid="blocking-analysis-error" icon={<AlertTriangle size={16} aria-hidden="true" />}>
             <Text size="xs" fw={600}>Blocking analysis failed: {analysisError}</Text>

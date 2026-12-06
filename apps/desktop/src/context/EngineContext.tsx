@@ -2,7 +2,7 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import { QueryClientContext } from '@tanstack/react-query';
 import { isTauri } from '@tauri-apps/api/core';
 import { ApiClient, setActiveApiClient, type EngineEndpoint } from '../api/client';
-import type { HealthResponse } from '../api/generated/model';
+import { healthCheckApiV1HealthGet, openProjectApiV1ProjectsOpenPost } from '../api/generated/endpoints';
 import { commands } from '../bindings';
 import { showToast } from '../lib/toast';
 import { useJobStore } from '../state/useJobStore';
@@ -37,7 +37,7 @@ async function recoverAfterRestart(
   const prevMeta = useUIStore.getState().projectMetadata;
   if (prevMeta?.path) {
     try {
-      await restartedClient.post('/api/v1/projects/open', { path: prevMeta.path });
+      await openProjectApiV1ProjectsOpenPost({ path: prevMeta.path }, undefined, { client: restartedClient });
     } catch (reopenErr: unknown) {
       if (isStale()) return false;
       useUIStore.getState().resetUIStore();
@@ -81,7 +81,7 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
           let port = 8001; try { const p = new URL(baseUrl).port; if (p) port = parseInt(p, 10); } catch { /* ignore */ }
           resolved = { port, token: sp?.get('token') || (import.meta.env.VITE_ENGINE_TOKEN as string) || 'dev-token', baseUrl, version: '0.4.0-dev' };
         }
-        await new ApiClient(resolved).get<HealthResponse>('/api/v1/health', undefined, { skipAuth: true });
+        await healthCheckApiV1HealthGet({ client: new ApiClient(resolved), skipAuth: true });
         if (!mountedRef.current || seq !== restartSeqRef.current) return;
         lastHandledEndpointKeyRef.current = endpointKey(resolved);
       } catch (probeErr) {
@@ -95,7 +95,7 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
           resolved = toEndpoint(restartRes.data);
           lastHandledEndpointKeyRef.current = endpointKey(resolved);
           const restartedClient = new ApiClient(resolved);
-          await restartedClient.get<HealthResponse>('/api/v1/health', undefined, { skipAuth: true });
+          await healthCheckApiV1HealthGet({ client: restartedClient, skipAuth: true });
           if (!mountedRef.current || seq !== restartSeqRef.current) return;
           const ok = await recoverAfterRestart(
             restartedClient,
@@ -145,8 +145,7 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
             const seq = ++restartSeqRef.current;
             const isStale = () => cancelled || !mountedRef.current || seq !== restartSeqRef.current;
             const restartedClient = new ApiClient(next);
-            void restartedClient
-              .get<HealthResponse>('/api/v1/health', undefined, { skipAuth: true })
+            void healthCheckApiV1HealthGet({ client: restartedClient, skipAuth: true })
               .then(async () => {
                 if (isStale()) return;
                 const ok = await recoverAfterRestart(
@@ -193,11 +192,23 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
     };
   }, [isTauriMode]);
 
-  const client = useMemo(() => (status === 'online' && endpoint ? new ApiClient(endpoint) : null), [status, endpoint]);
+  const clientRef = useRef<ApiClient | null>(null);
+  const client = useMemo(() => {
+    const next = status === 'online' && endpoint ? new ApiClient(endpoint) : null;
+    clientRef.current = next;
+    setActiveApiClient(next);
+    return next;
+  }, [status, endpoint]);
   useEffect(() => {
+    clientRef.current = client;
     setActiveApiClient(client);
     if (client && restartedRef.current) { restartedRef.current = false; void queryClient?.resetQueries(); }
-    return () => { setActiveApiClient(null); };
+    return () => {
+      if (clientRef.current === client) {
+        clientRef.current = null;
+        setActiveApiClient(null);
+      }
+    };
   }, [client, queryClient]);
   const value = useMemo<EngineContextValue>(() => ({ endpoint, status, error, isTauriMode, restartSeq: restartCounter, client, retryConnect: connect }), [endpoint, status, error, isTauriMode, restartCounter, client, connect]);
   return <EngineContext.Provider value={value}>{children}</EngineContext.Provider>;

@@ -1167,6 +1167,7 @@ def _seed_incremental_10k_project(store: ProjectStore) -> duckdb.DuckDBPyConnect
 def test_unmocked_incremental_job_10k_chunks_attributes_rollback_and_non_active_model(temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify >10k-row file_path _execute_incremental_job persists attributes, links across chunks, preserves active clusters on v2, and rolls back on error."""
     from fused_engine.api.routers import outputs as outputs_router
+    from fused_engine.api.routers import outputs_export
     from fused_engine.predict import run_predict_job
     from fused_engine.schemas import IncrementalMatchRequest
 
@@ -1212,7 +1213,7 @@ def test_unmocked_incremental_job_10k_chunks_attributes_rollback_and_non_active_
     def _boom_persist(*_a: Any, **_kw: Any) -> None:
         raise RuntimeError("persist boom")
 
-    monkeypatch.setattr(outputs_router, "persist_incremental_results", _boom_persist)
+    monkeypatch.setattr(outputs_export, "persist_incremental_results", _boom_persist)
     with pytest.raises(RuntimeError, match="persist boom"):
         outputs_router._execute_incremental_job(JobContext("j_inc_fail", "incremental_match", {}, temp_project_store, threading.Event()), temp_project_store, IncrementalMatchRequest(source_name="inc_fail", file_path=str(csv_fail)))
     assert not su.table_exists(con, "src_inc_fail")

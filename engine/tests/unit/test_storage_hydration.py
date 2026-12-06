@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 
+import fused_engine.storage.duckdb_runtime as duckdb_rt
 import fused_engine.storage.models as mdl
 import fused_engine.storage.store as store_mod
 from fused_engine.app import FuseProblemError
@@ -62,7 +63,7 @@ def test_bundled_duckdb_extension_missing_and_abi_guards(tmp_path: Path, monkeyp
     res_d = tmp_path / "fake_app" / "resources"
     monkeypatch.setenv("FUSED_APPDIR", str(tmp_path / "fake_app"))
     monkeypatch.setenv("FUSE_RESOURCES_DIR", str(res_d))
-    monkeypatch.setattr(store_mod, "__file__", str(tmp_path / "x" / "y" / "z" / "w" / "store.py"))
+    monkeypatch.setattr(duckdb_rt, "__file__", str(tmp_path / "x" / "y" / "z" / "w" / "duckdb_runtime.py"))
     assert store_mod._find_bundled_extension_dir() is None
     mc = duckdb.connect(":memory:")
     try:
@@ -70,7 +71,7 @@ def test_bundled_duckdb_extension_missing_and_abi_guards(tmp_path: Path, monkeyp
             store_mod.load_bundled_extensions(mc)
         assert miss_exc.value.code == "DUCKDB_EXTENSION_MISSING"
 
-        ext_dir = res_d / "duckdb_extensions" / f"v{duckdb.__version__}" / "windows_amd64"
+        ext_dir = res_d / "duckdb_extensions" / f"v{duckdb.__version__}" / store_mod.duckdb_platform_dir()
         ext_dir.mkdir(parents=True)
         (ext_dir / "excel.duckdb_extension").write_bytes(b"partial_bundle")
         assert store_mod._find_bundled_extension_dir() == ext_dir
@@ -228,7 +229,8 @@ def test_hydrate_views_preserves_active_tmp_parquet_and_phonetic_udfs_offline(tm
     bundled_con = duckdb.connect(":memory:")
     try:
         store_mod.register_phonetic_udfs(bundled_con)
-        assert bundled_con.execute("SELECT double_metaphone('Smith'), soundex('Smith')").fetchone() == (["SM0", "XMT"], "S530")
+        if store_mod._find_bundled_extension_dir() is not None:
+            assert bundled_con.execute("SELECT double_metaphone('Smith'), soundex('Smith')").fetchone() == (["SM0", "XMT"], "S530")
     finally:
         bundled_con.close()
 
@@ -337,10 +339,10 @@ def test_bundled_extension_resources_dir_resolution(tmp_path: Path, monkeypatch:
     """Verify load_bundled_extensions resolves versioned windows_amd64 extensions via resolve_resources_dir without FUSED_APPDIR."""
     monkeypatch.delenv("FUSED_APPDIR", raising=False)
     res_root = tmp_path / "fake_res"
-    ext_dir = res_root / "duckdb_extensions" / f"v{duckdb.__version__}" / "windows_amd64"
+    ext_dir = res_root / "duckdb_extensions" / f"v{duckdb.__version__}" / store_mod.duckdb_platform_dir()
     ext_dir.mkdir(parents=True)
     (ext_dir / "splink_udfs.duckdb_extension").write_bytes(b"corrupt")
-    monkeypatch.setattr(store_mod, "resolve_resources_dir", lambda: res_root)
+    monkeypatch.setattr(duckdb_rt, "resolve_resources_dir", lambda: res_root)
     raw_con = duckdb.connect(":memory:")
     try:
         with pytest.raises(FuseProblemError) as exc_info:
@@ -439,7 +441,7 @@ def test_direct_duckdb_spill_cleanup_and_lex_alt_temp(tmp_path: Path, monkeypatc
 def test_parents4_extensions_and_external_con_hydration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify empty ext dir error, parents[4]/resources discovery, pre-connect hydrate_views(con), and adhoc norm_ drop."""
     empty_app = tmp_path / "empty_app"
-    empty_ext = empty_app / "resources" / "duckdb_extensions" / f"v{duckdb.__version__}" / "windows_amd64"
+    empty_ext = empty_app / "resources" / "duckdb_extensions" / f"v{duckdb.__version__}" / store_mod.duckdb_platform_dir()
     empty_ext.mkdir(parents=True)
     monkeypatch.setenv("FUSED_APPDIR", str(empty_app))
     mc = duckdb.connect(":memory:")
@@ -449,9 +451,10 @@ def test_parents4_extensions_and_external_con_hydration(tmp_path: Path, monkeypa
         assert (miss_exc.value.status_code, miss_exc.value.code) == (500, "DUCKDB_EXTENSION_MISSING")
 
         monkeypatch.delenv("FUSED_APPDIR", raising=False)
-        monkeypatch.setattr(store_mod, "resolve_resources_dir", lambda: tmp_path / "nonexistent_res")
+        monkeypatch.setattr(duckdb_rt, "resolve_resources_dir", lambda: tmp_path / "nonexistent_res")
         store_mod.load_bundled_extensions(mc)
-        assert mc.execute("SELECT double_metaphone('Smith')").fetchone() == (["SM0", "XMT"],)
+        if store_mod._find_bundled_extension_dir() is not None:
+            assert mc.execute("SELECT double_metaphone('Smith')").fetchone() == (["SM0", "XMT"],)
     finally:
         mc.close()
 

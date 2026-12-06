@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { renderHook, act, waitFor } from '@testing-library/react';
+import { render, renderHook, act, waitFor, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/test/setup';
@@ -10,6 +10,7 @@ import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
 import { useReviewStore } from '@/state/useReviewStore';
 import { useUIStore } from '@/state/useUIStore';
+import { orvalFetch } from '@/api/client';
 import { EngineProvider, useEngine } from './EngineContext';
 
 type TauriListenCb = (ev: { payload: unknown }) => void;
@@ -281,6 +282,37 @@ describe('EngineContext sidecar-restart reopen failure recovery (PA1-A8-06 & PA2
     } finally {
       useJobStore.setState({ handleJobEvent: origHandleJobEvent });
     }
+  });
+
+  it('sets activeApiClient before child useEffect hooks call orvalFetch on online transition', async () => {
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/health', () => HttpResponse.json(buildHealthResponse())),
+      http.get('http://127.0.0.1:8001/api/v1/outputs/tombstones', () =>
+        HttpResponse.json({ total: 0, items: [], drift_telemetry: null }),
+      ),
+    );
+    const ChildCaller = (): React.JSX.Element => {
+      const { client } = useEngine();
+      const [state, setState] = React.useState('waiting');
+      React.useEffect(() => {
+        if (!client) return;
+        void orvalFetch<{ data: { total: number }; status: number }>('/api/v1/outputs/tombstones', { method: 'GET' })
+          .then((res) => setState(`ok:${String(res.data.total)}`))
+          .catch((err: unknown) => setState(`err:${err instanceof Error ? err.message : String(err)}`));
+      }, [client]);
+      return React.createElement('div', { 'data-testid': 'child-orval-state' }, state);
+    };
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      React.createElement(
+        QueryClientProvider,
+        { client: qc },
+        React.createElement(EngineProvider, null, React.createElement(ChildCaller)),
+      ),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('child-orval-state').textContent).toBe('ok:0');
+    });
   });
 
   it('throws when useEngine is called outside EngineProvider', () => {

@@ -1,6 +1,14 @@
 import { useState, useEffect, useRef, useCallback, useContext } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
-import type { MacroDefinition, ProfileResponse } from '@/api/generated/model';
+import { unwrap } from '@/api/client';
+import {
+  getProfileApiV1ProfileGet,
+  getProjectConfigApiV1ProjectsConfigGet,
+  getTableSchemaApiV1TablesTableNameSchemaGet,
+  listMacrosApiV1NormalizeMacrosGet,
+  putMacrosApiV1NormalizeMacrosPut,
+} from '@/api/generated/endpoints';
+import type { MacroDefinition } from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
@@ -115,7 +123,7 @@ export function useMacroPipeline() {
     const startEditSeq = editSeqRef.current;
     const hadInFlight = Boolean(pendingSaveRef.current);
     const macroCols: string[] = [];
-    const fetchFn = () => client.get<MacroDefinition[]>('/api/v1/normalize/macros');
+    const fetchFn = () => listMacrosApiV1NormalizeMacrosGet({ client }).then(unwrap);
     (queryClient ? queryClient.fetchQuery({ queryKey: [...queryKeys.normalize.macros(), selectedProject ?? 'none'], queryFn: fetchFn, staleTime: 0 }) : fetchFn()).then((res) => {
       if (!active || !Array.isArray(res)) return;
       const loaded: Record<string, MacroStepConfig[]> = {}, loadedIn: Record<string, string> = {}, loadedIds: Record<string, string> = {}, unmatched: MacroDefinition[] = [];
@@ -143,8 +151,8 @@ export function useMacroPipeline() {
     }).catch((err: unknown) => { if (active) showToast.problem('Failed to load macros', err); });
 
     void (async () => {
-      const cfg = await client.get<{ sources?: Array<{ name: string; columns?: string[]; mapping?: Record<string, string> }>; semantic_types?: Record<string, string> }>('/api/v1/projects/config').catch(() => null);
-      const srcObjs = (cfg?.sources ?? []).filter((s) => Boolean(s?.name));
+      const cfg = await getProjectConfigApiV1ProjectsConfigGet({ client }).then(unwrap).catch(() => null);
+      const srcObjs = (cfg?.sources ?? []).filter((s): s is typeof s & { name: string } => typeof s?.name === 'string' && s.name.length > 0);
       const validSrcs = srcObjs.map((s) => s.name);
       if (!active) return;
       setSources(validSrcs);
@@ -161,9 +169,9 @@ export function useMacroPipeline() {
       for (const srcObj of srcObjs) {
         const src = srcObj.name, mapping = srcObj.mapping ?? {};
         const [sch, prof] = await Promise.all([
-          client.get<{ columns?: Array<{ name: string }> }>(`/api/v1/tables/${encodeURIComponent(`src_${src}`)}/schema`)
-            .catch(() => client.get<{ columns?: Array<{ name: string }> }>(`/api/v1/tables/${encodeURIComponent(src)}/schema`).catch(() => null)),
-          client.get<ProfileResponse>('/api/v1/profile', { source_name: src }).catch(() => null),
+          getTableSchemaApiV1TablesTableNameSchemaGet(`src_${src}`, { client }).then(unwrap)
+            .catch(() => getTableSchemaApiV1TablesTableNameSchemaGet(src, { client }).then(unwrap).catch(() => null)),
+          getProfileApiV1ProfileGet({ source_name: src }, { client }).then(unwrap).catch(() => null),
         ]);
         if (!active) return;
         const semByMapped: Record<string, string> = {};
@@ -216,7 +224,7 @@ export function useMacroPipeline() {
     const seq = editSeqRef.current, reqProj = projectRef.current, ep = projEpochRef.current, payload = buildPayload(updated);
     const isProjSwitched = () => projEpochRef.current !== ep || useUIStore.getState().selectedProject !== reqProj;
     inFlightSeqRef.current = seq;
-    const p = client.put<MacroDefinition[]>('/api/v1/normalize/macros', payload)
+    const p = putMacrosApiV1NormalizeMacrosPut(payload, { client })
       .then(() => {
         if (isProjSwitched()) return false;
         if (editSeqRef.current === seq) dirtyRef.current = false;

@@ -1,5 +1,10 @@
 import { useQuery } from '@tanstack/react-query';
-import type { ApiClient } from '@/api/client';
+import { unwrap, type ApiClient } from '@/api/client';
+import {
+  getProjectConfigApiV1ProjectsConfigGet,
+  getTableSchemaApiV1TablesTableNameSchemaGet,
+  listTablesApiV1TablesGet,
+} from '@/api/generated/endpoints';
 import { queryKeys } from '@/api/queryKeys';
 
 export type StaleOriginStage = 'ingest' | 'normalize' | 'blocking' | 'comparisons' | 'train' | 'predict' | 'review';
@@ -62,11 +67,11 @@ export function useProjectColumns(
       const cols = new Set<string>();
       const add = (c: string | undefined) => { if (c && (includeInternal || !isGroundTruthOrInternalColumn(c))) cols.add(c); };
       let anyOk = false, lastErr: unknown = null;
-      const getOpt = <T>(path: string): Promise<T | null> =>
-        client.get<T>(path).then((r) => { anyOk = true; return r; }, (e: unknown) => { lastErr = e; return null; });
+      const runOpt = <T>(p: Promise<T>): Promise<T | null> =>
+        p.then((r) => { anyOk = true; return r; }, (e: unknown) => { lastErr = e; return null; });
       const [cfg, tblRes] = await Promise.all([
-        getOpt<{ sources?: Array<{ name?: string; columns?: string[]; mapping?: Record<string, string> }> }>('/api/v1/projects/config'),
-        getOpt<Array<{ name?: string; table_name?: string }> | { tables?: Array<{ name?: string; table_name?: string }> }>('/api/v1/tables'),
+        runOpt(getProjectConfigApiV1ProjectsConfigGet({ client }).then(unwrap)),
+        runOpt(listTablesApiV1TablesGet(undefined, { client }).then(unwrap) as Promise<Array<{ name?: string; table_name?: string }> | { tables?: Array<{ name?: string; table_name?: string }> }>),
       ]);
       const discoveryFailed = !anyOk;
       const srcNames = new Set<string>();
@@ -80,7 +85,7 @@ export function useProjectColumns(
       for (const n of Array.from(srcNames)) { if (n.startsWith('src_') && srcNames.has(n.slice(4))) srcNames.delete(n.slice(4)); }
       if (srcNames.size === 0 && discoveryFailed) srcNames.add('default');
       await Promise.all(Array.from(srcNames).map(async (src) => {
-        const sch = await getOpt<{ columns?: Array<{ name: string }> }>(`/api/v1/tables/${encodeURIComponent(src)}/schema`);
+        const sch = await runOpt(getTableSchemaApiV1TablesTableNameSchemaGet(src, { client }).then(unwrap));
         for (const c of sch?.columns ?? []) add(c.name);
       }));
       if (!anyOk) throw lastErr instanceof Error ? lastErr : new Error('Failed to load project columns');

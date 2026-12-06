@@ -17,7 +17,7 @@ from hypothesis import settings as hyp_settings
 from hypothesis import strategies as st
 
 from fused_engine import sqlutil
-from fused_engine.api.routers import outputs
+from fused_engine.api.routers import outputs, outputs_export
 from fused_engine.cluster import incremental, runner
 from fused_engine.jobs.context import CancellableCursor, JobCancelledException, JobContext
 from fused_engine.schemas import BridgeResolveRequest, IncrementalMatchRequest
@@ -172,7 +172,7 @@ def test_p14_touched_subgraph_incremental_match_and_bridges(tmp_path: Path) -> N
             targets.append(Path(tp).name)
             return write_parquet_atomic(self_st, q, tp, **kw)
 
-        with patch("fused_engine.api.routers.outputs.ProjectStore.write_parquet_atomic", side_effect=_mock_write, autospec=True):
+        with patch("fused_engine.api.routers.outputs_export.ProjectStore.write_parquet_atomic", side_effect=_mock_write, autospec=True):
             outputs._apply_bridge_resolution_to_clusters(st, "u1", ["c1"], "merge", "c1")
         assert targets == ["clusters_v10.parquet"]
 
@@ -1105,7 +1105,7 @@ def test_execute_incremental_job_rollback_parquet_views_on_cancel(tmp_path: Path
                 ev.set()
             return res
 
-        monkeypatch.setattr(outputs, "match_incremental_subgraph", _match_then_cancel)
+        monkeypatch.setattr(outputs_export, "match_incremental_subgraph", _match_then_cancel)
         with pytest.raises(JobCancelledException):
             outputs._execute_incremental_job(JobContext("j_rb_cancel", "incremental_match", {}, st, ev), st, IncrementalMatchRequest(source_name="delta", model_version="v0001"))
 
@@ -1135,7 +1135,7 @@ def test_execute_incremental_job_rollback_physical_table_on_error(tmp_path: Path
                 raise RuntimeError("chunk 2 boom")
             return orig_match_t(*args, **kwargs)
 
-        monkeypatch.setattr(outputs, "match_incremental_subgraph", _match_then_boom)
+        monkeypatch.setattr(outputs_export, "match_incremental_subgraph", _match_then_boom)
         with pytest.raises(RuntimeError, match="chunk 2 boom"):
             outputs._execute_incremental_job(JobContext("j_rb_err", "incremental_match", {}, st_tbl, threading.Event()), st_tbl, IncrementalMatchRequest(source_name="delta"))
 

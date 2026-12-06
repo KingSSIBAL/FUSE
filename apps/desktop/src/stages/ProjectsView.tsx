@@ -12,8 +12,21 @@ import {
 } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useEngine } from '@/context/EngineContext';
-import { idleOpenapiQuery, withQueryKey, type ApiClient } from '@/api/client';
-import type { ProjectDetailSummary } from '@/api/generated/model';
+import { unwrap, type ApiClient } from '@/api/client';
+import {
+  createProjectApiV1ProjectsCreatePost,
+  getPredictStatusApiV1PredictStatusGet,
+  getProjectConfigApiV1ProjectsConfigGet,
+  getProjectStagesApiV1ProjectsStagesGet,
+  getProjectStatusApiV1ProjectsStatusGet,
+  healthCheckApiV1HealthGet,
+  listProjectDatasetsApiV1ProjectsDatasetsGet,
+  listRecentProjectsApiV1ProjectsGet,
+  loadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPost,
+  openProjectApiV1ProjectsOpenPost,
+  systemInfoApiV1SystemInfoGet,
+  updateProjectSettingsApiV1ProjectsSettingsPut,
+} from '@/api/generated/endpoints';
 import { queryKeys } from '@/api/queryKeys';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
@@ -98,7 +111,7 @@ export function useProjectsLoader(client: ApiClient | null) {
 
   const { data: projectsList = [], isLoading, isError, error, refetch, isRefetching } = useQuery<ProjectCardItem[]>({
     queryKey: queryKeys.projects.list(), enabled: Boolean(client),
-    queryFn: async () => (!client ? [] : (await client.get<ProjectDetailSummary[]>('/api/v1/projects')).map((p) => {
+    queryFn: async () => (!client ? [] : unwrap(await listRecentProjectsApiV1ProjectsGet({ client })).map((p) => {
       const legacy = p as unknown as Record<string, unknown>;
       const rawRows = p.row_count ?? legacy.total_rows ?? legacy.totalRows;
       const hasModel = Boolean(p.has_model ?? legacy.hasModel);
@@ -129,7 +142,7 @@ export function useProjectsLoader(client: ApiClient | null) {
     setLoadingPresetId(preset.id);
     setIsOpeningProject(true);
     try {
-      const res = await client.post<{ path?: string; project_path?: string; profile_job_ids?: string[] }>(`/api/v1/projects/datasets/${encodeURIComponent(preset.id)}/load`, undefined, { create_or_switch: true });
+      const res = unwrap(await loadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPost(preset.id, undefined, { create_or_switch: true }, { client })) as { path?: string; project_path?: string; profile_job_ids?: string[] };
       if (isStale()) return;
       const path = res?.path || res?.project_path || `projects/preset_${preset.id}`;
       const meta: ProjectMetadata = { id: path, name: preset.id, path, linkMode: preset.linkMode, seed: 42, activeModelVersion: null, isModelApplied: false, hasSources: true, isProfiled: !res?.profile_job_ids?.length, isNormalized: true, hasModel: false, hasPredictions: false, hasClusters: false, labelCount: 0, totalRows: preset.rows };
@@ -165,14 +178,14 @@ export function useProjectsLoader(client: ApiClient | null) {
         } catch { /* ignore */ }
       }
       if (isStale() || !selectedPath) return;
-      const res = await client.post<Record<string, unknown>>('/api/v1/projects/open', { path: selectedPath });
+      const res = unwrap(await openProjectApiV1ProjectsOpenPost({ path: selectedPath }, undefined, { client })) as unknown as Record<string, unknown>;
       if (isStale()) return;
       const path = asStr(res?.path, selectedPath);
       const [cfgRes, statusRes, stagesRes, predRes] = await Promise.allSettled([
-        client.get<Record<string, unknown>>('/api/v1/projects/config'),
-        client.get<Record<string, unknown>>('/api/v1/projects/status'),
-        client.get<{ stages?: Record<string, { stale?: boolean; reason?: string | null }> }>('/api/v1/projects/stages'),
-        client.get<{ scored_pairs_count?: number; clusters_count?: number; pool_ready?: boolean; full_ready?: boolean; model_version?: string }>('/api/v1/predict/status'),
+        getProjectConfigApiV1ProjectsConfigGet({ client }).then((r) => unwrap(r) as unknown as Record<string, unknown>),
+        getProjectStatusApiV1ProjectsStatusGet({ client }).then((r) => unwrap(r) as unknown as Record<string, unknown>),
+        getProjectStagesApiV1ProjectsStagesGet({ client }).then(unwrap),
+        getPredictStatusApiV1PredictStatusGet({ client }).then(unwrap),
       ]);
       if (isStale()) return;
       const cfg = cfgRes.status === 'fulfilled' ? cfgRes.value : null, st = statusRes.status === 'fulfilled' ? statusRes.value : null;
@@ -249,10 +262,10 @@ export function NewProjectWizard({ isOpen, onClose }: NewProjectWizardProps): Re
     let id = `proj_${String(Date.now())}`, path = vals.path.trim() || `projects/${sanitizeFolderSlug(vals.name)}`, settingsSaved = true;
     try {
       if (client) {
-        const res = await client.post<ProjectDetailSummary>('/api/v1/projects/create', { name: vals.name, path, description: '' });
+        const res = unwrap(await createProjectApiV1ProjectsCreatePost({ name: vals.name, path, description: '' }, { client }));
         if (typeof res?.id === 'string') id = res.id;
         if (typeof res?.path === 'string' && res.path.trim()) path = res.path.trim();
-        await client.put('/api/v1/projects/settings', { link_mode: vals.linkMode, ...(vals.reviewer.trim() ? { default_reviewer: vals.reviewer.trim() } : {}), ...(vals.seed !== 42 ? { seed: vals.seed } : {}) }).catch(() => { settingsSaved = false; showToast.warning('Project created, but link mode could not be saved.'); });
+        await updateProjectSettingsApiV1ProjectsSettingsPut({ link_mode: vals.linkMode, ...(vals.reviewer.trim() ? { default_reviewer: vals.reviewer.trim() } : {}), ...(vals.seed !== 42 ? { seed: vals.seed } : {}) }, { client }).catch(() => { settingsSaved = false; showToast.warning('Project created, but link mode could not be saved.'); });
       }
       const proj: ProjectMetadata = { id, name: vals.name, path, linkMode: vals.linkMode, seed: settingsSaved ? vals.seed : 42, activeModelVersion: null, isModelApplied: false, hasSources: false, isProfiled: false, isNormalized: false, hasModel: false, hasPredictions: false, hasClusters: false, labelCount: 0 };
       activateWorkspace(queryClient, proj);
@@ -347,10 +360,10 @@ const Meter = ({ label, value, text, warn = false }: { label: string; value: num
 
 export function SystemGovernorCards(): React.JSX.Element {
   const { endpoint, status, client } = useEngine();
-  const q = client?.query ?? idleOpenapiQuery, ready = status === 'online' && Boolean(client?.query);
-  const { data: health, isFetching } = useQuery({ ...withQueryKey(queryKeys.system.health(), q.queryOptions('get', '/api/v1/health', { headers: { 'x-fuse-skip-auth': '1' } })), enabled: ready, refetchInterval: 10000 });
-  const { data: sys } = useQuery({ ...withQueryKey(queryKeys.system.info(), q.queryOptions('get', '/api/v1/system/info')), enabled: ready, refetchInterval: 15000 });
-  const { data: proj } = useQuery({ ...withQueryKey(queryKeys.projects.status(), q.queryOptions('get', '/api/v1/projects/status')), enabled: ready, retry: false, refetchInterval: 15000 });
+  const ready = status === 'online' && Boolean(client);
+  const { data: health, isFetching } = useQuery({ queryKey: queryKeys.system.health(), queryFn: async ({ signal }) => unwrap(await healthCheckApiV1HealthGet({ client: client ?? undefined, skipAuth: true, signal })), enabled: ready, refetchInterval: 10000 });
+  const { data: sys } = useQuery({ queryKey: queryKeys.system.info(), queryFn: async ({ signal }) => unwrap(await systemInfoApiV1SystemInfoGet({ client: client ?? undefined, signal })), enabled: ready, refetchInterval: 15000 });
+  const { data: proj } = useQuery({ queryKey: queryKeys.projects.status(), queryFn: async ({ signal }) => unwrap(await getProjectStatusApiV1ProjectsStatusGet({ client: client ?? undefined, signal })), enabled: ready, retry: false, refetchInterval: 15000 });
   const ramUsed = typeof sys?.ram_total_bytes === 'number' && typeof sys?.ram_available_bytes === 'number' ? Math.max(0, sys.ram_total_bytes - sys.ram_available_bytes) : 0;
   const ramPct = sys?.ram_total_bytes ? Math.min(100, Math.round((ramUsed / sys.ram_total_bytes) * 100)) : 0;
   const dbUsed = sys?.duckdb_memory_usage_bytes ?? 0, dbLimit = sys?.duckdb_memory_limit_bytes ?? 0, dbPct = dbLimit > 0 ? Math.min(100, Math.round((dbUsed / dbLimit) * 100)) : 0;
@@ -459,7 +472,7 @@ export function ProjectsView(): React.JSX.Element {
     queryKey: [...queryKeys.projects.list(), 'datasets'],
     enabled: Boolean(client) && presetModalOpen,
     retry: false,
-    queryFn: () => (client ? client.get<Array<{ name: string; description?: string; row_count?: number; cluster_count?: number; mode?: string }>>('/api/v1/projects/datasets') : Promise.resolve([])),
+    queryFn: async () => (client ? unwrap(await listProjectDatasetsApiV1ProjectsDatasetsGet({ client })) : []),
   });
   const presets = useMemo<readonly SplinkPreset[]>(() => {
     if (!Array.isArray(serverDatasets) || serverDatasets.length === 0) return SPLINK_PRESETS;

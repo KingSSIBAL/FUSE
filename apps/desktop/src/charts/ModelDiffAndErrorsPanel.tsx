@@ -2,7 +2,12 @@ import React, { useMemo, useState } from 'react';
 import { Alert, Badge, Button, Card, Checkbox, Group, NativeSelect, Paper, SegmentedControl, Stack, Table, Text } from '@mantine/core';
 import { useQuery } from '@tanstack/react-query';
 import { AlertCircle, GitCompare, Search } from 'lucide-react';
-import { ApiError } from '@/api/client';
+import { ApiError, unwrap } from '@/api/client';
+import {
+  compareModelsApiV1DashboardCompareModelsGet,
+  getDashboardErrorsApiV1DashboardErrorsGet,
+  listModelsApiV1TrainingModelsGet,
+} from '@/api/generated/endpoints';
 import { queryKeys } from '@/api/queryKeys';
 import { WaterfallChartViewer } from '@/charts/WaterfallChartViewer';
 import { useEngine } from '@/context/EngineContext';
@@ -144,7 +149,7 @@ export function ModelDiffAndErrorsPanel({ defaultEvalMode = 'auto' }: { defaultE
     queryFn: async (): Promise<string[]> => {
       if (!client) return [];
       try {
-        const res = await client.get<{ rows?: ModelListRow[] } | ModelListRow[]>('/api/v1/training/models');
+        const res = unwrap(await listModelsApiV1TrainingModelsGet(undefined, { client })) as { rows?: ModelListRow[] } | ModelListRow[];
         const rows = Array.isArray(res) ? res : (res?.rows ?? []);
         return rows.map((r) => (r.version != null ? String(r.version) : '')).filter(Boolean);
       } catch {
@@ -167,7 +172,7 @@ export function ModelDiffAndErrorsPanel({ defaultEvalMode = 'auto' }: { defaultE
     queryKey: [...queryKeys.dashboard.all, 'compare-models', selectedProject, leftVer, rightVer],
     queryFn: async () => {
       if (!client || !leftVer || !rightVer) return null;
-      return client.get<CompareModelsPayload>('/api/v1/dashboard/compare-models', { left_version: leftVer, right_version: rightVer });
+      const raw: unknown = unwrap(await compareModelsApiV1DashboardCompareModelsGet({ left_version: leftVer, right_version: rightVer }, { client })); return raw as CompareModelsPayload;
     },
     enabled: Boolean(client) && Boolean(leftVer) && Boolean(rightVer),
     retry: false,
@@ -177,7 +182,7 @@ export function ModelDiffAndErrorsPanel({ defaultEvalMode = 'auto' }: { defaultE
     queryKey: [...queryKeys.dashboard.all, 'errors', selectedProject, rightVer || 'active', evalMode],
     queryFn: async () => {
       if (!client) return null;
-      return client.get<ErrorsPayload>('/api/v1/dashboard/errors', { ...(rightVer ? { model_version: rightVer } : {}), evaluation_mode: evalMode });
+      const raw: unknown = unwrap(await getDashboardErrorsApiV1DashboardErrorsGet({ ...(rightVer ? { model_version: rightVer } : {}), evaluation_mode: evalMode }, { client })); return raw as ErrorsPayload;
     },
     enabled: Boolean(client) && !holdoutInProgress,
     retry: false,

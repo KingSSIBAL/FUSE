@@ -3,6 +3,8 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { ActionIcon, Badge, Button, Card, Group, NativeSelect, Stack, Switch, Text, TextInput, Title } from '@mantine/core';
 import { Play, PlusCircle, Wand2, GripVertical, Trash2, Search, GitBranch } from 'lucide-react';
 import { SortableList } from '@/components/common/SortableList';
+import { unwrap } from '@/api/client';
+import { triggerNormalizeApiV1NormalizePost } from '@/api/generated/endpoints';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useJobStore } from '@/state/useJobStore';
@@ -63,7 +65,7 @@ export function MacroStepChain(): React.JSX.Element {
     void (async () => {
       try {
         if (!(await flushSave()) || isStale()) return;
-        const r = await client.post<{ job_id?: string }>('/api/v1/normalize', { macros: getMacrosPayload() });
+        const r = unwrap(await triggerNormalizeApiV1NormalizePost({ macros: getMacrosPayload() }, { client }));
         if (isStale()) return;
         if (r?.job_id && !useJobStore.getState().jobs[r.job_id]) useJobProgressStore.getState().updateProgress({ jobId: r.job_id, progress: 0, status: 'queued' });
         showToast.success('Normalization run started.');

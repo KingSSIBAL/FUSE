@@ -4,8 +4,16 @@ import { SimpleGrid } from '@mantine/core';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { VisualizationSpec } from 'vega-embed';
 import { Activity } from 'lucide-react';
-import type { ApiClient } from '@/api/client';
-import type { DashboardCurvesResponse, DashboardKpisResponse } from '@/api/generated/model';
+import { unwrap, type ApiClient } from '@/api/client';
+import {
+  getChartSpecApiV1ChartsKindGet,
+  getDashboardCurvesApiV1DashboardCurvesGet,
+  getDashboardKpisApiV1DashboardKpisGet,
+  getProjectConfigApiV1ProjectsConfigGet,
+  listModelsApiV1TrainingModelsGet,
+  updateSourceTruthColumnApiV1SourcesTruthColumnPut,
+} from '@/api/generated/endpoints';
+import type { DashboardKpisResponse } from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
 import { VegaChart } from '@/charts/VegaChart';
 import { hasVegaSpecData, OKABE_ITO_PALETTE } from '@/charts/fuseVegaTheme';
@@ -18,10 +26,36 @@ import { showToast } from '@/lib/toast';
 export type EvalDatasetMode = 'auto' | 'holdout' | 'training';
 
 export interface CiBounds { lower: number; upper: number; half_width?: number | undefined; }
+export interface OasisRawMetrics {
+  precision?: number;
+  recall?: number;
+  f1?: number;
+  tp?: number;
+  fp?: number;
+  fn?: number;
+  total_matches?: number;
+  sample_size?: number;
+  population_size?: number;
+}
 
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 const finOpt = (v: number | null | undefined): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const parseCi = (raw: CiBounds | null | undefined): CiBounds | null => (raw && Number.isFinite(raw.lower) && Number.isFinite(raw.upper) ? { lower: raw.lower, upper: raw.upper } : null);
+const parseOasis = (raw: OasisRawMetrics | null | undefined) => (
+  raw && typeof raw.f1 === 'number' && Number.isFinite(raw.f1)
+    ? {
+      precision: num(raw.precision),
+      recall: num(raw.recall),
+      f1: num(raw.f1),
+      tp: num(raw.tp),
+      fp: num(raw.fp),
+      fn: num(raw.fn),
+      totalMatches: num(raw.total_matches),
+      sampleSize: num(raw.sample_size),
+      populationSize: num(raw.population_size),
+    }
+    : null
+);
 export const fmtCiRange = (ci: CiBounds): string => `[${Math.max(0, ci.lower).toFixed(3)}, ${Math.min(1, ci.upper).toFixed(3)}]`;
 export const fmt = (ok: boolean, v: number | undefined): string => (ok ? formatProb(v) : '—');
 const normModelKey = (v: unknown): string => (typeof v === 'string' || typeof v === 'number' ? normalizeModelVer(v) : '');
@@ -79,7 +113,7 @@ export function ScoreDistributionChart({ threshold, height = 240 }: { threshold?
 
   const { data: chartRes } = useQuery({
     queryKey: queryKeys.charts.spec('match_weights_histogram', { project: selectedProject ?? undefined, modelVersion: modelKey }),
-    queryFn: async () => { if (!client) return null; try { return await client.get<{ spec?: Record<string, unknown> }>('/api/v1/charts/match_weights_histogram', modelKey ? { model_version: modelKey } : undefined); } catch { return null; } },
+    queryFn: async () => { if (!client) return null; try { return unwrap(await getChartSpecApiV1ChartsKindGet('match_weights_histogram', modelKey ? { model_version: modelKey } : undefined, { client })); } catch { return null; } },
     enabled: Boolean(client), retry: false,
   });
   const { data: modelThreshold } = useQuery({
@@ -87,7 +121,7 @@ export function ScoreDistributionChart({ threshold, height = 240 }: { threshold?
     queryFn: async () => {
       if (!client) return null;
       try {
-        const res = await client.get<{ rows?: Array<{ version?: string | number | null; applied?: boolean; threshold_weight?: number | null }> } | Array<{ version?: string | number | null; applied?: boolean; threshold_weight?: number | null }>>('/api/v1/training/models');
+        const res = unwrap(await listModelsApiV1TrainingModelsGet(undefined, { client })) as { rows?: Array<{ version?: string | number | null; applied?: boolean; threshold_weight?: number | null }> } | Array<{ version?: string | number | null; applied?: boolean; threshold_weight?: number | null }>;
         const list = Array.isArray(res) ? res : (res?.rows ?? []);
         const target = (modelKey ? list.find((m) => normModelKey(m.version) === normModelKey(modelKey)) : undefined) ?? list.find((m) => m.applied) ?? list[0];
         const tw = target?.threshold_weight;
@@ -139,7 +173,7 @@ export function AccuracyCurvesViewer({
     queryFn: async () => {
       if (!client) return { pr: null as VisualizationSpec | null, roc: null as VisualizationSpec | null, threshold: null as VisualizationSpec | null };
       const req = Object.keys(qParams).length > 0 ? qParams : undefined;
-      const dashCurves = await client.get<DashboardCurvesResponse>('/api/v1/dashboard/curves', req).catch(() => null);
+      const dashCurves = await getDashboardCurvesApiV1DashboardCurvesGet(req, { client }).then(unwrap).catch(() => null);
       const prPts = Array.isArray(dashCurves?.precision_recall) ? dashCurves.precision_recall : [];
       const rocPts = Array.isArray(dashCurves?.roc) ? dashCurves.roc : [];
       const thrPts = Array.isArray(dashCurves?.threshold_selection) ? dashCurves.threshold_selection : [];
@@ -202,8 +236,8 @@ export function useAccuracyKPIs(client: ApiClient | null, evalMode: EvalDatasetM
     queryKey: evalMode === 'auto' ? [...queryKeys.dashboard.kpis(verStr), selectedProject] : [...queryKeys.dashboard.kpis(verStr), selectedProject, evalMode],
     queryFn: async () => {
       if (!client) return null;
-      const params: Record<string, string> = { ...(verStr ? { model_version: verStr } : {}), ...(evalMode !== 'auto' ? { evaluation_mode: evalMode } : {}) };
-      return client.get<DashboardKpisResponse>('/api/v1/dashboard/kpis', Object.keys(params).length > 0 ? params : undefined);
+      const params = { ...(verStr ? { model_version: verStr } : {}), ...(evalMode !== 'auto' ? { evaluation_mode: evalMode } : {}) };
+      return unwrap(await getDashboardKpisApiV1DashboardKpisGet(Object.keys(params).length > 0 ? params : undefined, { client }));
     },
     enabled: Boolean(client),
   });
@@ -212,7 +246,7 @@ export function useAccuracyKPIs(client: ApiClient | null, evalMode: EvalDatasetM
     queryFn: async (): Promise<ConfigSourceMeta[]> => {
       if (!client) return [];
       try {
-        const cfg = await client.get<{ sources?: Array<{ name?: string; columns?: string[]; truth_col?: string | null }> }>('/api/v1/projects/config');
+        const cfg = unwrap(await getProjectConfigApiV1ProjectsConfigGet({ client }));
         return Array.isArray(cfg?.sources)
           ? cfg.sources.filter((s) => Boolean(s?.name)).map((s) => ({
             name: String(s.name),
@@ -247,6 +281,7 @@ export function useAccuracyKPIs(client: ApiClient | null, evalMode: EvalDatasetM
       totalClusters: num(res.clusters_count), totalSingletons: num(dist['1']), labelsCount: num(res.labels_count),
       truthCol: typeof res.truth_col === 'string' ? res.truth_col : '', sourceName: typeof res.source_name === 'string' ? res.source_name : 'default',
       sourceColumns: Array.isArray(res.source_columns) ? res.source_columns.filter((c): c is string => typeof c === 'string') : [],
+      oasisMetrics: parseOasis((res as DashboardKpisResponse & { oasis_metrics?: OasisRawMetrics | null }).oasis_metrics),
     };
   }, [res]);
   const multiSource = cfgSources.length >= 2;
@@ -285,7 +320,7 @@ export function useAccuracyKPIs(client: ApiClient | null, evalMode: EvalDatasetM
     setIsSavingTruth(true);
     try {
       for (const sn of finalTargets) {
-        await client.put('/api/v1/sources/truth-column', { source_name: sn, truth_col: newCol || null });
+        await updateSourceTruthColumnApiV1SourcesTruthColumnPut({ source_name: sn, truth_col: newCol || null }, { client });
         if (isStale()) return;
       }
       showToast.success(newCol ? `Ground-truth column set to '${newCol}'.` : 'Ground-truth column cleared.');

@@ -85,6 +85,25 @@ def _check_site_citation_parity(repo_root: Path, canon_version: str, cff_date: s
         raise RuntimeError(f"Citation metadata drift against {canon_version}@{cff_date}: {drift}")
 
 
+def _check_docs_version_parity(repo_root: Path, canon: str) -> None:
+    major_minor = ".".join(canon.split(".")[:2])
+    expected_series = f"{major_minor}.x"
+    drift: dict[str, str] = {}
+    for rel, pattern, expected in (
+        ("site/index.html", r'class="version-pill">v([^<]+)<', canon),
+        ("site/benchmarks.html", r'class="version-pill">v([^<]+)<', canon),
+        ("SECURITY.md", r"\|\s*`(\d+\.\d+\.x)`\s*\|\s*:white_check_mark:", expected_series),
+        ("SECURITY.md (< cutoff)", r"\|\s*`<\s*(\d+\.\d+\.\d+)`\s*\|\s*:x:", f"{major_minor}.0"),
+        ("THIRD_PARTY_NOTICES.txt", r"Version\s+(\d+\.\d+\.\d+)", canon),
+    ):
+        rel_path = "SECURITY.md" if rel.startswith("SECURITY.md") else rel
+        found = _extract_regex_version(repo_root / rel_path, pattern, repo_root)
+        if found != expected:
+            drift[rel] = found
+    if drift:
+        raise RuntimeError(f"Docs/site version parity drift against {canon!r}: {drift}")
+
+
 def check_version_parity(repo_root: Path = REPO_ROOT) -> str:
     cff_ver, cff_date = _load_cff_metadata(repo_root)
     cargo_ver = str(tomllib.loads((repo_root / "apps/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])
@@ -108,6 +127,7 @@ def check_version_parity(repo_root: Path = REPO_ROOT) -> str:
     if mismatches:
         raise RuntimeError(f"Version parity drift against canonical {canon!r}: {mismatches}")
     _check_site_citation_parity(repo_root, canon, cff_date)
+    _check_docs_version_parity(repo_root, canon)
     return canon
 
 

@@ -17,6 +17,7 @@ _DEFAULT_REMEDIATION_BY_STATUS: dict[int, tuple[str, str]] = {
     422: ("FUSE_VALIDATION_ERROR", "Fix the invalid fields in the request payload or settings."),
     500: ("FUSE_INTERNAL_ERROR", "Inspect logs/fused_engine.log or restart the engine if the issue persists."),
     503: ("SERVICE_UNAVAILABLE", "Wait for engine initialization to complete and try again."),
+    507: ("DISK_FULL", "Free disk space on the project or temporary drive and retry."),
 }
 _EQ = ("equi-join", "equijoin", "blocking_no_equi_join", "equality anchor")
 _DETAIL_RULES: tuple[tuple[set[int] | None, str, tuple[str, ...], str, str], ...] = (

@@ -205,6 +205,7 @@ def test_memory_governor_calibration_and_disk_boundaries(tmp_path: Path, monkeyp
         assert gov.resolve_temp_directory(tp, 1 << 30) == (tp, 3 << 30)
 
 
+@pytest.mark.cold_start
 def test_p15_cold_start_fast_boot_deferred_warmup_and_rss_cap(tmp_path: Path) -> None:
     """Verify P-15 < 1.8s sidecar cold-start, deferred heavy imports, and NFR-P6 <= 200 MB post-warmup RSS."""
     assert parse_port("0") == 0

@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fused_engine.api.deps import get_current_store, parse_blocking_rules, prob, save_config_models, verify_token
 from fused_engine.blocking import (
     ComparisonCountResult,
+    MetaBlockingLinkType,
     blocking_cache_prefix,
     blocking_rule_cache_key,
     build_blocking_chart_spec_from_counts,
@@ -20,14 +21,30 @@ from fused_engine.blocking import (
     count_or_rule_union,
     detect_block_skew,
     filter_branch_arrays,
+    has_array_explode_rules,
+    prune_candidate_pairs_metablocking,
+    split_metablocking_rules,
     upsert_blocking_cache,
     validate_arrays_to_explode,
     validate_blocking_sql,
 )
 from fused_engine.errors import FuseProblemError
-from fused_engine.schemas import BlockingAnalysisRequest, BlockingRule, BlockingSuggestion, BlockingValidateRequest, BlockingValidateResponse
-from fused_engine.schemas.matching_models import BlockingAnalyseResponse, BlockingRuleAnalysisResult
-from fused_engine.sqlutil import TRUTH_COL_CANDIDATES, count_table_rows, describe_cols, drop_rel, escape_identifier, project_select_sql, resolve_input_tables, resolve_link_type, resolve_project_seed, split_top_level_or_rules
+from fused_engine.schemas import BlockingAnalysisRequest, BlockingRule, BlockingSuggestion, BlockingValidateRequest, BlockingValidateResponse, MetablockingConfig
+from fused_engine.schemas.matching_models import BlockingAnalyseResponse, BlockingRuleAnalysisResult, MetablockingPreviewRequest, MetablockingPreviewResponse
+from fused_engine.sqlutil import (
+    TRUTH_COL_CANDIDATES,
+    count_table_rows,
+    describe_cols,
+    drop_rel,
+    escape_identifier,
+    project_select_sql,
+    resolve_input_tables,
+    resolve_link_type,
+    resolve_project_seed,
+    resolve_unique_id_col,
+    split_top_level_or_rules,
+    sql_str,
+)
 from fused_engine.storage.models import BlockingCache
 from fused_engine.storage.store import ProjectStore
 
@@ -312,3 +329,112 @@ def analyse_blocking_rules(req: BlockingAnalysisRequest, store: ProjectStore = D
             raise
         except Exception as exc:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=f"Blocking rule analysis failed: {exc}") from exc
+
+
+def _mb_preview_select(con: Any, alias: str, tbl: str) -> str:
+    cols = describe_cols(con, tbl)
+    sd_col = next((c for c in cols if c.lower() == "source_dataset"), None)
+    star = f"* EXCLUDE ({escape_identifier(sd_col)})" if sd_col else "*"
+    return f"SELECT {sql_str(alias)} AS source_dataset, {star} FROM {escape_identifier(tbl)}"  # noqa: S608
+
+
+def _prepare_mb_preview_table(con: Any, input_tables: dict[str, str], cfg: dict[str, Any]) -> tuple[str, str, str | None, str | None]:
+    first_src, first_tbl = next(iter(input_tables.items()))
+    uid_col = resolve_unique_id_col(con, first_tbl, cfg=cfg, source_name=first_src)
+    if len(input_tables) == 1:
+        return first_tbl, uid_col, None, None
+    vn = f"_fuse_mb_prev_{uuid.uuid4().hex[:8]}"
+    parts = [_mb_preview_select(con, alias, tbl) for alias, tbl in input_tables.items()]
+    con.execute(f"CREATE OR REPLACE TEMP VIEW {escape_identifier(vn)} AS {' UNION ALL BY NAME '.join(parts)}")
+    return vn, uid_col, "source_dataset", vn
+
+
+def _resolve_mb_preview_inputs(con: Any, in_tbl: str, req: MetablockingPreviewRequest, rules: list[BlockingRule], cfg: dict[str, Any]) -> tuple[list[str], list[str]]:
+    avail = {c.lower(): c for c in describe_cols(con, in_tbl) if c}
+    if req.block_columns:
+        cleaned = [c.strip() for c in req.block_columns if c.strip()]
+        if missing := [c for c in cleaned if c.lower() not in avail]:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=f"Unknown block_columns for meta-blocking preview: {missing}")
+        return [avail[c.lower()] for c in cleaned], []
+    block_cols, exact_rules = split_metablocking_rules(con, in_tbl, rules)
+    if block_cols or exact_rules:
+        return block_cols, exact_rules
+    excluded = _excluded_suggestion_cols(cfg)
+    return [c for c in avail.values() if not c.startswith("__") and c.lower() not in excluded][:2], []
+
+
+def _mb_link_type(link_type: str, has_src: bool) -> MetaBlockingLinkType:
+    if not has_src:
+        return "dedupe_only"
+    return "link_only" if link_type == "link_only" else ("link_and_dedupe" if link_type == "link_and_dedupe" else "dedupe_only")
+
+
+def _compute_mb_preview(con: Any, cfg: dict[str, Any], input_tables: dict[str, str], req: MetablockingPreviewRequest) -> MetablockingPreviewResponse:
+    rules = req.rules if req.rules is not None else parse_blocking_rules(cfg)
+    enabled_rules = [r for r in rules if r.enabled]
+    link_type = resolve_link_type(cfg, len(input_tables))
+    temp_view: str | None = None
+    mb_tbl: str | None = None
+    try:
+        in_tbl, uid_col, src_col, temp_view = _prepare_mb_preview_table(con, input_tables, cfg)
+        block_cols, exact_rules = _resolve_mb_preview_inputs(con, in_tbl, req, enabled_rules, cfg)
+        if not block_cols and not exact_rules:
+            return MetablockingPreviewResponse(edge_reduction_pct=0.0, raw_pairs=0, kept_pairs=0, method=req.method, k=req.k, max_block_size=req.max_block_size)
+        use_explicit_cols = bool(req.block_columns)
+        count_rules = [BlockingRule(id=f"mb_{i}", rule_sql=f"l.{escape_identifier(c)} = r.{escape_identifier(c)}") for i, c in enumerate(block_cols)] if (use_explicit_cols or not enabled_rules) else validate_rules_or_400(enabled_rules)
+        cnt_res, _, _, _ = count_comparisons_with_records(con=con, input_tables=input_tables, rules=count_rules, link_type=link_type, record_sample_proportion=1.0, seed=resolve_project_seed(cfg), store=None)
+        raw_pairs = cnt_res[-1].cumulative_pair_count if cnt_res else 0
+        if not req.enabled or (not use_explicit_cols and has_array_explode_rules(enabled_rules)):
+            return MetablockingPreviewResponse(edge_reduction_pct=0.0, raw_pairs=raw_pairs, kept_pairs=raw_pairs, method=req.method, k=req.k, max_block_size=req.max_block_size)
+        mb_res = prune_candidate_pairs_metablocking(
+            con,
+            in_tbl,
+            block_cols,
+            unique_id_col=uid_col,
+            source_dataset_col=src_col,
+            link_type=_mb_link_type(link_type, src_col is not None),
+            mode=req.method,
+            k=req.k,
+            max_block_size=req.max_block_size,
+            exact_key_rules=exact_rules or None,
+        )
+        mb_tbl = mb_res.output_table
+        eff_raw = max(raw_pairs, mb_res.pair_count)
+        reduction = round(max(0.0, min(100.0, (1.0 - mb_res.pair_count / eff_raw) * 100.0)), 2) if eff_raw > 0 else 0.0
+        return MetablockingPreviewResponse(edge_reduction_pct=reduction, raw_pairs=eff_raw, kept_pairs=mb_res.pair_count, method=req.method, k=req.k, max_block_size=req.max_block_size)
+    finally:
+        if mb_tbl is not None:
+            drop_rel(con, mb_tbl)
+        if temp_view is not None:
+            drop_rel(con, temp_view)
+
+
+@router.get("/metablocking", response_model=MetablockingConfig)
+def get_metablocking_config(store: ProjectStore = Depends(get_current_store)) -> MetablockingConfig:
+    raw = store.read_config().get("metablocking")
+    return MetablockingConfig.model_validate(raw) if isinstance(raw, dict) else MetablockingConfig()
+
+
+@router.put("/metablocking", response_model=MetablockingConfig)
+def save_metablocking_config(req: MetablockingConfig, store: ProjectStore = Depends(get_current_store)) -> MetablockingConfig:
+    def _mutate(cfg: dict[str, Any]) -> None:
+        cfg["metablocking"] = req.model_dump()
+
+    store.update_config(_mutate)
+    with contextlib.suppress(Exception):
+        store.invalidate_downstream_stages("blocking", reason="Meta-blocking config modified")
+    return req
+
+
+@router.post("/metablocking/preview", response_model=MetablockingPreviewResponse)
+def preview_metablocking(req: MetablockingPreviewRequest, store: ProjectStore = Depends(get_current_store)) -> MetablockingPreviewResponse:
+    with contextlib.closing(store.get_duckdb_cursor()) as con:
+        cfg = store.read_config()
+        if not (input_tables := resolve_input_tables(con, cfg)):
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="No input tables configured or available for meta-blocking preview")
+        try:
+            return _compute_mb_preview(con, cfg, input_tables, req)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=f"Meta-blocking preview failed: {exc}") from exc

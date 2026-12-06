@@ -548,10 +548,10 @@ def test_prepare_widened_multisource_views_strips_shadowing_source_dataset(ephem
         cols_v1 = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {v1['Sales_A']}").fetchall()}
         lnk1 = predict.create_splink_linker(con, v1, {"link_type": "link_and_dedupe", "comparisons": [cl.ExactMatch("fn")], "blocking_rules_to_generate_predictions": ["l.fn = r.fn"]}, validate_settings=False)
         fn_exact = lnk1._settings_obj.comparisons[0].comparison_levels[1]
-        _compat.set_level_probability(fn_exact, "m", 0.6)
+        fn_exact.m_probability = 0.6
         pred1 = lnk1.inference.predict().as_record_list()
-        training.estimate_m_from_pairwise_labels(lnk1, "ms_lbl", alpha_0=20.0)
-        m_after = float(fn_exact.m_probability or 0.0)
+        lnk1 = training.estimate_m_from_pairwise_labels(lnk1, "ms_lbl", alpha_0=20.0)
+        m_after = float(lnk1._settings_obj.comparisons[0].comparison_levels[1].m_probability or 0.0)
 
         v2 = slt_scoring.prepare_widened_multisource_views(con, {"Eq_A": "ms_eq_a", "Eq_B": "ms_eq_b"}, tv2)
         cols_v2 = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {v2['Eq_B']}").fetchall()}

@@ -3,7 +3,14 @@ import { ActionIcon, Badge, Button, Card, Group, NativeSelect, SegmentedControl,
 import { BookOpen, Building2, ChevronLeft, ChevronRight, Download, Globe, Plus, Search, Trash2, Upload } from 'lucide-react';
 import { isTauri } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
-import { ApiError, type ApiClient, type ProblemDetails } from '@/api/client';
+import { unwrap, type ApiClient } from '@/api/client';
+import {
+  createSynonymApiV1LibrariesSynonymsPost,
+  deleteSynonymApiV1LibrariesSynonymsSynonymIdDelete,
+  exportLibraryCsvApiV1LibrariesExportCsvGet,
+  importLibraryCsvApiV1LibrariesImportCsvPost,
+  listSynonymsApiV1LibrariesSynonymsGet,
+} from '@/api/generated/endpoints';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useUIStore } from '@/state/useUIStore';
@@ -59,14 +66,12 @@ function useLibraries(client: ApiClient | null) {
   const loadEntries = useCallback(async (signal?: AbortSignal) => {
     if (!client) return;
     const seq = ++requestSeqRef.current, isProjStale = captureGuard();
-    const params: Record<string, string | number> = { offset: page * 100, limit: 100 };
-    if (tier !== 'all') params.scope = tier;
-    if (debouncedQuery) params.query = debouncedQuery;
-    const res = await client.get<{ items?: unknown[]; total?: number }>('/api/v1/libraries/synonyms', params, signal ? { signal } : undefined);
+    const params = { offset: page * 100, limit: 100, ...(tier !== 'all' ? { scope: tier } : {}), ...(debouncedQuery ? { query: debouncedQuery } : {}) };
+    const res = unwrap(await listSynonymsApiV1LibrariesSynonymsGet(params, { client, ...(signal ? { signal } : {}) }));
     if (signal?.aborted || seq !== requestSeqRef.current || isProjStale()) return;
     const items = res?.items;
     const rawList: SynonymEntry[] = Array.isArray(items) ? items.map((raw, idx) => {
-      const r = raw as Record<string, unknown>, domain = typeof r.category === 'string' ? r.category : 'project_custom', rawTerm = typeof r.term === 'string' ? r.term : `term_${String(idx)}`;
+      const r = raw as unknown as Record<string, unknown>, domain = typeof r.category === 'string' ? r.category : 'project_custom', rawTerm = typeof r.term === 'string' ? r.term : `term_${String(idx)}`;
       return { id: typeof r.id === 'string' || typeof r.id === 'number' ? String(r.id) : `lib_${String(idx)}`, domain, rawTerm, canonicalTerm: typeof r.canonical === 'string' ? r.canonical : rawTerm, isProjectOverride: r.scope === 'project' ? true : r.scope === 'global' ? false : domain === 'project_custom' };
     }) : [];
     const deduped = deduplicateSynonyms(rawList), nextTotal = typeof res?.total === 'number' ? res.total : deduped.length;
@@ -91,9 +96,11 @@ function useLibraries(client: ApiClient | null) {
     setAllTotal(null);
     await Promise.all([
       loadEntries(),
-      client?.get<{ total?: number; items?: unknown[] }>('/api/v1/libraries/synonyms', { offset: 0, limit: 1 })
-        .then((r) => { if (!isStale() && typeof r?.total === 'number') setAllTotal(r.total); })
-        .catch(() => undefined),
+      (client
+        ? listSynonymsApiV1LibrariesSynonymsGet({ offset: 0, limit: 1 }, { client })
+            .then((resp) => { const r = unwrap(resp); if (!isStale() && typeof r?.total === 'number') setAllTotal(r.total); })
+            .catch(() => undefined)
+        : Promise.resolve()),
     ]);
   }, [client, tier, debouncedQuery, loadEntries, captureGuard]);
 
@@ -105,7 +112,7 @@ function useLibraries(client: ApiClient | null) {
     addingRef.current = true;
     setIsAdding(true);
     try {
-      const res = await client.post<Record<string, unknown>>('/api/v1/libraries/synonyms', { category: domain, term: rawTerm, canonical: canonicalTerm, variants: [rawTerm], scope: 'project' });
+      const res = unwrap(await createSynonymApiV1LibrariesSynonymsPost({ category: domain, term: rawTerm, canonical: canonicalTerm, variants: [rawTerm], scope: 'project' }, { client }));
       if (isStale()) return;
       const finalCanon = typeof res?.canonical === 'string' && res.canonical ? res.canonical : canonicalTerm;
       setNewRaw(''); setNewCanonical(''); markDownstreamStale('normalize', 'Synonym overrides modified'); await refreshAfterMutation();
@@ -142,7 +149,7 @@ function useLibraries(client: ApiClient | null) {
     }
     setIsImporting(true);
     try {
-      const res = await client.post<{ count?: number; category?: string }>('/api/v1/libraries/import-csv', undefined, { file_path: filePath, category });
+      const res = unwrap(await importLibraryCsvApiV1LibrariesImportCsvPost({ file_path: filePath, category }, { client }));
       if (isStale()) return;
       markDownstreamStale('normalize', 'Synonym overrides modified'); await refreshAfterMutation();
       if (isStale()) return;
@@ -163,20 +170,13 @@ function useLibraries(client: ApiClient | null) {
       if (isTauri()) {
         const dest = await save({ defaultPath: 'synonyms_library.csv', filters: [{ name: 'CSV Synonym Library', extensions: ['csv'] }] });
         if (isStale() || !dest) return;
-        const res = await client.get<{ path?: string; count?: number }>('/api/v1/libraries/export-csv', { destination_path: dest });
+        const res = unwrap(await exportLibraryCsvApiV1LibrariesExportCsvGet({ destination_path: dest }, { client })) as { path?: string; count?: number };
         if (isStale()) return;
         showToast.success(`Exported ${String(res?.count ?? 0)} library entries to ${res?.path ?? dest}.`);
         return;
       }
-      const res = await globalThis.fetch(client.buildUrl('/api/v1/libraries/export-csv'), {
-        headers: client.token ? { Accept: 'text/csv', Authorization: `Bearer ${client.token}` } : { Accept: 'text/csv' },
-      });
-      if (!res.ok) {
-        let problem: ProblemDetails | null = null;
-        try { if ((res.headers.get('content-type') || '').includes('json')) problem = (await res.json()) as ProblemDetails; } catch { /* ignore */ }
-        throw new ApiError(res.status, problem, problem ? undefined : res.statusText || `HTTP Error ${String(res.status)}`);
-      }
-      const csvText = await res.text();
+      const csvData = unwrap(await exportLibraryCsvApiV1LibrariesExportCsvGet(undefined, { client, headers: { Accept: 'text/csv' } }));
+      const csvText = typeof csvData === 'string' ? csvData : '';
       if (isStale()) return;
       const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8' });
       const objUrl = URL.createObjectURL(blob);
@@ -199,7 +199,7 @@ function useLibraries(client: ApiClient | null) {
     if (!client) return;
     const isStale = captureGuard();
     try {
-      await client.del(`/api/v1/libraries/synonyms/${encodeURIComponent(id)}`);
+      await deleteSynonymApiV1LibrariesSynonymsSynonymIdDelete(id, { client });
       if (isStale()) return;
       markDownstreamStale('normalize', 'Synonym overrides modified'); await refreshAfterMutation();
       if (isStale()) return;

@@ -171,6 +171,7 @@ markers = [
     "integration: Integration tests with DuckDB/Splink",
     "contract: OpenAPI property-based contract fuzzing tests",
     "unit: Isolated unit tests",
+    "cold_start: Serial cold-start timing and RSS cap tests",
 ]
 
 [tool.coverage.run]

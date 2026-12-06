@@ -3,7 +3,11 @@ import { Button, Checkbox, Group, Modal, NativeSelect, SimpleGrid, Stack, TextIn
 import { QueryClientContext } from '@tanstack/react-query';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { FolderOpen } from 'lucide-react';
-import type { ApiClient } from '@/api/client';
+import { unwrap, type ApiClient } from '@/api/client';
+import {
+  importLabelsApiV1ReviewLabelsImportPost,
+  previewSourcePostApiV1SourcesPreviewPost,
+} from '@/api/generated/endpoints';
 import { queryKeys } from '@/api/queryKeys';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { showToast } from '@/lib/toast';
@@ -63,7 +67,7 @@ export function PairwiseLabelImportModal({
     const seq = ++inspectSeqRef.current;
     const isStale = () => isProjectStale() || inspectSeqRef.current !== seq || filePathRef.current.trim() !== trimmed;
     try {
-      const r = await client.post<{ columns?: string[] }>('/api/v1/sources/preview', { file_path: trimmed, limit: 5 });
+      const r = unwrap(await previewSourcePostApiV1SourcesPreviewPost({ file_path: trimmed, limit: 5 }, { client }));
       if (isStale()) return;
       const cols = Array.isArray(r.columns) ? r.columns : []; setFileCols(cols);
       if (cols.length >= 2) {
@@ -87,17 +91,19 @@ export function PairwiseLabelImportModal({
     importingRef.current = true;
     setBusy(true);
     try {
-      const r = await client.post<{ imported_count?: number; positive_count?: number; negative_count?: number }>(
-        '/api/v1/review/labels/import',
-        {
-          file_path: trimmed,
-          uid_l_col: uidL.trim() || 'unique_id_l',
-          uid_r_col: uidR.trim() || 'unique_id_r',
-          score_col: posOnly ? null : scoreCol.trim() || 'clerical_match_score',
-          positive_only: posOnly,
-          label_set_name: targetKind === 'holdout' && labelSetName.trim() === 'imported_labels' ? 'Holdout Measuring Set' : (labelSetName.trim() || 'imported_labels'),
-          ...(targetKind === 'holdout' ? { kind: 'holdout' as const, ...(roundId ? { round_id: roundId } : {}) } : {}),
-        },
+      const r = unwrap(
+        await importLabelsApiV1ReviewLabelsImportPost(
+          {
+            file_path: trimmed,
+            uid_l_col: uidL.trim() || 'unique_id_l',
+            uid_r_col: uidR.trim() || 'unique_id_r',
+            score_col: posOnly ? null : scoreCol.trim() || 'clerical_match_score',
+            positive_only: posOnly,
+            label_set_name: targetKind === 'holdout' && labelSetName.trim() === 'imported_labels' ? 'Holdout Measuring Set' : (labelSetName.trim() || 'imported_labels'),
+            ...(targetKind === 'holdout' ? { kind: 'holdout' as const, ...(roundId ? { round_id: roundId } : {}) } : {}),
+          },
+          { client },
+        ),
       );
       if (isStale()) return;
       for (const k of [queryKeys.review.all, queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.training.all]) void qc?.invalidateQueries({ queryKey: k });

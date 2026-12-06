@@ -3,7 +3,8 @@ import type { ColumnDef, SortingState } from '@tanstack/react-table';
 import { Button, Card, Group, SegmentedControl, Stack, Text, TextInput } from '@mantine/core';
 import { useQuery } from '@tanstack/react-query';
 import { BarChart3, ChevronDown, ChevronUp, Table2 } from 'lucide-react';
-import { ApiError, idleOpenapiQuery, withQueryKey } from '@/api/client';
+import { ApiError, unwrap } from '@/api/client';
+import { getChartSpecApiV1ChartsKindGet, queryGridApiV1GridQueryPost } from '@/api/generated/endpoints';
 import type { GridQueryRequest, TablePreviewResponse } from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
 import { VegaChart } from '@/charts/VegaChart';
@@ -39,13 +40,9 @@ export function CompletenessChartCard({ activeSource, availableSources }: { acti
   const [scope, setScope] = useState<'source' | 'all'>('source');
   const isMulti = availableSources.length > 1;
   const targetSource = isMulti && scope === 'all' ? '__all__' : activeSource;
-  const q = client?.query ?? idleOpenapiQuery;
-
   const { data, isLoading, isError, error } = useQuery({
-    ...withQueryKey(
-      [...queryKeys.charts.spec('completeness', { source_name: targetSource }), selectedProject],
-      q.queryOptions('get', '/api/v1/charts/{kind}', { params: { path: { kind: 'completeness' }, query: { source_name: targetSource } } }),
-    ),
+    queryKey: [...queryKeys.charts.spec('completeness', { source_name: targetSource }), selectedProject],
+    queryFn: async ({ signal }) => unwrap(await getChartSpecApiV1ChartsKindGet('completeness', { source_name: targetSource }, { client: client ?? undefined, signal })),
     enabled: Boolean(client) && open && Boolean(activeSource),
     retry: false,
   });
@@ -85,13 +82,9 @@ export function LazyColumnProfileChart({ sourceName, columnName }: { sourceName:
   const [draftExpr, setDraftExpr] = useState(columnName);
   const [appliedExpr, setAppliedExpr] = useState(columnName);
   useEffect(() => { setDraftExpr(columnName); setAppliedExpr(columnName); }, [columnName]);
-  const q = client?.query ?? idleOpenapiQuery;
-
   const { data, isLoading, isError, error } = useQuery({
-    ...withQueryKey(
-      [...queryKeys.charts.spec('profile_column', { source_name: sourceName, column: appliedExpr }), selectedProject],
-      q.queryOptions('get', '/api/v1/charts/{kind}', { params: { path: { kind: 'profile_column' }, query: { source_name: sourceName, column: appliedExpr } } }),
-    ),
+    queryKey: [...queryKeys.charts.spec('profile_column', { source_name: sourceName, column: appliedExpr }), selectedProject],
+    queryFn: async ({ signal }) => unwrap(await getChartSpecApiV1ChartsKindGet('profile_column', { source_name: sourceName, column: appliedExpr }, { client: client ?? undefined, signal })),
     enabled: Boolean(client) && Boolean(sourceName) && Boolean(appliedExpr),
     retry: false,
   });
@@ -145,7 +138,7 @@ export function SampleRecordsCard({
         limit: 10,
         ...(activeSort ? { sort_col: activeSort.id, sort_dir: activeSort.desc ? 'desc' : 'asc' } : {}),
       };
-      return client.request<TablePreviewResponse>('/api/v1/grid/query', { method: 'POST', body: JSON.stringify(body), signal });
+      return queryGridApiV1GridQueryPost(body, { client, signal }).then(unwrap);
     },
   });
 

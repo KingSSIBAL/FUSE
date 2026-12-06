@@ -3,7 +3,7 @@ import { Alert, Badge, Button, Group, NativeSelect, Paper, SimpleGrid, Stack, Ta
 import { isTauri } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
 import { AlertCircle, Database, Download, Upload, FlaskConical } from 'lucide-react';
-import { ApiClient, setActiveApiClient } from '@/api/client';
+import { unwrap } from '@/api/client';
 import { getEvaluationReportApiV1DashboardReportGet } from '@/api/generated/endpoints';
 import type { EvaluationReportResponse, GetEvaluationReportApiV1DashboardReportGetEvaluationMode } from '@/api/generated/model';
 import { ModelDiffAndErrorsPanel } from '@/charts/ModelDiffAndErrorsPanel';
@@ -24,6 +24,7 @@ import {
   useAccuracyKPIs,
   type EvalDatasetMode,
 } from './AccuracyChartsAndKpis';
+import { OasisMetricsCard } from './OasisMetricsCard';
 import { PairwiseLabelImportModal } from './PairwiseLabelImportModal';
 
 export { PairwiseLabelImportModal, WaterfallChartViewer };
@@ -90,15 +91,9 @@ export function AccuracyDashboard({
         ...(evalMode !== 'auto' ? { evaluation_mode: evalMode } : {}),
         ...(pickedPath ? { destination_path: pickedPath, format: effFmt } : {}),
       };
-      let res: EvaluationReportResponse;
-      if (client instanceof ApiClient) {
-        setActiveApiClient(client);
-        const resp = await getEvaluationReportApiV1DashboardReportGet(Object.keys(reportParams).length > 0 ? reportParams : undefined);
-        if (resp.status !== 200) throw new Error('Failed to generate evaluation report.');
-        res = resp.data;
-      } else {
-        res = await (client as ApiClient).get<EvaluationReportResponse>('/api/v1/dashboard/report', Object.keys(reportParams).length > 0 ? reportParams : undefined);
-      }
+      const res: EvaluationReportResponse = unwrap(
+        await getEvaluationReportApiV1DashboardReportGet(Object.keys(reportParams).length > 0 ? reportParams : undefined, { client }),
+      );
       if (isStale()) return;
       if (pickedPath) {
         showToast.success(`Exported evaluation report to ${pickedPath}.`);
@@ -231,6 +226,7 @@ export function AccuracyDashboard({
         </Paper>
         <Paper withBorder p="sm"><Text size="xs" c="dimmed" fw={600} tt="uppercase">Resolved Clusters</Text><Text size="xl" fw={700} ff="monospace" className="tabular-nums">{metrics ? formatInt(metrics.totalClusters) : '—'}</Text><Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">{metrics ? (metrics.totalClusters > 0 ? `Singletons: ${formatInt(metrics.totalSingletons)}` : 'Run Predict & Cluster') : '—'}</Text></Paper>
       </SimpleGrid>
+      <OasisMetricsCard oasis={metrics?.oasisMetrics ?? null} htF1Ci={metrics?.ci95 ?? null} htPrecisionCi={metrics?.precisionCi95 ?? null} htRecallCi={metrics?.recallCi95 ?? null} />
       <Paper withBorder p="sm">
         <Tabs keepMounted={false} value={chartTab} onChange={(v) => { if (v) setChartTab(v); }}>
           <Group justify="space-between" mb="xs">

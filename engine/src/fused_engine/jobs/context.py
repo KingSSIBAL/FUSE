@@ -294,8 +294,22 @@ class JobContext:
                         return False
             return True
 
+    def _relativize_output_path(self, output_path: str) -> str:
+        raw = (output_path or "").strip()
+        virt = not raw or raw == ":memory:" or ("/" not in raw and "\\" not in raw and not Path(raw).suffix)
+        if self.store.in_memory or virt:
+            return output_path
+        cand = Path(raw)
+        if not cand.is_absolute():
+            return raw.replace("\\", "/")
+        try:
+            return cand.resolve().relative_to(self.store.project_dir.resolve()).as_posix()
+        except ValueError:
+            return output_path
+
     def record_checkpoint(self, step: str, chunk_key: str, output_path: str, row_count: int, duration_ms: int, status: str = "done") -> None:
         self.check_cancelled()
+        stored_path = self._relativize_output_path(output_path)
 
         @retriable_uow()
         def _save() -> None:
@@ -303,13 +317,13 @@ class JobContext:
                 q = select(JobCheckpoint).where(JobCheckpoint.job_id == self.job_id, JobCheckpoint.step == step, JobCheckpoint.chunk_key == chunk_key)
                 if (cp := s.execute(q).scalar_one_or_none()) is not None:
                     cp.status = status
-                    cp.output_path = output_path
+                    cp.output_path = stored_path
                     cp.row_count = row_count
                     cp.duration_ms = duration_ms
                     cp.finished_at = _utc_now()
                     s.add(cp)
                 else:
-                    s.add(JobCheckpoint(job_id=self.job_id, step=step, chunk_key=chunk_key, status=status, output_path=output_path, row_count=row_count, duration_ms=duration_ms, finished_at=_utc_now()))
+                    s.add(JobCheckpoint(job_id=self.job_id, step=step, chunk_key=chunk_key, status=status, output_path=stored_path, row_count=row_count, duration_ms=duration_ms, finished_at=_utc_now()))
                 if job := s.get(Job, self.job_id):
                     job.progress = self._last_progress
                     job.eta_s = self._last_eta_s if self._last_eta_s is not None else job.eta_s

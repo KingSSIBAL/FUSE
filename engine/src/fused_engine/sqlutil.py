@@ -53,6 +53,19 @@ _LINK_TYPE_MAP: dict[str, str] = {"dedupe": "dedupe_only", "dedupe_only": "dedup
 _EXPLAIN_KW_RE = re.compile(r"EXPLAIN(?![A-Za-z0-9_])", re.IGNORECASE)
 _ANALYZE_KW_RE = re.compile(r"ANALYZE(?![A-Za-z0-9_])", re.IGNORECASE)
 _EXPLAIN_OPT_ANALYZE_RE = re.compile(r"\bANALYZE\b(?!\s*(?:FALSE|0)\b)", re.IGNORECASE)
+_WIN_DRIVE_PREFIXES: tuple[str, ...] = tuple(f"{c}:\\" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+
+
+def resolve_local_abs_path(raw: Path | str, *, subject: str = "Path") -> Path:
+    resolved_abs = os.path.normpath(os.path.realpath(raw))
+    if os.name == "nt":
+        if resolved_abs.startswith("\\\\"):
+            raise ValueError(f"{subject} must reside on a local drive root.")
+        if not resolved_abs.startswith(_WIN_DRIVE_PREFIXES):
+            raise ValueError(f"{subject} must reside on a local drive root.")
+    elif not resolved_abs.startswith(os.sep):
+        raise ValueError(f"{subject} must reside under the local filesystem root.")
+    return Path(resolved_abs)
 
 
 class ReadOnlySQLViolationError(ValueError):

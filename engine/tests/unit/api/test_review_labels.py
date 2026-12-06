@@ -35,7 +35,7 @@ def _exec_inc_job(ctx: JobContext, store: ProjectStore, req: IncrementalMatchReq
         captured.append(runner)
         return "j_inc_mock"
 
-    with patch("fused_engine.api.routers.outputs.job_manager.submit_job", side_effect=fake_submit):
+    with patch("fused_engine.api.routers.outputs_export.job_manager.submit_job", side_effect=fake_submit):
         submit_incremental_match(req, store=store)
     if captured:
         captured[0](ctx)
@@ -89,7 +89,7 @@ def test_auto_label_no_cross_source_uid_fallback_and_ci_source(temp_project_stor
 async def test_settings_chart_invalidation_and_review_self_pairs_cursor_retrain(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
     """Verify settings chart cache invalidation, canonical self-pair guards in submit/import, cursor @with_db_retry, and retrain backup + job."""
 
-    with patch("fused_engine.api.routers.projects.invalidate_cache_sync") as mock_inv:
+    with patch("fused_engine.api.routers.projects_crud.invalidate_cache_sync") as mock_inv:
         update_project_settings(ProjectSettings(seed=99), store=temp_project_store)
         mock_inv.assert_called_with("charts")
 

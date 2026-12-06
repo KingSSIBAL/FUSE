@@ -32,10 +32,10 @@ from fused_engine.api.routers.review_common import (
 from fused_engine.cache import invalidate_cache_sync
 from fused_engine.cluster.runner import _model_version_variants
 from fused_engine.jobs.manager import job_manager
-from fused_engine.review import materialize_round_candidates, sample_review_batch_cte
+from fused_engine.review import estimate_active_inference_metrics_duckdb, materialize_round_candidates, sample_review_batch_cte
 from fused_engine.schemas import HoldoutSampleRequest, JobSubmitResponse, LabelSetCreateRequest, LabelSetSummary, ReviewCursorUpdateRequest, ReviewRoundCreateRequest
-from fused_engine.schemas.review_outputs import HoldoutSampleDetailResponse, ReviewRoundDetailResponse
-from fused_engine.sqlutil import canonical_source_name, escape_identifier, is_valid_parquet, resolve_input_tables, resolve_pair_id_col, resolve_project_seed, table_exists
+from fused_engine.schemas.review_outputs import HoldoutSampleDetailResponse, OasisActiveInferenceMetrics, ReviewRoundDetailResponse
+from fused_engine.sqlutil import canonical_source_name, escape_identifier, is_valid_parquet, resolve_input_tables, resolve_pair_id_col, resolve_project_seed, sql_str, table_exists
 from fused_engine.storage.database import with_db_retry
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound, _uuid7_str
 from fused_engine.storage.store import ProjectStore
@@ -408,6 +408,50 @@ def _resolve_round_chain_model(session: Session, label_set_id: str, active_mv: M
     return active_mv
 
 
+def _pool_prob_source_sql(con: Any, pool_src: Any) -> str | None:
+    if isinstance(pool_src, list):
+        if not pool_src:
+            return None
+        cols = {c.lower(): c for c in con.read_parquet(pool_src, union_by_name=True).columns}
+        src_expr = f"read_parquet([{', '.join(sql_str(p) for p in pool_src)}], union_by_name=true)"
+    elif isinstance(pool_src, str) and pool_src:
+        cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {escape_identifier(pool_src)}").fetchall()}
+        src_expr = escape_identifier(pool_src)
+    else:
+        return None
+    if "match_probability" in cols:
+        return f"SELECT CAST({escape_identifier(cols['match_probability'])} AS DOUBLE) AS match_probability FROM {src_expr}"  # noqa: S608
+    if "match_weight" in cols:
+        q_mw = escape_identifier(cols["match_weight"])
+        return f"SELECT 1.0 / (1.0 + pow(2.0, -CAST({q_mw} AS DOUBLE))) AS match_probability FROM {src_expr}"  # noqa: S608
+    return None
+
+
+def _compute_round_oasis_metrics(store: ProjectStore, model_ver: str, threshold_w: float) -> OasisActiveInferenceMetrics | None:
+    with contextlib.suppress(Exception), contextlib.closing(store.get_duckdb_cursor()) as con:
+        pool_src, _ = _resolve_active_pool_sources(con, store, model_ver)
+        if not (prob_sql := _pool_prob_source_sql(con, pool_src)):
+            return None
+        if not math.isfinite(float(threshold_w)):
+            return None
+        thr_p = 1.0 / (1.0 + math.pow(2.0, -max(-500.0, min(500.0, float(threshold_w)))))
+        res = estimate_active_inference_metrics_duckdb(con, prob_sql, [], threshold_p=thr_p)
+        if res["population_size"] <= 0.0:
+            return None
+        return OasisActiveInferenceMetrics(
+            precision=res["precision"],
+            recall=res["recall"],
+            f1=res["f1"],
+            tp=max(0.0, res["tp"]),
+            fp=max(0.0, res["fp"]),
+            fn=max(0.0, res["fn"]),
+            total_matches=max(0.0, res["total_matches"]),
+            sample_size=int(res["sample_size"]),
+            population_size=int(res["population_size"]),
+        )
+    return None
+
+
 @router.post("/review/rounds", response_model=ReviewRoundDetailResponse, dependencies=[Depends(verify_token)])
 def create_review_round(req: ReviewRoundCreateRequest, store: ProjectStore = Depends(get_current_store)) -> ReviewRoundDetailResponse:
     active_model = store.get_active_or_latest_model()
@@ -447,6 +491,8 @@ def create_review_round(req: ReviewRoundCreateRequest, store: ProjectStore = Dep
     if not sample_ids:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="No candidate pairs available in review pool for active learning round")
 
+    oasis_metrics = _compute_round_oasis_metrics(store, model_ver, threshold_w)
+
     @with_db_retry()
     def _save_round() -> ReviewRoundDetailResponse:
         with store.get_sqlite_session() as session:
@@ -454,7 +500,15 @@ def create_review_round(req: ReviewRoundCreateRequest, store: ProjectStore = Dep
             session.add(rr)
             session.commit()
             return ReviewRoundDetailResponse(
-                id=rr.id, label_set_id=rr.label_set_id, label_set_kind=ls_kind, is_holdout=False, model_in_version=rr.model_in_version, labeled_count=0, record_ids=cast("list[str | int]", sample_ids), started_at=rr.started_at.isoformat()
+                id=rr.id,
+                label_set_id=rr.label_set_id,
+                label_set_kind=ls_kind,
+                is_holdout=False,
+                model_in_version=rr.model_in_version,
+                labeled_count=0,
+                record_ids=cast("list[str | int]", sample_ids),
+                started_at=rr.started_at.isoformat(),
+                oasis_metrics=oasis_metrics,
             )
 
     return _save_round()

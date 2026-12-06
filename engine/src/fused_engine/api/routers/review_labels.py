@@ -3,27 +3,43 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Mapping
+import math
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import duckdb
-from fastapi import APIRouter, Depends, HTTPException, status
+import pyarrow as pa
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import insert, select, text
 from sqlalchemy.orm.attributes import flag_modified
 
-from fused_engine.api.deps import count_decided_labels, get_current_store, prob, verify_token
+from fused_engine.api.deps import count_decided_labels, find_scored_source, get_current_store, get_model_version, preferred_uid_from_cfg, prob, verify_token
 from fused_engine.api.routers.dashboard import has_blind_locked_holdout_round
 from fused_engine.api.routers.review_common import invalidate_label_stages, is_holdout_round, known_sources_from_cfg, split_pair_id, strip_src_norm_ci, uid_sort_key
 from fused_engine.cache import invalidate_cache_sync
 from fused_engine.cluster.runner import _model_version_variants
 from fused_engine.ingest import CorruptedFileError, EmptyFileError, _validate_source_file, open_source_sql, validate_local_file_path
-from fused_engine.review import canonical_holdout_pair_key
-from fused_engine.schemas import LabelImportRequest, LabelImportResponse, LabelSubmitResponse
+from fused_engine.review import apply_beta_calibration, canonical_holdout_pair_key, certify_ltt_3zone_thresholds, detect_noisy_labels_confident_learning, fit_noise_aware_beta_calibration
+from fused_engine.schemas import (
+    BetaCalibrationRequest,
+    BetaCalibrationResponse,
+    CalibrationReliabilityBin,
+    LabelImportRequest,
+    LabelImportResponse,
+    LabelNoiseItem,
+    LabelNoiseResponse,
+    LabelSubmitResponse,
+    LttConfig,
+    LttThresholdsRequest,
+    LttThresholdsResponse,
+)
 from fused_engine.schemas.review_outputs import ReviewLabelSubmitRequest
-from fused_engine.sqlutil import canonical_source_name, escape_identifier, resolve_link_type, sql_str
+from fused_engine.sqlutil import canonical_source_name, escape_identifier, resolve_link_type, resolve_pair_id_col, sql_str
 from fused_engine.storage.database import with_db_retry
-from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound, _uuid7_str
+from fused_engine.storage.models import Label, LabelSet, Meta, ModelVersion, ReviewRound, _uuid7_str
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
@@ -407,3 +423,320 @@ def import_labels(req: LabelImportRequest, store: ProjectStore = Depends(get_cur
         with contextlib.suppress(Exception):
             con.execute("DROP TABLE IF EXISTS _fused_raw_labels; DROP TABLE IF EXISTS _fused_canon_labels; DROP TABLE IF EXISTS _fused_deduped_labels")
         con.close()
+
+
+_INT_SQL_TYPES = frozenset({"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "INT", "INT4", "INT8"})
+
+
+@dataclass(frozen=True, slots=True)
+class _LabeledScoredPair:
+    uid_l: str
+    src_l: str
+    uid_r: str
+    src_r: str
+    clerical_match_score: float
+    binary_label: int
+    predicted_probability: float
+    features: tuple[float, ...]
+    label_set_id: str | None
+    round_id: str | None
+
+
+def _cast_scored_uid(expr: str, col_type: str) -> str:
+    return f"TRY_CAST({expr} AS {col_type})" if col_type in _INT_SQL_TYPES else expr
+
+
+def _scored_src_match_clause(has_src: bool) -> str:
+    if not has_src:
+        return ""
+    ns = "LOWER(regexp_replace(TRIM({s}), '^(src_|norm_)', '', 'i'))"
+    nl = "LOWER(regexp_replace(TRIM({l}), '^(src_|norm_)', '', 'i'))"
+    eq = f"({ns} IN ('', 'default') OR {nl} IN ('', 'default') OR {ns} = {nl})"
+    return f" AND {eq.format(s='COALESCE(CAST(s.source_dataset_l AS VARCHAR), chr(39) || chr(39))', l='e.src_l')} AND {eq.format(s='COALESCE(CAST(s.source_dataset_r AS VARCHAR), chr(39) || chr(39))', l='e.src_r')}"
+
+
+def _to_prob_and_weight(raw_prob: object, raw_weight: object) -> tuple[float, float]:
+    prob_v = float(raw_prob) if isinstance(raw_prob, (int, float)) and math.isfinite(float(raw_prob)) else None
+    mw_v = float(raw_weight) if isinstance(raw_weight, (int, float)) and math.isfinite(float(raw_weight)) else None
+    if prob_v is None and mw_v is not None:
+        prob_v = 1.0 / (1.0 + 2.0 ** (-max(-60.0, min(60.0, mw_v))))
+    p_clean = min(1.0 - 1e-6, max(1e-6, 0.5 if prob_v is None else prob_v))
+    w_clean = mw_v if mw_v is not None else math.log2(p_clean / (1.0 - p_clean))
+    return p_clean, w_clean
+
+
+def _fetch_decided_labels(session: Session, label_set_id: str | None) -> list[tuple[str, str, str, str, float, str | None, str | None]]:
+    where_ls = " AND label_set_id = :lsid" if label_set_id else ""
+    params: dict[str, object] = {"lsid": label_set_id} if label_set_id else {}
+    rows = session.execute(
+        text(f"SELECT uid_l, src_l, uid_r, src_r, clerical_match_score, label_set_id, round_id FROM labels_current WHERE clerical_match_score IS NOT NULL{where_ls} ORDER BY created_at ASC, id ASC"),  # noqa: S608
+        params,
+    ).all()
+    return [(str(r[0]), str(r[1] or "default"), str(r[2]), str(r[3] or "default"), float(r[4]), str(r[5]) if r[5] is not None else None, str(r[6]) if r[6] is not None else None) for r in rows]
+
+
+def _query_scored_features(con: Any, scored_src: str, lbl_rows: list[tuple[str, str, str, str, float, str | None, str | None]], preferred_uid: str | None) -> dict[int, tuple[float, tuple[float, ...]]]:
+    is_tbl = not scored_src.lstrip().lower().startswith("read_parquet")
+    desc_rows = con.execute(f"DESCRIBE {escape_identifier(scored_src.strip(chr(34)))}" if is_tbl else f"DESCRIBE FROM {scored_src}").fetchall()
+    cols = [str(r[0]) for r in desc_rows]
+    col_types = {str(r[0]).lower(): str(r[1]).strip().upper() for r in desc_rows}
+    ul_col = resolve_pair_id_col(cols, "l", preferred_uid=preferred_uid, default="unique_id_l") or "unique_id_l"
+    ur_col = resolve_pair_id_col(cols, "r", preferred_uid=preferred_uid, default="unique_id_r") or "unique_id_r"
+    prob_col = next((c for c in cols if c.lower() == "match_probability"), None)
+    mw_col = next((c for c in cols if c.lower() == "match_weight"), None)
+    gamma_cols = sorted(c for c in cols if c.lower().startswith("gamma_"))
+    alias = f"_fuse_stack_c_{uuid.uuid4().hex[:8]}"
+    con.register(alias, pa.table({"_idx": list(range(len(lbl_rows))), "uid_l": [r[0] for r in lbl_rows], "src_l": [r[1] for r in lbl_rows], "uid_r": [r[2] for r in lbl_rows], "src_r": [r[3] for r in lbl_rows]}))
+    try:
+        q_a = escape_identifier(alias)
+        t_l, t_r = col_types.get(ul_col.lower(), ""), col_types.get(ur_col.lower(), "")
+        w_src = _scored_src_match_clause("source_dataset_l" in col_types and "source_dataset_r" in col_types)
+        p_sql = f"MAX(CAST(s.{escape_identifier(prob_col)} AS DOUBLE))" if prob_col else "NULL::DOUBLE"
+        w_sql = f"MAX(CAST(s.{escape_identifier(mw_col)} AS DOUBLE))" if mw_col else "NULL::DOUBLE"
+        g_sql = "".join(f", COALESCE(MAX(CAST(s.{escape_identifier(gc)} AS DOUBLE)), 0.0::DOUBLE)" for gc in gamma_cols)
+        sql = (
+            f"WITH exp AS ("  # noqa: S608
+            f"SELECT _idx, {_cast_scored_uid('uid_l', t_l)} AS ul, {_cast_scored_uid('uid_r', t_r)} AS ur, src_l, src_r FROM {q_a} "
+            f"UNION ALL SELECT _idx, {_cast_scored_uid('uid_r', t_l)} AS ul, {_cast_scored_uid('uid_l', t_r)} AS ur, src_r AS src_l, src_l AS src_r FROM {q_a}"
+            f") SELECT e._idx, {p_sql}, {w_sql}{g_sql} FROM exp e INNER JOIN {scored_src} s "
+            f"ON s.{escape_identifier(ul_col)} = e.ul AND s.{escape_identifier(ur_col)} = e.ur{w_src} GROUP BY e._idx"
+        )
+        out: dict[int, tuple[float, tuple[float, ...]]] = {}
+        for row in con.execute(sql).fetchall():
+            p_clean, w_clean = _to_prob_and_weight(row[1], row[2])
+            gammas = tuple(float(v) if isinstance(v, (int, float)) and math.isfinite(float(v)) else 0.0 for v in row[3:])
+            out[int(row[0])] = (p_clean, (w_clean, *gammas))
+        return out
+    finally:
+        with contextlib.suppress(Exception):
+            con.unregister(alias)
+
+
+def _load_labeled_scored_pairs(store: ProjectStore, session: Session, *, label_set_id: str | None, model_version: str | None) -> tuple[ModelVersion | None, list[_LabeledScoredPair]]:
+    mv = get_model_version(session, model_version)
+    mv_ver = mv.version if mv is not None else None
+    lbl_rows = _fetch_decided_labels(session, label_set_id)
+    if not lbl_rows:
+        return mv, []
+    scored_src = find_scored_source(store, mv_ver, fallback_any=(mv_ver is None), include_pool=True)
+    if scored_src is None:
+        return mv, []
+    pref_uid = preferred_uid_from_cfg(store.read_config())
+    con = store.get_duckdb_cursor()
+    try:
+        matched = _query_scored_features(con, scored_src, lbl_rows, pref_uid)
+    finally:
+        con.close()
+    pairs = [
+        _LabeledScoredPair(uid_l=r[0], src_l=r[1], uid_r=r[2], src_r=r[3], clerical_match_score=r[4], binary_label=1 if r[4] >= 0.5 else 0, predicted_probability=matched[i][0], features=matched[i][1], label_set_id=r[5], round_id=r[6])
+        for i, r in enumerate(lbl_rows)
+        if i in matched
+    ]
+    return mv, pairs
+
+
+def _calibration_reliability(probs: Sequence[float], ys: Sequence[int], bins: int) -> tuple[float, float, list[CalibrationReliabilityBin]]:
+    n = len(probs)
+    brier = sum((p - float(y)) ** 2 for p, y in zip(probs, ys, strict=True)) / n
+    buckets: list[list[tuple[float, int]]] = [[] for _ in range(bins)]
+    for p, y in zip(probs, ys, strict=True):
+        idx = min(bins - 1, max(0, int(p * bins)))
+        buckets[idx].append((p, y))
+    ece = 0.0
+    rel_bins: list[CalibrationReliabilityBin] = []
+    for i, bkt in enumerate(buckets):
+        if not bkt:
+            continue
+        cnt = len(bkt)
+        mean_p = sum(p for p, _ in bkt) / cnt
+        emp_r = sum(y for _, y in bkt) / cnt
+        ece += (cnt / n) * abs(mean_p - emp_r)
+        rel_bins.append(CalibrationReliabilityBin(bin_lower=round(i / bins, 6), bin_upper=round((i + 1) / bins, 6), count=cnt, mean_predicted=round(mean_p, 6), empirical_positive_rate=round(emp_r, 6)))
+    return round(min(1.0, ece), 6), round(min(1.0, brier), 6), rel_bins
+
+
+def _zone_empirical_stats(probs: Sequence[float], ys: Sequence[int], weights: Sequence[float] | None, tau_lo: float, tau_hi: float) -> tuple[int, int, int, float | None, float | None]:
+    ws = [1.0] * len(probs) if weights is None else list(weights)
+    n_rej = n_clr = n_acc = 0
+    w_acc = w_fp = w_rej = w_fn = 0.0
+    for p, y, w in zip(probs, ys, ws, strict=True):
+        if p >= tau_hi:
+            n_acc += 1
+            w_acc += w
+            w_fp += w * (1 - y)
+        elif p <= tau_lo:
+            n_rej += 1
+            w_rej += w
+            w_fn += w * y
+        else:
+            n_clr += 1
+    emp_fdr = round(w_fp / w_acc, 6) if w_acc > 0.0 else None
+    emp_fnr = round(w_fn / w_rej, 6) if w_rej > 0.0 else None
+    return n_rej, n_clr, n_acc, emp_fdr, emp_fnr
+
+
+def _apply_saved_beta(mv: ModelVersion | None, raw_probs: Sequence[float]) -> list[float]:
+    if mv is None or not mv.metrics_json:
+        return list(raw_probs)
+    bc = mv.metrics_json.get("beta_calibration")
+    if not isinstance(bc, Mapping) or not all(isinstance(bc.get(k), (int, float)) for k in ("a", "b", "c")):
+        return list(raw_probs)
+    return apply_beta_calibration(raw_probs, float(bc["a"]), float(bc["b"]), float(bc["c"]))
+
+
+@router.get("/review/label-noise", response_model=LabelNoiseResponse, dependencies=[Depends(verify_token)])
+def get_label_noise(
+    label_set_id: str | None = None, model_version: str | None = None, folds: int = Query(default=5, ge=2, le=20), l2: float = Query(default=2.0, ge=0.0, le=1000.0), store: ProjectStore = Depends(get_current_store)
+) -> LabelNoiseResponse:
+    with store.get_sqlite_session() as session:
+        mv, rows = _load_labeled_scored_pairs(store, session, label_set_id=label_set_id, model_version=model_version)
+        mv_ver = mv.version if mv is not None else model_version
+        if not rows:
+            return LabelNoiseResponse(model_version=mv_ver, total_labeled=0, suspected_count=0, items=[])
+        keep_mask, self_conf = detect_noisy_labels_confident_learning([r.features for r in rows], [r.binary_label for r in rows], folds=folds, l2=l2)
+        items = [
+            LabelNoiseItem(
+                uid_l=r.uid_l,
+                src_l=r.src_l,
+                uid_r=r.uid_r,
+                src_r=r.src_r,
+                clerical_match_score=r.clerical_match_score,
+                predicted_probability=round(r.predicted_probability, 6),
+                self_confidence=round(conf, 6),
+                suspected_mislabel=not keep,
+                label_set_id=r.label_set_id,
+                round_id=r.round_id,
+            )
+            for r, keep, conf in zip(rows, keep_mask, self_conf, strict=True)
+        ]
+        items.sort(key=lambda it: (not it.suspected_mislabel, it.self_confidence))
+        return LabelNoiseResponse(model_version=mv_ver, total_labeled=len(items), suspected_count=sum(1 for it in items if it.suspected_mislabel), items=items)
+
+
+@router.post("/review/calibrate-beta", response_model=BetaCalibrationResponse, dependencies=[Depends(verify_token)])
+def calibrate_beta(req: BetaCalibrationRequest, store: ProjectStore = Depends(get_current_store)) -> BetaCalibrationResponse:
+    @with_db_retry()
+    def _run() -> BetaCalibrationResponse:
+        with store.get_sqlite_session() as session:
+            mv, rows = _load_labeled_scored_pairs(store, session, label_set_id=req.label_set_id, model_version=req.model_version)
+            if req.exclude_suspected_mislabels and rows:
+                keep_mask, _ = detect_noisy_labels_confident_learning([r.features for r in rows], [r.binary_label for r in rows])
+                rows = [r for r, keep in zip(rows, keep_mask, strict=True) if keep]
+            if not rows:
+                raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "INSUFFICIENT_LABELS", "No scored clerical labels available for Beta calibration.", "Label candidate pairs and run predictions before calibrating.")
+            raw_probs = [r.predicted_probability for r in rows]
+            ys = [r.binary_label for r in rows]
+            a, b, c, eta = fit_noise_aware_beta_calibration(raw_probs, ys, max_eta=req.max_eta)
+            cal_probs = apply_beta_calibration(raw_probs, a, b, c)
+            ece_before, brier_before, _ = _calibration_reliability(raw_probs, ys, req.bins)
+            ece_after, brier_after, rel_bins = _calibration_reliability(cal_probs, ys, req.bins)
+            eta_out = min(0.499999, round(eta, 6))
+            persisted = False
+            if mv is not None:
+                summary: dict[str, object] = {
+                    "a": round(a, 6),
+                    "b": round(b, 6),
+                    "c": round(c, 6),
+                    "eta": eta_out,
+                    "ece_before": ece_before,
+                    "ece_after": ece_after,
+                    "brier_before": brier_before,
+                    "brier_after": brier_after,
+                    "sample_count": len(rows),
+                    "excluded_suspected_mislabels": req.exclude_suspected_mislabels,
+                    "updated_at": datetime.now(UTC).isoformat(),
+                }
+                mv.metrics_json = {**(dict(mv.metrics_json or {})), "beta_calibration": summary}
+                flag_modified(mv, "metrics_json")
+                session.add(mv)
+                session.commit()
+                persisted = True
+            return BetaCalibrationResponse(
+                model_version=mv.version if mv is not None else req.model_version,
+                sample_count=len(rows),
+                a=round(a, 6),
+                b=round(b, 6),
+                c=round(c, 6),
+                eta=eta_out,
+                ece_before=ece_before,
+                ece_after=ece_after,
+                brier_before=brier_before,
+                brier_after=brier_after,
+                reliability_bins=rel_bins,
+                persisted=persisted,
+            )
+
+    return _run()
+
+
+@router.post("/review/ltt-thresholds", response_model=LttThresholdsResponse, dependencies=[Depends(verify_token)])
+def certify_ltt_thresholds_endpoint(req: LttThresholdsRequest, store: ProjectStore = Depends(get_current_store)) -> LttThresholdsResponse:
+    @with_db_retry()
+    def _run() -> LttThresholdsResponse:
+        with store.get_sqlite_session() as session:
+            mv, rows = _load_labeled_scored_pairs(store, session, label_set_id=req.label_set_id, model_version=req.model_version)
+            if not rows:
+                raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "INSUFFICIENT_LABELS", "No scored clerical labels available for LTT certification.", "Label candidate pairs and run predictions before certifying LTT thresholds.")
+            raw_probs = [r.predicted_probability for r in rows]
+            ys = [r.binary_label for r in rows]
+            cal_probs = _apply_saved_beta(mv, raw_probs) if req.use_beta_calibration else raw_probs
+            try:
+                certified = certify_ltt_3zone_thresholds(cal_probs, ys, alpha_fdr=req.alpha_fdr, alpha_fnr=req.alpha_fnr, delta=req.delta, grid_steps=req.grid_steps, upper_grid=req.upper_grid, lower_grid=req.lower_grid, weights=req.weights)
+            except ValueError as exc:
+                raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "INVALID_LTT_PARAMS", str(exc), "Verify LTT grid, alpha/delta, and weights parameters.") from exc
+            alpha = max(req.alpha_fdr, req.alpha_fnr)
+            mv_ver = mv.version if mv is not None else req.model_version
+            if certified is None:
+                return LttThresholdsResponse(model_version=mv_ver, certified=False, sample_count=len(rows), alpha=alpha, alpha_fdr=req.alpha_fdr, alpha_fnr=req.alpha_fnr, delta=req.delta, clerical_count=len(rows), persisted=False)
+            tau_lo, tau_hi = certified
+            n_rej, n_clr, n_acc, emp_fdr, emp_fnr = _zone_empirical_stats(cal_probs, ys, req.weights, tau_lo, tau_hi)
+            now = datetime.now(UTC)
+            if mv is not None:
+                ltt_metrics: dict[str, object] = {
+                    "tau_lo": tau_lo,
+                    "tau_hi": tau_hi,
+                    "alpha": alpha,
+                    "alpha_fdr": req.alpha_fdr,
+                    "alpha_fnr": req.alpha_fnr,
+                    "delta": req.delta,
+                    "empirical_fdr": emp_fdr,
+                    "empirical_fnr": emp_fnr,
+                    "auto_reject_count": n_rej,
+                    "clerical_count": n_clr,
+                    "auto_accept_count": n_acc,
+                    "sample_count": len(rows),
+                    "updated_at": now.isoformat(),
+                }
+                mv.metrics_json = {**(dict(mv.metrics_json or {})), "ltt_thresholds": ltt_metrics}
+                flag_modified(mv, "metrics_json")
+                session.add(mv)
+            ltt_cfg = LttConfig(enabled=True, lower_threshold=tau_lo, upper_threshold=tau_hi, alpha=alpha).model_dump()
+            if (meta := session.get(Meta, 1)) is not None:
+                cfg = dict(meta.draft_config_json or {})
+                cfg["ltt"] = ltt_cfg
+                meta.draft_config_json = cfg
+                meta.updated_at = now
+                flag_modified(meta, "draft_config_json")
+                session.add(meta)
+            session.commit()
+            with store._lock:
+                store._config_cache = None
+            return LttThresholdsResponse(
+                model_version=mv_ver,
+                certified=True,
+                sample_count=len(rows),
+                tau_lo=tau_lo,
+                tau_hi=tau_hi,
+                alpha=alpha,
+                alpha_fdr=req.alpha_fdr,
+                alpha_fnr=req.alpha_fnr,
+                delta=req.delta,
+                empirical_fdr=emp_fdr,
+                empirical_fnr=emp_fnr,
+                auto_reject_count=n_rej,
+                clerical_count=n_clr,
+                auto_accept_count=n_acc,
+                persisted=True,
+            )
+
+    return _run()

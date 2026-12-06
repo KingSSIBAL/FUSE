@@ -4,14 +4,19 @@ import { QueryClientContext } from '@tanstack/react-query';
 import { isTauri } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
 import { ArrowLeft, CheckCircle2, Download, FileUp, FlaskConical, GitMerge, PlusCircle, ShieldAlert, X } from 'lucide-react';
-import { waitForJob } from '@/api/client';
+import { unwrap, waitForJob } from '@/api/client';
+import {
+  exportRoundWorksheetApiV1ReviewRoundsRoundIdExportWorksheetPost,
+  holdoutSampleApiV1ReviewHoldoutSamplePost,
+  listBridgeItemsApiV1OutputsBridgesGet,
+  resolveBridgeApiV1OutputsBridgesBridgeIdResolvePost,
+  updateRoundCursorApiV1ReviewRoundsRoundIdCursorPut,
+} from '@/api/generated/endpoints';
 import type {
   BridgeItemResponse,
   BridgeResolveRequest,
-  HoldoutSampleDetailResponse,
   HoldoutSampleRequest,
   WorksheetExportRequest,
-  WorksheetExportResponse,
 } from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
@@ -59,7 +64,7 @@ export function HoldoutSampleButton({
     let jobId: string | null = null;
     try {
       const body: HoldoutSampleRequest = { n_per_band: nPerBand, cutpoints: [-4.0, 0.0, 4.0], ...(forceResample ? { force_resample: true } : {}) };
-      const res = await client.post<HoldoutSampleDetailResponse>('/api/v1/review/holdout-sample', body);
+      const res = unwrap(await holdoutSampleApiV1ReviewHoldoutSamplePost(body, { client }));
       if (isStale()) return;
       if (res.status === 'queued' && res.job_id) {
         jobId = res.job_id;
@@ -124,7 +129,7 @@ export function HoldoutWorksheetControls({
     const curIdx = typeof currentIndex === 'number' && currentIndex >= 0 ? currentIndex : (st.activeRoundId === roundId ? st.activePairIndex : 0);
     busyRef.current = true; setAborting(true);
     try {
-      await client.put(`/api/v1/review/rounds/${encodeURIComponent(roundId)}/cursor`, { current_index: curIdx, status: 'aborted' });
+      await updateRoundCursorApiV1ReviewRoundsRoundIdCursorPut(roundId, { current_index: curIdx, status: 'aborted' }, { client });
       if (isStale()) return;
       for (const k of [queryKeys.review.all, queryKeys.dashboard.all, queryKeys.charts.all]) void qc?.invalidateQueries({ queryKey: k });
       showToast.info('Holdout round aborted — blind score lock lifted.');
@@ -150,7 +155,7 @@ export function HoldoutWorksheetControls({
         destPath = picked;
       }
       const req: WorksheetExportRequest = { format, ...(destPath ? { destination_path: destPath } : {}) };
-      const res = await client.post<WorksheetExportResponse>(`/api/v1/review/rounds/${encodeURIComponent(roundId)}/export-worksheet`, req);
+      const res = unwrap(await exportRoundWorksheetApiV1ReviewRoundsRoundIdExportWorksheetPost(roundId, req, { client }));
       if (isStale()) return;
       showToast.success(`Exported blind worksheet (${res.row_count.toLocaleString('en-US')} pairs) to ${res.path}.`);
     } catch (e: unknown) {
@@ -201,9 +206,9 @@ export function BridgeInspectionBanner({
     const ctrl = new AbortController();
     const seq = ++seqRef.current, reqProject = useUIStore.getState().currentProjectId;
     const isStale = () => ctrl.signal.aborted || !mountedRef.current || seq !== seqRef.current || useUIStore.getState().currentProjectId !== reqProject;
-    void client
-      .get<RawBridgeItem[] | { bridges?: RawBridgeItem[]; items?: RawBridgeItem[] }>('/api/v1/outputs/bridges', modelVersion ? { model_version: modelVersion } : undefined, { signal: ctrl.signal })
-      .then((res) => {
+    void listBridgeItemsApiV1OutputsBridgesGet(modelVersion ? { model_version: modelVersion } : undefined, { client, signal: ctrl.signal })
+      .then((resp) => {
+        const res = unwrap(resp) as unknown as RawBridgeItem[] | { bridges?: RawBridgeItem[]; items?: RawBridgeItem[] };
         if (isStale() || !res) return;
         const list = Array.isArray(res) ? res : (res.bridges ?? res.items ?? []);
         const found = list.find((it) => it.id === bridgeId);
@@ -232,7 +237,7 @@ export function BridgeInspectionBanner({
     resolvingRef.current = true; setResolvingAction(action);
     try {
       const payload: BridgeResolveRequest = { action, ...(action === 'attach' ? { target_cluster_id: effectiveClusterId } : {}) };
-      await client.post(`/api/v1/outputs/bridges/${encodeURIComponent(bridgeId)}/resolve`, payload);
+      await resolveBridgeApiV1OutputsBridgesBridgeIdResolvePost(bridgeId, payload, { client });
       if (isStale()) return;
       setResolvedAction(action);
       for (const queryKey of [queryKeys.outputs.all, queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.predict.all, queryKeys.tables.all]) void qc?.invalidateQueries({ queryKey });

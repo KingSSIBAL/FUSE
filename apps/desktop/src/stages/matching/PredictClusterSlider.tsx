@@ -2,7 +2,14 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, Network, Play, RefreshCw } from 'lucide-react';
 import { Badge, Button, Card, Group, NumberInput, SegmentedControl, SimpleGrid, Slider, Stack, Switch, Text, Title, Tooltip } from '@mantine/core';
 import { useQueryClient } from '@tanstack/react-query';
-import { waitForJob } from '@/api/client';
+import { unwrap, waitForJob } from '@/api/client';
+import {
+  cancelJobApiV1JobsJobIdCancelPost,
+  listModelsApiV1TrainingModelsGet,
+  predictPreflightApiV1PredictPreflightPost,
+  submitClusteringApiV1PredictClusterPost,
+  submitPredictApiV1PredictPost,
+} from '@/api/generated/endpoints';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { invalidateMatchingCaches, useUIStore } from '@/state/useUIStore';
@@ -95,22 +102,18 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
     const isStale = () => ctrl.signal.aborted || isProjectStale();
     const modelVer = activeModelVersion != null ? formatModelVer(activeModelVersion) : undefined;
     const timer = setTimeout(() => {
-      client.request<{
-        estimated_pairs?: number | null; estimated_clusters?: number | null; estimated_singletons?: number | null;
-        pairs_above_threshold?: number | null; is_feasible?: boolean; warning?: string | null;
-        estimated_disk_bytes?: number; disk_available_bytes?: number;
-      }>('/api/v1/predict/preflight', {
-        method: 'POST',
-        signal: ctrl.signal,
-        body: JSON.stringify({ threshold_match_weight: threshold, ...(modelVer ? { model_version: modelVer } : {}) }),
-      })
-        .then((res) => {
+      predictPreflightApiV1PredictPreflightPost(
+        { threshold_match_weight: threshold, ...(modelVer ? { model_version: modelVer } : {}) },
+        { client, signal: ctrl.signal },
+      )
+        .then((resp) => {
+          const res = unwrap(resp);
           if (!isStale() && res) {
             const isScored = res.estimated_clusters != null || res.pairs_above_threshold != null;
             setEstimates({ pairs: res.estimated_pairs ?? 0, clusters: res.estimated_clusters ?? 0, singletons: res.estimated_singletons ?? 0, isScored });
             setPreflightScored(isScored);
             setPreflightInfo({
-              isFeasible: res.is_feasible !== false,
+              isFeasible: res.is_feasible,
               warning: typeof res.warning === 'string' && res.warning.trim() ? res.warning.trim() : null,
               estimatedDiskBytes: typeof res.estimated_disk_bytes === 'number' ? res.estimated_disk_bytes : 0,
               diskAvailableBytes: typeof res.disk_available_bytes === 'number' ? res.disk_available_bytes : 0,
@@ -137,7 +140,7 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
       : 'v1';
     try {
       if (!skipPredict) {
-        const pred = await client.post<{ job_id: string }>('/api/v1/predict', { model_version: modelVer, mode: 'full', threshold_match_weight: thresholdRef.current });
+        const pred = unwrap(await submitPredictApiV1PredictPost({ model_version: modelVer, mode: 'full', threshold_match_weight: thresholdRef.current }, { client }));
         if (isStale()) return;
         predJobId = pred.job_id;
         useJobProgressStore.getState().updateProgress({ jobId: pred.job_id, progress: 0, status: 'queued' });
@@ -145,7 +148,7 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
         if (isStale()) return;
       }
       const useAuto = autoThresholdRef.current;
-      const clust = await client.post<{ job_id: string }>('/api/v1/predict/cluster', { model_version: modelVer, threshold_match_weight: thresholdRef.current, auto_threshold: useAuto, method: clusterMethod, ties_method: tiesMethod, hairball_node_cutoff: 500 });
+      const clust = unwrap(await submitClusteringApiV1PredictClusterPost({ model_version: modelVer, threshold_match_weight: thresholdRef.current, auto_threshold: useAuto, method: clusterMethod, ties_method: tiesMethod, hairball_node_cutoff: 500 }, { client }));
       if (isStale()) return;
       clustJobId = clust.job_id;
       useJobProgressStore.getState().updateProgress({ jobId: clust.job_id, progress: 0, status: 'queued' });
@@ -154,7 +157,7 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
       let finalThreshold = thresholdRef.current;
       if (useAuto) {
         try {
-          const res = await client.get<{ rows?: Array<Record<string, unknown>> }>('/api/v1/training/models');
+          const res = unwrap(await listModelsApiV1TrainingModelsGet(undefined, { client }));
           if (isStale()) return;
           const row = res?.rows?.find((m) => m.version != null && normalizeModelVer(m.version as string | number) === normalizeModelVer(modelVer)) ?? res?.rows?.find((m) => Boolean(m.applied));
           if (typeof row?.threshold_weight === 'number' && Number.isFinite(row.threshold_weight)) {
@@ -178,7 +181,7 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
       showToast.success(skipPredict ? 'Graph re-clustering complete.' : 'Pairwise scoring and clustering complete.');
     } catch (err: unknown) {
       if (isStale()) return;
-      for (const id of [clustJobId, predJobId]) if (id) void client.post(`/api/v1/jobs/${id}/cancel`).catch(() => {});
+      for (const id of [clustJobId, predJobId]) if (id) void cancelJobApiV1JobsJobIdCancelPost(id, { client }).catch(() => {});
       setRunningMode(null);
       runningRef.current = false;
       showToast.problem(`${skipPredict ? 'Re-cluster' : 'Predict & Cluster'} failed`, err);

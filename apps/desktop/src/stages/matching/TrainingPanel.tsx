@@ -2,7 +2,15 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Cpu, History, Play, RotateCcw, Trash2 } from 'lucide-react';
 import { Badge, Button, Card, Group, Progress, Stack, Text, Title } from '@mantine/core';
 import { useQueryClient } from '@tanstack/react-query';
-import { waitForJob } from '@/api/client';
+import { unwrap, waitForJob } from '@/api/client';
+import {
+  activateModelApiV1TrainingModelsVersionApplyPost,
+  deleteModelApiV1TrainingModelsVersionDelete,
+  getProjectConfigApiV1ProjectsConfigGet,
+  listModelsApiV1TrainingModelsGet,
+  rollbackModelApiV1TrainingModelsVersionRollbackPost,
+  submitTrainingApiV1TrainingRunPost,
+} from '@/api/generated/endpoints';
 import type { ModelVersionSummary as ApiModelVersionSummary } from '@/api/generated/model';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
@@ -95,7 +103,7 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     if (!client || existing !== undefined || seedHydratedRef.current) return clampSeed(existing ?? effectiveSeed);
     const reqProject = projectRef.current;
     const isProjectStale = captureGuard();
-    const req = seedPromiseRef.current ?? client.get<{ seed?: number | null }>('/api/v1/projects/config').catch(() => null);
+    const req = seedPromiseRef.current ?? getProjectConfigApiV1ProjectsConfigGet({ client }).then(unwrap).catch(() => null);
     seedPromiseRef.current = req;
     const cfg = await req;
     if (seedPromiseRef.current === req) seedPromiseRef.current = null;
@@ -117,8 +125,9 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     const isProjectStale = captureGuard();
     const modSeq = ++modelsSeqRef.current;
     const isStale = () => isProjectStale() || modelsSeqRef.current !== modSeq;
-    client.get<{ rows?: Array<Partial<ApiModelVersionSummary> & { version?: string | number }> }>('/api/v1/training/models')
-      .then((res) => {
+    listModelsApiV1TrainingModelsGet(undefined, { client })
+      .then((resp) => {
+        const res = unwrap(resp) as { rows?: Array<Partial<ApiModelVersionSummary> & { version?: string | number }> };
         if (isStale() || !Array.isArray(res?.rows)) return;
         let activeTw: number | undefined;
         const mapped: ModelVersionSummary[] = res.rows.map((m, idx) => {
@@ -155,7 +164,7 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     try {
       const cleanSeed = await hydrateSeed();
       if (isStale()) return;
-      const res = await client.post<{ job_id: string }>('/api/v1/training/run', buildTrainingRequestPayload(cleanSeed, trainingOptions));
+      const res = unwrap(await submitTrainingApiV1TrainingRunPost(buildTrainingRequestPayload(cleanSeed, trainingOptions), { client }));
       if (isStale()) return;
       jobIdRef.current = res.job_id;
       useJobProgressStore.getState().updateProgress({ jobId: res.job_id, progress: 0, status: 'queued' });
@@ -189,7 +198,7 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     setApplyingVer(ver);
     const isStale = () => !applyingRef.current || isProjectStale() || runSeqRef.current !== runSeq;
     try {
-      const res = await client.post<{ threshold_weight?: number | null }>(`/api/v1/training/models/v${ver}/apply`);
+      const res = unwrap(await activateModelApiV1TrainingModelsVersionApplyPost(`v${ver}`, { client }));
       if (isStale()) return;
       modelsSeqRef.current += 1;
       applyingRef.current = false; setApplyingVer(null);
@@ -216,7 +225,7 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     setRollingBackVer(ver);
     const isStale = () => !rollingBackRef.current || isProjectStale() || runSeqRef.current !== runSeq;
     try {
-      const res = await client.post<{ threshold_weight?: number | null }>(`/api/v1/training/models/v${ver}/rollback`);
+      const res = unwrap(await rollbackModelApiV1TrainingModelsVersionRollbackPost(`v${ver}`, { client }));
       if (isStale()) return;
       modelsSeqRef.current += 1;
       rollingBackRef.current = false; setRollingBackVer(null);
@@ -243,7 +252,7 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     setDeletingVer(ver);
     const isStale = () => !deletingRef.current || isProjectStale() || runSeqRef.current !== runSeq;
     try {
-      await client.del(`/api/v1/training/models/v${ver}`);
+      await deleteModelApiV1TrainingModelsVersionDelete(`v${ver}`, { client });
       if (isStale()) return;
       modelsSeqRef.current += 1;
       deletingRef.current = false; setDeletingVer(null);

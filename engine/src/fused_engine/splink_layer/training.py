@@ -14,7 +14,6 @@ from .charts import generate_unlinkables_chart as generate_unlinkables_chart
 from .charts import normalize_splink_chart_spec as normalize_splink_chart_spec
 from .em import PROB_EPSILON as PROB_EPSILON
 from .em import SPLINK_BLOCKING_ANALYSIS_LOCK as SPLINK_BLOCKING_ANALYSIS_LOCK
-from .em import _apply_dirichlet_m_shrinkage as _apply_dirichlet_m_shrinkage
 from .em import _clamp_comparison_levels as _clamp_comparison_levels
 from .em import _format_table_where as _format_table_where
 from .em import _parse_fixed_values as _parse_fixed_values
@@ -46,7 +45,6 @@ from .evaluation import score_holdout_labels_with_linker as score_holdout_labels
 __all__ = [
     "PROB_EPSILON",
     "SPLINK_BLOCKING_ANALYSIS_LOCK",
-    "_apply_dirichlet_m_shrinkage",
     "_build_holdout_band_join_sql",
     "_clamp_comparison_levels",
     "_compute_pr_auc",

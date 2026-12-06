@@ -13,4 +13,6 @@ export const ExportRequestExportType = {
   clusters: 'clusters',
   pairs: 'pairs',
   labels: 'labels',
+  golden_records: 'golden_records',
+  posterior_mi: 'posterior_mi',
 } as const;

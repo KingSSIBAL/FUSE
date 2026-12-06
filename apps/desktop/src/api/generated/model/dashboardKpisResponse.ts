@@ -8,6 +8,7 @@
 import type { ConfidenceInterval95 } from './confidenceInterval95.ts';
 import type { DashboardKpisResponseClustersDistribution } from './dashboardKpisResponseClustersDistribution.ts';
 import type { DashboardKpisResponseEvaluationSource } from './dashboardKpisResponseEvaluationSource.ts';
+import type { OasisActiveInferenceMetrics } from './oasisActiveInferenceMetrics.ts';
 import type { ReviewRoundHistoryItem } from './reviewRoundHistoryItem.ts';
 
 export interface DashboardKpisResponse {
@@ -94,4 +95,5 @@ export interface DashboardKpisResponse {
   recall_ci_95?: ConfidenceInterval95 | null;
   holdout_stale?: boolean;
   holdout_stale_reason?: string | null;
+  oasis_metrics?: OasisActiveInferenceMetrics | null;
 }

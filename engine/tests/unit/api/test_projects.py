@@ -53,7 +53,7 @@ async def test_febrl3_split_in_memory_temp_dir_does_not_crash(client: AsyncClien
         mock_pipe.ingest_source.side_effect = lambda source_name, file_path, unique_id_col: MagicMock(source_name=source_name, row_count=1)
 
         with (
-            patch("fused_engine.api.routers.projects.resolve_resources_dir", return_value=tmp_path),
+            patch("fused_engine.api.routers.projects_query.resolve_resources_dir", return_value=tmp_path),
             patch("fused_engine.ingest.IngestPipeline", return_value=mock_pipe),
             patch("fused_engine.profile.submit_profile_job", return_value="mock_job_febrl3"),
         ):
@@ -80,7 +80,7 @@ async def test_preset_load_preserves_open_store_on_error_invalidates_cache_and_c
 
     locked_dir = tmp_path / "locked_preset"
     locked_dir.mkdir()
-    with patch("fused_engine.api.routers.projects.ProjectStore.open_project", side_effect=ProjectLockError("locked")):
+    with patch("fused_engine.api.routers.projects_crud.ProjectStore.open_project", side_effect=ProjectLockError("locked")):
         r_lock = await client.post("/api/v1/projects/datasets/fake_1000/load", params={"create_or_switch": "true"}, json={"create_or_switch": True, "path": str(locked_dir)})
     assert r_lock.status_code == 409
     assert r_lock.json()["code"] == "PROJECT_LOCKED"
@@ -97,7 +97,7 @@ async def test_preset_load_preserves_open_store_on_error_invalidates_cache_and_c
     finally:
         set_active_store(temp_project_store)
 
-    with patch("fused_engine.api.routers.projects.invalidate_cache_sync") as mock_inv, patch("fused_engine.profile.submit_profile_job", return_value="job_prof_preset") as mock_prof:
+    with patch("fused_engine.api.routers.projects_query.invalidate_cache_sync") as mock_inv, patch("fused_engine.profile.submit_profile_job", return_value="job_prof_preset") as mock_prof:
         r_load = await client.post("/api/v1/projects/datasets/fake_1000/load")
         assert r_load.status_code == 200
         mock_inv.assert_called()
@@ -244,8 +244,8 @@ async def test_null_sources_profile_null_name_force_switch_drain_and_preset_inva
         sess.add(Job(id="j_undrained", kind="score_full", status="running"))
         sess.commit()
     with (
-        patch("fused_engine.api.routers.projects.job_manager.cancel_job") as mock_cancel,
-        patch("fused_engine.api.routers.projects.job_manager.cancel_store_jobs", return_value=False) as mock_drain,
+        patch("fused_engine.api.routers.projects_crud.job_manager.cancel_job") as mock_cancel,
+        patch("fused_engine.api.routers.projects_crud.job_manager.cancel_store_jobs", return_value=False) as mock_drain,
         patch.object(temp_project_store, "close", side_effect=AssertionError("must not close undrained store")),
     ):
         r_preset1 = await client.post("/api/v1/projects/datasets/fake_1000/load", params={"create_or_switch": "true"})
@@ -391,7 +391,7 @@ async def test_preset_load_active_job_guard_and_default_dir_reuse(client: AsyncC
         sess.add(Job(id="j_busy_custom", kind="score_full", status="running"))
         sess.commit()
     custom_preset_target = tmp_path / "custom_preset_clean"
-    with patch("fused_engine.api.routers.projects.job_manager.cancel_job"), patch("fused_engine.api.routers.projects.job_manager.cancel_store_jobs", return_value=False):
+    with patch("fused_engine.api.routers.projects_crud.job_manager.cancel_job"), patch("fused_engine.api.routers.projects_crud.job_manager.cancel_store_jobs", return_value=False):
         r_busy = await client.post("/api/v1/projects/datasets/fake_1000/load", params={"create_or_switch": "true"}, json={"create_or_switch": True, "path": str(custom_preset_target)})
     assert r_busy.status_code == 409
     assert not custom_preset_target.exists()
@@ -535,7 +535,7 @@ async def test_project_win_drive_in_memory_close_and_parquet_dir_guards(client: 
 
     with monkeypatch.context() as mp:
         if os.name != "nt":
-            mp.setattr("fused_engine.api.routers.projects.Path", PosixPath)
+            mp.setattr("fused_engine.api.routers.projects_crud.Path", PosixPath)
         mp.setattr(os, "name", "nt")
         mp.setattr(os.path, "realpath", lambda p: r"\\evil\share\proj" if "sym" in str(p) else str(p))
         mp.setattr(os.path, "normpath", lambda p: str(p))
@@ -600,7 +600,7 @@ async def test_preset_reload_lock_release_orphan_cleanup_and_store_switch(client
     monkeypatch.setenv("FUSED_DATA_DIR", str(data_dir))
     set_active_store(None)
     try:
-        with patch("fused_engine.api.routers.projects.resolve_resources_dir", return_value=res_dir), patch("fused_engine.profile.submit_profile_job", return_value="jp_febrl3"):
+        with patch("fused_engine.api.routers.projects_query.resolve_resources_dir", return_value=res_dir), patch("fused_engine.profile.submit_profile_job", return_value="jp_febrl3"):
             r1 = await client.post("/api/v1/projects/datasets/febrl3/load", params={"create_or_switch": "true"})
             assert r1.status_code == 200
             assert not orphan_hex.exists()
@@ -679,7 +679,7 @@ async def test_in_memory_flags_and_query_timeout_watchdog(client: AsyncClient, m
         assert (await client.get("/api/v1/projects/stages")).status_code == 200
 
         with monkeypatch.context() as mp:
-            mp.setattr("fused_engine.api.routers.projects.time", SimpleNamespace(perf_counter=iter([10.0, 10.1234]).__next__))
+            mp.setattr("fused_engine.api.routers.projects_query.time", SimpleNamespace(perf_counter=iter([10.0, 10.1234]).__next__))
             r_fast = await client.post("/api/v1/queries/execute", json={"sql": "SELECT 42 AS v", "limit": 5, "offset": 0, "timeout_s": 5.0})
         assert r_fast.status_code == 200
         assert (r_fast.json()["rows"], r_fast.json()["duration_ms"]) == ([{"v": 42}], 123.4)
@@ -694,7 +694,7 @@ async def test_in_memory_flags_and_query_timeout_watchdog(client: AsyncClient, m
                 time.sleep(1.03)
                 return ["v"], [{"v": 1}]
 
-            mp.setattr("fused_engine.api.routers.projects.fetch_arrow_page", _slow_page)
+            mp.setattr("fused_engine.api.routers.projects_query.fetch_arrow_page", _slow_page)
             r_late = await client.post("/api/v1/queries/execute", json={"sql": "SELECT 1 AS v", "limit": 5, "offset": 0, "timeout_s": 1.0})
         assert r_late.status_code == 400
         assert "timed out" in r_late.json()["detail"]
@@ -728,6 +728,7 @@ async def test_project_settings_validation_and_table_route_edges(client: AsyncCl
     assert any(t["name"] == "tbl_edge" for t in (await client.get("/api/v1/tables", params={"backend": "all", "table_type": "table"})).json())
     assert (await client.get("/api/v1/tables/no_such_tbl/schema")).status_code == 404
     assert (await client.post("/api/v1/grid/query", json={"table_name": "tbl_edge", "sort_col": "missing_col"})).status_code == 400
+    assert (await client.post("/api/v1/grid/query", json={"table_name": "tbl_edge", "sort_col": "id", "sort_dir": "asc; DROP TABLE tbl_edge"})).status_code == 422
     temp_project_store.update_config(lambda c: c.update({"sources": [{"name": "tbl_edge"}]}))
     temp_project_store.set_table_count("tbl_edge", 7)
     assert (await client.get("/api/v1/projects/status")).json()["total_rows"] == 7

@@ -4,6 +4,7 @@ import { Activity, AlertCircle, AlertTriangle, CheckCircle2, ChevronDown, Clock,
 import { useShallow } from 'zustand/react/shallow';
 import { useJobStore, selectFilteredJobs, selectRunningCount, selectQueuedCount, type JobDrawerFilter, type JobItemState } from '@/state/useJobStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
+import { cancelJobApiV1JobsJobIdCancelPost, resumeJobApiV1JobsJobIdResumePost } from '@/api/generated/endpoints';
 import { useEngine } from '@/context/EngineContext';
 import { copyToClipboard } from '@/lib/clipboard';
 import { scrubDiagnosticText } from '@/lib/diagnosticsBundle';
@@ -41,7 +42,7 @@ const JobItem: React.FC<{ job: JobItemState }> = React.memo(({ job }) => {
   const runAction = async (kind: 'cancel' | 'resume') => {
     if (!client || (kind === 'cancel' ? job.isCancelling : job.isResuming)) return;
     const toggle = kind === 'cancel' ? setJobCancelling : setJobResuming; toggle(job.id, true);
-    try { await client.post(`/api/v1/jobs/${encodeURIComponent(job.id)}/${kind}`); }
+    try { if (kind === 'cancel') await cancelJobApiV1JobsJobIdCancelPost(job.id, { client }); else await resumeJobApiV1JobsJobIdResumePost(job.id, { client }); }
     catch (err) { showToast.problem(`Failed to ${kind} job`, err); }
     finally { toggle(job.id, false); }
   };

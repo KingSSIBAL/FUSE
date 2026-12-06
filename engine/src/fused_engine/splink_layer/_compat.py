@@ -9,7 +9,7 @@ import logging
 import math
 import threading
 import uuid
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 import splink
@@ -100,37 +100,32 @@ def linker_prior_mw_mp(linker: Any) -> tuple[float, float]:
     return math.log2(p / (1.0 - p)), p
 
 
-def clamp_linker_prior(linker: Any) -> None:
-    """Clamp `probability_two_random_records_match` into `[1e-9, 1 - 1e-9]` without writing to `_settings_obj`."""
-    so = get_settings_obj(linker)
-    cms = getattr(so, "core_model_settings", None)
-    if cms is not None:
-        if (f := _finite_float(getattr(cms, "probability_two_random_records_match", None))) is not None:
-            cms.probability_two_random_records_match = max(1e-9, min(1.0 - 1e-9, f))
-        return
-    if isinstance(ns := getattr(so, "__dict__", None), dict) and (f := _finite_float(ns.get("_probability_two_random_records_match"))) is not None:
-        ns["_probability_two_random_records_match"] = max(1e-9, min(1.0 - 1e-9, f))
-
-
-def _copy_level_trained_history(src_so: Any, dst_so: Any) -> None:
-    for scmp, dcmp in zip(getattr(src_so, "comparisons", ()) or (), getattr(dst_so, "comparisons", ()) or (), strict=False):
-        for slv, dlv in zip(getattr(scmp, "comparison_levels", ()) or (), getattr(dcmp, "comparison_levels", ()) or (), strict=False):
-            for attr in ("_trained_m_probabilities", "_trained_u_probabilities"):
-                if isinstance(vals := getattr(slv, attr, None), list) and vals:
-                    setattr(dlv, attr, list(vals))
+def clamp_linker_prior(linker: Any) -> Any:
+    """Return `linker` reconstructed with `probability_two_random_records_match` clamped into `[1e-9, 1 - 1e-9]`."""
+    raw = linker_settings_dict(linker).get("probability_two_random_records_match")
+    if (f := _finite_float(raw)) is None:
+        return linker
+    clamped = max(1e-9, min(1.0 - 1e-9, f))
+    if clamped == f:
+        return linker
+    return clone_linker_with_settings(linker, probability_two_random_records_match=clamped)
 
 
 def _copy_tf_cache_entries(src_linker: Any, dst_linker: Any) -> None:
     src_c = getattr(src_linker, "_intermediate_table_cache", None)
-    dst_c = getattr(dst_linker, "_intermediate_table_cache", None)
-    if isinstance(src_c, MutableMapping) and isinstance(dst_c, MutableMapping) and src_c is not dst_c:
-        for k, v in src_c.items():
-            if str(k).startswith("__splink__df_tf_"):
-                dst_c[k] = v
+    reg_fn = getattr(getattr(dst_linker, "table_management", None), "register_term_frequency_lookup", None)
+    if not isinstance(src_c, Mapping) or src_linker is dst_linker or not callable(reg_fn):
+        return
+    tf_by_key = {c.replace(" ", "_"): c for c in linker_tf_column_names(src_linker)}
+    for k, v in src_c.items():
+        ks = str(k)
+        if ks.startswith("__splink__df_tf_") and isinstance(v, SplinkDataFrame):
+            suffix = ks.removeprefix("__splink__df_tf_")
+            reg_fn(v, tf_by_key.get(suffix, suffix))
 
 
 def clone_linker_with_settings(linker: Any, **overrides: Any) -> Any:
-    """Return `linker` if `overrides` already match, else reconstruct a `Linker` sharing `sdfs`, TF lookups, and EM history."""
+    """Return `linker` if `overrides` already match, else reconstruct a `Linker` sharing `sdfs` and TF lookups."""
     if not isinstance(linker, splink.Linker):
         return linker
     clean = {k: v for k, v in linker_settings_dict(linker).items() if not str(k).startswith("__fuse_")}
@@ -142,36 +137,41 @@ def clone_linker_with_settings(linker: Any, **overrides: Any) -> Any:
     sc = splink.SettingsCreator.from_path_or_dict({**clean, **overrides})
     cloned = splink.Linker(sdfs[0] if len(sdfs) == 1 else sdfs, settings=sc, log_level=logging.WARNING, validate_settings=False)
     _copy_tf_cache_entries(linker, cloned)
-    _copy_level_trained_history(get_settings_obj(linker), get_settings_obj(cloned))
     return cloned
 
 
-def _sync_level_probs(slv: Any, dlv: Any) -> None:
-    if getattr(dlv, "is_null_level", False):
-        return
-    sm, su_p = safe_level_probabilities(slv)
-    if sm is not None:
-        set_level_probability(dlv, "m", max(1e-6, min(1.0 - 1e-6, sm)))
-    if su_p is not None:
-        set_level_probability(dlv, "u", max(1e-6, min(1.0 - 1e-6, su_p)))
+def _clamp_level_dict(lv: Mapping[str, Any]) -> dict[str, Any]:
+    ld = dict(lv)
+    if not ld.get("is_null_level"):
+        for k in ("m_probability", "u_probability"):
+            if (f := _finite_float(ld.get(k))) is not None:
+                ld[k] = max(1e-6, min(1.0 - 1e-6, f))
+    return ld
 
 
-def sync_trained_linker_params(src_linker: Any, dst_linker: Any) -> None:
-    """Copy trained prior, `m`/`u` level probabilities, trained history lists, and EM sessions from `src_linker` to `dst_linker`."""
+def _clamped_comparisons_json(comps: list[Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for cmp in comps:
+        if not isinstance(cmp, Mapping):
+            continue
+        cd = dict(cmp)
+        if isinstance(lvls := cd.get("comparison_levels"), list):
+            cd["comparison_levels"] = [_clamp_level_dict(lv) for lv in lvls if isinstance(lv, Mapping)]
+        out.append(cd)
+    return out
+
+
+def sync_trained_linker_params(src_linker: Any, dst_linker: Any) -> Any:
+    """Return `dst_linker` reconstructed with trained prior and clamped `m`/`u` level probabilities from `src_linker`."""
     if src_linker is dst_linker:
-        return
-    src_so, dst_so = get_settings_obj(src_linker), get_settings_obj(dst_linker)
-    src_cms, dst_cms = getattr(src_so, "core_model_settings", None), getattr(dst_so, "core_model_settings", None)
-    if src_cms is not None and dst_cms is not None:
-        dst_cms.probability_two_random_records_match = src_cms.probability_two_random_records_match
-    for scmp, dcmp in zip(getattr(src_so, "comparisons", ()) or (), getattr(dst_so, "comparisons", ()) or (), strict=False):
-        for slv, dlv in zip(getattr(scmp, "comparison_levels", ()) or (), getattr(dcmp, "comparison_levels", ()) or (), strict=False):
-            _sync_level_probs(slv, dlv)
-    _copy_level_trained_history(src_so, dst_so)
-    src_sess = getattr(src_linker, "_em_training_sessions", None)
-    dst_sess = getattr(dst_linker, "_em_training_sessions", None)
-    if isinstance(src_sess, list) and isinstance(dst_sess, list):
-        dst_sess.extend(s for s in src_sess if s not in dst_sess)
+        return dst_linker
+    src_d = linker_settings_dict(src_linker)
+    overrides: dict[str, Any] = {}
+    if (p := _finite_float(src_d.get("probability_two_random_records_match"))) is not None:
+        overrides["probability_two_random_records_match"] = max(1e-9, min(1.0 - 1e-9, p))
+    if isinstance(comps := src_d.get("comparisons"), list):
+        overrides["comparisons"] = _clamped_comparisons_json(comps)
+    return clone_linker_with_settings(dst_linker, **overrides) if overrides else dst_linker
 
 
 def linker_uid_and_src_cols(linker: Any, *, default_src: str | None = "source_dataset") -> tuple[str, str | None]:
@@ -280,15 +280,6 @@ def safe_level_probabilities(lvl: Any, *, raw: bool = False) -> tuple[float | No
     return out[0], out[1]
 
 
-def set_level_probability(lvl: Any, kind: str, value: float) -> None:
-    attr = f"{kind}_probability"
-    setattr(lvl, attr, value)
-    if not isinstance(getattr(type(lvl), attr, None), property):
-        setattr(lvl, f"_{attr}", value)
-    if isinstance(d := getattr(lvl, "_comparison_level_dict", None), dict):
-        d[attr] = value
-
-
 def get_linker_duckdb_con(linker: Any) -> duckdb.DuckDBPyConnection | None:
     api, ks = getattr(linker, "_db_api", None), ("duckdb_con", "_con", "con", "_connection")
     con = next((v for a in ks if (v := getattr(api, a, None)) is not None), None)
@@ -304,9 +295,9 @@ def drop_sdfs(*sdfs: Any, force: bool = False, evict_linker: Any = None) -> None
             if isinstance(reg, set):
                 reg -= {getattr(s, "templated_name", None), getattr(s, "physical_name", None)}
     cache = getattr(evict_linker, "_intermediate_table_cache", None)
-    if cache is not None and "__splink__blocked_id_pairs" in cache:
+    if isinstance(cache, Mapping) and (bp := cache.get("__splink__blocked_id_pairs")) is not None:
         with contextlib.suppress(Exception):
-            del cache["__splink__blocked_id_pairs"]
+            bp.drop_table_from_database_and_remove_from_cache()
 
 
 def splink_table_names(owner: Any) -> set[str]:
@@ -330,10 +321,10 @@ def drop_created_tables(con: Any, owner: Any, keep: set[str] | frozenset[str] = 
         for kind in ("TABLE", "VIEW"):
             with contextlib.suppress(Exception):
                 raw.execute(f'DROP {kind} IF EXISTS "{str(n).replace(chr(34), chr(34) * 2)}"')
-    if isinstance(cache := getattr(owner, "_intermediate_table_cache", None), MutableMapping):
-        for k in [k for k, v in cache.items() if getattr(v, "physical_name", None) in made]:
+    if isinstance(cache := getattr(owner, "_intermediate_table_cache", None), Mapping):
+        for v in [v for v in cache.values() if getattr(v, "physical_name", None) in made]:
             with contextlib.suppress(Exception):
-                del cache[k]
+                api.remove_splinkdataframe_from_cache(v)
     for s_attr in ("_created_tables", "_registered_table_names"):
         if isinstance(reg := getattr(api, s_attr, None), set):
             reg -= made

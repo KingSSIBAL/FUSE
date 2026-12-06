@@ -357,7 +357,25 @@ def _blocking_table_entries(con: duckdb.DuckDBPyConnection, input_tables: Mappin
     raise TypeError(f"Unsupported input_tables type: {type(input_tables)}")
 
 
-def compute_blocking_hash(con: duckdb.DuckDBPyConnection, input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str, rules: Sequence[Any], hash_len: int = 16, *, link_type: str | None = None) -> str:
+def _resolve_metablocking_cfg(cfg: Mapping[str, Any] | None, params: Mapping[str, Any] | None = None) -> tuple[bool, bc.MetaBlockingMode, int, int]:
+    raw = (params or {}).get("metablocking") if (params and params.get("metablocking") is not None) else (cfg or {}).get("metablocking")
+    if raw is None:
+        return False, "arcs_rcnp", 15, 400
+    getter = raw.get if isinstance(raw, Mapping) else lambda k, d=None: getattr(raw, k, d)
+    enabled = bool(getter("enabled", False))
+    raw_method = getter("method", None)
+    if raw_method in ("arcs_rcnp", "cbs_cnp"):
+        mode: bc.MetaBlockingMode = raw_method
+    else:
+        mode = "cbs_cnp" if getter("weighting_scheme", None) == "cbs" else "arcs_rcnp"
+    k_val = int(getter("k", None) or getter("top_k", None) or 15)
+    max_blk = int(getter("max_block_size", None) or 400)
+    return enabled, mode, k_val, max_blk
+
+
+def compute_blocking_hash(
+    con: duckdb.DuckDBPyConnection, input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str, rules: Sequence[Any], hash_len: int = 16, *, link_type: str | None = None, metablocking: Mapping[str, Any] | None = None
+) -> str:
     nrules = sorted(s for r in rules if bc.is_rule_enabled(r) and (s := _rule_hash_token(r)))
     tvs: list[str] = []
     try:
@@ -366,6 +384,9 @@ def compute_blocking_hash(con: duckdb.DuckDBPyConnection, input_tables: Mapping[
         eff_lt = "dedupe_only" if len(entries) < 2 else su.canonical_link_type(link_type, default="link_only")
         base_payload = f"{'|'.join(nrules)}||{'|'.join(fps)}"
         payload = base_payload if (len(entries) < 2 or eff_lt == "link_only") else f"{eff_lt}||{base_payload}"
+        mb_on, mb_mode, mb_k, mb_max = _resolve_metablocking_cfg({"metablocking": metablocking} if metablocking else None)
+        if mb_on:
+            payload = f"{payload}||mb:{mb_mode}:{mb_k}:{mb_max}"
         digest = hashlib.sha256(payload.encode()).hexdigest()
         return digest[:hash_len] if hash_len > 0 else digest
     finally:
@@ -839,6 +860,81 @@ def _run_pool_rescore_fast_path(
     ctx.report_progress(_PROGRESS_TOTAL, _PROGRESS_TOTAL, eta_s=0)
 
 
+def _mb_union_select(con: Any, alias: str, tbl: str) -> str:
+    cols = su.describe_cols(con, tbl)
+    sd_col = next((c for c in cols if c.lower() == "source_dataset"), None)
+    star = f"* EXCLUDE ({su.escape_identifier(sd_col)})" if sd_col else "*"
+    return f"SELECT {su.sql_str(alias)} AS source_dataset, {star} FROM {su.escape_identifier(tbl)}"  # noqa: S608
+
+
+def _prepare_metablocking_input(con: duckdb.DuckDBPyConnection, aligned_tables: Mapping[str, str], temp_views: list[str]) -> tuple[str, str | None]:
+    if len(aligned_tables) == 1:
+        return next(iter(aligned_tables.values())), None
+    vn = f"_fuse_mb_in_{uuid.uuid4().hex[:8]}"
+    parts = [_mb_union_select(con, alias, tbl) for alias, tbl in aligned_tables.items()]
+    con.execute(f"CREATE OR REPLACE TEMP VIEW {su.escape_identifier(vn)} AS {' UNION ALL BY NAME '.join(parts)}")
+    temp_views.append(vn)
+    return vn, "source_dataset"
+
+
+def build_metablocking_filter_sql(bf: Path, mb_table: str, cols: Sequence[str], *, preferred_uid: str | None, has_src: bool) -> str:
+    """Build a spillable HASH_JOIN SQL query filtering blocked parquet pairs against mb_table."""
+    col_map = {c.lower(): c for c in cols}
+    uid_l = su.resolve_pair_id_col(cols, "l", preferred_uid=preferred_uid, default="unique_id_l") or "unique_id_l"
+    uid_r = su.resolve_pair_id_col(cols, "r", preferred_uid=preferred_uid, default="unique_id_r") or "unique_id_r"
+    q_ul, q_ur, q_mb = su.escape_identifier(uid_l), su.escape_identifier(uid_r), su.escape_identifier(mb_table)
+    sl_c, sr_c = col_map.get("source_dataset_l"), col_map.get("source_dataset_r")
+    if has_src and sl_c and sr_c:
+        q_sl, q_sr = su.escape_identifier(sl_c), su.escape_identifier(sr_c)
+        return (
+            f"WITH _mb_pairs AS ("  # noqa: S608
+            f"SELECT CAST(source_dataset_l AS VARCHAR) AS sl, CAST(unique_id_l AS VARCHAR) AS ul, CAST(source_dataset_r AS VARCHAR) AS sr, CAST(unique_id_r AS VARCHAR) AS ur FROM {q_mb} "
+            f"UNION "
+            f"SELECT CAST(source_dataset_r AS VARCHAR) AS sl, CAST(unique_id_r AS VARCHAR) AS ul, CAST(source_dataset_l AS VARCHAR) AS sr, CAST(unique_id_l AS VARCHAR) AS ur FROM {q_mb}"
+            f") SELECT b.* FROM read_parquet({su.sql_str(bf)}) AS b "
+            f"INNER JOIN _mb_pairs AS m ON CAST(b.{q_sl} AS VARCHAR) = m.sl AND CAST(b.{q_ul} AS VARCHAR) = m.ul AND CAST(b.{q_sr} AS VARCHAR) = m.sr AND CAST(b.{q_ur} AS VARCHAR) = m.ur"
+        )
+    return (
+        f"WITH _mb_pairs AS ("  # noqa: S608
+        f"SELECT CAST(unique_id_l AS VARCHAR) AS ul, CAST(unique_id_r AS VARCHAR) AS ur FROM {q_mb} "
+        f"UNION "
+        f"SELECT CAST(unique_id_r AS VARCHAR) AS ul, CAST(unique_id_l AS VARCHAR) AS ur FROM {q_mb}"
+        f") SELECT b.* FROM read_parquet({su.sql_str(bf)}) AS b "
+        f"INNER JOIN _mb_pairs AS m ON CAST(b.{q_ul} AS VARCHAR) = m.ul AND CAST(b.{q_ur} AS VARCHAR) = m.ur"
+    )
+
+
+def _filter_blocked_parquet_with_mb(con: duckdb.DuckDBPyConnection, bf: Path, mb_table: str, *, preferred_uid: str | None, has_src: bool) -> None:
+    cols = list(pq.read_schema(bf).names)
+    q = build_metablocking_filter_sql(bf, mb_table, cols, preferred_uid=preferred_uid, has_src=has_src)
+    su.copy_parquet_atomic(con, q, bf)
+
+
+def apply_metablocking_to_blocked_files(
+    con: duckdb.DuckDBPyConnection, aligned_tables: Mapping[str, str], rules: Sequence[Any], bfiles: list[Path], *, uid_col: str, link_type: str, mode: bc.MetaBlockingMode = "arcs_rcnp", k: int = 15, max_block_size: int = 400
+) -> list[Path]:
+    """Optionally prune blocked candidate-pair parquet files using DuckDB meta-blocking."""
+    if not bfiles or not aligned_tables or bc.has_array_explode_rules(rules):
+        return bfiles
+    mb_views: list[str] = []
+    mb_tbl: str | None = None
+    try:
+        in_tbl, src_col = _prepare_metablocking_input(con, aligned_tables, mb_views)
+        block_cols, exact_rules = bc.split_metablocking_rules(con, in_tbl, rules)
+        if not block_cols and not exact_rules:
+            return bfiles
+        mb_lt: bc.MetaBlockingLinkType = "dedupe_only" if src_col is None else ("link_only" if link_type == "link_only" else ("link_and_dedupe" if link_type == "link_and_dedupe" else "dedupe_only"))
+        mb_res = bc.prune_candidate_pairs_metablocking(con, in_tbl, block_cols, unique_id_col=uid_col, source_dataset_col=src_col, link_type=mb_lt, mode=mode, k=k, max_block_size=max_block_size, exact_key_rules=exact_rules or None)
+        mb_tbl = mb_res.output_table
+        for bf in bfiles:
+            _filter_blocked_parquet_with_mb(con, bf, mb_tbl, preferred_uid=uid_col, has_src=src_col is not None)
+        return bfiles
+    finally:
+        if mb_tbl is not None:
+            su.drop_rel(con, mb_tbl)
+        drop_temp_views(con, mb_views)
+
+
 def run_predict_job(ctx: JobContext) -> None:
     ctx.check_cancelled()
     con = ctx.get_duckdb_cursor()
@@ -863,7 +959,8 @@ def run_predict_job(ctx: JobContext) -> None:
         if len(aligned_tables) < 2:
             sdict["link_type"] = "dedupe_only"
         eff_link_type = su.normalize_link_mode(sdict.get("link_type") or link_mode)
-        bhash = compute_blocking_hash(con, tbl_map, rules, link_type=eff_link_type)
+        mb_cfg = _resolve_metablocking_cfg(cfg, params)
+        bhash = compute_blocking_hash(con, tbl_map, rules, link_type=eff_link_type, metablocking={"enabled": True, "method": mb_cfg[1], "k": mb_cfg[2], "max_block_size": mb_cfg[3]} if mb_cfg[0] else None)
         pfile = base_dir / "pairs" / bhash / "pool" / f"review_pool_{mver}.parquet"
         eff_seed = su.resolve_project_seed(cfg, params.get("seed"))
         if mode == "pool" and (prev_pool := _find_prior_pool(pfile.parent, mv, pfile, link_type=eff_link_type, seed=eff_seed)) is not None:
@@ -876,6 +973,11 @@ def run_predict_job(ctx: JobContext) -> None:
         ctx.check_cancelled()
         ctx.report_progress(100, _PROGRESS_TOTAL, eta_s=8)
         bfiles = block_pairs_chunked(con, next(iter(aligned_tables.values())), bdir, num_chunks=nchunks, linker=linker, rules=rules, ctx=ctx, chunk_size=partition_size)
+        bfiles = (
+            apply_metablocking_to_blocked_files(con, aligned_tables, rules, bfiles, uid_col=str(sdict.get("unique_id_column_name") or "unique_id"), link_type=eff_link_type, mode=mb_cfg[1], k=mb_cfg[2], max_block_size=mb_cfg[3])
+            if mb_cfg[0]
+            else bfiles
+        )
         ctx.check_cancelled()
         ctx.report_progress(500, _PROGRESS_TOTAL, eta_s=4)
         sfiles = score_pairs_chunked(con, bdir, sdir, linker=linker, threshold_match_weight=floor, ctx=ctx, blocked_files=bfiles)

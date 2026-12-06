@@ -3,3 +3,10 @@ members = [
     "apps/desktop/src-tauri",
 ]
 resolver = "2"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = 0

@@ -45,7 +45,7 @@ def test_dirichlet_shrinkage_prior_preserves_default_m_probabilities(ephemeral_d
     assert _compat.safe_level_probabilities(exact_lvl, raw=True)[0] is None
 
     # Act
-    training.estimate_m_from_pairwise_labels(linker, "labels_dirichlet", alpha_0=20.0)
+    linker = training.estimate_m_from_pairwise_labels(linker, "labels_dirichlet", alpha_0=20.0)
     m_est = _compat.safe_level_probabilities(exact_lvl)[0]
 
     # Assert
@@ -218,14 +218,14 @@ def test_dirichlet_shrinkage_preserves_fixed_m_probabilities(ephemeral_duckdb_co
     linker = predict.create_splink_linker(con, "df_fix", {"link_type": "dedupe_only", "comparisons": [cl.LevenshteinAtThresholds("fn", [1, 2])]}, validate_settings=False)
     comp = linker._settings_obj.comparisons[0]
     exact_lvl = comp.comparison_levels[1]
-    _compat.set_level_probability(exact_lvl, "m", 0.95)
+    exact_lvl.m_probability = 0.95
     exact_lvl._fix_m_probability = True
 
     # Act
-    training.estimate_m_from_pairwise_labels(linker, "labels_fix")
+    linker = training.estimate_m_from_pairwise_labels(linker, "labels_fix")
 
     # Assert
-    assert exact_lvl.m_probability == 0.95
+    assert linker._settings_obj.comparisons[0].comparison_levels[1].m_probability == 0.95
 
 
 def test_compute_splink_n_largest_blocks_asymmetric_multi_table(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
@@ -264,7 +264,7 @@ def test_dirichlet_shrinkage_per_comparison_null_counts_and_scoped_cleanup(ephem
     linker = predict.create_splink_linker(con, "df_null_m", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn"), cl.LevenshteinAtThresholds("sn", [1, 2])]}, validate_settings=False)
     sn_comp = linker._settings_obj.comparisons[1]
     fixed_lvl = sn_comp.comparison_levels[1]
-    _compat.set_level_probability(fixed_lvl, "m", 0.8)
+    fixed_lvl.m_probability = 0.8
     fixed_lvl._fix_m_probability = True
     unfixed_lvl = sn_comp.comparison_levels[2]
     prior_m = _compat.safe_level_probabilities(unfixed_lvl, raw=False)[0]
@@ -272,14 +272,17 @@ def test_dirichlet_shrinkage_per_comparison_null_counts_and_scoped_cleanup(ephem
     free_prior_total = sum(float(_compat.safe_level_probabilities(lv, raw=False)[0] or 0.0) for lv in sn_comp.comparison_levels if not lv.is_null_level and lv is not fixed_lvl)
 
     # Act
-    training.estimate_m_from_pairwise_labels(linker, "lbl_null_m", alpha_0=20.0)
+    linker = training.estimate_m_from_pairwise_labels(linker, "lbl_null_m", alpha_0=20.0)
+    sn_comp = linker._settings_obj.comparisons[1]
+    unfixed_lvl = sn_comp.comparison_levels[2]
     remaining_mu = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__m_u_counts%'").fetchall()]
 
     con.execute("INSERT INTO lbl_null_m VALUES (3, 4, 1.0);")
     linker2 = predict.create_splink_linker(con, "df_null_m", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn"), cl.LevenshteinAtThresholds("sn", [1, 2])]}, validate_settings=False)
     sn2_exact = linker2._settings_obj.comparisons[1].comparison_levels[1]
     prior_sn2 = float(_compat.safe_level_probabilities(sn2_exact, raw=False)[0] or 0.95)
-    training.estimate_m_from_pairwise_labels(linker2, "lbl_null_m", alpha_0=20.0)
+    linker2 = training.estimate_m_from_pairwise_labels(linker2, "lbl_null_m", alpha_0=20.0)
+    sn2_exact = linker2._settings_obj.comparisons[1].comparison_levels[1]
 
     # Assert
     assert _compat.safe_level_probabilities(unfixed_lvl)[0] == pytest.approx(0.2 * prior_m / free_prior_total)
@@ -329,15 +332,15 @@ def test_dirichlet_shrinkage_ieee_sum_near_boundary_projection_charts_and_save_r
     lnk_ieee = predict.create_splink_linker(con, "df_bndry", {"link_type": "dedupe_only", "comparisons": [cl.LevenshteinAtThresholds("fn", [1])]}, validate_settings=False)
     ieee_lvs = [lv for lv in lnk_ieee._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
     for lv, p in zip(ieee_lvs, (0.34, 0.56, 0.1), strict=True):
-        _compat.set_level_probability(lv, "m", p)
+        lv.m_probability = p
         lv._fix_m_probability = True
-    training.estimate_m_from_pairwise_labels(lnk_ieee, "lbl_bndry")
-    assert [float(lv.m_probability or 0.0) for lv in ieee_lvs] == pytest.approx([0.34, 0.56, 0.1])
+    lnk_ieee = training.estimate_m_from_pairwise_labels(lnk_ieee, "lbl_bndry")
+    assert [float(lv.m_probability or 0.0) for lv in lnk_ieee._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level] == pytest.approx([0.34, 0.56, 0.1])
 
     # 2. Insufficient residual mass for 2 unfixed levels (1 - 0.9999985 = 1.5e-6 < 2e-6) must raise
     lnk_tight = predict.create_splink_linker(con, "df_bndry", {"link_type": "dedupe_only", "comparisons": [cl.LevenshteinAtThresholds("fn", [1])]}, validate_settings=False)
     tight_lvs = [lv for lv in lnk_tight._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
-    _compat.set_level_probability(tight_lvs[0], "m", 1.0 - 1.5e-6)
+    tight_lvs[0].m_probability = 1.0 - 1.5e-6
     tight_lvs[0]._fix_m_probability = True
     with pytest.raises(ValueError, match="Fixed m probabilities"):
         training.estimate_m_from_pairwise_labels(lnk_tight, "lbl_bndry")
@@ -345,20 +348,19 @@ def test_dirichlet_shrinkage_ieee_sum_near_boundary_projection_charts_and_save_r
     # 3. Near-boundary fixed=0.999995 with free priors (0.9, 0.1) -> bounded simplex [0.999995, 4e-6, 1e-6]
     lnk_proj = predict.create_splink_linker(con, "df_bndry", {"link_type": "dedupe_only", "comparisons": [cl.LevenshteinAtThresholds("fn", [1])]}, validate_settings=False)
     proj_lvs = [lv for lv in lnk_proj._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
-    _compat.set_level_probability(proj_lvs[0], "m", 0.999995)
+    proj_lvs[0].m_probability = 0.999995
     proj_lvs[0]._fix_m_probability = True
-    _compat.set_level_probability(proj_lvs[1], "m", 0.9)
-    _compat.set_level_probability(proj_lvs[2], "m", 0.1)
+    proj_lvs[1].m_probability = 0.9
+    proj_lvs[2].m_probability = 0.1
     for lv in proj_lvs:
-        _compat.set_level_probability(lv, "u", 1.0 / 3.0)
-    training.estimate_m_from_pairwise_labels(lnk_proj, "lbl_bndry", alpha_0=20.0)
+        lv.u_probability = 1.0 / 3.0
+    lnk_proj = training.estimate_m_from_pairwise_labels(lnk_proj, "lbl_bndry", alpha_0=20.0)
+    proj_lvs = [lv for lv in lnk_proj._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
 
     got_m = [float(lv.m_probability or 0.0) for lv in proj_lvs]
     assert got_m == pytest.approx([0.999995, 4e-6, 1e-6], abs=1e-12)
     assert sum(got_m) == pytest.approx(1.0, abs=1e-12)
     assert all(p >= training.PROB_EPSILON for p in got_m)
-    assert float(proj_lvs[1]._trained_m_probabilities[-1]["probability"]) == pytest.approx(4e-6, abs=1e-12)
-    assert float(proj_lvs[2]._trained_m_probabilities[-1]["probability"]) == pytest.approx(1e-6, abs=1e-12)
     charts = training.generate_model_charts(lnk_proj)
     assert "match_weights_chart" in charts
     saved = _clamp_settings_probabilities(lnk_proj.misc.save_model_to_json())
@@ -366,24 +368,25 @@ def test_dirichlet_shrinkage_ieee_sum_near_boundary_projection_charts_and_save_r
     assert saved_m == pytest.approx([0.999995, 4e-6, 1e-6], abs=1e-12)
 
     # 4. Direct clamp_linker_probabilities preserves bounded residual simplex
-    _compat.set_level_probability(proj_lvs[1], "m", 9e-7)
-    _compat.set_level_probability(proj_lvs[2], "m", 1e-7)
-    training.clamp_linker_probabilities(lnk_proj)
-    assert [float(lv.m_probability or 0.0) for lv in proj_lvs] == pytest.approx([0.999995, 4e-6, 1e-6], abs=1e-12)
+    proj_lvs[1].m_probability = 9e-7
+    proj_lvs[2].m_probability = 1e-7
+    lnk_proj = training.clamp_linker_probabilities(lnk_proj)
+    assert [float(lv.m_probability or 0.0) for lv in lnk_proj._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level] == pytest.approx([0.999995, 4e-6, 1e-6], abs=1e-12)
 
     # 5. Unfixed level holding Splink LEVEL_NOT_OBSERVED_TEXT alongside 0.0 or 5e-6 still projects cleanly
+    proj_lvs = [lv for lv in lnk_proj._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
     proj_lvs[1]._m_probability = 0.0
     proj_lvs[2]._m_probability = "level not observed in training dataset"
-    training.clamp_linker_probabilities(lnk_proj)
-    got_lno_zero = [float(lv.m_probability or 0.0) for lv in proj_lvs]
+    lnk_proj = training.clamp_linker_probabilities(lnk_proj)
+    got_lno_zero = [float(lv.m_probability or 0.0) for lv in lnk_proj._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
     assert sum(got_lno_zero) == pytest.approx(1.0, abs=1e-12)
     assert all(p >= training.PROB_EPSILON for p in got_lno_zero)
     assert "match_weights_chart" in training.generate_model_charts(lnk_proj)
 
-    proj_lvs[1]._m_probability = 5e-6
-    proj_lvs[2]._m_probability = "level not observed in training dataset"
-    training.clamp_linker_probabilities(lnk_proj)
-    assert [float(lv.m_probability or 0.0) for lv in proj_lvs] == pytest.approx([0.999995, 4e-6, 1e-6], abs=1e-12)
+    lvs2 = [lv for lv in lnk_proj._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
+    lvs2[1]._m_probability, lvs2[2]._m_probability = 5e-6, "level not observed in training dataset"
+    lnk_proj = training.clamp_linker_probabilities(lnk_proj)
+    assert [float(lv.m_probability or 0.0) for lv in lnk_proj._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level] == pytest.approx([0.999995, 4e-6, 1e-6], abs=1e-12)
 
 
 def test_custom_unique_id_labels_aliasing_for_m_and_eval(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -656,25 +659,28 @@ def test_dirichlet_shrinkage_reused_linker_fixed_absorb_and_trained_m_sync(ephem
     monkeypatch.undo()
 
     # Act: Reused EM linker where 0 hits land on exact (c_0 = 0) and 1 hit lands on lev1 (c_1 = 1, n_c = 1)
-    training.estimate_m_from_pairwise_labels(linker, "lbl_reuse", alpha_0=20.0)
+    linker = training.estimate_m_from_pairwise_labels(linker, "lbl_reuse", alpha_0=20.0)
+    fn_levels = [lv for lv in linker._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
     shrunk_exact = float(fn_levels[0].m_probability or 0.0)
     shrunk_lev1 = float(fn_levels[1].m_probability or 0.0)
-    training.estimate_u_using_random_sampling(linker, max_pairs=100, seed=42)
+    linker = training.estimate_u_using_random_sampling(linker, max_pairs=100, seed=42)
+    fn_levels = [lv for lv in linker._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
     charts = training.generate_model_charts(linker)
 
     # Fixed exact level absorbs 100% of positive hits (n_c = 1, unfixed c_k = 0)
     con.execute("CREATE TABLE lbl_exact_hit (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); INSERT INTO lbl_exact_hit VALUES (3, 4, 1.0);")
     linker_fix = predict.create_splink_linker(con, "df_reuse", {"link_type": "dedupe_only", "comparisons": [cl.LevenshteinAtThresholds("fn", [1, 2])]}, validate_settings=False)
     fix_levels = [lv for lv in linker_fix._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
-    _compat.set_level_probability(fix_levels[0], "m", 0.95)
+    fix_levels[0].m_probability = 0.95
     fix_levels[0]._fix_m_probability = True
     reg_unfixed = float(_compat.safe_level_probabilities(fix_levels[1], raw=False)[0] or 0.0)
     unfixed_sum = sum(float(_compat.safe_level_probabilities(lv, raw=False)[0] or 0.0) for lv in fix_levels[1:])
-    training.estimate_m_from_pairwise_labels(linker_fix, "lbl_exact_hit", alpha_0=20.0)
+    linker_fix = training.estimate_m_from_pairwise_labels(linker_fix, "lbl_exact_hit", alpha_0=20.0)
+    fix_levels = [lv for lv in linker_fix._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
 
     linker_mle = predict.create_splink_linker(con, "df_reuse", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False)
+    linker_mle = training.estimate_m_from_pairwise_labels(linker_mle, "lbl_exact_hit", alpha_0=0.0)
     mle_levels = [lv for lv in linker_mle._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
-    training.estimate_m_from_pairwise_labels(linker_mle, "lbl_exact_hit", alpha_0=0.0)
 
     # Assert
     assert shrunk_exact == pytest.approx((20.0 * (m0_exact / m0_sum)) / 21.0)
@@ -720,19 +726,13 @@ def test_pairwise_truth_metrics_single_dedupe_ignores_provenance_source_dataset(
 )
 @hyp_settings(max_examples=25, deadline=None)
 def test_dirichlet_shrinkage_simplex_normalization_property(p0: float, p1: float, p2: float, c0: int, c1: int, c2: int) -> None:
-    """Verify _apply_dirichlet_m_shrinkage normalizes unfixed priors and posterior onto residual simplex mass (#21)."""
-    # Arrange
-    lv0 = MagicMock(_fix_m_probability=False, comparison_vector_value=2, is_null_level=False, _comparison_level_dict={})
-    lv1 = MagicMock(_fix_m_probability=False, comparison_vector_value=1, is_null_level=False, _comparison_level_dict={})
-    lv2 = MagicMock(_fix_m_probability=False, comparison_vector_value=0, is_null_level=False, _comparison_level_dict={})
-    comp = MagicMock(output_column_name="fn")
+    """Verify _shrink_comparison_m_dict normalizes unfixed priors and posterior onto residual simplex mass (#21)."""
+    from fused_engine.splink_layer.em import _shrink_comparison_m_dict
+
+    comp_d = {"output_column_name": "fn", "comparison_levels": [{"fix_m_probability": False, "is_null_level": False}, {"fix_m_probability": False, "is_null_level": False}, {"fix_m_probability": False, "is_null_level": False}]}
     n_tot = float(c0 + c1 + c2)
-
-    # Act
-    training._apply_dirichlet_m_shrinkage([comp], [[lv0, lv1, lv2]], [[p0, p1, p2]], has_mu=True, level_counts={("fn", 2): float(c0), ("fn", 1): float(c1), ("fn", 0): float(c2)}, comp_counts={"fn": n_tot}, pos_cnt=int(n_tot), alpha_0=20.0)
-    out = [float(lv._m_probability) for lv in (lv0, lv1, lv2)]
-
-    # Assert
+    patched = _shrink_comparison_m_dict(comp_d, [2, 1, 0], [p0, p1, p2], has_mu=True, level_counts={("fn", 2): float(c0), ("fn", 1): float(c1), ("fn", 0): float(c2)}, comp_counts={"fn": n_tot}, pos_cnt=int(n_tot), alpha_0=20.0)
+    out = [float(lv["m_probability"]) for lv in patched["comparison_levels"]]
     assert sum(out) == pytest.approx(1.0, abs=5e-6)
 
 
@@ -913,7 +913,7 @@ def test_fixed_level_validation_raw_m_and_clamp_error_names(ephemeral_duckdb_con
     with pytest.raises(ValueError, match=r"comparison 'my_col'.*\[1e-06, 0\.999999\]"):
         training._parse_fixed_values([lv_bad], 2, "my_col")
 
-    comp_none = SimpleNamespace(output_column_name=None, comparison_levels=[lv_bad, SimpleNamespace(_m_probability=0.2)])
+    comp_none = {"output_column_name": None, "comparison_levels": [{"m_probability": 1.5, "fix_m_probability": True}, {"m_probability": 0.2}]}
     with pytest.raises(ValueError, match=r"comparison ''"):
         training._clamp_comparison_levels(comp_none)
 
@@ -1198,13 +1198,54 @@ def test_compute_pr_auc_nonfinite_fields_and_deterministic_synth_uid(ephemeral_d
 
 
 def test_em_override_clone_preserves_multi_session_history_and_charts(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
-    """Verify multi-rule EM with max_iterations/tolerance overrides preserves _trained_m_probabilities and _em_training_sessions."""
+    """Verify EM with max_iterations/tolerance overrides returns updated Linker with trained m_probability and working charts."""
     con = ephemeral_duckdb_con
-    con.execute("CREATE TABLE em_hist (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO em_hist VALUES (1,'Ada','Lovelace'), (2,'Ada','Lovelace'), (3,'Bob','Jones'), (4,'Carol','Smith');")
+    con.execute("CREATE TABLE em_hist (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO em_hist VALUES (1,'Ada','Lovelace'), (2,'Ada','Lovelace'), (3,'Ada','Byron'), (4,'Bob','Jones'), (5,'Bob','Jones'), (6,'Carol','Smith');")
     lnk = predict.create_splink_linker(con, "em_hist", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn"), cl.ExactMatch("sn")]}, validate_settings=False)
-    training.estimate_u_using_random_sampling(lnk, max_pairs=100, seed=42)
-    training.estimate_parameters_using_expectation_maximisation(lnk, "l.fn = r.fn", max_iterations=4, tolerance=1e-3)
-    training.estimate_parameters_using_expectation_maximisation(lnk, "l.sn = r.sn", max_iterations=4, tolerance=1e-3)
-    assert len(lnk._em_training_sessions) == 2
-    charts = training.generate_model_charts(lnk)
-    assert "parameter_estimate_comparisons_chart" in charts
+    lnk = training.estimate_u_using_random_sampling(lnk, max_pairs=100, seed=42)
+    before_sn_m = _compat.linker_settings_dict(lnk)["comparisons"][1]["comparison_levels"][1].get("m_probability")
+    sess1, lnk = training.estimate_parameters_using_expectation_maximisation(lnk, "l.fn = r.fn", max_iterations=4, tolerance=1e-3)
+    sess2, lnk = training.estimate_parameters_using_expectation_maximisation(lnk, "l.sn = r.sn", max_iterations=4, tolerance=1e-3)
+    after_sn_m = _compat.linker_settings_dict(lnk)["comparisons"][1]["comparison_levels"][1].get("m_probability")
+    assert sess1 is not None
+    assert sess2 is not None
+    assert after_sn_m is not None
+    assert after_sn_m != before_sn_m
+    assert "parameter_estimate_comparisons_chart" in training.generate_model_charts(lnk)
+
+    base_lnk = _compat.clone_linker_with_settings(
+        predict.create_splink_linker(con, "em_hist", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn"), cl.ExactMatch("sn")]}, validate_settings=False), probability_two_random_records_match=1e-15
+    )
+    clamped = training.clamp_linker_probabilities(base_lnk)
+    assert clamped is not base_lnk
+    assert _compat.linker_settings_dict(clamped)["probability_two_random_records_match"] == pytest.approx(1e-9)
+    assert _compat.linker_settings_dict(base_lnk)["probability_two_random_records_match"] == pytest.approx(1e-15)
+
+
+def test_tf_lookup_survives_linker_reconstruction_via_public_api(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify TF lookup tables survive clone_linker_with_settings, clamp_linker_prior, and sync_trained_linker_params via public API."""
+    import splink.comparison_library as cl
+    from splink import block_on
+
+    from fused_engine.splink_layer import _compat
+    from fused_engine.splink_layer import predict as splink_predict
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE tf_clone_t (unique_id INT, fn VARCHAR); INSERT INTO tf_clone_t VALUES (1, 'Ada'), (2, 'Ada'), (3, 'Bob');")
+    cfg = {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn").configure(term_frequency_adjustments=True)], "blocking_rules_to_generate_predictions": [block_on("fn")]}
+    lnk = _compat.clone_linker_with_settings(splink_predict.create_splink_linker(con, "tf_clone_t", cfg, validate_settings=False), probability_two_random_records_match=1e-15)
+    tf_sdf = _compat.register_linker_tf_lookup(lnk, con, con.sql("SELECT 'Ada' AS fn, 0.25::DOUBLE AS tf_fn"), "fn")
+    try:
+        cloned = _compat.clone_linker_with_settings(lnk, retain_matching_columns=False, retain_intermediate_calculation_columns=False)
+        clamped = _compat.clamp_linker_prior(lnk)
+        synced = _compat.sync_trained_linker_params(clamped, lnk)
+        for rebuilt in (cloned, clamped, synced):
+            assert rebuilt is not lnk
+            assert "__splink__df_tf_fn" in rebuilt._intermediate_table_cache
+            assert rebuilt._intermediate_table_cache["__splink__df_tf_fn"].physical_name == tf_sdf.physical_name
+        pred = clamped.inference.predict()
+        rows = pred.as_duckdbpyrelation().fetchall()
+        assert len(rows) == 1
+        _compat.drop_sdfs(pred, force=True, evict_linker=clamped)
+    finally:
+        _compat.drop_sdfs(tf_sdf, force=True, evict_linker=lnk)

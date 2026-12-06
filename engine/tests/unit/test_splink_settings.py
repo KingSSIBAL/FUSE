@@ -767,7 +767,7 @@ def test_w3_r2_incremental_scoring_omits_matching_and_intermediate_cols(ephemera
         _compat.drop_sdfs(inc_new, force=True, evict_linker=lnk_ret)
 
 
-def test_w3_s5_01_check_splink_compat_ast_bans_mutations_and_settings_obj(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_w3_s5_01_check_splink_compat_ast_bans_mutations_and_settings_obj(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify tools/check_splink_compat.py bans splink.* writes/setattr everywhere and bans _settings_obj outside _compat.py."""
     import importlib
     import sys
@@ -858,20 +858,34 @@ def test_w3_s5_01_check_splink_compat_ast_bans_mutations_and_settings_obj(epheme
     stub = SimpleNamespace(_settings_obj=SimpleNamespace(_probability_two_random_records_match=0.0, as_dict=lambda: {"comparisons": []}))
     assert _compat.linker_has_comparisons(stub) is False
     assert _compat.linker_prior_mw_mp(stub)[1] == pytest.approx(1e-9)
-    _compat.clamp_linker_prior(stub)
-    assert stub._settings_obj._probability_two_random_records_match == pytest.approx(1e-9)
+    assert _compat.clamp_linker_prior(stub) is stub
+    assert stub._settings_obj._probability_two_random_records_match == 0.0
 
+
+def test_compat_pure_json_clamp_clone_and_sync(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify clamp_linker_prior, clone_linker_with_settings, and sync_trained_linker_params use pure JSON + public TF API."""
     con = ephemeral_duckdb_con
     con.execute("CREATE TABLE cln_t (unique_id INT, fn VARCHAR); INSERT INTO cln_t VALUES (1, 'Ada'), (2, 'Ada');")
-    lnk = predict.create_splink_linker(con, "cln_t", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn").configure(term_frequency_adjustments=True)]}, validate_settings=False)
+    lnk = _compat.clone_linker_with_settings(
+        predict.create_splink_linker(con, "cln_t", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn").configure(term_frequency_adjustments=True)]}, validate_settings=False), probability_two_random_records_match=1e-15
+    )
     tf_sdf = _compat.register_linker_tf_lookup(lnk, con, con.sql("SELECT 'Ada' AS fn, 0.5::DOUBLE AS tf_fn"), "fn")
     try:
-        same = _compat.clone_linker_with_settings(lnk, link_type="dedupe_only")
+        clamped_lnk = _compat.clamp_linker_prior(lnk)
+        assert clamped_lnk is not lnk
+        assert _compat.linker_settings_dict(clamped_lnk)["probability_two_random_records_match"] == pytest.approx(1e-9)
+        assert _compat.clamp_linker_prior(clamped_lnk) is clamped_lnk
+        assert _compat.clone_linker_with_settings(lnk, link_type="dedupe_only") is lnk
         cloned = _compat.clone_linker_with_settings(lnk, retain_matching_columns=False, retain_intermediate_calculation_columns=False)
-        assert same is lnk
         assert cloned is not lnk
         assert "__splink__df_tf_fn" in cloned._intermediate_table_cache
-        _compat.sync_trained_linker_params(cloned, lnk)
-        _compat.sync_trained_linker_params(lnk, lnk)
+        synced = _compat.sync_trained_linker_params(clamped_lnk, lnk)
+        assert synced is not lnk
+        assert _compat.linker_settings_dict(synced)["probability_two_random_records_match"] == pytest.approx(1e-9)
+        assert "__splink__df_tf_fn" in synced._intermediate_table_cache
+        assert _compat.sync_trained_linker_params(lnk, lnk) is lnk
+        assert _compat.sync_trained_linker_params(object(), lnk) is lnk
+        _compat._copy_tf_cache_entries(lnk, lnk)
+        assert _compat._clamped_comparisons_json(["skip", {"output_column_name": "x"}]) == [{"output_column_name": "x"}]
     finally:
         _compat.drop_sdfs(tf_sdf, force=True, evict_linker=lnk)

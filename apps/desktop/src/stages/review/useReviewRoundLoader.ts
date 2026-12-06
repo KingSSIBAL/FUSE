@@ -1,11 +1,11 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import { useShallow } from 'zustand/react/shallow';
-import { waitForJob, type ApiClient, type EngineEndpoint } from '@/api/client';
+import { unwrap, waitForJob, type ApiClient, type EngineEndpoint } from '@/api/client';
+import { activateModelApiV1TrainingModelsVersionApplyPost, autoLabelRoundApiV1ReviewRoundsRoundIdAutoLabelPost, cancelJobApiV1JobsJobIdCancelPost, createLabelSetApiV1ReviewLabelSetsPost, createReviewRoundApiV1ReviewRoundsPost, getDashboardKpisApiV1DashboardKpisGet, getProjectConfigApiV1ProjectsConfigGet, listLabelSetsApiV1ReviewLabelSetsGet, listModelsApiV1TrainingModelsGet, listReviewRoundsApiV1ReviewRoundsGet, previewScoredPairsApiV1PredictPairsGet, submitClusteringApiV1PredictClusterPost, submitLabelApiV1ReviewLabelsPost, submitPredictApiV1PredictPost, updateRoundCursorApiV1ReviewRoundsRoundIdCursorPut } from '@/api/generated/endpoints';
 import type {
-  DashboardKpisResponse,
-  LabelSetSummary,
-  PairsPreviewResponse,
+  ReviewCursorUpdateRequestStatus,
+  ReviewLabelSubmitRequestQueueSource,
   ReviewRoundDetailResponse,
 } from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
@@ -166,15 +166,15 @@ export function useReviewSession(p: {
     startingRoundRef.current = true; setIsStartingRound(true);
     try {
       setRoundsError(null);
-      const sets = await client.get<LabelSetSummary[]>('/api/v1/review/label-sets');
+      const sets = unwrap(await listLabelSetsApiV1ReviewLabelSetsGet({ client }));
       if (isStale()) return;
       let setId = Array.isArray(sets) ? (sets.find((s) => s.kind === 'human') ?? sets.find((s) => !s.kind || (s.kind !== 'holdout' && s.kind !== 'imported')))?.id : undefined;
       if (!setId) {
-        const created = await client.post<{ id: string }>('/api/v1/review/label-sets', { name: 'Default Review Set', kind: 'human' });
+        const created = unwrap(await createLabelSetApiV1ReviewLabelSetsPost({ name: 'Default Review Set', kind: 'human' }, { client }));
         if (isStale()) return;
         setId = created.id;
       }
-      const createdRound = await client.post<ReviewRoundDetailResponse>('/api/v1/review/rounds', { label_set_id: setId });
+      const createdRound = unwrap(await createReviewRoundApiV1ReviewRoundsPost({ label_set_id: setId }, { client }));
       if (isStale()) return;
       preferredRoundIdRef.current = createdRound?.id ?? null; preferHoldoutRef.current = false;
       const prevRoundId = useReviewStore.getState().activeRoundId;
@@ -197,7 +197,7 @@ export function useReviewSession(p: {
       if (!client || isStale()) return;
       try {
         setRoundsError(null);
-        const fn = () => client.get<ReviewRoundItem[]>('/api/v1/review/rounds');
+        const fn = () => listReviewRoundsApiV1ReviewRoundsGet(undefined, { client }).then((r) => unwrap(r) as unknown as ReviewRoundItem[]);
         const rounds = qc ? await qc.fetchQuery({ queryKey: [...queryKeys.review.rounds(), currentProjectId] as const, queryFn: fn, staleTime: 0 }) : await fn();
         if (isStale() || !Array.isArray(rounds)) return;
         setRoundsList(rounds);
@@ -237,9 +237,9 @@ export function useReviewSession(p: {
           recall_ci_95: prev && prev.id === active.id ? prev.recall_ci_95 : null,
           threshold_weight_drift: 0,
         }));
-        const kParams = activeHoldout ? { ...(targetModelVer ? { model_version: targetModelVer } : {}), evaluation_mode: 'holdout', holdout_round_id: active.id } : (targetModelVer ? { model_version: targetModelVer } : undefined);
+        const kParams = activeHoldout ? { ...(targetModelVer ? { model_version: targetModelVer } : {}), evaluation_mode: 'holdout' as const, holdout_round_id: active.id } : (targetModelVer ? { model_version: targetModelVer } : undefined);
         const kKey = activeHoldout ? ([...queryKeys.dashboard.kpis(targetModelVer), currentProjectId, 'holdout', active.id] as const) : ([...queryKeys.dashboard.kpis(targetModelVer), currentProjectId] as const);
-        const kFn = () => client.get<DashboardKpisResponse>('/api/v1/dashboard/kpis', kParams);
+        const kFn = () => getDashboardKpisApiV1DashboardKpisGet(kParams, { client }).then(unwrap);
         const kPromise = Promise.resolve(qc ? qc.fetchQuery({ queryKey: kKey, queryFn: kFn, staleTime: 0 }) : kFn()).catch(() => null);
         void kPromise.then((k) => {
           if (isStale() || !k) return;
@@ -256,7 +256,7 @@ export function useReviewSession(p: {
           }
         });
         if (modelOutVer && !activeHoldout) {
-          const mFn = () => client.get<ModelsPayload>('/api/v1/training/models');
+          const mFn = () => listModelsApiV1TrainingModelsGet(undefined, { client }).then((r) => unwrap(r) as unknown as ModelsPayload);
           void Promise.resolve(qc ? qc.fetchQuery({ queryKey: [...queryKeys.training.models(), currentProjectId] as const, queryFn: mFn, staleTime: 0 }) : mFn())
             .then(async (mRes) => {
               if (isStale() || !mRes) return;
@@ -307,14 +307,14 @@ export function useReviewSession(p: {
         }
         if (!Array.isArray(active.record_ids) || !active.record_ids.length) return;
         const rawIds = active.record_ids.map(String), pairs: CandidatePair[] = [], nonColon: string[] = [];
-        const cfgFn = () => client.get<{ sources?: Array<{ name?: unknown }> }>('/api/v1/projects/config');
+        const cfgFn = () => getProjectConfigApiV1ProjectsConfigGet({ client }).then(unwrap);
         const cfg = rawIds.some((id) => !id.includes(':::') && id.split(':').length > 4) ? await Promise.resolve(qc ? qc.fetchQuery({ queryKey: [...queryKeys.projects.config(currentProjectId ?? undefined)] as const, queryFn: cfgFn }) : cfgFn()).catch(() => null) : null;
         if (isStale()) return;
         const knownSources = Array.isArray(cfg?.sources) ? cfg.sources.map((s) => (typeof s?.name === 'string' ? s.name.trim() : '')).filter(Boolean) : [];
         for (const id of rawIds) { if (id.includes(':')) pairs.push(...derivePairsFromRecordIds([id], knownSources).filter((x) => x.uid_l && x.uid_r)); else nonColon.push(id); }
         if (nonColon.length) {
           try {
-            const pr = await client.get<PairsPreviewResponse>('/api/v1/predict/pairs', { limit: 200 });
+            const pr = unwrap(await previewScoredPairsApiV1PredictPairsGet({ limit: 200 }, { client }));
             if (isStale()) return;
             const set = new Set(nonColon);
             pairs.push(...(pr.rows ?? []).map((r) => {
@@ -343,7 +343,7 @@ export function useReviewSession(p: {
     if (!client || useUIStore.getState().pendingAction !== 'queue') return;
     const guard = seqRef.current, reqProject = useUIStore.getState().currentProjectId;
     useUIStore.getState().setPendingAction(null);
-    void client.get<Array<{ status: string; label_set_kind?: string | null; metrics_delta?: unknown }>>('/api/v1/review/rounds').then((r) => {
+    void listReviewRoundsApiV1ReviewRoundsGet(undefined, { client }).then(unwrap).then((r) => {
       if (!mountedRef.current || guard !== seqRef.current || useUIStore.getState().currentProjectId !== reqProject) return;
       if (!r.some((x) => !isHoldoutRound(x) && (x.status === 'in_progress' || x.status === 'ready_to_retrain'))) void handleStartRound();
     }).catch(() => {});
@@ -377,9 +377,9 @@ export function useReviewSession(p: {
     return base;
   }, [endpoint?.baseUrl, iframeUrl]);
 
-  const syncCursor = useCallback((payload?: { current_index: number; status?: string }) => {
+  const syncCursor = useCallback((payload?: { current_index: number; status?: ReviewCursorUpdateRequestStatus }) => {
     const st = useReviewStore.getState();
-    if (client && st.activeRoundId) void client.put(`/api/v1/review/rounds/${encodeURIComponent(st.activeRoundId)}/cursor`, payload ?? { current_index: st.activePairIndex }).catch(() => {});
+    if (client && st.activeRoundId) void updateRoundCursorApiV1ReviewRoundsRoundIdCursorPut(st.activeRoundId, payload ?? { current_index: st.activePairIndex }, { client }).catch(() => {});
   }, [client]);
 
   const tryCompleteRound = useCallback((roundId: string | null) => {
@@ -413,11 +413,11 @@ export function useReviewSession(p: {
     const pk = state.getPairKey(e.uid_l, e.uid_r, e.src_l || 'default', e.src_r || 'default');
     if (!labelSetId && bridgeNow && client && engineStatus === 'online') {
       try {
-        const sets = await client.get<LabelSetSummary[]>('/api/v1/review/label-sets');
+        const sets = unwrap(await listLabelSetsApiV1ReviewLabelSetsGet({ client }));
         if (useUIStore.getState().currentProjectId !== reqProject) return;
         labelSetId = Array.isArray(sets) ? (sets.find((s) => s.kind === 'human') ?? sets.find((s) => !s.kind || (s.kind !== 'holdout' && s.kind !== 'imported')))?.id ?? null : null;
         if (!labelSetId) {
-          const created = await client.post<{ id: string }>('/api/v1/review/label-sets', { name: 'Default Review Set', kind: 'human' });
+          const created = unwrap(await createLabelSetApiV1ReviewLabelSetsPost({ name: 'Default Review Set', kind: 'human' }, { client }));
           if (useUIStore.getState().currentProjectId !== reqProject) return;
           labelSetId = created.id;
         }
@@ -427,13 +427,13 @@ export function useReviewSession(p: {
     if (useUIStore.getState().currentProjectId !== reqProject) return;
     if (!client || engineStatus !== 'online' || !labelSetId) { useReviewStore.getState().markSubmissionFailed(pk, 'Offline or missing label_set_id', ts); return; }
     try {
-      const res = await client.post<{ label_id: string }>('/api/v1/review/labels', {
+      const res = unwrap(await submitLabelApiV1ReviewLabelsPost({
         label_set_id: labelSetId, round_id: state.activeRoundId, uid_l: e.uid_l, src_l: e.src_l || 'default', uid_r: e.uid_r, src_r: e.src_r || 'default',
-        clerical_match_score: e.clerical_match_score, reviewer: e.reviewer, queue_source: holdoutNow ? 'holdout' : bridgeNow ? 'bridge' : e.queue_source,
-        scores_visible: blindNow ? false : (e.scores_visible ?? !state.hideScores), model_version: activeModelVer, note: e.note,
-      });
+        clerical_match_score: e.clerical_match_score, reviewer: e.reviewer, queue_source: (holdoutNow ? 'holdout' : bridgeNow ? 'bridge' : e.queue_source) as ReviewLabelSubmitRequestQueueSource,
+        scores_visible: blindNow ? false : (e.scores_visible ?? !state.hideScores), ...(activeModelVer !== undefined ? { model_version: activeModelVer } : {}), ...(e.note !== undefined ? { note: e.note } : {}),
+      }, { client }));
       if (useUIStore.getState().currentProjectId === reqProject) {
-        useReviewStore.getState().markSubmissionPersisted(pk, res.label_id, ts);
+        useReviewStore.getState().markSubmissionPersisted(pk, String(res.label_id), ts);
         const cur = useReviewStore.getState();
         syncRoundProgress(state.activeRoundId, cur.activePairIndex, cur.labelledCount);
         void qc?.invalidateQueries({ queryKey: queryKeys.dashboard.all });
@@ -500,10 +500,10 @@ export function useReviewSession(p: {
     const isStale = () => !mountedRef.current || guard !== seqRef.current || act !== applyModelSeqRef.current || useUIStore.getState().currentProjectId !== reqProject;
     const ver = String(activeRoundData?.model_out_version ?? activeRoundData?.model_in_version ?? useUIStore.getState().projectMetadata?.activeModelVersion ?? '1').replace(/^v/i, '') || '1';
     let predJobId: string | null = null, clustJobId: string | null = null;
-    const cancelJobs = () => { for (const id of [clustJobId, predJobId]) if (id && client) void client.post(`/api/v1/jobs/${id}/cancel`).catch(() => {}); };
+    const cancelJobs = () => { for (const id of [clustJobId, predJobId]) if (id && client) void cancelJobApiV1JobsJobIdCancelPost(id, { client }).catch(() => {}); };
     applyingRef.current = true; setIsApplying(true);
     try {
-      const res = client ? await client.post<{ threshold_weight?: number | null }>(`/api/v1/training/models/v${ver}/apply`) : null;
+      const res = client ? unwrap(await activateModelApiV1TrainingModelsVersionApplyPost(`v${ver}`, { client })) : null;
       if (isStale()) return;
       const rawTw = res?.threshold_weight ?? useUIStore.getState().projectMetadata?.decisionThreshold;
       const cleanTw = typeof rawTw === 'number' && Number.isFinite(rawTw) ? roundThreshold(rawTw) : undefined;
@@ -511,7 +511,7 @@ export function useReviewSession(p: {
       markDownstreamStale('review', `Model v${ver} applied from clerical review`);
       if (client) {
         const th = cleanTw ?? 2.4, method = useUIStore.getState().projectMetadata?.linkMode === 'link_only' ? 'single_best_links' : 'connected_components';
-        const pred = await client.post<{ job_id: string }>('/api/v1/predict', { model_version: `v${ver}`, mode: 'full', threshold_match_weight: th });
+        const pred = unwrap(await submitPredictApiV1PredictPost({ model_version: `v${ver}`, mode: 'full', threshold_match_weight: th }, { client }));
         predJobId = pred.job_id;
         if (isStale()) { cancelJobs(); return; }
         useJobStore.getState().selectJob(pred.job_id);
@@ -519,7 +519,7 @@ export function useReviewSession(p: {
         await waitForJob(client, pred.job_id, isStale);
         predJobId = null;
         if (isStale()) return;
-        const clust = await client.post<{ job_id: string }>('/api/v1/predict/cluster', { model_version: `v${ver}`, threshold_match_weight: th, auto_threshold: false, method, ties_method: 'lowest_id', hairball_node_cutoff: 500 });
+        const clust = unwrap(await submitClusteringApiV1PredictClusterPost({ model_version: `v${ver}`, threshold_match_weight: th, auto_threshold: false, method, ties_method: 'lowest_id', hairball_node_cutoff: 500 }, { client }));
         clustJobId = clust.job_id;
         if (isStale()) { cancelJobs(); return; }
         useJobStore.getState().selectJob(clust.job_id);
@@ -557,7 +557,7 @@ export function useReviewSession(p: {
     const guard = seqRef.current, act = ++autoLabelSeqRef.current, reqProject = useUIStore.getState().currentProjectId;
     const isStale = () => !mountedRef.current || guard !== seqRef.current || act !== autoLabelSeqRef.current || useUIStore.getState().currentProjectId !== reqProject || useReviewStore.getState().activeRoundId !== roundId;
     autoLabelingRef.current = true; setIsAutoLabeling(true);
-    void client.post<{ labeled_count?: number | null }>(`/api/v1/review/rounds/${encodeURIComponent(roundId)}/auto-label`).then((res) => {
+    void autoLabelRoundApiV1ReviewRoundsRoundIdAutoLabelPost(roundId, { client }).then(unwrap).then((res) => {
       if (isStale()) return;
       const total = useReviewStore.getState().candidatePairs.length;
       const count = typeof res?.labeled_count === 'number' && res.labeled_count >= 0 ? res.labeled_count : total;

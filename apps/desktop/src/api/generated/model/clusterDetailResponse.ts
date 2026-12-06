@@ -18,6 +18,8 @@ export interface ClusterDetailResponse {
   total_edges?: number;
   records_truncated?: boolean;
   edges_truncated?: boolean;
+  is_ktruss_hairball?: boolean;
+  maxst_bottleneck_confidence?: number | null;
   min_weight?: number | null;
   max_weight?: number | null;
   mean_weight?: number | null;

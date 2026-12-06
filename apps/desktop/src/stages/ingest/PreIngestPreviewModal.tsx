@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Badge, Button, Group, Loader, Modal, NativeSelect, Stack, Table, Text, TextInput } from '@mantine/core';
 import { AlertTriangle, FileText, RefreshCw } from 'lucide-react';
 import { useEngine } from '@/context/EngineContext';
+import { unwrap } from '@/api/client';
+import { previewSourcePostApiV1SourcesPreviewPost } from '@/api/generated/endpoints';
 import type { SourcePreviewResponse } from '@/api/generated/model';
 import { parseProblemError, showToast } from '@/lib/toast';
 
@@ -96,7 +98,7 @@ export function PreIngestPreviewModal({
       return;
     }
     try {
-      const res = await client.post<SourcePreviewResponse>('/api/v1/sources/preview', { file_path: item.path, limit: 50 });
+      const res = unwrap(await previewSourcePostApiV1SourcesPreviewPost({ file_path: item.path, limit: 50 }, { client }));
       if (!mountedRef.current || gen !== fetchGenRef.current) return;
       const cols = Array.isArray(res?.columns) ? res.columns : [];
       setDrafts((prev) => {

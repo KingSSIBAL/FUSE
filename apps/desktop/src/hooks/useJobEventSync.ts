@@ -4,7 +4,8 @@ import { useEngine } from '../context/EngineContext';
 import { connectSSE, fetchJobsSnapshot, type HydratedJobSnapshot, type JobEventEnvelope } from '../api/sse';
 import { useJobStore } from '../state/useJobStore';
 import { showToast } from '../lib/toast';
-import { ApiClient, type EngineEndpoint } from '../api/client';
+import { ApiClient, unwrap, type EngineEndpoint } from '../api/client';
+import { listModelsApiV1TrainingModelsGet } from '../api/generated/endpoints';
 import { markDownstreamStale } from '../lib/columnUtils';
 import { useJobProgressStore } from '../state/useJobProgressStore';
 import { useUIStore } from '../state/useUIStore';
@@ -33,13 +34,13 @@ function isReviewRetrainKind(kind: string | null | undefined): boolean {
 }
 
 export async function syncActiveModelMetadata(
-  client: Pick<ApiClient, 'get'>,
+  client: ApiClient,
   isCancelled: () => boolean = () => false,
 ): Promise<void> {
   const reqProject = useUIStore.getState().selectedProject;
   const seq = ++modelSyncSeq;
   try {
-    const modelsRes = await client.get<{ rows?: ModelRow[] } | ModelRow[]>('/api/v1/training/models');
+    const modelsRes = unwrap(await listModelsApiV1TrainingModelsGet(undefined, { client })) as { rows?: ModelRow[] } | ModelRow[];
     if (isCancelled() || seq !== modelSyncSeq || useUIStore.getState().selectedProject !== reqProject) return;
     const list = Array.isArray(modelsRes) ? modelsRes : (modelsRes?.rows ?? []);
     const activeModel = list.find((item) => item.applied) ?? list[0];

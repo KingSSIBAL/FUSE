@@ -527,6 +527,7 @@ def match_incremental_subgraph(
     persist: bool = True,
     job_id: str | None = None,
     force_rescore: bool = False,
+    method: str | None = None,
 ) -> dict[str, Any]:
     model_version = canonical_model_version_id(model_version)
     cfg = store.read_config() if hasattr(store, "read_config") else None
@@ -599,7 +600,9 @@ def match_incremental_subgraph(
             rescored_cmp_uids=rescored_cmp_uids,
             exclude_nodes=br_exclude,
             reserved_cids=reserved_non_sg,
+            in_job_new_cids=in_job_new_cids,
             store=store,
+            method=method,
         )
         assigned.extend(sg_ass)
         touched_cids.update(sg_t)
@@ -619,10 +622,24 @@ def match_incremental_subgraph(
             in_job_new_cids=in_job_new_cids,
         )
     update_active = _should_mount_active_clusters(store, clusters_table, model_version)
+    telemetry_out: dict[str, Any] = {}
     if persist:
         persist_incremental_results(
-            con, store, assigned, bridges, clusters_table=clusters_table, model_version=model_version, total_records=len(new_records), job_id=job_id, existing_edges_table=existing_edges_table, force_clusters_persist=True
+            con,
+            store,
+            assigned,
+            bridges,
+            clusters_table=clusters_table,
+            model_version=model_version,
+            total_records=len(new_records),
+            job_id=job_id,
+            existing_edges_table=existing_edges_table,
+            force_clusters_persist=True,
+            telemetry_out=telemetry_out,
         )
     else:
         _stage_unpersisted_incremental(con, assigned, bridges, clusters_table, src_canon_map, is_ms=is_ms, update_active=update_active)
-    return {"assigned": assigned, "touched_clusters": sorted(touched_cids), "bridges_queued": bridges}
+    result: dict[str, Any] = {"assigned": assigned, "touched_clusters": sorted(touched_cids), "bridges_queued": bridges}
+    if telemetry_out:
+        result.update(telemetry_out)
+    return result

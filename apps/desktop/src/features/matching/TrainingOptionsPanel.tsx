@@ -3,7 +3,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronUp, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { Alert, Badge, Button, Card, Collapse, Group, NumberInput, SegmentedControl, Select, SimpleGrid, Stack, Switch, Text, TextInput, Textarea } from '@mantine/core';
 import { useQuery } from '@tanstack/react-query';
-import { ApiError, idleOpenapiQuery, withQueryKey } from '@/api/client';
+import { ApiError, unwrap } from '@/api/client';
+import { getChartSpecApiV1ChartsKindGet, listComparisonsApiV1ComparisonsGet } from '@/api/generated/endpoints';
 import { queryKeys } from '@/api/queryKeys';
 import { VegaChart } from '@/charts/VegaChart';
 import { hasVegaSpecData } from '@/charts/fuseVegaTheme';
@@ -306,7 +307,6 @@ export function DiagnosticsChartsCard(): React.JSX.Element {
   const projectColumns = useProjectColumns(client);
   const [diagKind, setDiagKind] = useState<DiagChartKind>('match_weights');
   const [tfColumn, setTfColumn] = useState<string | null>(null);
-  const q = client?.query ?? idleOpenapiQuery;
 
   useEffect(() => { setTfColumn(null); }, [selectedProject]);
 
@@ -314,7 +314,7 @@ export function DiagnosticsChartsCard(): React.JSX.Element {
     queryKey: ['comparisons', 'list', selectedProject],
     enabled: Boolean(client),
     retry: false,
-    queryFn: () => (client ? client.get<unknown[]>('/api/v1/comparisons') : Promise.resolve([])),
+    queryFn: async () => (client ? unwrap(await listComparisonsApiV1ComparisonsGet({ client })) : []),
   });
   const tfColumnOptions = useMemo(() => {
     const explicit = extractTfComparisonColumns(comparisonsList);
@@ -335,15 +335,8 @@ export function DiagnosticsChartsCard(): React.JSX.Element {
   const hasChartQuery = Object.keys(chartQueryParams).length > 0;
 
   const { data: diagChart, isError: diagIsError, error: diagError } = useQuery({
-    ...withQueryKey(
-      [...queryKeys.charts.spec(diagKind, hasChartQuery ? chartQueryParams : undefined), selectedProject, activeModelVersion],
-      q.queryOptions('get', '/api/v1/charts/{kind}', {
-        params: {
-          path: { kind: diagKind },
-          ...(hasChartQuery ? { query: chartQueryParams } : {}),
-        },
-      }),
-    ),
+    queryKey: [...queryKeys.charts.spec(diagKind, hasChartQuery ? chartQueryParams : undefined), selectedProject, activeModelVersion],
+    queryFn: async ({ signal }) => unwrap(await getChartSpecApiV1ChartsKindGet(diagKind, hasChartQuery ? chartQueryParams : undefined, { client: client ?? undefined, signal })),
     enabled: Boolean(client),
     retry: false,
   });

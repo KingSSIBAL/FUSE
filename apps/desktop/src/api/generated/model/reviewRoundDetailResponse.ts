@@ -5,6 +5,7 @@
  * FUSE record linkage, deduplication, and entity resolution engine REST API
  * OpenAPI spec version: 0.4.0
  */
+import type { OasisActiveInferenceMetrics } from './oasisActiveInferenceMetrics.ts';
 import type { ReviewRoundDetailResponseMetricsDelta } from './reviewRoundDetailResponseMetricsDelta.ts';
 
 export interface ReviewRoundDetailResponse {
@@ -24,4 +25,5 @@ export interface ReviewRoundDetailResponse {
   finished_at?: string | null;
   metrics_delta?: ReviewRoundDetailResponseMetricsDelta;
   is_holdout?: boolean;
+  oasis_metrics?: OasisActiveInferenceMetrics | null;
 }

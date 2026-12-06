@@ -20,5 +20,8 @@ export interface ClusterMetricsDetailResponse {
   max_cluster_size?: number;
   size_histogram?: ClusterMetricsDetailResponseSizeHistogram;
   suspicious_clusters?: ClusterMetricsDetailResponseSuspiciousClustersItem[];
+  /** @minimum 0 */
+  ktruss_hairball_count?: number;
+  min_maxst_confidence?: number | null;
   density_summary?: ClusterDensitySummary;
 }
