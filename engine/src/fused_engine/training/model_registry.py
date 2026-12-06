@@ -24,7 +24,7 @@ from fused_engine import sqlutil as su
 from fused_engine.predict import compute_blocking_hash
 from fused_engine.splink_layer._compat import drop_sdfs, linker_settings_dict, splink_version
 from fused_engine.storage.database import retriable_uow
-from fused_engine.storage.models import Meta, ModelVersion, canonical_model_version_id, version_variants
+from fused_engine.storage.models import Meta, ModelVersion, resolve_model_version, version_variants
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
@@ -182,9 +182,7 @@ def _ver_num(ver: str) -> int:
 
 
 def _get_model_version(session: Session, ver: str | None) -> ModelVersion | None:
-    if not ver:
-        return None
-    return session.get(ModelVersion, ver) or session.get(ModelVersion, canonical_model_version_id(ver))
+    return resolve_model_version(session, ver)
 
 
 def _insert_model_version(session: Session, stamped: dict[str, Any], meta: dict[str, Any]) -> ModelVersion:
@@ -285,13 +283,13 @@ def save_model_version(session: Session | None, project_store: ProjectStore, set
 
 def rollback_model_version(session: Session, project_store: ProjectStore, target_version: str | None = None) -> ModelVersion:
     if target_version is not None:
-        if (target := session.get(ModelVersion, target_version)) is None:
+        if (target := resolve_model_version(session, target_version)) is None:
             raise ModelVersionNotFoundError(f"Model version '{target_version}' not found.")
     else:
         active = session.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True)))
         if active is None or active.parent_version is None:
             raise ModelVersionRollbackError("Cannot rollback root model version with no parent.")
-        if (target := session.get(ModelVersion, active.parent_version)) is None:
+        if (target := resolve_model_version(session, active.parent_version)) is None:
             raise ModelVersionNotFoundError(f"Parent model version '{active.parent_version}' not found.")
     return _activate_target(session, project_store, target)
 

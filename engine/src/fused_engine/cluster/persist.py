@@ -12,13 +12,11 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
-
 from fused_engine import sqlutil as su
 from fused_engine.storage.database import retriable_uow
-from fused_engine.storage.models import ModelVersion, canonical_model_version_id
+from fused_engine.storage.models import canonical_model_version_id, resolve_model_version, version_variants
 
-from .incremental import _canon_src_sql, _check_con_cancelled, _configured_source_canon_map, _lower_pfx, _model_version_variants, _normalize_uid_col_sql, _qualify_uid_sql, _should_mount_active_clusters, _strip_src_pfx, _table_exists
+from .incremental import _check_con_cancelled, _configured_source_canon_map, _lower_pfx, _normalize_uid_col_sql, _qualify_uid_sql, _should_mount_active_clusters, _strip_src_pfx, _table_exists
 from .metrics import HAIRBALL_NODE_LIMIT, GraphMetricsSummary, _is_explicit_single_dedupe, summarize_cluster_sizes
 
 if TYPE_CHECKING:
@@ -60,7 +58,7 @@ def _stage_parquet_path(con: duckdb.DuckDBPyConnection, store: Any, rel_name: st
 def _cleanup_stale_cluster_variants(store: ProjectStore, cur: Any, model_version: str, cache_dir: Path | None, target_pq: Path | None) -> None:
     target_norm = os.path.normcase(target_pq.resolve()) if target_pq is not None else None
     hydrated = getattr(store, "_hydrated_views", None)
-    for variant in _model_version_variants(model_version):
+    for variant in version_variants(model_version):
         if variant.lower() != model_version.lower():
             sib_rel = f"clusters_{variant}"
             su.drop_rel(cur, sib_rel)
@@ -213,11 +211,7 @@ def persist_clusters(
             @retriable_uow()
             def _save_model_metrics() -> None:
                 with store.uow() as session:
-                    variants = _model_version_variants(model_version)
-                    mv = next((target for v in variants if (target := session.get(ModelVersion, v)) is not None), None)
-                    if mv is None:
-                        mv = session.scalar(select(ModelVersion).where(ModelVersion.version.in_(variants)))
-                    if mv is not None:
+                    if (mv := resolve_model_version(session, model_version)) is not None:
                         mv.metrics_json = {**(mv.metrics_json or {}), "cluster_metrics": kpis, "hairball_node_cutoff": eff_cutoff}
                         if threshold_weight is not None:
                             mv.threshold_weight = float(threshold_weight)
@@ -244,7 +238,7 @@ def _resolve_clusters_view_version(con: duckdb.DuckDBPyConnection, tbl: str) -> 
 
 def _resolve_target_bridge_clusters_table(con: duckdb.DuckDBPyConnection, model_version: str | None) -> str | None:
     if model_version:
-        for ver in _model_version_variants(model_version):
+        for ver in version_variants(model_version):
             cand = f"clusters_{ver}"
             if su.SAFE_IDENTIFIER_REGEX.match(cand) and su.table_exists(con, cand):
                 return cand
@@ -338,7 +332,7 @@ def _build_bridge_uid_predicate(con: duckdb.DuckDBPyConnection, q_tbl: str, q_ui
     canon_s, clean_low, bare_uid = _normalize_bridge_src_and_uid(br_uid, br_src, src_map)
     norm_ms_uid = _normalize_uid_col_sql(q_uid, src_map, lower_pfx=True, is_ms=True)
     if q_src is not None and clean_low:
-        row_src_low = f"LOWER({_canon_src_sql(q_src, src_map)})"
+        row_src_low = su.canon_src_sql(q_src, src_map, default_empty=None)
         uid_cands = list(dict.fromkeys([br_uid, bare_uid, f"{canon_s}:{bare_uid}", f"{clean_low}:{bare_uid}"]))
         target_qual = su.sql_str(f"{clean_low}:{bare_uid}")
         pred = (
@@ -400,7 +394,7 @@ def _resolve_bridge_target_parquet(con: duckdb.DuckDBPyConnection, store: Projec
     cache_dir = getattr(store, "cache_dir", store.project_dir / "cache")
     raw_ver = _resolve_clusters_view_version(con, tbl) or str((cfg or {}).get("active_model_version") or "v1")
     ver = canonical_model_version_id(model_version) if model_version else canonical_model_version_id(raw_ver)
-    v_rels = [f"clusters_{v}" for v in _model_version_variants(ver)]
+    v_rels = [f"clusters_{v}" for v in version_variants(ver)]
     existing_rels = [r for r in dict.fromkeys([tbl, *v_rels]) if r != "clusters" and su.table_exists(con, r)]
     if tbl.startswith("clusters_"):
         return cache_dir / f"{tbl}.parquet", existing_rels

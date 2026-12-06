@@ -8,7 +8,7 @@ import re
 import secrets
 import threading
 import uuid
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -165,22 +165,19 @@ def find_scored_source(store: ProjectStore, model_version: str | None = None, *,
 
 
 def lookup_model_version(session: Any, model_version: str) -> ModelVersion | None:
-    from fused_engine.cluster.runner import _model_version_variants
-    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.models import resolve_model_version
 
-    return next((mv for ver in _model_version_variants(model_version) if (mv := session.get(ModelVersion, ver)) is not None), None)
+    return resolve_model_version(session, model_version)
 
 
 def get_model_version(session: Any, model_version: str | None) -> ModelVersion | None:
-    from sqlalchemy import select
-
-    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.models import resolve_model_version
 
     if model_version:
-        if (mv := lookup_model_version(session, model_version)) is None:
+        if (mv := resolve_model_version(session, model_version)) is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Model version '{model_version}' not found")
         return mv
-    return cast("ModelVersion | None", session.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True))) or session.scalar(select(ModelVersion).order_by(ModelVersion.created_at.desc())))
+    return resolve_model_version(session, None, fallback_active=True)
 
 
 @contextlib.contextmanager

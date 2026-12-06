@@ -4,9 +4,9 @@ from datetime import UTC, datetime
 from typing import Any, ClassVar
 
 import uuid_utils
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, select
 from sqlalchemy.dialects.sqlite import JSON
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from sqlalchemy.types import TypeDecorator
 
 from fused_engine import __version__
@@ -125,6 +125,33 @@ class ModelVersion(Base):
     description: Mapped[str | None]
     project_id: Mapped[str | None]
     created_at: Mapped[datetime] = mapped_column(default=_utc_now)
+
+
+def _parse_version_num(version: str) -> int | None:
+    d = version[1:] if version[:1].lower() == "v" else version
+    return int(d) if d.isascii() and d.isdigit() else None
+
+
+def _lookup_explicit_model_version(session: Session, raw: str) -> ModelVersion | None:
+    if (hit := next((mv for c in version_variants(raw) if (mv := session.get(ModelVersion, c)) is not None), None)) is not None:
+        return hit
+    if (num := _parse_version_num(raw)) is None:
+        return None
+    return next((mv for mv in session.scalars(select(ModelVersion)) if _parse_version_num(str(mv.version)) == num), None)
+
+
+def resolve_model_version(session: Session, version: str | int | None = None, *, fallback_active: bool = False, cfg_active_version: str | None = None) -> ModelVersion | None:
+    """Resolve a ModelVersion by exact/variant ID; never falls back to active/latest when an explicit version is given (F-001)."""
+    vs = str(version).strip() if version is not None else ""
+    if vs:
+        return _lookup_explicit_model_version(session, vs)
+    if not fallback_active:
+        return None
+    if (applied := session.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True)))) is not None:
+        return applied
+    if (cfg_v := (cfg_active_version or "").strip()) and (mv_cfg := _lookup_explicit_model_version(session, cfg_v)) is not None:
+        return mv_cfg
+    return session.scalar(select(ModelVersion).order_by(ModelVersion.created_at.desc(), ModelVersion.version.desc()))
 
 
 class ReviewRound(Base):

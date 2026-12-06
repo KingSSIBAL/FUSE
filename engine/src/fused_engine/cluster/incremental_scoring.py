@@ -21,7 +21,7 @@ from fused_engine.schemas import MacroDefinition
 from fused_engine.splink_layer import _compat as _c
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.splink_layer.slt_scoring import drop_temp_views, union_proj_exprs, widened_union_cols
-from fused_engine.storage.models import ModelVersion
+from fused_engine.storage.models import ModelVersion, resolve_model_version
 
 from .incremental_common import (
     _META_RECORD_COLS,
@@ -34,7 +34,6 @@ from .incremental_common import (
     _effective_source_canon_map,
     _extract_uid,
     _lower_pfx,
-    _model_version_variants,
     _normalize_uid_col_sql,
     _qualify_uid,
     _qualify_uid_sql,
@@ -80,9 +79,7 @@ def _load_incremental_model_settings(store: ProjectStore | None, cfg: Mapping[st
     req_mv = str(model_version or "").strip()
     if store is not None and hasattr(store, "get_sqlite_session"):
         with contextlib.suppress(Exception), store.get_sqlite_session() as sess:
-            mv = next((m for v in _model_version_variants(req_mv) if (m := sess.get(ModelVersion, v)) is not None), None) if req_mv else None
-            if mv is None and not req_mv:
-                mv = sess.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True))) or sess.scalar(select(ModelVersion).order_by(ModelVersion.created_at.desc()))
+            mv = resolve_model_version(sess, req_mv or None, fallback_active=not req_mv)
             if mv is not None and mv.settings_json.get("comparisons"):
                 return {k: v for k, v in mv.settings_json.items() if not str(k).startswith("__fuse_")}
             if mv is None and req_mv and sess.scalar(select(ModelVersion.version).limit(1)) is not None:

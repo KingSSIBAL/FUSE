@@ -30,7 +30,6 @@ from fused_engine.api.routers.review_common import (
     split_pair_id,
 )
 from fused_engine.cache import invalidate_cache_sync
-from fused_engine.cluster.runner import _model_version_variants
 from fused_engine.jobs.manager import job_manager
 from fused_engine.predict import scored_files_cover_cutpoint
 from fused_engine.review import estimate_active_inference_metrics_duckdb, materialize_round_candidates, sample_review_batch_cte
@@ -38,7 +37,7 @@ from fused_engine.schemas import HoldoutSampleRequest, JobSubmitResponse, LabelS
 from fused_engine.schemas.review_outputs import HoldoutSampleDetailResponse, OasisActiveInferenceMetrics, ReviewRoundDetailResponse
 from fused_engine.sqlutil import canonical_source_name, escape_identifier, is_valid_parquet, resolve_input_tables, resolve_pair_id_col, resolve_project_seed, sql_str, table_exists
 from fused_engine.storage.database import with_db_retry
-from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound, _uuid7_str
+from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound, _uuid7_str, resolve_model_version, version_variants
 from fused_engine.storage.store import ProjectStore
 from fused_engine.training import discover_holdout_pair_files, persist_holdout_sample_round, run_holdout_benchmark_job, run_retrain_round_job
 
@@ -163,7 +162,7 @@ def _discover_pair_parquets(store: ProjectStore, model_ver: str) -> tuple[list[s
     pool_paths = find_pool_parquets(store, model_ver, fallback_any=False)
     scored_paths = find_scored_parquets(store, model_ver, fallback_any=False)
     if scored_paths:
-        variants = set(_model_version_variants(model_ver))
+        variants = set(version_variants(model_ver))
         stems = {f"scored_{v}" for v in variants} | {v for v in variants if v and not (v.isascii() and v.isdigit())}
         bases = {p.parent for p in scored_paths} | {p.parent.parent for p in scored_paths if p.parent.name in variants}
         scored_paths = [*scored_paths, *(c for b in bases for st in stems if (c := b / f"{st}.parquet").is_file() and is_valid_parquet(c))]
@@ -261,7 +260,7 @@ def _find_incremental_edge_parquets(store: ProjectStore, model_ver: str, ne_scor
     from_scored = [f for f in ne_scored if Path(f).name == "incremental_edges.parquet"]
     if from_scored or store.in_memory or not store.pairs_dir.is_dir():
         return from_scored
-    variants = set(_model_version_variants(model_ver))
+    variants = set(version_variants(model_ver))
     extra = [str(p) for p in sorted(store.pairs_dir.rglob("incremental_edges.parquet")) if p.is_file() and (p.parent == store.pairs_dir or p.parent.name in variants) and is_valid_parquet(p)]
     return _nonempty_parquets(extra)
 
@@ -404,7 +403,7 @@ def _resolve_round_chain_model(session: Session, label_set_id: str, active_mv: M
         .order_by(ReviewRound.finished_at.desc().nulls_last(), ReviewRound.started_at.desc(), ReviewRound.id.desc())
     )
     for out_ver in session.scalars(stmt):
-        if out_ver and (cand := next((m for v in _model_version_variants(str(out_ver)) if (m := session.get(ModelVersion, v)) is not None), None)) is not None:
+        if out_ver and (cand := resolve_model_version(session, str(out_ver))) is not None:
             return cand if _model_order_key(cand) > _model_order_key(active_mv) else active_mv
     return active_mv
 
@@ -634,7 +633,7 @@ def _holdout_round_matches(rr: ReviewRound, cuts: list[float], per_band: int, ef
 def _find_or_create_holdout_set_and_round(
     store: ProjectStore, eff_req: HoldoutSampleRequest, cuts: list[float], per_band: int, cur_bhash: str, eff_seed: int, cur_row_counts: Mapping[str, int] | None = None
 ) -> tuple[str, ReviewRoundDetailResponse | None]:
-    mv_variants = set(_model_version_variants(eff_req.model_version)) if eff_req.model_version else set()
+    mv_variants = set(version_variants(eff_req.model_version)) if eff_req.model_version else set()
     with store.get_sqlite_session() as session:
         ho_sets = list(session.scalars(select(LabelSet).where(LabelSet.kind == "holdout").order_by(LabelSet.created_at.desc())))
         ho_ids = [s.id for s in ho_sets]

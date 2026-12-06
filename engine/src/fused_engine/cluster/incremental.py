@@ -12,12 +12,11 @@ import pyarrow as pa
 from sqlalchemy import select
 
 from fused_engine import sqlutil as su
-from fused_engine.storage.models import BridgeResolution, Job, ModelVersion, canonical_model_version_id
+from fused_engine.storage.models import BridgeResolution, Job, ModelVersion, canonical_model_version_id, resolve_model_version
 
 from .incremental_common import _META_RECORD_COLS as _META_RECORD_COLS
 from .incremental_common import _bare_from_qualified as _bare_from_qualified
 from .incremental_common import _bridge_src_and_bare_uid as _bridge_src_and_bare_uid
-from .incremental_common import _canon_src_sql as _canon_src_sql
 from .incremental_common import _check_con_cancelled as _check_con_cancelled
 from .incremental_common import _ci_get as _ci_get
 from .incremental_common import _clusters_uid_sql as _clusters_uid_sql
@@ -30,7 +29,6 @@ from .incremental_common import _effective_source_canon_map as _effective_source
 from .incremental_common import _extract_uid as _extract_uid
 from .incremental_common import _is_cross_source_pair as _is_cross_source_pair
 from .incremental_common import _lower_pfx as _lower_pfx
-from .incremental_common import _model_version_variants as _model_version_variants
 from .incremental_common import _normalize_uid_col_sql as _normalize_uid_col_sql
 from .incremental_common import _qualify_uid as _qualify_uid
 from .incremental_common import _qualify_uid_sql as _qualify_uid_sql
@@ -543,7 +541,7 @@ def _validate_explicit_incremental_model_version(store: ProjectStore | None, mod
     missing = False
     with contextlib.suppress(Exception), store.get_sqlite_session() as sess:
         if sess.scalar(select(ModelVersion.version).limit(1)) is not None:
-            missing = not any(sess.get(ModelVersion, v) is not None for v in _model_version_variants(req_mv))
+            missing = resolve_model_version(sess, req_mv) is None
     if missing:
         raise ValueError(f"Model version '{req_mv}' not found.")
 

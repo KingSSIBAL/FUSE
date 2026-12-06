@@ -1485,6 +1485,69 @@ def test_f001_explicit_nonexistent_model_version_returns_none(tmp_path: Path) ->
         assert blank.version == "v0001"
 
 
+def test_f016_resolve_model_version_variants_and_strict_non_fallback(tmp_path: Path) -> None:
+    """Verify F-016: canonical resolve_model_version resolves all numeric/padded variants and strictly enforces F-001 non-fallback."""
+    from fused_engine.api.deps import get_model_version, lookup_model_version
+    from fused_engine.cluster import incremental_common as ic
+    from fused_engine.cluster import runner as cluster_runner
+    from fused_engine.training import model_registry
+
+    assert not hasattr(ic, "_model_version_variants")
+    assert not hasattr(cluster_runner, "_model_version_variants")
+    with ProjectStore.open_project(tmp_path / "f016_mv") as st:
+        with st.uow() as s:
+            s.add(mdl.ModelVersion(version="v01", kind="em", applied=False, created_at=datetime(2026, 1, 1, tzinfo=UTC)))
+            s.add(mdl.ModelVersion(version="v0002", kind="em", applied=True, created_at=datetime(2026, 1, 2, tzinfo=UTC)))
+            s.add(mdl.ModelVersion(version="custom_tag", kind="em", applied=False, created_at=datetime(2026, 1, 3, tzinfo=UTC)))
+
+        with st.get_sqlite_session() as s:
+            # Variant resolution across padded/unpadded/bare forms
+            for q in ("v01", "v1", "v0001", "1", 1, "0001", "V1"):
+                hit = mdl.resolve_model_version(s, q)
+                assert hit is not None
+                assert hit.version == "v01"
+            for q in ("v0002", "v2", "2", 2):
+                hit = mdl.resolve_model_version(s, q)
+                assert hit is not None
+                assert hit.version == "v0002"
+            custom = mdl.resolve_model_version(s, "custom_tag")
+            assert custom is not None
+            assert custom.version == "custom_tag"
+
+            # F-001 strict non-fallback: explicit nonexistent version returns None even with fallback_active=True
+            for missing in ("v999", "999", "nonexistent", "v¹"):
+                assert mdl.resolve_model_version(s, missing) is None
+                assert mdl.resolve_model_version(s, missing, fallback_active=True, cfg_active_version="v2") is None
+                assert lookup_model_version(s, missing) is None
+
+            # Blank / None respects fallback_active
+            assert mdl.resolve_model_version(s, None) is None
+            assert mdl.resolve_model_version(s, "   ") is None
+            act = mdl.resolve_model_version(s, None, fallback_active=True)
+            assert act is not None
+            assert act.version == "v0002"
+            act_deps = get_model_version(s, None)
+            assert act_deps is not None
+            assert act_deps.version == "v0002"
+            tr_hit = model_registry._get_model_version(s, "v0001")
+            assert tr_hit is not None
+            assert tr_hit.version == "v01"
+
+        # Without applied flag, cfg_active_version wins over latest created_at
+        with st.uow() as s:
+            mv2 = mdl.resolve_model_version(s, "v2")
+            assert mv2 is not None
+            mv2.applied = False
+            s.add(mv2)
+        with st.get_sqlite_session() as s:
+            cfg_hit = mdl.resolve_model_version(s, None, fallback_active=True, cfg_active_version="v1")
+            assert cfg_hit is not None
+            assert cfg_hit.version == "v01"
+            latest_hit = mdl.resolve_model_version(s, None, fallback_active=True, cfg_active_version="v999")
+            assert latest_hit is not None
+            assert latest_hit.version == "custom_tag"
+
+
 def test_f018_metadata_and_invalidation_errors_propagate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify F-018: store metadata, invalidation, and view hydration propagate real DB errors instead of silently suppressing them."""
     with ProjectStore.open_project(tmp_path / "f018_err") as st:

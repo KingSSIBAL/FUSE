@@ -19,11 +19,10 @@ from sqlalchemy import select, text
 from fused_engine import sqlutil as su
 from fused_engine.splink_layer import cluster as sc
 from fused_engine.splink_layer.training import compute_splink_pairwise_truth_space as compute_splink_pairwise_truth_space
-from fused_engine.storage.models import LabelSet, ModelVersion, ReviewRound, canonical_model_version_id
+from fused_engine.storage.models import LabelSet, ReviewRound, canonical_model_version_id, resolve_model_version, version_variants
 
 from .correlation import cluster_correlation_leiden
-from .incremental import _canon_src_sql, _configured_source_canon_map, _qualify_uid_sql, _strip_src_pfx
-from .incremental import _model_version_variants as _model_version_variants
+from .incremental import _configured_source_canon_map, _qualify_uid_sql, _strip_src_pfx
 from .incremental import match_incremental_subgraph as match_incremental_subgraph
 from .incremental import persist_incremental_results as persist_incremental_results
 from .incremental import rollback_incremental_staging as rollback_incremental_staging
@@ -467,7 +466,7 @@ def cluster_predictions(
     q_el = su.escape_identifier(su.resolve_pair_id_col(edge_cols, "l", preferred_uid=pref_uid, default="unique_id_l") or "unique_id_l")
     q_er = su.escape_identifier(su.resolve_pair_id_col(edge_cols, "r", preferred_uid=pref_uid, default="unique_id_r") or "unique_id_r")
     ul, ur = (_qualify_uid_sql(q_el, "source_dataset_l", eff_canon), _qualify_uid_sql(q_er, "source_dataset_r", eff_canon)) if (has_ms and edge_has_src) else (q_el, q_er)
-    sbl_cross = f" AND LOWER({_canon_src_sql('source_dataset_l', eff_canon)}) != LOWER({_canon_src_sql('source_dataset_r', eff_canon)})" if (use_sbl and has_ms and edge_has_src) else ""
+    sbl_cross = f" AND {su.canon_src_sql('source_dataset_l', eff_canon)} != {su.canon_src_sql('source_dataset_r', eff_canon)}" if (use_sbl and has_ms and edge_has_src) else ""
     mp_sel = "COALESCE(match_probability, 1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0))))" if "match_probability" in {c.lower() for c in edge_cols} else "1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0)))"
     where_sql = "" if use_corr else f" WHERE COALESCE(match_weight, 0.0) >= {float(threshold_match_weight)}{sbl_cross}"
     con.execute(
@@ -489,7 +488,7 @@ def _resolve_store_model_version(store: Any, cfg: Mapping[str, Any] | None = Non
                 return str(mv.version)
         elif hasattr(store, "get_sqlite_session"):
             with store.get_sqlite_session() as session:
-                if (mv := session.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True))) or session.scalar(select(ModelVersion).order_by(ModelVersion.created_at.desc()))) is not None and mv.version:
+                if (mv := resolve_model_version(session, None, fallback_active=True)) is not None and mv.version:
                     return str(mv.version)
     if cfg and (av := str(cfg.get("active_model_version") or "").strip()):
         return canonical_model_version_id(av)
@@ -559,7 +558,7 @@ def _discover_job_scored_input(ctx: JobContext, cfg: dict[str, Any], params: dic
     req_ver = params.get("model_version")
     resolved_ver = str(req_ver) if req_ver else (_resolve_store_model_version(ctx.store, cfg) or (model_version if model_version and model_version != "v0001" else None))
     model_version = resolved_ver or model_version or "v0001"
-    v_tags = {canonical_model_version_id(v) for v in _model_version_variants(resolved_ver)} if resolved_ver else set()
+    v_tags = {canonical_model_version_id(v) for v in version_variants(resolved_ver)} if resolved_ver else set()
     scored_input: list[Path] | None = None
     if custom_dir := (params.get("scored_pairs_dir") or params.get("scored_dir") or cfg.get("scored_pairs_dir") or cfg.get("scored_dir")):
         scored_input, model_version = _discover_custom_scored_dir(custom_dir, v_tags, req_ver, model_version)

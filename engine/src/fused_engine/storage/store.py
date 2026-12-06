@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import duckdb
 import portalocker
 import yaml
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, text
 from sqlalchemy.exc import OperationalError
 
 from fused_engine import __version__
@@ -58,7 +58,7 @@ from fused_engine.storage.duckdb_runtime import scored_version_tags as scored_ve
 from fused_engine.storage.duckdb_runtime import sync_scored_views_for_blocking_hash as sync_scored_views_for_blocking_hash
 from fused_engine.storage.duckdb_runtime import write_parquet_atomic as write_parquet_atomic
 from fused_engine.storage.manifest import validate_existing_manifest, validate_or_create_manifest
-from fused_engine.storage.models import AuditLog, BlockingCache, Meta, ModelVersion, _utc_now, canonical_model_version_id
+from fused_engine.storage.models import AuditLog, BlockingCache, Meta, ModelVersion, _utc_now, resolve_model_version
 from fused_engine.storage.udfs import _format_phone_e164 as _format_phone_e164
 from fused_engine.storage.udfs import double_metaphone as double_metaphone
 from fused_engine.storage.udfs import register_phonetic_udfs as register_phonetic_udfs
@@ -321,33 +321,6 @@ def _commit_uow(session: Session) -> None:
             time.sleep(min(0.05 * (2 ** (attempt - 1)), 1.0))
 
 
-def _version_lookup_candidates(raw: str) -> tuple[list[str], int | None]:
-    v = raw.strip()
-    if not v:
-        return [], None
-    cands = [v, canonical_model_version_id(v)]
-    d = v[1:] if v[:1].lower() == "v" else v
-    if d.isascii() and d.isdigit():
-        n = int(d)
-        cands.extend((f"v{n}", f"v{n:04d}", str(n), f"{n:04d}"))
-        return list(dict.fromkeys(cands)), n
-    return list(dict.fromkeys(cands)), None
-
-
-def _find_model_by_version(session: Session, raw: str) -> ModelVersion | None:
-    cands, num = _version_lookup_candidates(raw)
-    if (hit := next((mv for c in cands if (mv := session.get(ModelVersion, c)) is not None), None)) is not None:
-        return hit
-    if num is None:
-        return None
-    for mv in session.scalars(select(ModelVersion)):
-        rv = str(mv.version)
-        rd = rv[1:] if rv[:1].lower() == "v" else rv
-        if rd.isascii() and rd.isdigit() and int(rd) == num:
-            return mv
-    return None
-
-
 class ProjectStore:
     # shortcut: class-only annotation keeps hasattr(store, "_in_memory_base_dir") False for predict.py, assign None in __init__ once predict.py uses getattr.
     _in_memory_base_dir: Path
@@ -569,14 +542,11 @@ class ProjectStore:
             with self.get_sqlite_session() as s:
                 vs = str(version).strip() if version is not None else ""
                 if vs:
-                    return _find_model_by_version(s, vs)
-                if (applied := s.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True)))) is not None:
-                    return applied
+                    return resolve_model_version(s, vs)
+                cfg_av: str | None = None
                 if (meta := s.get(Meta, 1)) is not None and isinstance(meta.draft_config_json, dict):
-                    cfg_av = str(meta.draft_config_json.get("active_model_version") or "").strip()
-                    if cfg_av and (mv_cfg := _find_model_by_version(s, cfg_av)) is not None:
-                        return mv_cfg
-                return s.scalar(select(ModelVersion).order_by(ModelVersion.created_at.desc()))
+                    cfg_av = str(meta.draft_config_json.get("active_model_version") or "").strip() or None
+                return resolve_model_version(s, None, fallback_active=True, cfg_active_version=cfg_av)
         except OperationalError as exc:
             if _is_missing_sqlite_table(exc):
                 return None

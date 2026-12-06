@@ -233,8 +233,8 @@ def _infer_pool_multi_source(con: duckdb.DuckDBPyConnection, input_paths: list[P
     if not src_l or not src_r:
         return False
     flist = ", ".join(su.sql_str(p) for p in input_paths)
-    c_sl = _sp.canon_src_sql(su.escape_identifier(src_l))
-    c_sr = _sp.canon_src_sql(su.escape_identifier(src_r))
+    c_sl = su.canon_src_sql(su.escape_identifier(src_l))
+    c_sr = su.canon_src_sql(su.escape_identifier(src_r))
     with contextlib.suppress(Exception):
         q = f"SELECT 1 FROM read_parquet([{flist}], union_by_name=true) WHERE {c_sl} != {c_sr} LIMIT 1"  # noqa: S608
         return con.execute(q).fetchone() is not None

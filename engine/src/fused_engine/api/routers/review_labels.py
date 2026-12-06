@@ -20,7 +20,6 @@ from fused_engine.api.deps import count_decided_labels, find_scored_source, get_
 from fused_engine.api.routers.dashboard import has_blind_locked_holdout_round
 from fused_engine.api.routers.review_common import invalidate_label_stages, is_holdout_round, known_sources_from_cfg, split_pair_id, strip_src_norm_ci, uid_sort_key
 from fused_engine.cache import invalidate_cache_sync
-from fused_engine.cluster.runner import _model_version_variants
 from fused_engine.ingest import CorruptedFileError, EmptyFileError, _validate_source_file, open_source_sql, validate_local_file_path
 from fused_engine.review import apply_beta_calibration, canonical_holdout_pair_key, certify_ltt_3zone_thresholds, detect_noisy_labels_confident_learning, fit_noise_aware_beta_calibration
 from fused_engine.schemas import (
@@ -39,7 +38,7 @@ from fused_engine.schemas import (
 from fused_engine.schemas.review_outputs import ReviewLabelSubmitRequest
 from fused_engine.sqlutil import canonical_source_name, escape_identifier, resolve_link_type, resolve_pair_id_col, sql_str
 from fused_engine.storage.database import with_db_retry
-from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound, _uuid7_str
+from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound, _uuid7_str, resolve_model_version
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
@@ -68,7 +67,7 @@ def submit_label(req: ReviewLabelSubmitRequest, store: ProjectStore = Depends(ge
                 raise prob(status.HTTP_404_NOT_FOUND, "ROUND_NOT_FOUND", f"Review round '{req.round_id}' not found", "Start or select an existing review round before submitting labels.")
             canon_mv: str | None = None
             if req.model_version and (mv_raw := req.model_version.strip()):
-                canon_mv = next((ver for ver in _model_version_variants(mv_raw) if session.get(ModelVersion, ver) is not None), None)
+                canon_mv = mv.version if (mv := resolve_model_version(session, mv_raw)) is not None else None
             blind_locked = (ls is not None and ls.kind == "holdout") or is_holdout_round(rr, ls.kind if ls is not None else None) or has_blind_locked_holdout_round(session)
             eff_scores_visible = False if blind_locked else bool(req.scores_visible)
             uid_l, src_l, uid_r, src_r = req.uid_l, canon_l, req.uid_r, canon_r
