@@ -54,6 +54,15 @@ _DATASET_FILES: dict[str, list[tuple[str, str]]] = {
     "febrl4": [("febrl4a", "febrl4a.parquet"), ("febrl4b", "febrl4b.parquet")],
     "transactions_origin_destination": [("transactions_origin", "transactions_origin.parquet"), ("transactions_destination", "transactions_destination.parquet")],
 }
+_CANONICAL_DATASET_IDS: dict[str, str] = {
+    "fake_1000": "fake_1000",
+    "historical_50k": "historical_50k",
+    "febrl3": "febrl3",
+    "febrl3_link_and_dedupe": "febrl3_link_and_dedupe",
+    "febrl4": "febrl4",
+    "febrl4a_4b": "febrl4",
+    "transactions_origin_destination": "transactions_origin_destination",
+}
 
 
 @router.get("/projects/datasets", response_model=list[BenchmarkDatasetInfo])
@@ -222,9 +231,9 @@ def _finalize_preset_stages(store: ProjectStore, canonical_id: str, loaded_sourc
 def load_project_dataset(dataset_id: str, create_or_switch: bool = False, body: LoadDatasetRequest | None = None, store: ProjectStore | None = Depends(get_optional_store)) -> LoadDatasetResponse:
     from fused_engine.ingest import IngestPipeline
 
-    canonical_id = "febrl4" if dataset_id == "febrl4a_4b" else dataset_id
-    known_ids = {d.name for d in _BUNDLED_DATASETS}
-    if canonical_id not in known_ids and canonical_id not in _DATASET_FILES:
+    canonical_id = _CANONICAL_DATASET_IDS.get(dataset_id)
+    if canonical_id is None:
+        known_ids = {d.name for d in _BUNDLED_DATASETS} | set(_DATASET_FILES)
         raise prob(status.HTTP_404_NOT_FOUND, "DATASET_NOT_FOUND", f"Bundled dataset '{dataset_id}' not found", f"Choose from available bundled datasets: {', '.join(sorted(known_ids))}.")
     with _PROJECT_LIFECYCLE_LOCK:
         if store is None or create_or_switch or (body.create_or_switch if body else False) or bool(body and body.path is not None):
@@ -292,6 +301,26 @@ def get_table_schema(table_name: str, store: ProjectStore = Depends(get_current_
     return _fetch_table_schema(table_name, store)
 
 
+def _resolve_table_query_clauses(col_names: list[str], sort_col: str | None, sort_dir: str, filter_col: str | None, filter_val: str | None, offset: int) -> tuple[str, bool, str | None]:
+    col_lookup = {c: c for c in col_names}
+    safe_sort_col = col_lookup.get(sort_col) if sort_col else None
+    if sort_col and safe_sort_col is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid sort column '{sort_col}'. Available columns: {col_names}")
+    safe_filter_col = col_lookup.get(filter_col) if filter_col else None
+    if filter_col and safe_filter_col is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid filter column '{filter_col}'. Available columns: {col_names}")
+    order_sql = ""
+    if safe_sort_col:
+        if offset > SORTED_OFFSET_CAP:
+            raise prob(status.HTTP_400_BAD_REQUEST, "SORTED_OFFSET_CAP_EXCEEDED", f"Sorted pagination offset ({offset}) cannot exceed {SORTED_OFFSET_CAP} rows (P-08).", "Filter the dataset or use an unsorted preview for offsets > 10,000.")
+        dir_norm = sort_dir.strip().lower()
+        if dir_norm not in ("asc", "desc"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid sort direction '{sort_dir}'. Expected 'asc' or 'desc'.")
+        sort_kw = "ASC" if dir_norm == "asc" else "DESC"
+        order_sql = f" ORDER BY {escape_identifier(safe_sort_col)} {sort_kw}"
+    return order_sql, bool(safe_filter_col and filter_val is not None and filter_val != ""), safe_filter_col
+
+
 def _query_table_page(table_name: str, limit: int, offset: int, sort_col: str | None, sort_dir: str, store: ProjectStore, filter_col: str | None = None, filter_val: str | None = None) -> TablePreviewResponse:
     require_ident(table_name, "table name")
     for col_arg, label in ((sort_col, "sort_col"), (filter_col, "filter_col")):
@@ -300,24 +329,17 @@ def _query_table_page(table_name: str, limit: int, offset: int, sort_col: str | 
     schema = _fetch_table_schema(table_name, store)
     resolved = schema.table_name
     col_names = [c.name for c in schema.columns]
-    if sort_col and sort_col not in col_names:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid sort column '{sort_col}'. Available columns: {col_names}")
-    if filter_col and filter_col not in col_names:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid filter column '{filter_col}'. Available columns: {col_names}")
-    if sort_col and offset > SORTED_OFFSET_CAP:
-        raise prob(status.HTTP_400_BAD_REQUEST, "SORTED_OFFSET_CAP_EXCEEDED", f"Sorted pagination offset ({offset}) cannot exceed {SORTED_OFFSET_CAP} rows (P-08).", "Filter the dataset or use an unsorted preview for offsets > 10,000.")
+    order_sql, has_filter, safe_filter_col = _resolve_table_query_clauses(col_names, sort_col, sort_dir, filter_col, filter_val, offset)
     esc_table, col_proj = escape_identifier(resolved), ", ".join(escape_identifier(c) for c in col_names)
-    order_sql = f" ORDER BY {escape_identifier(sort_col)} {sort_dir.upper()}" if sort_col else ""
-    has_filter = bool(filter_col and filter_val is not None and filter_val != "")
     if schema.backend == "duckdb":
         with contextlib.closing(store.get_duckdb_cursor()) as cur:
-            where_sql = f" WHERE contains(lower(CAST({escape_identifier(filter_col)} AS VARCHAR)), lower(?))" if has_filter and filter_col else ""
+            where_sql = f" WHERE contains(lower(CAST({escape_identifier(safe_filter_col)} AS VARCHAR)), lower(?))" if has_filter and safe_filter_col else ""
             params = [filter_val] if has_filter else None
             total_rows = int((cur.execute(f"SELECT COUNT(*) FROM {esc_table}{where_sql}", params).fetchone() or (0,))[0]) if has_filter else count_table_rows(cur, resolved, store)  # noqa: S608
             _, rows = fetch_arrow_page(cur, f"SELECT {col_proj} FROM {esc_table}{where_sql}{order_sql} LIMIT {int(limit)} OFFSET {int(offset)}", params)  # noqa: S608
             return TablePreviewResponse(table_name=resolved, columns=col_names, rows=rows, total_rows=total_rows, offset=offset, limit=limit)
     with store.get_sqlite_session() as session:
-        where_sql = f" WHERE instr(lower(CAST({escape_identifier(filter_col)} AS TEXT)), lower(:fval)) > 0" if has_filter and filter_col else ""
+        where_sql = f" WHERE instr(lower(CAST({escape_identifier(safe_filter_col)} AS TEXT)), lower(:fval)) > 0" if has_filter and safe_filter_col else ""
         bind = {"fval": filter_val} if has_filter else {}
         total_rows = int((session.execute(text(f"SELECT COUNT(*) FROM {esc_table}{where_sql}"), bind).fetchone() or (0,))[0])  # noqa: S608
         res = session.execute(text(f"SELECT {col_proj} FROM {esc_table}{where_sql}{order_sql} LIMIT {int(limit)} OFFSET {int(offset)}"), bind)  # noqa: S608

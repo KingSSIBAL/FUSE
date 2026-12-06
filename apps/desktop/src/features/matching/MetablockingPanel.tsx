@@ -117,7 +117,7 @@ export function MetablockingPanel({
       <Stack gap="xs">
         <Group justify="space-between" wrap="wrap" gap="xs">
           <Group gap="xs">
-            <GitBranch size={14} aria-hidden="true" style={{ color: '#0072B2' }} />
+            <GitBranch size={14} aria-hidden="true" style={{ color: 'var(--mantine-color-blue-text)' }} />
             <Text size="xs" fw={600}>Meta-Blocking Graph Pruning (ARCS RCNP)</Text>
             {preview ? (
               <Badge

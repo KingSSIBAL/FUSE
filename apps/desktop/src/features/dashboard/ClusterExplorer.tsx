@@ -14,11 +14,13 @@ import { useEngine } from '@/context/EngineContext';
 import { formatInt, formatProb, formatWeight } from '@/lib/format';
 import { useUIStore } from '@/state/useUIStore';
 
-const OKABE_GREEN = '#009E73';
-const OKABE_ORANGE = '#E69F00';
-const OKABE_VERMILION = '#D55E00';
-
-const maxstColor = (v: number): string => (v >= 0.85 ? OKABE_GREEN : v >= 0.5 ? OKABE_ORANGE : OKABE_VERMILION);
+const maxstColor = (v: number): string => (
+  v >= 0.85
+    ? 'var(--mantine-color-teal-text)'
+    : v >= 0.5
+      ? 'var(--mantine-color-yellow-text)'
+      : 'var(--mantine-color-orange-text)'
+);
 
 export interface ClusterMetrics {
   total_clusters?: number | undefined; singletons?: number | undefined; multi_record_clusters?: number | undefined; total_records?: number | undefined;
@@ -184,7 +186,7 @@ export function ClusterExplorer({
         return (
           <Group gap={4}>
             {isHairball ? <Badge color="orange" size="xs" data-testid="hairball-warning-badge">Oversized Hairball</Badge> : (!isKtruss ? 'Normal' : null)}
-            {isKtruss && <Badge variant="light" size="xs" style={{ color: OKABE_VERMILION, borderColor: OKABE_VERMILION }} data-testid="ktruss-hairball-badge">k-Truss / Fiedler</Badge>}
+            {isKtruss && <Badge color="orange" variant="light" size="xs" data-testid="ktruss-hairball-badge">k-Truss / Fiedler</Badge>}
             {bridges > 0 && <Badge color="teal" size="xs" variant="light">{formatInt(bridges)} Bridge{bridges === 1 ? '' : 's'}</Badge>}
           </Group>
         );
@@ -301,7 +303,7 @@ export function ClusterExplorer({
                   <Table.Td>
                     <Group gap={4} wrap="wrap">
                       {sc.isOversizedHairball && <Badge color="orange" size="xs" variant="light">Hairball</Badge>}
-                      {sc.isKtrussHairball && <Badge size="xs" variant="light" style={{ color: OKABE_VERMILION }}>k-Truss/Fiedler</Badge>}
+                      {sc.isKtrussHairball && <Badge color="orange" size="xs" variant="light">k-Truss/Fiedler</Badge>}
                       {sc.bridgeEdges.length > 0 && <Badge color="teal" size="xs" variant="light" className="tabular-nums">{formatInt(sc.bridgeEdges.length)} Bridge{sc.bridgeEdges.length === 1 ? '' : 's'}</Badge>}
                       {sc.reason && <Text size="xs" c="dimmed">{sc.reason}</Text>}
                     </Group>

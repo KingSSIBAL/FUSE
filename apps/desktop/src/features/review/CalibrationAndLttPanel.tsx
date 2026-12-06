@@ -206,10 +206,10 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
         <Stack gap="sm">
           <Group justify="space-between" wrap="wrap" gap="xs">
             <Group gap="xs">
-              <AlertTriangle size={16} color={OKABE_VERMILION} />
+              <AlertTriangle size={16} color="var(--mantine-color-orange-text)" />
               <Title order={4} size="h5">Suspected Mislabels (Confident Learning)</Title>
               {noiseData && (
-                <Badge size="xs" style={{ backgroundColor: noiseData.suspected_count > 0 ? OKABE_VERMILION : OKABE_BLUE, color: '#fff' }}>
+                <Badge size="xs" color={noiseData.suspected_count > 0 ? 'orange' : 'blue'}>
                   {noiseData.suspected_count} suspected / {noiseData.total_labeled} labeled
                 </Badge>
               )}
@@ -258,7 +258,7 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
                     <Table.Td ff="monospace">{it.predicted_probability.toFixed(3)}</Table.Td>
                     <Table.Td ff="monospace">{it.self_confidence.toFixed(3)}</Table.Td>
                     <Table.Td>
-                      <Badge size="xs" style={{ backgroundColor: it.suspected_mislabel ? OKABE_VERMILION : OKABE_BLUE, color: '#fff' }}>
+                      <Badge size="xs" color={it.suspected_mislabel ? 'orange' : 'blue'}>
                         {it.suspected_mislabel ? 'Suspected Mislabel' : 'Consistent'}
                       </Badge>
                     </Table.Td>
@@ -274,10 +274,10 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
         <Stack gap="sm">
           <Group justify="space-between" wrap="wrap" gap="xs">
             <Group gap="xs">
-              <Sliders size={16} color={OKABE_BLUE} />
+              <Sliders size={16} color="var(--mantine-color-blue-text)" />
               <Title order={4} size="h5">Noise-Aware Beta Calibration</Title>
               {betaData?.persisted && (
-                <Badge size="xs" style={{ backgroundColor: OKABE_BLUE, color: '#fff' }} leftSection={<CheckCircle2 size={11} />}>
+                <Badge size="xs" color="blue" leftSection={<CheckCircle2 size={11} />}>
                   Saved to Model
                 </Badge>
               )}
@@ -345,10 +345,10 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
         <Stack gap="sm">
           <Group justify="space-between" wrap="wrap" gap="xs">
             <Group gap="xs">
-              <ShieldCheck size={16} color={OKABE_BLUE} />
+              <ShieldCheck size={16} color="var(--mantine-color-blue-text)" />
               <Title order={4} size="h5">3-Zone LTT Thresholds</Title>
               {lttData?.certified && lttData.persisted && (
-                <Badge size="xs" style={{ backgroundColor: OKABE_BLUE, color: '#fff' }} leftSection={<CheckCircle2 size={11} />}>
+                <Badge size="xs" color="blue" leftSection={<CheckCircle2 size={11} />}>
                   Certified &amp; Saved
                 </Badge>
               )}
@@ -386,7 +386,7 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
                 <div
                   data-testid="ltt-zone-reject"
                   title={`Auto-Reject: p <= ${lttData.tau_lo.toFixed(3)}`}
-                  style={{ width: `${rejectPct}%`, backgroundColor: OKABE_VERMILION, color: '#fff', fontSize: 11, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', overflow: 'hidden' }}
+                  style={{ width: `${rejectPct}%`, backgroundColor: OKABE_VERMILION, color: '#0f172a', fontSize: 11, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', overflow: 'hidden' }}
                 >
                   {rejectPct >= 14 ? `Reject (${lttData.auto_reject_count})` : ''}
                 </div>
@@ -406,8 +406,8 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
                 </div>
               </div>
               <SimpleGrid cols={{ base: 2, sm: 5 }} spacing="xs">
-                <Paper withBorder p="xs"><Text size="xs" c="dimmed">τ_lo (Auto-Reject)</Text><Text size="xs" fw={700} ff="monospace" style={{ color: OKABE_VERMILION }}>{lttData.tau_lo.toFixed(3)}</Text></Paper>
-                <Paper withBorder p="xs"><Text size="xs" c="dimmed">τ_hi (Auto-Accept)</Text><Text size="xs" fw={700} ff="monospace" style={{ color: OKABE_BLUE }}>{lttData.tau_hi.toFixed(3)}</Text></Paper>
+                <Paper withBorder p="xs"><Text size="xs" c="dimmed">τ_lo (Auto-Reject)</Text><Text size="xs" fw={700} ff="monospace" style={{ color: 'var(--mantine-color-orange-text)' }}>{lttData.tau_lo.toFixed(3)}</Text></Paper>
+                <Paper withBorder p="xs"><Text size="xs" c="dimmed">τ_hi (Auto-Accept)</Text><Text size="xs" fw={700} ff="monospace" style={{ color: 'var(--mantine-color-blue-text)' }}>{lttData.tau_hi.toFixed(3)}</Text></Paper>
                 <Paper withBorder p="xs"><Text size="xs" c="dimmed">Certified α</Text><Text size="xs" fw={700} ff="monospace">{lttData.alpha.toFixed(3)}</Text></Paper>
                 <Paper withBorder p="xs"><Text size="xs" c="dimmed">Empirical FDR</Text><Text size="xs" fw={700} ff="monospace">{fmtPct(lttData.empirical_fdr)}</Text></Paper>
                 <Paper withBorder p="xs"><Text size="xs" c="dimmed">Empirical FNR</Text><Text size="xs" fw={700} ff="monospace">{fmtPct(lttData.empirical_fnr)}</Text></Paper>

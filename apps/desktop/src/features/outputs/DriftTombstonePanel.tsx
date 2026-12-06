@@ -6,12 +6,6 @@ import { listTombstonesApiV1OutputsTombstonesGet } from '@/api/generated/endpoin
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 
-const OKABE_BLUE = '#0072B2';
-const OKABE_GREEN = '#009E73';
-const OKABE_ORANGE = '#E69F00';
-const OKABE_VERMILION = '#D55E00';
-const OKABE_PURPLE = '#CC79A7';
-
 export interface ClusterTombstoneItem {
   id: number;
   old_cluster_id: string;
@@ -49,10 +43,10 @@ export interface TombstonesResponse {
 
 type EventFilter = 'all' | 'merge' | 'split' | 'retire';
 
-const EVENT_COLORS: Record<'merge' | 'split' | 'retire', string> = {
-  merge: OKABE_BLUE,
-  split: OKABE_VERMILION,
-  retire: OKABE_PURPLE,
+const EVENT_COLORS: Record<'merge' | 'split' | 'retire', 'blue' | 'orange' | 'grape'> = {
+  merge: 'blue',
+  split: 'orange',
+  retire: 'grape',
 };
 
 export function DriftTombstonePanel({ refreshNonce = 0 }: { refreshNonce?: number | undefined }): React.JSX.Element {
@@ -120,15 +114,15 @@ export function DriftTombstonePanel({ refreshNonce = 0 }: { refreshNonce?: numbe
         <Alert
           variant="light"
           color={drift.alarmed ? 'orange' : 'blue'}
-          icon={drift.alarmed ? <AlertTriangle size={16} aria-hidden="true" style={{ color: OKABE_VERMILION }} /> : <CheckCircle2 size={16} aria-hidden="true" style={{ color: OKABE_GREEN }} />}
+          icon={drift.alarmed ? <AlertTriangle size={16} aria-hidden="true" style={{ color: 'var(--mantine-color-orange-text)' }} /> : <CheckCircle2 size={16} aria-hidden="true" style={{ color: 'var(--mantine-color-teal-text)' }} />}
           title={drift.alarmed ? 'Sequential E-C2ST Drift Alarm Triggered' : 'Sequential E-C2ST Drift Monitor: Stationary'}
           data-testid="ec2st-drift-banner"
         >
           <Group gap="xs" wrap="wrap" mt={4}>
-            <Badge variant="outline" size="xs" ff="monospace" style={{ color: drift.alarmed ? OKABE_VERMILION : OKABE_BLUE, borderColor: drift.alarmed ? OKABE_VERMILION : OKABE_BLUE }}>
+            <Badge variant="outline" size="xs" ff="monospace" color={drift.alarmed ? 'orange' : 'blue'}>
               log-wealth: {drift.log_wealth.toFixed(3)} (W={drift.wealth.toFixed(2)} / {drift.alarm_threshold.toFixed(1)})
             </Badge>
-            <Badge variant="light" size="xs" ff="monospace" style={{ color: OKABE_BLUE }}>
+            <Badge variant="light" size="xs" ff="monospace" color="blue">
               E-C2ST acc: {(drift.accuracy * 100).toFixed(1)}% ({drift.steps} step{drift.steps === 1 ? '' : 's'})
             </Badge>
             {drift.online_em_accepted !== null && (
@@ -136,14 +130,14 @@ export function DriftTombstonePanel({ refreshNonce = 0 }: { refreshNonce?: numbe
                 variant="light"
                 size="xs"
                 ff="monospace"
-                style={{ color: drift.online_em_accepted ? OKABE_GREEN : OKABE_ORANGE }}
+                color={drift.online_em_accepted ? 'teal' : 'yellow'}
                 data-testid="online-em-gate-badge"
               >
                 Online EM: {drift.online_em_accepted ? 'Accepted' : 'Shock-Gated'}
                 {drift.online_em_m_hat !== null ? ` (m=${drift.online_em_m_hat.toFixed(3)})` : ''}
               </Badge>
             )}
-            <Badge variant="outline" size="xs" ff="monospace" style={{ color: OKABE_PURPLE, borderColor: OKABE_PURPLE }}>
+            <Badge variant="outline" size="xs" ff="monospace" color="grape">
               Prior shift: {drift.prior_shift_bits >= 0 ? '+' : ''}{drift.prior_shift_bits.toFixed(2)} bits
             </Badge>
             {drift.top_drift_features.map((f) => (
@@ -157,10 +151,10 @@ export function DriftTombstonePanel({ refreshNonce = 0 }: { refreshNonce?: numbe
       <Paper withBorder p="sm" radius="md">
         <Group justify="space-between" wrap="wrap" gap="xs" mb="xs">
           <Group gap="xs">
-            <History size={15} aria-hidden="true" style={{ color: OKABE_BLUE }} />
+            <History size={15} aria-hidden="true" style={{ color: 'var(--mantine-color-blue-text)' }} />
             <Text size="xs" fw={600}>Cluster Lineage Tombstones ({total.toLocaleString()})</Text>
             {!drift && (
-              <Badge size="xs" variant="light" leftSection={<Activity size={11} aria-hidden="true" />} style={{ color: OKABE_BLUE }}>
+              <Badge size="xs" variant="light" color="blue" leftSection={<Activity size={11} aria-hidden="true" />}>
                 No drift telemetry yet
               </Badge>
             )}
@@ -204,7 +198,7 @@ export function DriftTombstonePanel({ refreshNonce = 0 }: { refreshNonce?: numbe
                   <Table.Td ff="monospace">{row.old_cluster_id}</Table.Td>
                   <Table.Td ff="monospace">{row.new_cluster_id ?? '—'}</Table.Td>
                   <Table.Td>
-                    <Badge size="xs" variant="light" style={{ color: EVENT_COLORS[row.event_type] }}>
+                    <Badge size="xs" variant="light" color={EVENT_COLORS[row.event_type]}>
                       {row.event_type}
                     </Badge>
                   </Table.Td>

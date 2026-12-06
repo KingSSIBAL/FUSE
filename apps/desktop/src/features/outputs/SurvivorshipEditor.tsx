@@ -25,11 +25,6 @@ import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { showToast } from '@/lib/toast';
 import { useUIStore } from '@/state/useUIStore';
 
-const OKABE_BLUE = '#0072B2';
-const OKABE_GREEN = '#009E73';
-const OKABE_ORANGE = '#E69F00';
-const OKABE_VERMILION = '#D55E00';
-
 export type SurvivorshipStrategy =
   | 'medoid'
   | 'fd_mpd'
@@ -202,14 +197,11 @@ export function SurvivorshipEditor(): React.JSX.Element {
       <Stack gap="md">
         <Group justify="space-between" wrap="wrap" gap="xs">
           <Group gap="xs">
-            <ShieldCheck size={16} color={OKABE_BLUE} aria-hidden="true" />
+            <ShieldCheck size={16} color="var(--mantine-color-blue-text)" aria-hidden="true" />
             <Title order={4} size="h5">Golden-Record Survivorship &amp; Conflict Audit</Title>
             <Badge
               size="xs"
-              style={{
-                backgroundColor: totalConflicts > 0 ? OKABE_ORANGE : OKABE_GREEN,
-                color: '#fff',
-              }}
+              color={totalConflicts > 0 ? 'yellow' : 'teal'}
               data-testid="survivorship-conflict-badge"
             >
               {totalConflicts} conflict{totalConflicts === 1 ? '' : 's'} in preview
@@ -347,14 +339,14 @@ export function SurvivorshipEditor(): React.JSX.Element {
                     <Table.Td>
                       {item.conflict_count === 0 ? (
                         <Group gap={4}>
-                          <CheckCircle2 size={13} color={OKABE_GREEN} aria-hidden="true" />
+                          <CheckCircle2 size={13} color="var(--mantine-color-teal-text)" aria-hidden="true" />
                           <Text size="xs" c="dimmed">Clean</Text>
                         </Group>
                       ) : (
                         <Stack gap={2}>
                           <Group gap={4}>
-                            <AlertTriangle size={13} color={OKABE_VERMILION} aria-hidden="true" />
-                            <Badge size="xs" style={{ backgroundColor: OKABE_VERMILION, color: '#fff' }}>
+                            <AlertTriangle size={13} color="var(--mantine-color-orange-text)" aria-hidden="true" />
+                            <Badge size="xs" color="orange">
                               {item.conflict_count} resolved
                             </Badge>
                           </Group>

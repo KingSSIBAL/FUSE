@@ -728,6 +728,7 @@ async def test_project_settings_validation_and_table_route_edges(client: AsyncCl
     assert any(t["name"] == "tbl_edge" for t in (await client.get("/api/v1/tables", params={"backend": "all", "table_type": "table"})).json())
     assert (await client.get("/api/v1/tables/no_such_tbl/schema")).status_code == 404
     assert (await client.post("/api/v1/grid/query", json={"table_name": "tbl_edge", "sort_col": "missing_col"})).status_code == 400
+    assert (await client.post("/api/v1/grid/query", json={"table_name": "tbl_edge", "sort_col": "id", "sort_dir": "asc; DROP TABLE tbl_edge"})).status_code == 422
     temp_project_store.update_config(lambda c: c.update({"sources": [{"name": "tbl_edge"}]}))
     temp_project_store.set_table_count("tbl_edge", 7)
     assert (await client.get("/api/v1/projects/status")).json()["total_rows"] == 7

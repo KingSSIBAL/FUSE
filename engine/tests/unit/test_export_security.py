@@ -72,6 +72,12 @@ def test_resolve_local_export_abs_accepts_lowercase_windows_drive_letter(monkeyp
     with pytest.raises(ValueError, match="local drive"):
         export_mod._resolve_local_export_abs(Path("1:\\bad\\out.csv"))
 
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(os, "sep", "/")
+    assert str(su.resolve_local_abs_path("/exports/fuse_out.csv", subject="Export destination")) == "/exports/fuse_out.csv"
+    with pytest.raises(ValueError, match="local filesystem root"):
+        su.resolve_local_abs_path("relative/out.csv", subject="Export destination")
+
 
 def test_export_to_parquet_validates_compression_and_row_group_size(tmp_path: Path) -> None:
     """Verify PA2-A6-02: export_to_parquet enforces compression allowlist and integer row_group_size."""

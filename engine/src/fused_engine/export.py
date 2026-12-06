@@ -88,9 +88,6 @@ def _col_sql(col: str, ctype: str, san: bool, fmt: str = "csv") -> str:
     return f"CASE WHEN {cond} THEN ''''||{s} ELSE {s} END AS {e}"
 
 
-_WIN_DRIVE_ROOTS: tuple[str, ...] = tuple(f"{c}:\\" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-
-
 def _confine_export_path(raw_target: Path, allowed_root: str) -> str:
     resolved = os.path.normpath(os.path.realpath(raw_target))
     prefix = allowed_root if allowed_root.endswith(os.sep) else allowed_root + os.sep
@@ -102,13 +99,7 @@ def _confine_export_path(raw_target: Path, allowed_root: str) -> str:
 
 
 def _resolve_local_export_abs(dest: Path) -> Path:
-    resolved_abs = os.path.normpath(os.path.realpath(dest))
-    if os.name == "nt":
-        if resolved_abs[:3].upper() not in _WIN_DRIVE_ROOTS:
-            raise ValueError("Export destination must reside on a local drive root.")
-    elif not resolved_abs.startswith(os.sep):
-        raise ValueError("Export destination must reside under the local filesystem root.")
-    return Path(resolved_abs)
+    return su.resolve_local_abs_path(dest, subject="Export destination")
 
 
 def _is_within_dir(target_real: str, root_real: str, *, strict_inside: bool = False) -> bool:

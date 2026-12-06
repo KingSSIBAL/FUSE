@@ -33,7 +33,7 @@ export function OasisMetricsCard({
       <Stack gap="xs">
         <Group justify="space-between" wrap="wrap" gap="xs">
           <Group gap="xs">
-            <Sparkles size={14} aria-hidden="true" style={{ color: '#009E73' }} />
+            <Sparkles size={14} aria-hidden="true" style={{ color: 'var(--mantine-color-teal-text)' }} />
             <Text size="xs" fw={600} tt="uppercase" c="dimmed">OASIS Active Inference Readout</Text>
             <Badge size="xs" variant="light" color="teal">AIPW Debiased</Badge>
           </Group>
@@ -44,7 +44,7 @@ export function OasisMetricsCard({
         <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="xs">
           <div>
             <Text size="xs" c="dimmed">OASIS F1</Text>
-            <Text fw={700} ff="monospace" className="tabular-nums" style={{ color: '#0072B2' }} data-testid="oasis-f1-value">
+            <Text fw={700} ff="monospace" className="tabular-nums" style={{ color: 'var(--mantine-color-blue-text)' }} data-testid="oasis-f1-value">
               {formatProb(oasis.f1)}
             </Text>
             {htF1Ci ? (

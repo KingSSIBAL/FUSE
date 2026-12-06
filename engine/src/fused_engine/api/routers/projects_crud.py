@@ -37,7 +37,7 @@ from fused_engine.errors import FuseProblemError
 from fused_engine.jobs.manager import job_manager
 from fused_engine.schemas import ComparisonConfig, MacroDefinition, ProjectCloseResponse, ProjectCreateRequest, ProjectOpenRequest, ProjectSettings, ProjectStagesResponse, StageStatusEntry, SynonymEntry
 from fused_engine.schemas.ingest_projects import ProjectConfigDetailResponse, ProjectDetailSummary, ProjectStatusDetailResponse, SourceCatalogEntry
-from fused_engine.sqlutil import is_valid_parquet, normalize_link_mode, replace_atomic, resolve_project_seed
+from fused_engine.sqlutil import is_valid_parquet, normalize_link_mode, replace_atomic, resolve_local_abs_path, resolve_project_seed
 from fused_engine.storage.models import Job, Meta, ModelVersion
 from fused_engine.storage.store import ProjectLockError, ProjectStore, StalenessGraph, _read_yaml_dict, hash16
 
@@ -68,21 +68,8 @@ def _preset_base_dir() -> Path:
     return Path(os.environ.get("APPDATA") or Path.home()) / "FUSE" / "presets"
 
 
-_WIN_DRIVE_ROOTS: tuple[str, ...] = tuple(f"{c}:\\" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-
-
 def _is_parquet_file(p: Path) -> bool:
     return p.is_file() and is_valid_parquet(p)
-
-
-def _resolve_local_abs_path(stripped: str) -> Path:
-    resolved_abs = os.path.normpath(os.path.realpath(stripped))
-    if os.name == "nt":
-        if resolved_abs.startswith("\\\\") or resolved_abs[:3].upper() not in _WIN_DRIVE_ROOTS:
-            raise ValueError("Absolute project paths must reside on a local drive root.")
-    elif not resolved_abs.startswith(os.sep):
-        raise ValueError("Absolute project paths must reside under the local filesystem root.")
-    return Path(resolved_abs)
 
 
 def _resolve_project_path(raw_path: str) -> Path:
@@ -93,7 +80,7 @@ def _resolve_project_path(raw_path: str) -> Path:
         raise ValueError("UNC and Windows device paths are not permitted for project directories.")
     p = Path(stripped)
     if p.is_absolute() or (os.name == "nt" and ntpath.isabs(stripped)):
-        return _resolve_local_abs_path(stripped)
+        return resolve_local_abs_path(stripped, subject="Absolute project paths")
     if p.drive or ntpath.splitdrive(stripped)[0]:
         raise ValueError("Relative project paths must not specify a drive letter.")
     base = _fuse_data_dir()
