@@ -48,13 +48,13 @@ class ParquetBackupStage:
         """
         restored: list[Path] = []
         for target_pq, bak_pq in reversed(self.entries):
-            if bak_pq is not None and bak_pq.is_file():
+            if bak_pq is None:
+                with suppress(OSError):
+                    target_pq.unlink(missing_ok=True)
+            elif bak_pq.is_file():
                 with suppress(Exception):
                     replace_atomic(bak_pq, target_pq)
                     restored.append(target_pq)
-            else:
-                with suppress(OSError):
-                    target_pq.unlink(missing_ok=True)
         return restored
 
     def cleanup(self) -> None:

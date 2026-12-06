@@ -1927,6 +1927,11 @@ def test_f026_parquet_backup_stage_commit_and_rollback(tmp_path: Path) -> None:
     assert not created.exists()
     assert not bak.exists()
 
+    # Second restore() must be idempotent and never delete the restored pre-existing file.
+    assert stage.restore() == []
+    assert existing.is_file()
+    assert existing.read_bytes() == b"original-bytes"
+
     stage2 = ParquetBackupStage()
     bak2 = stage2.stage(existing)
     assert bak2 is not None
