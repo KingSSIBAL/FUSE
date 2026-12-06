@@ -7,26 +7,15 @@ import {
   previewMetablockingApiV1BlockingMetablockingPreviewPost,
   saveMetablockingConfigApiV1BlockingMetablockingPut,
 } from '@/api/generated/endpoints';
+import type {
+  MetablockingConfig,
+  MetablockingConfigMethod,
+  MetablockingPreviewResponse,
+} from '@/api/generated/model';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { markDownstreamStale } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
-
-export interface MetablockingPreviewResult {
-  edge_reduction_pct: number;
-  raw_pairs: number;
-  kept_pairs: number;
-  method: 'arcs_rcnp' | 'cbs_cnp';
-  k: number;
-  max_block_size: number;
-}
-
-interface MetablockingConfigDto {
-  enabled: boolean;
-  method: 'arcs_rcnp' | 'cbs_cnp';
-  k: number;
-  max_block_size: number;
-}
 
 export interface MetablockingRuleRef {
   id: string;
@@ -45,11 +34,11 @@ export function MetablockingPanel({
 }): React.JSX.Element {
   const { client } = useEngine();
   const [enabled, setEnabled] = useState(false);
-  const [method, setMethod] = useState<'arcs_rcnp' | 'cbs_cnp'>('arcs_rcnp');
+  const [method, setMethod] = useState<MetablockingConfigMethod>('arcs_rcnp');
   const [k, setK] = useState<number>(15);
   const [maxBlockSize, setMaxBlockSize] = useState<number>(400);
   const [loading, setLoading] = useState(false);
-  const [preview, setPreview] = useState<MetablockingPreviewResult | null>(null);
+  const [preview, setPreview] = useState<MetablockingPreviewResponse | null>(null);
 
   const { selectedProject, captureGuard } = useProjectGuard(() => {
     setEnabled(false);
@@ -79,7 +68,7 @@ export function MetablockingPanel({
     return () => { cancelled = true; };
   }, [captureGuard, client, selectedProject]);
 
-  const persistConfig = useCallback((next: MetablockingConfigDto) => {
+  const persistConfig = useCallback((next: MetablockingConfig) => {
     if (!client) return;
     const isProjectStale = captureGuard();
     markDownstreamStale('blocking', 'Meta-blocking config modified');
@@ -129,7 +118,8 @@ export function MetablockingPanel({
                 color={preview.edge_reduction_pct > 0 ? 'teal' : 'gray'}
                 data-testid="metablocking-reduction-badge"
               >
-                -{preview.edge_reduction_pct.toFixed(1)}% edges ({preview.kept_pairs.toLocaleString()} / {preview.raw_pairs.toLocaleString()} pairs)
+                -{preview.edge_reduction_pct.toFixed(1)}% edges ({preview.kept_pairs.toLocaleString()} /{' '}
+                {preview.raw_pairs.toLocaleString()} pairs)
               </Badge>
             ) : null}
           </Group>

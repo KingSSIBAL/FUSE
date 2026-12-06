@@ -331,18 +331,38 @@ describe('validateLabelPayload fast-check hostile postMessage properties: nonces
 
 describe('validateLabelPayload fast-check hostile postMessage properties: pollution, scores & valid payloads', () => {
   it('neutralizes prototype-pollution keys (__proto__/constructor/prototype) and rejects non-boolean scores_visible types (F-023)', () => {
-    const invalidSvArb = fc.oneof(fc.string(), fc.integer(), fc.constant(null), fc.constant(undefined), fc.array(fc.boolean()), fc.record({ ok: fc.boolean() }));
+    const invalidSvArb = fc.oneof(
+      fc.string(),
+      fc.integer(),
+      fc.constant(null),
+      fc.constant(undefined),
+      fc.array(fc.boolean()),
+      fc.record({ ok: fc.boolean() }),
+    );
     fc.assert(
-      fc.property(NONCE_ARB, NON_EMPTY_ID_ARB, NON_EMPTY_ID_ARB, invalidSvArb, invalidSvArb, (nonce, uidL, uidR, topSv, rowSv) => {
-        const rejected = validateLabelPayload(
-          {
-            type: 'FUSE.labels',
+      fc.property(
+        NONCE_ARB,
+        NON_EMPTY_ID_ARB,
+        NON_EMPTY_ID_ARB,
+        invalidSvArb,
+        invalidSvArb,
+        (nonce, uidL, uidR, topSv, rowSv) => {
+          const rejected = validateLabelPayload(
+            {
+              type: 'FUSE.labels',
+              nonce,
+              ...(topSv !== undefined ? { scores_visible: topSv } : {}),
+              rows: [
+                {
+                  uid_l: uidL,
+                  uid_r: uidR,
+                  clerical_match_score: 1,
+                  ...(rowSv !== undefined ? { scores_visible: rowSv } : {}),
+                },
+              ],
+            },
             nonce,
-            ...(topSv !== undefined ? { scores_visible: topSv } : {}),
-            rows: [{ uid_l: uidL, uid_r: uidR, clerical_match_score: 1, ...(rowSv !== undefined ? { scores_visible: rowSv } : {}) }],
-          },
-          nonce,
-        );
+          );
         expect(rejected.valid).toBe(false);
 
         const parsedPayload = JSON.parse(
@@ -373,11 +393,26 @@ describe('validateLabelPayload fast-check hostile postMessage properties: pollut
       }),
     );
   });
+});
 
+describe('validateLabelPayload fast-check non-finite & valid numeric properties', () => {
   it('never promotes non-finite scores (NaN, Infinity, -Infinity) or non-finite confidence into valid numeric labels', () => {
-    const nonFiniteArb = fc.constantFrom(Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, '1e999', '-1e999');
+    const nonFiniteArb = fc.constantFrom(
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      '1e999',
+      '-1e999',
+    );
+    const badConfArb = fc.constantFrom(Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY);
     fc.assert(
-      fc.property(NONCE_ARB, NON_EMPTY_ID_ARB, NON_EMPTY_ID_ARB, nonFiniteArb, fc.constantFrom(Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY), (nonce, uidL, uidR, badScore, badConf) => {
+      fc.property(
+        NONCE_ARB,
+        NON_EMPTY_ID_ARB,
+        NON_EMPTY_ID_ARB,
+        nonFiniteArb,
+        badConfArb,
+        (nonce, uidL, uidR, badScore, badConf) => {
         const res = validateLabelPayload(
           {
             type: 'FUSE.labels',

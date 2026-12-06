@@ -14,7 +14,10 @@ const h = vi.hoisted(() => {
   const put = vi.fn().mockResolvedValue([]);
   const post = vi.fn().mockResolvedValue({ valid: true, normalized_rules: [] });
   const embed = vi.fn().mockImplementation(() =>
-    Promise.resolve({ finalize: vi.fn(), view: { resize: () => ({ runAsync: () => Promise.resolve() }) } } as unknown as Result),
+    Promise.resolve({
+      finalize: vi.fn(),
+      view: { resize: () => ({ runAsync: () => Promise.resolve() }) },
+    } as unknown as Result),
   );
   return {
     cols: [] as string[],
@@ -30,29 +33,63 @@ const h = vi.hoisted(() => {
       requestRaw: async (url: string, opts?: RequestInit) => {
         const method = (opts?.method ?? 'GET').toUpperCase();
         const body: unknown = typeof opts?.body === 'string' ? JSON.parse(opts.body) : undefined;
-        const data: unknown = method === 'POST' ? await post(url, body) : method === 'PUT' ? await put(url, body) : await get(url);
+        const data: unknown =
+          method === 'POST' ? await post(url, body) : method === 'PUT' ? await put(url, body) : await get(url);
         return { data, status: 200, headers: new Headers() };
       },
     },
   };
 });
 
-vi.mock('vega-embed', () => ({ default: (el: HTMLElement, spec: unknown, opts: unknown) => h.embed(el, spec, opts) as Promise<Result> }));
+vi.mock('vega-embed', () => ({
+  default: (el: HTMLElement, spec: unknown, opts: unknown) => h.embed(el, spec, opts) as Promise<Result>,
+}));
 vi.mock('vega', () => ({ loader: () => ({ sanitize: (uri: string) => Promise.resolve({ href: uri }) }) }));
 vi.mock('@/context/EngineContext', () => ({ useEngine: () => ({ client: h.client }) }));
 vi.mock('@/components/common/LazySqlCodeEditor', () => ({
-  LazySqlCodeEditor: ({ value, onChange, onSubmit, ariaLabel }: { value: string; onChange: (v: string) => void; onSubmit?: () => void; ariaLabel: string }) => (
-    <textarea aria-label={ariaLabel} value={value} onChange={(e) => { onChange(e.target.value); }} onKeyDown={(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) onSubmit?.(); }} />
+  LazySqlCodeEditor: ({
+    value,
+    onChange,
+    onSubmit,
+    ariaLabel,
+  }: {
+    value: string;
+    onChange: (v: string) => void;
+    onSubmit?: () => void;
+    ariaLabel: string;
+  }) => (
+    <textarea
+      aria-label={ariaLabel}
+      value={value}
+      onChange={(e) => {
+        onChange(e.target.value);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) onSubmit?.();
+      }}
+    />
   ),
 }));
 vi.mock('@/lib/columnUtils', async (orig) => ({
   ...(await orig<typeof import('@/lib/columnUtils')>()),
   useProjectColumns: () => h.cols,
 }));
-vi.mock('@react-querybuilder/mantine', () => ({ QueryBuilderMantine: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
+vi.mock('@react-querybuilder/mantine', () => ({
+  QueryBuilderMantine: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+}));
 vi.mock('react-querybuilder', async (orig) => ({
   ...(await orig<typeof import('react-querybuilder')>()),
-  QueryBuilder: ({ query, fields, onQueryChange, controlElements }: { query: RuleGroupType; fields: Array<{ name: string }>; onQueryChange: (q: RuleGroupType) => void; controlElements?: { valueEditor?: React.ComponentType<ValueEditorProps> } }) => {
+  QueryBuilder: ({
+    query,
+    fields,
+    onQueryChange,
+    controlElements,
+  }: {
+    query: RuleGroupType;
+    fields: Array<{ name: string }>;
+    onQueryChange: (q: RuleGroupType) => void;
+    controlElements?: { valueEditor?: React.ComponentType<ValueEditorProps> };
+  }) => {
     const r = query.rules[0];
     const VE = controlElements?.valueEditor;
     const ruleVal: unknown = r && 'value' in r ? r.value : '';
@@ -60,7 +97,16 @@ vi.mock('react-querybuilder', async (orig) => ({
       <div>
         <div data-testid="fields">{fields.map((f) => f.name).join(',')}</div>
         <div data-testid="rule-fields">{query.rules.map((x) => ('field' in x ? x.field : '')).join(',')}</div>
-        <button type="button" onClick={() => { onQueryChange(h.nextQuery ?? { combinator: 'and', rules: [{ field: 'email', operator: 'exact', value: '' }] }); }}>pick-email</button>
+        <button
+          type="button"
+          onClick={() => {
+            onQueryChange(
+              h.nextQuery ?? { combinator: 'and', rules: [{ field: 'email', operator: 'exact', value: '' }] },
+            );
+          }}
+        >
+          pick-email
+        </button>
         {r && 'field' in r && VE ? (
           <VE
             {...({
@@ -190,7 +236,12 @@ describe('BlockingEditor optimistic PUT rollback & concurrent validation', () =>
     });
     h.post.mockReset().mockResolvedValue({ results: [], total_cartesian_pairs: 100 });
     const deferred: Array<{ resolve: (v: unknown[]) => void; reject: (err: Error) => void }> = [];
-    h.put.mockImplementation(() => new Promise<unknown[]>((resolve, reject) => { deferred.push({ resolve, reject }); }));
+    h.put.mockImplementation(
+      () =>
+        new Promise<unknown[]>((resolve, reject) => {
+          deferred.push({ resolve, reject });
+        }),
+    );
 
     act(() => {
       useUIStore.getState().setSelectedProject('proj_ooo');
@@ -215,7 +266,10 @@ describe('BlockingEditor optimistic PUT rollback & concurrent validation', () =>
       expect(switchB.checked).toBe(true);
     });
     expect(h.post).toHaveBeenCalledWith('/api/v1/blocking/analyse', {
-      rules: [expect.objectContaining({ id: 'blk_1', enabled: false }), expect.objectContaining({ id: 'blk_2', enabled: true })],
+      rules: [
+        expect.objectContaining({ id: 'blk_1', enabled: false }),
+        expect.objectContaining({ id: 'blk_2', enabled: true }),
+      ],
     });
   });
 
@@ -223,12 +277,22 @@ describe('BlockingEditor optimistic PUT rollback & concurrent validation', () =>
     let resolveValidate1!: (v: { valid: boolean; normalized_rules: string[] }) => void;
     let resolveValidate2!: (v: { valid: boolean; normalized_rules: string[] }) => void;
     let resolveSuggest!: (v: Array<{ rule_sql: string; description: string }>) => void;
-    const analyseDeferred: Array<(v: { results: Array<{ rule_id: string; pair_count: number }>; total_cartesian_pairs: number }) => void> = [];
+    const analyseDeferred: Array<
+      (v: { results: Array<{ rule_id: string; pair_count: number }>; total_cartesian_pairs: number }) => void
+    > = [];
     let validateCall = 0;
 
     h.get.mockImplementation((url: string) => {
       if (url === '/api/v1/blocking/rules') {
-        return Promise.resolve([{ id: 'blk_1', rule_sql: 'l."email" = r."email"', description: 'Rule A', enabled: true, is_equi_join_anchored: true }]);
+        return Promise.resolve([
+          {
+            id: 'blk_1',
+            rule_sql: 'l."email" = r."email"',
+            description: 'Rule A',
+            enabled: true,
+            is_equi_join_anchored: true,
+          },
+        ]);
       }
       if (url === '/api/v1/blocking/suggestions') return new Promise((r) => { resolveSuggest = r; });
       return Promise.resolve([]);

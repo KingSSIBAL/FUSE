@@ -1,0 +1,314 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { useJobProgressStore } from './useJobProgressStore';
+import { useJobStore } from './useJobStore';
+import { useReviewStore, generatePairKey } from './useReviewStore';
+import { useUIStore } from './useUIStore';
+
+function resetStores(): void {
+  useJobProgressStore.getState().resetProgress();
+  useUIStore.getState().resetUIStore();
+  useJobStore.getState().resetJobStore();
+  useReviewStore.getState().resetReviewStore();
+}
+
+describe('useReviewStore: clerical decisions, retries & project switches', () => {
+  beforeEach(resetStores);
+
+  it('records clerical decisions, retries failed items independently, and clears on project switch', async () => {
+    const ui = useUIStore.getState();
+    ui.setSelectedProject('proj_alpha');
+    useReviewStore.setState({ reviewerId: 'alice', hideScores: false });
+
+    const rs = useReviewStore.getState();
+    rs.setActiveRound('round_1', 'set_1', ['default:1:default:2', 'default:3:default:4']);
+    const pairs = [
+      { uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default' },
+      { uid_l: '3', uid_r: '4', src_l: 'default', src_r: 'default' },
+    ];
+    rs.setCandidatePairs(pairs);
+
+    const e1 = rs.recordDecision(pairs[0]!, 'match', 'Note 1');
+    const e2 = rs.recordDecision(pairs[1]!, 'non_match', 'Note 2');
+    expect(e1.clerical_match_score).toBe(1.0);
+    expect(e2.clerical_match_score).toBe(0.0);
+    expect(useReviewStore.getState().labelledCount).toBe(2);
+
+    const pk1 = rs.getPairKey('1', '2', 'default', 'default');
+    const pk2 = rs.getPairKey('3', '4', 'default', 'default');
+    rs.markSubmissionFailed(pk1, 'Initial error 1', e1.timestamp);
+    rs.markSubmissionFailed(pk2, 'Initial error 2', e2.timestamp);
+
+    const submitFn = vi.fn(async (entry: { uid_l: string }) => {
+      if (entry.uid_l === '1') throw new Error('Network timeout on item 1');
+      useReviewStore.getState().markSubmissionPersisted(pk2, 'lbl_success');
+    });
+
+    await useReviewStore.getState().retryFailedSubmissions(submitFn);
+    expect(submitFn).toHaveBeenCalledTimes(2);
+    expect(useReviewStore.getState().pendingSubmissions[pk1]?.errorMessage).toBe('Network timeout on item 1');
+    expect(useReviewStore.getState().pendingSubmissions[pk2]).toBeUndefined();
+
+    ui.setSelectedProject('proj_beta');
+    const next = useReviewStore.getState();
+    expect(next.activeProjectId).toBe('proj_beta');
+    expect(next.labelledCount).toBe(0);
+    expect(next.candidatePairs).toEqual([]);
+    expect(next.labelsByPairKey).toEqual({});
+    expect(next.notesByPairKey).toEqual({});
+    expect(next.pendingSubmissions).toEqual({});
+    expect(next.reviewerId).toBe('alice');
+    expect(next.hideScores).toBe(false);
+  });
+
+  it('guards retryFailedSubmissions against concurrent calls, stale entries, and mid-retry project switches', async () => {
+    const ui = useUIStore.getState();
+    ui.setSelectedProject('proj_alpha');
+    const rs = useReviewStore.getState();
+    rs.setActiveRound('round_1', 'set_alpha', ['default:1:default:2', 'default:3:default:4', 'default:5:default:6']);
+    const p1 = { uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default' };
+    const p2 = { uid_l: '3', uid_r: '4', src_l: 'default', src_r: 'default' };
+    const p3 = { uid_l: '5', uid_r: '6', src_l: 'default', src_r: 'default' };
+    const e1 = rs.recordDecision(p1, 'match');
+    const e2 = rs.recordDecision(p2, 'non_match');
+    const e3 = rs.recordDecision(p3, 'match');
+    rs.markSubmissionFailed(rs.getPairKey('1', '2'), 'err1', e1.timestamp);
+    rs.markSubmissionFailed(rs.getPairKey('3', '4'), 'err2', e2.timestamp);
+    rs.markSubmissionFailed(rs.getPairKey('5', '6'), 'err3', e3.timestamp);
+
+    let releaseFirst!: () => void;
+    const posted: string[] = [];
+    const persister = vi.fn(async (entry: { uid_l: string }) => {
+      posted.push(`${String(useReviewStore.getState().activeLabelSetId)}:${entry.uid_l}`);
+      if (entry.uid_l === '1') {
+        await new Promise<void>((r) => {
+          releaseFirst = r;
+        });
+        useReviewStore.getState().recordDecision(p2, 'match');
+        ui.setSelectedProject('proj_beta');
+        useReviewStore.getState().setActiveRound('round_2', 'set_beta', ['default:9:default:10']);
+      }
+    });
+
+    const firstRun = useReviewStore.getState().retryFailedSubmissions(persister);
+    await useReviewStore.getState().retryFailedSubmissions(persister);
+    expect(persister).toHaveBeenCalledTimes(1);
+    releaseFirst();
+    await firstRun;
+    expect(posted).toEqual(['set_alpha:1']);
+    expect(useReviewStore.getState().isPersisting).toBe(false);
+  });
+});
+
+describe('useReviewStore: bridge inspection, monotonic timestamps & submission guards', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('covers startBridgeInspection, getActivePair, index clamping, monotonic recordDecision, and stale guards', async () => {
+    const rs = useReviewStore.getState();
+    expect(rs.getActivePair()).toBeNull();
+
+    rs.setActiveProjectId('proj_r');
+    rs.setActiveRound('r1', 'ls1', ['default:1:default:2', 'default:3:default:4'], 'uncertain', 99);
+    expect(useReviewStore.getState().activePairIndex).toBe(1);
+    expect(useReviewStore.getState().getActivePair()).toEqual({
+      src_l: 'default',
+      uid_l: '3',
+      src_r: 'default',
+      uid_r: '4',
+    });
+    expect(rs.prevPair()).toBe(true);
+    expect(useReviewStore.getState().activePairIndex).toBe(0);
+
+    rs.setCandidatePairs([{ uid_l: '10', uid_r: '20', src_l: 's', src_r: 's' }], -5);
+    expect(useReviewStore.getState().activePairIndex).toBe(0);
+    expect(useReviewStore.getState().getActivePair()).toEqual({ uid_l: '10', uid_r: '20', src_l: 's', src_r: 's' });
+
+    rs.setActiveProjectId('proj_r');
+    expect(useReviewStore.getState().candidatePairs).toHaveLength(1);
+
+    rs.startBridgeInspection({
+      bridgeId: 'br_1',
+      pairs: [{ uid_l: 'b1', uid_r: 'b2', src_l: 'a', src_r: 'b' }],
+    });
+    expect(useReviewStore.getState()).toMatchObject({
+      activeRoundId: null,
+      activeBridgeId: 'br_1',
+      activeLabelSetId: 'ls1',
+      queueSource: 'bridge',
+      activePairIndex: 0,
+      labelledCount: 0,
+    });
+    rs.startBridgeInspection({
+      bridgeId: 'br_2',
+      labelSetId: 'ls_bridge',
+      pairs: [{ uid_l: 'b1', uid_r: 'b2', src_l: 'a', src_r: 'b' }],
+    });
+    expect(useReviewStore.getState().activeLabelSetId).toBe('ls_bridge');
+
+    vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    localStorage.setItem('fuse_reviewer_name', 'carol');
+    const pair = { uid_l: 'b1', uid_r: 'b2', src_l: 'a', src_r: 'b' };
+    const first = useReviewStore.getState().recordDecision(pair, 'unsure', 'First note');
+    const second = useReviewStore.getState().recordDecision(pair, 'match');
+    expect(first.clerical_match_score).toBeNull();
+    expect(first.reviewer).toBe('carol');
+    expect(first.scores_visible).toBe(false);
+    expect(second.timestamp).toBeGreaterThan(first.timestamp);
+    expect(second.note).toBe('First note');
+    expect(useReviewStore.getState().labelledCount).toBe(1);
+
+    const pk = generatePairKey('b1', 'b2', 'a', 'b');
+    useReviewStore.getState().markSubmissionFailed(pk, 'stale-err', first.timestamp);
+    expect(useReviewStore.getState().pendingSubmissions[pk]?.status).toBe('pending');
+    useReviewStore.getState().markSubmissionPersisted(pk, 'lbl_stale', first.timestamp);
+    expect(useReviewStore.getState().pendingSubmissions[pk]?.status).toBe('pending');
+
+    for (let i = 0; i < 52; i += 1) {
+      useReviewStore.getState().markSubmissionFailed(pk, `err_${i}`, second.timestamp);
+    }
+    expect(useReviewStore.getState().pendingSubmissions[pk]?.retryCount).toBe(52);
+    expect(useReviewStore.getState().submissionErrors).toHaveLength(50);
+
+    const otherPk = generatePairKey('x', 'y', 'a', 'b');
+    useReviewStore.setState((s) => ({
+      labelsByPairKey: {},
+      labelledCount: 0,
+      submissionErrors: [...s.submissionErrors.slice(-1), { pairKey: otherPk, error: 'keep', timestamp: 1 }],
+    }));
+    useReviewStore.getState().markSubmissionPersisted(pk, 'lbl_ok', second.timestamp);
+    expect(useReviewStore.getState().labelsByPairKey[pk]).toBeDefined();
+    expect(useReviewStore.getState().labelledCount).toBe(1);
+    expect(useReviewStore.getState().submissionErrors).toEqual([{ pairKey: otherPk, error: 'keep', timestamp: 1 }]);
+
+    useReviewStore.getState().recordDecision({ uid_l: 'p', uid_r: 'q', src_l: 'a', src_r: 'b' }, 'match');
+    const persister = vi.fn(async () => {});
+    await useReviewStore.getState().retryFailedSubmissions(persister);
+    expect(persister).not.toHaveBeenCalled();
+    expect(useReviewStore.getState().isPersisting).toBe(false);
+
+    useReviewStore.getState().resetReviewStore();
+    expect(useReviewStore.getState().activeBridgeId).toBeNull();
+    expect(useReviewStore.getState().candidatePairs).toEqual([]);
+    expect(useReviewStore.getState().getActivePair()).toBeNull();
+  });
+});
+
+describe('useReviewStore: forward/backward clocks, newer-label guard & mixed retry', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('covers backward clock monotonicity, newer-label guards, mixed retry, and getActivePair bounds', async () => {
+    const rs = useReviewStore.getState();
+    rs.setActiveRound('r0', 'ls0', [], 'uncertain', 5);
+    expect(useReviewStore.getState().activePairIndex).toBe(0);
+    rs.setCandidatePairs([], 5);
+    expect(useReviewStore.getState().activePairIndex).toBe(0);
+    rs.setCandidatePairs([{ uid_l: '1', uid_r: '2' }, { uid_l: '3', uid_r: '4' }], 99);
+    expect(useReviewStore.getState().activePairIndex).toBe(1);
+    useReviewStore.setState({ activePairIndex: -1 });
+    expect(useReviewStore.getState().getActivePair()).toBeNull();
+    useReviewStore.setState({ activePairIndex: 2 });
+    expect(useReviewStore.getState().getActivePair()).toBeNull();
+
+    const nowSpy = vi.spyOn(Date, 'now');
+    nowSpy.mockReturnValueOnce(5_000_000_000_000);
+    const p1 = { uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default' };
+    const e1 = useReviewStore.getState().recordDecision(p1, 'match');
+    nowSpy.mockReturnValueOnce(1_000);
+    const e2 = useReviewStore.getState().recordDecision(p1, 'non_match');
+    expect(e2.timestamp).toBe(e1.timestamp + 1);
+
+    const pk1 = generatePairKey('1', '2');
+    useReviewStore.setState((s) => ({
+      pendingSubmissions: {
+        ...s.pendingSubmissions,
+        [pk1]: { ...s.pendingSubmissions[pk1]!, timestamp: e1.timestamp },
+      },
+    }));
+    useReviewStore.getState().markSubmissionPersisted(pk1, 'l1', e1.timestamp);
+    expect(useReviewStore.getState().pendingSubmissions[pk1]).toBeDefined();
+    useReviewStore.getState().markSubmissionFailed(pk1, 'blocked', e1.timestamp);
+    expect(useReviewStore.getState().pendingSubmissions[pk1]?.status).toBe('pending');
+
+    useUIStore.getState().setSelectedProject('p_retry_mix');
+    const p2 = { uid_l: '3', uid_r: '4', src_l: 'default', src_r: 'default' };
+    const p3 = { uid_l: '5', uid_r: '6', src_l: 'default', src_r: 'default' };
+    const d1 = useReviewStore.getState().recordDecision(p1, 'match');
+    const d2 = useReviewStore.getState().recordDecision(p2, 'match');
+    useReviewStore.getState().recordDecision(p3, 'match');
+    useReviewStore.getState().markSubmissionFailed(generatePairKey('1', '2'), 'e1', d1.timestamp);
+    useReviewStore.getState().markSubmissionFailed(generatePairKey('3', '4'), 'e2', d2.timestamp);
+
+    const seen: string[] = [];
+    await useReviewStore.getState().retryFailedSubmissions(async (entry, ts) => {
+      seen.push(entry.uid_l);
+      useReviewStore.getState().markSubmissionPersisted(generatePairKey('1', '2'), 'ok1', ts);
+      useReviewStore.getState().markSubmissionPersisted(generatePairKey('3', '4'), 'ok2', d2.timestamp);
+    });
+    expect(seen).toEqual(['1']);
+    expect(useReviewStore.getState().isPersisting).toBe(false);
+
+    const d4 = useReviewStore.getState().recordDecision(p1, 'match');
+    const d5 = useReviewStore.getState().recordDecision(p2, 'match');
+    useReviewStore.getState().markSubmissionFailed(generatePairKey('1', '2'), 'e4', d4.timestamp);
+    useReviewStore.getState().markSubmissionFailed(generatePairKey('3', '4'), 'e5', d5.timestamp);
+    const seenThrow: string[] = [];
+    await useReviewStore.getState().retryFailedSubmissions(async (entry) => {
+      seenThrow.push(entry.uid_l);
+      useUIStore.getState().setSelectedProject('p_switched_throw');
+      throw new Error('aborted');
+    });
+    expect(seenThrow).toEqual(['1']);
+    expect(useReviewStore.getState().submissionErrors).toEqual([]);
+    expect(useReviewStore.getState().isPersisting).toBe(false);
+  });
+
+  it('tracks forward wall-clock timestamps and skips re-recorded retries', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(9_000_000_000_000);
+    const pair = { uid_l: '1', uid_r: '2', src_l: 's', src_r: 's' };
+    const rec = useReviewStore.getState().recordDecision(pair, 'match', 'KeepNote');
+    expect(rec.timestamp).toBe(9_000_000_000_000);
+    const pk = generatePairKey('1', '2', 's', 's');
+
+    useReviewStore.setState({ labelsByPairKey: {}, labelledCount: 0 });
+    useReviewStore.getState().markSubmissionPersisted(pk, 'l_bad', rec.timestamp - 1);
+    expect(useReviewStore.getState().pendingSubmissions[pk]).toBeDefined();
+    useReviewStore.getState().markSubmissionFailed(pk, 'bad', rec.timestamp - 1);
+    expect(useReviewStore.getState().pendingSubmissions[pk]?.status).toBe('pending');
+    useReviewStore.getState().markSubmissionPersisted(pk, 'l_ok', rec.timestamp);
+    expect(useReviewStore.getState().labelsByPairKey[pk]?.note).toBe('KeepNote');
+
+    const p2 = { uid_l: '3', uid_r: '4', src_l: 's', src_r: 's' };
+    useReviewStore.getState().recordDecision(p2, 'match');
+    let writes = 0;
+    const unsub = useReviewStore.subscribe(() => {
+      writes += 1;
+    });
+    await useReviewStore.getState().retryFailedSubmissions(async () => {});
+    unsub();
+    expect(writes).toBe(0);
+
+    const pk2 = generatePairKey('3', '4', 's', 's');
+    useReviewStore.getState().markSubmissionFailed(pk2, 'no-ts-err');
+    expect(useReviewStore.getState().pendingSubmissions[pk2]?.status).toBe('failed');
+
+    const p3 = { uid_l: '5', uid_r: '6', src_l: 's', src_r: 's' };
+    const r3 = useReviewStore.getState().recordDecision(p3, 'match');
+    const pk3 = generatePairKey('5', '6', 's', 's');
+    useReviewStore.getState().markSubmissionFailed(pk3, 'err3', r3.timestamp);
+    const retried: string[] = [];
+    await useReviewStore.getState().retryFailedSubmissions(async (entry) => {
+      retried.push(entry.uid_l);
+      if (entry.uid_l === '3') {
+        vi.spyOn(Date, 'now').mockReturnValue(9_000_000_000_500);
+        const newer = useReviewStore.getState().recordDecision(p3, 'non_match');
+        useReviewStore.getState().markSubmissionFailed(pk3, 'newer-err', newer.timestamp);
+      }
+    });
+    expect(retried).toEqual(['3']);
+  });
+});

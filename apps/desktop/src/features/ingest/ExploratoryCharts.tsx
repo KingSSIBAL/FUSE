@@ -191,7 +191,13 @@ export interface SampleRecordsCardProps {
 const EMPTY_SAMPLE_ROWS: Array<Record<string, unknown>> = [];
 
 export function SampleRecordsCard({
-  activeSource, projectMatched, displayedColumns, sampleRecords = EMPTY_SAMPLE_ROWS, samplePageIndex, onPageChange, doneAt,
+  activeSource,
+  projectMatched,
+  displayedColumns,
+  sampleRecords = EMPTY_SAMPLE_ROWS,
+  samplePageIndex,
+  onPageChange,
+  doneAt,
 }: SampleRecordsCardProps): React.JSX.Element {
   const { client } = useEngine();
   const selectedProject = useUIStore((s) => s.selectedProject);

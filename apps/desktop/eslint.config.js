@@ -64,6 +64,31 @@ export default tseslint.config(
     rules: {
       ...reactHooks.configs.recommended.rules,
       'max-lines': ['error', { max: 600, skipBlankLines: true, skipComments: true }],
+      'max-len': [
+        'error',
+        {
+          code: 120,
+          ignoreStrings: true,
+          ignoreTemplateLiterals: true,
+          ignoreRegExpLiterals: true,
+          ignoreUrls: true,
+          ignoreComments: true,
+        },
+      ],
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            { name: 'recharts', message: 'Banned by GEMINI.md §2; use VegaChart / vega-embed.' },
+            { name: 'plotly', message: 'Banned by GEMINI.md §2; use VegaChart / vega-embed.' },
+            { name: 'plotly.js', message: 'Banned by GEMINI.md §2; use VegaChart / vega-embed.' },
+            { name: '@xyflow/react', message: 'Banned by GEMINI.md §2; use Mantine + @dnd-kit.' },
+            { name: 'reactflow', message: 'Banned by GEMINI.md §2; use Mantine + @dnd-kit.' },
+            { name: 'react-flow-renderer', message: 'Banned by GEMINI.md §2; use Mantine + @dnd-kit.' },
+            { name: 'framer-motion', message: 'Banned by GEMINI.md §2; use CSS transitions (120-200ms ease-out).' },
+          ],
+        },
+      ],
       'react-refresh/only-export-components': ['warn', { allowConstantExport: true }],
       'boundaries/dependencies': [
         'error',
@@ -148,7 +173,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ['src/{api,charts,components,features,hooks,stages,state}/**/*.test.{ts,tsx}'],
+    files: ['src/**/*.test.{ts,tsx}'],
     plugins: { '@vitest': vitest },
     rules: {
       'max-lines-per-function': ['error', { max: 120, skipBlankLines: true, skipComments: true }],
