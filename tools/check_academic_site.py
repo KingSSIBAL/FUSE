@@ -299,15 +299,15 @@ def check_academic_site(repo_root: Path = REPO_ROOT) -> list[str]:
 
     _parse_and_check_html_pages(repo_root, errors)
 
-    css_path = repo_root / "site/assets/styles.css"
-    if css_path.is_file():
-        _check_css_urls(
-            "site/assets/styles.css",
-            css_path.read_text(encoding="utf-8"),
-            css_path.parent,
-            (repo_root / "site").resolve(),
-            errors,
-        )
+    assets_dir = repo_root / "site/assets"
+    if assets_dir.is_dir():
+        site_root = (repo_root / "site").resolve()
+        for css_path in sorted(assets_dir.glob("*.css")):
+            rel_css = f"site/assets/{css_path.name}"
+            css_text = css_path.read_text(encoding="utf-8")
+            if rel_css not in ALL_EXPECTED:
+                _check_banned_strings(rel_css, css_text, errors)
+            _check_css_urls(rel_css, css_text, css_path.parent, site_root, errors)
 
     _check_yaml_files(repo_root, errors)
 

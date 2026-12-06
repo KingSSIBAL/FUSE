@@ -87,6 +87,7 @@ ignore = ["E501", "UP046", "S311", "S310"]
 "aiohttp" = { msg = "Runtime network libraries are banned (NFR-S1)." }
 "splink_datasets" = { msg = "Runtime splink_datasets downloads are banned (NFR-S1)." }
 "splink.splink_datasets" = { msg = "Runtime splink_datasets downloads are banned (NFR-S1)." }
+"splink.datasets" = { msg = "Runtime splink.datasets downloads are banned (NFR-S1)." }
 "plotly" = { msg = "Plotly is banned; use vega-embed (GEMINI.md §2)." }
 
 [tool.ruff.lint.flake8-type-checking]
