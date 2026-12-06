@@ -12,7 +12,6 @@ from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
-from itertools import combinations
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
@@ -855,20 +854,7 @@ def _fd_temp_tables(cur: Any, tbl: str, fd_groups: Sequence[Sequence[str]], attr
                 su.drop_rel(cur, fd_tbl)
 
 
-def _fd_dep_subset_cte_sql(q_fd: str, f_cols: str, f_order: str, subset_cols: tuple[str, ...]) -> str:
-    if len(subset_cols) == 1:
-        qc = su.escape_identifier(subset_cols[0])
-        return f"SELECT {f_cols} FROM {q_fd} f SEMI JOIN (SELECT DISTINCT {qc} FROM b WHERE {qc} IS NOT NULL) s ON f.{qc} = s.{qc} QUALIFY ROW_NUMBER() OVER (PARTITION BY f.{qc} ORDER BY {f_order}) = 1"  # noqa: S608
-    qcs = [su.escape_identifier(c) for c in subset_cols]
-    first_sub = f"(SELECT DISTINCT __cid, {qcs[0]} FROM b WHERE {qcs[0]} IS NOT NULL) b0"  # noqa: S608
-    joins = " ".join(f"JOIN (SELECT DISTINCT __cid, {qc} FROM b WHERE {qc} IS NOT NULL) b{i} ON b0.__cid = b{i}.__cid" for i, qc in enumerate(qcs[1:], start=1))  # noqa: S608
-    sel_sub = ", ".join(f"b{i}.{qc}" for i, qc in enumerate(qcs))
-    on_sub = " AND ".join(f"f.{qc} = s.{qc}" for qc in qcs)
-    part_sub = ", ".join(f"f.{qc}" for qc in qcs)
-    return f"SELECT {f_cols} FROM {q_fd} f SEMI JOIN (SELECT DISTINCT {sel_sub} FROM {first_sub} {joins}) s ON {on_sub} QUALIFY ROW_NUMBER() OVER (PARTITION BY {part_sub} ORDER BY {f_order}) = 1"  # noqa: S608
-
-
-def _load_batch_fd_indices(cur: Any, fd_tables: Mapping[tuple[str, ...], tuple[str, tuple[Any, ...]]], batch_tbl: str, batch_where: str, cid_expr: str = "CAST(cluster_id AS VARCHAR)") -> dict[tuple[str, ...], _FDGroupIndex]:
+def _load_batch_fd_indices(cur: Any, fd_tables: Mapping[tuple[str, ...], tuple[str, tuple[Any, ...]]], batch_tbl: str, batch_where: str) -> dict[tuple[str, ...], _FDGroupIndex]:
     if not fd_tables:
         return {}
     indices: dict[tuple[str, ...], _FDGroupIndex] = {}
@@ -879,19 +865,19 @@ def _load_batch_fd_indices(cur: Any, fd_tables: Mapping[tuple[str, ...], tuple[s
         f_cols = ", ".join(f"f.{su.escape_identifier(c)}" for c in g_cols)
         f_order = _fd_canon_order_sql(g_cols, alias="f")
         qc0 = su.escape_identifier(g_cols[0])
-        dep_cols = g_cols[1:]
-        subsets: list[tuple[str, ...]] = [(c,) for c in dep_cols]
-        if len(g_cols) <= 4:
-            for r in range(2, len(dep_cols) + 1):
-                subsets.extend(combinations(dep_cols, r))
+        dep_qcs = [su.escape_identifier(c) for c in g_cols[1:]]
+        val_ctes = [f"v{i} AS (SELECT DISTINCT {qc} FROM b WHERE {qc} IS NOT NULL)" for i, qc in enumerate(dep_qcs, start=1)]  # noqa: S608
+        joins = " ".join(f"LEFT JOIN v{i} s{i} ON f.{qc} = s{i}.{qc}" for i, qc in enumerate(dep_qcs, start=1))
+        not_null = " OR ".join(f"s{i}.{qc} IS NOT NULL" for i, qc in enumerate(dep_qcs, start=1))
+        part_by = ", ".join(f"s{i}.{qc}" for i, qc in enumerate(dep_qcs, start=1))
         ctes = [
-            f"b AS (SELECT {cid_expr} AS __cid, {q_cols} FROM {q_batch} WHERE {batch_where})",  # noqa: S608
+            f"b AS (SELECT {q_cols} FROM {q_batch} WHERE {batch_where})",  # noqa: S608
+            *val_ctes,
             f"q0 AS (SELECT {f_cols} FROM {q_fd} f SEMI JOIN (SELECT DISTINCT {qc0} FROM b WHERE {qc0} IS NOT NULL) s ON f.{qc0} = s.{qc0})",  # noqa: S608
+            f"q_dep AS (SELECT {f_cols} FROM {q_fd} f {joins} WHERE {not_null} QUALIFY ROW_NUMBER() OVER (PARTITION BY {part_by} ORDER BY {f_order}) = 1)",  # noqa: S608
         ]
-        for idx_s, sub in enumerate(subsets, start=1):
-            ctes.append(f"q{idx_s} AS ({_fd_dep_subset_cte_sql(q_fd, f_cols, f_order, sub)})")
-        unions = " UNION ".join(f"SELECT {q_cols} FROM q{i}" for i in range(len(subsets) + 1))  # noqa: S608
-        rows = [tuple(r) for r in cur.execute(f"WITH {', '.join(ctes)} {unions}").fetchall()]
+        sql = f"WITH {', '.join(ctes)} SELECT {q_cols} FROM q0 UNION SELECT {q_cols} FROM q_dep"  # noqa: S608
+        rows = [tuple(r) for r in cur.execute(sql).fetchall()]
         indices[g_cols] = _FDGroupIndex(rows, len(g_cols), global_min=global_min)
     return indices
 
@@ -1163,7 +1149,7 @@ def _resolve_golden_chunk(
     grouped: dict[str, list[dict[str, Any]]] = {}
     for raw in raw_rows:
         grouped.setdefault(str(raw[0]), []).append(dict(zip(work_cols, raw[1:], strict=True)))
-    fd_indices = _load_batch_fd_indices(cur, fd_tables, work_tbl, f"__cid_rk BETWEEN {lo} AND {hi}", cid_expr="__cid") if fd_tables else {}
+    fd_indices = _load_batch_fd_indices(cur, fd_tables, work_tbl, f"__cid_rk BETWEEN {lo} AND {hi}") if fd_tables else {}
     batch_rows: list[dict[str, Any]] = []
     conflicted = 0
     for cid, recs in grouped.items():
@@ -1235,7 +1221,7 @@ def _materialize_mi_edges_temp(cur: Any, store: Any, raw_mv: Any, use_comp: bool
     q_edges, q_nodes = su.escape_identifier(edges_tbl), su.escape_identifier(nodes_tbl)
     cur.execute(
         f"CREATE OR REPLACE TEMP TABLE {q_edges} AS "  # noqa: S608
-        f"SELECT {sp_l} AS u, {sp_r} AS v, {prob_expr} AS prob, ROW_NUMBER() OVER ()::BIGINT AS eid "
+        f"SELECT {sp_l} AS u, {sp_r} AS v, {prob_expr} AS prob, ROW_NUMBER() OVER (PARTITION BY {sp_l}, {sp_r} ORDER BY {prob_expr})::BIGINT AS eid "
         f"FROM {sp_ref} s "
         f"SEMI JOIN {q_nodes} n1 ON {sp_l} = n1.node "
         f"SEMI JOIN {q_nodes} n2 ON {sp_r} = n2.node "

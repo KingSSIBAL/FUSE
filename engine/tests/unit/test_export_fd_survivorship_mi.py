@@ -583,3 +583,57 @@ def test_enriched_clusters_view_has_no_select_star(temp_project_store: Any) -> N
     res_pref = preview_golden_records(con, temp_project_store, SurvivorshipConfig(enabled=True))
     assert res_pref["preview"][0]["cluster_size"] == 2
     assert res_pref["preview"][0]["golden_record"]["name"] in {"Alice", "Bob"}
+
+
+def test_posterior_mi_seed_reproducibility_invariant_to_scored_pairs_row_order(temp_project_store: Any) -> None:
+    """Verify F-076: Posterior MI draws are invariant to scored_pairs insertion/scan order for the same seed."""
+    import threading
+
+    from fused_engine.export import run_export_job
+    from fused_engine.jobs.context import JobContext
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, name VARCHAR)")
+    con.executemany("INSERT INTO clusters VALUES (?, ?, ?)", [(f"c{i}", f"u{i}", f"N{i}") for i in range(1, 9)])
+    edge_rows = [("u1", "u2", 0.5), ("u1", "u2", 0.35), ("u2", "u3", 0.6), ("u3", "u4", 0.45), ("u5", "u6", 0.55), ("u6", "u7", 0.4), ("u7", "u8", 0.5)]
+
+    con.execute("CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)")
+    con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", edge_rows)
+    out_fwd = run_export_job(JobContext("j_mi_fwd", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "mi_fwd.parquet", "mi_imputations": 8}, temp_project_store, threading.Event()))
+
+    con.execute("CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)")
+    con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", list(reversed(edge_rows)))
+    out_rev = run_export_job(JobContext("j_mi_rev", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "mi_rev.parquet", "mi_imputations": 8}, temp_project_store, threading.Event()))
+
+    rows_fwd = con.execute(f"SELECT imputation_id, cluster_id, unique_id FROM read_parquet('{out_fwd.as_posix()}') ORDER BY 1, 3").fetchall()
+    rows_rev = con.execute(f"SELECT imputation_id, cluster_id, unique_id FROM read_parquet('{out_rev.as_posix()}') ORDER BY 1, 3").fetchall()
+    assert rows_fwd == rows_rev
+
+
+def test_fd_mpd_five_column_group_matches_exact_optimum(temp_project_store: Any) -> None:
+    """Verify F-109: >=5-column FD groups find exact multi-column dependent intersections via match-signature partitioning."""
+    from fused_engine.export import preview_golden_records
+    from fused_engine.schemas import SurvivorshipConfig
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        """
+        CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, a VARCHAR, b VARCHAR, c VARCHAR, d VARCHAR, e VARCHAR);
+        INSERT INTO clusters VALUES
+            ('c0', 'u1', NULL, 'B1', 'C1', NULL, NULL),
+            ('c0', 'u2', NULL, 'B1', 'C1', NULL, NULL),
+            ('c1', 'u3', 'a1', 'B1', 'C0', 'D0', 'E0'),
+            ('c2', 'u4', 'a2', 'B0', 'C1', 'D0', 'E0'),
+            ('c3', 'u5', 'a3', 'B1', 'C1', 'D0', 'E0'),
+            ('c4', 'u6', 'a4', 'B1', 'C1', 'D9', 'E9');
+        """
+    )
+    surv = SurvivorshipConfig(enabled=True, default_strategy="fd_mpd", fd_groups=[["a", "b", "c", "d", "e"]])
+    res = preview_golden_records(con, temp_project_store, surv, limit=5)
+    c0_golden = next(item["golden_record"] for item in res["preview"] if item["cluster_id"] == "c0")
+    exact = resolve_golden_record_fd_mpd(
+        [{"a": None, "b": "B1", "c": "C1", "d": None, "e": None}, {"a": None, "b": "B1", "c": "C1", "d": None, "e": None}],
+        ("a", "b", "c", "d", "e"),
+        valid_fd_tuples=[("a1", "B1", "C0", "D0", "E0"), ("a2", "B0", "C1", "D0", "E0"), ("a3", "B1", "C1", "D0", "E0"), ("a4", "B1", "C1", "D9", "E9")],
+    )
+    assert c0_golden == exact == {"a": "a3", "b": "B1", "c": "C1", "d": "D0", "e": "E0"}
