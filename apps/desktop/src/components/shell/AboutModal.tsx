@@ -235,10 +235,24 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
           keepMounted={false}
         >
           <Tabs.List>
-            <Tabs.Tab value="overview" leftSection={<Info className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />}>
+            <Tabs.Tab
+              value="overview"
+              leftSection={<Info
+                className="w-3.5 h-3.5"
+                strokeWidth={1.5}
+                aria-hidden="true"
+              />}
+            >
               Overview
             </Tabs.Tab>
-            <Tabs.Tab value="runtime" leftSection={<Cpu className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />}>
+            <Tabs.Tab
+              value="runtime"
+              leftSection={<Cpu
+                className="w-3.5 h-3.5"
+                strokeWidth={1.5}
+                aria-hidden="true"
+              />}
+            >
               Runtime &amp; licenses
             </Tabs.Tab>
           </Tabs.List>
@@ -266,7 +280,10 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
                 </p>
               </section>
 
-              <section aria-label="Project and research links" className="rounded-lg border border-border bg-card divide-y divide-border">
+              <section
+                aria-label="Project and research links"
+                className="rounded-lg border border-border bg-card divide-y divide-border"
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
                   <div className="min-w-0 space-y-0.5">
                     <div className="text-xs font-medium text-foreground">Source repository</div>

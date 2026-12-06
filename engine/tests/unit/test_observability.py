@@ -25,7 +25,15 @@ from fused_engine.cache import cache, fused_key_builder, get_cache_size, invalid
 from fused_engine.jobs.context import CancellableCursor, get_recent_sql_traces
 from fused_engine.jobs.events import event_bus
 from fused_engine.jobs.manager import job_manager
-from fused_engine.logging import _jl, bind_context_vars, clear_context_vars, job_file_log_context, redact_sql_literals, scrub_pii_paths_and_tokens, scrub_value
+from fused_engine.logging import (
+    _jl,
+    bind_context_vars,
+    clear_context_vars,
+    job_file_log_context,
+    redact_sql_literals,
+    scrub_pii_paths_and_tokens,
+    scrub_value,
+)
 from fused_engine.storage.models import Job, JobCheckpoint
 from fused_engine.storage.store import ProjectStore
 
@@ -70,17 +78,34 @@ def test_zero_pii_redaction_and_json_line_whitelist(monkeypatch: pytest.MonkeyPa
     assert nested_scrubbed["tup"][1:] == (7, True, None)
     assert all(leak not in json.dumps(nested_scrubbed, default=str) for leak in (email, ssn, token))
 
-    jl_std = _jl(json.dumps({"message": "ok", "event": {"nested": {"mail": "secret@example.com", "tok": token}}}), token)
+    jl_std = _jl(
+        json.dumps({"message": "ok", "event": {"nested": {"mail": "secret@example.com", "tok": token}}}), token
+    )
     jl_custom = _jl(json.dumps({"nested": {"mail": "secret@example.com", "path": rf"C:\Users\{user}\a.csv"}}), token)
     assert all(leak not in jl_std and leak not in jl_custom for leak in ("secret@example.com", token, user))
 
     jl_custom_fields = _jl(
-        json.dumps({"timestamp": "2026-01-01T00:00:00Z", "level": "INFO", "message": "job done", "duration_ms": 120, "pair_count": 50, "custom_note": f"Analyst note with token {token} and C:\\Users\\{user}\\a.txt"}), token
+        json.dumps(
+            {
+                "timestamp": "2026-01-01T00:00:00Z",
+                "level": "INFO",
+                "message": "job done",
+                "duration_ms": 120,
+                "pair_count": 50,
+                "custom_note": f"Analyst note with token {token} and C:\\Users\\{user}\\a.txt",
+            }
+        ),
+        token,
     )
     d_custom = json.loads(jl_custom_fields)
     assert list(d_custom.keys()) == ["timestamp", "level", "message"]
 
-    fwd_payload = {"timestamp": "2026-11-14T00:00:00Z", "message": "loaded", "event": {"path": "C:/Users/OtherAnalyst/input.csv", "items": ["C:/Users/OtherAnalyst/a.csv", token]}, "secret_extra": "should_be_stripped"}
+    fwd_payload = {
+        "timestamp": "2026-11-14T00:00:00Z",
+        "message": "loaded",
+        "event": {"path": "C:/Users/OtherAnalyst/input.csv", "items": ["C:/Users/OtherAnalyst/a.csv", token]},
+        "secret_extra": "should_be_stripped",
+    }
     fwd_parsed = json.loads(_jl(json.dumps(fwd_payload), token))
     assert list(fwd_parsed.keys()) == ["timestamp", "message", "event"]
     assert "OtherAnalyst" not in json.dumps(fwd_parsed)
@@ -94,13 +119,36 @@ def _seed_canary_store(store: ProjectStore, ssn: str, email: str, name: str, use
         {
             "link_mode": "link_only",
             "sources": [{"name": name, "path": rf"C:\Users\{user}\Desktop\secret_customers.csv"}],
-            "macros": [{"id": "m1", "name": name, "input_column": name, "output_column": "c", "steps": [{"type": "trim", "params": {"s": email}}]}],
+            "macros": [
+                {
+                    "id": "m1",
+                    "name": name,
+                    "input_column": name,
+                    "output_column": "c",
+                    "steps": [{"type": "trim", "params": {"s": email}}],
+                }
+            ],
         }
     )
     store.write_config(cfg)
     with store.uow() as s:
-        jb = Job(id="job-c1", kind="profile", params_json={"v": name, "e": email}, status="failed", progress=0.5, error=rf"Fail '{name}' C:\Users\{user}\x.csv")
-        cp = JobCheckpoint(job_id="job-c1", step="block_slice", chunk_key="slice_1_of_1", status="done", output_path=rf"C:\Users\{user}\p\blocked_slice_1_part_0.parquet", row_count=42, duration_ms=12)
+        jb = Job(
+            id="job-c1",
+            kind="profile",
+            params_json={"v": name, "e": email},
+            status="failed",
+            progress=0.5,
+            error=rf"Fail '{name}' C:\Users\{user}\x.csv",
+        )
+        cp = JobCheckpoint(
+            job_id="job-c1",
+            step="block_slice",
+            chunk_key="slice_1_of_1",
+            status="done",
+            output_path=rf"C:\Users\{user}\p\blocked_slice_1_part_0.parquet",
+            row_count=42,
+            duration_ms=12,
+        )
         s.add_all([jb, cp])
 
 
@@ -115,7 +163,9 @@ def test_zero_pii_diagnostics_snapshot_and_bundle_scrubbing(tmp_path: Path, monk
         _seed_canary_store(store, ssn, email, name, user)
         bind_context_vars(job_id="job-c1")
         with job_file_log_context(store.logs_dir, "job-c1") as lf:
-            logging.getLogger("fused_engine.canary").error("Reject '%s' %s %s C:\\Users\\%s\\r.csv", name, email, token, user)
+            logging.getLogger("fused_engine.canary").error(
+                "Reject '%s' %s %s C:\\Users\\%s\\r.csv", name, email, token, user
+            )
             assert lf is not None
             assert lf.exists()
         clear_context_vars()
@@ -156,8 +206,18 @@ def test_ttl_cache_key_builder_scoping(tmp_path: Path) -> None:
 
     s1 = MagicMock(project_dir=tmp_path / "p1")
     s2 = MagicMock(project_dir=tmp_path / "p2")
-    k1 = fused_key_builder(_sample, namespace="ns", args=(1,), kwargs={"store": s1, "p": tmp_path / "a.csv", "__fused_cache_request": MagicMock()})
-    k1_dup = fused_key_builder(_sample, namespace="ns", args=(1,), kwargs={"store": MagicMock(project_dir=tmp_path / "p1"), "p": tmp_path / "a.csv"})
+    k1 = fused_key_builder(
+        _sample,
+        namespace="ns",
+        args=(1,),
+        kwargs={"store": s1, "p": tmp_path / "a.csv", "__fused_cache_request": MagicMock()},
+    )
+    k1_dup = fused_key_builder(
+        _sample,
+        namespace="ns",
+        args=(1,),
+        kwargs={"store": MagicMock(project_dir=tmp_path / "p1"), "p": tmp_path / "a.csv"},
+    )
     k2 = fused_key_builder(_sample, namespace="ns", args=(1,), kwargs={"store": s2, "p": tmp_path / "a.csv"})
     assert k1.startswith("ns:")
     assert k1 == k1_dup
@@ -349,8 +409,24 @@ def test_system_sse_replay_and_checkpoints(temp_project_store: ProjectStore) -> 
         s.flush()
         s.add_all(
             [
-                JobCheckpoint(job_id="j_done", step="step_a", chunk_key="c1", status="done", output_path="a.parquet", row_count=10, duration_ms=5),
-                JobCheckpoint(job_id="j_done", step="step_b", chunk_key="c2", status="done", output_path="b.parquet", row_count=20, duration_ms=7),
+                JobCheckpoint(
+                    job_id="j_done",
+                    step="step_a",
+                    chunk_key="c1",
+                    status="done",
+                    output_path="a.parquet",
+                    row_count=10,
+                    duration_ms=5,
+                ),
+                JobCheckpoint(
+                    job_id="j_done",
+                    step="step_b",
+                    chunk_key="c2",
+                    status="done",
+                    output_path="b.parquet",
+                    row_count=20,
+                    duration_ms=7,
+                ),
             ]
         )
         s.commit()
@@ -362,8 +438,12 @@ def test_system_sse_replay_and_checkpoints(temp_project_store: ProjectStore) -> 
 
     try:
         with TestClient(app, base_url="http://127.0.0.1", headers=auth_hdrs) as test_client:
-            ev1 = event_bus.publish_job_event("job.progress", job_id="j_sse", kind="profile", progress=0.25, message="p1")
-            ev2 = event_bus.publish_job_event("job.progress", job_id="j_sse", kind="profile", progress=0.50, message="p2")
+            ev1 = event_bus.publish_job_event(
+                "job.progress", job_id="j_sse", kind="profile", progress=0.25, message="p1"
+            )
+            ev2 = event_bus.publish_job_event(
+                "job.progress", job_id="j_sse", kind="profile", progress=0.50, message="p2"
+            )
             ev3 = event_bus.publish_job_event("job.done", job_id="j_sse", kind="profile", progress=1.0, message="p3")
 
             r_hdr = test_client.get("/api/v1/jobs/events?job_id=j_sse&limit=2", headers={"Last-Event-ID": str(ev1.seq)})
@@ -372,7 +452,10 @@ def test_system_sse_replay_and_checkpoints(temp_project_store: ProjectStore) -> 
             assert f"id: {ev3.seq}" in r_hdr.text
             assert f"id: {ev1.seq}" not in r_hdr.text
 
-            r_qry = test_client.get(f"/api/v1/jobs/events?job_id=j_sse&last_event_id={ev2.seq}&limit=1", headers={"Last-Event-ID": "not-an-int"})
+            r_qry = test_client.get(
+                f"/api/v1/jobs/events?job_id=j_sse&last_event_id={ev2.seq}&limit=1",
+                headers={"Last-Event-ID": "not-an-int"},
+            )
             assert r_qry.status_code == 200
             assert f"id: {ev3.seq}" in r_qry.text
             assert f"id: {ev2.seq}" not in r_qry.text

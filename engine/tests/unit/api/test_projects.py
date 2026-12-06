@@ -20,10 +20,22 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.asyncio
-async def test_relative_project_path_traversal_rejected_by_endpoints(client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_relative_project_path_traversal_rejected_by_endpoints(
+    client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify relative project paths cannot escape the managed projects directory via create or open endpoints."""
     monkeypatch.setenv("FUSED_DATA_DIR", str(tmp_path))
-    for bad_path in ("../outside", "projects/../WebView2Data", "projects/..", "projects", ".", "C:relative", r"\\evil-smb\share\proj", r"\\.\C:\proj", "a" * 35_000):
+    for bad_path in (
+        "../outside",
+        "projects/../WebView2Data",
+        "projects/..",
+        "projects",
+        ".",
+        "C:relative",
+        r"\\evil-smb\share\proj",
+        r"\\.\C:\proj",
+        "a" * 35_000,
+    ):
         r_create = await client.post("/api/v1/projects/create", json={"name": "Bad", "path": bad_path})
         assert r_create.status_code == 400, (bad_path, r_create.text)
         assert r_create.json()["code"] == "INVALID_PROJECT_PATH"
@@ -50,7 +62,9 @@ async def test_febrl3_split_in_memory_temp_dir_does_not_crash(client: AsyncClien
         pq.write_table(table, dummy_febrl3)
 
         mock_pipe = MagicMock()
-        mock_pipe.ingest_source.side_effect = lambda source_name, file_path, unique_id_col: MagicMock(source_name=source_name, row_count=1)
+        mock_pipe.ingest_source.side_effect = lambda source_name, file_path, unique_id_col: MagicMock(
+            source_name=source_name, row_count=1
+        )
 
         with (
             patch("fused_engine.api.routers.projects_query.resolve_resources_dir", return_value=tmp_path),
@@ -68,20 +82,32 @@ async def test_febrl3_split_in_memory_temp_dir_does_not_crash(client: AsyncClien
 
 
 @pytest.mark.asyncio
-async def test_preset_load_preserves_open_store_on_error_invalidates_cache_and_commented_explain(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_preset_load_preserves_open_store_on_error_invalidates_cache_and_commented_explain(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify preset load validates before closing open store, invalidates cache, and commented EXPLAIN succeeds."""
     bad_file = tmp_path / "not_a_dir.txt"
     bad_file.write_text("x", encoding="utf-8")
 
-    r_file = await client.post("/api/v1/projects/datasets/fake_1000/load", params={"create_or_switch": "true"}, json={"create_or_switch": True, "path": str(bad_file)})
+    r_file = await client.post(
+        "/api/v1/projects/datasets/fake_1000/load",
+        params={"create_or_switch": "true"},
+        json={"create_or_switch": True, "path": str(bad_file)},
+    )
     assert r_file.status_code == 400
     assert r_file.json()["code"] == "INVALID_PROJECT_PATH"
     assert get_optional_store() is temp_project_store
 
     locked_dir = tmp_path / "locked_preset"
     locked_dir.mkdir()
-    with patch("fused_engine.api.routers.projects_crud.ProjectStore.open_project", side_effect=ProjectLockError("locked")):
-        r_lock = await client.post("/api/v1/projects/datasets/fake_1000/load", params={"create_or_switch": "true"}, json={"create_or_switch": True, "path": str(locked_dir)})
+    with patch(
+        "fused_engine.api.routers.projects_crud.ProjectStore.open_project", side_effect=ProjectLockError("locked")
+    ):
+        r_lock = await client.post(
+            "/api/v1/projects/datasets/fake_1000/load",
+            params={"create_or_switch": "true"},
+            json={"create_or_switch": True, "path": str(locked_dir)},
+        )
     assert r_lock.status_code == 409
     assert r_lock.json()["code"] == "PROJECT_LOCKED"
     assert get_optional_store() is temp_project_store
@@ -89,7 +115,9 @@ async def test_preset_load_preserves_open_store_on_error_invalidates_cache_and_c
     new_dir = tmp_path / "activated_proj"
     r_act = await client.post("/api/v1/projects/create", json={"path": str(new_dir), "name": "Activated Proj"})
     assert r_act.status_code == 200
-    assert (await client.post("/api/v1/projects", json={"path": str(tmp_path / "dead_alias"), "name": "Dead"})).status_code in (404, 405)
+    assert (
+        await client.post("/api/v1/projects", json={"path": str(tmp_path / "dead_alias"), "name": "Dead"})
+    ).status_code in (404, 405)
     reopened_store: ProjectStore | None = None
     try:
         active_store = get_optional_store()
@@ -103,7 +131,10 @@ async def test_preset_load_preserves_open_store_on_error_invalidates_cache_and_c
         set_active_store(reopened_store)
 
     try:
-        with patch("fused_engine.api.routers.projects_query.invalidate_cache_sync") as mock_inv, patch("fused_engine.profile.submit_profile_job", return_value="job_prof_preset") as mock_prof:
+        with (
+            patch("fused_engine.api.routers.projects_query.invalidate_cache_sync") as mock_inv,
+            patch("fused_engine.profile.submit_profile_job", return_value="job_prof_preset") as mock_prof,
+        ):
             r_load = await client.post("/api/v1/projects/datasets/fake_1000/load")
             assert r_load.status_code == 200
             mock_inv.assert_called()
@@ -120,7 +151,11 @@ async def test_preset_load_preserves_open_store_on_error_invalidates_cache_and_c
 
 def test_update_project_settings_normalizes_and_maps_link_mode(temp_project_store: ProjectStore) -> None:
     """Verify update_project_settings strips whitespace and maps link_dedupe -> link_and_dedupe."""
-    for raw, expected in ((" link_only ", "link_only"), ("link_dedupe", "link_and_dedupe"), ("dedupe_only", "dedupe_only")):
+    for raw, expected in (
+        (" link_only ", "link_only"),
+        ("link_dedupe", "link_and_dedupe"),
+        ("dedupe_only", "dedupe_only"),
+    ):
         update_project_settings(ProjectSettings(link_mode=raw), store=temp_project_store)
         assert temp_project_store.read_config()["link_mode"] == expected
 
@@ -138,7 +173,9 @@ def test_projects_seed_zero_preserved_in_settings_and_config(temp_project_store:
 
 
 @pytest.mark.asyncio
-async def test_preset_load_rejects_whitespace_path_without_cwd_write(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_preset_load_rejects_whitespace_path_without_cwd_write(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify whitespace-only body.path is rejected with 400 INVALID_PROJECT_PATH without writing project files to CWD."""
     cwd_probe = tmp_path / "cwd_probe"
     cwd_probe.mkdir()
@@ -146,7 +183,11 @@ async def test_preset_load_rejects_whitespace_path_without_cwd_write(client: Asy
 
     for blank in ("   ", "\t\n"):
         for create_or_switch in (False, True):
-            r = await client.post("/api/v1/projects/datasets/fake_1000/load", params={"create_or_switch": str(create_or_switch).lower()}, json={"create_or_switch": create_or_switch, "path": blank})
+            r = await client.post(
+                "/api/v1/projects/datasets/fake_1000/load",
+                params={"create_or_switch": str(create_or_switch).lower()},
+                json={"create_or_switch": create_or_switch, "path": blank},
+            )
             assert r.status_code == 400
             assert r.json()["code"] == "INVALID_PROJECT_PATH"
             assert get_optional_store() is temp_project_store
@@ -155,11 +196,23 @@ async def test_preset_load_rejects_whitespace_path_without_cwd_write(client: Asy
 
 
 @pytest.mark.asyncio
-async def test_update_project_settings_governor_overrides_and_charts_cache_invalidation(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_update_project_settings_governor_overrides_and_charts_cache_invalidation(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify PUT /api/v1/projects/settings sets/clears governor overrides and invalidates charts cache."""
     cases: list[tuple[dict[str, Any], int | None, int | None, dict[str, Any]]] = [
-        ({"governor_memory_limit_mb": 1024, "governor_threads": 4}, 1024 * 1024 * 1024, 4, {"governor_memory_limit_mb": 1024, "governor_threads": 4}),
-        ({"link_mode": "link_only"}, 1024 * 1024 * 1024, 4, {"governor_memory_limit_mb": 1024, "governor_threads": 4, "link_mode": "link_only"}),
+        (
+            {"governor_memory_limit_mb": 1024, "governor_threads": 4},
+            1024 * 1024 * 1024,
+            4,
+            {"governor_memory_limit_mb": 1024, "governor_threads": 4},
+        ),
+        (
+            {"link_mode": "link_only"},
+            1024 * 1024 * 1024,
+            4,
+            {"governor_memory_limit_mb": 1024, "governor_threads": 4, "link_mode": "link_only"},
+        ),
         ({"governor_memory_limit_mb": None}, None, 4, {"governor_threads": 4}),
         ({"governor_threads": None}, None, None, {}),
     ]
@@ -182,7 +235,9 @@ async def test_update_project_settings_governor_overrides_and_charts_cache_inval
 
 def test_null_config_lists_in_normalize_outputs_projects_and_review(temp_project_store: ProjectStore) -> None:
     """Verify null config list keys do not trigger TypeError/ValidationError."""
-    temp_project_store.write_config({**temp_project_store.read_config(), "macros": None, "comparisons": None, "blocking": None, "sources": None})
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "macros": None, "comparisons": None, "blocking": None, "sources": None}
+    )
     cfg_pydantic = get_project_config(store=temp_project_store)
     assert cfg_pydantic.macros == []
     assert cfg_pydantic.comparisons == []
@@ -232,7 +287,9 @@ def test_get_project_config_and_update_settings_tolerate_null_yaml_fields(temp_p
 
 
 @pytest.mark.asyncio
-async def test_null_sources_profile_null_name_force_switch_drain_and_preset_invalidation(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_null_sources_profile_null_name_force_switch_drain_and_preset_invalidation(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify null sources in POST /profile, null name coalescing, undrained force-switch 409, and preset downstream invalidation."""
     temp_project_store.write_config({**temp_project_store.read_config(), "sources": None, "name": None})
 
@@ -262,7 +319,9 @@ async def test_null_sources_profile_null_name_force_switch_drain_and_preset_inva
         assert r_preset1.status_code == 409
         assert r_preset1.json()["code"] == "ACTIVE_JOB_RUNNING"
 
-        r_preset2 = await client.post("/api/v1/projects/datasets/historical_50k/load", params={"create_or_switch": "true"})
+        r_preset2 = await client.post(
+            "/api/v1/projects/datasets/historical_50k/load", params={"create_or_switch": "true"}
+        )
         assert r_preset2.status_code == 409
         assert r_preset2.json()["code"] == "ACTIVE_JOB_RUNNING"
     assert mock_drain.call_count == 2
@@ -277,7 +336,9 @@ async def test_null_sources_profile_null_name_force_switch_drain_and_preset_inva
 @pytest.mark.asyncio
 async def test_execute_query_with_trailing_line_comment(client: AsyncClient, temp_project_store: ProjectStore) -> None:
     """Verify POST /api/v1/queries/execute handles comments, EXPLAIN ANALYZE, and blocks SELECT INTO / escape-string injection."""
-    r_comment = await client.post("/api/v1/queries/execute", json={"sql": "SELECT 1 AS num -- trailing line comment without newline"})
+    r_comment = await client.post(
+        "/api/v1/queries/execute", json={"sql": "SELECT 1 AS num -- trailing line comment without newline"}
+    )
     assert r_comment.status_code == 200, r_comment.text
     assert r_comment.json()["rows"] == [{"num": 1}]
 
@@ -293,29 +354,59 @@ async def test_execute_query_with_trailing_line_comment(client: AsyncClient, tem
     assert r_escape.status_code == 200, r_escape.text
     assert r_escape.json()["rows"] == [{"a": "\\", "b": ") AS _q; CREATE TABLE pwned_exec (x INT); --"}]
     con = temp_project_store.get_duckdb_connection()
-    assert con.execute("SELECT table_name FROM information_schema.tables WHERE table_name IN ('pwned_exec', 'pwned_into')").fetchall() == []
+    assert (
+        con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name IN ('pwned_exec', 'pwned_into')"
+        ).fetchall()
+        == []
+    )
 
 
 @pytest.mark.asyncio
-async def test_grid_query_filter_offset_cap_and_sqlite_fallback(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_grid_query_filter_offset_cap_and_sqlite_fallback(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify POST /api/v1/grid/query filtering, SORTED_OFFSET_CAP_EXCEEDED, invalid filter_col, and SQLite table fallback."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE grid_items (id INT, label VARCHAR); INSERT INTO grid_items VALUES (1, 'Alpha Item'), (2, 'Beta Row'), (3, 'alpha second')")
+    con.execute(
+        "CREATE TABLE grid_items (id INT, label VARCHAR); INSERT INTO grid_items VALUES (1, 'Alpha Item'), (2, 'Beta Row'), (3, 'alpha second')"
+    )
 
-    r_duck = await client.post("/api/v1/grid/query", json={"table_name": "grid_items", "filter_col": "label", "filter_val": "ALPHA", "sort_col": "id", "sort_dir": "desc", "limit": 10, "offset": 0})
+    r_duck = await client.post(
+        "/api/v1/grid/query",
+        json={
+            "table_name": "grid_items",
+            "filter_col": "label",
+            "filter_val": "ALPHA",
+            "sort_col": "id",
+            "sort_dir": "desc",
+            "limit": 10,
+            "offset": 0,
+        },
+    )
     assert r_duck.status_code == 200
     assert r_duck.json()["total_rows"] == 2
     assert r_duck.json()["rows"] == [{"id": 3, "label": "alpha second"}, {"id": 1, "label": "Alpha Item"}]
 
-    r_bad_col = await client.post("/api/v1/grid/query", json={"table_name": "grid_items", "filter_col": "no_such_col", "filter_val": "x"})
+    r_bad_col = await client.post(
+        "/api/v1/grid/query", json={"table_name": "grid_items", "filter_col": "no_such_col", "filter_val": "x"}
+    )
     assert r_bad_col.status_code == 400
 
-    r_cap = await client.post("/api/v1/grid/query", json={"table_name": "grid_items", "sort_col": "id", "offset": 10_001})
+    r_cap = await client.post(
+        "/api/v1/grid/query", json={"table_name": "grid_items", "sort_col": "id", "offset": 10_001}
+    )
     assert r_cap.status_code == 400
     assert r_cap.json()["code"] == "SORTED_OFFSET_CAP_EXCEEDED"
 
     with temp_project_store.get_sqlite_session() as sess:
-        sess.add_all([Job(id="j_1", kind="profile", status="done"), Job(id="j_2", kind="train", status="failed"), Job(id="j_3", kind="profile", status="queued")])
+        sess.add_all(
+            [
+                Job(id="j_1", kind="profile", status="done"),
+                Job(id="j_2", kind="train", status="failed"),
+                Job(id="j_3", kind="profile", status="queued"),
+            ]
+        )
         sess.commit()
 
     r_schema = await client.get("/api/v1/tables/jobs/schema")
@@ -327,14 +418,27 @@ async def test_grid_query_filter_offset_cap_and_sqlite_fallback(client: AsyncCli
     assert (await client.get("/api/v1/tables/jobs")).status_code == 404
     assert (await client.get("/api/v1/tables/jobs/preview")).status_code == 404
 
-    r_sql = await client.post("/api/v1/grid/query", json={"table_name": "jobs", "filter_col": "kind", "filter_val": "PROF", "sort_col": "id", "sort_dir": "asc", "limit": 1, "offset": 1})
+    r_sql = await client.post(
+        "/api/v1/grid/query",
+        json={
+            "table_name": "jobs",
+            "filter_col": "kind",
+            "filter_val": "PROF",
+            "sort_col": "id",
+            "sort_dir": "asc",
+            "limit": 1,
+            "offset": 1,
+        },
+    )
     assert r_sql.status_code == 200
     assert r_sql.json()["total_rows"] == 2
     assert [row["id"] for row in r_sql.json()["rows"]] == ["j_3"]
 
 
 @pytest.mark.asyncio
-async def test_relative_project_path_recent_projects_metadata_and_sql_403(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_relative_project_path_recent_projects_metadata_and_sql_403(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify FUSED_DATA_DIR relative path resolution, recent_projects.json metadata + stale normalize, and 403 SQL_READ_ONLY_VIOLATION."""
     import shutil
 
@@ -349,7 +453,10 @@ async def test_relative_project_path_recent_projects_metadata_and_sql_403(client
     assert r_mut_sql.status_code == 403
     assert r_mut_sql.json()["code"] == "SQL_READ_ONLY_VIOLATION"
 
-    r_rel = await client.post("/api/v1/projects/create", json={"name": "Rel Customer Proj", "path": "projects/rel_customer_proj", "description": "desc"})
+    r_rel = await client.post(
+        "/api/v1/projects/create",
+        json={"name": "Rel Customer Proj", "path": "projects/rel_customer_proj", "description": "desc"},
+    )
     expected_proj_dir = (data_dir / "projects" / "rel_customer_proj").resolve()
     assert r_rel.status_code == 200
     assert r_rel.json()["path"] == str(expected_proj_dir)
@@ -358,17 +465,46 @@ async def test_relative_project_path_recent_projects_metadata_and_sql_403(client
 
     active = get_optional_store()
     assert active is not None
-    active.write_config({**active.read_config(), "link_mode": "link_only", "sources": [{"name": "s1", "row_count": 42, "columns": ["id", "name"]}]})
+    active.write_config(
+        {
+            **active.read_config(),
+            "link_mode": "link_only",
+            "sources": [{"name": "s1", "row_count": 42, "columns": ["id", "name"]}],
+        }
+    )
     active.mark_stage_done("ingest")
     active.mark_stage_done("normalize")
     with active.get_sqlite_session() as sess:
-        sess.add_all([LabelSet(id="ls1", name="Human", kind="human"), ModelVersion(version="v1", kind="em", applied=True, settings_json={"link_type": "link_only"})])
+        sess.add_all(
+            [
+                LabelSet(id="ls1", name="Human", kind="human"),
+                ModelVersion(version="v1", kind="em", applied=True, settings_json={"link_type": "link_only"}),
+            ]
+        )
         sess.flush()
-        sess.add(Label(id="lb1", label_set_id="ls1", uid_l="1", src_l="s1", uid_r="2", src_r="s1", clerical_match_score=1.0, reviewer="ana", queue_source="manual"))
+        sess.add(
+            Label(
+                id="lb1",
+                label_set_id="ls1",
+                uid_l="1",
+                src_l="s1",
+                uid_r="2",
+                src_r="s1",
+                clerical_match_score=1.0,
+                reviewer="ana",
+                queue_source="manual",
+            )
+        )
         sess.commit()
 
     st_open = (await client.get("/api/v1/projects/status")).json()
-    assert (st_open["labels_count"], st_open["total_rows"], st_open["is_normalized"], st_open["active_model_version"], st_open["is_model_applied"]) == (1, 42, True, "v1", True)
+    assert (
+        st_open["labels_count"],
+        st_open["total_rows"],
+        st_open["is_normalized"],
+        st_open["active_model_version"],
+        st_open["is_model_applied"],
+    ) == (1, 42, True, "v1", True)
 
     active.invalidate_downstream_stages("ingest", reason="Macros edited")
     assert (await client.get("/api/v1/projects/status")).json()["is_normalized"] is False
@@ -377,11 +513,21 @@ async def test_relative_project_path_recent_projects_metadata_and_sql_403(client
     recents = (await client.get("/api/v1/projects")).json()
     assert len(recents) == 1
     card = recents[0]
-    assert (card["path"], card["link_mode"], card["row_count"], card["label_count"], card["has_sources"], card["is_normalized"], card["active_model_version"]) == (str(expected_proj_dir), "link_only", 42, 1, True, False, "v1")
+    assert (
+        card["path"],
+        card["link_mode"],
+        card["row_count"],
+        card["label_count"],
+        card["has_sources"],
+        card["is_normalized"],
+        card["active_model_version"],
+    ) == (str(expected_proj_dir), "link_only", 42, 1, True, False, "v1")
     assert card["updated_at"] is not None
 
     assert (await client.post("/api/v1/projects/open", json={"path": "  "})).status_code == 422
-    assert (await client.post("/api/v1/projects/open", json={"path": str(tmp_path / "missing_sqlite_dir")})).status_code == 404
+    assert (
+        await client.post("/api/v1/projects/open", json={"path": str(tmp_path / "missing_sqlite_dir")})
+    ).status_code == 404
     reopened = await client.post("/api/v1/projects/open", json={"path": "projects/rel_customer_proj"})
     assert reopened.status_code == 200
     assert reopened.json()["path"] == str(expected_proj_dir)
@@ -393,7 +539,9 @@ async def test_relative_project_path_recent_projects_metadata_and_sql_403(client
 
 
 @pytest.mark.asyncio
-async def test_preset_load_active_job_guard_and_default_dir_reuse(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_preset_load_active_job_guard_and_default_dir_reuse(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify datasets/{id}/load checks active jobs before creating custom folders and reuses default preset dir without hex leaks."""
     data_dir = tmp_path / "fuse_preset_appdata"
     monkeypatch.setenv("FUSED_DATA_DIR", str(data_dir))
@@ -401,8 +549,15 @@ async def test_preset_load_active_job_guard_and_default_dir_reuse(client: AsyncC
         sess.add(Job(id="j_busy_custom", kind="score_full", status="running"))
         sess.commit()
     custom_preset_target = tmp_path / "custom_preset_clean"
-    with patch("fused_engine.api.routers.projects_crud.job_manager.cancel_job"), patch("fused_engine.api.routers.projects_crud.job_manager.cancel_store_jobs", return_value=False):
-        r_busy = await client.post("/api/v1/projects/datasets/fake_1000/load", params={"create_or_switch": "true"}, json={"create_or_switch": True, "path": str(custom_preset_target)})
+    with (
+        patch("fused_engine.api.routers.projects_crud.job_manager.cancel_job"),
+        patch("fused_engine.api.routers.projects_crud.job_manager.cancel_store_jobs", return_value=False),
+    ):
+        r_busy = await client.post(
+            "/api/v1/projects/datasets/fake_1000/load",
+            params={"create_or_switch": "true"},
+            json={"create_or_switch": True, "path": str(custom_preset_target)},
+        )
     assert r_busy.status_code == 409
     assert not custom_preset_target.exists()
     with temp_project_store.get_sqlite_session() as sess:
@@ -422,11 +577,24 @@ async def test_preset_load_active_job_guard_and_default_dir_reuse(client: AsyncC
 
 
 @pytest.mark.asyncio
-async def test_update_project_settings_seed_staleness_caches_and_corrupt_yaml_seed(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_update_project_settings_seed_staleness_caches_and_corrupt_yaml_seed(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify seed changes mark training..export stale, invalidate charts+profile caches, and tolerate corrupt/out-of-range YAML seeds."""
     from fused_engine.cache import cache, invalidate_cache_sync
 
-    all_stages = ("ingest", "normalize", "blocking", "comparisons", "training", "predict", "review", "dashboard", "outputs", "export")
+    all_stages = (
+        "ingest",
+        "normalize",
+        "blocking",
+        "comparisons",
+        "training",
+        "predict",
+        "review",
+        "dashboard",
+        "outputs",
+        "export",
+    )
     for stage in all_stages:
         temp_project_store.mark_stage_done(stage)  # type: ignore[arg-type]
 
@@ -489,7 +657,9 @@ async def test_update_project_settings_seed_staleness_caches_and_corrupt_yaml_se
 
 
 @pytest.mark.asyncio
-async def test_closed_project_summary_prefers_sqlite_over_stale_yaml(client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_closed_project_summary_prefers_sqlite_over_stale_yaml(
+    client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify GET /api/v1/projects reads closed project metadata from SQLite meta.draft_config_json and only falls back to legacy project.yaml when empty."""
     from fused_engine.storage.models import Meta
 
@@ -519,11 +689,15 @@ async def test_closed_project_summary_prefers_sqlite_over_stale_yaml(client: Asy
 
 
 @pytest.mark.asyncio
-async def test_closed_project_summary_handles_hash_and_percent_in_path(client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_closed_project_summary_handles_hash_and_percent_in_path(
+    client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify GET /api/v1/projects opens read-only SQLite via file URI when folder name contains # and %."""
     monkeypatch.setenv("FUSED_DATA_DIR", str(tmp_path / "data_special"))
     proj_dir = tmp_path / "Proj #1 %20"
-    assert (await client.post("/api/v1/projects/create", json={"name": "Hash Percent Canonical", "path": str(proj_dir)})).status_code == 200
+    assert (
+        await client.post("/api/v1/projects/create", json={"name": "Hash Percent Canonical", "path": str(proj_dir)})
+    ).status_code == 200
     assert (await client.put("/api/v1/projects/settings", json={"link_mode": "link_only"})).status_code == 200
     assert (await client.post("/api/v1/projects/close")).status_code == 200
     (proj_dir / "project.yaml").write_text("name: Stale Fallback\nlink_mode: dedupe_only\n", encoding="utf-8")
@@ -535,7 +709,9 @@ async def test_closed_project_summary_handles_hash_and_percent_in_path(client: A
 
 
 @pytest.mark.asyncio
-async def test_project_win_drive_in_memory_close_and_parquet_dir_guards(client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_project_win_drive_in_memory_close_and_parquet_dir_guards(
+    client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify T1-02 lowercase drive root via public endpoints, PA1-A1-01 in-memory close, P2-A1-01 .is_file() parquet guards, and PA4-A1-01 status bytes."""
     import os
     from pathlib import PosixPath
@@ -551,7 +727,9 @@ async def test_project_win_drive_in_memory_close_and_parquet_dir_guards(client: 
         mp.setattr(os.path, "normpath", lambda p: str(p))
         r_ok_drive = await client.post("/api/v1/projects/open", json={"path": r"c:\Users\alice\missing_proj"})
         assert r_ok_drive.status_code == 404
-        r_sym_unc = await client.post("/api/v1/projects/create", json={"name": "SymUnc", "path": r"c:\Users\alice\sym_proj"})
+        r_sym_unc = await client.post(
+            "/api/v1/projects/create", json={"name": "SymUnc", "path": r"c:\Users\alice\sym_proj"}
+        )
         assert r_sym_unc.status_code == 400
         assert "local drive root" in r_sym_unc.json()["detail"]
 
@@ -568,7 +746,9 @@ async def test_project_win_drive_in_memory_close_and_parquet_dir_guards(client: 
     set_active_store(mem_store)
     try:
         proj_dir = tmp_path / "disk_proj_guards"
-        r_cr = await client.post("/api/v1/projects/create", json={"name": "DiskGuards", "path": str(proj_dir), "description": "desc1"})
+        r_cr = await client.post(
+            "/api/v1/projects/create", json={"name": "DiskGuards", "path": str(proj_dir), "description": "desc1"}
+        )
         assert r_cr.status_code == 200
         assert closed_calls == [True]
         assert (r_cr.json()["has_clusters"], r_cr.json()["is_profiled"]) == (False, False)
@@ -576,7 +756,9 @@ async def test_project_win_drive_in_memory_close_and_parquet_dir_guards(client: 
         (proj_dir / "cache" / "clusters.parquet").mkdir(parents=True, exist_ok=True)
         (proj_dir / "cache" / "profile_s1.parquet").mkdir(parents=True, exist_ok=True)
         st_dir = (await client.get("/api/v1/projects/status")).json()
-        cur_proj = next(x for x in (await client.get("/api/v1/projects")).json() if x["path"] == str(proj_dir.resolve()))
+        cur_proj = next(
+            x for x in (await client.get("/api/v1/projects")).json() if x["path"] == str(proj_dir.resolve())
+        )
         assert (cur_proj["has_clusters"], cur_proj["is_profiled"], st_dir["duckdb_size_bytes"]) == (False, False, 0)
 
         real_pq = proj_dir / "pairs" / "scored" / "part0.parquet"
@@ -592,7 +774,9 @@ async def test_project_win_drive_in_memory_close_and_parquet_dir_guards(client: 
 
 
 @pytest.mark.asyncio
-async def test_preset_reload_lock_release_orphan_cleanup_and_store_switch(client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_preset_reload_lock_release_orphan_cleanup_and_store_switch(
+    client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify P5-A1-01 orphan regex, active-preset lock release on reload, and load_project_dataset store-switch conditions via HTTP."""
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -605,12 +789,18 @@ async def test_preset_reload_lock_release_orphan_cleanup_and_store_switch(client
     keep_sibling.mkdir(parents=True)
     res_dir.mkdir(parents=True)
     for fname in ("febrl3.parquet", "fake_1000.parquet"):
-        pq.write_table(pa.table({"unique_id": ["u1", "u2"], "given_name": ["Ada", "Bob"], "cluster": ["c1", "c2"]}), res_dir / fname)
+        pq.write_table(
+            pa.table({"unique_id": ["u1", "u2"], "given_name": ["Ada", "Bob"], "cluster": ["c1", "c2"]}),
+            res_dir / fname,
+        )
 
     monkeypatch.setenv("FUSED_DATA_DIR", str(data_dir))
     set_active_store(None)
     try:
-        with patch("fused_engine.api.routers.projects_query.resolve_resources_dir", return_value=res_dir), patch("fused_engine.profile.submit_profile_job", return_value="jp_febrl3"):
+        with (
+            patch("fused_engine.api.routers.projects_query.resolve_resources_dir", return_value=res_dir),
+            patch("fused_engine.profile.submit_profile_job", return_value="jp_febrl3"),
+        ):
             r1 = await client.post("/api/v1/projects/datasets/febrl3/load", params={"create_or_switch": "true"})
             assert r1.status_code == 200
             assert not orphan_hex.exists()
@@ -637,10 +827,14 @@ async def test_preset_reload_lock_release_orphan_cleanup_and_store_switch(client
             assert get_optional_store() is active_preset
 
             custom_dir = tmp_path / "custom_ds_dir"
-            r_custom = await client.post("/api/v1/projects/datasets/fake_1000/load", json={"create_or_switch": False, "path": str(custom_dir)})
+            r_custom = await client.post(
+                "/api/v1/projects/datasets/fake_1000/load", json={"create_or_switch": False, "path": str(custom_dir)}
+            )
             assert r_custom.status_code == 200
             assert r_custom.json()["path"] == str(custom_dir.resolve())
-            assert (await client.post("/api/v1/projects/datasets/fake_1000/load", json={"path": str(custom_dir)})).status_code == 409
+            assert (
+                await client.post("/api/v1/projects/datasets/fake_1000/load", json={"path": str(custom_dir)})
+            ).status_code == 409
             assert (await client.post("/api/v1/projects/datasets/no_such_dataset/load")).status_code == 404
     finally:
         if (cur := get_optional_store()) is not None:
@@ -659,7 +853,9 @@ async def test_in_memory_flags_and_query_timeout_watchdog(client: AsyncClient, m
 
     mem = ProjectStore(":memory:", in_memory=True)
     mem.initialize_layout("MemFlags")
-    mem.get_duckdb_connection().execute("CREATE TABLE src_m (id INT); CREATE TABLE profile_m (c VARCHAR); CREATE TABLE scored_pairs (l INT); CREATE TABLE clusters (c VARCHAR)")
+    mem.get_duckdb_connection().execute(
+        "CREATE TABLE src_m (id INT); CREATE TABLE profile_m (c VARCHAR); CREATE TABLE scored_pairs (l INT); CREATE TABLE clusters (c VARCHAR)"
+    )
     orig_get_cur = mem.get_duckdb_cursor
     interrupt_after_close: list[bool] = []
 
@@ -685,16 +881,34 @@ async def test_in_memory_flags_and_query_timeout_watchdog(client: AsyncClient, m
     set_active_store(mem)
     try:
         st = (await client.get("/api/v1/projects/status")).json()
-        assert (st["has_sources"], st["is_profiled"], st["has_predictions"], st["has_clusters"]) == (True, True, True, True)
+        assert (st["has_sources"], st["is_profiled"], st["has_predictions"], st["has_clusters"]) == (
+            True,
+            True,
+            True,
+            True,
+        )
         assert (await client.get("/api/v1/projects/stages")).status_code == 200
 
         with monkeypatch.context() as mp:
-            mp.setattr("fused_engine.api.routers.projects_query.time", SimpleNamespace(perf_counter=iter([10.0, 10.1234]).__next__))
-            r_fast = await client.post("/api/v1/queries/execute", json={"sql": "SELECT 42 AS v", "limit": 5, "offset": 0, "timeout_s": 5.0})
+            mp.setattr(
+                "fused_engine.api.routers.projects_query.time",
+                SimpleNamespace(perf_counter=iter([10.0, 10.1234]).__next__),
+            )
+            r_fast = await client.post(
+                "/api/v1/queries/execute", json={"sql": "SELECT 42 AS v", "limit": 5, "offset": 0, "timeout_s": 5.0}
+            )
         assert r_fast.status_code == 200
         assert (r_fast.json()["rows"], r_fast.json()["duration_ms"]) == ([{"v": 42}], 123.4)
 
-        r_slow = await client.post("/api/v1/queries/execute", json={"sql": "SELECT sum(i) FROM range(50000000) t(i), range(200) u(j)", "limit": 5, "offset": 0, "timeout_s": 1.0})
+        r_slow = await client.post(
+            "/api/v1/queries/execute",
+            json={
+                "sql": "SELECT sum(i) FROM range(50000000) t(i), range(200) u(j)",
+                "limit": 5,
+                "offset": 0,
+                "timeout_s": 1.0,
+            },
+        )
         assert r_slow.status_code == 400
         assert interrupt_after_close == []
 
@@ -705,7 +919,9 @@ async def test_in_memory_flags_and_query_timeout_watchdog(client: AsyncClient, m
                 return ["v"], [{"v": 1}]
 
             mp.setattr("fused_engine.api.routers.projects_query.fetch_arrow_page", _slow_page)
-            r_late = await client.post("/api/v1/queries/execute", json={"sql": "SELECT 1 AS v", "limit": 5, "offset": 0, "timeout_s": 1.0})
+            r_late = await client.post(
+                "/api/v1/queries/execute", json={"sql": "SELECT 1 AS v", "limit": 5, "offset": 0, "timeout_s": 1.0}
+            )
         assert r_late.status_code == 400
         assert "timed out" in r_late.json()["detail"]
         assert interrupt_after_close == []
@@ -715,47 +931,75 @@ async def test_in_memory_flags_and_query_timeout_watchdog(client: AsyncClient, m
 
 
 @pytest.mark.asyncio
-async def test_project_settings_validation_and_table_route_edges(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_project_settings_validation_and_table_route_edges(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify settings validation bounds, create guards, table list filters, missing schema 404, and table_counts row fallback."""
-    temp_project_store.get_duckdb_connection().execute("CREATE TABLE tbl_edge (id INT); INSERT INTO tbl_edge VALUES (1)")
+    temp_project_store.get_duckdb_connection().execute(
+        "CREATE TABLE tbl_edge (id INT); INSERT INTO tbl_edge VALUES (1)"
+    )
     assert (await client.get("/api/v1/projects/datasets")).status_code == 200
     assert (await client.put("/api/v1/projects/settings", json={"link_mode": "not_a_mode"})).status_code == 400
     from fused_engine.errors import FuseProblemError
 
     assert (await client.put("/api/v1/projects/settings", json={"seed": -1})).status_code == 422
     with pytest.raises(FuseProblemError):
-        update_project_settings(ProjectSettings.model_construct(seed=-1, _fields_set={"seed"}), store=temp_project_store)
+        update_project_settings(
+            ProjectSettings.model_construct(seed=-1, _fields_set={"seed"}), store=temp_project_store
+        )
     assert (await client.post("/api/v1/projects/create", json={"name": "Blank", "path": "   "})).status_code == 422
     f_path = tmp_path / "is_a_file.txt"
     f_path.write_text("x", encoding="utf-8")
     ne_dir = tmp_path / "non_empty_proj"
     ne_dir.mkdir()
     (ne_dir / "keep.txt").write_text("x", encoding="utf-8")
-    assert (await client.post("/api/v1/projects/create", json={"name": "FileP", "path": str(f_path)})).status_code == 400
-    assert (await client.post("/api/v1/projects/create", json={"name": "NonEmp", "path": str(ne_dir)})).status_code == 400
+    assert (
+        await client.post("/api/v1/projects/create", json={"name": "FileP", "path": str(f_path)})
+    ).status_code == 400
+    assert (
+        await client.post("/api/v1/projects/create", json={"name": "NonEmp", "path": str(ne_dir)})
+    ).status_code == 400
     for b_mode in ("all", "duckdb", "sqlite"):
         assert (await client.get("/api/v1/tables", params={"backend": b_mode})).status_code == 200
-    assert any(t["name"] == "tbl_edge" for t in (await client.get("/api/v1/tables", params={"backend": "all", "table_type": "table"})).json())
+    assert any(
+        t["name"] == "tbl_edge"
+        for t in (await client.get("/api/v1/tables", params={"backend": "all", "table_type": "table"})).json()
+    )
     assert (await client.get("/api/v1/tables/no_such_tbl/schema")).status_code == 404
-    assert (await client.post("/api/v1/grid/query", json={"table_name": "tbl_edge", "sort_col": "missing_col"})).status_code == 400
-    assert (await client.post("/api/v1/grid/query", json={"table_name": "tbl_edge", "sort_col": "id", "sort_dir": "asc; DROP TABLE tbl_edge"})).status_code == 422
+    assert (
+        await client.post("/api/v1/grid/query", json={"table_name": "tbl_edge", "sort_col": "missing_col"})
+    ).status_code == 400
+    assert (
+        await client.post(
+            "/api/v1/grid/query",
+            json={"table_name": "tbl_edge", "sort_col": "id", "sort_dir": "asc; DROP TABLE tbl_edge"},
+        )
+    ).status_code == 422
     temp_project_store.update_config(lambda c: c.update({"sources": [{"name": "tbl_edge"}]}))
     temp_project_store.set_table_count("tbl_edge", 7)
     assert (await client.get("/api/v1/projects/status")).json()["total_rows"] == 7
 
 
 @pytest.mark.asyncio
-async def test_m05_explain_analyze_pagination_and_non_select_rejection(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_m05_explain_analyze_pagination_and_non_select_rejection(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify M-05: EXPLAIN ANALYZE bounds inner SELECT/UNION via LIMIT/OFFSET and rejects EXPLAIN ANALYZE on non-SELECT statements."""
     con = temp_project_store.get_duckdb_connection()
     con.execute("CREATE TABLE big_scan AS SELECT i AS x FROM range(500) t(i)")
 
-    r_bounded = await client.post("/api/v1/queries/execute", json={"sql": "-- lead\nEXPLAIN ANALYZE SELECT x FROM big_scan", "limit": 5, "offset": 2})
+    r_bounded = await client.post(
+        "/api/v1/queries/execute",
+        json={"sql": "-- lead\nEXPLAIN ANALYZE SELECT x FROM big_scan", "limit": 5, "offset": 2},
+    )
     assert r_bounded.status_code == 200
     plan_text = str(r_bounded.json()["rows"])
     assert "LIMIT" in plan_text.upper()
 
-    r_union = await client.post("/api/v1/queries/execute", json={"sql": "/* c */ EXPLAIN (ANALYZE) SELECT 1 AS x UNION ALL SELECT 2 AS x", "limit": 1, "offset": 0})
+    r_union = await client.post(
+        "/api/v1/queries/execute",
+        json={"sql": "/* c */ EXPLAIN (ANALYZE) SELECT 1 AS x UNION ALL SELECT 2 AS x", "limit": 1, "offset": 0},
+    )
     assert r_union.status_code == 200
 
     for bad_ea in ("EXPLAIN ANALYZE SUMMARIZE big_scan", "EXPLAIN ANALYZE DESCRIBE big_scan"):
@@ -763,12 +1007,30 @@ async def test_m05_explain_analyze_pagination_and_non_select_rejection(client: A
         assert r_bad.status_code == 403
         assert r_bad.json()["code"] == "SQL_READ_ONLY_VIOLATION"
 
-    assert (await client.post("/api/v1/queries/execute", json={"sql": "SUMMARIZE big_scan", "limit": 5})).status_code == 200
+    assert (
+        await client.post("/api/v1/queries/execute", json={"sql": "SUMMARIZE big_scan", "limit": 5})
+    ).status_code == 200
 
 
-@pytest.mark.parametrize("raw_unc", [r"\\server\share\proj", "//server/share/proj", r"\/server/share/proj", r"/\server/share/proj", r"\\?\C:\proj", "//?/C:/proj", r"\\.\pipe\fuse", "//./pipe/fuse", r"\??\C:\proj", "/??/C:/proj"])
+@pytest.mark.parametrize(
+    "raw_unc",
+    [
+        r"\\server\share\proj",
+        "//server/share/proj",
+        r"\/server/share/proj",
+        r"/\server/share/proj",
+        r"\\?\C:\proj",
+        "//?/C:/proj",
+        r"\\.\pipe\fuse",
+        "//./pipe/fuse",
+        r"\??\C:\proj",
+        "/??/C:/proj",
+    ],
+)
 @pytest.mark.asyncio
-async def test_f053_resolve_project_path_rejects_unc_and_device_before_realpath(client: AsyncClient, raw_unc: str, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_f053_resolve_project_path_rejects_unc_and_device_before_realpath(
+    client: AsyncClient, raw_unc: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify F-053: UNC, mixed-slash UNC, NT namespace, and Win32 device paths are rejected before os.path.realpath is ever called."""
     import os
 
@@ -790,7 +1052,9 @@ async def test_f053_resolve_project_path_rejects_unc_and_device_before_realpath(
 
 
 @pytest.mark.asyncio
-async def test_f061_project_switch_clears_event_bus_buffer_and_updates_scope(client: AsyncClient, tmp_path: Path) -> None:
+async def test_f061_project_switch_clears_event_bus_buffer_and_updates_scope(
+    client: AsyncClient, tmp_path: Path
+) -> None:
     """Verify F-061: switching projects clears Project A SSE replay events and scopes EventBus to Project B."""
     from fused_engine.jobs.events import event_bus
 
@@ -802,7 +1066,9 @@ async def test_f061_project_switch_clears_event_bus_buffer_and_updates_scope(cli
         pass
 
     assert (await client.post("/api/v1/projects/open", json={"path": str(proj_a)})).status_code == 200
-    ev_a = event_bus.publish_job_event("job.done", "j_from_a", "predict", 1.0, "A finished", project_id=str(proj_a.resolve()))
+    ev_a = event_bus.publish_job_event(
+        "job.done", "j_from_a", "predict", 1.0, "A finished", project_id=str(proj_a.resolve())
+    )
     assert len(event_bus.get_replay_events(ev_a.seq - 1)) == 1
 
     assert (await client.post("/api/v1/projects/open", json={"path": str(proj_b)})).status_code == 200

@@ -35,7 +35,13 @@ def _seed_base_project(tmp_path: Path) -> ProjectStore:
     con = store.get_duckdb_cursor()
     try:
         # c_big (5 records), c_small (2 records), c_hb (bowtie K4+K4 with weak bridge), c_clean (K4 clique)
-        rows = [*[(f"r{i}", "c_big") for i in range(1, 6)], ("r6", "c_small"), ("r7", "c_small"), *[(f"h{i}", "c_hb") for i in range(8)], *[(f"k{i}", "c_clean") for i in range(4)]]
+        rows = [
+            *[(f"r{i}", "c_big") for i in range(1, 6)],
+            ("r6", "c_small"),
+            ("r7", "c_small"),
+            *[(f"h{i}", "c_hb") for i in range(8)],
+            *[(f"k{i}", "c_clean") for i in range(4)],
+        ]
         con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR)")
         con.executemany("INSERT INTO clusters (unique_id, cluster_id) VALUES (?, ?)", rows)
         con.execute("CREATE TABLE src_main (unique_id VARCHAR, name VARCHAR)")
@@ -59,9 +65,13 @@ def _seed_base_project(tmp_path: Path) -> ProjectStore:
             for j in range(i + 1, 4):
                 edges.append((f"k{i}", f"k{j}", 5.0, 0.95))
 
-        con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)")
+        con.execute(
+            "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)"
+        )
         con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?, ?)", edges)
-        metrics = compute_cluster_graph_metrics(con, "clusters", scored_table="scored_pairs", threshold_match_weight=0.0)
+        metrics = compute_cluster_graph_metrics(
+            con, "clusters", scored_table="scored_pairs", threshold_match_weight=0.0
+        )
         persist_clusters(store, "v0001", clusters_table="clusters", metrics=metrics, con=con, threshold_weight=0.0)
     finally:
         con.close()
@@ -112,12 +122,23 @@ def test_stack_e_multibatch_hungarian_tombstones_and_drift_api(tmp_path: Path, m
             # Batch 1: force_rescore r5 with no qualifying link -> detaches from c_big (split tombstone).
             # r1..r4 must retain cluster_id "c_big" (Hungarian max-overlap stability).
             res1 = match_incremental_subgraph(
-                con, store, [{"unique_id": "r5", "candidate_links": []}], clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, model_version="v0001", persist=True, job_id="batch_split_01", force_rescore=True
+                con,
+                store,
+                [{"unique_id": "r5", "candidate_links": []}],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v0001",
+                persist=True,
+                job_id="batch_split_01",
+                force_rescore=True,
             )
             cmap1 = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
             assert cmap1["r1"] == cmap1["r2"] == cmap1["r3"] == cmap1["r4"] == "c_big"
             assert cmap1["r5"] != "c_big"
-            assert any(t["event_type"] == "split" and t["old_cluster_id"] == "c_big" for t in res1.get("tombstones", []))
+            assert any(
+                t["event_type"] == "split" and t["old_cluster_id"] == "c_big" for t in res1.get("tombstones", [])
+            )
 
             # Batch 2: bridge record links c_big and c_small + scored overlay edges -> drift telemetry + merge tombstone!
             con.execute(
@@ -130,7 +151,15 @@ def test_stack_e_multibatch_hungarian_tombstones_and_drift_api(tmp_path: Path, m
             res2 = match_incremental_subgraph(
                 con,
                 store,
-                [{"unique_id": "r_bridge", "candidate_links": [{"target_uid": "r1", "match_weight": 5.5}, {"target_uid": "r6", "match_weight": 4.5}]}],
+                [
+                    {
+                        "unique_id": "r_bridge",
+                        "candidate_links": [
+                            {"target_uid": "r1", "match_weight": 5.5},
+                            {"target_uid": "r6", "match_weight": 4.5},
+                        ],
+                    }
+                ],
                 clusters_table="clusters",
                 existing_edges_table="scored_pairs",
                 threshold_weight=0.0,
@@ -148,7 +177,11 @@ def test_stack_e_multibatch_hungarian_tombstones_and_drift_api(tmp_path: Path, m
         assert len(bridges) == 1
         br_id = bridges[0]["id"]
 
-        r_res = client.post(f"/api/v1/outputs/bridges/{br_id}/resolve", json={"action": "merge", "target_cluster_id": "c_big"}, headers=_auth_headers())
+        r_res = client.post(
+            f"/api/v1/outputs/bridges/{br_id}/resolve",
+            json={"action": "merge", "target_cluster_id": "c_big"},
+            headers=_auth_headers(),
+        )
         assert r_res.status_code == 200
 
         r_tomb = client.get("/api/v1/outputs/tombstones", headers=_auth_headers())
@@ -159,7 +192,11 @@ def test_stack_e_multibatch_hungarian_tombstones_and_drift_api(tmp_path: Path, m
         assert ("c_small", "c_big", "merge") in events
         assert any(old == "c_big" and evt == "split" for old, _, evt in events)
 
-        r_splits = client.get("/api/v1/outputs/tombstones", params={"event_type": "split", "old_cluster_id": "c_big"}, headers=_auth_headers())
+        r_splits = client.get(
+            "/api/v1/outputs/tombstones",
+            params={"event_type": "split", "old_cluster_id": "c_big"},
+            headers=_auth_headers(),
+        )
         assert r_splits.status_code == 200
         assert r_splits.json()["total"] >= 1
         assert all(it["event_type"] == "split" for it in r_splits.json()["items"])
@@ -178,14 +215,19 @@ def test_incremental_correlation_clustering_parity(tmp_path: Path) -> None:
     """Verify incremental _recluster_induced_subgraph runs Leiden CPM correlation clustering when configured."""
     with ProjectStore(tmp_path / "corr_inc") as store:
         store.initialize_layout("CorrInc")
-        store.write_config({"name": "CorrInc", "link_mode": "dedupe", "clustering_method": "correlation_clustering", "seed": 42})
+        store.write_config(
+            {"name": "CorrInc", "link_mode": "dedupe", "clustering_method": "correlation_clustering", "seed": 42}
+        )
         con = store.get_duckdb_cursor()
         try:
             # Clique A: a1, a2, a3, a4 (strong +5.0 edges). Clique B: b1, b2, b3, b4 (strong +5.0 edges).
             # Strong negative cross-edges (-4.0) between A and B, plus one weak positive bridge (a1, b1, +0.2).
             base_nodes = ["a1", "a2", "a3", "a4", "b1", "b2", "b3"]
             con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR)")
-            con.executemany("INSERT INTO clusters VALUES (?, ?)", [("cA", n) for n in base_nodes[:4]] + [("cB", n) for n in base_nodes[4:]])
+            con.executemany(
+                "INSERT INTO clusters VALUES (?, ?)",
+                [("cA", n) for n in base_nodes[:4]] + [("cB", n) for n in base_nodes[4:]],
+            )
             scored_edges: list[tuple[str, str, float, float]] = []
             for i in range(4):
                 for j in range(i + 1, 4):
@@ -198,20 +240,52 @@ def test_incremental_correlation_clustering_parity(tmp_path: Path) -> None:
                 for b in ("b1", "b2", "b3"):
                     if (a, b) != ("a1", "b1"):
                         scored_edges.append((a, b, -4.0, 0.05))
-            con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)")
+            con.execute(
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)"
+            )
             con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?, ?)", scored_edges)
 
             # Incoming b4 connects strongly to b1,b2,b3 (+5.0) and also has a weak bridge edge to a1 (+0.2)
             # Wait: a single record linking cA and cB directly would be queued as a bridge unless b4 links to b1..b3 and b1 has a weak edge to a1!
             # Instead, attach b4 to cB while cA and cB have a weak positive edge in scored_pairs (single touched cluster test):
             # Add a new record a5 connecting strongly to a1..a4 (+5.0) and a weak spurious link (+0.1) to a6 while negative edges repel a6.
-            con.execute("INSERT INTO scored_pairs VALUES ('a1', 'a6', 0.1, 0.52), ('a2', 'a6', -4.0, 0.05), ('a3', 'a6', -4.0, 0.05), ('a4', 'a6', -4.0, 0.05)")
+            con.execute(
+                "INSERT INTO scored_pairs VALUES ('a1', 'a6', 0.1, 0.52), ('a2', 'a6', -4.0, 0.05), ('a3', 'a6', -4.0, 0.05), ('a4', 'a6', -4.0, 0.05)"
+            )
             new_batch: list[dict[str, Any]] = [
-                {"unique_id": "a5", "candidate_links": [{"target_uid": "a1", "match_weight": 5.0}, {"target_uid": "a2", "match_weight": 5.0}, {"target_uid": "a3", "match_weight": 5.0}, {"target_uid": "a4", "match_weight": 5.0}]},
-                {"unique_id": "a6", "candidate_links": [{"target_uid": "a1", "match_weight": 0.1}, {"target_uid": "a2", "match_weight": -4.0}, {"target_uid": "a3", "match_weight": -4.0}, {"target_uid": "a4", "match_weight": -4.0}]},
+                {
+                    "unique_id": "a5",
+                    "candidate_links": [
+                        {"target_uid": "a1", "match_weight": 5.0},
+                        {"target_uid": "a2", "match_weight": 5.0},
+                        {"target_uid": "a3", "match_weight": 5.0},
+                        {"target_uid": "a4", "match_weight": 5.0},
+                    ],
+                },
+                {
+                    "unique_id": "a6",
+                    "candidate_links": [
+                        {"target_uid": "a1", "match_weight": 0.1},
+                        {"target_uid": "a2", "match_weight": -4.0},
+                        {"target_uid": "a3", "match_weight": -4.0},
+                        {"target_uid": "a4", "match_weight": -4.0},
+                    ],
+                },
             ]
-            match_incremental_subgraph(con, store, new_batch, clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, model_version="v0001", persist=True, job_id="batch_corr_01")
-            inc_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters WHERE unique_id LIKE 'a%'").fetchall())
+            match_incremental_subgraph(
+                con,
+                store,
+                new_batch,
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v0001",
+                persist=True,
+                job_id="batch_corr_01",
+            )
+            inc_map = dict(
+                con.execute("SELECT unique_id, cluster_id FROM clusters WHERE unique_id LIKE 'a%'").fetchall()
+            )
 
             # Compare against batch cluster_correlation_leiden on the exact same A-subgraph
             con.execute("CREATE TEMP TABLE _all_a_nodes AS SELECT UNNEST(['a1','a2','a3','a4','a5','a6']) AS unique_id")
@@ -219,7 +293,9 @@ def test_incremental_correlation_clustering_parity(tmp_path: Path) -> None:
                 "CREATE TEMP TABLE _all_a_edges AS SELECT unique_id_l, unique_id_r, match_weight FROM scored_pairs WHERE unique_id_l LIKE 'a%' AND unique_id_r LIKE 'a%' "
                 "UNION ALL VALUES ('a5','a1',5.0),('a5','a2',5.0),('a5','a3',5.0),('a5','a4',5.0)"
             )
-            cluster_correlation_leiden(con, "_all_a_nodes", "_all_a_edges", output_table="_batch_a_out", threshold_match_weight=0.0, seed=42)
+            cluster_correlation_leiden(
+                con, "_all_a_nodes", "_all_a_edges", output_table="_batch_a_out", threshold_match_weight=0.0, seed=42
+            )
             batch_map = dict(con.execute("SELECT unique_id, cluster_id FROM _batch_a_out").fetchall())
 
             # Both incremental and batch Leiden CPM keep a1..a5 together and separate repelled a6!
@@ -231,7 +307,9 @@ def test_incremental_correlation_clustering_parity(tmp_path: Path) -> None:
             con.close()
 
 
-def test_multisource_detail_topology_same_id_and_nan_edge_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_multisource_detail_topology_same_id_and_nan_edge_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Multi-source pairs sharing numeric IDs must not collapse to self-loops, and NaN weights must return 0.0 confidence."""
     monkeypatch.setenv("FUSED_TOKEN", _TOKEN)
     with ProjectStore(tmp_path / "ms_detail_proj") as store:
@@ -242,9 +320,22 @@ def test_multisource_detail_topology_same_id_and_nan_edge_guard(tmp_path: Path, 
         con = store.get_duckdb_cursor()
         try:
             con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR)")
-            con.executemany("INSERT INTO clusters VALUES (?, ?, ?)", [("c_ms", "1", "Sales"), ("c_ms", "1", "CRM"), ("c_nan", "2", "Sales"), ("c_nan", "3", "CRM"), ("c_single", "9", "Sales")])
-            con.execute("CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)")
-            con.execute("INSERT INTO scored_pairs VALUES ('Sales', '1', 'CRM', '1', 3.4, 0.91), ('Sales', '2', 'CRM', '3', NULL, NULL)")
+            con.executemany(
+                "INSERT INTO clusters VALUES (?, ?, ?)",
+                [
+                    ("c_ms", "1", "Sales"),
+                    ("c_ms", "1", "CRM"),
+                    ("c_nan", "2", "Sales"),
+                    ("c_nan", "3", "CRM"),
+                    ("c_single", "9", "Sales"),
+                ],
+            )
+            con.execute(
+                "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)"
+            )
+            con.execute(
+                "INSERT INTO scored_pairs VALUES ('Sales', '1', 'CRM', '1', 3.4, 0.91), ('Sales', '2', 'CRM', '3', NULL, NULL)"
+            )
         finally:
             con.close()
 
@@ -264,7 +355,9 @@ def test_multisource_detail_topology_same_id_and_nan_edge_guard(tmp_path: Path, 
                 assert r_single.status_code == 200
                 assert r_single.json()["maxst_bottleneck_confidence"] == pytest.approx(1.0, abs=1e-6)
 
-                r_tomb = client.get("/api/v1/outputs/tombstones", params={"batch_id": "nonexistent"}, headers=_auth_headers())
+                r_tomb = client.get(
+                    "/api/v1/outputs/tombstones", params={"batch_id": "nonexistent"}, headers=_auth_headers()
+                )
                 assert r_tomb.status_code == 200
                 assert r_tomb.json() == {"total": 0, "items": [], "drift_telemetry": None}
             finally:
@@ -277,17 +370,38 @@ def test_incremental_correlation_cannot_link_preserves_capitalized_source_casing
 
     with ProjectStore(tmp_path / "cl_case_proj") as store:
         store.initialize_layout("ClCaseProj")
-        store.write_config({"name": "ClCaseProj", "link_mode": "link_and_dedupe", "clustering_method": "correlation_clustering", "seed": 42})
+        store.write_config(
+            {
+                "name": "ClCaseProj",
+                "link_mode": "link_and_dedupe",
+                "clustering_method": "correlation_clustering",
+                "seed": 42,
+            }
+        )
         with store.uow() as sess:
             sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
             sess.add(LabelSet(id="ls_cl", name="cl_constraints", kind="clerical"))
             sess.flush()
-            sess.add(Label(label_set_id="ls_cl", uid_l="1", src_l="Sales", uid_r="1", src_r="CRM", clerical_match_score=0.0, reviewer="tester", model_version="v0001", queue_source="manual"))
+            sess.add(
+                Label(
+                    label_set_id="ls_cl",
+                    uid_l="1",
+                    src_l="Sales",
+                    uid_r="1",
+                    src_r="CRM",
+                    clerical_match_score=0.0,
+                    reviewer="tester",
+                    model_version="v0001",
+                    queue_source="manual",
+                )
+            )
         con = store.get_duckdb_cursor()
         try:
             con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR)")
             con.executemany("INSERT INTO clusters VALUES (?, ?)", [("c_sales", "Sales:1"), ("c_sales", "Sales:2")])
-            con.execute("CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)")
+            con.execute(
+                "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)"
+            )
             con.execute("INSERT INTO scored_pairs VALUES ('Sales', '1', 'Sales', '2', 6.0, 0.98)")
             match_incremental_subgraph(
                 con,
@@ -307,7 +421,9 @@ def test_incremental_correlation_cannot_link_preserves_capitalized_source_casing
             con.close()
 
 
-def test_cluster_detail_topology_custom_uid_and_mixed_case_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cluster_detail_topology_custom_uid_and_mixed_case_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Cluster detail topology must resolve custom ID columns (record_id_l/r) and normalize mixed-case source names."""
     monkeypatch.setenv("FUSED_TOKEN", _TOKEN)
     with ProjectStore(tmp_path / "custom_uid_proj") as store:
@@ -318,9 +434,16 @@ def test_cluster_detail_topology_custom_uid_and_mixed_case_sources(tmp_path: Pat
         con = store.get_duckdb_cursor()
         try:
             con.execute("CREATE TABLE clusters (cluster_id VARCHAR, record_id VARCHAR, source_dataset VARCHAR)")
-            con.executemany("INSERT INTO clusters VALUES (?, ?, ?)", [("c_custom", "10", "Sales_Alpha"), ("c_custom", "10", "CRM_Beta"), ("c_custom", "11", "crm_beta")])
-            con.execute("CREATE TABLE scored_pairs (source_dataset_l VARCHAR, record_id_l VARCHAR, source_dataset_r VARCHAR, record_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)")
-            con.execute("INSERT INTO scored_pairs VALUES ('SALES_ALPHA', '10', 'CRM_Beta', '10', 4.0, 0.94), ('crm_beta', '10', 'CRM_BETA', '11', 2.5, 0.85)")
+            con.executemany(
+                "INSERT INTO clusters VALUES (?, ?, ?)",
+                [("c_custom", "10", "Sales_Alpha"), ("c_custom", "10", "CRM_Beta"), ("c_custom", "11", "crm_beta")],
+            )
+            con.execute(
+                "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, record_id_l VARCHAR, source_dataset_r VARCHAR, record_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)"
+            )
+            con.execute(
+                "INSERT INTO scored_pairs VALUES ('SALES_ALPHA', '10', 'CRM_Beta', '10', 4.0, 0.94), ('crm_beta', '10', 'CRM_BETA', '11', 2.5, 0.85)"
+            )
         finally:
             con.close()
 
@@ -336,6 +459,8 @@ def test_cluster_detail_topology_custom_uid_and_mixed_case_sources(tmp_path: Pat
                 det = r_det.json()
                 assert det["is_ktruss_hairball"] is False
                 assert det["maxst_bottleneck_confidence"] == pytest.approx(0.85, abs=1e-3)
-                assert det["maxst_bottleneck_confidence"] == pytest.approx(list_item["maxst_bottleneck_confidence"], abs=1e-3)
+                assert det["maxst_bottleneck_confidence"] == pytest.approx(
+                    list_item["maxst_bottleneck_confidence"], abs=1e-3
+                )
             finally:
                 set_active_store(None)

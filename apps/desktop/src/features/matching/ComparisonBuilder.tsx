@@ -36,17 +36,72 @@ import {
 } from './ComparisonLevelEditor';
 
 const FALLBACK_PALETTE_LEVELS: ComparisonLevelMeta[] = [
-  { name: 'ExactMatchLevel', category: 'Basic', description: 'Exact column match', example: "exact_match_level('col')" },
-  { name: 'JaroWinklerLevel', category: 'String', description: 'Jaro-Winkler similarity >= threshold', example: "jaro_winkler_level('col', 0.9)" },
-  { name: 'JaroLevel', category: 'String', description: 'Jaro similarity >= threshold', example: "jaro_level('col', 0.9)" },
-  { name: 'LevenshteinLevel', category: 'String', description: 'Levenshtein edit distance <= threshold', example: "levenshtein_level('col', 1)" },
-  { name: 'DamerauLevenshteinLevel', category: 'String', description: 'Damerau-Levenshtein distance <= threshold', example: "damerau_levenshtein_level('col', 1)" },
-  { name: 'JaccardLevel', category: 'String', description: 'Jaccard similarity >= threshold', example: "jaccard_level('col', 0.8)" },
-  { name: 'ColumnsReversedLevel', category: 'Multi-column', description: 'Columns match in reverse order', example: "columns_reversed_level('c1', 'c2')" },
-  { name: 'ArrayIntersectLevel', category: 'Array', description: 'Array intersection level', example: "array_intersect_level('col', 1)" },
-  { name: 'ArraySubsetLevel', category: 'Array', description: 'Array subset match level', example: "array_subset_level('col')" },
-  { name: 'AbsoluteDateDifferenceLevel', category: 'Date', description: 'Absolute date difference <= days', example: "abs_date_diff_level('col', 30)" },
-  { name: 'AbsoluteDifferenceLevel', category: 'Numeric', description: 'Absolute difference <= threshold', example: "abs_diff_level('col', 5)" },
+  {
+    name: 'ExactMatchLevel',
+    category: 'Basic',
+    description: 'Exact column match',
+    example: "exact_match_level('col')"
+  },
+  {
+    name: 'JaroWinklerLevel',
+    category: 'String',
+    description: 'Jaro-Winkler similarity >= threshold',
+    example: "jaro_winkler_level('col', 0.9)"
+  },
+  {
+    name: 'JaroLevel',
+    category: 'String',
+    description: 'Jaro similarity >= threshold',
+    example: "jaro_level('col', 0.9)"
+  },
+  {
+    name: 'LevenshteinLevel',
+    category: 'String',
+    description: 'Levenshtein edit distance <= threshold',
+    example: "levenshtein_level('col', 1)"
+  },
+  {
+    name: 'DamerauLevenshteinLevel',
+    category: 'String',
+    description: 'Damerau-Levenshtein distance <= threshold',
+    example: "damerau_levenshtein_level('col', 1)"
+  },
+  {
+    name: 'JaccardLevel',
+    category: 'String',
+    description: 'Jaccard similarity >= threshold',
+    example: "jaccard_level('col', 0.8)"
+  },
+  {
+    name: 'ColumnsReversedLevel',
+    category: 'Multi-column',
+    description: 'Columns match in reverse order',
+    example: "columns_reversed_level('c1', 'c2')"
+  },
+  {
+    name: 'ArrayIntersectLevel',
+    category: 'Array',
+    description: 'Array intersection level',
+    example: "array_intersect_level('col', 1)"
+  },
+  {
+    name: 'ArraySubsetLevel',
+    category: 'Array',
+    description: 'Array subset match level',
+    example: "array_subset_level('col')"
+  },
+  {
+    name: 'AbsoluteDateDifferenceLevel',
+    category: 'Date',
+    description: 'Absolute date difference <= days',
+    example: "abs_date_diff_level('col', 30)"
+  },
+  {
+    name: 'AbsoluteDifferenceLevel',
+    category: 'Numeric',
+    description: 'Absolute difference <= threshold',
+    example: "abs_diff_level('col', 5)"
+  },
 ];
 
 const FALLBACK_COMPARATORS = [
@@ -68,7 +123,11 @@ interface ComparisonTemplateItem {
 function isComparisonTemplateItem(raw: unknown): raw is ComparisonTemplateItem {
   if (!raw || typeof raw !== 'object') return false;
   const t = raw as Record<string, unknown>;
-  return typeof t.id === 'string' && Boolean(t.id) && typeof t.name === 'string' && Boolean(t.name) && Array.isArray(t.comparisons);
+  return typeof t.id === 'string' &&
+    Boolean(t.id) &&
+    typeof t.name === 'string' &&
+    Boolean(t.name) &&
+    Array.isArray(t.comparisons);
 }
 
 function colKey(c: Record<string, unknown>): string {
@@ -177,17 +236,20 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
         }
       }
       if (Array.isArray(res.levels)) {
-        const lvls = res.levels.filter((lv): lv is ComparisonLevelMeta => Boolean(lv && typeof lv === 'object' && typeof lv.name === 'string' && lv.name));
+        const lvls = res.levels.filter((lv): lv is ComparisonLevelMeta => Boolean(lv &&
+          typeof lv === 'object' &&
+          typeof lv.name === 'string' &&
+          lv.name));
         if (lvls.length > 0) setPaletteLevels(lvls);
       }
-    }).catch(() => {});
+    }).catch(() => { });
     void listComparisonTemplatesApiV1ComparisonsTemplatesGet({ client }).then((resp) => {
       const res = unwrap(resp) as unknown[];
       if (!active || !Array.isArray(res)) return;
       const valid = res.filter(isComparisonTemplateItem);
       setTemplates(valid);
       setSelectedTemplateId((prev) => (prev && valid.some((t) => t.id === prev) ? prev : (valid[0]?.id ?? null)));
-    }).catch(() => {});
+    }).catch(() => { });
     return () => { active = false; };
   }, [client]);
 
@@ -216,7 +278,13 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
     }).catch((err: unknown) => { if (!cancelled && !isStale()) showToast.problem('Failed to load comparisons', err); });
     void getProfileApiV1ProfileGet(undefined, { client }).then(unwrap).catch(() => []).then((res) => {
       if (cancelled || isStale()) return;
-      const rawCols = Array.isArray(res) ? res : (res && typeof res === 'object' && Array.isArray((res as { columns?: unknown }).columns) ? (res as { columns: unknown[] }).columns : []);
+      const rawCols = Array.isArray(res)
+        ? res
+        : (res &&
+          typeof res === 'object' &&
+          Array.isArray((res as { columns?: unknown }).columns)
+          ? (res as { columns: unknown[] }).columns
+          : []);
       const nextTypes: Record<string, string> = {};
       for (const item of rawCols) {
         if (!item || typeof item !== 'object') continue;
@@ -352,14 +420,39 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
       });
   }, [captureGuard, client, qc]);
 
-  const syncLevels = useCallback((nextLevels: ComparisonLevelItem[], preserveCompiled = false, comparisonDescription?: string) => {
-    const col = selectedColRef.current;
-    const updatedComps = computeUpdatedComparisons(compListRef.current, col, nextLevels, preserveCompiled, comparisonDescription, colTypesRef.current[col]);
-    persistComparisons(updatedComps, col, nextLevels, 'Comparison levels modified', 'Saved comparison levels.', 'Failed to save comparison levels', preserveCompiled);
-  }, [persistComparisons]);
+  const syncLevels = useCallback(
+    (
+      nextLevels: ComparisonLevelItem[],
+      preserveCompiled = false,
+      comparisonDescription?: string
+    ) => {
+      const col = selectedColRef.current;
+      const updatedComps = computeUpdatedComparisons(
+        compListRef.current,
+        col,
+        nextLevels,
+        preserveCompiled,
+        comparisonDescription,
+        colTypesRef.current[col]
+      );
+      persistComparisons(
+        updatedComps,
+        col,
+        nextLevels,
+        'Comparison levels modified',
+        'Saved comparison levels.',
+        'Failed to save comparison levels',
+        preserveCompiled
+      );
+    },
+    [persistComparisons]
+  );
 
   const activeHasSavedLevels = useMemo(
-    () => Boolean(selectedCol) && compList.some((c) => colKey(c) === selectedCol && Array.isArray(c.comparison_levels) && c.comparison_levels.length > 0),
+    () => Boolean(selectedCol) &&
+      compList.some((c) => colKey(c) === selectedCol &&
+        Array.isArray(c.comparison_levels) &&
+        c.comparison_levels.length > 0),
     [compList, selectedCol],
   );
 
@@ -371,7 +464,15 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
     const mergedCols = Array.from(new Set([...nextCompCols, ...projectCols]));
     const nextCol = mergedCols.includes(selectedCol) ? selectedCol : (mergedCols[0] ?? '');
     const nextLevels = nextCol ? levelsForCol(nextComps, nextCol) : [];
-    persistComparisons(nextComps, nextCol, nextLevels, `Removed comparison for ${selectedCol}`, `Removed comparison for "${selectedCol}".`, 'Failed to remove comparison', true);
+    persistComparisons(
+      nextComps,
+      nextCol,
+      nextLevels,
+      `Removed comparison for ${selectedCol}`,
+      `Removed comparison for "${selectedCol}".`,
+      'Failed to remove comparison',
+      true
+    );
   };
 
   const handleCompileComparator = async () => {
@@ -403,19 +504,42 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
         ...(effectivePartnerCol && effectivePartnerCol !== reqCol ? { partner_column: effectivePartnerCol } : {}),
         ...(parsedParams ? { params: parsedParams } : {}),
       };
-      const res = unwrap(await compileComparisonApiV1ComparisonsCompilePost(body as unknown as ComparisonCompileRequest, { client }));
+      const res = unwrap(await compileComparisonApiV1ComparisonsCompilePost(
+        body as unknown as ComparisonCompileRequest,
+        { client }
+      ));
       if (isStale()) return;
-      const rawLevels = Array.isArray(res?.comparison_levels) ? (res.comparison_levels as unknown as Array<Record<string, unknown>>) : [];
+      const rawLevels = Array.isArray(res?.comparison_levels)
+        ? (res.comparison_levels as unknown as Array<Record<string, unknown>>)
+        : [];
       const mapped = rawLevels.map((lv, idx) => mapRawLevel(lv, idx));
       if (mapped.length === 0) {
         showToast.error('Compiled comparator returned no comparison levels.');
         return;
       }
-      const targetCol = typeof res?.output_column_name === 'string' && res.output_column_name.trim() ? res.output_column_name.trim() : selectedColRef.current;
+      const targetCol = typeof res?.output_column_name === 'string' &&
+        res.output_column_name.trim()
+        ? res.output_column_name.trim()
+        : selectedColRef.current;
       const compiledDesc = typeof res?.comparison_description === 'string' ? res.comparison_description : undefined;
       compiledEnvelopeRef.current = true;
-      const updatedComps = computeUpdatedComparisons(compListRef.current, targetCol, mapped, true, compiledDesc, colTypesRef.current[targetCol]);
-      persistComparisons(updatedComps, targetCol, mapped, 'Comparison levels modified', 'Saved comparison levels.', 'Failed to save comparison levels', true);
+      const updatedComps = computeUpdatedComparisons(
+        compListRef.current,
+        targetCol,
+        mapped,
+        true,
+        compiledDesc,
+        colTypesRef.current[targetCol]
+      );
+      persistComparisons(
+        updatedComps,
+        targetCol,
+        mapped,
+        'Comparison levels modified',
+        'Saved comparison levels.',
+        'Failed to save comparison levels',
+        true
+      );
     } catch (err: unknown) {
       if (!isStale()) {
         showToast.problem('Failed to compile comparator', err);
@@ -447,7 +571,15 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
       const firstTmplCol = tmpl.comparisons[0] ? colKey(tmpl.comparisons[0]) : '';
       const nextCol = curLevels.length > 0 || !firstTmplCol ? selectedColRef.current : firstTmplCol;
       const nextLevels = nextCol === selectedColRef.current ? curLevels : levelsForCol(merged, nextCol);
-      persistComparisons(merged, nextCol, nextLevels, `Applied comparison template ${tmpl.name}`, `Applied template "${tmpl.name}".`, 'Failed to apply comparison template', true);
+      persistComparisons(
+        merged,
+        nextCol,
+        nextLevels,
+        `Applied comparison template ${tmpl.name}`,
+        `Applied template "${tmpl.name}".`,
+        'Failed to apply comparison template',
+        true
+      );
     } finally {
       setApplyingTemplate(false);
     }
@@ -503,7 +635,11 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
             <Stack role="listbox" aria-label="Select comparison column" gap={4}>
               {allCols.map((col, idx) => {
                 const comp = compList.find((c) => colKey(c) === col);
-                const cnt = Array.isArray(comp?.comparison_levels) ? comp.comparison_levels.length : col === selectedCol ? levels.length : 0;
+                const cnt = Array.isArray(comp?.comparison_levels)
+                  ? comp.comparison_levels.length
+                  : col === selectedCol
+                    ? levels.length
+                    : 0;
                 return (
                   <Button
                     key={col}
@@ -538,7 +674,13 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
             onChange={(v) => { if (v) setPartnerCol(v); }}
           />
           {activeHasSavedLevels ? (
-            <Button size="xs" variant="subtle" color="red" aria-label="Remove column comparison" onClick={handleRemoveComparison}>Remove</Button>
+            <Button
+              size="xs"
+              variant="subtle"
+              color="red"
+              aria-label="Remove column comparison"
+              onClick={handleRemoveComparison}
+            >Remove</Button>
           ) : null}
         </Stack>
       </Card>
@@ -565,7 +707,17 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
                 onChange={(e) => { setParamsJson(e.currentTarget.value); }}
                 style={{ minWidth: 190 }}
               />
-              <Button size="xs" variant="light" loading={compiling} disabled={!client || !selectedCol || !selectedComparator} onClick={() => { void handleCompileComparator(); }}>Compile Comparator</Button>
+              <Button
+                size="xs"
+                variant="light"
+                loading={compiling}
+                disabled={!client ||
+                  !selectedCol ||
+                  !selectedComparator}
+                onClick={() => {
+                  void handleCompileComparator();
+                }}
+              >Compile Comparator</Button>
             </Group>
             <Group gap="xs" align="flex-end" style={{ flex: 1, minWidth: 260 }}>
               <Select
@@ -579,20 +731,63 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
                 onChange={setSelectedTemplateId}
                 style={{ flex: 1, minWidth: 170 }}
               />
-              <Button size="xs" variant="default" loading={applyingTemplate} disabled={!client || !selectedTemplateId} onClick={handleApplyTemplate}>Apply Template</Button>
-              <Button size="xs" variant="default" data-testid="view-splink-json-btn" disabled={!client} leftSection={<Code2 size={14} />} onClick={() => { void handleViewSplinkJson(); }}>View Splink JSON</Button>
+              <Button
+                size="xs"
+                variant="default"
+                loading={applyingTemplate}
+                disabled={!client ||
+                  !selectedTemplateId}
+                onClick={handleApplyTemplate}
+              >Apply Template</Button>
+              <Button
+                size="xs"
+                variant="default"
+                data-testid="view-splink-json-btn"
+                disabled={!client}
+                leftSection={<Code2 size={14} />}
+                onClick={() => {
+                  void handleViewSplinkJson();
+                }}
+              >View Splink JSON</Button>
             </Group>
           </Group>
         </Card>
         {selectedCol ? (
-          <ComparisonLevelEditor selectedCol={selectedCol} partnerCol={effectivePartnerCol} columnType={colTypes[selectedCol]} preset={preset} onPresetChange={setPreset} levels={levels} onLevelsChange={(next) => { compiledEnvelopeRef.current = false; syncLevels(next, false); }} paletteLevels={paletteLevels} />
+          <ComparisonLevelEditor
+            selectedCol={selectedCol}
+            partnerCol={effectivePartnerCol}
+            columnType={colTypes[selectedCol]}
+            preset={preset}
+            onPresetChange={setPreset}
+            levels={levels}
+            onLevelsChange={(next) => {
+              compiledEnvelopeRef.current = false;
+              syncLevels(
+                next,
+                false
+              );
+            }}
+            paletteLevels={paletteLevels}
+          />
         ) : (
           <Card withBorder radius="md" padding="md">
             <Text size="xs" c="dimmed" ta="center">No comparison column selected.</Text>
           </Card>
         )}
       </Stack>
-      <Modal opened={jsonModalOpen} onClose={() => { jsonSeqRef.current += 1; setJsonLoading(false); setJsonModalOpen(false); }} title="Compiled Splink 5 Settings JSON" size="lg" withinPortal={false} transitionProps={{ duration: 0 }} closeButtonProps={{ 'aria-label': 'Close Splink settings JSON modal' }}>
+      <Modal
+        opened={jsonModalOpen}
+        onClose={() => {
+          jsonSeqRef.current += 1;
+          setJsonLoading(false);
+          setJsonModalOpen(false);
+        }}
+        title="Compiled Splink 5 Settings JSON"
+        size="lg"
+        withinPortal={false}
+        transitionProps={{ duration: 0 }}
+        closeButtonProps={{ 'aria-label': 'Close Splink settings JSON modal' }}
+      >
         <Stack gap="sm">
           {jsonLoading ? (
             <Text size="xs" c="dimmed">Compiling Splink 5 settings dictionary...</Text>
@@ -604,9 +799,27 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
             <>
               <Group justify="space-between">
                 <Text size="xs" c="dimmed">Read-only Splink 5 DuckDB settings dictionary</Text>
-                <Button size="compact-xs" variant="default" data-testid="copy-splink-json-btn" leftSection={<Copy size={12} />} onClick={() => { void handleCopySplinkJson(); }}>Copy JSON</Button>
+                <Button
+                  size="compact-xs"
+                  variant="default"
+                  data-testid="copy-splink-json-btn"
+                  leftSection={<Copy size={12} />}
+                  onClick={() => {
+                    void handleCopySplinkJson();
+                  }}
+                >Copy JSON</Button>
               </Group>
-              <Code block tabIndex={0} role="region" aria-label="Compiled Splink 5 settings JSON" data-testid="splink-settings-json-code" style={{ maxHeight: 380, overflowY: 'auto' }}>
+              <Code
+                block
+                tabIndex={0}
+                role="region"
+                aria-label="Compiled Splink 5 settings JSON"
+                data-testid="splink-settings-json-code"
+                style={{
+                  maxHeight: 380,
+                  overflowY: 'auto'
+                }}
+              >
                 {JSON.stringify(splinkJson, null, 2)}
               </Code>
             </>

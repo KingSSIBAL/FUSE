@@ -26,7 +26,27 @@ type _Con = duckdb.DuckDBPyConnection
 
 SPLINK_BLOCKING_ANALYSIS_LOCK = _c.SPLINK_BLOCKING_ANALYSIS_LOCK
 _EVAL_M = ["f1", "accuracy", "specificity", "npv"]
-_INT_SQL_TYPES = frozenset({"TINYINT", "SMALLINT", "INTEGER", "INT", "INT1", "INT2", "INT4", "INT8", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT", "INT128", "UINT128"})
+_INT_SQL_TYPES = frozenset(
+    {
+        "TINYINT",
+        "SMALLINT",
+        "INTEGER",
+        "INT",
+        "INT1",
+        "INT2",
+        "INT4",
+        "INT8",
+        "BIGINT",
+        "HUGEINT",
+        "UTINYINT",
+        "USMALLINT",
+        "UINTEGER",
+        "UBIGINT",
+        "UHUGEINT",
+        "INT128",
+        "UINT128",
+    }
+)
 
 
 def _normalize_truth_space_records(rows: list[_Rec]) -> list[_Rec]:
@@ -41,13 +61,20 @@ def compute_splink_truth_space_from_scored(con: _Con, labels_with_predictions_sq
     with SPLINK_BLOCKING_ANALYSIS_LOCK:
         con.execute(f"CREATE OR REPLACE TEMP TABLE __splink__labels_with_predictions AS {labels_with_predictions_sql}")
         try:
-            if not (cnt := con.execute("SELECT COUNT(*) FROM __splink__labels_with_predictions").fetchone()) or int(cnt[0]) == 0:
+            if (
+                not (cnt := con.execute("SELECT COUNT(*) FROM __splink__labels_with_predictions").fetchone())
+                or int(cnt[0]) == 0
+            ):
                 return []
             desc = con.execute("DESCRIBE __splink__labels_with_predictions").fetchall()
             if "found_by_blocking_rules" not in {str(r[0]).lower() for r in desc}:
-                con.execute(f"CREATE OR REPLACE TEMP TABLE __splink__labels_with_predictions AS SELECT {', '.join(escape_identifier(str(r[0])) for r in desc)}, TRUE AS found_by_blocking_rules FROM __splink__labels_with_predictions")  # noqa: S608
+                con.execute(
+                    f"CREATE OR REPLACE TEMP TABLE __splink__labels_with_predictions AS SELECT {', '.join(escape_identifier(str(r[0])) for r in desc)}, TRUE AS found_by_blocking_rules FROM __splink__labels_with_predictions"  # noqa: S608
+                )
             pipe = _c.CTEPipeline()
-            pipe.enqueue_list_of_sqls(_c.truth_space_sqls(0.5, kw.get("match_weight_round_to_nearest", 0.1), kw.get("total_labels"), True))
+            pipe.enqueue_list_of_sqls(
+                _c.truth_space_sqls(0.5, kw.get("match_weight_round_to_nearest", 0.1), kw.get("total_labels"), True)
+            )
             sdf = api.sql_pipeline_to_splink_dataframe(pipe)
             return _normalize_truth_space_records(sdf.as_record_list())
         finally:
@@ -105,7 +132,11 @@ def _parse_pr_row(r: Mapping[str, Any]) -> tuple[float, float, float, float, flo
 def compute_pr_auc(val: Sequence[_Rec]) -> float:
     """Compute tie-accurate PR-AUC via Davis-Goadrich nonlinear interpolation (step fallback if counts absent)."""
     pr_prev, tp_prev, fp_prev, raw_auc = 0.0, 0.0, 0.0, 0.0
-    keyed = [(tt, r) for r in val if r.get("truth_threshold") is not None and (tt := _opt_finite(r, "truth_threshold")) is not None]
+    keyed = [
+        (tt, r)
+        for r in val
+        if r.get("truth_threshold") is not None and (tt := _opt_finite(r, "truth_threshold")) is not None
+    ]
     ordered = [r for _, r in sorted(keyed, key=lambda x: (x[0], -(_opt_finite(x[1], "recall") or -1.0)), reverse=True)]
     for r in ordered:
         if (parsed := _parse_pr_row(r)) is None:
@@ -129,7 +160,9 @@ def compute_pr_auc(val: Sequence[_Rec]) -> float:
 _compute_pr_auc = compute_pr_auc
 
 
-def extract_truth_space_metrics_at_threshold(recs: list[_Rec], threshold_weight: float | None = 0.0) -> dict[str, float]:
+def extract_truth_space_metrics_at_threshold(
+    recs: list[_Rec], threshold_weight: float | None = 0.0
+) -> dict[str, float]:
     ftw = float(threshold_weight) if threshold_weight is not None else 0.0
     ks = ("precision", "recall", "f1", "f0_5", "f2", "mcc", "pr_auc", "max_f1", "optimal_threshold_weight")
     zero = dict(zip(ks, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ftw), strict=True))
@@ -139,7 +172,14 @@ def extract_truth_space_metrics_at_threshold(recs: list[_Rec], threshold_weight:
     if not val:
         return zero
     auc = compute_pr_auc(val)
-    bf1 = max(val, key=lambda r: (_clean_metric_float(float(r.get("f1") or 0.0)), _clean_metric_float(float(r.get("accuracy") or 0.0)), float(r["truth_threshold"])))
+    bf1 = max(
+        val,
+        key=lambda r: (
+            _clean_metric_float(float(r.get("f1") or 0.0)),
+            _clean_metric_float(float(r.get("accuracy") or 0.0)),
+            float(r["truth_threshold"]),
+        ),
+    )
     mf1 = _clean_metric_float(float(bf1.get("f1") or 0.0))
     otw = round(float(bf1["truth_threshold"]), 4)
     if threshold_weight is None:
@@ -167,7 +207,9 @@ def extract_truth_space_metrics_at_threshold(recs: list[_Rec], threshold_weight:
     return dict(zip(ks, vals, strict=True))
 
 
-def _normalize_band_populations(band_populations: Mapping[int, int | float] | Sequence[int | float]) -> dict[int, float]:
+def _normalize_band_populations(
+    band_populations: Mapping[int, int | float] | Sequence[int | float],
+) -> dict[int, float]:
     items = band_populations.items() if isinstance(band_populations, Mapping) else enumerate(band_populations)
     out: dict[int, float] = {}
     for k, v in items:
@@ -177,7 +219,9 @@ def _normalize_band_populations(band_populations: Mapping[int, int | float] | Se
     return out
 
 
-def _ht_truth_space_query_sql(ht_tbl_q: str, pops_sql: str, fb_expr: str, band_expr: str, threshold_actual: float, tt_adj_expr: str) -> str:
+def _ht_truth_space_query_sql(
+    ht_tbl_q: str, pops_sql: str, fb_expr: str, band_expr: str, threshold_actual: float, tt_adj_expr: str
+) -> str:
     return (
         f"WITH band_pops AS ({pops_sql}), "  # noqa: S608
         f"decided_obs AS ("
@@ -245,7 +289,9 @@ def _check_ht_band_coverage(con: _Con, ht_tbl_q: str, pops: Mapping[int, float],
             f"WHERE bc.n_decided > 0 AND (bc.band_id IS NULL OR bc.band_id < 0 OR bp.n_pop IS NULL OR bp.n_pop <= 0.0) LIMIT 1"
         )
         if (bad := con.execute(invalid_sql).fetchone()) is not None:
-            raise ValueError(f"Holdout band {bad[0]} has non-positive population N_h={bad[1]} for {int(bad[2])} decided label(s).")
+            raise ValueError(
+                f"Holdout band {bad[0]} has non-positive population N_h={bad[1]} for {int(bad[2])} decided label(s)."
+            )
     if any(v > 0.0 for v in pops.values()):
         missing_sql = (
             f"SELECT 1 FROM ({pops_sql}) bp "  # noqa: S608
@@ -271,7 +317,12 @@ def _validate_ht_float_params(kw: Mapping[str, Any]) -> tuple[float, str]:
     return ta, f"(CAST({rn} AS DOUBLE) * ROUND(d.match_weight / CAST({rn} AS DOUBLE)))"
 
 
-def compute_horvitz_thompson_truth_space_from_scored(con: _Con, scored_with_bands_sql: str, band_populations: Mapping[int, int | float] | Sequence[int | float], **kw: Any) -> list[_Rec]:
+def compute_horvitz_thompson_truth_space_from_scored(
+    con: _Con,
+    scored_with_bands_sql: str,
+    band_populations: Mapping[int, int | float] | Sequence[int | float],
+    **kw: Any,
+) -> list[_Rec]:
     pops = _normalize_band_populations(band_populations)
     if pops:
         vals_sql = ", ".join(f"({int(b)}::INTEGER, {float(n)}::DOUBLE)" for b, n in sorted(pops.items()))
@@ -280,7 +331,9 @@ def compute_horvitz_thompson_truth_space_from_scored(con: _Con, scored_with_band
         pops_sql = "SELECT NULL::INTEGER AS band_id, NULL::DOUBLE AS n_pop WHERE 1=0"
     threshold_actual, tt_expr = _validate_ht_float_params(kw)
     unblocked_zero = bool(kw.get("positives_not_captured_by_blocking_rules_scored_as_zero", True))
-    tt_adj_expr = f"CASE WHEN d.found_by_blocking_rules THEN {tt_expr} ELSE -999.0::DOUBLE END" if unblocked_zero else tt_expr
+    tt_adj_expr = (
+        f"CASE WHEN d.found_by_blocking_rules THEN {tt_expr} ELSE -999.0::DOUBLE END" if unblocked_zero else tt_expr
+    )
     ht_tbl = f"_fuse_ht_lbls_{uuid.uuid4().hex[:8]}"
     ht_tbl_q = escape_identifier(ht_tbl)
     con.execute(f"CREATE OR REPLACE TEMP TABLE {ht_tbl_q} AS {scored_with_bands_sql}")
@@ -321,22 +374,47 @@ def _k2_from_base(u_col: str, s_col: str) -> str:
     )
 
 
-def _multisource_pairwise_truth_ctes(con: _Con, se: str, te: str, ue: str, sul_e: str, sur_e: str, clean_truth_sql: str, link_type: str) -> tuple[str, int]:
+def _multisource_pairwise_truth_ctes(
+    con: _Con, se: str, te: str, ue: str, sul_e: str, sur_e: str, clean_truth_sql: str, link_type: str
+) -> tuple[str, int]:
     ns, nsl, nsr = _ns_expr("source_dataset"), _ns_expr("s.source_dataset_l"), _ns_expr("s.source_dataset_r")
     cnts = [int(r[0]) for r in con.execute(f"SELECT COUNT(*) FROM {te} GROUP BY {ns}").fetchall()]  # noqa: S608
     nt, multi = sum(cnts), len(cnts) > 1
-    default_mode = ("link_and_dedupe" if con.execute(f"SELECT 1 FROM {se} s WHERE {nsl} = {nsr} LIMIT 1").fetchone() is not None else "link_only") if multi else "link_and_dedupe"  # noqa: S608
+    default_mode = (
+        (
+            "link_and_dedupe"
+            if con.execute(f"SELECT 1 FROM {se} s WHERE {nsl} = {nsr} LIMIT 1").fetchone() is not None  # noqa: S608
+            else "link_only"
+        )
+        if multi
+        else "link_and_dedupe"
+    )
     mode = link_type or default_mode
     if mode == "link_and_dedupe":
-        tl, pc, sn_cond = max(1, (nt * (nt - 1)) // 2), "l.truth_cid = r.truth_cid AND (l.src < r.src OR (l.src = r.src AND l.uid < r.uid))", "TRUE"
+        tl, pc, sn_cond = (
+            max(1, (nt * (nt - 1)) // 2),
+            "l.truth_cid = r.truth_cid AND (l.src < r.src OR (l.src = r.src AND l.uid < r.uid))",
+            "TRUE",
+        )
     elif mode == "dedupe_only":
-        tl, pc, sn_cond = max(1, sum((c * (c - 1)) // 2 for c in cnts)), "l.truth_cid = r.truth_cid AND l.src = r.src AND l.uid < r.uid", "sl = sr"
+        tl, pc, sn_cond = (
+            max(1, sum((c * (c - 1)) // 2 for c in cnts)),
+            "l.truth_cid = r.truth_cid AND l.src = r.src AND l.uid < r.uid",
+            "sl = sr",
+        )
     else:
-        tl, pc, sn_cond = max(1, sum(cnts[i] * cnts[j] for i in range(len(cnts)) for j in range(i + 1, len(cnts)))), "l.truth_cid = r.truth_cid AND l.src < r.src", "sl != sr"
+        tl, pc, sn_cond = (
+            max(1, sum(cnts[i] * cnts[j] for i in range(len(cnts)) for j in range(i + 1, len(cnts)))),
+            "l.truth_cid = r.truth_cid AND l.src < r.src",
+            "sl != sr",
+        )
     k0_l, k1_l, k2_l = _k0_from_base("ul", "sl"), _k0_from_base("ul_ss", "sl"), _k2_from_base("ul", "sl")
     k0_r, k1_r, k2_r = _k0_from_base("ur", "sr"), _k0_from_base("ur_ss", "sr"), _k2_from_base("ur", "sr")
     ul_res, ur_res = "COALESCE(tl0.uid, tl1.uid, tl2.uid)", "COALESCE(tr0.uid, tr1.uid, tr2.uid)"
-    cid_l, cid_r = "COALESCE(tl0.truth_cid, tl1.truth_cid, tl2.truth_cid)", "COALESCE(tr0.truth_cid, tr1.truth_cid, tr2.truth_cid)"
+    cid_l, cid_r = (
+        "COALESCE(tl0.truth_cid, tl1.truth_cid, tl2.truth_cid)",
+        "COALESCE(tr0.truth_cid, tr1.truth_cid, tr2.truth_cid)",
+    )
     ctes = (
         f"WITH tn_raw AS (SELECT {_clean_src_expr('source_dataset')} AS src, CAST({ue} AS VARCHAR) AS u, {clean_truth_sql} AS truth_cid FROM {te}), "  # noqa: S608
         f"tn AS (SELECT src, {_k0_from_base('u', 'src')} AS uid, truth_cid FROM tn_raw), "
@@ -365,7 +443,9 @@ def _multisource_pairwise_truth_ctes(con: _Con, se: str, te: str, ue: str, sul_e
     return ctes, tl
 
 
-def _pairwise_truth_ctes_sql(con: _Con, scored_table: str, truth_table: str, uid_col: str, clean_truth_sql: str, **kw: Any) -> tuple[str, int]:
+def _pairwise_truth_ctes_sql(
+    con: _Con, scored_table: str, truth_table: str, uid_col: str, clean_truth_sql: str, **kw: Any
+) -> tuple[str, int]:
     raw_lt = kw.get("link_type")
     link_type = normalize_link_mode(raw_lt, default="") if raw_lt is not None else ""
     if link_type == "link":
@@ -375,10 +455,19 @@ def _pairwise_truth_ctes_sql(con: _Con, scored_table: str, truth_table: str, uid
     te, se, ue = map(escape_identifier, (truth_table, scored_table, uid_col))
     sc_map = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {se}").fetchall()}
     tc, sc = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {te}").fetchall()}, set(sc_map)
-    su_l = next((sc_map[k] for k in (f"{uid_col.lower()}_l", "unique_id_l", "join_key_l") if k in sc_map), f"{uid_col}_l")
-    su_r = next((sc_map[k] for k in (f"{uid_col.lower()}_r", "unique_id_r", "join_key_r") if k in sc_map), f"{uid_col}_r")
+    su_l = next(
+        (sc_map[k] for k in (f"{uid_col.lower()}_l", "unique_id_l", "join_key_l") if k in sc_map), f"{uid_col}_l"
+    )
+    su_r = next(
+        (sc_map[k] for k in (f"{uid_col.lower()}_r", "unique_id_r", "join_key_r") if k in sc_map), f"{uid_col}_r"
+    )
     sul_e, sur_e = f"s.{escape_identifier(su_l)}", f"s.{escape_identifier(su_r)}"
-    if not bool(kw.get("single_dedupe")) and "source_dataset" in tc and "source_dataset_l" in sc and "source_dataset_r" in sc:
+    if (
+        not bool(kw.get("single_dedupe"))
+        and "source_dataset" in tc
+        and "source_dataset_l" in sc
+        and "source_dataset_r" in sc
+    ):
         return _multisource_pairwise_truth_ctes(con, se, te, ue, sul_e, sur_e, clean_truth_sql, link_type)
     nt = int((con.execute(f"SELECT COUNT(*) FROM {te}").fetchone() or (0,))[0])  # noqa: S608
     tl = max(1, (nt * (nt - 1)) // 2)
@@ -394,10 +483,14 @@ def _pairwise_truth_ctes_sql(con: _Con, scored_table: str, truth_table: str, uid
     return ctes, tl
 
 
-def compute_splink_pairwise_truth_space(con: _Con, scored_table: str, truth_table: str, uid_col: str, clean_truth_sql: str, **kw: Any) -> list[_Rec]:
+def compute_splink_pairwise_truth_space(
+    con: _Con, scored_table: str, truth_table: str, uid_col: str, clean_truth_sql: str, **kw: Any
+) -> list[_Rec]:
     ctes, tl = _pairwise_truth_ctes_sql(con, scored_table, truth_table, uid_col, clean_truth_sql, **kw)
     q = f"{ctes} SELECT clerical_match_score, TRUE AS found_by_blocking_rules, match_weight FROM sn UNION ALL SELECT 1.0::DOUBLE, FALSE, -999.0::DOUBLE FROM pp p WHERE NOT EXISTS (SELECT 1 FROM sn s WHERE s.uid_l = p.uid_l AND s.uid_r = p.uid_r)"  # noqa: S608
-    return compute_splink_truth_space_from_scored(con, q, total_labels=tl, match_weight_round_to_nearest=kw.get("match_weight_round_to_nearest", 0.1))
+    return compute_splink_truth_space_from_scored(
+        con, q, total_labels=tl, match_weight_round_to_nearest=kw.get("match_weight_round_to_nearest", 0.1)
+    )
 
 
 def evaluate_thresholds_from_labels(linker: Linker, labels_table_name: str | None = None, **kw: Any) -> list[_Rec]:
@@ -410,7 +503,11 @@ def evaluate_thresholds_from_labels(linker: Linker, labels_table_name: str | Non
             con.execute(f"CREATE OR REPLACE TEMP TABLE {escape_identifier(tmp)} AS SELECT {ecols} FROM {te}{where_sql}")  # noqa: S608
         if not _c.linker_has_comparisons(linker):
             df = _run_unfloored_labels_pipeline(linker, et)
-            return compute_splink_truth_space_from_scored(con, project_select_sql(con, df.physical_name), match_weight_round_to_nearest=kw.get("match_weight_round_to_nearest", 0.1))
+            return compute_splink_truth_space_from_scored(
+                con,
+                project_select_sql(con, df.physical_name),
+                match_weight_round_to_nearest=kw.get("match_weight_round_to_nearest", 0.1),
+            )
         ak: _Rec = {
             "threshold_match_probability": float(kw.get("threshold_match_probability", 0.5)),
             "match_weight_round_to_nearest": kw.get("match_weight_round_to_nearest", 0.1),
@@ -462,7 +559,12 @@ def _eval_label_alias_map(cnames: set[str], uid_col: str, src_col: Any) -> dict[
     if uid_col.lower() != "unique_id" and f"{uid_col.lower()}_l" not in cnames and "unique_id_l" in cnames:
         alias_map["unique_id_l"] = f"{uid_col}_l"
         alias_map["unique_id_r"] = f"{uid_col}_r"
-    if isinstance(src_col, str) and src_col.lower() != "source_dataset" and f"{src_col.lower()}_l" not in cnames and "source_dataset_l" in cnames:
+    if (
+        isinstance(src_col, str)
+        and src_col.lower() != "source_dataset"
+        and f"{src_col.lower()}_l" not in cnames
+        and "source_dataset_l" in cnames
+    ):
         alias_map["source_dataset_l"] = f"{src_col}_l"
         alias_map["source_dataset_r"] = f"{src_col}_r"
     return alias_map
@@ -480,17 +582,23 @@ def _prepare_eval_labels_temp(linker: Linker, labels_table_name: str | None) -> 
         out_cn = alias_map.get(cn.lower(), cn)
         qc = escape_identifier(cn)
         qout = escape_identifier(out_cn)
-        expr = f"TRY_CAST({qc} AS {int_sql_type})" if (int_sql_type is not None and out_cn.lower() in uid_targets) else qc
+        expr = (
+            f"TRY_CAST({qc} AS {int_sql_type})" if (int_sql_type is not None and out_cn.lower() in uid_targets) else qc
+        )
         proj_parts.append(f"{expr} AS {qout}" if expr != qout else qout)
     tmp_name = f"_fuse_eval_lbls_{uuid.uuid4().hex[:8]}"
     where_sql = " WHERE clerical_match_score IS NOT NULL" if "clerical_match_score" in cnames else ""
-    con.execute(f"CREATE OR REPLACE TEMP TABLE {escape_identifier(tmp_name)} AS SELECT {', '.join(proj_parts)} FROM {te}{where_sql}")  # noqa: S608
+    con.execute(
+        f"CREATE OR REPLACE TEMP TABLE {escape_identifier(tmp_name)} AS SELECT {', '.join(proj_parts)} FROM {te}{where_sql}"  # noqa: S608
+    )
     decided = int((con.execute(f"SELECT COUNT(*) FROM {escape_identifier(tmp_name)}").fetchone() or (0,))[0])  # noqa: S608
     return con, tmp_name, uid_col, raw_src_col or "source_dataset", decided
 
 
 def _run_unfloored_labels_pipeline(linker: Linker, eval_table: str) -> _c.SplinkDataFrame:
-    eff_lnk = _c.clone_linker_with_settings(linker, retain_matching_columns=True, retain_intermediate_calculation_columns=False)
+    eff_lnk = _c.clone_linker_with_settings(
+        linker, retain_matching_columns=True, retain_intermediate_calculation_columns=False
+    )
     with SPLINK_BLOCKING_ANALYSIS_LOCK:
         pipe = _c.CTEPipeline()
         _c.enqueue_df_concat_with_tf(eff_lnk, pipe)
@@ -501,7 +609,10 @@ def _run_unfloored_labels_pipeline(linker: Linker, eval_table: str) -> _c.Splink
             pipe.enqueue_list_of_sqls(_c.block_from_labels(eff_lnk, eval_table, include_clerical_match_score=True))
             br_col = _c.select_found_by_blocking_rules(_c.get_settings_obj(eff_lnk))
             base_cols = ", ".join(escape_identifier(c) for c in _c.blocked_label_projection_cols(eff_lnk))
-            pipe.enqueue_sql(f"SELECT CAST({mw} AS DOUBLE) AS match_weight, CAST({mp} AS DOUBLE) AS match_probability, {base_cols}, {br_col} FROM __splink__df_blocked", "__splink__labels_with_predictions")  # noqa: S608
+            pipe.enqueue_sql(
+                f"SELECT CAST({mw} AS DOUBLE) AS match_weight, CAST({mp} AS DOUBLE) AS match_probability, {base_cols}, {br_col} FROM __splink__df_blocked",  # noqa: S608
+                "__splink__labels_with_predictions",
+            )
         return cast("_c.SplinkDataFrame", cast("Any", eff_lnk)._db_api.sql_pipeline_to_splink_dataframe(pipe))
 
 
@@ -514,10 +625,21 @@ def cutpoint_band_case_sql(weight_expr: str, cutpoints: Sequence[float]) -> str:
 
 
 def _holdout_band_select_expr(con: _Con, le: str, cp_case: str, *, require_bands: bool = False) -> tuple[str, bool]:
-    has_valid_band = con.execute(f"SELECT 1 FROM {le} WHERE band_id IS NOT NULL AND CAST(band_id AS INTEGER) >= 0 LIMIT 1").fetchone() is not None  # noqa: S608
+    has_valid_band = (
+        con.execute(
+            f"SELECT 1 FROM {le} WHERE band_id IS NOT NULL AND CAST(band_id AS INTEGER) >= 0 LIMIT 1"  # noqa: S608
+        ).fetchone()
+        is not None
+    )
     strict_band = require_bands or has_valid_band
-    if strict_band and con.execute(f"SELECT 1 FROM {le} WHERE band_id IS NULL OR CAST(band_id AS INTEGER) < 0 LIMIT 1").fetchone() is not None:  # noqa: S608
-        raise ValueError("Holdout labels contain missing or negative band_id while band metadata is present; refusing to re-bin by current match_weight.")
+    if (
+        strict_band
+        and con.execute(f"SELECT 1 FROM {le} WHERE band_id IS NULL OR CAST(band_id AS INTEGER) < 0 LIMIT 1").fetchone()  # noqa: S608
+        is not None
+    ):
+        raise ValueError(
+            "Holdout labels contain missing or negative band_id while band metadata is present; refusing to re-bin by current match_weight."
+        )
     if strict_band:
         return "MAX(bl.band_id)", True
     return cp_case, False
@@ -529,7 +651,16 @@ def _resolve_src_pair_cols(col_map: Mapping[str, str], src_col: str) -> tuple[st
     return (sl, sr) if sl and sr else (None, None)
 
 
-def _build_holdout_band_join_sql(con: _Con, pred_tbl: str, lbl_tbl: str, uid_col: str, cutpoints: Sequence[float], *, require_bands: bool = False, src_col: str = "source_dataset") -> str:
+def _build_holdout_band_join_sql(
+    con: _Con,
+    pred_tbl: str,
+    lbl_tbl: str,
+    uid_col: str,
+    cutpoints: Sequence[float],
+    *,
+    require_bands: bool = False,
+    src_col: str = "source_dataset",
+) -> str:
     pe = escape_identifier(pred_tbl)
     le = escape_identifier(lbl_tbl)
     p_cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {pe}").fetchall()}
@@ -570,7 +701,13 @@ def _build_holdout_band_join_sql(con: _Con, pred_tbl: str, lbl_tbl: str, uid_col
     )
 
 
-def score_holdout_labels_with_linker(linker: Linker, labels_table_name: str, *, cutpoints: Sequence[float] = (-4.0, 0.0, 4.0), require_bands: bool = False) -> list[_Rec]:
+def score_holdout_labels_with_linker(
+    linker: Linker,
+    labels_table_name: str,
+    *,
+    cutpoints: Sequence[float] = (-4.0, 0.0, 4.0),
+    require_bands: bool = False,
+) -> list[_Rec]:
     before = _c.splink_table_names(linker)
     con, tmp_tbl, uid_col, src_col, decided = _prepare_eval_labels_temp(linker, labels_table_name)
     sdf: _c.SplinkDataFrame | None = None
@@ -578,7 +715,9 @@ def score_holdout_labels_with_linker(linker: Linker, labels_table_name: str, *, 
         if decided == 0:
             return []
         sdf = _run_unfloored_labels_pipeline(linker, tmp_tbl)
-        join_sql = _build_holdout_band_join_sql(con, sdf.physical_name, tmp_tbl, uid_col, cutpoints, require_bands=require_bands, src_col=src_col)
+        join_sql = _build_holdout_band_join_sql(
+            con, sdf.physical_name, tmp_tbl, uid_col, cutpoints, require_bands=require_bands, src_col=src_col
+        )
         rows = cast("list[_Rec]", con.sql(join_sql).to_arrow_table().to_pylist())
         if any(r.get("band_id") is None or int(r["band_id"]) < 0 for r in rows):
             raise ValueError("Scored holdout labels are missing valid non-negative band_id assignments.")
@@ -610,7 +749,12 @@ def evaluate_holdout_with_linker(
     raw.register(tmp_ho, ho_tbl)
     try:
         ho_cols = ", ".join(escape_identifier(c) for c in ho_tbl.column_names)
-        recs = compute_horvitz_thompson_truth_space_from_scored(con, f"SELECT {ho_cols} FROM {escape_identifier(tmp_ho)}", pops, match_weight_round_to_nearest=match_weight_round_to_nearest)  # noqa: S608
+        recs = compute_horvitz_thompson_truth_space_from_scored(
+            con,
+            f"SELECT {ho_cols} FROM {escape_identifier(tmp_ho)}",  # noqa: S608
+            pops,
+            match_weight_round_to_nearest=match_weight_round_to_nearest,
+        )
         return recs, extract_truth_space_metrics_at_threshold(recs, threshold_weight=threshold_weight)
     finally:
         with contextlib.suppress(Exception):

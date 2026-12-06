@@ -69,13 +69,32 @@ def test_c03_fuse_base_model_extra_forbid_and_schema_bounds() -> None:
     valid_invalid_cases: list[tuple[type[FuseBaseModel], dict[str, Any], dict[str, Any]]] = [
         (ProblemDetails, {"title": "NF", "status": 404}, {"title": "E", "status": 500, "extra": 1}),
         (HealthResponse, {}, {"extra": "x"}),
-        (SystemInfoResponse, {"version": "0.1.0", "ram_total_bytes": 16, "ram_available_bytes": 8, "duckdb_memory_limit_bytes": 4, "threads": 8, "is_low_memory": False}, {"version": "0.1.0"}),
+        (
+            SystemInfoResponse,
+            {
+                "version": "0.1.0",
+                "ram_total_bytes": 16,
+                "ram_available_bytes": 8,
+                "duckdb_memory_limit_bytes": 4,
+                "threads": 8,
+                "is_low_memory": False,
+            },
+            {"version": "0.1.0"},
+        ),
         (ColumnSchema, {"name": "fn", "type": "VARCHAR"}, {"name": "fn", "type": "INT", "x": 1}),
         (ProjectCreateRequest, {"name": "P", "path": "/p"}, {"name": "P", "path": "/p", "x": 1}),
         (LabelSetCreateRequest, {"name": "GT", "kind": "human"}, {"name": "GT", "kind": "bad"}),
-        (ExportRequest, {"destination_path": "o.parquet", "export_type": "clusters", "format": "parquet"}, {"destination_path": "o.txt", "format": "txt"}),
+        (
+            ExportRequest,
+            {"destination_path": "o.parquet", "export_type": "clusters", "format": "parquet"},
+            {"destination_path": "o.txt", "format": "txt"},
+        ),
         (BridgeResolveRequest, {"action": "merge"}, {"action": "delete"}),
-        (FrequencyItem, {"value": "v", "count": 10, "percentage": 50.0}, {"value": "v", "count": 1, "percentage": 105.0}),
+        (
+            FrequencyItem,
+            {"value": "v", "count": 10, "percentage": 50.0},
+            {"value": "v", "count": 1, "percentage": 105.0},
+        ),
         (TrainModelRequest, {"kind": "em", "seed": 42}, {"kind": "em", "seed": -1}),
         (PredictRequest, {"model_version": "v1", "mode": "pool"}, {"model_version": "v1", "mode": "stream"}),
     ]
@@ -85,11 +104,21 @@ def test_c03_fuse_base_model_extra_forbid_and_schema_bounds() -> None:
             cls(**invalid_kw)
 
     for ok_sc in (None, 0.0, 1.0):
-        req = ReviewLabelSubmitRequest(label_set_id="ls1", uid_l="1", src_l="a", uid_r="2", src_r="b", clerical_match_score=ok_sc, queue_source="bridge")
+        req = ReviewLabelSubmitRequest(
+            label_set_id="ls1",
+            uid_l="1",
+            src_l="a",
+            uid_r="2",
+            src_r="b",
+            clerical_match_score=ok_sc,
+            queue_source="bridge",
+        )
         assert req.clerical_match_score == ok_sc
     for bad_sc in (-0.01, 1.01):
         with pytest.raises(ValidationError):
-            ReviewLabelSubmitRequest(label_set_id="ls1", uid_l="1", src_l="a", uid_r="2", src_r="b", clerical_match_score=bad_sc)
+            ReviewLabelSubmitRequest(
+                label_set_id="ls1", uid_l="1", src_l="a", uid_r="2", src_r="b", clerical_match_score=bad_sc
+            )
     for bad_sz in (0, 1001):
         with pytest.raises(ValidationError):
             ReviewRoundCreateRequest(label_set_id="ls1", sample_size=bad_sz)
@@ -99,7 +128,11 @@ def test_c03_fuse_base_model_extra_forbid_and_schema_bounds() -> None:
     ("exc", "status_code", "code"),
     [
         (HTTPException(404, "Missing"), 404, "FUSE_NOT_FOUND"),
-        (FuseProblemError(409, "Locked", code="PROJECT_LOCKED", remediation="Close other FUSE window."), 409, "PROJECT_LOCKED"),
+        (
+            FuseProblemError(409, "Locked", code="PROJECT_LOCKED", remediation="Close other FUSE window."),
+            409,
+            "PROJECT_LOCKED",
+        ),
         (ing_mod.UnsupportedFormatError("x"), 400, "UNSUPPORTED_FORMAT"),
         (ing_mod.LegacyExcelFormatError("x"), 422, "LEGACY_EXCEL_FORMAT"),
         (ing_mod.EmptyFileError("x"), 422, "EMPTY_FILE"),
@@ -120,7 +153,11 @@ def test_s10_rfc9457_problem_details_and_orjson_bigint_coercion(exc: Exception, 
     assert body["remediation"]
 
     huge_pos, huge_neg = (1 << 80) + 7, -(1 << 80) - 9
-    rendered = json.loads(CustomORJSONResponse({"pos": huge_pos, "neg": huge_neg, "safe": 42, "flag": True}).render({"pos": huge_pos, "neg": huge_neg, "safe": 42, "flag": True}))
+    rendered = json.loads(
+        CustomORJSONResponse({"pos": huge_pos, "neg": huge_neg, "safe": 42, "flag": True}).render(
+            {"pos": huge_pos, "neg": huge_neg, "safe": 42, "flag": True}
+        )
+    )
     assert rendered == {"pos": str(huge_pos), "neg": str(huge_neg), "safe": 42, "flag": True}
 
     @dataclass
@@ -133,7 +170,9 @@ def test_s10_rfc9457_problem_details_and_orjson_bigint_coercion(exc: Exception, 
 
 
 @pytest.mark.asyncio
-async def test_h03_host_header_allowlist_and_fail_closed_bearer_auth(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_h03_host_header_allowlist_and_fail_closed_bearer_auth(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify H-03 strict loopback Host header allowlist, fail-closed FUSED_TOKEN Bearer auth, and project-open check."""
     for ok_host in ("127.0.0.1:8123", "localhost:8000", "[::1]:9000", "[::1]"):
         assert (await client.get("/health", headers={"Host": ok_host})).status_code == 200
@@ -148,7 +187,9 @@ async def test_h03_host_header_allowlist_and_fail_closed_bearer_auth(client: Asy
     assert r401.headers.get("www-authenticate") == "Bearer"
     assert r401.json()["code"] == "FUSE_UNAUTHORIZED"
     assert (await client.get("/api/v1/system/info", headers={"Authorization": "Bearer wrong-tok"})).status_code == 401
-    assert (await client.get("/api/v1/system/info", headers={"Authorization": "Bearer tok-secret-1"})).status_code == 200
+    assert (
+        await client.get("/api/v1/system/info", headers={"Authorization": "Bearer tok-secret-1"})
+    ).status_code == 200
 
     monkeypatch.delenv("FUSED_TOKEN", raising=False)
     r_unset = await client.get("/api/v1/system/info", headers={"Authorization": "Bearer tok-secret-1"})
@@ -182,9 +223,13 @@ async def test_s03_g02_slt_ticket_csp_and_blinding(client: AsyncClient) -> None:
     assert ts.validate_and_consume(tid) is None
 
     for bad_round in ("../x", "a;b", "a" * 65):
-        assert (await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2", "round_id": bad_round})).status_code == 422
+        assert (
+            await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2", "round_id": bad_round})
+        ).status_code == 422
 
-    tk_resp = await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2", "round_id": "r_ok-1", "show_predictions": False})
+    tk_resp = await client.get(
+        "/api/v1/review/tool-ticket", params={"record_id": "1:2", "round_id": "r_ok-1", "show_predictions": False}
+    )
     tk = tk_resp.json()
     pg = await client.get(tk["url"])
     csp = pg.headers.get("content-security-policy", "")

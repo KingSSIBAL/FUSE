@@ -21,14 +21,22 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.asyncio
-async def test_delete_model_purges_version_artifacts_hydrates_views_and_guards_outside_paths(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_delete_model_purges_version_artifacts_hydrates_views_and_guards_outside_paths(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify delete_model removes cache/clusters_<v>, scored/<v>, and pool/*<v>* inside project_dir and refreshes DuckDB views."""
     bhash = "abcd1234abcd1234"
     pdir = temp_project_store.project_dir
-    temp_project_store.write_config({**temp_project_store.read_config(), "active_model_version": "v1", "active_blocking_hash": bhash})
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "active_model_version": "v1", "active_blocking_hash": bhash}
+    )
     with temp_project_store.get_sqlite_session() as s:
         s.add_all(
-            [ModelVersion(version="v1", kind="em", blocking_hash=bhash, applied=True), ModelVersion(version="v2", kind="em", blocking_hash=bhash, applied=False), ModelVersion(version="v20", kind="em", blocking_hash=bhash, applied=False)]
+            [
+                ModelVersion(version="v1", kind="em", blocking_hash=bhash, applied=True),
+                ModelVersion(version="v2", kind="em", blocking_hash=bhash, applied=False),
+                ModelVersion(version="v20", kind="em", blocking_hash=bhash, applied=False),
+            ]
         )
         s.commit()
 
@@ -48,7 +56,9 @@ async def test_delete_model_purges_version_artifacts_hydrates_views_and_guards_o
         pdir / "pairs" / bhash / "pool" / "v0002.parquet",
     ):
         pq_path.parent.mkdir(parents=True, exist_ok=True)
-        con.execute(f"COPY (SELECT 'c1' AS cluster_id, '1' AS unique_id, '1' AS unique_id_l, '2' AS unique_id_r, 3.0 AS match_weight) TO {sql_str(pq_path)} (FORMAT PARQUET)")
+        con.execute(
+            f"COPY (SELECT 'c1' AS cluster_id, '1' AS unique_id, '1' AS unique_id_l, '2' AS unique_id_r, 3.0 AS match_weight) TO {sql_str(pq_path)} (FORMAT PARQUET)"
+        )
     (pdir / "pairs" / bhash / "pool" / "review_pool_v2.link_type").write_text("dedupe_only", encoding="utf-8")
     for mv_dir in (pdir / "models" / "v1", pdir / "models" / "v2", pdir / "models" / "v0002"):
         mv_dir.mkdir(parents=True, exist_ok=True)
@@ -78,7 +88,10 @@ async def test_delete_model_purges_version_artifacts_hydrates_views_and_guards_o
                 raise OperationalError("DELETE model_versions", {}, Exception("database is locked"))
         orig_commit(session_self)
 
-    with patch.object(Session, "commit", _flaky_del_commit), patch("fused_engine.storage.database.time.sleep", lambda _s: None):
+    with (
+        patch.object(Session, "commit", _flaky_del_commit),
+        patch("fused_engine.storage.database.time.sleep", lambda _s: None),
+    ):
         r_del = await client.delete("/api/v1/training/models/v2")
     assert r_del.status_code == 200
     assert r_del.json() == {"status": "deleted", "version": "v2"}
@@ -110,24 +123,74 @@ async def test_delete_model_purges_version_artifacts_hydrates_views_and_guards_o
 
 
 @pytest.mark.asyncio
-async def test_holdout_blind_lock_ignores_unsure_and_excludes_holdout_from_training_charts(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_holdout_blind_lock_ignores_unsure_and_excludes_holdout_from_training_charts(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify unsure labels keep holdout blind-locked, excluding holdout from training charts."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE scored_v1 (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); INSERT INTO scored_v1 VALUES ('1', '2', 2.0, 0.8)")
-    comp = {"output_column_name": "name", "comparison_levels": [{"sql_condition": '"name_l" = "name_r"', "m_probability": 0.9, "u_probability": 0.1}, {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9}]}
+    con.execute(
+        "CREATE TABLE scored_v1 (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); INSERT INTO scored_v1 VALUES ('1', '2', 2.0, 0.8)"
+    )
+    comp = {
+        "output_column_name": "name",
+        "comparison_levels": [
+            {"sql_condition": '"name_l" = "name_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
     with temp_project_store.get_sqlite_session() as sess:
-        sess.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, settings_json={"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "comparisons": [comp]}, applied=True))
+        sess.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                blocking_hash="0" * 16,
+                settings_json={"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "comparisons": [comp]},
+                applied=True,
+            )
+        )
         sess.add(LabelSet(id="ls_ho_blind", name="Holdout", kind="holdout"))
         sess.flush()
-        rr = ReviewRound(id="rr_ho_blind", label_set_id="ls_ho_blind", model_in_version="v1", status="in_progress", record_ids_json=["default:::1:::default:::2", "default:::3:::default:::4"])
+        rr = ReviewRound(
+            id="rr_ho_blind",
+            label_set_id="ls_ho_blind",
+            model_in_version="v1",
+            status="in_progress",
+            record_ids_json=["default:::1:::default:::2", "default:::3:::default:::4"],
+        )
         sess.add(rr)
         sess.flush()
-        sess.add(Label(label_set_id="ls_ho_blind", round_id="rr_ho_blind", uid_l="1", src_l="default", uid_r="2", src_r="default", clerical_match_score=1.0, reviewer="u", queue_source="holdout"))
-        sess.add(Label(label_set_id="ls_ho_blind", round_id="rr_ho_blind", uid_l="3", src_l="default", uid_r="4", src_r="default", clerical_match_score=None, reviewer="u", queue_source="holdout"))
+        sess.add(
+            Label(
+                label_set_id="ls_ho_blind",
+                round_id="rr_ho_blind",
+                uid_l="1",
+                src_l="default",
+                uid_r="2",
+                src_r="default",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="holdout",
+            )
+        )
+        sess.add(
+            Label(
+                label_set_id="ls_ho_blind",
+                round_id="rr_ho_blind",
+                uid_l="3",
+                src_l="default",
+                uid_r="4",
+                src_r="default",
+                clerical_match_score=None,
+                reviewer="u",
+                queue_source="holdout",
+            )
+        )
         sess.commit()
 
     assert (await client.get("/api/v1/charts/precision_recall", params={"model_version": "v1"})).status_code == 404
-    assert (await client.get("/api/v1/charts/waterfall", params={"record_l": "1", "record_r": "2", "model_version": "v1"})).status_code == 404
+    assert (
+        await client.get("/api/v1/charts/waterfall", params={"record_l": "1", "record_r": "2", "model_version": "v1"})
+    ).status_code == 404
 
     r_sp = await client.post("/api/v1/charts/score-pair", json={"uid_l": "1", "uid_r": "2", "model_version": "v1"})
     assert r_sp.status_code == 409
@@ -144,16 +207,44 @@ async def test_holdout_blind_lock_ignores_unsure_and_excludes_holdout_from_train
 
 
 @pytest.mark.asyncio
-async def test_submit_training_seed_persists_marks_downstream_stale_and_invalidates_caches(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_submit_training_seed_persists_marks_downstream_stale_and_invalidates_caches(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify POST /api/v1/training/run with a changed seed persists seed, marks training..export stale, and invalidates charts+profile caches."""
     from fused_engine.cache import cache, invalidate_cache_sync
 
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_tr_seed (unique_id VARCHAR, name VARCHAR); INSERT INTO src_tr_seed VALUES ('1', 'Alice'), ('2', 'Bob')")
-    comp = {"output_column_name": "name", "comparison_levels": [{"sql_condition": '"name_l" = "name_r"', "m_probability": 0.9, "u_probability": 0.1}, {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9}]}
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "tr_seed"}], "blocking": ['l."name" = r."name"'], "comparisons": [comp]})
+    con.execute(
+        "CREATE TABLE src_tr_seed (unique_id VARCHAR, name VARCHAR); INSERT INTO src_tr_seed VALUES ('1', 'Alice'), ('2', 'Bob')"
+    )
+    comp = {
+        "output_column_name": "name",
+        "comparison_levels": [
+            {"sql_condition": '"name_l" = "name_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "tr_seed"}],
+            "blocking": ['l."name" = r."name"'],
+            "comparisons": [comp],
+        }
+    )
 
-    all_stages = ("ingest", "normalize", "blocking", "comparisons", "training", "predict", "review", "dashboard", "outputs", "export")
+    all_stages = (
+        "ingest",
+        "normalize",
+        "blocking",
+        "comparisons",
+        "training",
+        "predict",
+        "review",
+        "dashboard",
+        "outputs",
+        "export",
+    )
     for stage in all_stages:
         temp_project_store.mark_stage_done(stage)  # type: ignore[arg-type]
 

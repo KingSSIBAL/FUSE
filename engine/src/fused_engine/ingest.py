@@ -31,8 +31,20 @@ from fused_engine.storage.store import _find_bundled_extension_dir
 logger = logging.getLogger(__name__)
 OLE2_MAGIC, PARQUET_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", b"PAR1"
 ALLOWED_EXTENSIONS = {".csv", ".tsv", ".tab", ".xlsx", ".parquet", ".pq"}
-_LEGACY_XLS_MSG = "Legacy Excel format (.xls) is not supported. Please open the file in Excel and Save As .xlsx before importing."
-_DUCKDB_ENC = {"ascii": "utf-8", "utf_8": "utf-8", "utf-8-sig": "utf-8", "utf-16le": "utf-16", "utf_16_le": "utf-16", "utf-16-le": "utf-16", "iso8859_1": "latin-1", "iso-8859-1": "latin-1", "latin_1": "latin-1"}
+_LEGACY_XLS_MSG = (
+    "Legacy Excel format (.xls) is not supported. Please open the file in Excel and Save As .xlsx before importing."
+)
+_DUCKDB_ENC = {
+    "ascii": "utf-8",
+    "utf_8": "utf-8",
+    "utf-8-sig": "utf-8",
+    "utf-16le": "utf-16",
+    "utf_16_le": "utf-16",
+    "utf-16-le": "utf-16",
+    "iso8859_1": "latin-1",
+    "iso-8859-1": "latin-1",
+    "latin_1": "latin-1",
+}
 _DUCKDB_NATIVE_ENC = ("utf-8", "latin-1")
 _ALIASES = {
     "ascii": "utf-8",
@@ -51,9 +63,47 @@ _ALIASES = {
     "utf-32-be": "utf-32be",
     "utf-32be": "utf-32be",
 }
-_BOM_ENCODINGS: tuple[tuple[bytes, str], ...] = ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe\x00\x00", "utf-32le"), (b"\x00\x00\xfe\xff", "utf-32be"), (b"\xff\xfe", "utf-16le"), (b"\xfe\xff", "utf-16be"))
-_LATIN = ("cp1250", "cp1252", "cp1254", "cp1257", "cp1258", "cp775", "cp85", "iso8859_1", "iso8859_2", "iso8859_3", "iso8859_4", "iso8859_9", "latin", "mac_roman", "mac_latin2", "mac_iceland", "hp_roman8")
-_MULTIBYTE = ("utf_16", "utf-16", "utf_32", "utf-32", "gb", "big5", "shift_jis", "cp932", "cp949", "cp950", "euc_", "iso2022", "hz")
+_BOM_ENCODINGS: tuple[tuple[bytes, str], ...] = (
+    (b"\xef\xbb\xbf", "utf-8-sig"),
+    (b"\xff\xfe\x00\x00", "utf-32le"),
+    (b"\x00\x00\xfe\xff", "utf-32be"),
+    (b"\xff\xfe", "utf-16le"),
+    (b"\xfe\xff", "utf-16be"),
+)
+_LATIN = (
+    "cp1250",
+    "cp1252",
+    "cp1254",
+    "cp1257",
+    "cp1258",
+    "cp775",
+    "cp85",
+    "iso8859_1",
+    "iso8859_2",
+    "iso8859_3",
+    "iso8859_4",
+    "iso8859_9",
+    "latin",
+    "mac_roman",
+    "mac_latin2",
+    "mac_iceland",
+    "hp_roman8",
+)
+_MULTIBYTE = (
+    "utf_16",
+    "utf-16",
+    "utf_32",
+    "utf-32",
+    "gb",
+    "big5",
+    "shift_jis",
+    "cp932",
+    "cp949",
+    "cp950",
+    "euc_",
+    "iso2022",
+    "hz",
+)
 _STR_TYPES = ("VARCHAR", "TEXT", "STRING", "BLOB", "BYTEA", "JSON")
 _LOCKS_GUARD = threading.Lock()
 _LOCKS: dict[str, threading.Lock] = {}
@@ -135,7 +185,14 @@ def detect_file_format(path: Path) -> SourceFormat:
         magic = f.read(8)
     if (ext := path.suffix.lower()) == ".xls" or magic == OLE2_MAGIC:
         raise LegacyExcelFormatError(f"Legacy Excel unsupported: '{path.name}'.")
-    fmt_map = {".csv": SourceFormat.CSV, ".tsv": SourceFormat.TSV, ".tab": SourceFormat.TSV, ".xlsx": SourceFormat.XLSX, ".parquet": SourceFormat.PARQUET, ".pq": SourceFormat.PARQUET}
+    fmt_map = {
+        ".csv": SourceFormat.CSV,
+        ".tsv": SourceFormat.TSV,
+        ".tab": SourceFormat.TSV,
+        ".xlsx": SourceFormat.XLSX,
+        ".parquet": SourceFormat.PARQUET,
+        ".pq": SourceFormat.PARQUET,
+    }
     if (fmt := fmt_map.get(ext)) is None:
         raise UnsupportedFormatError(f"Unsupported file format '{ext}'.")
     return fmt
@@ -150,7 +207,9 @@ def _parse_workbook_sheets_xml(raw_xml: bytes, file_name: str) -> list[str]:
     plain_sheets: list[str] = []
 
     def _forbid_dtd(*_args: object) -> NoReturn:
-        raise CorruptedFileError(f"XLSX workbook metadata contains forbidden DTD or entity declaration in '{file_name}'")
+        raise CorruptedFileError(
+            f"XLSX workbook metadata contains forbidden DTD or entity declaration in '{file_name}'"
+        )
 
     def _on_start(name: str, attrs: dict[str, str]) -> None:
         sheet_name = attrs.get("name")
@@ -201,18 +260,31 @@ def ensure_excel_extension(con: duckdb.DuckDBPyConnection, ext: str = "excel") -
 
 
 def build_read_sql(
-    path: Path, fmt: SourceFormat, sheet: str | None = None, delimiter: str | None = None, header: bool = True, null_padding: bool = True, parallel: bool = False, encoding: str | None = None, *, all_varchar: bool = False
+    path: Path,
+    fmt: SourceFormat,
+    sheet: str | None = None,
+    delimiter: str | None = None,
+    header: bool = True,
+    null_padding: bool = True,
+    parallel: bool = False,
+    encoding: str | None = None,
+    *,
+    all_varchar: bool = False,
 ) -> str:
     ps = _pq_sql(path)
     if fmt in (SourceFormat.CSV, SourceFormat.TSV):
-        d_part = f", delim={su.sql_str(delimiter)}" if delimiter else (", delim='\\t'" if fmt == SourceFormat.TSV else "")
+        d_part = (
+            f", delim={su.sql_str(delimiter)}" if delimiter else (", delim='\\t'" if fmt == SourceFormat.TSV else "")
+        )
         el = (encoding or "").lower()
         de = _DUCKDB_ENC.get(el, el)
         e_part = f", encoding={su.sql_str(de)}" if de and de != "utf-8" else ""
         return f"read_csv({ps}, header={str(header).lower()}, auto_detect=true, null_padding={str(null_padding).lower()}, parallel={str(parallel).lower()}{d_part}{e_part})"
     if fmt == SourceFormat.XLSX:
         av_part = ", all_varchar=true" if all_varchar else ""
-        return f"read_xlsx({ps}, header={str(header).lower()}{f', sheet={su.sql_str(sheet)}' if sheet else ''}{av_part})"
+        return (
+            f"read_xlsx({ps}, header={str(header).lower()}{f', sheet={su.sql_str(sheet)}' if sheet else ''}{av_part})"
+        )
     if fmt == SourceFormat.PARQUET:
         return f"read_parquet({ps})"
     raise UnsupportedFormatError(f"Unsupported format: {fmt}")
@@ -255,7 +327,13 @@ def _sniff_with_normalizer(header: bytes, *, has_nul: bool) -> str | None:
         return None
     if enc in _ALIASES or enc.startswith(_MULTIBYTE):
         return _ALIASES.get(enc, enc)
-    if not has_nul and not enc.startswith(_LATIN) and len(header) >= 64 and best.coherence > 0 and not any(m.encoding.lower() in ("cp1252", "latin_1", "iso8859_1") for m in matches):
+    if (
+        not has_nul
+        and not enc.startswith(_LATIN)
+        and len(header) >= 64
+        and best.coherence > 0
+        and not any(m.encoding.lower() in ("cp1252", "latin_1", "iso8859_1") for m in matches)
+    ):
         return enc
     return None
 
@@ -281,21 +359,38 @@ def sniff_csv_charset(path: Path) -> str:
 
 def _needs_csv_transcode(fmt: SourceFormat, enc: str | None) -> bool:
     el = (enc or "").lower()
-    return fmt in (SourceFormat.CSV, SourceFormat.TSV) and bool(el) and _DUCKDB_ENC.get(el, el) not in _DUCKDB_NATIVE_ENC
+    return (
+        fmt in (SourceFormat.CSV, SourceFormat.TSV) and bool(el) and _DUCKDB_ENC.get(el, el) not in _DUCKDB_NATIVE_ENC
+    )
 
 
-def _describe_read_cols(con: duckdb.DuckDBPyConnection, eff_path: Path, fmt: SourceFormat, sel_sheet: str | None, delimiter: str | None, eff_enc: str | None) -> list[str]:
+def _describe_read_cols(
+    con: duckdb.DuckDBPyConnection,
+    eff_path: Path,
+    fmt: SourceFormat,
+    sel_sheet: str | None,
+    delimiter: str | None,
+    eff_enc: str | None,
+) -> list[str]:
     read_sql = build_read_sql(eff_path, fmt, sheet=sel_sheet, delimiter=delimiter, encoding=eff_enc)
     try:
         raw_desc = con.execute(f"DESCRIBE FROM {read_sql}").fetchall()
     except duckdb.Error as exc:
         if fmt != SourceFormat.XLSX or not _is_xlsx_cell_error(exc):
             raise
-        raw_desc = con.execute(f"DESCRIBE FROM {build_read_sql(eff_path, fmt, sheet=sel_sheet, delimiter=delimiter, all_varchar=True)}").fetchall()
+        raw_desc = con.execute(
+            f"DESCRIBE FROM {build_read_sql(eff_path, fmt, sheet=sel_sheet, delimiter=delimiter, all_varchar=True)}"
+        ).fetchall()
     return sanitize_column_names([str(r[0]) for r in raw_desc])
 
 
-def inspect_source(con: duckdb.DuckDBPyConnection, path: Path, sheet: str | None = None, delimiter: str | None = None, encoding: str | None = None) -> tuple[SourceFormat, list[str], str | None, str | None, str | None]:
+def inspect_source(
+    con: duckdb.DuckDBPyConnection,
+    path: Path,
+    sheet: str | None = None,
+    delimiter: str | None = None,
+    encoding: str | None = None,
+) -> tuple[SourceFormat, list[str], str | None, str | None, str | None]:
     fmt, sel_sheet, enc, tmp = detect_file_format(path), None, None, None
     try:
         if fmt == SourceFormat.XLSX:
@@ -325,14 +420,30 @@ _WIN_DEV_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:
 
 def _check_local_file_lexical(s: str, label: str) -> Path:
     if not s or not (stripped := s.strip()):
-        _prob("INVALID_FILE_PATH", f"{label} path cannot be empty.", f"Provide an absolute or relative path to a valid {label.lower()}.")
+        _prob(
+            "INVALID_FILE_PATH",
+            f"{label} path cannot be empty.",
+            f"Provide an absolute or relative path to a valid {label.lower()}.",
+        )
     if "\0" in s:
-        _prob("PATH_TRAVERSAL_DETECTED", f"{label} path contains invalid null bytes.", "Provide a clean filesystem path without null bytes.")
+        _prob(
+            "PATH_TRAVERSAL_DETECTED",
+            f"{label} path contains invalid null bytes.",
+            "Provide a clean filesystem path without null bytes.",
+        )
     if su.is_unc_or_device_path(stripped):
-        _prob("INVALID_FILE_PATH", f"{label} path cannot use UNC or Windows device prefixes: {s}", f"Provide a local filesystem path to a valid {label.lower()}.")
+        _prob(
+            "INVALID_FILE_PATH",
+            f"{label} path cannot use UNC or Windows device prefixes: {s}",
+            f"Provide a local filesystem path to a valid {label.lower()}.",
+        )
     raw_p = Path(stripped)
     if _WIN_DEV_RE.match(raw_p.name):
-        _prob("INVALID_FILE_PATH", f"Reserved Windows device name is not allowed: {s}", "Provide a regular file path without reserved Windows device names.")
+        _prob(
+            "INVALID_FILE_PATH",
+            f"Reserved Windows device name is not allowed: {s}",
+            "Provide a regular file path without reserved Windows device names.",
+        )
     return raw_p
 
 
@@ -342,17 +453,33 @@ def validate_local_file_path(file_path: str | Path, *, label: str = "Source file
     try:
         path = raw_p.expanduser().resolve()
         if su.is_unc_or_device_path(path):
-            _prob("INVALID_FILE_PATH", f"{label} path must reside on a local filesystem: {s}", f"Provide a local filesystem path to a valid {label.lower()}.")
+            _prob(
+                "INVALID_FILE_PATH",
+                f"{label} path must reside on a local filesystem: {s}",
+                f"Provide a local filesystem path to a valid {label.lower()}.",
+            )
         path_exists = path.exists()
         path_is_file = path_exists and path.is_file()
     except (ValueError, OSError) as exc:
         _prob("INVALID_FILE_PATH", f"Invalid file path: {s}", "Provide a valid, accessible filesystem path.", exc)
     if _WIN_DEV_RE.match(path.name):
-        _prob("INVALID_FILE_PATH", f"Reserved Windows device name is not allowed: {s}", "Provide a regular file path without reserved Windows device names.")
+        _prob(
+            "INVALID_FILE_PATH",
+            f"Reserved Windows device name is not allowed: {s}",
+            "Provide a regular file path without reserved Windows device names.",
+        )
     if not path_exists:
-        _prob("FILE_NOT_FOUND", f"{label} not found: {s}", f"Verify that the {label.lower()} path exists and is accessible.")
+        _prob(
+            "FILE_NOT_FOUND",
+            f"{label} not found: {s}",
+            f"Verify that the {label.lower()} path exists and is accessible.",
+        )
     if not path_is_file:
-        _prob("INVALID_FILE_TYPE", f"{label} path is a directory or special file: {s}", f"Provide a path to a regular {label.lower()}.")
+        _prob(
+            "INVALID_FILE_TYPE",
+            f"{label} path is a directory or special file: {s}",
+            f"Provide a path to a regular {label.lower()}.",
+        )
     return path
 
 
@@ -367,12 +494,20 @@ def _validate_source_file(file_path_str: str) -> Path:
             raise LegacyExcelFormatError(_LEGACY_XLS_MSG)
     if ext not in ALLOWED_EXTENSIONS:
         allowed = ", ".join(sorted(ALLOWED_EXTENSIONS))
-        _prob("UNSUPPORTED_FORMAT", f"Unsupported file format '{ext}'. Allowed formats: {allowed}", f"Provide a supported file format ({allowed}).")
+        _prob(
+            "UNSUPPORTED_FORMAT",
+            f"Unsupported file format '{ext}'. Allowed formats: {allowed}",
+            f"Provide a supported file format ({allowed}).",
+        )
     return path
 
 
 def get_effective_sources_dir(store: Any) -> Path:
-    d = Path(tempfile.gettempdir()) / "fused_in_memory" / "sources" if store.in_memory or str(store.sources_dir) == ":memory:" else Path(store.sources_dir)
+    d = (
+        Path(tempfile.gettempdir()) / "fused_in_memory" / "sources"
+        if store.in_memory or str(store.sources_dir) == ":memory:"
+        else Path(store.sources_dir)
+    )
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -387,21 +522,38 @@ def sync_unique_id_column_name(cfg: dict[str, Any], sources: Sequence[Any]) -> N
 
 def _single_disk_source(store: Any, *, include_profile_cache: bool) -> str | None:
     pdir = Path(store.project_dir)
-    scans = ((pdir / "cache", "profile_*.parquet", "profile_"), (pdir / "sources", "*.parquet", "")) if include_profile_cache else ((pdir / "sources", "*.parquet", ""),)
+    scans = (
+        ((pdir / "cache", "profile_*.parquet", "profile_"), (pdir / "sources", "*.parquet", ""))
+        if include_profile_cache
+        else ((pdir / "sources", "*.parquet", ""),)
+    )
     for d, pat, pfx in scans:
         if d.is_dir():
-            matches = [s for f in sorted(d.glob(pat)) if f.is_file() and su.is_valid_parquet(f) and su.SAFE_IDENTIFIER_REGEX.match(s := f.stem.removeprefix(pfx)) and s != "default"]
+            matches = [
+                s
+                for f in sorted(d.glob(pat))
+                if f.is_file()
+                and su.is_valid_parquet(f)
+                and su.SAFE_IDENTIFIER_REGEX.match(s := f.stem.removeprefix(pfx))
+                and s != "default"
+            ]
             if len(matches) == 1:
                 return matches[0]
     return None
 
 
-def resolve_target_source(store: Any, source_name: str, *, cfg: Mapping[str, Any | None] | None = None, include_profile_cache: bool = False) -> str:
+def resolve_target_source(
+    store: Any, source_name: str, *, cfg: Mapping[str, Any | None] | None = None, include_profile_cache: bool = False
+) -> str:
     if source_name != "default":
         return source_name
     eff_cfg = cfg if cfg is not None else (store.read_config() if hasattr(store, "read_config") else {})
     raw_sources = (eff_cfg.get("sources") or []) if isinstance(eff_cfg, Mapping) else []
-    named = [str(s["name"]) for s in raw_sources if isinstance(s, Mapping) and isinstance(s.get("name"), str) and s["name"].strip()]
+    named = [
+        str(s["name"])
+        for s in raw_sources
+        if isinstance(s, Mapping) and isinstance(s.get("name"), str) and s["name"].strip()
+    ]
     if len(named) == 1:
         return named[0]
     if len(named) > 1 or getattr(store, "in_memory", True):
@@ -433,7 +585,9 @@ def validate_unique_id_column(cur: Any, relation_sql: str, uid_col: str) -> None
         )
 
 
-def build_source_view_select_sql(parquet_path: Path | str, existing_cols: Sequence[str], col_map: Mapping[str, str]) -> str:
+def build_source_view_select_sql(
+    parquet_path: Path | str, existing_cols: Sequence[str], col_map: Mapping[str, str]
+) -> str:
     other_cols = [c for c in existing_cols if c != "__row"]
     cols_sql = ", ".join(su.format_mapped_select_cols(other_cols, col_map))
     pq_ref = _pq_sql(parquet_path)
@@ -446,7 +600,9 @@ def build_source_view_select_sql(parquet_path: Path | str, existing_cols: Sequen
     return f"SELECT file_row_number + 1 AS __row, {cols_sql} FROM read_parquet({pq_ref}, file_row_number=true)"  # noqa: S608
 
 
-def _describe_source_select(store: Any, cur: Any, source_name: str, p_path: Path) -> tuple[str, dict[str, str], dict[str, str]]:
+def _describe_source_select(
+    store: Any, cur: Any, source_name: str, p_path: Path
+) -> tuple[str, dict[str, str], dict[str, str]]:
     try:
         existing_cols = cur.read_parquet(str(p_path)).columns
         if not [c for c in existing_cols if c != "__row"]:
@@ -497,10 +653,22 @@ def invalidate_source_caches(store: Any, cur: Any, source_name: str) -> None:
 _invalidate_source_caches = invalidate_source_caches
 
 
-def register_source_view(store: Any, source_name: str, parquet_path: Path | str, unique_id_col: str | None = None, *, con: Any = None, invalidate_caches: bool = True) -> str:
+def register_source_view(
+    store: Any,
+    source_name: str,
+    parquet_path: Path | str,
+    unique_id_col: str | None = None,
+    *,
+    con: Any = None,
+    invalidate_caches: bool = True,
+) -> str:
     if not su.SAFE_IDENTIFIER_REGEX.match(source_name):
         raise ValueError(f"Invalid source identifier: '{source_name}'")
-    cur, owns, p_path, view_name = (con, False, Path(parquet_path), f"src_{source_name}") if con is not None else (store.get_duckdb_cursor(), True, Path(parquet_path), f"src_{source_name}")
+    cur, owns, p_path, view_name = (
+        (con, False, Path(parquet_path), f"src_{source_name}")
+        if con is not None
+        else (store.get_duckdb_cursor(), True, Path(parquet_path), f"src_{source_name}")
+    )
     try:
         select_sql, _, schema = _describe_source_select(store, cur, source_name, p_path)
         resolve_unique_id_col(unique_id_col, list(schema))
@@ -526,7 +694,9 @@ def _store_temp_dir(store: Any) -> Path | None:
     return None
 
 
-def maybe_transcode_csv(path: Path, fmt: SourceFormat, enc: str | None, *, max_bytes: int | None = None, temp_dir: Path | None = None) -> tuple[Path, str | None, Path | None]:
+def maybe_transcode_csv(
+    path: Path, fmt: SourceFormat, enc: str | None, *, max_bytes: int | None = None, temp_dir: Path | None = None
+) -> tuple[Path, str | None, Path | None]:
     if _needs_csv_transcode(fmt, enc):
         with tempfile.NamedTemporaryFile(prefix="fused_enc_", suffix=path.suffix, dir=temp_dir, delete=False) as tf:
             tmp = Path(tf.name)
@@ -540,20 +710,39 @@ def maybe_transcode_csv(path: Path, fmt: SourceFormat, enc: str | None, *, max_b
 
 
 @contextlib.contextmanager
-def open_source_sql(con: duckdb.DuckDBPyConnection, path: Path, store: Any = None, *, sheet: str | None = None, delimiter: str | None = None, encoding: str | None = None, max_bytes: int | None = None) -> Iterator[tuple[SourceFormat, str]]:
+def open_source_sql(
+    con: duckdb.DuckDBPyConnection,
+    path: Path,
+    store: Any = None,
+    *,
+    sheet: str | None = None,
+    delimiter: str | None = None,
+    encoding: str | None = None,
+    max_bytes: int | None = None,
+) -> Iterator[tuple[SourceFormat, str]]:
     fmt0 = detect_file_format(path)
     raw_enc = (encoding or sniff_csv_charset(path)) if fmt0 in (SourceFormat.CSV, SourceFormat.TSV) else None
     tdir = _store_temp_dir(store)
     eff_p, eff_enc_ov, tmp = maybe_transcode_csv(path, fmt0, raw_enc, max_bytes=max_bytes, temp_dir=tdir)
     try:
         try:
-            fmt, _, sel_sheet, delim, sniff_enc = inspect_source(con, eff_p, sheet=sheet, delimiter=delimiter, encoding=eff_enc_ov)
+            fmt, _, sel_sheet, delim, sniff_enc = inspect_source(
+                con, eff_p, sheet=sheet, delimiter=delimiter, encoding=eff_enc_ov
+            )
         except CorruptedFileError as exc:
-            if fmt0 not in (SourceFormat.CSV, SourceFormat.TSV) or encoding is not None or raw_enc != "utf-8" or _has_utf8_bom(path) or not _is_utf8_byte_error(exc):
+            if (
+                fmt0 not in (SourceFormat.CSV, SourceFormat.TSV)
+                or encoding is not None
+                or raw_enc != "utf-8"
+                or _has_utf8_bom(path)
+                or not _is_utf8_byte_error(exc)
+            ):
                 raise
             _unlink(tmp)
             eff_p, eff_enc_ov, tmp = maybe_transcode_csv(path, fmt0, "cp1252", max_bytes=max_bytes, temp_dir=tdir)
-            fmt, _, sel_sheet, delim, sniff_enc = inspect_source(con, eff_p, sheet=sheet, delimiter=delimiter, encoding=eff_enc_ov)
+            fmt, _, sel_sheet, delim, sniff_enc = inspect_source(
+                con, eff_p, sheet=sheet, delimiter=delimiter, encoding=eff_enc_ov
+            )
         yield fmt, build_read_sql(eff_p, fmt, sheet=sel_sheet, delimiter=delim, encoding=eff_enc_ov or sniff_enc)
     finally:
         _unlink(tmp)
@@ -583,7 +772,9 @@ def _resolve_preview_ref(store: Any, cur: Any, source_name: str, *, temp_files: 
                     if sheets := get_xlsx_sheets(raw):
                         sel_sheet = sheets[0]
             enc = sniff_csv_charset(raw) if fmt in (SourceFormat.CSV, SourceFormat.TSV) else None
-            eff, eff_enc, tmp = maybe_transcode_csv(raw, fmt, enc, max_bytes=4 * 1024 * 1024, temp_dir=_store_temp_dir(store))
+            eff, eff_enc, tmp = maybe_transcode_csv(
+                raw, fmt, enc, max_bytes=4 * 1024 * 1024, temp_dir=_store_temp_dir(store)
+            )
             if tmp is not None and temp_files is not None:
                 temp_files.append(tmp)
             return build_read_sql(eff, fmt, sheet=sel_sheet, encoding=eff_enc)
@@ -592,10 +783,16 @@ def _resolve_preview_ref(store: Any, cur: Any, source_name: str, *, temp_files: 
 
 def _proj_expr(raw_col: str, dtype: str, clean_col: str) -> str:
     rq, cq = su.escape_identifier(raw_col), su.escape_identifier(clean_col)
-    return f"SUBSTR(CAST({rq} AS VARCHAR), 1, 1000) AS {cq}" if any(t in dtype.upper() for t in _STR_TYPES) else (f"{rq} AS {cq}" if raw_col != clean_col else cq)
+    return (
+        f"SUBSTR(CAST({rq} AS VARCHAR), 1, 1000) AS {cq}"
+        if any(t in dtype.upper() for t in _STR_TYPES)
+        else (f"{rq} AS {cq}" if raw_col != clean_col else cq)
+    )
 
 
-def _fetch_preview_rows(cur: Any, table_ref: str, limit: int, offset: int) -> tuple[list[str], dict[str, str], list[dict[str, Any]]]:
+def _fetch_preview_rows(
+    cur: Any, table_ref: str, limit: int, offset: int
+) -> tuple[list[str], dict[str, str], list[dict[str, Any]]]:
     desc = cur.execute(f"DESCRIBE FROM {table_ref}").fetchall()
     clean_cols = sanitize_column_names([str(r[0]) for r in desc])
     types = {c: str(r[1]) for c, r in zip(clean_cols, desc, strict=False)}
@@ -607,11 +804,17 @@ def _fetch_preview_rows(cur: Any, table_ref: str, limit: int, offset: int) -> tu
     return clean_cols, types, rows
 
 
-def _preview_file_once(store: Any, p: Path, limit: int, offset: int, sheet_name: str | None, delimiter: str | None, encoding: str | None) -> SourcePreviewResponse:
+def _preview_file_once(
+    store: Any, p: Path, limit: int, offset: int, sheet_name: str | None, delimiter: str | None, encoding: str | None
+) -> SourcePreviewResponse:
     with contextlib.ExitStack() as stack:
         cur = store.get_duckdb_cursor()
         stack.callback(cur.close)
-        fmt, table_ref = stack.enter_context(open_source_sql(cur, p, store, sheet=sheet_name, delimiter=delimiter, encoding=encoding, max_bytes=4 * 1024 * 1024))
+        fmt, table_ref = stack.enter_context(
+            open_source_sql(
+                cur, p, store, sheet=sheet_name, delimiter=delimiter, encoding=encoding, max_bytes=4 * 1024 * 1024
+            )
+        )
         try:
             clean_cols, types, rows = _fetch_preview_rows(cur, table_ref, limit, offset)
         except duckdb.Error as exc:
@@ -624,7 +827,11 @@ def _preview_file_once(store: Any, p: Path, limit: int, offset: int, sheet_name:
         cnt_q = (
             f"SELECT COUNT(*) FROM (SELECT 1 FROM {table_ref} LIMIT 10001)"  # noqa: S608
             if fmt in (SourceFormat.CSV, SourceFormat.TSV) and len(rows) >= limit
-            else (f"SELECT COUNT(*) FROM {table_ref}" if fmt not in (SourceFormat.CSV, SourceFormat.TSV) or offset > 0 else None)  # noqa: S608
+            else (
+                f"SELECT COUNT(*) FROM {table_ref}"  # noqa: S608
+                if fmt not in (SourceFormat.CSV, SourceFormat.TSV) or offset > 0
+                else None
+            )
         )
         if cnt_q:
             with contextlib.suppress(Exception):
@@ -633,18 +840,39 @@ def _preview_file_once(store: Any, p: Path, limit: int, offset: int, sheet_name:
         return SourcePreviewResponse(name=p.stem, columns=clean_cols, types=types, rows=rows, total_rows=total)
 
 
-def _preview_file_source(store: Any, file_path: str | Path, limit: int, offset: int, sheet_name: str | None, delimiter: str | None, encoding: str | None) -> SourcePreviewResponse:
+def _preview_file_source(
+    store: Any,
+    file_path: str | Path,
+    limit: int,
+    offset: int,
+    sheet_name: str | None,
+    delimiter: str | None,
+    encoding: str | None,
+) -> SourcePreviewResponse:
     p = _validate_source_file(str(file_path))
     try:
         return _preview_file_once(store, p, limit, offset, sheet_name, delimiter, encoding)
     except duckdb.Error as exc:
-        if encoding is None and p.suffix.lower() in (".csv", ".tsv", ".tab") and not _has_utf8_bom(p) and _is_utf8_byte_error(exc):
+        if (
+            encoding is None
+            and p.suffix.lower() in (".csv", ".tsv", ".tab")
+            and not _has_utf8_bom(p)
+            and _is_utf8_byte_error(exc)
+        ):
             return _preview_file_once(store, p, limit, offset, sheet_name, delimiter, "cp1252")
         raise
 
 
 def get_source_preview(
-    store: Any, source_name: str = "default", limit: int = 50, offset: int = 0, *, file_path: str | Path | None = None, sheet_name: str | None = None, delimiter: str | None = None, encoding: str | None = None
+    store: Any,
+    source_name: str = "default",
+    limit: int = 50,
+    offset: int = 0,
+    *,
+    file_path: str | Path | None = None,
+    sheet_name: str | None = None,
+    delimiter: str | None = None,
+    encoding: str | None = None,
 ) -> SourcePreviewResponse:
     offset, limit = max(0, int(offset)), max(1, min(int(limit), 1_000))
     if file_path is not None:
@@ -655,11 +883,17 @@ def get_source_preview(
     try:
         with contextlib.closing(store.get_duckdb_cursor()) as cur:
             if (tref := _resolve_preview_ref(store, cur, source_name, temp_files=tmp_files)) is None:
-                return SourcePreviewResponse(name=source_name, columns=["id"], types={"id": "BIGINT"}, rows=[], total_rows=0)
+                return SourcePreviewResponse(
+                    name=source_name, columns=["id"], types={"id": "BIGINT"}, rows=[], total_rows=0
+                )
             clean_cols, types, rows = _fetch_preview_rows(cur, tref, limit, offset)
             if not clean_cols:
                 return SourcePreviewResponse(name=source_name, columns=[], types={}, rows=[], total_rows=0)
-            total_opt = c1 if (c1 := store.get_table_count(source_name)) is not None else store.get_table_count(f"src_{source_name}")
+            total_opt = (
+                c1
+                if (c1 := store.get_table_count(source_name)) is not None
+                else store.get_table_count(f"src_{source_name}")
+            )
             if total_opt is None:
                 total_opt = len(rows)
                 with contextlib.suppress(Exception):
@@ -668,12 +902,21 @@ def get_source_preview(
                         total_opt = int(cnt[0])
                         if not tmp_files and callable(set_cnt := getattr(store, "set_table_count", None)):
                             set_cnt(source_name, total_opt)
-            return SourcePreviewResponse(name=source_name, columns=clean_cols, types=types, rows=rows, total_rows=total_opt)
+            return SourcePreviewResponse(
+                name=source_name, columns=clean_cols, types=types, rows=rows, total_rows=total_opt
+            )
     finally:
         _unlink(*tmp_files)
 
 
-def _transcode_utf16be_to_utf8(src: Path, dst: Path, max_bytes: int | None = None, *, encoding: str = "utf-16-be", check_cancelled: Callable[[], None] | None = None) -> None:  # noqa: C901  # ponytail: split when next touched
+def _transcode_utf16be_to_utf8(  # noqa: C901
+    src: Path,
+    dst: Path,
+    max_bytes: int | None = None,
+    *,
+    encoding: str = "utf-16-be",
+    check_cancelled: Callable[[], None] | None = None,
+) -> None:  # ponytail: split when next touched
     py_enc = "utf-16-be" if encoding.lower() in ("utf-16be", "utf_16_be") else encoding
     try:
         dec = codecs.getincrementaldecoder(py_enc)(errors="replace")
@@ -728,7 +971,9 @@ def _step_done(ctx: Any, step: str, key: str, out: str, rows: int, t0: float, do
             ctx.check_cancelled()
 
 
-def _rollback_ingest(store: Any, source_name: str, target_pq: Path, backup_pq: Path | None, *, existed: bool, replaced: bool) -> None:
+def _rollback_ingest(
+    store: Any, source_name: str, target_pq: Path, backup_pq: Path | None, *, existed: bool, replaced: bool
+) -> None:
     if replaced and backup_pq and backup_pq.exists():
         with contextlib.suppress(Exception):
             su.replace_atomic(backup_pq, target_pq)
@@ -744,7 +989,9 @@ def _needs_persisted_row_col(clean_cols: Sequence[str]) -> bool:
     return "file_row_number" in low and "__row" not in low
 
 
-def _copy_xlsx_to_parquet(con: Any, source_path: Path, sel_sheet: str | None, clean_cols: list[str], output_parquet: Path) -> None:
+def _copy_xlsx_to_parquet(
+    con: Any, source_path: Path, sel_sheet: str | None, clean_cols: list[str], output_parquet: Path
+) -> None:
     stg = f"__xlsx_stg_{int(time.monotonic() * 1_000_000) % 10_000_000}"
     stg_q = su.escape_identifier(stg)
     try:
@@ -752,7 +999,10 @@ def _copy_xlsx_to_parquet(con: Any, source_path: Path, sel_sheet: str | None, cl
             rsql = build_read_sql(source_path, SourceFormat.XLSX, sheet=sel_sheet, all_varchar=all_vc)
             try:
                 raws = [str(r[0]) for r in con.execute(f"DESCRIBE FROM {rsql}").fetchall()]
-                projs = ", ".join(f"{su.escape_identifier(r)} AS {su.escape_identifier(c)}" for r, c in zip(raws, clean_cols, strict=False))
+                projs = ", ".join(
+                    f"{su.escape_identifier(r)} AS {su.escape_identifier(c)}"
+                    for r, c in zip(raws, clean_cols, strict=False)
+                )
                 con.execute(f"CREATE OR REPLACE TEMP TABLE {stg_q} AS SELECT {projs} FROM {rsql}")  # noqa: S608
                 break
             except duckdb.Error as exc:
@@ -770,8 +1020,15 @@ def _copy_xlsx_to_parquet(con: Any, source_path: Path, sel_sheet: str | None, cl
             if chk_row := con.execute(f"SELECT {checks} FROM {stg_q}").fetchone():  # noqa: S608
                 int_cols = {c for i, c in enumerate(dbls) if bool(chk_row[i])}
         row_pfx = 'rowid + 1 AS "__row", ' if _needs_persisted_row_col(clean_cols) else ""
-        out_projs = ", ".join(f"CAST({su.escape_identifier(c)} AS BIGINT) AS {su.escape_identifier(c)}" if c in int_cols else su.escape_identifier(c) for c, _ in desc)
-        con.execute(f"COPY (SELECT {row_pfx}{out_projs} FROM {stg_q}) TO {_pq_sql(output_parquet)} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);")  # noqa: S608
+        out_projs = ", ".join(
+            f"CAST({su.escape_identifier(c)} AS BIGINT) AS {su.escape_identifier(c)}"
+            if c in int_cols
+            else su.escape_identifier(c)
+            for c, _ in desc
+        )
+        con.execute(
+            f"COPY (SELECT {row_pfx}{out_projs} FROM {stg_q}) TO {_pq_sql(output_parquet)} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);"  # noqa: S608
+        )
     finally:
         su.drop_rel(con, stg)
 
@@ -796,7 +1053,17 @@ def _preserve_insertion_order(con: Any) -> Any:
                     con.execute("SET preserve_insertion_order = false")
 
 
-def _copy_tabular_to_parquet(con: Any, eff: Path, fmt: SourceFormat, sel_sheet: str | None, delim: str | None, enc: str | None, clean_cols: list[str], output_parquet: Path, job_ctx: Any = None) -> None:
+def _copy_tabular_to_parquet(
+    con: Any,
+    eff: Path,
+    fmt: SourceFormat,
+    sel_sheet: str | None,
+    delim: str | None,
+    enc: str | None,
+    clean_cols: list[str],
+    output_parquet: Path,
+    job_ctx: Any = None,
+) -> None:
     if fmt == SourceFormat.XLSX:
         _copy_xlsx_to_parquet(con, eff, sel_sheet, clean_cols, output_parquet)
         return
@@ -807,8 +1074,13 @@ def _copy_tabular_to_parquet(con: Any, eff: Path, fmt: SourceFormat, sel_sheet: 
             rsql = build_read_sql(eff, fmt, sel_sheet, delim, parallel=parallel, encoding=enc)
             try:
                 raws = [str(r[0]) for r in con.execute(f"DESCRIBE FROM {rsql}").fetchall()]
-                projs = ", ".join(f"{su.escape_identifier(r)} AS {su.escape_identifier(c)}" for r, c in zip(raws, clean_cols, strict=False))
-                con.execute(f"COPY (SELECT {row_pfx}{projs} FROM {rsql}) TO {_pq_sql(output_parquet)} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);")  # noqa: S608
+                projs = ", ".join(
+                    f"{su.escape_identifier(r)} AS {su.escape_identifier(c)}"
+                    for r, c in zip(raws, clean_cols, strict=False)
+                )
+                con.execute(
+                    f"COPY (SELECT {row_pfx}{projs} FROM {rsql}) TO {_pq_sql(output_parquet)} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);"  # noqa: S608
+                )
                 return
             except duckdb.InterruptException:
                 raise
@@ -845,11 +1117,24 @@ def _to_project_rel_posix(store: Any, path: Path) -> str:
 
 
 def _commit_ingested_source(
-    pipe: IngestPipeline, cur: Any, job_ctx: Any, source_name: str, src_path: Path, target_pq: Path, resolved_uid: str | None, resolved_tc: str | None, total_rows: int, raw_cols: list[str], schema: dict[str, str], t0: float
+    pipe: IngestPipeline,
+    cur: Any,
+    job_ctx: Any,
+    source_name: str,
+    src_path: Path,
+    target_pq: Path,
+    resolved_uid: str | None,
+    resolved_tc: str | None,
+    total_rows: int,
+    raw_cols: list[str],
+    schema: dict[str, str],
+    t0: float,
 ) -> None:
     if job_ctx:
         job_ctx.check_cancelled()
-    pipe._catalog_source(source_name, src_path, target_pq, resolved_uid, total_rows, raw_cols, schema, truth_col=resolved_tc)
+    pipe._catalog_source(
+        source_name, src_path, target_pq, resolved_uid, total_rows, raw_cols, schema, truth_col=resolved_tc
+    )
     with contextlib.suppress(Exception):
         invalidate_source_caches(pipe.store, cur, source_name)
     reg_out = _to_project_rel_posix(pipe.store, pipe.store.sqlite_path if not pipe.store.in_memory else target_pq)
@@ -861,7 +1146,14 @@ class IngestPipeline:
     def __init__(self, store: Any) -> None:
         self.store = store
 
-    def ingest_source(self, source_name: str, file_path: Path | str, unique_id_col: str | None = None, job_ctx: Any = None, truth_col: str | None = None) -> IngestSourceResult:
+    def ingest_source(
+        self,
+        source_name: str,
+        file_path: Path | str,
+        unique_id_col: str | None = None,
+        job_ctx: Any = None,
+        truth_col: str | None = None,
+    ) -> IngestSourceResult:
         with _LOCKS_GUARD:
             lock = _LOCKS.setdefault(source_name, threading.Lock())
         with lock:
@@ -889,12 +1181,39 @@ class IngestPipeline:
                 replaced = True
                 cnt = cur.execute(f"SELECT count(*) FROM read_parquet({_pq_sql(target_pq)})").fetchone()  # noqa: S608
                 total_rows = int(cnt[0]) if cnt else 0
-                _step_done(job_ctx, "convert", source_name, _to_project_rel_posix(self.store, target_pq), total_rows, t0, 1)
-                view_name = register_source_view(self.store, source_name, target_pq, mapped_uid, con=cur, invalidate_caches=False)
+                _step_done(
+                    job_ctx, "convert", source_name, _to_project_rel_posix(self.store, target_pq), total_rows, t0, 1
+                )
+                view_name = register_source_view(
+                    self.store, source_name, target_pq, mapped_uid, con=cur, invalidate_caches=False
+                )
                 _step_done(job_ctx, "synthesize_view", source_name, view_name, total_rows, t0, 2)
-                _commit_ingested_source(self, cur, job_ctx, source_name, src_path, target_pq, resolved_uid, resolved_tc, total_rows, raw_cols, schema, t0)
+                _commit_ingested_source(
+                    self,
+                    cur,
+                    job_ctx,
+                    source_name,
+                    src_path,
+                    target_pq,
+                    resolved_uid,
+                    resolved_tc,
+                    total_rows,
+                    raw_cols,
+                    schema,
+                    t0,
+                )
                 committed = True
-                return IngestSourceResult(source_name, target_pq, view_name, total_rows, len(columns), columns, schema, resolved_uid, int((time.monotonic() - t0) * 1000))
+                return IngestSourceResult(
+                    source_name,
+                    target_pq,
+                    view_name,
+                    total_rows,
+                    len(columns),
+                    columns,
+                    schema,
+                    resolved_uid,
+                    int((time.monotonic() - t0) * 1000),
+                )
             except Exception:
                 if not committed:
                     _rollback_ingest(self.store, source_name, target_pq, backup_pq, existed=existed, replaced=replaced)
@@ -907,10 +1226,14 @@ class IngestPipeline:
         tmp = output_parquet.with_name(f"{output_parquet.stem}.utf8{source_path.suffix}")
         if job_ctx:
             job_ctx.register_temp_file(tmp)
-        _transcode_utf16be_to_utf8(source_path, tmp, encoding=encoding, check_cancelled=job_ctx.check_cancelled if job_ctx else None)
+        _transcode_utf16be_to_utf8(
+            source_path, tmp, encoding=encoding, check_cancelled=job_ctx.check_cancelled if job_ctx else None
+        )
         return tmp
 
-    def _convert_once(self, con: Any, eff: Path, enc_hint: str | None, output_parquet: Path, job_ctx: Any = None) -> None:
+    def _convert_once(
+        self, con: Any, eff: Path, enc_hint: str | None, output_parquet: Path, job_ctx: Any = None
+    ) -> None:
         fmt, clean_cols, sel_sheet, delim, enc = inspect_source(con, eff, encoding=enc_hint)
         if not clean_cols:
             raise CorruptedFileError("Source contains no columns.")
@@ -923,18 +1246,32 @@ class IngestPipeline:
                 raise
             raise CorruptedFileError(f"Parquet conversion failed: {exc}") from exc
 
-    def _convert_to_parquet(self, source_path: Path, output_parquet: Path, job_ctx: Any = None, cur: Any = None) -> None:
+    def _convert_to_parquet(
+        self, source_path: Path, output_parquet: Path, job_ctx: Any = None, cur: Any = None
+    ) -> None:
         owns, con = cur is None, cur or (job_ctx.get_duckdb_cursor() if job_ctx else self.store.get_duckdb_cursor())
         u16_tmp: Path | None = None
         try:
             fmt0 = detect_file_format(source_path)
             raw_enc = sniff_csv_charset(source_path) if fmt0 in (SourceFormat.CSV, SourceFormat.TSV) else None
-            eff = self._transcode_to_temp(source_path, output_parquet, raw_enc or "utf-8", job_ctx) if _needs_csv_transcode(fmt0, raw_enc) else source_path
+            eff = (
+                self._transcode_to_temp(source_path, output_parquet, raw_enc or "utf-8", job_ctx)
+                if _needs_csv_transcode(fmt0, raw_enc)
+                else source_path
+            )
             u16_tmp = eff if eff != source_path else None
             try:
-                self._convert_once(con, eff, "utf-8" if eff != source_path else raw_enc, output_parquet, job_ctx=job_ctx)
+                self._convert_once(
+                    con, eff, "utf-8" if eff != source_path else raw_enc, output_parquet, job_ctx=job_ctx
+                )
             except CorruptedFileError as exc:
-                if fmt0 not in (SourceFormat.CSV, SourceFormat.TSV) or eff != source_path or raw_enc != "utf-8" or _has_utf8_bom(source_path) or not _is_utf8_byte_error(exc):
+                if (
+                    fmt0 not in (SourceFormat.CSV, SourceFormat.TSV)
+                    or eff != source_path
+                    or raw_enc != "utf-8"
+                    or _has_utf8_bom(source_path)
+                    or not _is_utf8_byte_error(exc)
+                ):
                     raise
                 _unlink(output_parquet)
                 u16_tmp = self._transcode_to_temp(source_path, output_parquet, "cp1252", job_ctx)
@@ -947,7 +1284,17 @@ class IngestPipeline:
             if owns:
                 con.close()
 
-    def _catalog_source(self, source_name: str, original_path: Path, parquet_path: Path, unique_id_col: str | None, row_count: int, raw_columns: list[str], schema: dict[str, str], truth_col: str | None = None) -> None:
+    def _catalog_source(
+        self,
+        source_name: str,
+        original_path: Path,
+        parquet_path: Path,
+        unique_id_col: str | None,
+        row_count: int,
+        raw_columns: list[str],
+        schema: dict[str, str],
+        truth_col: str | None = None,
+    ) -> None:
         view_cols = list(schema)
         rel_pq = _to_project_rel_posix(self.store, parquet_path)
         rel_src = _to_project_rel_posix(self.store, original_path)
@@ -973,13 +1320,23 @@ class IngestPipeline:
                 "ingested_at": ingested_at,
                 "status": "ready",
             }
-            if (idx := next((i for i, s in enumerate(sources) if isinstance(s, dict) and s.get("name") == source_name), None)) is not None:
+            if (
+                idx := next(
+                    (i for i, s in enumerate(sources) if isinstance(s, dict) and s.get("name") == source_name), None
+                )
+            ) is not None:
                 prev = sources[idx]
                 if truth_col is None and ((pt := prev.get("truth_col")) == "__none__" or (pt and pt in view_cols)):
                     entry["truth_col"] = pt
-                if isinstance(pm := prev.get("mapping"), dict) and pm and (kept := {str(k): str(v) for k, v in pm.items() if str(k) in raw_columns}):
+                if (
+                    isinstance(pm := prev.get("mapping"), dict)
+                    and pm
+                    and (kept := {str(k): str(v) for k, v in pm.items() if str(k) in raw_columns})
+                ):
                     entry["mapping"] = kept
-            sources = [entry if i == idx else s for i, s in enumerate(sources)] if idx is not None else [*sources, entry]
+            sources = (
+                [entry if i == idx else s for i, s in enumerate(sources)] if idx is not None else [*sources, entry]
+            )
             sync_unique_id_column_name(cfg, sources)
             cfg["sources"] = sources
 
@@ -994,6 +1351,12 @@ def run_ingest_job(ctx: Any) -> None:
     store, params = ctx.store, ctx.params
     if not su.SAFE_IDENTIFIER_REGEX.match(name := params["name"]):
         raise ValueError(f"Invalid source identifier: '{name}'")
-    res = IngestPipeline(store).ingest_source(name, Path(params["file_path"]), params.get("unique_id_col", "id"), job_ctx=ctx, truth_col=params.get("truth_col"))
+    res = IngestPipeline(store).ingest_source(
+        name,
+        Path(params["file_path"]),
+        params.get("unique_id_col", "id"),
+        job_ctx=ctx,
+        truth_col=params.get("truth_col"),
+    )
     with contextlib.suppress(Exception):
         submit_profile_job(store, res.source_name)

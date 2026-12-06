@@ -25,7 +25,15 @@ from fused_engine import __version__
 from fused_engine.governor import MemoryGovernor
 from fused_engine.logging import _format_utc_z
 from fused_engine.sqlutil import drop_rel, invalidate_tf_cache, register_sql_macros
-from fused_engine.storage.database import CURRENT_SCHEMA_VERSION, _is_sqlite_lock_contention, backup_sqlite, create_session_factory, create_sqlite_engine, retriable_uow, run_migrations
+from fused_engine.storage.database import (
+    CURRENT_SCHEMA_VERSION,
+    _is_sqlite_lock_contention,
+    backup_sqlite,
+    create_session_factory,
+    create_sqlite_engine,
+    retriable_uow,
+    run_migrations,
+)
 from fused_engine.storage.duckdb_runtime import _active_ver as _active_ver
 from fused_engine.storage.duckdb_runtime import _bind_ver as _bind_ver
 from fused_engine.storage.duckdb_runtime import _ext_err as _ext_err
@@ -55,7 +63,9 @@ from fused_engine.storage.duckdb_runtime import hash16 as hash16
 from fused_engine.storage.duckdb_runtime import hydrate_views as hydrate_views
 from fused_engine.storage.duckdb_runtime import load_bundled_extensions as load_bundled_extensions
 from fused_engine.storage.duckdb_runtime import scored_version_tags as scored_version_tags
-from fused_engine.storage.duckdb_runtime import sync_scored_views_for_blocking_hash as sync_scored_views_for_blocking_hash
+from fused_engine.storage.duckdb_runtime import (
+    sync_scored_views_for_blocking_hash as sync_scored_views_for_blocking_hash,
+)
 from fused_engine.storage.duckdb_runtime import write_parquet_atomic as write_parquet_atomic
 from fused_engine.storage.manifest import validate_existing_manifest, validate_or_create_manifest
 from fused_engine.storage.models import AuditLog, BlockingCache, Meta, ModelVersion, _utc_now, resolve_model_version
@@ -71,9 +81,21 @@ if TYPE_CHECKING:
     from sqlalchemy.orm import Session, sessionmaker
 
 logger = logging.getLogger(__name__)
-StageName = Literal["ingest", "normalize", "blocking", "comparisons", "training", "predict", "review", "dashboard", "outputs", "export"]
+StageName = Literal[
+    "ingest", "normalize", "blocking", "comparisons", "training", "predict", "review", "dashboard", "outputs", "export"
+]
 DOWNSTREAM_DEPENDENTS: dict[StageName, tuple[StageName, ...]] = {
-    "ingest": ("normalize", "blocking", "comparisons", "training", "predict", "review", "dashboard", "outputs", "export"),
+    "ingest": (
+        "normalize",
+        "blocking",
+        "comparisons",
+        "training",
+        "predict",
+        "review",
+        "dashboard",
+        "outputs",
+        "export",
+    ),
     "normalize": ("blocking", "comparisons", "training", "predict", "review", "dashboard", "outputs", "export"),
     "blocking": ("predict", "review", "dashboard", "outputs", "export"),
     "comparisons": ("training", "predict", "review", "dashboard", "outputs", "export"),
@@ -128,12 +150,21 @@ def default_stage_state() -> dict[str, dict[str, Any]]:
     return {k: {"status": st, "stale_reason": None, "stale_since": None} for k, st in _STAGE_INIT}
 
 
-_UNLOCK_ON_DONE: dict[StageName, tuple[StageName, ...]] = {"ingest": ("normalize", "blocking", "comparisons"), "training": ("predict", "outputs", "export"), "predict": ("review", "dashboard", "outputs", "export")}
+_UNLOCK_ON_DONE: dict[StageName, tuple[StageName, ...]] = {
+    "ingest": ("normalize", "blocking", "comparisons"),
+    "training": ("predict", "outputs", "export"),
+    "predict": ("review", "dashboard", "outputs", "export"),
+}
 
 
 def _unlock_ready_stages(norm: dict[str, dict[str, Any]], stage: StageName) -> None:
     targets: tuple[StageName, ...] = _UNLOCK_ON_DONE.get(stage, ())
-    if not targets and stage in ("normalize", "blocking", "comparisons") and norm["blocking"]["status"] == "done" and norm["comparisons"]["status"] == "done":
+    if (
+        not targets
+        and stage in ("normalize", "blocking", "comparisons")
+        and norm["blocking"]["status"] == "done"
+        and norm["comparisons"]["status"] == "done"
+    ):
         targets = ("training",)
     for nxt in targets:
         if norm[nxt]["status"] in ("not_started", "locked"):
@@ -151,7 +182,14 @@ class StalenessGraph:
         return base
 
     @classmethod
-    def mark_stage_done(cls, state: dict[str, Any] | None, stage: StageName, *, invalidate_downstream: bool = False, reason: str | None = None) -> dict[str, dict[str, Any]]:
+    def mark_stage_done(
+        cls,
+        state: dict[str, Any] | None,
+        stage: StageName,
+        *,
+        invalidate_downstream: bool = False,
+        reason: str | None = None,
+    ) -> dict[str, dict[str, Any]]:
         norm = cls.ensure_initialized(state)
         norm[stage] = {"status": "done", "stale_reason": None, "stale_since": None}
         if invalidate_downstream:
@@ -160,7 +198,9 @@ class StalenessGraph:
         return norm
 
     @classmethod
-    def invalidate_downstream(cls, state: dict[str, Any] | None, edited_stage: StageName, *, reason: str | None = None) -> dict[str, dict[str, Any]]:
+    def invalidate_downstream(
+        cls, state: dict[str, Any] | None, edited_stage: StageName, *, reason: str | None = None
+    ) -> dict[str, dict[str, Any]]:
         norm = cls.ensure_initialized(state)
         now_iso = _format_utc_z()
         msg = reason or DEFAULT_STALE_REASONS.get(edited_stage, "Upstream stage modified")
@@ -213,7 +253,14 @@ def is_path_locked_in_process(lock_path: Path | str) -> bool:
 
 
 def _new_meta(cfg: dict[str, Any]) -> Meta:
-    return Meta(id=1, schema_version=CURRENT_SCHEMA_VERSION, fused_version=__version__, draft_config_json=cfg, stage_state_json=default_stage_state(), table_counts_json={})
+    return Meta(
+        id=1,
+        schema_version=CURRENT_SCHEMA_VERSION,
+        fused_version=__version__,
+        draft_config_json=cfg,
+        stage_state_json=default_stage_state(),
+        table_counts_json={},
+    )
 
 
 def _read_yaml_dict(yaml_path: Path) -> dict[str, Any] | None:
@@ -232,7 +279,11 @@ def _read_sqlite_config_ro(sqlite_path: Path) -> dict[str, Any] | None:
         with closing(sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as con:
             if row := con.execute("SELECT draft_config_json FROM meta WHERE id = 1").fetchone():
                 raw = row[0]
-                parsed = raw if isinstance(raw, dict) else (json.loads(raw) if isinstance(raw, str) and raw.strip() else None)
+                parsed = (
+                    raw
+                    if isinstance(raw, dict)
+                    else (json.loads(raw) if isinstance(raw, str) and raw.strip() else None)
+                )
                 if isinstance(parsed, dict) and parsed:
                     return parsed
     except (sqlite3.Error, OSError, ValueError) as exc:
@@ -282,7 +333,15 @@ def _load_existing_meta(store: Any, meta: Meta) -> tuple[dict[str, Any], bool]:
 
 
 def _seed_or_load_meta(store: Any, project_name: str) -> dict[str, Any]:
-    def_cfg: dict[str, Any] = {"name": project_name, "description": "", "link_mode": "dedupe", "sources": [], "macros": [], "blocking": [], "comparisons": []}
+    def_cfg: dict[str, Any] = {
+        "name": project_name,
+        "description": "",
+        "link_mode": "dedupe",
+        "sources": [],
+        "macros": [],
+        "blocking": [],
+        "comparisons": [],
+    }
     counts: dict[str, int] = {}
     with store.get_sqlite_session() as s:
         if not (meta := s.get(Meta, 1)):
@@ -325,7 +384,9 @@ class ProjectStore:
     # shortcut: class-only annotation keeps hasattr(store, "_in_memory_base_dir") False for predict.py, assign None in __init__ once predict.py uses getattr.
     _in_memory_base_dir: Path
 
-    def __init__(self, project_dir: Path | str, governor: MemoryGovernor | None = None, in_memory: bool = False) -> None:
+    def __init__(
+        self, project_dir: Path | str, governor: MemoryGovernor | None = None, in_memory: bool = False
+    ) -> None:
         self.in_memory = in_memory or str(project_dir) == ":memory:"
         # Lock hierarchy (strict acquisition order): _sqlite_lock -> _lock -> _duckdb_lock
         self._lock = threading.RLock()
@@ -356,7 +417,11 @@ class ProjectStore:
         self.libraries_dir = sub("libraries")
         self.exports_dir = sub("exports")
         self.logs_dir = sub("logs")
-        self.governor = governor if governor is not None else _load_initial_governor(self.sqlite_path, self.yaml_path, in_memory=self.in_memory)
+        self.governor = (
+            governor
+            if governor is not None
+            else _load_initial_governor(self.sqlite_path, self.yaml_path, in_memory=self.in_memory)
+        )
         self._sqlite_engine: Engine | None = None
         self._session_factory: sessionmaker[Session] | None = None
         self._duckdb_con: duckdb.DuckDBPyConnection | None = None
@@ -418,7 +483,14 @@ class ProjectStore:
             raise
 
     @classmethod
-    def open_project(cls, project_dir: Path | str, *, project_name: str | None = None, hydrate: bool = True, allow_reentrant_lock: bool = True) -> ProjectStore:
+    def open_project(
+        cls,
+        project_dir: Path | str,
+        *,
+        project_name: str | None = None,
+        hydrate: bool = True,
+        allow_reentrant_lock: bool = True,
+    ) -> ProjectStore:
         store = cls(project_dir)
         try:
             if not store.in_memory:
@@ -490,7 +562,9 @@ class ProjectStore:
         backup_sqlite(self.get_sqlite_engine(), self.sqlite_backup_path)
         return self.sqlite_backup_path
 
-    def apply_governor_limits(self, con: duckdb.DuckDBPyConnection | None = None, estimated_spill_bytes: int = 0) -> None:
+    def apply_governor_limits(
+        self, con: duckdb.DuckDBPyConnection | None = None, estimated_spill_bytes: int = 0
+    ) -> None:
         apply_governor_limits(self, con=con, estimated_spill_bytes=estimated_spill_bytes)
 
     def get_duckdb_connection(self) -> duckdb.DuckDBPyConnection:
@@ -531,7 +605,14 @@ class ProjectStore:
     def hydrate_views(self, con: duckdb.DuckDBPyConnection | None = None) -> list[str]:
         return hydrate_views(self, con)
 
-    def write_parquet_atomic(self, query_sql: str, target_path: Path | str, *, con: duckdb.DuckDBPyConnection | None = None, mount_view_as: str | None = None) -> int:
+    def write_parquet_atomic(
+        self,
+        query_sql: str,
+        target_path: Path | str,
+        *,
+        con: duckdb.DuckDBPyConnection | None = None,
+        mount_view_as: str | None = None,
+    ) -> int:
         return write_parquet_atomic(self, query_sql, target_path, con=con, mount_view_as=mount_view_as)
 
     def get_active_or_latest_model(self, version: str | int | None = None) -> ModelVersion | None:
@@ -622,7 +703,11 @@ class ProjectStore:
             try:
                 with self.get_sqlite_session() as s:
                     m = s.get(Meta, 1)
-                    loaded = {k: int(v) for k, v in m.table_counts_json.items()} if m and isinstance(m.table_counts_json, dict) else {}
+                    loaded = (
+                        {k: int(v) for k, v in m.table_counts_json.items()}
+                        if m and isinstance(m.table_counts_json, dict)
+                        else {}
+                    )
             except OperationalError as exc:
                 if not _is_missing_sqlite_table(exc):
                     raise
@@ -652,10 +737,18 @@ class ProjectStore:
                 s.add(meta)
             return updated
 
-    def mark_stage_done(self, stage: StageName, *, invalidate_downstream: bool = False, reason: str | None = None) -> dict[str, dict[str, Any]]:
-        return self._mutate_stages(lambda c: StalenessGraph.mark_stage_done(c, stage, invalidate_downstream=invalidate_downstream, reason=reason))
+    def mark_stage_done(
+        self, stage: StageName, *, invalidate_downstream: bool = False, reason: str | None = None
+    ) -> dict[str, dict[str, Any]]:
+        return self._mutate_stages(
+            lambda c: StalenessGraph.mark_stage_done(
+                c, stage, invalidate_downstream=invalidate_downstream, reason=reason
+            )
+        )
 
-    def invalidate_downstream_stages(self, edited_stage: StageName, *, reason: str | None = None) -> dict[str, dict[str, Any]]:
+    def invalidate_downstream_stages(
+        self, edited_stage: StageName, *, reason: str | None = None
+    ) -> dict[str, dict[str, Any]]:
         return self._mutate_stages(lambda c: StalenessGraph.invalidate_downstream(c, edited_stage, reason=reason))
 
     def _unlink_cache_glob(self, pattern: str) -> set[str]:
@@ -682,11 +775,17 @@ class ProjectStore:
 
     def invalidate_normalization_artifacts(self, *, reason: str | None = None) -> dict[str, dict[str, Any]]:
         self._ensure_open()
-        norm_names = {f"norm_{s['name']}" for s in (self.read_config().get("sources") or []) if isinstance(s, dict) and s.get("name")}
+        norm_names = {
+            f"norm_{s['name']}"
+            for s in (self.read_config().get("sources") or [])
+            if isinstance(s, dict) and s.get("name")
+        }
         norm_names.update(self._unlink_cache_glob("norm_*.parquet"))
         if self._duckdb_con is not None:
             with closing(self.get_duckdb_cursor()) as cur:
-                rows = cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND starts_with(table_name, 'norm_')").fetchall()
+                rows = cur.execute(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND starts_with(table_name, 'norm_')"
+                ).fetchall()
                 norm_names.update(str(r[0]) for r in rows)
                 for nt in norm_names:
                     drop_rel(cur, nt)
@@ -704,7 +803,9 @@ class ProjectStore:
         @retriable_uow()
         def _load() -> dict[str, Any]:
             with self.get_sqlite_session() as s:
-                return dict(m.draft_config_json) if (m := s.get(Meta, 1)) and isinstance(m.draft_config_json, dict) else {}
+                return (
+                    dict(m.draft_config_json) if (m := s.get(Meta, 1)) and isinstance(m.draft_config_json, dict) else {}
+                )
 
         with self._lock:
             self._ensure_open()
@@ -729,12 +830,21 @@ class ProjectStore:
 
         with self._lock:
             self._ensure_open()
-            prev_ah = str((self._config_cache or {}).get("active_blocking_hash") or "").strip() if self._config_cache is not None else None
+            prev_ah = (
+                str((self._config_cache or {}).get("active_blocking_hash") or "").strip()
+                if self._config_cache is not None
+                else None
+            )
             self._config_cache = None
             _save()
             self._config_cache = copy.deepcopy(payload)
             new_ah = str(payload.get("active_blocking_hash") or "").strip()
-            sync_pairs = not self.in_memory and self._duckdb_con is not None and (prev_ah is None or prev_ah != new_ah) and bool(new_ah or prev_ah)
+            sync_pairs = (
+                not self.in_memory
+                and self._duckdb_con is not None
+                and (prev_ah is None or prev_ah != new_ah)
+                and bool(new_ah or prev_ah)
+            )
         if sync_pairs:
             sync_scored_views_for_blocking_hash(self)
 
@@ -757,7 +867,9 @@ class ProjectStore:
             if not self.in_memory:
                 try:
                     with self._sqlite_engine.connect() as conn:
-                        conn.execution_options(isolation_level="AUTOCOMMIT").execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
+                        conn.execution_options(isolation_level="AUTOCOMMIT").execute(
+                            text("PRAGMA wal_checkpoint(TRUNCATE)")
+                        )
                 except Exception as exc:
                     logger.warning("SQLite WAL checkpoint failed during ProjectStore.close(): %s", exc)
             try:

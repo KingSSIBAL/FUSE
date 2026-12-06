@@ -45,7 +45,16 @@ def default_code_and_remediation(status_code: int, detail: str = "") -> tuple[st
 
 class FuseProblemError(HTTPException):
     def __init__(
-        self, status_code: int, detail: str, *, title: str | None = None, code: str | None = None, remediation: str | None = None, problem_type: str | None = None, context: dict[str, Any] | None = None, headers: dict[str, str] | None = None
+        self,
+        status_code: int,
+        detail: str,
+        *,
+        title: str | None = None,
+        code: str | None = None,
+        remediation: str | None = None,
+        problem_type: str | None = None,
+        context: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(status_code=status_code, detail=detail, headers=headers)
         dc, dr = default_code_and_remediation(status_code, detail)

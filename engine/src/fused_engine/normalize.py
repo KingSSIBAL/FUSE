@@ -22,7 +22,16 @@ from sqlglot import exp
 
 from fused_engine.libraries import SynonymStore, compile_nfkc_sql, compile_synonym_replace_sql
 from fused_engine.schemas import JobContext, MacroDefinition, MacroPreviewResponse, MacroPreviewRow
-from fused_engine.sqlutil import SAFE_IDENTIFIER_REGEX, escape_identifier, invalidate_tf_cache, open_ephemeral_duckdb, register_sql_macros, resolve_link_type, sql_str, validate_where_clause
+from fused_engine.sqlutil import (
+    SAFE_IDENTIFIER_REGEX,
+    escape_identifier,
+    invalidate_tf_cache,
+    open_ephemeral_duckdb,
+    register_sql_macros,
+    resolve_link_type,
+    sql_str,
+    validate_where_clause,
+)
 from fused_engine.storage.store import _format_phone_e164
 from fused_engine.storage.store import double_metaphone as double_metaphone
 from fused_engine.storage.store import register_phonetic_udfs as register_phonetic_udfs
@@ -47,7 +56,12 @@ _SIDES = ("both", "leading", "left", "l", "trailing", "right", "r")
 _SP = "trim:characters|collapse_whitespace:replacement|regex_replace:pattern,replacement,flags|"
 _SP += "regex_extract:pattern|synonym_replace:category|phone_e164:country"
 _STR_P = {k: v.split(",") for x in _SP.split("|") for k, v in [x.split(":")]}
-NON_SPILLABLE_FUNCS: set[str] = set(re.findall(r"\S+", "list string_agg group_concat array_agg list_sort list_transform list_filter array_sort array_filter transform pivot"))
+NON_SPILLABLE_FUNCS: set[str] = set(
+    re.findall(
+        r"\S+",
+        "list string_agg group_concat array_agg list_sort list_transform list_filter array_sort array_filter transform pivot",
+    )
+)
 
 
 def escape_literal(val: Any) -> str:
@@ -82,7 +96,11 @@ def _as_varchar(e: str) -> str:
 
 def _g1_date_iso(ce: str, p: dict[str, Any]) -> str:
     fs = list(p.get("formats") or ())
-    fb = [f"TRY_STRPTIME({ce}, {escape_literal(f)})::DATE" for f in ("%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d") if f not in fs]
+    fb = [
+        f"TRY_STRPTIME({ce}, {escape_literal(f)})::DATE"
+        for f in ("%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d")
+        if f not in fs
+    ]
     bs = [*(f"TRY_STRPTIME({ce}, {escape_literal(f)})::DATE" for f in fs), f"TRY_CAST({ce} AS DATE)", *fb]
     return f"STRFTIME(COALESCE({', '.join(bs)}), '%Y-%m-%d')"
 
@@ -153,7 +171,9 @@ STEP_REGISTRY: dict[str, Callable[[str, dict[str, Any]], str]] = {
     "nfkc": lambda e, _p: f"TRIM(REGEXP_REPLACE({compile_nfkc_sql(e)}, '[\u200b-\u200d\ufeff]', '', 'g'))",
     "phone_e164": lambda e, p: _PH.format(e, escape_literal(p.get("country") or "")),
     "synonym_replace": lambda e, p: compile_synonym_replace_sql(e, p.get("mapping") or {}),
-    "substring": lambda e, p: f"SUBSTR({e}, {int(p.get('start') or 1)}, {100 if p.get('length') is None else int(p['length'])})",
+    "substring": lambda e, p: (
+        f"SUBSTR({e}, {int(p.get('start') or 1)}, {100 if p.get('length') is None else int(p['length'])})"
+    ),
     "double_metaphone": lambda e, p: _DM.format(e, "" if is_array_step("dmeta", p) else "[1]"),
     "email_rfc5321": lambda e, p: _EM.format(e) if _b(p.get("strip_tag")) else f"LOWER(TRIM({e}))",
     **{k: _mk_fn(k) for k in _REM.split()},
@@ -182,7 +202,10 @@ def _apply_pyarrow_step(step_type: str, params: dict[str, Any], vals: list[Any])
 
 def _has_duckdb_fn(cur: Any, name: str) -> bool:
     with suppress(Exception):
-        return cur.execute("SELECT 1 FROM duckdb_functions() WHERE function_name = ? LIMIT 1", [name]).fetchone() is not None
+        return (
+            cur.execute("SELECT 1 FROM duckdb_functions() WHERE function_name = ? LIMIT 1", [name]).fetchone()
+            is not None
+        )
     return False
 
 
@@ -217,7 +240,11 @@ def _validate_step_enums_and_ints(n: str, p: dict[str, Any]) -> None:
     for g, k, d in dm:
         if n == g and (v := p.get(k)) is not None and not (isinstance(v, str) and v.lower() in d):
             raise ValueError(f"Invalid {k}")
-    bounds = (("group", 0), ("group_index", 0)) if n == "regex_extract" else ((("start", 1), ("length", 0)) if n == "substring" else ())
+    bounds = (
+        (("group", 0), ("group_index", 0))
+        if n == "regex_extract"
+        else ((("start", 1), ("length", 0)) if n == "substring" else ())
+    )
     for k, mn in bounds:
         if (x := p.get(k)) is not None and (isinstance(x, bool) or int(x) < mn):
             raise ValueError(f"Invalid {k}")
@@ -256,7 +283,11 @@ def _only_raw_val_col(m: MacroDefinition) -> bool:
     for s in m.steps or ():
         if getattr(s, "enabled", True) and normalize_step_type(s.type) == "custom_sql":
             p = s.params or {}
-            sq = str(p.get("sql_expression") or p.get("expression") or "{col}").replace("{col}", '"__raw_val"').replace("{}", '"__raw_val"')
+            sq = (
+                str(p.get("sql_expression") or p.get("expression") or "{col}")
+                .replace("{col}", '"__raw_val"')
+                .replace("{}", '"__raw_val"')
+            )
             try:
                 cols = sqlglot.parse_one(sq, read="duckdb").find_all(exp.Column)
             except Exception:
@@ -301,7 +332,9 @@ def _build_macro_deps(macros: list[MacroDefinition]) -> dict[int, list[int]]:
 
 class MacroCompiler:
     @classmethod
-    def _compile_step(cls, step_type: str, expr: str, params: dict[str, Any] | None = None, synonym_store: Any = None) -> tuple[str, bool]:
+    def _compile_step(
+        cls, step_type: str, expr: str, params: dict[str, Any] | None = None, synonym_store: Any = None
+    ) -> tuple[str, bool]:
         validate_step(nt := normalize_step_type(step_type), params)
         sp = dict(params or {})
         c = sp.get("category")
@@ -329,9 +362,13 @@ class MacroCompiler:
         return list(macros)
 
     @classmethod
-    def compile_table_materialization_sql(cls, source_name: str, macros: Any, raw_columns: Any = None, *a: Any, **kw: Any) -> str:
+    def compile_table_materialization_sql(
+        cls, source_name: str, macros: Any, raw_columns: Any = None, *a: Any, **kw: Any
+    ) -> str:
         syn, rts = (a[0] if a else kw.get("synonym_store")), (a[1] if a[1:] else kw.get("distinct_ratios")) or {}
-        return _run_norm_plan(None, source_name, list(macros), list(raw_columns or ()), syn, rts, target_table=kw.get("target_table"))[0]
+        return _run_norm_plan(
+            None, source_name, list(macros), list(raw_columns or ()), syn, rts, target_table=kw.get("target_table")
+        )[0]
 
 
 def _validate_macro_steps(macro: MacroDefinition) -> bool:
@@ -342,7 +379,9 @@ def _validate_macro_steps(macro: MacroDefinition) -> bool:
         validate_step(nt := normalize_step_type(st.type), st.params)
         arr, prev_type = is_array_step(nt, st.params), st.type
     if arr and macro.output_column.strip().lower() == macro.input_column.strip().lower():
-        raise ValueError(f"Array-producing step '{prev_type}' cannot overwrite column '{macro.input_column}' in-place; use a derived output_column (e.g. '{macro.input_column}_dmeta') or set return_mode='primary'.")
+        raise ValueError(
+            f"Array-producing step '{prev_type}' cannot overwrite column '{macro.input_column}' in-place; use a derived output_column (e.g. '{macro.input_column}_dmeta') or set return_mode='primary'."
+        )
     return arr
 
 
@@ -352,7 +391,13 @@ def _resolve_macro_synonyms(m: MacroDefinition, syn: Any, syn_cache: dict[str, d
     changed, new_steps = False, []
     for st in m.steps or ():
         sp: dict[str, Any] = dict(st.params or {})
-        if getattr(st, "enabled", True) and normalize_step_type(st.type) == "synonym_replace" and not sp.get("mapping") and isinstance(cat := sp.get("category"), str) and cat:
+        if (
+            getattr(st, "enabled", True)
+            and normalize_step_type(st.type) == "synonym_replace"
+            and not sp.get("mapping")
+            and isinstance(cat := sp.get("category"), str)
+            and cat
+        ):
             if cat not in syn_cache:
                 syn_cache[cat] = syn.get_canonical_mapping(cat)
             sp["mapping"] = syn_cache[cat]
@@ -395,13 +440,17 @@ def _eval_sql_run_arrow(cur: Any, tbl: pa.Table, expr: str, cast_t: str) -> pa.T
     reg = f"__fuse_pa_{uuid.uuid4().hex[:10]}"
     cur.register(reg, tbl)
     try:
-        return cur.execute(f'SELECT "__raw_val", CAST({expr} AS {cast_t}) AS "__cur_val" FROM {escape_identifier(reg)}').to_arrow_table()  # noqa: S608
+        return cur.execute(
+            f'SELECT "__raw_val", CAST({expr} AS {cast_t}) AS "__cur_val" FROM {escape_identifier(reg)}'  # noqa: S608
+        ).to_arrow_table()
     finally:
         with suppress(Exception):
             cur.unregister(reg)
 
 
-def _eval_plan_on_chunk(cur: Any, plan: Sequence[tuple[str, Any]], chunk_tbl: pa.Table, *, mask_nulls: bool) -> pa.Table:
+def _eval_plan_on_chunk(
+    cur: Any, plan: Sequence[tuple[str, Any]], chunk_tbl: pa.Table, *, mask_nulls: bool
+) -> pa.Table:
     raw_col = chunk_tbl.column("__raw_val")
     tbl = pa.table({"__raw_val": raw_col, "__cur_val": raw_col})
     for kind, payload in plan:
@@ -426,7 +475,15 @@ def _write_dict_chunk(cur: Any, dt: str, out_tbl: pa.Table, *, created: bool) ->
             cur.unregister(reg)
 
 
-def _stream_pyarrow_dict(cur: Any, dt: str, sq_q: str, steps: list[Any], pa_ops: frozenset[str], *, check_cancelled: Callable[[], None] | None = None) -> None:
+def _stream_pyarrow_dict(
+    cur: Any,
+    dt: str,
+    sq_q: str,
+    steps: list[Any],
+    pa_ops: frozenset[str],
+    *,
+    check_cancelled: Callable[[], None] | None = None,
+) -> None:
     plan, is_arr = _compile_pyarrow_plan(steps, pa_ops)
     mask_nulls = not any(normalize_step_type(s.type) == "custom_sql" for s in steps)
     dt_in = escape_identifier(f"__dict_in_{uuid.uuid4().hex[:10]}")
@@ -435,15 +492,21 @@ def _stream_pyarrow_dict(cur: Any, dt: str, sq_q: str, steps: list[Any], pa_ops:
         bounds = cur.execute(f"SELECT MIN(rowid), MAX(rowid), COUNT(*) FROM {dt_in}").fetchone()  # noqa: S608
         if not bounds or int(bounds[2] or 0) == 0:
             out_t = "VARCHAR[]" if is_arr else "VARCHAR"
-            cur.execute(f'CREATE OR REPLACE TEMP TABLE {dt} AS SELECT "__raw_val", CAST(NULL AS {out_t}) AS "__norm_val" FROM {dt_in} WHERE 1=0;')  # noqa: S608
+            cur.execute(
+                f'CREATE OR REPLACE TEMP TABLE {dt} AS SELECT "__raw_val", CAST(NULL AS {out_t}) AS "__norm_val" FROM {dt_in} WHERE 1=0;'  # noqa: S608
+            )
             return
         mn, mx, created = int(bounds[0]), int(bounds[1]), False
         for lo in range(mn, mx + 1, _PYARROW_BATCH_SIZE):
             if check_cancelled is not None:
                 check_cancelled()
-            chunk = cur.execute(f'SELECT "__raw_val" FROM {dt_in} WHERE rowid >= {lo} AND rowid < {lo + _PYARROW_BATCH_SIZE}').to_arrow_table()  # noqa: S608
+            chunk = cur.execute(
+                f'SELECT "__raw_val" FROM {dt_in} WHERE rowid >= {lo} AND rowid < {lo + _PYARROW_BATCH_SIZE}'  # noqa: S608
+            ).to_arrow_table()
             if chunk.num_rows:
-                _write_dict_chunk(cur, dt, _eval_plan_on_chunk(cur, plan, chunk, mask_nulls=mask_nulls), created=created)
+                _write_dict_chunk(
+                    cur, dt, _eval_plan_on_chunk(cur, plan, chunk, mask_nulls=mask_nulls), created=created
+                )
                 created = True
     finally:
         with suppress(Exception):
@@ -453,10 +516,14 @@ def _stream_pyarrow_dict(cur: Any, dt: str, sq_q: str, steps: list[Any], pa_ops:
 def _is_sibling_custom_sql(st: Any) -> bool:
     if normalize_step_type(st.type) != "custom_sql":
         return False
-    return not _only_raw_val_col(MacroDefinition(id="_sib", name="_sib", input_column="_c", output_column="_c", steps=[st]))
+    return not _only_raw_val_col(
+        MacroDefinition(id="_sib", name="_sib", input_column="_c", output_column="_c", steps=[st])
+    )
 
 
-def _distinct_source_sql(ic: str, me: str, st: str, sa: str, rv: str, jns: Sequence[str], d_by: Mapping[str, tuple[str, str]]) -> str:
+def _distinct_source_sql(
+    ic: str, me: str, st: str, sa: str, rv: str, jns: Sequence[str], d_by: Mapping[str, tuple[str, str]]
+) -> str:
     if ic in d_by:
         return f"SELECT DISTINCT {d_by[ic][1]} AS {rv} FROM {d_by[ic][0]}"  # noqa: S608
     js = f"\n{'\n'.join(jns)}" if jns else ""
@@ -479,7 +546,18 @@ def _split_macro_segments(m: MacroDefinition) -> list[tuple[bool, list[Any]]]:
 
 
 def _apply_pyarrow_macro(
-    cur: Any, idx: int, m: MacroDefinition, me: str, st: str, sa: str, pa_ops: frozenset[str], jns: list[str], drops: list[str], d_by: Mapping[str, tuple[str, str]], *, check_cancelled: Callable[[], None] | None = None
+    cur: Any,
+    idx: int,
+    m: MacroDefinition,
+    me: str,
+    st: str,
+    sa: str,
+    pa_ops: frozenset[str],
+    jns: list[str],
+    drops: list[str],
+    d_by: Mapping[str, tuple[str, str]],
+    *,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> tuple[str, tuple[str, str] | None]:
     ei = escape_identifier
     rv, nv = ei("__raw_val"), ei("__norm_val")
@@ -490,7 +568,11 @@ def _apply_pyarrow_macro(
             cur_expr, cur_d_by = f"CAST({c} AS {t})", None
         elif any(_step_needs_pyarrow(s, pa_ops) for s in steps):
             dt = ei(f"__dict_{idx}_{seg_i}_{abs(hash(m.id)) % 100000}")
-            sq_q = f"SELECT DISTINCT {cur_d_by[1]} AS {rv} FROM {cur_d_by[0]}" if cur_d_by is not None else _distinct_source_sql("", cur_expr, st, sa, rv, jns, {})  # noqa: S608
+            sq_q = (
+                f"SELECT DISTINCT {cur_d_by[1]} AS {rv} FROM {cur_d_by[0]}"  # noqa: S608
+                if cur_d_by is not None
+                else _distinct_source_sql("", cur_expr, st, sa, rv, jns, {})
+            )
             drops.append(f"DROP TABLE IF EXISTS {dt};")
             _stream_pyarrow_dict(cur, dt, sq_q, steps, pa_ops, check_cancelled=check_cancelled)
             jns.append(f"LEFT JOIN {dt} ON ({cur_expr}) IS NOT DISTINCT FROM {dt}.{rv}")
@@ -504,10 +586,29 @@ def _apply_pyarrow_macro(
     return cur_expr, cur_d_by
 
 
-def _plan_sql_macro(cur: Any | None, idx: int, m: MacroDefinition, me: str, st: str, sa: str, rt: float | None, ddls: list[str], jns: list[str], drops: list[str], d_by: dict[str, tuple[str, str]]) -> str:
-    ic, oc, rv, nv = m.input_column.lower(), m.output_column.lower(), escape_identifier("__raw_val"), escape_identifier("__norm_val")
+def _plan_sql_macro(
+    cur: Any | None,
+    idx: int,
+    m: MacroDefinition,
+    me: str,
+    st: str,
+    sa: str,
+    rt: float | None,
+    ddls: list[str],
+    jns: list[str],
+    drops: list[str],
+    d_by: dict[str, tuple[str, str]],
+) -> str:
+    ic, oc, rv, nv = (
+        m.input_column.lower(),
+        m.output_column.lower(),
+        escape_identifier("__raw_val"),
+        escape_identifier("__norm_val"),
+    )
     en_ops = (normalize_step_type(s.type) for s in m.steps or () if getattr(s, "enabled", True))
-    may_pd = _only_raw_val_col(m) and ((rt is not None and rt < 0.25) or _has_custom_sql_step(m) or not DISTINCT_EVAL_OPS.isdisjoint(en_ops))
+    may_pd = _only_raw_val_col(m) and (
+        (rt is not None and rt < 0.25) or _has_custom_sql_step(m) or not DISTINCT_EVAL_OPS.isdisjoint(en_ops)
+    )
     ce = MacroCompiler.compile(m, rv) if may_pd else ""
     if may_pd and _can_pushdown_distinct(m, ce, rt):
         dt = escape_identifier(f"__dict_{idx}_{abs(hash(m.id)) % 100000}")
@@ -527,7 +628,11 @@ def _plan_sql_macro(cur: Any | None, idx: int, m: MacroDefinition, me: str, st: 
 
 
 def _can_stream_norm_parquet(store: Any) -> bool:
-    return store is not None and not getattr(store, "in_memory", False) and callable(getattr(store, "write_parquet_atomic", None))
+    return (
+        store is not None
+        and not getattr(store, "in_memory", False)
+        and callable(getattr(store, "write_parquet_atomic", None))
+    )
 
 
 def _write_norm_parquet(store: Any, cur: Any, src: str, select_sql: str, target_name: str | None = None) -> int | None:
@@ -546,7 +651,9 @@ def _write_norm_parquet(store: Any, cur: Any, src: str, select_sql: str, target_
         raise
 
 
-def _build_norm_select_sql(source_name: str, raw_columns: Sequence[str], ovw_low: set[str], jns: Sequence[str], drv: Mapping[str, str]) -> str:
+def _build_norm_select_sql(
+    source_name: str, raw_columns: Sequence[str], ovw_low: set[str], jns: Sequence[str], drv: Mapping[str, str]
+) -> str:
     ei = escape_identifier
     st, sa, rw = ei(f"src_{source_name}"), ei("src"), ei("__row")
     has_row = any(c.lower() == "__row" for c in raw_columns)
@@ -566,7 +673,9 @@ def _exec_norm_plan(cur: Any, source_name: str, select_sql: str, target_name: st
     return None
 
 
-def _norm_plan_maps(raw_columns: Sequence[str], ord_m: Sequence[MacroDefinition], rts: Mapping[str, float] | None) -> tuple[dict[str, str], set[str], dict[str, float]]:
+def _norm_plan_maps(
+    raw_columns: Sequence[str], ord_m: Sequence[MacroDefinition], rts: Mapping[str, float] | None
+) -> tuple[dict[str, str], set[str], dict[str, float]]:
     raw_map = {c.lower(): c for c in raw_columns}
     ovw_low = {m.output_column.lower() for m in ord_m}
     rts_ci = {k.lower(): v for k, v in (rts or {}).items()}
@@ -592,7 +701,15 @@ def _run_norm_plan(
     nt_name = target_table or f"norm_{source_name}"
     raw_map, ovw_low, rts_ci = _norm_plan_maps(raw_columns, ord_m, rts)
     st, nt, sa = ei(f"src_{source_name}"), ei(nt_name), ei("src")
-    ddls, jns, drops, drv, c_main, d_by, syn_cache = list[str](), list[str](), list[str](), dict[str, str](), dict[str, str](), dict[str, tuple[str, str]](), dict[str, dict[str, str]]()
+    ddls, jns, drops, drv, c_main, d_by, syn_cache = (
+        list[str](),
+        list[str](),
+        list[str](),
+        dict[str, str](),
+        dict[str, str](),
+        dict[str, tuple[str, str]](),
+        dict[str, dict[str, str]](),
+    )
     try:
         for idx, raw_m in enumerate(ord_m):
             m = _resolve_macro_synonyms(raw_m, syn, syn_cache)
@@ -600,7 +717,9 @@ def _run_norm_plan(
             me, oce = c_main.get(ic_low, f"{sa}.{ei(raw_map.get(ic_low, m.input_column))}"), ei(m.output_column)
             if cur is not None and _macro_needs_pyarrow(m, pa_ops):
                 _validate_macro_steps(m)
-                ome, next_d_by = _apply_pyarrow_macro(cur, idx, m, me, st, sa, pa_ops, jns, drops, d_by, check_cancelled=check_cancelled)
+                ome, next_d_by = _apply_pyarrow_macro(
+                    cur, idx, m, me, st, sa, pa_ops, jns, drops, d_by, check_cancelled=check_cancelled
+                )
                 if next_d_by is not None:
                     d_by[oc_low] = next_d_by
                 else:
@@ -631,10 +750,22 @@ def materialize_table_macros(
     store: Any = None,
     check_cancelled: Callable[[], None] | None = None,
 ) -> int | None:
-    return _run_norm_plan(cur, source_name, macros, raw_columns, syn, rts, target_table=target_table, store=store, check_cancelled=check_cancelled)[1]
+    return _run_norm_plan(
+        cur,
+        source_name,
+        macros,
+        raw_columns,
+        syn,
+        rts,
+        target_table=target_table,
+        store=store,
+        check_cancelled=check_cancelled,
+    )[1]
 
 
-def preview_macro_transformations(macro: MacroDefinition, sample_values: Sequence[str | None], con: Any = None, **kw: Any) -> MacroPreviewResponse:
+def preview_macro_transformations(
+    macro: MacroDefinition, sample_values: Sequence[str | None], con: Any = None, **kw: Any
+) -> MacroPreviewResponse:
     if not sample_values:
         return MacroPreviewResponse(input_values=[], output_values=[], rows=[])
     m_res = _resolve_macro_synonyms(macro, kw.get("synonym_store"), {})
@@ -680,7 +811,9 @@ def _sample_distinct_ratios(cur: Any, ste: str, cols: list[str]) -> dict[str, fl
     return {}
 
 
-def _resolve_norm_inputs(cur: Any, src: str, ms: Sequence[MacroDefinition]) -> tuple[list[str], list[MacroDefinition], dict[str, float]]:
+def _resolve_norm_inputs(
+    cur: Any, src: str, ms: Sequence[MacroDefinition]
+) -> tuple[list[str], list[MacroDefinition], dict[str, float]]:
     ste = escape_identifier(f"src_{src}")
     rcols = [str(d[0]) for d in cur.execute(f"DESCRIBE {ste}").fetchall()]
     raw_map = {c.lower(): c for c in rcols}
@@ -693,18 +826,32 @@ def _resolve_norm_inputs(cur: Any, src: str, ms: Sequence[MacroDefinition]) -> t
         pq = f"SELECT column_name, distinct_count, total_count FROM {escape_identifier(f'profile_{src}')}"  # noqa: S608
         rts = {str(c): float(d) / float(t) for c, d, t in cur.execute(pq).fetchall() if int(t) > 0}
     if not rts and eff:
-        raw_inputs = [rc for c in dict.fromkeys(m.input_column.lower() for m in eff) if (rc := raw_map.get(c)) is not None]
+        raw_inputs = [
+            rc for c in dict.fromkeys(m.input_column.lower() for m in eff) if (rc := raw_map.get(c)) is not None
+        ]
         rts = _sample_distinct_ratios(cur, ste, raw_inputs)
     return rcols, eff, rts
 
 
-def _exec_source_norm_sql(store: Any, cur: Any, src: str, eff: Sequence[MacroDefinition], rcols: Sequence[str], syn: Any = None, rts: Mapping[str, float] | None = None, *, check_cancelled: Callable[[], None] | None = None) -> int:
+def _exec_source_norm_sql(
+    store: Any,
+    cur: Any,
+    src: str,
+    eff: Sequence[MacroDefinition],
+    rcols: Sequence[str],
+    syn: Any = None,
+    rts: Mapping[str, float] | None = None,
+    *,
+    check_cancelled: Callable[[], None] | None = None,
+) -> int:
     nt, nte = f"norm_{src}", escape_identifier(f"norm_{src}")
     if not _can_stream_norm_parquet(store):
         with suppress(Exception):
             cur.execute(f"DROP VIEW IF EXISTS {nte};")
     try:
-        streamed_rows = materialize_table_macros(cur, src, eff, rcols, syn, rts, store=store, check_cancelled=check_cancelled)
+        streamed_rows = materialize_table_macros(
+            cur, src, eff, rcols, syn, rts, store=store, check_cancelled=check_cancelled
+        )
     except Exception:
         with suppress(Exception):
             cur.execute(f"DROP TABLE IF EXISTS {nte}; DROP VIEW IF EXISTS {nte};")

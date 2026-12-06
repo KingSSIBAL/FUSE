@@ -11,7 +11,14 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from fused_engine.api.deps import get_current_store, get_model_version, lookup_model_version, mount_scored_table, prob, verify_token
+from fused_engine.api.deps import (
+    get_current_store,
+    get_model_version,
+    lookup_model_version,
+    mount_scored_table,
+    prob,
+    verify_token,
+)
 from fused_engine.api.routers.dashboard_curves import (
     ClusterModelSnapshot,
     build_cluster_metrics_response,
@@ -44,7 +51,15 @@ from fused_engine.api.routers.dashboard_holdout import (
     sqlite_labels_predictions_sql,
     store_source_row_counts,
 )
-from fused_engine.api.routers.dashboard_report import build_holdout_summary, build_report_lineage, build_round_history, maybe_write_report_dest, render_markdown_report, render_offline_html_report, resolve_report_holdout_contexts
+from fused_engine.api.routers.dashboard_report import (
+    build_holdout_summary,
+    build_report_lineage,
+    build_round_history,
+    maybe_write_report_dest,
+    render_markdown_report,
+    render_offline_html_report,
+    resolve_report_holdout_contexts,
+)
 from fused_engine.api.routers.dashboard_stats import (
     build_ci95,
     compute_ht_f1_ci95_bounds,
@@ -59,10 +74,26 @@ from fused_engine.api.routers.dashboard_stats import (
     resolve_opt_threshold,
     safe_float,
 )
-from fused_engine.cluster.runner import compute_bcubed_metrics, compute_pairwise_truth_metrics, resolve_truth_table_and_col, verify_truth_cluster_cardinality
+from fused_engine.cluster.runner import (
+    compute_bcubed_metrics,
+    compute_pairwise_truth_metrics,
+    resolve_truth_table_and_col,
+    verify_truth_cluster_cardinality,
+)
 from fused_engine.errors import FuseProblemError
-from fused_engine.schemas import BenchmarkErrorPair, BenchmarkErrorsResponse, DashboardCurvesResponse, ModelComparisonResponse
-from fused_engine.schemas.review_outputs import ClusterMetricsDetailResponse, DashboardKpisResponse, EvaluationReportResponse, EvaluationSourceKind, OasisActiveInferenceMetrics
+from fused_engine.schemas import (
+    BenchmarkErrorPair,
+    BenchmarkErrorsResponse,
+    DashboardCurvesResponse,
+    ModelComparisonResponse,
+)
+from fused_engine.schemas.review_outputs import (
+    ClusterMetricsDetailResponse,
+    DashboardKpisResponse,
+    EvaluationReportResponse,
+    EvaluationSourceKind,
+    OasisActiveInferenceMetrics,
+)
 from fused_engine.sqlutil import describe_cols, resolve_input_tables, resolve_link_type
 from fused_engine.storage.models import LabelSet, ModelVersion
 from fused_engine.storage.store import ProjectStore
@@ -104,12 +135,35 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/dashboard", tags=["Dashboard"], dependencies=[Depends(verify_token)])
 
 
-def _apply_ground_truth_kpis(con: Any, cfg: dict[str, Any], metrics: dict[str, Any], truth_tbl: str, truth_col: str, clusters_tbl: str | None, scored_tbl: str | None, threshold_w: float, has_saved_tw: bool) -> dict[str, Any]:
+def _apply_ground_truth_kpis(
+    con: Any,
+    cfg: dict[str, Any],
+    metrics: dict[str, Any],
+    truth_tbl: str,
+    truth_col: str,
+    clusters_tbl: str | None,
+    scored_tbl: str | None,
+    threshold_w: float,
+    has_saved_tw: bool,
+) -> dict[str, Any]:
     verify_truth_cluster_cardinality(con, truth_tbl, truth_col=truth_col, link_type=cfg_truth_link_type(con, cfg))
     if clusters_tbl:
-        metrics.update(compute_bcubed_metrics(con=con, clustered_table=clusters_tbl, truth_table=truth_tbl, truth_col=truth_col, cfg=cfg))
+        metrics.update(
+            compute_bcubed_metrics(
+                con=con, clustered_table=clusters_tbl, truth_table=truth_tbl, truth_col=truth_col, cfg=cfg
+            )
+        )
     if scored_tbl:
-        metrics.update(compute_pairwise_truth_metrics(con=con, scored_table=scored_tbl, truth_table=truth_tbl, truth_col=truth_col, threshold_weight=threshold_w if has_saved_tw else None, cfg=cfg))
+        metrics.update(
+            compute_pairwise_truth_metrics(
+                con=con,
+                scored_table=scored_tbl,
+                truth_table=truth_tbl,
+                truth_col=truth_col,
+                threshold_weight=threshold_w if has_saved_tw else None,
+                cfg=cfg,
+            )
+        )
     return metrics
 
 
@@ -124,19 +178,46 @@ def _is_ground_truth_ready(mode: str, truth_info: Any, clusters_tbl: str | None,
 
 
 def _eval_holdout_for_kpis(
-    con: Any, store: ProjectStore, mv: ModelVersion | None, cfg: Mapping[str, Any], holdout_ctx: HoldoutEvalContext, threshold_w: float, include_errors: bool
+    con: Any,
+    store: ProjectStore,
+    mv: ModelVersion | None,
+    cfg: Mapping[str, Any],
+    holdout_ctx: HoldoutEvalContext,
+    threshold_w: float,
+    include_errors: bool,
 ) -> tuple[dict[str, float], tuple[list[BenchmarkErrorPair], int] | None]:
-    _, ho_metrics, err_pairs, err_total = compute_holdout_evaluation(con, store, mv, cfg, holdout_ctx, threshold_w=threshold_w, include_errors=include_errors)
+    _, ho_metrics, err_pairs, err_total = compute_holdout_evaluation(
+        con, store, mv, cfg, holdout_ctx, threshold_w=threshold_w, include_errors=include_errors
+    )
     return ho_metrics, ((err_pairs, err_total) if include_errors else None)
 
 
 def _enrich_clerical_or_model_kpis(
-    con: Any, store: ProjectStore, session: Any, cfg: dict[str, Any], mv: ModelVersion | None, metrics: dict[str, Any], threshold_w: float, mv_version: str | None, label_set_id: str | None, scored_src: str | None, *, clear_base: bool
+    con: Any,
+    store: ProjectStore,
+    session: Any,
+    cfg: dict[str, Any],
+    mv: ModelVersion | None,
+    metrics: dict[str, Any],
+    threshold_w: float,
+    mv_version: str | None,
+    label_set_id: str | None,
+    scored_src: str | None,
+    *,
+    clear_base: bool,
 ) -> tuple[dict[str, Any], str | None, int, EvaluationSourceKind]:
     if clear_base:
         metrics = {}
     lbl_cnt = count_non_holdout_labels_sql(session, cfg)
-    if lbl_cnt > 0 and (cler_metrics := evaluate_clerical_kpis(con, store, session, mv, cfg, mv_version, label_set_id, threshold_w, scored_src)) is not None:
+    if (
+        lbl_cnt > 0
+        and (
+            cler_metrics := evaluate_clerical_kpis(
+                con, store, session, mv, cfg, mv_version, label_set_id, threshold_w, scored_src
+            )
+        )
+        is not None
+    ):
         metrics.update(cler_metrics)
         return metrics, None, lbl_cnt, "clerical_labels"
     return metrics, None, lbl_cnt, ("model_metrics" if metrics else "none")
@@ -157,7 +238,14 @@ def _enrich_truth_or_label_kpis(
     mode: str,
     holdout_ctx: HoldoutEvalContext | None,
     include_ho_errors: bool = False,
-) -> tuple[dict[str, Any], str | None, int, EvaluationSourceKind, dict[str, float] | None, tuple[list[BenchmarkErrorPair], int] | None]:
+) -> tuple[
+    dict[str, Any],
+    str | None,
+    int,
+    EvaluationSourceKind,
+    dict[str, float] | None,
+    tuple[list[BenchmarkErrorPair], int] | None,
+]:
     truth_info = resolve_truth_table_and_col(con, store, cfg=cfg)
     truth_col_name = truth_info[2] if truth_info is not None else None
     if mode == "holdout":
@@ -168,16 +256,32 @@ def _enrich_truth_or_label_kpis(
     clusters_tbl = resolve_version_clusters_table(con, mv_version)
     with mount_scored_table(con, store, mv_version) as (scored_tbl, scored_src):
         if _is_ground_truth_ready(mode, truth_info, clusters_tbl, scored_tbl) and truth_info is not None:
-            gt_m = _apply_ground_truth_kpis(con, cfg, metrics, truth_info[0], truth_info[2], clusters_tbl, scored_tbl, threshold_w, has_saved_tw)
+            gt_m = _apply_ground_truth_kpis(
+                con, cfg, metrics, truth_info[0], truth_info[2], clusters_tbl, scored_tbl, threshold_w, has_saved_tw
+            )
             return gt_m, truth_info[2], count_non_holdout_labels_sql(session, cfg), "ground_truth", None, None
         if mode == "auto" and holdout_ctx is not None and holdout_ctx.rows:
             ho_m, ho_errs = _eval_holdout_for_kpis(con, store, mv, cfg, holdout_ctx, threshold_w, include_ho_errors)
             return ho_m, None, len(holdout_ctx.rows), "holdout", ho_m, ho_errs
-        m_out, tc_out, lc_out, es_out = _enrich_clerical_or_model_kpis(con, store, session, cfg, mv, metrics, threshold_w, mv_version, label_set_id, scored_src, clear_base=_should_clear_training_metrics(mode, truth_info, cfg))
+        m_out, tc_out, lc_out, es_out = _enrich_clerical_or_model_kpis(
+            con,
+            store,
+            session,
+            cfg,
+            mv,
+            metrics,
+            threshold_w,
+            mv_version,
+            label_set_id,
+            scored_src,
+            clear_base=_should_clear_training_metrics(mode, truth_info, cfg),
+        )
         return m_out, tc_out, lc_out, es_out, None, None
 
 
-def _holdout_meta_for_kpis(mode: str, eval_source: EvaluationSourceKind, holdout_ctx: HoldoutEvalContext | None) -> tuple[float | None, int, bool, str | None]:
+def _holdout_meta_for_kpis(
+    mode: str, eval_source: EvaluationSourceKind, holdout_ctx: HoldoutEvalContext | None
+) -> tuple[float | None, int, bool, str | None]:
     if holdout_ctx is None or (eval_source != "holdout" and mode != "holdout"):
         return None, 0, False, None
     return holdout_ctx.response_rate, holdout_ctx.n_unsure, holdout_ctx.stale, holdout_ctx.stale_reason
@@ -223,7 +327,11 @@ def _assemble_kpis_response(
     f1_val = safe_float(metrics.get("f1", 0.0))
     raw_ci = metrics.get("f1_ci95")
     f1_ci = safe_float(raw_ci) if isinstance(raw_ci, (int, float)) and math.isfinite(float(raw_ci)) else None
-    eff_n = compute_kish_effective_n(holdout_ctx, single_src) if eval_source == "holdout" else (float(label_count) if label_count > 0 else None)
+    eff_n = (
+        compute_kish_effective_n(holdout_ctx, single_src)
+        if eval_source == "holdout"
+        else (float(label_count) if label_count > 0 else None)
+    )
     ls_obj = session.get(LabelSet, mv.label_set_id) if (mv and mv.label_set_id) else None
     ls_kind = "holdout" if eval_source == "holdout" else (str(ls_obj.kind) if ls_obj is not None else None)
     opt_tw, opt_prob = resolve_opt_threshold(metrics, threshold_w, has_saved_tw)
@@ -303,9 +411,23 @@ def _compute_kpis_on_cursor(
                 first_src_name, first_tbl = next(iter(input_tables.items()))
                 first_src_cols = [c for c in describe_cols(con, first_tbl) if c != "__row"]
             snap = mv_snap if mv_snap is not None else snapshot_model_for_cluster_cache(mv)
-            total_records, clusters_count, dup_rate, clusters_distribution = collect_cluster_kpis(con, input_tables, mv_ver, snap, precomputed_cm=precomputed_cm)
+            total_records, clusters_count, dup_rate, clusters_distribution = collect_cluster_kpis(
+                con, input_tables, mv_ver, snap, precomputed_cm=precomputed_cm
+            )
             metrics, active_truth_col, label_count, eval_source, ho_metrics, ho_errs = _enrich_truth_or_label_kpis(
-                con, store, session, cfg, mv, metrics, threshold_w, has_saved_tw, mv_ver, mv_lsid, mode=mode, holdout_ctx=holdout_ctx, include_ho_errors=include_ho_errors
+                con,
+                store,
+                session,
+                cfg,
+                mv,
+                metrics,
+                threshold_w,
+                has_saved_tw,
+                mv_ver,
+                mv_lsid,
+                mode=mode,
+                holdout_ctx=holdout_ctx,
+                include_ho_errors=include_ho_errors,
             )
     except (FuseProblemError, HTTPException):
         raise
@@ -318,7 +440,23 @@ def _compute_kpis_on_cursor(
         label_count = count_non_holdout_labels_sql(session, cfg) if mode != "holdout" else 0
     single_src = resolve_single_holdout_src(con, cfg, input_tables=input_tables) if eval_source == "holdout" else None
     resp = _assemble_kpis_response(
-        session, mv, metrics, total_records, clusters_count, dup_rate, clusters_distribution, active_truth_col, first_src_name, first_src_cols, label_count, eval_source, threshold_w, has_saved_tw, mode, holdout_ctx, single_src
+        session,
+        mv,
+        metrics,
+        total_records,
+        clusters_count,
+        dup_rate,
+        clusters_distribution,
+        active_truth_col,
+        first_src_name,
+        first_src_cols,
+        label_count,
+        eval_source,
+        threshold_w,
+        has_saved_tw,
+        mode,
+        holdout_ctx,
+        single_src,
     )
     return resp, ho_metrics, ho_errs
 
@@ -336,27 +474,59 @@ def _open_duckdb_with_tables(store: ProjectStore, cfg: Mapping[str, Any]) -> Any
 
 @router.get("/kpis", response_model=DashboardKpisResponse)
 def get_dashboard_kpis(
-    model_version: Annotated[str | None, Query()] = None, store: ProjectStore = Depends(get_current_store), *, evaluation_mode: Annotated[EvalModeParam | None, Query()] = None, holdout_round_id: Annotated[str | None, Query()] = None
+    model_version: Annotated[str | None, Query()] = None,
+    store: ProjectStore = Depends(get_current_store),
+    *,
+    evaluation_mode: Annotated[EvalModeParam | None, Query()] = None,
+    holdout_round_id: Annotated[str | None, Query()] = None,
 ) -> DashboardKpisResponse:
     mode, rid = normalize_eval_mode(evaluation_mode, holdout_round_id)
     cfg = store.read_config()
     with store.get_sqlite_session() as session, _open_duckdb_with_tables(store, cfg) as (con, input_tables):
         mv = get_model_version(session, model_version)
-        cur_rc = compute_source_row_counts(con, cfg, store, input_tables=input_tables) if mode in ("holdout", "auto") else None
-        holdout_ctx = resolve_holdout_evaluation_context(session, holdout_round_id=rid, mv_blocking_hash=mv.blocking_hash if mv else None, cur_row_counts=cur_rc, skip_stale=(mode == "auto")) if mode in ("holdout", "auto") else None
+        cur_rc = (
+            compute_source_row_counts(con, cfg, store, input_tables=input_tables)
+            if mode in ("holdout", "auto")
+            else None
+        )
+        holdout_ctx = (
+            resolve_holdout_evaluation_context(
+                session,
+                holdout_round_id=rid,
+                mv_blocking_hash=mv.blocking_hash if mv else None,
+                cur_row_counts=cur_rc,
+                skip_stale=(mode == "auto"),
+            )
+            if mode in ("holdout", "auto")
+            else None
+        )
         resp, _, _ = _compute_kpis_on_cursor(con, store, session, cfg, input_tables, mv, mode, holdout_ctx)
         return resp
 
 
 @router.get("/curves", response_model=DashboardCurvesResponse)
 def get_dashboard_curves(
-    model_version: Annotated[str | None, Query()] = None, store: ProjectStore = Depends(get_current_store), *, evaluation_mode: Annotated[EvalModeParam | None, Query()] = None, holdout_round_id: Annotated[str | None, Query()] = None
+    model_version: Annotated[str | None, Query()] = None,
+    store: ProjectStore = Depends(get_current_store),
+    *,
+    evaluation_mode: Annotated[EvalModeParam | None, Query()] = None,
+    holdout_round_id: Annotated[str | None, Query()] = None,
 ) -> DashboardCurvesResponse:
     mode, rid = normalize_eval_mode(evaluation_mode, holdout_round_id)
     with store.get_sqlite_session() as session:
         mv = get_model_version(session, model_version)
         cur_rc = store_source_row_counts(store) if mode in ("holdout", "auto") else None
-        holdout_ctx = resolve_holdout_evaluation_context(session, holdout_round_id=rid, mv_blocking_hash=mv.blocking_hash if mv else None, cur_row_counts=cur_rc, skip_stale=(mode == "auto")) if mode in ("holdout", "auto") else None
+        holdout_ctx = (
+            resolve_holdout_evaluation_context(
+                session,
+                holdout_round_id=rid,
+                mv_blocking_hash=mv.blocking_hash if mv else None,
+                cur_row_counts=cur_rc,
+                skip_stale=(mode == "auto"),
+            )
+            if mode in ("holdout", "auto")
+            else None
+        )
         if mode in ("holdout", "auto") and (ho_resp := holdout_curves(store, mv, holdout_ctx, mode)) is not None:
             return ho_resp
         mv_ver, mv_lsid = (mv.version, mv.label_set_id) if mv else (None, None)
@@ -367,7 +537,9 @@ def get_dashboard_curves(
     return DashboardCurvesResponse()
 
 
-def _resolve_cluster_metrics_dict(store: ProjectStore, con: Any, mv_ver: str | None, mv_snap: ClusterModelSnapshot | None) -> dict[str, Any]:
+def _resolve_cluster_metrics_dict(
+    store: ProjectStore, con: Any, mv_ver: str | None, mv_snap: ClusterModelSnapshot | None
+) -> dict[str, Any]:
     raw_cm = mv_snap.metrics_json.get("cluster_metrics") if mv_snap is not None else None
     cm = dict(raw_cm) if isinstance(raw_cm, Mapping) else {}
     if con is None:
@@ -381,7 +553,9 @@ def _resolve_cluster_metrics_dict(store: ProjectStore, con: Any, mv_ver: str | N
 
 
 @router.get("/cluster-metrics", response_model=ClusterMetricsDetailResponse)
-def get_cluster_metrics(model_version: str | None = Query(None), store: ProjectStore = Depends(get_current_store)) -> ClusterMetricsDetailResponse:
+def get_cluster_metrics(
+    model_version: str | None = Query(None), store: ProjectStore = Depends(get_current_store)
+) -> ClusterMetricsDetailResponse:
     with store.get_sqlite_session() as session:
         mv = get_model_version(session, model_version)
         mv_snap = snapshot_model_for_cluster_cache(mv)
@@ -394,19 +568,30 @@ def get_cluster_metrics(model_version: str | None = Query(None), store: ProjectS
 
 
 @router.get("/compare-models", response_model=ModelComparisonResponse)
-def compare_models(left_version: str = Query(...), right_version: str = Query(...), store: ProjectStore = Depends(get_current_store)) -> ModelComparisonResponse:
+def compare_models(
+    left_version: str = Query(...), right_version: str = Query(...), store: ProjectStore = Depends(get_current_store)
+) -> ModelComparisonResponse:
     with store.get_sqlite_session() as session:
         left = lookup_model_version(session, left_version)
         right = lookup_model_version(session, right_version)
         if left is None or right is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Model version not found")
         deltas = compute_model_metric_deltas(left, right)
-        return ModelComparisonResponse(left_version=left.version, right_version=right.version, metric_deltas=deltas, parameter_diffs=compute_model_parameter_diffs(left.settings_json, right.settings_json))
+        return ModelComparisonResponse(
+            left_version=left.version,
+            right_version=right.version,
+            metric_deltas=deltas,
+            parameter_diffs=compute_model_parameter_diffs(left.settings_json, right.settings_json),
+        )
 
 
 @router.get("/errors", response_model=BenchmarkErrorsResponse)
 def get_dashboard_errors(
-    model_version: Annotated[str | None, Query()] = None, store: ProjectStore = Depends(get_current_store), *, evaluation_mode: Annotated[EvalModeParam | None, Query()] = None, holdout_round_id: Annotated[str | None, Query()] = None
+    model_version: Annotated[str | None, Query()] = None,
+    store: ProjectStore = Depends(get_current_store),
+    *,
+    evaluation_mode: Annotated[EvalModeParam | None, Query()] = None,
+    holdout_round_id: Annotated[str | None, Query()] = None,
 ) -> BenchmarkErrorsResponse:
     mode, rid = normalize_eval_mode(evaluation_mode, holdout_round_id)
     error_pairs: list[BenchmarkErrorPair] = []
@@ -417,13 +602,39 @@ def get_dashboard_errors(
         mv_ver = mv.version if mv else None
         ver_id = mv_ver or "active"
         if has_blind_locked_holdout_round(session):
-            raise prob(status.HTTP_409_CONFLICT, "HOLDOUT_BLIND_LOCKED", "Error drill-down is locked while a blind holdout round is in progress.", "Complete or abort the active holdout review round first.")
+            raise prob(
+                status.HTTP_409_CONFLICT,
+                "HOLDOUT_BLIND_LOCKED",
+                "Error drill-down is locked while a blind holdout round is in progress.",
+                "Complete or abort the active holdout review round first.",
+            )
         try:
             with contextlib.closing(store.get_duckdb_cursor()) as con:
                 cur_rc = compute_source_row_counts(con, cfg, store) if mode in ("holdout", "auto") else None
-                holdout_ctx = resolve_holdout_evaluation_context(session, holdout_round_id=rid, mv_blocking_hash=mv.blocking_hash if mv else None, cur_row_counts=cur_rc, skip_stale=(mode == "auto")) if mode in ("holdout", "auto") else None
+                holdout_ctx = (
+                    resolve_holdout_evaluation_context(
+                        session,
+                        holdout_round_id=rid,
+                        mv_blocking_hash=mv.blocking_hash if mv else None,
+                        cur_row_counts=cur_rc,
+                        skip_stale=(mode == "auto"),
+                    )
+                    if mode in ("holdout", "auto")
+                    else None
+                )
                 threshold_w = float(mv.threshold_weight) if mv and mv.threshold_weight is not None else 0.0
-                error_pairs, total_errors = collect_dashboard_errors(con, store, session, mv, mv_ver, threshold_w, mode, holdout_ctx, cfg=cfg, verify_fn=verify_truth_cluster_cardinality)
+                error_pairs, total_errors = collect_dashboard_errors(
+                    con,
+                    store,
+                    session,
+                    mv,
+                    mv_ver,
+                    threshold_w,
+                    mode,
+                    holdout_ctx,
+                    cfg=cfg,
+                    verify_fn=verify_truth_cluster_cardinality,
+                )
         except (FuseProblemError, HTTPException):
             raise
         except ValueError as e:
@@ -459,7 +670,19 @@ def _collect_report_errors_safe(
     if con is None:
         return [], 0
     with contextlib.suppress(Exception):
-        return collect_dashboard_errors(con, store, session, mv, mv_ver, threshold_w, mode, err_ho_ctx, cfg=cfg, precomputed_ho_errors=precomputed_ho_errors, verify_fn=verify_truth_cluster_cardinality)
+        return collect_dashboard_errors(
+            con,
+            store,
+            session,
+            mv,
+            mv_ver,
+            threshold_w,
+            mode,
+            err_ho_ctx,
+            cfg=cfg,
+            precomputed_ho_errors=precomputed_ho_errors,
+            verify_fn=verify_truth_cluster_cardinality,
+        )
     return [], 0
 
 
@@ -481,25 +704,62 @@ def get_evaluation_report(
         blind_locked = has_blind_locked_holdout_round(session)
         _ensure_report_not_blind_locked(blind_locked, include_error_pairs)
         cur_rc = compute_source_row_counts(con, cfg, store, input_tables=input_tables)
-        holdout_ctx, err_ho_ctx = resolve_report_holdout_contexts(session, mode, rid, mv.blocking_hash if mv else None, cur_rc)
+        holdout_ctx, err_ho_ctx = resolve_report_holdout_contexts(
+            session, mode, rid, mv.blocking_hash if mv else None, cur_rc
+        )
         kpi_ho_ctx = err_ho_ctx if mode in ("holdout", "auto") else None
         mv_snap = snapshot_model_for_cluster_cache(mv)
         mv_ver = mv.version if mv else model_version
         cm_dict = _resolve_cluster_metrics_dict(store, con, mv_ver, mv_snap)
         need_errs = not blind_locked and include_error_pairs is not False
-        kpis, kpi_ho_m, kpi_ho_errs = _compute_kpis_on_cursor(con, store, session, cfg, input_tables, mv, mode, kpi_ho_ctx, mv_snap=mv_snap, precomputed_cm=cm_dict, include_ho_errors=need_errs)
+        kpis, kpi_ho_m, kpi_ho_errs = _compute_kpis_on_cursor(
+            con,
+            store,
+            session,
+            cfg,
+            input_tables,
+            mv,
+            mode,
+            kpi_ho_ctx,
+            mv_snap=mv_snap,
+            precomputed_cm=cm_dict,
+            include_ho_errors=need_errs,
+        )
         threshold_w = float(mv.threshold_weight) if mv and mv.threshold_weight is not None else 0.0
-        error_pairs, total_errors = _collect_report_errors_safe(con, store, session, mv, mv.version if mv else None, threshold_w, mode, err_ho_ctx, cfg, kpi_ho_errs) if need_errs else ([], 0)
+        error_pairs, total_errors = (
+            _collect_report_errors_safe(
+                con, store, session, mv, mv.version if mv else None, threshold_w, mode, err_ho_ctx, cfg, kpi_ho_errs
+            )
+            if need_errs
+            else ([], 0)
+        )
         single_src = resolve_single_holdout_src(con, cfg, input_tables=input_tables)
         shared_ho_m = kpi_ho_m if holdout_ctx is kpi_ho_ctx else None
-        ho_summary = None if blind_locked else build_holdout_summary(store, mv, cfg, holdout_ctx, threshold_w, con=con, precomputed_metrics=shared_ho_m, single_src=single_src)
+        ho_summary = (
+            None
+            if blind_locked
+            else build_holdout_summary(
+                store,
+                mv,
+                cfg,
+                holdout_ctx,
+                threshold_w,
+                con=con,
+                precomputed_metrics=shared_ho_m,
+                single_src=single_src,
+            )
+        )
     cm = build_cluster_metrics_response(cm_dict)
     lineage = build_report_lineage(cfg, mv, threshold_w)
     generated_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     project_name = str(cfg.get("name") or "FUSE Project")
     link_mode = resolve_link_type(dict(cfg), len(cfg.get("sources") or ()))
-    md_rep = render_markdown_report(generated_at, project_name, link_mode, kpis, cm, ho_summary, lineage, total_errors, blind_locked)
-    html_rep = render_offline_html_report(generated_at, project_name, link_mode, kpis, cm, ho_summary, lineage, error_pairs, blind_locked)
+    md_rep = render_markdown_report(
+        generated_at, project_name, link_mode, kpis, cm, ho_summary, lineage, total_errors, blind_locked
+    )
+    html_rep = render_offline_html_report(
+        generated_at, project_name, link_mode, kpis, cm, ho_summary, lineage, error_pairs, blind_locked
+    )
     maybe_write_report_dest(destination_path, format, html_rep, md_rep, store)
     return EvaluationReportResponse(
         generated_at=generated_at,

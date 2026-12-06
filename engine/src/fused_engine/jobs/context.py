@@ -247,7 +247,15 @@ class JobContext:
                             t.chmod(stat.S_IWRITE)
                             t.unlink(missing_ok=True)
 
-    def report_progress(self, units_done: int, units_total: int, eta_s: int | None = None, rows_out: int | None = None, *, commit_db: bool = False) -> None:
+    def report_progress(
+        self,
+        units_done: int,
+        units_total: int,
+        eta_s: int | None = None,
+        rows_out: int | None = None,
+        *,
+        commit_db: bool = False,
+    ) -> None:
         self.check_cancelled()
         eff = max(self._last_progress, min(1.0, max(0.0, float(units_done) / max(units_total, 1))))
         self._last_progress = eff
@@ -269,11 +277,29 @@ class JobContext:
         pid = str(self.store.project_dir) if getattr(self.store, "project_dir", None) is not None else None
         if commit_db or done or due:
             self._last_sse_emit_time = now
-            event_bus.publish_job_event("job.progress", self.job_id, self.kind, eff, f"Step progress: {units_done}/{units_total}", project_id=pid, units_done=units_done, units_total=units_total, eta_s=eta_s, rows_out=rows_out)
+            event_bus.publish_job_event(
+                "job.progress",
+                self.job_id,
+                self.kind,
+                eff,
+                f"Step progress: {units_done}/{units_total}",
+                project_id=pid,
+                units_done=units_done,
+                units_total=units_total,
+                eta_s=eta_s,
+                rows_out=rows_out,
+            )
         if (now - self._last_low_memory_time) >= 5.0 and self.store.governor.is_low_memory():
             self._last_low_memory_time = now
             event_bus.publish_job_event(
-                "governor.low_memory", self.job_id, self.kind, eff, "Available system memory below threshold", project_id=pid, available_bytes=self.store.governor.get_memory_info().available_bytes, threshold_bytes=LOW_MEMORY_THRESHOLD_BYTES
+                "governor.low_memory",
+                self.job_id,
+                self.kind,
+                eff,
+                "Available system memory below threshold",
+                project_id=pid,
+                available_bytes=self.store.governor.get_memory_info().available_bytes,
+                threshold_bytes=LOW_MEMORY_THRESHOLD_BYTES,
             )
 
     def _validate_checkpoint_artifact(self, out_s: str, row_count: int) -> bool:
@@ -300,7 +326,12 @@ class JobContext:
 
     def is_checkpoint_done(self, step: str, chunk_key: str) -> bool:
         with self.store.get_sqlite_session() as s:
-            q = select(JobCheckpoint).where(JobCheckpoint.job_id == self.job_id, JobCheckpoint.step == step, JobCheckpoint.chunk_key == chunk_key, JobCheckpoint.status == "done")
+            q = select(JobCheckpoint).where(
+                JobCheckpoint.job_id == self.job_id,
+                JobCheckpoint.step == step,
+                JobCheckpoint.chunk_key == chunk_key,
+                JobCheckpoint.status == "done",
+            )
             if (cp := s.execute(q).scalar_one_or_none()) is None:
                 return False
             return self._validate_checkpoint_artifact((cp.output_path or "").strip(), cp.row_count)
@@ -318,14 +349,20 @@ class JobContext:
         except ValueError:
             return output_path
 
-    def record_checkpoint(self, step: str, chunk_key: str, output_path: str, row_count: int, duration_ms: int, status: str = "done") -> None:
+    def record_checkpoint(
+        self, step: str, chunk_key: str, output_path: str, row_count: int, duration_ms: int, status: str = "done"
+    ) -> None:
         self.check_cancelled()
         stored_path = self._relativize_output_path(output_path)
 
         @retriable_uow()
         def _save() -> None:
             with self.store.get_sqlite_session() as s:
-                q = select(JobCheckpoint).where(JobCheckpoint.job_id == self.job_id, JobCheckpoint.step == step, JobCheckpoint.chunk_key == chunk_key)
+                q = select(JobCheckpoint).where(
+                    JobCheckpoint.job_id == self.job_id,
+                    JobCheckpoint.step == step,
+                    JobCheckpoint.chunk_key == chunk_key,
+                )
                 if (cp := s.execute(q).scalar_one_or_none()) is not None:
                     cp.status = status
                     cp.output_path = stored_path
@@ -334,7 +371,18 @@ class JobContext:
                     cp.finished_at = _utc_now()
                     s.add(cp)
                 else:
-                    s.add(JobCheckpoint(job_id=self.job_id, step=step, chunk_key=chunk_key, status=status, output_path=stored_path, row_count=row_count, duration_ms=duration_ms, finished_at=_utc_now()))
+                    s.add(
+                        JobCheckpoint(
+                            job_id=self.job_id,
+                            step=step,
+                            chunk_key=chunk_key,
+                            status=status,
+                            output_path=stored_path,
+                            row_count=row_count,
+                            duration_ms=duration_ms,
+                            finished_at=_utc_now(),
+                        )
+                    )
                 if job := s.get(Job, self.job_id):
                     job.progress = self._last_progress
                     job.eta_s = self._last_eta_s if self._last_eta_s is not None else job.eta_s
@@ -358,4 +406,13 @@ class JobContext:
         )
 
 
-__all__ = ["SLOW_QUERY_THRESHOLD_MS", "SSE_PROGRESS_MIN_INTERVAL_S", "CancellableCursor", "JobCancelledException", "JobContext", "_set_thread_sleep_prevention", "_utc_now", "get_recent_sql_traces"]
+__all__ = [
+    "SLOW_QUERY_THRESHOLD_MS",
+    "SSE_PROGRESS_MIN_INTERVAL_S",
+    "CancellableCursor",
+    "JobCancelledException",
+    "JobContext",
+    "_set_thread_sleep_prevention",
+    "_utc_now",
+    "get_recent_sql_traces",
+]

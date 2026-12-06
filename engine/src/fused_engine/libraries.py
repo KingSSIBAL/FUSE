@@ -27,12 +27,24 @@ from fused_engine.storage.models import Synonym, _utc_now, _uuid7_str
 
 _G_FAC: Any = None
 _G_FAC_LOCK = threading.Lock()
-_SEEDS: dict[str, str] = {"company_suffixes": "company_legal_forms.csv", "address_terms": "address_terms.csv", "person_names": "person_given_names.csv"}
+_SEEDS: dict[str, str] = {
+    "company_suffixes": "company_legal_forms.csv",
+    "address_terms": "address_terms.csv",
+    "person_names": "person_given_names.csv",
+}
 _FORMULA_INJECTION_RE = re.compile(r"^(?:[=+\-@\t\r\n\x0b\x0c]|[\s\u200b\ufeff]*[=+\-@])")
 _ALLOWED_LIBRARY_EXTENSIONS: frozenset[str] = frozenset({".csv", ".tsv", ".tab"})
 _NFKC_COMPAT_FROM = "".join(chr(c) for c in range(0xFF01, 0xFF5F)) + "\u3000\u00a0"
 _NFKC_COMPAT_TO = "".join(chr(c) for c in range(0x21, 0x7F)) + "  "
-_NFKC_LIGATURES: tuple[tuple[str, str], ...] = (("\ufb00", "ff"), ("\ufb01", "fi"), ("\ufb02", "fl"), ("\ufb03", "ffi"), ("\ufb04", "ffl"), ("\ufb05", "st"), ("\ufb06", "st"))
+_NFKC_LIGATURES: tuple[tuple[str, str], ...] = (
+    ("\ufb00", "ff"),
+    ("\ufb01", "fi"),
+    ("\ufb02", "fl"),
+    ("\ufb03", "ffi"),
+    ("\ufb04", "ffl"),
+    ("\ufb05", "st"),
+    ("\ufb06", "st"),
+)
 
 
 def compile_nfkc_sql(input_expr: str) -> str:
@@ -106,9 +118,19 @@ def _validate_csv_path(file_path: str | Path) -> Path:
     p = validate_local_file_path(file_path, label="CSV file")
     if (ext := p.suffix.lower()) not in _ALLOWED_LIBRARY_EXTENSIONS:
         allowed = ", ".join(sorted(_ALLOWED_LIBRARY_EXTENSIONS))
-        raise FuseProblemError(status_code=400, detail=f"Unsupported file format '{ext}'. Allowed formats: {allowed}", code="UNSUPPORTED_FORMAT", remediation=f"Provide a supported delimited file ({allowed}).")
+        raise FuseProblemError(
+            status_code=400,
+            detail=f"Unsupported file format '{ext}'. Allowed formats: {allowed}",
+            code="UNSUPPORTED_FORMAT",
+            remediation=f"Provide a supported delimited file ({allowed}).",
+        )
     if p.stat().st_size == 0:
-        raise FuseProblemError(status_code=422, detail=f"CSV file is empty: {p.name}", code="EMPTY_FILE", remediation="Provide a non-empty CSV file with at least a header and one row.")
+        raise FuseProblemError(
+            status_code=422,
+            detail=f"CSV file is empty: {p.name}",
+            code="EMPTY_FILE",
+            remediation="Provide a non-empty CSV file with at least a header and one row.",
+        )
     return p
 
 
@@ -177,7 +199,12 @@ def resolve_library_export_path(destination_path: str | Path, project_store: Any
     try:
         return resolve_export_destination(destination_path, project_store, allowed_suffixes=(".csv",))
     except (ValueError, OSError) as exc:
-        raise FuseProblemError(status_code=400, detail=str(exc), code="INVALID_EXPORT_PATH", remediation="Provide a valid destination path ending in .csv.") from exc
+        raise FuseProblemError(
+            status_code=400,
+            detail=str(exc),
+            code="INVALID_EXPORT_PATH",
+            remediation="Provide a valid destination path ending in .csv.",
+        ) from exc
 
 
 def _write_library_csv_atomic(dest: Path, csv_data: str) -> Path:
@@ -190,7 +217,12 @@ def _write_library_csv_atomic(dest: Path, csv_data: str) -> Path:
     except OSError as exc:
         with suppress(OSError):
             tmp.unlink(missing_ok=True)
-        raise FuseProblemError(status_code=400, detail=str(exc), code="INVALID_EXPORT_PATH", remediation="Provide a valid destination path ending in .csv.") from exc
+        raise FuseProblemError(
+            status_code=400,
+            detail=str(exc),
+            code="INVALID_EXPORT_PATH",
+            remediation="Provide a valid destination path ending in .csv.",
+        ) from exc
 
 
 def _canon_cat(cat: Any) -> Any:
@@ -202,7 +234,11 @@ class SynonymStore:
         self.project_store, f = project_store, global_session_factory
         dd = (os.environ.get("FUSED_DATA_DIR") or "").strip()
         if not f:
-            f = _resolve_pytest_global_factory(project_store, dd) if "PYTEST_CURRENT_TEST" in os.environ else _ensure_global_factory(dd)
+            f = (
+                _resolve_pytest_global_factory(project_store, dd)
+                if "PYTEST_CURRENT_TEST" in os.environ
+                else _ensure_global_factory(dd)
+            )
         self.global_session_factory = g = f or _G_FAC
         self._s = ("project", "global") if g else ("project",)
         self.last_export_count = 0
@@ -233,8 +269,15 @@ class SynonymStore:
         proj_heads = {_norm_term(p.term) for p in projs if p.term}
         proj_terms = {_norm_term(v) for p in projs for v in (p.term, *(p.variants_json or ())) if v}
         proj_canons = {_norm_term(p.canonical) for p in projs if p.canonical}
-        kept_globs = [g for g in globs if _norm_term(g.term) not in proj_heads and _norm_term(g.canonical) not in proj_terms]
-        raw = {nv: g.canonical for g in kept_globs for v in (g.term, *(g.variants_json or ())) if v and (nv := _norm_term(v)) and not (nv in proj_canons and nv != _norm_term(g.canonical))}
+        kept_globs = [
+            g for g in globs if _norm_term(g.term) not in proj_heads and _norm_term(g.canonical) not in proj_terms
+        ]
+        raw = {
+            nv: g.canonical
+            for g in kept_globs
+            for v in (g.term, *(g.variants_json or ()))
+            if v and (nv := _norm_term(v)) and not (nv in proj_canons and nv != _norm_term(g.canonical))
+        }
         raw.update({_norm_term(v): p.canonical for p in projs for v in (p.term, *(p.variants_json or ())) if v})
         d = {k: v for k, v in raw.items() if k and k != _norm_term(v)}
         return dict(sorted(d.items(), key=lambda kv: -len(kv[0])))
@@ -247,7 +290,10 @@ class SynonymStore:
             stmt = (
                 sqlite_insert(Synonym)
                 .values(id=_uuid7_str(), category=category, term=t, canonical=canonical, variants_json=vlist, scope=sc)
-                .on_conflict_do_update(index_elements=["category", "term", "scope"], set_={"canonical": canonical, "variants_json": vlist, "updated_at": _utc_now()})
+                .on_conflict_do_update(
+                    index_elements=["category", "term", "scope"],
+                    set_={"canonical": canonical, "variants_json": vlist, "updated_at": _utc_now()},
+                )
             )
             s.execute(stmt)
             s.commit()
@@ -262,7 +308,15 @@ class SynonymStore:
             ec = _canon_cat(e.category)
             if cc in (None, ec) and scope in (None, e.scope):
                 d.setdefault(i if scope else (ec, _norm_term(e.term)), e)
-        rows = [e for e in d.values() if not q or q in _norm_term(f"{e.term}\0{e.canonical}\0{e.category}\0" + "\0".join(str(v) for v in (e.variants_json or ())))]
+        rows = [
+            e
+            for e in d.values()
+            if not q
+            or q
+            in _norm_term(
+                f"{e.term}\0{e.canonical}\0{e.category}\0" + "\0".join(str(v) for v in (e.variants_json or ()))
+            )
+        ]
         u = sorted(rows, key=lambda x: (_canon_cat(x.category), _norm_term(x.term)))
         uncon = bool(kw.get("unconstrained_export", False))
         lim = None if uncon else kw.get("limit", 50)
@@ -293,12 +347,25 @@ class SynonymStore:
             for r in csv_rows:
                 raw_t, c, v = ((r.get(x) or "").strip() for x in ("term", "canonical", "variants"))
                 if (t := _norm_term(raw_t)) and c:
-                    vals.append({"id": _uuid7_str(), "category": cat, "term": t, "canonical": c, "variants_json": _parse_variants(v, t), "scope": "global"})
+                    vals.append(
+                        {
+                            "id": _uuid7_str(),
+                            "category": cat,
+                            "term": t,
+                            "canonical": c,
+                            "variants_json": _parse_variants(v, t),
+                            "scope": "global",
+                        }
+                    )
         if not vals:
             return
         with self._get_session("global") as s:
             for row_val in vals:
-                stmt = sqlite_insert(Synonym).values(**row_val).on_conflict_do_nothing(index_elements=["category", "term", "scope"])
+                stmt = (
+                    sqlite_insert(Synonym)
+                    .values(**row_val)
+                    .on_conflict_do_nothing(index_elements=["category", "term", "scope"])
+                )
                 s.execute(stmt)
             s.commit()
 
@@ -308,10 +375,22 @@ class SynonymStore:
         sniffed = sniff_csv_charset(p)
         py_enc = "utf-8-sig" if sniffed.lower().startswith("utf-8") else sniffed
         with p.open(encoding=py_enc, errors="replace", newline="") as f, self._get_session(scope="project") as session:
-            existing_map = {(s.category, _norm_term(s.term)): s for s in session.execute(select(Synonym).where(Synonym.scope == "project")).scalars()}
+            existing_map = {
+                (s.category, _norm_term(s.term)): s
+                for s in session.execute(select(Synonym).where(Synonym.scope == "project")).scalars()
+            }
             for raw_row in csv.DictReader(f):
-                row = {k.lstrip("\ufeff").strip().lower(): (v or "").strip() for k, v in raw_row.items() if k is not None}
-                raw_term = row.get("term") or row.get("key") or row.get("raw") or row.get("variant") or row.get("synonym") or ""
+                row = {
+                    k.lstrip("\ufeff").strip().lower(): (v or "").strip() for k, v in raw_row.items() if k is not None
+                }
+                raw_term = (
+                    row.get("term")
+                    or row.get("key")
+                    or row.get("raw")
+                    or row.get("variant")
+                    or row.get("synonym")
+                    or ""
+                )
                 if not (term := _norm_term(raw_term)):
                     continue
                 canonical = row.get("canonical") or row.get("replacement") or row.get("target") or raw_term.strip()
@@ -319,14 +398,27 @@ class SynonymStore:
                 if existing := existing_map.get((cat, term)):
                     existing.canonical, existing.variants_json = canonical, variants
                 else:
-                    syn = Synonym(id=_uuid7_str(), category=cat, term=term, canonical=canonical, variants_json=variants, scope="project")
+                    syn = Synonym(
+                        id=_uuid7_str(),
+                        category=cat,
+                        term=term,
+                        canonical=canonical,
+                        variants_json=variants,
+                        scope="project",
+                    )
                     session.add(syn)
                     existing_map[(cat, term)] = syn
                 imported += 1
             session.commit()
         return imported
 
-    def export_library_to_csv(self, destination_path: str | Path | None = None, category: str | None = None, unconstrained_export: bool = True, **kw: Any) -> Path | str:
+    def export_library_to_csv(
+        self,
+        destination_path: str | Path | None = None,
+        category: str | None = None,
+        unconstrained_export: bool = True,
+        **kw: Any,
+    ) -> Path | str:
         lim = None if unconstrained_export else kw.get("limit", 50)
         items, _ = self.list_synonyms(category=category, limit=lim, unconstrained_export=unconstrained_export)
         if not items and not self.get_categories():
@@ -334,13 +426,23 @@ class SynonymStore:
             items, _ = self.list_synonyms(category=category, limit=lim, unconstrained_export=unconstrained_export)
         self.last_export_count = len(items)
         buf = io.StringIO()
-        writer = csv.DictWriter(buf, fieldnames=["category", "term", "canonical", "variants", "scope"], lineterminator="\n")
+        writer = csv.DictWriter(
+            buf, fieldnames=["category", "term", "canonical", "variants", "scope"], lineterminator="\n"
+        )
         writer.writeheader()
         for item in items:
             writer.writerow(
-                {"category": _sanitize_formula(item.category), "term": _sanitize_formula(item.term), "canonical": _sanitize_formula(item.canonical), "variants": json.dumps(item.variants_json or []), "scope": _sanitize_formula(item.scope)}
+                {
+                    "category": _sanitize_formula(item.category),
+                    "term": _sanitize_formula(item.term),
+                    "canonical": _sanitize_formula(item.canonical),
+                    "variants": json.dumps(item.variants_json or []),
+                    "scope": _sanitize_formula(item.scope),
+                }
             )
         csv_data = buf.getvalue()
         if destination_path is not None:
-            return _write_library_csv_atomic(resolve_library_export_path(destination_path, self.project_store), csv_data)
+            return _write_library_csv_atomic(
+                resolve_library_export_path(destination_path, self.project_store), csv_data
+            )
         return csv_data

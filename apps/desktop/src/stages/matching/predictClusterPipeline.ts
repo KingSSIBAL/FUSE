@@ -64,7 +64,7 @@ export async function runPredictAndClusterPipeline(
     if (!activeJobId) return;
     const id = activeJobId;
     activeJobId = null;
-    void cancelJobApiV1JobsJobIdCancelPost(id, { client }).catch(() => {});
+    void cancelJobApiV1JobsJobIdCancelPost(id, { client }).catch(() => { });
   };
 
   const runStage = async (
@@ -97,7 +97,13 @@ export async function runPredictAndClusterPipeline(
       const ok = await runStage(
         () =>
           submitPredictApiV1PredictPost(
-            { model_version: modelVersion, mode: 'full', threshold_match_weight: getThreshold ? getThreshold() : threshold },
+            {
+              model_version: modelVersion,
+              mode: 'full',
+              threshold_match_weight: getThreshold
+                ? getThreshold()
+                : threshold
+            },
             { client },
           ).then(unwrap),
         false,

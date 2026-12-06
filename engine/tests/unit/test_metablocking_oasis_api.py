@@ -22,9 +22,25 @@ from fused_engine.api.routers.dashboard import router as dashboard_router
 from fused_engine.api.routers.dashboard_holdout_eval import compute_oasis_holdout_metrics
 from fused_engine.api.routers.review_rounds import router as review_rounds_router
 from fused_engine.blocking import split_metablocking_rules
-from fused_engine.predict import apply_metablocking_to_blocked_files, build_metablocking_filter_sql, compute_blocking_hash
-from fused_engine.review import compute_oasis_f1_propensities, compute_oasis_f1_propensities_duckdb, estimate_active_inference_metrics, estimate_active_inference_metrics_chunked, estimate_active_inference_metrics_duckdb
-from fused_engine.schemas import MetablockingConfig, MetablockingPreviewRequest, MetablockingPreviewResponse, OasisActiveInferenceMetrics, ProjectConfigV1
+from fused_engine.predict import (
+    apply_metablocking_to_blocked_files,
+    build_metablocking_filter_sql,
+    compute_blocking_hash,
+)
+from fused_engine.review import (
+    compute_oasis_f1_propensities,
+    compute_oasis_f1_propensities_duckdb,
+    estimate_active_inference_metrics,
+    estimate_active_inference_metrics_chunked,
+    estimate_active_inference_metrics_duckdb,
+)
+from fused_engine.schemas import (
+    MetablockingConfig,
+    MetablockingPreviewRequest,
+    MetablockingPreviewResponse,
+    OasisActiveInferenceMetrics,
+    ProjectConfigV1,
+)
 from fused_engine.storage.models import BlockingCache, Label, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
 from fused_engine.training import discover_holdout_pair_files
@@ -52,14 +68,27 @@ def test_metablocking_preview_endpoint_single_and_multisource(tmp_path: Path) ->
     store.write_config(
         {
             "link_mode": "dedupe",
-            "sources": [{"name": "people", "raw_table": "norm_people", "norm_table": "norm_people", "unique_id_col": "unique_id"}],
-            "blocking": [{"id": "r1", "rule_sql": "l.surname = r.surname", "enabled": True}, {"id": "r2", "rule_sql": "l.city = r.city", "enabled": True}],
+            "sources": [
+                {
+                    "name": "people",
+                    "raw_table": "norm_people",
+                    "norm_table": "norm_people",
+                    "unique_id_col": "unique_id",
+                }
+            ],
+            "blocking": [
+                {"id": "r1", "rule_sql": "l.surname = r.surname", "enabled": True},
+                {"id": "r2", "rule_sql": "l.city = r.city", "enabled": True},
+            ],
         }
     )
     client = _build_client(store)
 
     # ARCS RCNP pruning drops the 12-row city='M' mega-block when max_block_size=4
-    res = client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True, "method": "arcs_rcnp", "k": 2, "max_block_size": 4})
+    res = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={"enabled": True, "method": "arcs_rcnp", "k": 2, "max_block_size": 4},
+    )
     assert res.status_code == 200
     body = MetablockingPreviewResponse.model_validate(res.json())
     assert body.method == "arcs_rcnp"
@@ -70,14 +99,27 @@ def test_metablocking_preview_endpoint_single_and_multisource(tmp_path: Path) ->
     assert body.edge_reduction_pct > 90.0
 
     # Disabled toggle returns 0% reduction
-    res_off = client.post("/api/v1/blocking/metablocking/preview", json={"enabled": False, "method": "cbs_cnp", "k": 5, "max_block_size": 50})
+    res_off = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={"enabled": False, "method": "cbs_cnp", "k": 5, "max_block_size": 50},
+    )
     assert res_off.status_code == 200
     off_body = MetablockingPreviewResponse.model_validate(res_off.json())
     assert off_body.edge_reduction_pct == 0.0
     assert off_body.kept_pairs == off_body.raw_pairs
 
     # Explicit block_columns with empty rules
-    res_cols = client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True, "method": "cbs_cnp", "k": 3, "max_block_size": 20, "rules": [], "block_columns": ["surname"]})
+    res_cols = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={
+            "enabled": True,
+            "method": "cbs_cnp",
+            "k": 3,
+            "max_block_size": 20,
+            "rules": [],
+            "block_columns": ["surname"],
+        },
+    )
     assert res_cols.status_code == 200
     assert res_cols.json()["kept_pairs"] == 1
 
@@ -88,11 +130,22 @@ def test_metablocking_preview_endpoint_single_and_multisource(tmp_path: Path) ->
     store.write_config(
         {
             "link_mode": "link_only",
-            "sources": [{"name": "people", "raw_table": "norm_people", "norm_table": "norm_people", "unique_id_col": "unique_id"}, {"name": "crm", "raw_table": "norm_crm", "norm_table": "norm_crm", "unique_id_col": "unique_id"}],
+            "sources": [
+                {
+                    "name": "people",
+                    "raw_table": "norm_people",
+                    "norm_table": "norm_people",
+                    "unique_id_col": "unique_id",
+                },
+                {"name": "crm", "raw_table": "norm_crm", "norm_table": "norm_crm", "unique_id_col": "unique_id"},
+            ],
             "blocking": [{"id": "r1", "rule_sql": "l.surname = r.surname", "enabled": True}],
         }
     )
-    res_ms = client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 20})
+    res_ms = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 20},
+    )
     assert res_ms.status_code == 200
     assert res_ms.json()["kept_pairs"] >= 1
 
@@ -117,12 +170,38 @@ def test_predict_metablocking_hash_and_multisource_filter(tmp_path: Path) -> Non
         con.executemany("INSERT INTO t1 VALUES (?, ?)", [("a1", "Smith"), ("a2", "Jones")])
         con.executemany("INSERT INTO t2 VALUES (?, ?)", [("b1", "Smith"), ("b2", "Brown")])
         h_off = compute_blocking_hash(con, {"s1": "t1", "s2": "t2"}, ["l.surname = r.surname"], link_type="link_only")
-        h_on = compute_blocking_hash(con, {"s1": "t1", "s2": "t2"}, ["l.surname = r.surname"], link_type="link_only", metablocking={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 100})
+        h_on = compute_blocking_hash(
+            con,
+            {"s1": "t1", "s2": "t2"},
+            ["l.surname = r.surname"],
+            link_type="link_only",
+            metablocking={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 100},
+        )
         assert h_off != h_on
 
         bf = tmp_path / "blocked_slice_1_part_1.parquet"
-        pq.write_table(pa.table({"source_dataset_l": ["s1", "s1"], "unique_id_l": ["a1", "a2"], "source_dataset_r": ["s2", "s2"], "unique_id_r": ["b1", "b2"]}), bf)
-        out = apply_metablocking_to_blocked_files(con, {"s1": "t1", "s2": "t2"}, ["l.surname = r.surname"], [bf], uid_col="unique_id", link_type="link_only", mode="arcs_rcnp", k=5, max_block_size=100)
+        pq.write_table(
+            pa.table(
+                {
+                    "source_dataset_l": ["s1", "s1"],
+                    "unique_id_l": ["a1", "a2"],
+                    "source_dataset_r": ["s2", "s2"],
+                    "unique_id_r": ["b1", "b2"],
+                }
+            ),
+            bf,
+        )
+        out = apply_metablocking_to_blocked_files(
+            con,
+            {"s1": "t1", "s2": "t2"},
+            ["l.surname = r.surname"],
+            [bf],
+            uid_col="unique_id",
+            link_type="link_only",
+            mode="arcs_rcnp",
+            k=5,
+            max_block_size=100,
+        )
         assert out == [bf]
         assert pq.read_metadata(bf).num_rows == 1
         assert apply_metablocking_to_blocked_files(con, {}, [], [], uid_col="unique_id", link_type="dedupe_only") == []
@@ -137,18 +216,24 @@ def test_oasis_streaming_chunked_and_duckdb_parity() -> None:
     sample_rows = [(probs[i], float(y), sp) for i, y, sp in zip(sample_idx, sample_y, sample_p, strict=True)]
 
     expected = estimate_active_inference_metrics(probs, sample_idx, sample_y, sample_p, threshold_p=0.5)
-    chunked = estimate_active_inference_metrics_chunked([probs[:4], probs[4:7], probs[7:]], sample_rows, threshold_p=0.5)
+    chunked = estimate_active_inference_metrics_chunked(
+        [probs[:4], probs[4:7], probs[7:]], sample_rows, threshold_p=0.5
+    )
     for k, v in expected.items():
         assert chunked[k] == pytest.approx(v, rel=1e-12, abs=1e-12)
 
     with contextlib.closing(duckdb.connect(":memory:")) as con:
         con.register("pop_tbl", pa.table({"match_probability": probs}))
-        prop_tbl, n_pop = compute_oasis_f1_propensities_duckdb(con, "SELECT match_probability FROM pop_tbl", threshold_p=0.5, exploration_floor=0.15)
+        prop_tbl, n_pop = compute_oasis_f1_propensities_duckdb(
+            con, "SELECT match_probability FROM pop_tbl", threshold_p=0.5, exploration_floor=0.15
+        )
         assert n_pop == len(probs)
         props_db = [float(r[0]) for r in con.execute(f"SELECT propensity FROM {prop_tbl} ORDER BY row_idx").fetchall()]
         assert props_db == pytest.approx(props_py, rel=1e-12, abs=1e-12)
 
-        est_db = estimate_active_inference_metrics_duckdb(con, "SELECT match_probability FROM pop_tbl", sample_rows, threshold_p=0.5)
+        est_db = estimate_active_inference_metrics_duckdb(
+            con, "SELECT match_probability FROM pop_tbl", sample_rows, threshold_p=0.5
+        )
         for k, v in expected.items():
             assert est_db[k] == pytest.approx(v, rel=1e-12, abs=1e-12)
         assert est_db["population_size"] == float(len(probs))
@@ -164,7 +249,12 @@ def test_oasis_streaming_chunked_and_duckdb_parity() -> None:
         assert empty_est["population_size"] == 0.0
 
         # Streaming 100k rows inside DuckDB with O(1) Python memory
-        large_est = estimate_active_inference_metrics_duckdb(con, "SELECT (i % 100)::DOUBLE / 100.0 AS match_probability FROM range(100000) AS t(i)", [(0.8, 1.0, 0.00001), (0.2, 0.0, 0.00001)], threshold_p=0.5)
+        large_est = estimate_active_inference_metrics_duckdb(
+            con,
+            "SELECT (i % 100)::DOUBLE / 100.0 AS match_probability FROM range(100000) AS t(i)",
+            [(0.8, 1.0, 0.00001), (0.2, 0.0, 0.00001)],
+            threshold_p=0.5,
+        )
         assert large_est["population_size"] == 100_000.0
         assert 0.0 <= large_est["f1"] <= 1.0
         assert math.isfinite(large_est["total_matches"])
@@ -178,7 +268,9 @@ def test_oasis_streaming_chunked_and_duckdb_parity() -> None:
     with pytest.raises(ValueError, match="non-positive"):
         estimate_active_inference_metrics_chunked([probs], [(0.5, 1.0, 0.0)])
     with pytest.raises(ValueError, match="threshold_p"):
-        compute_oasis_f1_propensities_duckdb(duckdb.connect(":memory:"), "SELECT 0.5 AS match_probability", threshold_p=-0.1)
+        compute_oasis_f1_propensities_duckdb(
+            duckdb.connect(":memory:"), "SELECT 0.5 AS match_probability", threshold_p=-0.1
+        )
 
 
 def test_dashboard_and_review_round_oasis_fields(tmp_path: Path) -> None:
@@ -186,12 +278,20 @@ def test_dashboard_and_review_round_oasis_fields(tmp_path: Path) -> None:
     with contextlib.closing(store.get_duckdb_cursor()) as con:
         con.execute("CREATE TABLE norm_people (unique_id VARCHAR, name VARCHAR)")
         con.executemany("INSERT INTO norm_people VALUES (?, ?)", [("1", "A"), ("2", "A"), ("3", "B"), ("4", "B")])
-        con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)")
-        con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?, ?)", [("1", "2", 5.0, 0.969), ("3", "4", -3.0, 0.111), ("1", "3", 0.5, 0.58)])
+        con.execute(
+            "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)"
+        )
+        con.executemany(
+            "INSERT INTO scored_pairs VALUES (?, ?, ?, ?)",
+            [("1", "2", 5.0, 0.969), ("3", "4", -3.0, 0.111), ("1", "3", 0.5, 0.58)],
+        )
         con.execute("CREATE TABLE review_pool AS SELECT * FROM scored_pairs")
 
         # Direct unit check of compute_oasis_holdout_metrics (with and without scored_src)
-        decided = [{"clerical_match_score": 1.0, "found_by_blocking_rules": True, "match_weight": 5.0, "band_id": 1}, {"clerical_match_score": 0.0, "found_by_blocking_rules": True, "match_weight": -3.0, "band_id": 0}]
+        decided = [
+            {"clerical_match_score": 1.0, "found_by_blocking_rules": True, "match_weight": 5.0, "band_id": 1},
+            {"clerical_match_score": 0.0, "found_by_blocking_rules": True, "match_weight": -3.0, "band_id": 0},
+        ]
         m_with_src = compute_oasis_holdout_metrics(con, decided, [10.0, 10.0], 0.0, scored_src='"scored_pairs"')
         assert m_with_src["oasis_population_size"] == 3.0
         assert 0.0 <= m_with_src["oasis_f1"] <= 1.0
@@ -200,11 +300,24 @@ def test_dashboard_and_review_round_oasis_fields(tmp_path: Path) -> None:
         assert compute_oasis_holdout_metrics(con, [], [], 0.0) == {}
 
     store.write_config(
-        {"link_mode": "dedupe", "sources": [{"name": "people", "raw_table": "norm_people", "norm_table": "norm_people", "unique_id_col": "unique_id"}], "blocking": [{"id": "b1", "rule_sql": "l.name = r.name", "enabled": True}]}
+        {
+            "link_mode": "dedupe",
+            "sources": [
+                {
+                    "name": "people",
+                    "raw_table": "norm_people",
+                    "norm_table": "norm_people",
+                    "unique_id_col": "unique_id",
+                }
+            ],
+            "blocking": [{"id": "b1", "rule_sql": "l.name = r.name", "enabled": True}],
+        }
     )
     now = datetime.now(UTC)
     with store.get_sqlite_session() as session:
-        session.add(ModelVersion(version="v1", kind="em", settings_json={}, threshold_weight=0.0, applied=True, created_at=now))
+        session.add(
+            ModelVersion(version="v1", kind="em", settings_json={}, threshold_weight=0.0, applied=True, created_at=now)
+        )
         session.add(LabelSet(id="ls_human", name="Active", kind="human", created_at=now))
         session.add(LabelSet(id="ls_ho", name="Holdout", kind="holdout", created_at=now))
         session.add(
@@ -214,14 +327,45 @@ def test_dashboard_and_review_round_oasis_fields(tmp_path: Path) -> None:
                 model_in_version="v1",
                 status="completed",
                 record_ids_json=["1:2", "3:4"],
-                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [1, 1, 1, 1], "pair_band": {"default:1:default:2": 3, "default:3:default:4": 1}},
+                metrics_delta_json={
+                    "kind": "holdout_4band",
+                    "cutpoints": [-4.0, 0.0, 4.0],
+                    "N_h": [1, 1, 1, 1],
+                    "pair_band": {"default:1:default:2": 3, "default:3:default:4": 1},
+                },
                 started_at=now,
                 finished_at=now,
             )
         )
         session.flush()
-        session.add(Label(label_set_id="ls_ho", round_id="rr_ho", uid_l="1", src_l="default", uid_r="2", src_r="default", clerical_match_score=1.0, reviewer="r", queue_source="holdout", created_at=now))
-        session.add(Label(label_set_id="ls_ho", round_id="rr_ho", uid_l="3", src_l="default", uid_r="4", src_r="default", clerical_match_score=0.0, reviewer="r", queue_source="holdout", created_at=now))
+        session.add(
+            Label(
+                label_set_id="ls_ho",
+                round_id="rr_ho",
+                uid_l="1",
+                src_l="default",
+                uid_r="2",
+                src_r="default",
+                clerical_match_score=1.0,
+                reviewer="r",
+                queue_source="holdout",
+                created_at=now,
+            )
+        )
+        session.add(
+            Label(
+                label_set_id="ls_ho",
+                round_id="rr_ho",
+                uid_l="3",
+                src_l="default",
+                uid_r="4",
+                src_r="default",
+                clerical_match_score=0.0,
+                reviewer="r",
+                queue_source="holdout",
+                created_at=now,
+            )
+        )
         session.commit()
 
     client = _build_client(store)
@@ -250,16 +394,35 @@ def test_metablocking_preview_fallback_cols_and_invalid_rule_400(tmp_path: Path)
     with contextlib.closing(store.get_duckdb_cursor()) as con:
         con.execute("CREATE TABLE norm_people (unique_id VARCHAR, surname VARCHAR)")
         con.executemany("INSERT INTO norm_people VALUES (?, ?)", [("1", "A"), ("2", "A"), ("3", "B")])
-    store.write_config({"link_mode": "dedupe", "sources": [{"name": "people", "raw_table": "norm_people", "norm_table": "norm_people", "unique_id_col": "unique_id"}], "blocking": []})
+    store.write_config(
+        {
+            "link_mode": "dedupe",
+            "sources": [
+                {
+                    "name": "people",
+                    "raw_table": "norm_people",
+                    "norm_table": "norm_people",
+                    "unique_id_col": "unique_id",
+                }
+            ],
+            "blocking": [],
+        }
+    )
     client = _build_client(store)
 
     # No rules and no explicit block_columns -> auto-picks non-internal columns
-    res = client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 20})
+    res = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 20},
+    )
     assert res.status_code == 200
     assert res.json()["kept_pairs"] == 1
 
     # Invalid SQL blocking rule returns 400
-    bad = client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True, "rules": [{"id": "bad", "rule_sql": "1 = 1", "enabled": True}]})
+    bad = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={"enabled": True, "rules": [{"id": "bad", "rule_sql": "1 = 1", "enabled": True}]},
+    )
     assert bad.status_code == 400
 
 
@@ -279,13 +442,25 @@ def test_oasis_weight_only_pool_and_non_holdout_kpis(tmp_path: Path) -> None:
     store.write_config(
         {
             "link_mode": "dedupe",
-            "sources": [{"name": "people", "raw_table": "norm_people", "norm_table": "norm_people", "unique_id_col": "unique_id"}],
-            "blocking": [{"id": "b1", "rule_sql": "l.name = r.name", "enabled": True}, {"id": "b_off", "rule_sql": "l.name = r.name", "enabled": False}],
+            "sources": [
+                {
+                    "name": "people",
+                    "raw_table": "norm_people",
+                    "norm_table": "norm_people",
+                    "unique_id_col": "unique_id",
+                }
+            ],
+            "blocking": [
+                {"id": "b1", "rule_sql": "l.name = r.name", "enabled": True},
+                {"id": "b_off", "rule_sql": "l.name = r.name", "enabled": False},
+            ],
         }
     )
     now = datetime.now(UTC)
     with store.get_sqlite_session() as session:
-        session.add(ModelVersion(version="v1", kind="em", settings_json={}, threshold_weight=0.0, applied=True, created_at=now))
+        session.add(
+            ModelVersion(version="v1", kind="em", settings_json={}, threshold_weight=0.0, applied=True, created_at=now)
+        )
         session.add(LabelSet(id="ls_h", name="Active", kind="human", created_at=now))
         session.commit()
 
@@ -307,7 +482,10 @@ def test_metablocking_preserves_substr_prefix_rules_and_ignores_disabled(tmp_pat
     with contextlib.closing(store.get_duckdb_cursor()) as con:
         con.execute("CREATE TABLE norm_addr (unique_id VARCHAR, postcode VARCHAR, city VARCHAR)")
         # Records 1 and 2 share 3-char postcode prefix 'SW1' but differ in full postcode ('SW1A' vs 'SW1B')
-        con.executemany("INSERT INTO norm_addr VALUES (?, ?, ?)", [("1", "SW1A", "M"), ("2", "SW1B", "M"), ("3", "EC1A", "M"), ("4", "EC2A", "M"), ("5", "W1A", "M")])
+        con.executemany(
+            "INSERT INTO norm_addr VALUES (?, ?, ?)",
+            [("1", "SW1A", "M"), ("2", "SW1B", "M"), ("3", "EC1A", "M"), ("4", "EC2A", "M"), ("5", "W1A", "M")],
+        )
         rules = [
             {"id": "r_prefix", "rule_sql": "substr(l.postcode, 1, 3) = substr(r.postcode, 1, 3)", "enabled": True},
             {"id": "r_city", "rule_sql": "l.city = r.city", "enabled": True},
@@ -319,19 +497,37 @@ def test_metablocking_preserves_substr_prefix_rules_and_ignores_disabled(tmp_pat
 
         bf = tmp_path / "blocked_substr.parquet"
         pq.write_table(pa.table({"unique_id_l": ["1", "3"], "unique_id_r": ["2", "4"]}), bf)
-        apply_metablocking_to_blocked_files(con, {"addr": "norm_addr"}, rules, [bf], uid_col="unique_id", link_type="dedupe_only", mode="arcs_rcnp", k=1, max_block_size=2)
+        apply_metablocking_to_blocked_files(
+            con,
+            {"addr": "norm_addr"},
+            rules,
+            [bf],
+            uid_col="unique_id",
+            link_type="dedupe_only",
+            mode="arcs_rcnp",
+            k=1,
+            max_block_size=2,
+        )
         kept = pq.read_table(bf).to_pylist()
         assert kept == [{"unique_id_l": "1", "unique_id_r": "2"}]
 
     store.write_config(
         {
             "link_mode": "dedupe",
-            "sources": [{"name": "addr", "raw_table": "norm_addr", "norm_table": "norm_addr", "unique_id_col": "unique_id"}],
-            "blocking": [{"id": "r_prefix", "rule_sql": "substr(l.postcode, 1, 3) = substr(r.postcode, 1, 3)", "enabled": True}, {"id": "r_city", "rule_sql": "l.city = r.city", "enabled": True}],
+            "sources": [
+                {"name": "addr", "raw_table": "norm_addr", "norm_table": "norm_addr", "unique_id_col": "unique_id"}
+            ],
+            "blocking": [
+                {"id": "r_prefix", "rule_sql": "substr(l.postcode, 1, 3) = substr(r.postcode, 1, 3)", "enabled": True},
+                {"id": "r_city", "rule_sql": "l.city = r.city", "enabled": True},
+            ],
         }
     )
     client = _build_client(store)
-    res = client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True, "method": "arcs_rcnp", "k": 1, "max_block_size": 2})
+    res = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={"enabled": True, "method": "arcs_rcnp", "k": 1, "max_block_size": 2},
+    )
     assert res.status_code == 200
     assert res.json()["kept_pairs"] == 1
     # Preview must not mutate SQLite BlockingCache (Should-Fix #5)
@@ -344,22 +540,50 @@ def test_metablocking_multisource_differing_schemas_and_existing_source_dataset(
     with contextlib.closing(store.get_duckdb_cursor()) as con:
         con.execute("CREATE TABLE norm_a (unique_id VARCHAR, surname VARCHAR, extra_a VARCHAR, source_dataset VARCHAR)")
         con.execute("CREATE TABLE norm_b (surname VARCHAR, unique_id VARCHAR, extra_b INT)")
-        con.executemany("INSERT INTO norm_a VALUES (?, ?, ?, ?)", [("a1", "Smith", "foo", "old_a"), ("a2", "Jones", "bar", "old_a")])
+        con.executemany(
+            "INSERT INTO norm_a VALUES (?, ?, ?, ?)", [("a1", "Smith", "foo", "old_a"), ("a2", "Jones", "bar", "old_a")]
+        )
         con.executemany("INSERT INTO norm_b VALUES (?, ?, ?)", [("Smith", "b1", 42), ("Brown", "b2", 99)])
         bf = tmp_path / "blocked_ms_diff.parquet"
-        pq.write_table(pa.table({"source_dataset_l": ["a", "a"], "unique_id_l": ["a1", "a2"], "source_dataset_r": ["b", "b"], "unique_id_r": ["b1", "b2"]}), bf)
-        apply_metablocking_to_blocked_files(con, {"a": "norm_a", "b": "norm_b"}, ["l.surname = r.surname"], [bf], uid_col="unique_id", link_type="link_only", mode="arcs_rcnp", k=5, max_block_size=20)
+        pq.write_table(
+            pa.table(
+                {
+                    "source_dataset_l": ["a", "a"],
+                    "unique_id_l": ["a1", "a2"],
+                    "source_dataset_r": ["b", "b"],
+                    "unique_id_r": ["b1", "b2"],
+                }
+            ),
+            bf,
+        )
+        apply_metablocking_to_blocked_files(
+            con,
+            {"a": "norm_a", "b": "norm_b"},
+            ["l.surname = r.surname"],
+            [bf],
+            uid_col="unique_id",
+            link_type="link_only",
+            mode="arcs_rcnp",
+            k=5,
+            max_block_size=20,
+        )
         assert pq.read_metadata(bf).num_rows == 1
 
     store.write_config(
         {
             "link_mode": "link_only",
-            "sources": [{"name": "a", "raw_table": "norm_a", "norm_table": "norm_a", "unique_id_col": "unique_id"}, {"name": "b", "raw_table": "norm_b", "norm_table": "norm_b", "unique_id_col": "unique_id"}],
+            "sources": [
+                {"name": "a", "raw_table": "norm_a", "norm_table": "norm_a", "unique_id_col": "unique_id"},
+                {"name": "b", "raw_table": "norm_b", "norm_table": "norm_b", "unique_id_col": "unique_id"},
+            ],
             "blocking": [{"id": "r1", "rule_sql": "l.surname = r.surname", "enabled": True}],
         }
     )
     client = _build_client(store)
-    res = client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 20})
+    res = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 20},
+    )
     assert res.status_code == 200
     assert res.json()["kept_pairs"] == 1
 
@@ -370,14 +594,27 @@ def test_metablocking_config_get_put_and_holdout_hash_alignment(tmp_path: Path) 
         con.execute("CREATE TABLE norm_people (unique_id VARCHAR, surname VARCHAR)")
         con.executemany("INSERT INTO norm_people VALUES (?, ?)", [("1", "Alpha"), ("2", "Alpha")])
     store.write_config(
-        {"link_mode": "dedupe", "sources": [{"name": "people", "raw_table": "norm_people", "norm_table": "norm_people", "unique_id_col": "unique_id"}], "blocking": [{"id": "r1", "rule_sql": "l.surname = r.surname", "enabled": True}]}
+        {
+            "link_mode": "dedupe",
+            "sources": [
+                {
+                    "name": "people",
+                    "raw_table": "norm_people",
+                    "norm_table": "norm_people",
+                    "unique_id_col": "unique_id",
+                }
+            ],
+            "blocking": [{"id": "r1", "rule_sql": "l.surname = r.surname", "enabled": True}],
+        }
     )
     client = _build_client(store)
     r_get0 = client.get("/api/v1/blocking/metablocking")
     assert r_get0.status_code == 200
     assert MetablockingConfig.model_validate(r_get0.json()).enabled is False
 
-    r_put = client.put("/api/v1/blocking/metablocking", json={"enabled": True, "method": "arcs_rcnp", "k": 7, "max_block_size": 150})
+    r_put = client.put(
+        "/api/v1/blocking/metablocking", json={"enabled": True, "method": "arcs_rcnp", "k": 7, "max_block_size": 150}
+    )
     assert r_put.status_code == 200
     assert r_put.json()["enabled"] is True
     assert r_put.json()["k"] == 7
@@ -389,14 +626,35 @@ def test_metablocking_config_get_put_and_holdout_hash_alignment(tmp_path: Path) 
 
     # Holdout discovery hash matches predict metablocking hash (Must-Fix #2)
     cfg = store.read_config()
-    mv = ModelVersion(version="v1", kind="em", settings_json={"link_type": "dedupe_only"}, threshold_weight=0.0, applied=True, created_at=datetime.now(UTC))
+    mv = ModelVersion(
+        version="v1",
+        kind="em",
+        settings_json={"link_type": "dedupe_only"},
+        threshold_weight=0.0,
+        applied=True,
+        created_at=datetime.now(UTC),
+    )
     with contextlib.closing(store.get_duckdb_cursor()) as con:
-        expected_hash = compute_blocking_hash(con, {"people": "norm_people"}, cfg["blocking"], link_type="dedupe_only", metablocking=cfg["metablocking"])
+        expected_hash = compute_blocking_hash(
+            con, {"people": "norm_people"}, cfg["blocking"], link_type="dedupe_only", metablocking=cfg["metablocking"]
+        )
         ho_hash, _, _ = discover_holdout_pair_files(con, store, mv, cfg)
         assert ho_hash == expected_hash
 
         # NaN match_weight must never map to probability 1.0 (Should-Fix #6)
-        nan_res = compute_oasis_holdout_metrics(con, [{"clerical_match_score": 0.0, "found_by_blocking_rules": True, "match_weight": float("nan"), "band_id": 0}], [10.0], 0.0)
+        nan_res = compute_oasis_holdout_metrics(
+            con,
+            [
+                {
+                    "clerical_match_score": 0.0,
+                    "found_by_blocking_rules": True,
+                    "match_weight": float("nan"),
+                    "band_id": 0,
+                }
+            ],
+            [10.0],
+            0.0,
+        )
         assert nan_res["oasis_tp"] == 0.0
         assert nan_res["oasis_fp"] == 0.0
 
@@ -405,19 +663,32 @@ def test_metablocking_filter_sql_uses_hash_join_no_blockwise_nl(tmp_path: Path) 
     bf_single = tmp_path / "blocked_single.parquet"
     pq.write_table(pa.table({"unique_id_l": ["1", "2"], "unique_id_r": ["2", "3"]}), bf_single)
     bf_multi = tmp_path / "blocked_multi.parquet"
-    pq.write_table(pa.table({"source_dataset_l": ["a"], "unique_id_l": ["1"], "source_dataset_r": ["b"], "unique_id_r": ["2"]}), bf_multi)
+    pq.write_table(
+        pa.table({"source_dataset_l": ["a"], "unique_id_l": ["1"], "source_dataset_r": ["b"], "unique_id_r": ["2"]}),
+        bf_multi,
+    )
 
     with contextlib.closing(duckdb.connect(":memory:")) as con:
         con.execute("CREATE TEMP TABLE mb_s (unique_id_l VARCHAR, unique_id_r VARCHAR)")
         con.execute("INSERT INTO mb_s VALUES ('1', '2')")
-        q_s = build_metablocking_filter_sql(bf_single, "mb_s", ["unique_id_l", "unique_id_r"], preferred_uid="unique_id", has_src=False)
+        q_s = build_metablocking_filter_sql(
+            bf_single, "mb_s", ["unique_id_l", "unique_id_r"], preferred_uid="unique_id", has_src=False
+        )
         plan_s = "\n".join(str(r[1]) for r in con.execute(f"EXPLAIN {q_s}").fetchall())
         assert "HASH_JOIN" in plan_s
         assert "BLOCKWISE_NL_JOIN" not in plan_s
 
-        con.execute("CREATE TEMP TABLE mb_m (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR)")
+        con.execute(
+            "CREATE TEMP TABLE mb_m (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR)"
+        )
         con.execute("INSERT INTO mb_m VALUES ('a', '1', 'b', '2')")
-        q_m = build_metablocking_filter_sql(bf_multi, "mb_m", ["source_dataset_l", "unique_id_l", "source_dataset_r", "unique_id_r"], preferred_uid="unique_id", has_src=True)
+        q_m = build_metablocking_filter_sql(
+            bf_multi,
+            "mb_m",
+            ["source_dataset_l", "unique_id_l", "source_dataset_r", "unique_id_r"],
+            preferred_uid="unique_id",
+            has_src=True,
+        )
         plan_m = "\n".join(str(r[1]) for r in con.execute(f"EXPLAIN {q_m}").fetchall())
         assert "HASH_JOIN" in plan_m
         assert "BLOCKWISE_NL_JOIN" not in plan_m
@@ -427,27 +698,60 @@ def test_metablocking_preserves_array_explode_partial_overlap_and_validates_boun
     store = ProjectStore.open_project(tmp_path / "mb_arr", project_name="MB Array")
     with contextlib.closing(store.get_duckdb_cursor()) as con:
         con.execute("CREATE TABLE norm_tags (unique_id VARCHAR, tags VARCHAR[])")
-        con.executemany("INSERT INTO norm_tags VALUES (?, ?)", [("1", ["a", "b"]), ("2", ["b", "c"]), ("3", ["x", "y"])])
-        rules = [{"id": "r_tags", "rule_sql": "len(array_intersect(l.tags, r.tags)) >= 1", "enabled": True, "arrays_to_explode": ["tags"]}]
+        con.executemany(
+            "INSERT INTO norm_tags VALUES (?, ?)", [("1", ["a", "b"]), ("2", ["b", "c"]), ("3", ["x", "y"])]
+        )
+        rules = [
+            {
+                "id": "r_tags",
+                "rule_sql": "len(array_intersect(l.tags, r.tags)) >= 1",
+                "enabled": True,
+                "arrays_to_explode": ["tags"],
+            }
+        ]
         bf = tmp_path / "blocked_tags.parquet"
         pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"]}), bf)
-        apply_metablocking_to_blocked_files(con, {"t": "norm_tags"}, rules, [bf], uid_col="unique_id", link_type="dedupe_only", mode="arcs_rcnp", k=1, max_block_size=10)
+        apply_metablocking_to_blocked_files(
+            con,
+            {"t": "norm_tags"},
+            rules,
+            [bf],
+            uid_col="unique_id",
+            link_type="dedupe_only",
+            mode="arcs_rcnp",
+            k=1,
+            max_block_size=10,
+        )
         assert pq.read_table(bf).to_pylist() == [{"unique_id_l": "1", "unique_id_r": "2"}]
 
     store.write_config(
         {
             "link_mode": "dedupe",
-            "sources": [{"name": "t", "raw_table": "norm_tags", "norm_table": "norm_tags", "unique_id_col": "unique_id"}],
-            "blocking": [{"id": "r_tags", "rule_sql": "len(array_intersect(l.tags, r.tags)) >= 1", "enabled": True, "arrays_to_explode": ["tags"]}],
+            "sources": [
+                {"name": "t", "raw_table": "norm_tags", "norm_table": "norm_tags", "unique_id_col": "unique_id"}
+            ],
+            "blocking": [
+                {
+                    "id": "r_tags",
+                    "rule_sql": "len(array_intersect(l.tags, r.tags)) >= 1",
+                    "enabled": True,
+                    "arrays_to_explode": ["tags"],
+                }
+            ],
         }
     )
     client = _build_client(store)
-    res_arr = client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True, "method": "arcs_rcnp", "k": 1, "max_block_size": 10})
+    res_arr = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={"enabled": True, "method": "arcs_rcnp", "k": 1, "max_block_size": 10},
+    )
     assert res_arr.status_code == 200
     assert res_arr.json()["kept_pairs"] == res_arr.json()["raw_pairs"] == 1
 
     # Explicit unknown block_columns rejected with 422 (Should-Fix #5)
-    res_bad = client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True, "block_columns": ["nonexistent_col"]})
+    res_bad = client.post(
+        "/api/v1/blocking/metablocking/preview", json={"enabled": True, "block_columns": ["nonexistent_col"]}
+    )
     assert res_bad.status_code == 422
 
     # MetablockingConfig upper bounds match MetablockingPreviewRequest (Should-Fix #7)
@@ -464,11 +768,19 @@ def test_f082_primary_unfloored_holdout_eval_preserves_oasis_population_size(tmp
 
     with ProjectStore.open_project(tmp_path / "f082_oasis", project_name="F082 OASIS") as store:
         con = store.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_people (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_people VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones'), (4, 'Jones')")
+        con.execute(
+            "CREATE TABLE norm_people (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_people VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones'), (4, 'Jones')"
+        )
         pop_rows = [(i, i + 1000, 0.85 if i % 2 == 0 else 0.15, 2.5 if i % 2 == 0 else -2.5) for i in range(1, 501)]
-        con.execute("CREATE TABLE scored_pairs (unique_id_l BIGINT, unique_id_r BIGINT, match_probability DOUBLE, match_weight DOUBLE)")
+        con.execute(
+            "CREATE TABLE scored_pairs (unique_id_l BIGINT, unique_id_r BIGINT, match_probability DOUBLE, match_weight DOUBLE)"
+        )
         con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?, ?)", pop_rows)
-        cfg = {"link_mode": "dedupe_only", "sources": [{"name": "people", "norm_table": "norm_people", "unique_id_col": "unique_id"}], "blocking": [{"id": "b1", "rule_sql": "l.surname = r.surname", "enabled": True}]}
+        cfg = {
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "people", "norm_table": "norm_people", "unique_id_col": "unique_id"}],
+            "blocking": [{"id": "b1", "rule_sql": "l.surname = r.surname", "enabled": True}],
+        }
         store.write_config(cfg)
         settings = {
             "link_type": "dedupe_only",
@@ -507,17 +819,27 @@ def test_f003_metablocking_preview_multisource_distinct_unique_id_cols(tmp_path:
     """Verify F-003: POST /blocking/metablocking/preview preserves secondary-source rows when unique_id_col names differ."""
     with ProjectStore.open_project(tmp_path / "f003_mb_uid", project_name="F003 MB UID") as store:
         with contextlib.closing(store.get_duckdb_cursor()) as con:
-            con.execute("CREATE TABLE norm_crm (id_a VARCHAR, surname VARCHAR); INSERT INTO norm_crm VALUES ('a1', 'Smith'), ('a2', 'Jones'), ('a3', 'Smith')")
-            con.execute("CREATE TABLE norm_erp (id_b VARCHAR, surname VARCHAR); INSERT INTO norm_erp VALUES ('b1', 'Smith'), ('b2', 'Jones')")
+            con.execute(
+                "CREATE TABLE norm_crm (id_a VARCHAR, surname VARCHAR); INSERT INTO norm_crm VALUES ('a1', 'Smith'), ('a2', 'Jones'), ('a3', 'Smith')"
+            )
+            con.execute(
+                "CREATE TABLE norm_erp (id_b VARCHAR, surname VARCHAR); INSERT INTO norm_erp VALUES ('b1', 'Smith'), ('b2', 'Jones')"
+            )
         store.write_config(
             {
                 "link_mode": "link_only",
-                "sources": [{"name": "crm", "raw_table": "norm_crm", "norm_table": "norm_crm", "unique_id_col": "id_a"}, {"name": "erp", "raw_table": "norm_erp", "norm_table": "norm_erp", "unique_id_col": "id_b"}],
+                "sources": [
+                    {"name": "crm", "raw_table": "norm_crm", "norm_table": "norm_crm", "unique_id_col": "id_a"},
+                    {"name": "erp", "raw_table": "norm_erp", "norm_table": "norm_erp", "unique_id_col": "id_b"},
+                ],
                 "blocking": [{"id": "b_sn", "rule_sql": "l.surname = r.surname", "enabled": True}],
             }
         )
         client = _build_client(store)
-        res = client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 100})
+        res = client.post(
+            "/api/v1/blocking/metablocking/preview",
+            json={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 100},
+        )
         assert res.status_code == 200
         body = res.json()
         assert body["raw_pairs"] == 3
@@ -533,7 +855,9 @@ def test_f116_f099_f078_multisource_join_key_metablocking_presym_and_no_select_s
     from fused_engine.splink_layer.predict import compute_blocked_pairs_for_chunk, create_splink_linker
 
     with contextlib.closing(duckdb.connect(":memory:")) as con:
-        con.execute("CREATE TABLE t_a AS SELECT 1 AS unique_id, 'Alice' AS surname UNION ALL SELECT 2, 'Alice' UNION ALL SELECT 3, 'Bob'")
+        con.execute(
+            "CREATE TABLE t_a AS SELECT 1 AS unique_id, 'Alice' AS surname UNION ALL SELECT 2, 'Alice' UNION ALL SELECT 3, 'Bob'"
+        )
         con.execute("CREATE TABLE t_b AS SELECT 10 AS unique_id, 'Alice' AS surname UNION ALL SELECT 20, 'Bob'")
         for lt, expected_min_rows in (("link_only", 2), ("link_and_dedupe", 3)):
             s = {
@@ -551,23 +875,42 @@ def test_f116_f099_f078_multisource_join_key_metablocking_presym_and_no_select_s
                     }
                 ],
             }
-            lnk = create_splink_linker(con, {"src_a": "t_a", "src_b": "t_b"}, s, temp_dir=tmp_path / f"tmp_{lt}", validate_settings=False)
+            lnk = create_splink_linker(
+                con, {"src_a": "t_a", "src_b": "t_b"}, s, temp_dir=tmp_path / f"tmp_{lt}", validate_settings=False
+            )
             bf1 = tmp_path / f"blocked_{lt}_1.parquet"
             bf2 = tmp_path / f"blocked_{lt}_2.parquet"
             compute_blocked_pairs_for_chunk(lnk, (1, 1), (1, 1), bf1)
             pq.write_table(pq.read_table(bf1), bf2)
             assert set(pq.read_schema(bf1).names) >= {"join_key_l", "join_key_r"}
             out_dir = tmp_path / f"out_{lt}"
-            pruned = apply_metablocking_to_blocked_files(con, {"src_a": "t_a", "src_b": "t_b"}, ["l.surname = r.surname"], [bf1, bf2], uid_col="unique_id", link_type=lt, mode="arcs_rcnp", k=5, max_block_size=100, output_dir=out_dir)
+            pruned = apply_metablocking_to_blocked_files(
+                con,
+                {"src_a": "t_a", "src_b": "t_b"},
+                ["l.surname = r.surname"],
+                [bf1, bf2],
+                uid_col="unique_id",
+                link_type=lt,
+                mode="arcs_rcnp",
+                k=5,
+                max_block_size=100,
+                output_dir=out_dir,
+            )
             assert len(pruned) == 2
             assert pq.read_metadata(pruned[0]).num_rows >= expected_min_rows
             assert pq.read_metadata(pruned[1]).num_rows == pq.read_metadata(pruned[0]).num_rows
 
         # F-078 + F-099: explicit projection (no exp.Star) and symmetrized=True omits WITH/UNION CTE
         bf_jk = tmp_path / "blocked_link_only_1.parquet"
-        for cols, has_src in ((["unique_id_l", "unique_id_r"], False), (["source_dataset_l", "unique_id_l", "source_dataset_r", "unique_id_r"], True), (["match_key", "join_key_l", "join_key_r"], True)):
+        for cols, has_src in (
+            (["unique_id_l", "unique_id_r"], False),
+            (["source_dataset_l", "unique_id_l", "source_dataset_r", "unique_id_r"], True),
+            (["match_key", "join_key_l", "join_key_r"], True),
+        ):
             for sym in (False, True):
-                q = build_metablocking_filter_sql(bf_jk, "mb_tbl", cols, preferred_uid="unique_id", has_src=has_src, symmetrized=sym)
+                q = build_metablocking_filter_sql(
+                    bf_jk, "mb_tbl", cols, preferred_uid="unique_id", has_src=has_src, symmetrized=sym
+                )
                 parsed = sqlglot.parse_one(q, read="duckdb")
                 assert list(parsed.find_all(exp.Star)) == []
                 assert ("UNION" in q) is (not sym)

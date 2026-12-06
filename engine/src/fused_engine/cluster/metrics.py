@@ -16,7 +16,10 @@ import pyarrow as pa
 
 from fused_engine import sqlutil as su
 from fused_engine.splink_layer import cluster as sc
-from fused_engine.splink_layer.training import compute_splink_pairwise_truth_space, extract_truth_space_metrics_at_threshold
+from fused_engine.splink_layer.training import (
+    compute_splink_pairwise_truth_space,
+    extract_truth_space_metrics_at_threshold,
+)
 
 from .correlation import _MAX_KTRUSS_EDGES, _MAX_KTRUSS_NODES, compute_cluster_topology_diagnostics
 from .incremental import _configured_source_canon_map, _qualify_uid_sql, _strip_src_pfx
@@ -28,7 +31,22 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 TRUTH_PAIR_CAP, HAIRBALL_NODE_LIMIT, HAIRBALL_EDGE_LIMIT = 50_000_000, 500, 5000
-PLACEHOLDER_TRUTH_VALUES: tuple[str, ...] = ("", "null", "none", "unknown", "na", "n/a", "nan", "-", "--", "-1", "999999", "999999999", "missing", "unassigned")
+PLACEHOLDER_TRUTH_VALUES: tuple[str, ...] = (
+    "",
+    "null",
+    "none",
+    "unknown",
+    "na",
+    "n/a",
+    "nan",
+    "-",
+    "--",
+    "-1",
+    "999999",
+    "999999999",
+    "missing",
+    "unassigned",
+)
 
 
 @dataclass
@@ -59,7 +77,9 @@ def _is_explicit_single_dedupe(cfg: Mapping[str, Any] | None) -> bool:
     return link_mode in ("dedupe", "dedupe_only") and len(sources) == 1
 
 
-def _strip_pfx_uid_sql(col_expr: str, source_canon_map: Mapping[str, str] | None = None, *, lower_pfx: bool = False) -> str:
+def _strip_pfx_uid_sql(
+    col_expr: str, source_canon_map: Mapping[str, str] | None = None, *, lower_pfx: bool = False
+) -> str:
     u_str = f"CAST({col_expr} AS VARCHAR)"
     pfx, rest = f"split_part({u_str}, ':', 1)", f"substr({u_str}, strpos({u_str}, ':') + 1)"
     c_pfx = su.canon_src_sql(pfx, source_canon_map, lower=lower_pfx, default_empty=None)
@@ -68,7 +88,9 @@ def _strip_pfx_uid_sql(col_expr: str, source_canon_map: Mapping[str, str] | None
 
 def _extra_known_sources(con: duckdb.DuckDBPyConnection, cfg: Mapping[str, Any] | None) -> tuple[list[str], bool]:
     srcs_cfg = [s for s in ((cfg or {}).get("sources") or ()) if isinstance(s, Mapping)]
-    explicit_dedupe = bool(cfg and su.normalize_link_mode(cfg.get("link_mode"), default="") in ("dedupe", "dedupe_only"))
+    explicit_dedupe = bool(
+        cfg and su.normalize_link_mode(cfg.get("link_mode"), default="") in ("dedupe", "dedupe_only")
+    )
     active_srcs = srcs_cfg[:1] if explicit_dedupe else srcs_cfg
     out: list[str] = []
     for s in active_srcs:
@@ -78,7 +100,9 @@ def _extra_known_sources(con: duckdb.DuckDBPyConnection, cfg: Mapping[str, Any] 
     tbl_srcs: set[str] = set()
     if not active_srcs:
         with contextlib.suppress(Exception):
-            rows = con.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND (STARTS_WITH(LOWER(table_name), 'norm_') OR STARTS_WITH(LOWER(table_name), 'src_'))").fetchall()
+            rows = con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND (STARTS_WITH(LOWER(table_name), 'norm_') OR STARTS_WITH(LOWER(table_name), 'src_'))"
+            ).fetchall()
             tbl_srcs = {_strip_src_pfx(str(t)) for (t,) in rows if t}
             out.extend(sorted(tbl_srcs))
     deduped = list(dict.fromkeys(x for x in out if x))
@@ -88,8 +112,13 @@ def _extra_known_sources(con: duckdb.DuckDBPyConnection, cfg: Mapping[str, Any] 
     return deduped, is_ms
 
 
-def _clusters_fully_source_prefixed(con: duckdb.DuckDBPyConnection, c_ident: str, q_uid: str, srcs_cte_sql: str, cfg: Mapping[str, Any] | None = None) -> bool:
-    if con.execute(f"SELECT 1 FROM {c_ident} WHERE strpos(CAST({q_uid} AS VARCHAR), ':') > 0 LIMIT 1").fetchone() is None:  # noqa: S608
+def _clusters_fully_source_prefixed(
+    con: duckdb.DuckDBPyConnection, c_ident: str, q_uid: str, srcs_cte_sql: str, cfg: Mapping[str, Any] | None = None
+) -> bool:
+    if (
+        con.execute(f"SELECT 1 FROM {c_ident} WHERE strpos(CAST({q_uid} AS VARCHAR), ':') > 0 LIMIT 1").fetchone()  # noqa: S608
+        is None
+    ):
         return False
     src_canon_map = _configured_source_canon_map(cfg)
     u_expr = f"CAST(c.{q_uid} AS VARCHAR)"
@@ -112,7 +141,9 @@ def _clusters_fully_source_prefixed(con: duckdb.DuckDBPyConnection, c_ident: str
 
 
 def summarize_cluster_sizes(con: Any, tbl_name: str = "clusters") -> dict[str, Any]:
-    h_rows = con.execute(f"WITH sizes AS (SELECT cluster_id, COUNT(DISTINCT unique_id) AS sz FROM {su.escape_identifier(tbl_name)} GROUP BY cluster_id) SELECT sz, COUNT(*)::INT FROM sizes GROUP BY sz ORDER BY sz").fetchall()  # noqa: S608
+    h_rows = con.execute(
+        f"WITH sizes AS (SELECT cluster_id, COUNT(DISTINCT unique_id) AS sz FROM {su.escape_identifier(tbl_name)} GROUP BY cluster_id) SELECT sz, COUNT(*)::INT FROM sizes GROUP BY sz ORDER BY sz"  # noqa: S608
+    ).fetchall()
     tot = sum(int(c) for _, c in h_rows)
     sng = sum(int(c) for s, c in h_rows if int(s) == 1)
     return {
@@ -130,12 +161,12 @@ def clean_truth_expr(col_ident: str) -> str:
     return f"CASE WHEN {col_ident} IS NULL OR LOWER(TRIM(CAST({col_ident} AS VARCHAR))) IN ({ph}) THEN NULL ELSE TRIM(CAST({col_ident} AS VARCHAR)) END"
 
 
-def _truth_cardinality_query_sql(t_ident: str, resolved: str, cols: Mapping[str, str], *, is_link_only: bool) -> str | None:
+def _truth_cardinality_query_sql(
+    t_ident: str, resolved: str, cols: Mapping[str, str], *, is_link_only: bool
+) -> str | None:
     clean_cid = clean_truth_expr(su.escape_identifier(resolved))
     if not is_link_only:
-        return (
-            f"WITH cc AS (SELECT {clean_cid} AS cid, COUNT(*)::HUGEINT AS n_c FROM {t_ident} GROUP BY cid) SELECT COALESCE(SUM((n_c * (n_c - 1)) // 2), 0)::HUGEINT, COALESCE(MAX(n_c), 0)::HUGEINT FROM cc WHERE cid IS NOT NULL AND n_c >= 2"  # noqa: S608
-        )
+        return f"WITH cc AS (SELECT {clean_cid} AS cid, COUNT(*)::HUGEINT AS n_c FROM {t_ident} GROUP BY cid) SELECT COALESCE(SUM((n_c * (n_c - 1)) // 2), 0)::HUGEINT, COALESCE(MAX(n_c), 0)::HUGEINT FROM cc WHERE cid IS NOT NULL AND n_c >= 2"  # noqa: S608
     if "source_dataset" not in cols:
         return None
     q_src = su.escape_identifier(cols["source_dataset"])
@@ -147,10 +178,21 @@ def _truth_cardinality_query_sql(t_ident: str, resolved: str, cols: Mapping[str,
     )
 
 
-def verify_truth_cluster_cardinality(con: duckdb.DuckDBPyConnection, table_name: str, truth_col: str = "__fuse_truth_cluster", max_pairs: int = TRUTH_PAIR_CAP, *, link_type: str | None = None) -> int:
+def verify_truth_cluster_cardinality(
+    con: duckdb.DuckDBPyConnection,
+    table_name: str,
+    truth_col: str = "__fuse_truth_cluster",
+    max_pairs: int = TRUTH_PAIR_CAP,
+    *,
+    link_type: str | None = None,
+) -> int:
     t_ident = su.escape_identifier(table_name.strip('"'))
     cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {t_ident}").fetchall()}
-    resolved = cols.get("__fuse_truth_cluster", cols.get("cluster", truth_col)) if truth_col == "__fuse_truth_cluster" else cols.get(truth_col.lower(), truth_col)
+    resolved = (
+        cols.get("__fuse_truth_cluster", cols.get("cluster", truth_col))
+        if truth_col == "__fuse_truth_cluster"
+        else cols.get(truth_col.lower(), truth_col)
+    )
     if resolved not in cols.values():
         raise ValueError(f"Truth column '{truth_col}' not found in table '{table_name}'")
     is_lo = su.normalize_link_mode(link_type, default="") in ("link", "link_only")
@@ -167,7 +209,16 @@ def verify_truth_cluster_cardinality(con: duckdb.DuckDBPyConnection, table_name:
     return total_pairs
 
 
-def _has_native_src_colon_pks(con: duckdb.DuckDBPyConnection, tbl_ident: str, q_uid: str, q_src: str, src_canon_map: Mapping[str, str] | None = None, *, peer_ident: str | None = None, q_peer_uid: str | None = None) -> bool:
+def _has_native_src_colon_pks(
+    con: duckdb.DuckDBPyConnection,
+    tbl_ident: str,
+    q_uid: str,
+    q_src: str,
+    src_canon_map: Mapping[str, str] | None = None,
+    *,
+    peer_ident: str | None = None,
+    q_peer_uid: str | None = None,
+) -> bool:
     u_str = f"CAST({q_uid} AS VARCHAR)"
     c_src = su.canon_src_sql(q_src, src_canon_map, default_empty=None)
     pfx_sql = f"split_part({u_str}, ':', 1)"
@@ -195,14 +246,29 @@ def _has_native_src_colon_pks(con: duckdb.DuckDBPyConnection, tbl_ident: str, q_
 def _preferred_pair_uid(cfg: Mapping[str, Any] | None) -> str | None:
     if not isinstance(cfg, Mapping):
         return None
-    uids = {u.strip() for s in (cfg.get("sources") or ()) if isinstance(s, Mapping) and isinstance(u := s.get("unique_id_col"), str) and u.strip()}
+    uids = {
+        u.strip()
+        for s in (cfg.get("sources") or ())
+        if isinstance(s, Mapping) and isinstance(u := s.get("unique_id_col"), str) and u.strip()
+    }
     if len(uids) == 1:
         return next(iter(uids))
     top = cfg.get("unique_id_column_name")
     return top.strip() if isinstance(top, str) and top.strip() else None
 
 
-def _pairwise_norm_scored_sql(scored_table: str, s_cols: Sequence[str], sl: str, sr: str, src_l: str, src_r: str, t_srcs_sql: str, src_canon_map: Mapping[str, str] | None, *, strip_same_src_pfx: bool = True) -> str:
+def _pairwise_norm_scored_sql(
+    scored_table: str,
+    s_cols: Sequence[str],
+    sl: str,
+    sr: str,
+    src_l: str,
+    src_r: str,
+    t_srcs_sql: str,
+    src_canon_map: Mapping[str, str] | None,
+    *,
+    strip_same_src_pfx: bool = True,
+) -> str:
     q_sl, q_sr = su.escape_identifier(src_l), su.escape_identifier(src_r)
     q_ul, q_ur = su.escape_identifier(sl), su.escape_identifier(sr)
     c_sl = su.canon_src_sql(q_sl, src_canon_map, default_empty=None)
@@ -217,26 +283,65 @@ def _pairwise_norm_scored_sql(scored_table: str, s_cols: Sequence[str], sl: str,
     return f"SELECT {cols_sql} FROM {su.escape_identifier(scored_table)} WHERE {c_sl} IN ({t_srcs_sql}) AND {c_sr} IN ({t_srcs_sql})"  # noqa: S608
 
 
-def _call_splink_pairwise_truth_space(con: duckdb.DuckDBPyConnection, scored_table: str, truth_table: str, uid_col: str, clean_truth_sql: str, link_type: str | None, single_dedupe: bool) -> list[dict[str, Any]]:
+def _call_splink_pairwise_truth_space(
+    con: duckdb.DuckDBPyConnection,
+    scored_table: str,
+    truth_table: str,
+    uid_col: str,
+    clean_truth_sql: str,
+    link_type: str | None,
+    single_dedupe: bool,
+) -> list[dict[str, Any]]:
     runner_mod = sys.modules.get("fused_engine.cluster.runner")
     override = getattr(runner_mod, "compute_splink_pairwise_truth_space", None) if runner_mod is not None else None
     if override is not None and override is not compute_splink_pairwise_truth_space:
-        res: list[dict[str, Any]] = override(con=con, scored_table=scored_table, truth_table=truth_table, uid_col=uid_col, clean_truth_sql=clean_truth_sql, link_type=link_type, single_dedupe=single_dedupe)
+        res: list[dict[str, Any]] = override(
+            con=con,
+            scored_table=scored_table,
+            truth_table=truth_table,
+            uid_col=uid_col,
+            clean_truth_sql=clean_truth_sql,
+            link_type=link_type,
+            single_dedupe=single_dedupe,
+        )
         return res
-    return compute_splink_pairwise_truth_space(con=con, scored_table=scored_table, truth_table=truth_table, uid_col=uid_col, clean_truth_sql=clean_truth_sql, link_type=link_type, single_dedupe=single_dedupe)
+    return compute_splink_pairwise_truth_space(
+        con=con,
+        scored_table=scored_table,
+        truth_table=truth_table,
+        uid_col=uid_col,
+        clean_truth_sql=clean_truth_sql,
+        link_type=link_type,
+        single_dedupe=single_dedupe,
+    )
 
 
-def compute_pairwise_truth_space(con: duckdb.DuckDBPyConnection, scored_table: str, truth_table: str, truth_col: str = "cluster", link_type: str | None = None, cfg: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+def compute_pairwise_truth_space(
+    con: duckdb.DuckDBPyConnection,
+    scored_table: str,
+    truth_table: str,
+    truth_col: str = "cluster",
+    link_type: str | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     eff_lt = link_type
     if eff_lt is None and isinstance(cfg, Mapping) and cfg.get("link_mode"):
-        eff_lt = su.resolve_link_type(dict(cfg), max(1, len(su.resolve_input_tables(con, cfg)) or len(cfg.get("sources") or ()) or 2))
+        eff_lt = su.resolve_link_type(
+            dict(cfg), max(1, len(su.resolve_input_tables(con, cfg)) or len(cfg.get("sources") or ()) or 2)
+        )
     verify_truth_cluster_cardinality(con, truth_table, truth_col, link_type=eff_lt)
-    t_cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {su.escape_identifier(truth_table)}").fetchall()}
+    t_cols = {
+        str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {su.escape_identifier(truth_table)}").fetchall()
+    }
     s_cols = [str(r[0]) for r in con.execute(f"DESCRIBE {su.escape_identifier(scored_table)}").fetchall()]
     pref_uid = _preferred_pair_uid(cfg)
     sl = su.resolve_pair_id_col(s_cols, "l", preferred_uid=pref_uid, default="unique_id_l") or "unique_id_l"
     sr = su.resolve_pair_id_col(s_cols, "r", preferred_uid=pref_uid, default="unique_id_r") or "unique_id_r"
-    s_base = sl[:-2] if sl.lower().endswith("_l") and sr.lower().endswith("_r") and sl[:-2].lower() == sr[:-2].lower() else None
+    s_base = (
+        sl[:-2]
+        if sl.lower().endswith("_l") and sr.lower().endswith("_r") and sl[:-2].lower() == sr[:-2].lower()
+        else None
+    )
     t_uid: str = (t_cols.get(s_base.lower()) if s_base else None) or su.resolve_unique_id_col(con, truth_table, cfg=cfg)
     r_col = t_cols.get(truth_col.lower(), t_cols.get("cluster", truth_col))
     clean_sql, s_lmap = clean_truth_expr(su.escape_identifier(r_col)), {c.lower(): c for c in s_cols}
@@ -245,17 +350,40 @@ def compute_pairwise_truth_space(con: duckdb.DuckDBPyConnection, scored_table: s
     target_scored, target_truth, target_uid = scored_table, truth_table, t_uid
     src_canon_map = _configured_source_canon_map(cfg)
     single_dedupe = _is_explicit_single_dedupe(cfg)
-    use_src_norm = "source_dataset" in t_cols and {"source_dataset_l", "source_dataset_r"} <= set(s_lmap) and not single_dedupe
-    need_remap = bool(s_base and s_base.lower() not in t_cols and f"{t_uid.lower()}_l" not in s_lmap and s_base.lower() != r_col.lower())
+    use_src_norm = (
+        "source_dataset" in t_cols and {"source_dataset_l", "source_dataset_r"} <= set(s_lmap) and not single_dedupe
+    )
+    need_remap = bool(
+        s_base
+        and s_base.lower() not in t_cols
+        and f"{t_uid.lower()}_l" not in s_lmap
+        and s_base.lower() != r_col.lower()
+    )
     strip_pfx = True
     if use_src_norm:
-        strip_pfx = not _has_native_src_colon_pks(con, su.escape_identifier(truth_table), su.escape_identifier(t_uid), su.escape_identifier(t_cols["source_dataset"]), src_canon_map)
+        strip_pfx = not _has_native_src_colon_pks(
+            con,
+            su.escape_identifier(truth_table),
+            su.escape_identifier(t_uid),
+            su.escape_identifier(t_cols["source_dataset"]),
+            src_canon_map,
+        )
     try:
         if use_src_norm:
             tmp_sv = f"_fused_truth_sc_{uuid.uuid4().hex[:8]}"
             q_tsrc = su.escape_identifier(t_cols["source_dataset"])
             t_srcs_sql = f"SELECT DISTINCT {su.canon_src_sql(q_tsrc, src_canon_map, default_empty=None)} FROM {su.escape_identifier(truth_table)} WHERE {q_tsrc} IS NOT NULL"  # noqa: S608
-            sc_sql = _pairwise_norm_scored_sql(scored_table, s_cols, sl, sr, s_lmap["source_dataset_l"], s_lmap["source_dataset_r"], t_srcs_sql, src_canon_map, strip_same_src_pfx=strip_pfx)
+            sc_sql = _pairwise_norm_scored_sql(
+                scored_table,
+                s_cols,
+                sl,
+                sr,
+                s_lmap["source_dataset_l"],
+                s_lmap["source_dataset_r"],
+                t_srcs_sql,
+                src_canon_map,
+                strip_same_src_pfx=strip_pfx,
+            )
             con.execute(f"CREATE OR REPLACE TEMP VIEW {su.escape_identifier(tmp_sv)} AS {sc_sql}")
             target_scored = tmp_sv
         if need_remap or use_src_norm:
@@ -270,30 +398,63 @@ def compute_pairwise_truth_space(con: duckdb.DuckDBPyConnection, scored_table: s
                 src_sel = f"{su.escape_identifier(t_cols['source_dataset'])}, " if "source_dataset" in t_cols else ""
                 u_sel = f"{q_tu} AS {su.escape_identifier(target_uid)}"
             r_sel = f", {su.escape_identifier(r_col)}" if r_col.lower() != target_uid.lower() else ""
-            con.execute(f"CREATE OR REPLACE TEMP VIEW {su.escape_identifier(tmp_tv)} AS SELECT {src_sel}{u_sel}{r_sel} FROM {su.escape_identifier(truth_table)}")  # noqa: S608
+            con.execute(
+                f"CREATE OR REPLACE TEMP VIEW {su.escape_identifier(tmp_tv)} AS SELECT {src_sel}{u_sel}{r_sel} FROM {su.escape_identifier(truth_table)}"  # noqa: S608
+            )
             target_truth = tmp_tv
-        return _call_splink_pairwise_truth_space(con=con, scored_table=target_scored, truth_table=target_truth, uid_col=target_uid, clean_truth_sql=clean_sql, link_type=eff_lt, single_dedupe=single_dedupe)
+        return _call_splink_pairwise_truth_space(
+            con=con,
+            scored_table=target_scored,
+            truth_table=target_truth,
+            uid_col=target_uid,
+            clean_truth_sql=clean_sql,
+            link_type=eff_lt,
+            single_dedupe=single_dedupe,
+        )
     finally:
         su.drop_rel(con, tmp_sv)
         su.drop_rel(con, tmp_tv)
 
 
 def compute_pairwise_truth_metrics(
-    con: duckdb.DuckDBPyConnection, scored_table: str, truth_table: str, truth_col: str = "cluster", threshold_weight: float | None = 0.0, link_type: str | None = None, cfg: Mapping[str, Any] | None = None
+    con: duckdb.DuckDBPyConnection,
+    scored_table: str,
+    truth_table: str,
+    truth_col: str = "cluster",
+    threshold_weight: float | None = 0.0,
+    link_type: str | None = None,
+    cfg: Mapping[str, Any] | None = None,
 ) -> dict[str, float]:
-    recs = compute_pairwise_truth_space(con=con, scored_table=scored_table, truth_table=truth_table, truth_col=truth_col, link_type=link_type, cfg=cfg)
+    recs = compute_pairwise_truth_space(
+        con=con, scored_table=scored_table, truth_table=truth_table, truth_col=truth_col, link_type=link_type, cfg=cfg
+    )
     return extract_truth_space_metrics_at_threshold(recs, threshold_weight=threshold_weight)
 
 
 def _bcubed_join_and_uid_sql(
-    con: duckdb.DuckDBPyConnection, c_id: str, t_id: str, c_cols: Mapping[str, str], t_cols: Mapping[str, str], q_cu: str, q_tu: str, src_canon_map: Mapping[str, str], cfg: Mapping[str, Any] | None
+    con: duckdb.DuckDBPyConnection,
+    c_id: str,
+    t_id: str,
+    c_cols: Mapping[str, str],
+    t_cols: Mapping[str, str],
+    q_cu: str,
+    q_tu: str,
+    src_canon_map: Mapping[str, str],
+    cfg: Mapping[str, Any] | None,
 ) -> tuple[str, str, str]:
     if "source_dataset" in c_cols and "source_dataset" in t_cols:
         q_cs = su.escape_identifier(c_cols["source_dataset"])
         q_ts = su.escape_identifier(t_cols["source_dataset"])
-        strip_both = not (_has_native_src_colon_pks(con, t_id, q_tu, q_ts, src_canon_map) or _has_native_src_colon_pks(con, c_id, q_cu, q_cs, src_canon_map))
-        c_qual = _qualify_uid_sql(f"c.{q_cu}", f"c.{q_cs}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_both)
-        t_qual = _qualify_uid_sql(f"t.{q_tu}", f"t.{q_ts}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_both)
+        strip_both = not (
+            _has_native_src_colon_pks(con, t_id, q_tu, q_ts, src_canon_map)
+            or _has_native_src_colon_pks(con, c_id, q_cu, q_cs, src_canon_map)
+        )
+        c_qual = _qualify_uid_sql(
+            f"c.{q_cu}", f"c.{q_cs}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_both
+        )
+        t_qual = _qualify_uid_sql(
+            f"t.{q_tu}", f"t.{q_ts}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_both
+        )
         join_cond = f"{c_qual} = {t_qual} AND {su.canon_src_sql(f'c.{q_cs}', src_canon_map, default_empty=None)} = {su.canon_src_sql(f't.{q_ts}', src_canon_map, default_empty=None)}"
         return join_cond, t_qual, c_qual
     if "source_dataset" in t_cols:
@@ -302,28 +463,56 @@ def _bcubed_join_and_uid_sql(
         if not _is_explicit_single_dedupe(cfg):
             t_srcs = f"SELECT DISTINCT {su.canon_src_sql(q_ts, src_canon_map, default_empty=None)} AS s FROM {t_id} WHERE {q_ts} IS NOT NULL"  # noqa: S608
             if _clusters_fully_source_prefixed(con, c_id, q_cu, t_srcs, cfg=cfg):
-                strip_t = not _has_native_src_colon_pks(con, t_id, q_tu, q_ts, src_canon_map, peer_ident=c_id, q_peer_uid=q_cu)
+                strip_t = not _has_native_src_colon_pks(
+                    con, t_id, q_tu, q_ts, src_canon_map, peer_ident=c_id, q_peer_uid=q_cu
+                )
                 ncu = _strip_pfx_uid_sql(f"c.{q_cu}", src_canon_map, lower_pfx=True)
-                ntu = _qualify_uid_sql(f"t.{q_tu}", t_src_ref, src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_t)
+                ntu = _qualify_uid_sql(
+                    f"t.{q_tu}", t_src_ref, src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_t
+                )
                 return f"{ncu} = {ntu}", ntu, ncu
         uid_expr = f"CASE WHEN {t_src_ref} IS NULL OR TRIM(CAST({t_src_ref} AS VARCHAR)) = '' THEN CAST(t.{q_tu} AS VARCHAR) ELSE ({su.canon_src_sql(t_src_ref, src_canon_map, default_empty=None)} || ':' || CAST(t.{q_tu} AS VARCHAR)) END"
         return f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)", uid_expr, f"CAST(c.{q_cu} AS VARCHAR)"
-    return f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)", f"CAST(t.{q_tu} AS VARCHAR)", f"CAST(c.{q_cu} AS VARCHAR)"
+    return (
+        f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)",
+        f"CAST(t.{q_tu} AS VARCHAR)",
+        f"CAST(c.{q_cu} AS VARCHAR)",
+    )
 
 
-def compute_bcubed_metrics(con: duckdb.DuckDBPyConnection, clustered_table: str, truth_table: str, truth_col: str = "cluster", cfg: Mapping[str, Any] | None = None, *, link_type: str | None = None) -> dict[str, float]:
+def compute_bcubed_metrics(
+    con: duckdb.DuckDBPyConnection,
+    clustered_table: str,
+    truth_table: str,
+    truth_col: str = "cluster",
+    cfg: Mapping[str, Any] | None = None,
+    *,
+    link_type: str | None = None,
+) -> dict[str, float]:
     c_id = su.escape_identifier(clustered_table)
     t_id = su.escape_identifier(truth_table)
     c_cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {c_id}").fetchall()}
     t_cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE {t_id}").fetchall()}
     q_cu = su.escape_identifier(c_cols.get("unique_id", c_cols.get("id", "unique_id")))
     q_tu = su.escape_identifier(su.resolve_unique_id_col(con, truth_table, cfg=cfg))
-    clean_sql = clean_truth_expr(f"t.{su.escape_identifier(t_cols.get(truth_col.lower(), t_cols.get('cluster', truth_col)))}")
+    clean_sql = clean_truth_expr(
+        f"t.{su.escape_identifier(t_cols.get(truth_col.lower(), t_cols.get('cluster', truth_col)))}"
+    )
     src_canon_map = _configured_source_canon_map(cfg)
-    join_cond, uid_expr, c_uid_expr = _bcubed_join_and_uid_sql(con, c_id, t_id, c_cols, t_cols, q_cu, q_tu, src_canon_map, cfg)
-    eff_lt = su.normalize_link_mode(link_type or (cfg.get("link_mode") if isinstance(cfg, Mapping) else None), default="")
-    scope_dedupe = "source_dataset" in t_cols and not _is_explicit_single_dedupe(cfg) and eff_lt in ("dedupe", "dedupe_only")
-    src_scope_expr = f"COALESCE({su.canon_src_sql(f't.{su.escape_identifier(t_cols["source_dataset"])}', src_canon_map, default_empty=None)}, '')" if scope_dedupe else "''"
+    join_cond, uid_expr, c_uid_expr = _bcubed_join_and_uid_sql(
+        con, c_id, t_id, c_cols, t_cols, q_cu, q_tu, src_canon_map, cfg
+    )
+    eff_lt = su.normalize_link_mode(
+        link_type or (cfg.get("link_mode") if isinstance(cfg, Mapping) else None), default=""
+    )
+    scope_dedupe = (
+        "source_dataset" in t_cols and not _is_explicit_single_dedupe(cfg) and eff_lt in ("dedupe", "dedupe_only")
+    )
+    src_scope_expr = (
+        f"COALESCE({su.canon_src_sql(f't.{su.escape_identifier(t_cols["source_dataset"])}', src_canon_map, default_empty=None)}, '')"
+        if scope_dedupe
+        else "''"
+    )
     pred_is_sing = f"(c.{q_cu} IS NULL OR c.cluster_id IS NULL)"
     pred_cid_sql = f"struct_pack(is_singleton := {pred_is_sing}, cluster_id := COALESCE(CAST(c.cluster_id AS VARCHAR), ''), uid := CASE WHEN {pred_is_sing} THEN COALESCE({uid_expr}, '') ELSE '' END)"
     truth_cid_sql = (
@@ -345,9 +534,15 @@ def compute_bcubed_metrics(con: duckdb.DuckDBPyConnection, clustered_table: str,
     )
     row = con.execute(q).fetchone()
     if row and int(row[2] or 0) > 0:
-        raise ValueError(f"BCUBED_INVALID_UIDS: B-Cubed metrics require non-null, unique effective UIDs; found {int(row[2])} invalid UID group(s) across clustered and truth tables.")
+        raise ValueError(
+            f"BCUBED_INVALID_UIDS: B-Cubed metrics require non-null, unique effective UIDs; found {int(row[2])} invalid UID group(s) across clustered and truth tables."
+        )
     b3_p, b3_r = (float(row[0] or 0.0), float(row[1] or 0.0)) if row else (0.0, 0.0)
-    return {"b3_precision": round(b3_p, 6), "b3_recall": round(b3_r, 6), "b3_f1": round((2.0 * b3_p * b3_r / (b3_p + b3_r)) if (b3_p + b3_r) > 0.0 else 0.0, 6)}
+    return {
+        "b3_precision": round(b3_p, 6),
+        "b3_recall": round(b3_r, 6),
+        "b3_f1": round((2.0 * b3_p * b3_r / (b3_p + b3_r)) if (b3_p + b3_r) > 0.0 else 0.0, 6),
+    }
 
 
 def _src_table_candidates(src_cfg: Mapping[str, Any]) -> tuple[str, list[str]]:
@@ -378,7 +573,9 @@ def _resolve_cfg_input_tables(con: Any, cfg: Mapping[str, Any] | None) -> dict[s
     return su.resolve_input_tables(con, cfg)
 
 
-def _resolve_all_truth_entries(con: Any, store: ProjectStore, truth_col: str | None = None, cfg: Mapping[str, Any] | None = None) -> list[tuple[str, str, str, str]]:  # noqa: C901  # ponytail: split when next touched
+def _resolve_all_truth_entries(  # noqa: C901
+    con: Any, store: ProjectStore, truth_col: str | None = None, cfg: Mapping[str, Any] | None = None
+) -> list[tuple[str, str, str, str]]:  # ponytail: split when next touched
     eff_cfg = cfg if cfg is not None else store.read_config()
     res = list[tuple[str, str, str, str]]()
     root_t = truth_col or eff_cfg.get("truth_col") or eff_cfg.get("truth_column")
@@ -400,7 +597,10 @@ def _resolve_all_truth_entries(con: Any, store: ProjectStore, truth_col: str | N
             continue
         raw_s = _strip_src_pfx(src_name)
         canon_src = src_canon_map.get(raw_s.lower(), raw_s)
-        uid_col, lower_map = su.resolve_unique_id_col(con, tbl_name, cfg=eff_cfg, source_name=canon_src), {c.lower(): c for c in cols}
+        uid_col, lower_map = (
+            su.resolve_unique_id_col(con, tbl_name, cfg=eff_cfg, source_name=canon_src),
+            {c.lower(): c for c in cols},
+        )
         t_cand = cfg_t or root_t
         if t_cand and str(t_cand).lower() in lower_map:
             res.append((canon_src, tbl_name, uid_col, lower_map[str(t_cand).lower()]))
@@ -409,8 +609,12 @@ def _resolve_all_truth_entries(con: Any, store: ProjectStore, truth_col: str | N
     return res
 
 
-def resolve_all_truth_tables(con: Any, store: ProjectStore, truth_col: str | None = None, cfg: Mapping[str, Any] | None = None) -> list[tuple[str, str, str]]:
-    return [(tbl, uid_c, t_c) for _, tbl, uid_c, t_c in _resolve_all_truth_entries(con, store, truth_col=truth_col, cfg=cfg)]
+def resolve_all_truth_tables(
+    con: Any, store: ProjectStore, truth_col: str | None = None, cfg: Mapping[str, Any] | None = None
+) -> list[tuple[str, str, str]]:
+    return [
+        (tbl, uid_c, t_c) for _, tbl, uid_c, t_c in _resolve_all_truth_entries(con, store, truth_col=truth_col, cfg=cfg)
+    ]
 
 
 def _shared_multi_truth_col(all_entries: Sequence[tuple[str, str, str, str]]) -> str:
@@ -421,7 +625,9 @@ def _shared_multi_truth_col(all_entries: Sequence[tuple[str, str, str, str]]) ->
     return "cluster"
 
 
-def resolve_truth_table_and_col(con: Any, store: ProjectStore, truth_col: str | None = None, cfg: Mapping[str, Any] | None = None) -> tuple[str, str, str] | None:
+def resolve_truth_table_and_col(
+    con: Any, store: ProjectStore, truth_col: str | None = None, cfg: Mapping[str, Any] | None = None
+) -> tuple[str, str, str] | None:
     eff_cfg = cfg if cfg is not None else store.read_config()
     if not (all_entries := _resolve_all_truth_entries(con, store, truth_col=truth_col, cfg=eff_cfg)):
         return None
@@ -431,7 +637,10 @@ def resolve_truth_table_and_col(con: Any, store: ProjectStore, truth_col: str | 
         return (tbl, uid_c, t_c)
     out_tc = _shared_multi_truth_col(all_entries)
     q_tc = su.escape_identifier(out_tc)
-    parts = [f"SELECT {su.sql_str(src)} AS source_dataset, CAST({su.escape_identifier(u)} AS VARCHAR) AS unique_id, {su.escape_identifier(t)} AS {q_tc} FROM {su.escape_identifier(tbl)}" for src, tbl, u, t in all_entries]  # noqa: S608
+    parts = [
+        f"SELECT {su.sql_str(src)} AS source_dataset, CAST({su.escape_identifier(u)} AS VARCHAR) AS unique_id, {su.escape_identifier(t)} AS {q_tc} FROM {su.escape_identifier(tbl)}"  # noqa: S608
+        for src, tbl, u, t in all_entries
+    ]
     con.execute(f'CREATE OR REPLACE TEMP VIEW "_fuse_multi_truth" AS {" UNION ALL ".join(parts)}')
     return ("_fuse_multi_truth", "unique_id", out_tc)
 
@@ -449,17 +658,53 @@ def _valid_parquet_paths(items: Sequence[Path | str]) -> list[Path]:
     return out
 
 
-def _resolve_edge_source(con: duckdb.DuckDBPyConnection, scored_dir: Path | Sequence[Path | str] | str | None = None, scored_table: str | None = None) -> tuple[str | None, list[Path]]:
-    cand = scored_table.strip('"') if scored_table else (scored_dir.strip('"') if isinstance(scored_dir, str) and not scored_dir.endswith(".parquet") and "/" not in scored_dir and "\\" not in scored_dir else None)
+def _resolve_edge_source(
+    con: duckdb.DuckDBPyConnection,
+    scored_dir: Path | Sequence[Path | str] | str | None = None,
+    scored_table: str | None = None,
+) -> tuple[str | None, list[Path]]:
+    cand = (
+        scored_table.strip('"')
+        if scored_table
+        else (
+            scored_dir.strip('"')
+            if isinstance(scored_dir, str)
+            and not scored_dir.endswith(".parquet")
+            and "/" not in scored_dir
+            and "\\" not in scored_dir
+            else None
+        )
+    )
     if cand and su.table_exists(con, cand):
         return su.project_select_sql(con, cand, is_table=True), []
-    items: Sequence[Path | str] = [scored_dir] if isinstance(scored_dir, (str, Path)) else (scored_dir if isinstance(scored_dir, Sequence) else ())
+    items: Sequence[Path | str] = (
+        [scored_dir]
+        if isinstance(scored_dir, (str, Path))
+        else (scored_dir if isinstance(scored_dir, Sequence) else ())
+    )
     if p_paths := _valid_parquet_paths(items):
-        return su.project_select_sql(con, f"read_parquet([{', '.join(su.sql_str(p) for p in p_paths)}], union_by_name=true)", is_table=False), p_paths
-    return (su.project_select_sql(con, "scored_pairs", is_table=True), []) if su.table_exists(con, "scored_pairs") else (None, [])
+        return su.project_select_sql(
+            con, f"read_parquet([{', '.join(su.sql_str(p) for p in p_paths)}], union_by_name=true)", is_table=False
+        ), p_paths
+    return (
+        (su.project_select_sql(con, "scored_pairs", is_table=True), [])
+        if su.table_exists(con, "scored_pairs")
+        else (None, [])
+    )
 
 
-def _format_suspicious_item(cid: Any, s: int, dens: float, is_hb: bool, c_br: list[tuple[Any, Any]], hb_limit: int, hb_edge_limit: int | None = None, *, is_ktruss_hb: bool = False, maxst_conf: float | None = None) -> dict[str, Any]:
+def _format_suspicious_item(
+    cid: Any,
+    s: int,
+    dens: float,
+    is_hb: bool,
+    c_br: list[tuple[Any, Any]],
+    hb_limit: int,
+    hb_edge_limit: int | None = None,
+    *,
+    is_ktruss_hb: bool = False,
+    maxst_conf: float | None = None,
+) -> dict[str, Any]:
     ed_lim = hb_edge_limit if hb_edge_limit is not None else max(HAIRBALL_EDGE_LIMIT, hb_limit * 10)
     checks = (
         (is_hb, f"Oversized hairball (> {hb_limit} nodes or > {ed_lim} edges)"),
@@ -481,7 +726,9 @@ def _format_suspicious_item(cid: Any, s: int, dens: float, is_hb: bool, c_br: li
 
 
 def _compute_ktruss_and_maxst_by_cluster(con: duckdb.DuckDBPyConnection) -> dict[str, tuple[bool, float]]:
-    meta_rows = con.execute("SELECT CAST(cluster_id AS VARCHAR), cluster_size, n_edges FROM _fused_multi_stats ORDER BY cluster_size DESC, density ASC, CAST(cluster_id AS VARCHAR) ASC LIMIT 200").fetchall()
+    meta_rows = con.execute(
+        "SELECT CAST(cluster_id AS VARCHAR), cluster_size, n_edges FROM _fused_multi_stats ORDER BY cluster_size DESC, density ASC, CAST(cluster_id AS VARCHAR) ASC LIMIT 200"
+    ).fetchall()
     if not meta_rows:
         return {}
     topo: dict[str, tuple[bool, float]] = {}
@@ -518,7 +765,9 @@ def _build_multi_stats(con: duckdb.DuckDBPyConnection) -> None:
     )
 
 
-def _prepare_gm_candidates(con: duckdb.DuckDBPyConnection, c_ident: str, m_uid: str, min_gm_sz: int, hb_limit: int, *, inc_cent: bool) -> tuple[bool, dict[Any, float]]:
+def _prepare_gm_candidates(
+    con: duckdb.DuckDBPyConnection, c_ident: str, m_uid: str, min_gm_sz: int, hb_limit: int, *, inc_cent: bool
+) -> tuple[bool, dict[Any, float]]:
     hb_edge_limit = max(HAIRBALL_EDGE_LIMIT, hb_limit * 10)
     clique_pred = "cluster_size >= 3 AND n_edges = (cluster_size::BIGINT * (cluster_size::BIGINT - 1)) // 2"
     elig_where = f"cluster_size >= {min_gm_sz} AND cluster_size <= {hb_limit} AND n_edges > 0 AND n_edges <= {hb_edge_limit} AND NOT ({clique_pred})"
@@ -537,7 +786,9 @@ def _prepare_gm_candidates(con: duckdb.DuckDBPyConnection, c_ident: str, m_uid: 
             f"ORDER BY (cluster_size > 20 OR (density < 0.5 AND cluster_size >= 3)) DESC, cluster_size DESC, density ASC, CAST(cluster_id AS VARCHAR) ASC LIMIT {top_k}"
         )
     else:
-        con.execute(f"CREATE OR REPLACE TEMP TABLE _fused_gm_cands AS SELECT cluster_id FROM _fused_multi_stats WHERE {elig_where}")  # noqa: S608
+        con.execute(
+            f"CREATE OR REPLACE TEMP TABLE _fused_gm_cands AS SELECT cluster_id FROM _fused_multi_stats WHERE {elig_where}"  # noqa: S608
+        )
     con.execute(
         f"CREATE OR REPLACE TEMP TABLE _fused_multi_clusters AS SELECT DISTINCT {m_uid}, cluster_id FROM {c_ident} WHERE cluster_id IN (SELECT cluster_id FROM _fused_gm_cands); "  # noqa: S608
         "CREATE OR REPLACE TEMP TABLE _fused_active_edges_filtered AS SELECT unique_id_l, unique_id_r, match_weight, match_probability, cluster_id FROM _fused_active_edges WHERE cluster_id IN (SELECT cluster_id FROM _fused_gm_cands);"
@@ -546,12 +797,31 @@ def _prepare_gm_candidates(con: duckdb.DuckDBPyConnection, c_ident: str, m_uid: 
 
 
 def _query_suspicious_and_density(
-    con: duckdb.DuckDBPyConnection, bridges: list[tuple[Any, Any]], singletons: int, total_clusters: int, hairball_node_cutoff: int = HAIRBALL_NODE_LIMIT, topo_by_cid: Mapping[str, tuple[bool, float]] | None = None
+    con: duckdb.DuckDBPyConnection,
+    bridges: list[tuple[Any, Any]],
+    singletons: int,
+    total_clusters: int,
+    hairball_node_cutoff: int = HAIRBALL_NODE_LIMIT,
+    topo_by_cid: Mapping[str, tuple[bool, float]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, float]]:
-    sum_d, min_d, max_d = con.execute("SELECT COALESCE(SUM(density), 0.0), MIN(density), MAX(density) FROM _fused_multi_stats").fetchone() or (0.0, None, None)
-    min_pool = min(float(min_d), 1.0) if (min_d is not None and singletons > 0) else (float(min_d) if min_d is not None else 1.0)
-    max_pool = max(float(max_d), 1.0) if (max_d is not None and singletons > 0) else (float(max_d) if max_d is not None else 1.0)
-    dens_sum = {"mean_density": round((float(sum_d) + float(singletons)) / max(total_clusters, 1), 4), "min_density": round(min_pool, 4), "max_density": round(max_pool, 4)}
+    sum_d, min_d, max_d = con.execute(
+        "SELECT COALESCE(SUM(density), 0.0), MIN(density), MAX(density) FROM _fused_multi_stats"
+    ).fetchone() or (0.0, None, None)
+    min_pool = (
+        min(float(min_d), 1.0)
+        if (min_d is not None and singletons > 0)
+        else (float(min_d) if min_d is not None else 1.0)
+    )
+    max_pool = (
+        max(float(max_d), 1.0)
+        if (max_d is not None and singletons > 0)
+        else (float(max_d) if max_d is not None else 1.0)
+    )
+    dens_sum = {
+        "mean_density": round((float(sum_d) + float(singletons)) / max(total_clusters, 1), 4),
+        "min_density": round(min_pool, 4),
+        "max_density": round(max_pool, 4),
+    }
     bridges_by_cid: dict[Any, list[tuple[Any, Any]]] = defaultdict(list)
     raw_con = getattr(con, "_raw", getattr(con, "_cursor", con))
     has_br_sql, br_join = "FALSE", ""
@@ -597,15 +867,37 @@ def _query_suspicious_and_density(
     extra_hb_cids = [cid_s for cid_s, (is_khb, _) in topo.items() if is_khb and cid_s not in seen_cids]
     if extra_hb_cids and len(susp) < 100:
         ex_rows = con.execute(
-            "SELECT cluster_id, cluster_size, density FROM _fused_multi_stats WHERE CAST(cluster_id AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[])) ORDER BY cluster_size DESC, density ASC", [extra_hb_cids[: 100 - len(susp)]]
+            "SELECT cluster_id, cluster_size, density FROM _fused_multi_stats WHERE CAST(cluster_id AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[])) ORDER BY cluster_size DESC, density ASC",
+            [extra_hb_cids[: 100 - len(susp)]],
         ).fetchall()
         for cid, sz, dens in ex_rows:
-            susp.append(_format_suspicious_item(cid, int(sz), float(dens), False, [], hairball_node_cutoff, is_ktruss_hb=True, maxst_conf=topo[str(cid)][1]))
+            susp.append(
+                _format_suspicious_item(
+                    cid,
+                    int(sz),
+                    float(dens),
+                    False,
+                    [],
+                    hairball_node_cutoff,
+                    is_ktruss_hb=True,
+                    maxst_conf=topo[str(cid)][1],
+                )
+            )
     return susp, dens_sum
 
 
 def _graph_metrics_uid_exprs(
-    con: duckdb.DuckDBPyConnection, c_ident: str, c_uid: str, q_c_uid: str, c_cols: set[str], edge_sql: str, edge_cols: list[str], q_el: str, q_er: str, src_canon_map: Mapping[str, str], cfg: Mapping[str, Any] | None
+    con: duckdb.DuckDBPyConnection,
+    c_ident: str,
+    c_uid: str,
+    q_c_uid: str,
+    c_cols: set[str],
+    edge_sql: str,
+    edge_cols: list[str],
+    q_el: str,
+    q_er: str,
+    src_canon_map: Mapping[str, str],
+    cfg: Mapping[str, Any] | None,
 ) -> tuple[str, str, str, str, str, str, str]:
     has_ms = {"source_dataset_l", "source_dataset_r"} <= {c.lower() for c in edge_cols}
     if has_ms and "source_dataset" in c_cols:
@@ -620,7 +912,11 @@ def _graph_metrics_uid_exprs(
             f"SELECT DISTINCT {su.canon_src_sql('source_dataset_l', src_canon_map, default_empty=None)} AS s FROM ({edge_sql}) WHERE source_dataset_l IS NOT NULL "  # noqa: S608
             f"UNION SELECT DISTINCT {su.canon_src_sql('source_dataset_r', src_canon_map, default_empty=None)} AS s FROM ({edge_sql}) WHERE source_dataset_r IS NOT NULL"
         )
-        qualify_edges = bool(has_ms and not _is_explicit_single_dedupe(cfg) and _clusters_fully_source_prefixed(con, c_ident, q_c_uid, edge_srcs, cfg=cfg))
+        qualify_edges = bool(
+            has_ms
+            and not _is_explicit_single_dedupe(cfg)
+            and _clusters_fully_source_prefixed(con, c_ident, q_c_uid, edge_srcs, cfg=cfg)
+        )
         if qualify_edges:
             cl_l_cmp = _strip_pfx_uid_sql(f"cl.{q_c_uid}", src_canon_map, lower_pfx=True)
             cl_r_cmp = _strip_pfx_uid_sql(f"cr.{q_c_uid}", src_canon_map, lower_pfx=True)
@@ -631,7 +927,14 @@ def _graph_metrics_uid_exprs(
             cl_l_cmp, cl_r_cmp = f"CAST(cl.{q_c_uid} AS VARCHAR)", f"CAST(cr.{q_c_uid} AS VARCHAR)"
             cl_l_uid, cl_r_uid = "p.uid_l", "p.uid_r"
             m_uid = f"{q_c_uid} AS unique_id" if c_uid != "unique_id" else "unique_id"
-    raw_l, raw_r = (_qualify_uid_sql(f"e.{q_el}", "e.source_dataset_l", src_canon_map, lower_pfx=True), _qualify_uid_sql(f"e.{q_er}", "e.source_dataset_r", src_canon_map, lower_pfx=True)) if qualify_edges else (f"e.{q_el}", f"e.{q_er}")
+    raw_l, raw_r = (
+        (
+            _qualify_uid_sql(f"e.{q_el}", "e.source_dataset_l", src_canon_map, lower_pfx=True),
+            _qualify_uid_sql(f"e.{q_er}", "e.source_dataset_r", src_canon_map, lower_pfx=True),
+        )
+        if qualify_edges
+        else (f"e.{q_el}", f"e.{q_er}")
+    )
     return raw_l, raw_r, cl_l_cmp, cl_r_cmp, cl_l_uid, cl_r_uid, m_uid
 
 
@@ -647,36 +950,74 @@ def compute_cluster_graph_metrics(
 ) -> GraphMetricsSummary:
     hb_limit = max(1, int(hairball_node_cutoff))
     c_ident = su.escape_identifier(clusters_table.strip('"'))
-    if not su.table_exists(con, clusters_table) or not (tot_row := con.execute(f"SELECT COUNT(*) FROM {c_ident}").fetchone()) or int(tot_row[0]) == 0:  # noqa: S608
+    if (
+        not su.table_exists(con, clusters_table)
+        or not (tot_row := con.execute(f"SELECT COUNT(*) FROM {c_ident}").fetchone())  # noqa: S608
+        or int(tot_row[0]) == 0
+    ):
         return GraphMetricsSummary(truth_col=truth_col, hairball_node_cutoff=hb_limit)
     c_cols_map = {c.lower(): c for c in su.describe_cols(con, clusters_table)}
     c_cols = set(c_cols_map)
     c_uid = c_cols_map.get("unique_id") or c_cols_map.get("id") or "unique_id"
     q_c_uid = su.escape_identifier(c_uid)
     src_canon_map = _configured_source_canon_map(cfg)
-    sz_expr = f"COUNT(DISTINCT {_qualify_uid_sql(q_c_uid, 'source_dataset', src_canon_map, lower_pfx=True)})::INT" if "source_dataset" in c_cols else f"COUNT(DISTINCT {q_c_uid})::INT"
+    sz_expr = (
+        f"COUNT(DISTINCT {_qualify_uid_sql(q_c_uid, 'source_dataset', src_canon_map, lower_pfx=True)})::INT"
+        if "source_dataset" in c_cols
+        else f"COUNT(DISTINCT {q_c_uid})::INT"
+    )
     try:
-        con.execute(f"CREATE OR REPLACE TEMP TABLE _fused_cluster_sizes AS SELECT cluster_id, {sz_expr} AS cluster_size FROM {c_ident} GROUP BY cluster_id")  # noqa: S608
-        if not (hist_rows := con.execute("SELECT cluster_size, COUNT(*)::INT FROM _fused_cluster_sizes GROUP BY cluster_size ORDER BY cluster_size").fetchall()):
+        con.execute(
+            f"CREATE OR REPLACE TEMP TABLE _fused_cluster_sizes AS SELECT cluster_id, {sz_expr} AS cluster_size FROM {c_ident} GROUP BY cluster_id"  # noqa: S608
+        )
+        if not (
+            hist_rows := con.execute(
+                "SELECT cluster_size, COUNT(*)::INT FROM _fused_cluster_sizes GROUP BY cluster_size ORDER BY cluster_size"
+            ).fetchall()
+        ):
             return GraphMetricsSummary(truth_col=truth_col, hairball_node_cutoff=hb_limit)
         tot_cl, sng = sum(int(cnt) for _, cnt in hist_rows), sum(int(cnt) for sz, cnt in hist_rows if sz == 1)
-        multi_cl, max_sz, sz_hist = tot_cl - sng, max(int(sz) for sz, _ in hist_rows), {str(sz): int(cnt) for sz, cnt in hist_rows}
+        multi_cl, max_sz, sz_hist = (
+            tot_cl - sng,
+            max(int(sz) for sz, _ in hist_rows),
+            {str(sz): int(cnt) for sz, cnt in hist_rows},
+        )
         edge_sql, _ = _resolve_edge_source(con, scored_dir, scored_table)
         inc_cent = int(tot_row[0]) <= 10_000
         if edge_sql is None or multi_cl == 0:
-            nc_uid = _qualify_uid_sql(q_c_uid, "source_dataset", src_canon_map) if "source_dataset" in c_cols else q_c_uid
+            nc_uid = (
+                _qualify_uid_sql(q_c_uid, "source_dataset", src_canon_map) if "source_dataset" in c_cols else q_c_uid
+            )
             nc = {u: 1.0 for (u,) in con.execute(f"SELECT {nc_uid} FROM {c_ident}").fetchall()} if inc_cent else {}  # noqa: S608
             q_lg = f"SELECT cluster_id, cluster_size FROM _fused_cluster_sizes WHERE cluster_size > 20 OR cluster_size > {hb_limit} ORDER BY cluster_size DESC, CAST(cluster_id AS VARCHAR) ASC LIMIT 100"  # noqa: S608
             lg_rows = con.execute(q_lg).fetchall() if multi_cl > 0 else []
             susp = [_format_suspicious_item(cid, int(s), 1.0, int(s) > hb_limit, [], hb_limit) for cid, s in lg_rows]
-            return GraphMetricsSummary(tot_cl, sng, multi_cl, max_sz, sz_hist, {"mean_density": 1.0, "min_density": 1.0, "max_density": 1.0}, nc, [], susp, truth_col=truth_col, hairball_node_cutoff=hb_limit)
+            return GraphMetricsSummary(
+                tot_cl,
+                sng,
+                multi_cl,
+                max_sz,
+                sz_hist,
+                {"mean_density": 1.0, "min_density": 1.0, "max_density": 1.0},
+                nc,
+                [],
+                susp,
+                truth_col=truth_col,
+                hairball_node_cutoff=hb_limit,
+            )
         edge_cols: list[str] = []
         with contextlib.suppress(Exception):
             edge_cols = [str(c[0]) for c in con.execute(f"DESCRIBE ({edge_sql})").fetchall()]
         pref_uid = _preferred_pair_uid(cfg)
-        q_el = su.escape_identifier(su.resolve_pair_id_col(edge_cols, "l", preferred_uid=pref_uid, default="unique_id_l") or "unique_id_l")
-        q_er = su.escape_identifier(su.resolve_pair_id_col(edge_cols, "r", preferred_uid=pref_uid, default="unique_id_r") or "unique_id_r")
-        raw_l, raw_r, cl_l_cmp, cl_r_cmp, cl_l_uid, cl_r_uid, m_uid = _graph_metrics_uid_exprs(con, c_ident, c_uid, q_c_uid, c_cols, edge_sql, edge_cols, q_el, q_er, src_canon_map, cfg)
+        q_el = su.escape_identifier(
+            su.resolve_pair_id_col(edge_cols, "l", preferred_uid=pref_uid, default="unique_id_l") or "unique_id_l"
+        )
+        q_er = su.escape_identifier(
+            su.resolve_pair_id_col(edge_cols, "r", preferred_uid=pref_uid, default="unique_id_r") or "unique_id_r"
+        )
+        raw_l, raw_r, cl_l_cmp, cl_r_cmp, cl_l_uid, cl_r_uid, m_uid = _graph_metrics_uid_exprs(
+            con, c_ident, c_uid, q_c_uid, c_cols, edge_sql, edge_cols, q_el, q_er, src_canon_map, cfg
+        )
         min_gm_sz = 2 if inc_cent else 3
         mp_sel = (
             "LEAST(1.0, GREATEST(0.0, COALESCE(e.match_probability, 1.0 / (1.0 + POW(2.0, -COALESCE(e.match_weight, 0.0))))))"
@@ -693,17 +1034,45 @@ def compute_cluster_graph_metrics(
         has_cands, clique_nc = _prepare_gm_candidates(con, c_ident, m_uid, min_gm_sz, hb_limit, inc_cent=inc_cent)
         if has_cands:
             nc, bridges, _ = sc.compute_splink_graph_metrics(
-                con=con, clusters_table="_fused_multi_clusters", edges_table="_fused_active_edges_filtered", include_node_centrality=inc_cent, include_cluster_density=False, hairball_node_cutoff=hb_limit
+                con=con,
+                clusters_table="_fused_multi_clusters",
+                edges_table="_fused_active_edges_filtered",
+                include_node_centrality=inc_cent,
+                include_cluster_density=False,
+                hairball_node_cutoff=hb_limit,
             )
             if clique_nc:
                 nc = {**clique_nc, **nc}
         else:
             nc, bridges = clique_nc, []
         topo_by_cid = _compute_ktruss_and_maxst_by_cluster(con)
-        susp, dens_sum = _query_suspicious_and_density(con, bridges, sng, tot_cl, hairball_node_cutoff=hb_limit, topo_by_cid=topo_by_cid)
+        susp, dens_sum = _query_suspicious_and_density(
+            con, bridges, sng, tot_cl, hairball_node_cutoff=hb_limit, topo_by_cid=topo_by_cid
+        )
         ktruss_cnt = sum(1 for is_khb, _ in topo_by_cid.values() if is_khb)
         min_conf = min((conf for _, conf in topo_by_cid.values()), default=None)
-        return GraphMetricsSummary(tot_cl, sng, multi_cl, max_sz, sz_hist, dens_sum, nc, bridges, susp, truth_col=truth_col, hairball_node_cutoff=hb_limit, ktruss_hairball_count=ktruss_cnt, min_maxst_confidence=min_conf)
+        return GraphMetricsSummary(
+            tot_cl,
+            sng,
+            multi_cl,
+            max_sz,
+            sz_hist,
+            dens_sum,
+            nc,
+            bridges,
+            susp,
+            truth_col=truth_col,
+            hairball_node_cutoff=hb_limit,
+            ktruss_hairball_count=ktruss_cnt,
+            min_maxst_confidence=min_conf,
+        )
     finally:
-        for t in ("_fused_cluster_sizes", "_fused_multi_clusters", "_fused_active_edges", "_fused_active_edges_filtered", "_fused_multi_stats", "_fused_gm_cands"):
+        for t in (
+            "_fused_cluster_sizes",
+            "_fused_multi_clusters",
+            "_fused_active_edges",
+            "_fused_active_edges_filtered",
+            "_fused_multi_stats",
+            "_fused_gm_cands",
+        ):
             su.drop_rel(con, t)

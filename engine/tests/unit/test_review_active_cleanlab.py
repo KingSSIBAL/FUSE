@@ -10,7 +10,14 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import fused_engine.review as review_mod
-from fused_engine.review import apply_beta_calibration, certify_ltt_3zone_thresholds, compute_oasis_f1_propensities, detect_noisy_labels_confident_learning, estimate_active_inference_metrics, fit_noise_aware_beta_calibration
+from fused_engine.review import (
+    apply_beta_calibration,
+    certify_ltt_3zone_thresholds,
+    compute_oasis_f1_propensities,
+    detect_noisy_labels_confident_learning,
+    estimate_active_inference_metrics,
+    fit_noise_aware_beta_calibration,
+)
 
 
 def test_oasis_f1_propensities_exact_formula_and_floor() -> None:
@@ -28,7 +35,12 @@ def test_oasis_f1_propensities_exact_formula_and_floor() -> None:
     e_tp = 0.55 + 0.99
     f1_0 = (2.0 * e_tp) / (2.0 + sum(probs))
     w_pos, w_neg = 1.0 - 0.5 * f1_0, 0.5 * f1_0
-    u_exp = [w_neg * math.sqrt(max(1e-4, 0.01 * 0.99)), w_neg * math.sqrt(max(1e-4, 0.45 * 0.55)), w_pos * math.sqrt(max(1e-4, 0.55 * 0.45)), w_pos * math.sqrt(max(1e-4, 0.99 * 0.01))]
+    u_exp = [
+        w_neg * math.sqrt(max(1e-4, 0.01 * 0.99)),
+        w_neg * math.sqrt(max(1e-4, 0.45 * 0.55)),
+        w_pos * math.sqrt(max(1e-4, 0.55 * 0.45)),
+        w_pos * math.sqrt(max(1e-4, 0.99 * 0.01)),
+    ]
     u_sum = sum(u_exp)
     expected = [(1.0 - floor) * u / u_sum + floor / 4.0 for u in u_exp]
     assert props == pytest.approx(expected)
@@ -70,7 +82,9 @@ def test_active_inference_metrics_unbiased_under_oasis_sampling() -> None:
     sums = {"tp": 0.0, "fp": 0.0, "fn": 0.0, "total_matches": 0.0}
     for _ in range(trials):
         sampled = rng.choices(indices_pop, weights=propensities, k=n_draw)
-        est = estimate_active_inference_metrics(pop_probs, sampled, [true_y[i] for i in sampled], [propensities[i] for i in sampled], threshold_p=0.5)
+        est = estimate_active_inference_metrics(
+            pop_probs, sampled, [true_y[i] for i in sampled], [propensities[i] for i in sampled], threshold_p=0.5
+        )
         for key in sums:
             sums[key] += est[key]
 
@@ -97,7 +111,15 @@ def test_active_inference_metrics_exact_arithmetic_clamping_and_edges() -> None:
     assert est["f1"] == pytest.approx(1.2 / 3.6)
     assert plug_in["tp"] == pytest.approx(1.4)
     assert empty == {"tp": 0.0, "fp": 0.0, "fn": 0.0, "total_matches": 0.0, "precision": 0.0, "recall": 0.0, "f1": 0.0}
-    assert zero_den == {"tp": 0.0, "fp": 0.0, "fn": 0.0, "total_matches": 0.0, "precision": 0.0, "recall": 0.0, "f1": 0.0}
+    assert zero_den == {
+        "tp": 0.0,
+        "fp": 0.0,
+        "fn": 0.0,
+        "total_matches": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+    }
 
     neg_tp = estimate_active_inference_metrics([0.6, 0.6], [0], [0], [0.2], threshold_p=0.5)
     assert neg_tp["tp"] < 0.0
@@ -180,8 +202,14 @@ def test_confident_learning_edge_cases_and_validation() -> None:
     assert keep == [True, True, True]
     assert conf == [1.0, 1.0, 1.0]
     assert detect_noisy_labels_confident_learning([[1.0, 2.0], [3.0, 4.0]], [1, 0]) == ([True, True], [1.0, 1.0])
-    assert detect_noisy_labels_confident_learning([[1.0], [2.0], [3.0]], [1, 0, 0]) == ([True, True, True], [1.0, 1.0, 1.0])
-    assert detect_noisy_labels_confident_learning([[1.0], [2.0], [3.0]], [1, 1, 0]) == ([True, True, True], [1.0, 1.0, 1.0])
+    assert detect_noisy_labels_confident_learning([[1.0], [2.0], [3.0]], [1, 0, 0]) == (
+        [True, True, True],
+        [1.0, 1.0, 1.0],
+    )
+    assert detect_noisy_labels_confident_learning([[1.0], [2.0], [3.0]], [1, 1, 0]) == (
+        [True, True, True],
+        [1.0, 1.0, 1.0],
+    )
     keep4, conf4 = detect_noisy_labels_confident_learning([[-3.0], [-2.5], [2.5], [3.0]], [0, 0, 1, 1], folds=2)
     assert len(keep4) == 4
     assert all(0.0 < c < 1.0 for c in conf4)
@@ -230,7 +258,11 @@ def test_noise_aware_beta_calibration_edges_and_validation() -> None:
 
 
 def test_certify_ltt_3zone_thresholds_certifies_clean_zones() -> None:
-    cal_probs = [0.02 + 0.16 * (i / 149) for i in range(150)] + [0.40 + 0.20 * (i / 39) for i in range(40)] + [0.82 + 0.16 * (i / 149) for i in range(150)]
+    cal_probs = (
+        [0.02 + 0.16 * (i / 149) for i in range(150)]
+        + [0.40 + 0.20 * (i / 39) for i in range(40)]
+        + [0.82 + 0.16 * (i / 149) for i in range(150)]
+    )
     labels = [0] * 150 + [i % 2 for i in range(40)] + [1] * 150
 
     res = certify_ltt_3zone_thresholds(cal_probs, labels, alpha_fdr=0.05, alpha_fnr=0.05, delta=0.05)
@@ -265,7 +297,10 @@ def test_certify_ltt_strict_separation_bonferroni_and_boundary() -> None:
 
     reject_lo_probs = [0.05] * 100 + [0.95] * 110
     reject_lo_labels = [1] + [0] * 99 + [1] * 110
-    assert certify_ltt_3zone_thresholds(reject_lo_probs, reject_lo_labels, alpha_fdr=0.05, alpha_fnr=0.05, delta=0.05) is None
+    assert (
+        certify_ltt_3zone_thresholds(reject_lo_probs, reject_lo_labels, alpha_fdr=0.05, alpha_fnr=0.05, delta=0.05)
+        is None
+    )
 
     accept_probs = [0.05] * 110 + [0.95] * 110
     accept_labels = [0] * 110 + [0] + [1] * 109
@@ -401,9 +436,15 @@ def test_w3_stack_bc_inclusive_endpoints_and_boundary_thresholds() -> None:
     """Verify inclusive endpoint validation and exact boundary thresholds across Stack B & C."""
     assert compute_oasis_f1_propensities([0.5], threshold_p=0.0, max_population=1) == pytest.approx([1.0])
     assert compute_oasis_f1_propensities([0.5], threshold_p=1.0, max_population=1) == pytest.approx([1.0])
-    assert compute_oasis_f1_propensities([0.2, 0.8], exploration_floor=1.0, max_population=2) == pytest.approx([0.5, 0.5])
-    assert estimate_active_inference_metrics([0.5], [], [], [], threshold_p=0.0, max_population=1)["tp"] == pytest.approx(0.5)
-    assert estimate_active_inference_metrics([0.5], [], [], [], threshold_p=1.0, max_population=1)["fn"] == pytest.approx(0.5)
+    assert compute_oasis_f1_propensities([0.2, 0.8], exploration_floor=1.0, max_population=2) == pytest.approx(
+        [0.5, 0.5]
+    )
+    assert estimate_active_inference_metrics([0.5], [], [], [], threshold_p=0.0, max_population=1)[
+        "tp"
+    ] == pytest.approx(0.5)
+    assert estimate_active_inference_metrics([0.5], [], [], [], threshold_p=1.0, max_population=1)[
+        "fn"
+    ] == pytest.approx(0.5)
     assert estimate_active_inference_metrics([0.2, 0.8], [], [], [], max_population=2)["tp"] == pytest.approx(0.8)
     assert apply_beta_calibration([0.5], 1.0, 1.0, 0.8) == pytest.approx([review_mod._sigmoid(0.8)])
     with pytest.raises(ValueError, match="eps"):
@@ -420,7 +461,9 @@ def test_certify_ltt_custom_upper_grid_and_uniform_sample_weights() -> None:
     """Verify W3-S3-04: custom fine-tail upper_grid (>0.99) and sample_weights uniform i.i.d. validation."""
     fine_probs = [0.001] * 100 + [0.008] * 30 + [0.992] * 30 + [0.997] * 100
     fine_labels = [0] * 100 + [1] * 30 + [0] * 30 + [1] * 100
-    res_fine = certify_ltt_3zone_thresholds(fine_probs, fine_labels, upper_grid=(0.999, 0.995, 0.99), sample_weights=[2.5] * len(fine_probs))
+    res_fine = certify_ltt_3zone_thresholds(
+        fine_probs, fine_labels, upper_grid=(0.999, 0.995, 0.99), sample_weights=[2.5] * len(fine_probs)
+    )
     assert res_fine == (0.001, 0.995)
     assert certify_ltt_3zone_thresholds([], [], sample_weights=[]) is None
 
@@ -457,7 +500,9 @@ def test_certify_ltt_configurable_grid_skewed_thresholds_and_importance_weights(
     assert res_high[0] == pytest.approx(0.60)
     assert res_high[0] <= res_high[1] <= 0.95
 
-    res_custom = certify_ltt_3zone_thresholds(low_probs, low_labels, upper_grid=(0.45, 0.35, 0.25), lower_grid=(0.05, 0.15, 0.25))
+    res_custom = certify_ltt_3zone_thresholds(
+        low_probs, low_labels, upper_grid=(0.45, 0.35, 0.25), lower_grid=(0.05, 0.15, 0.25)
+    )
     assert res_custom is not None
     assert 0.05 <= res_custom[0] <= res_custom[1] == pytest.approx(0.35)
 
@@ -510,7 +555,9 @@ def test_certify_ltt_configurable_grid_skewed_thresholds_and_importance_weights(
     n_clean=st.integers(min_value=60, max_value=110),
 )
 @settings(max_examples=40, deadline=None)
-def test_property_oasis_beta_calibration_and_ltt_invariants(probs: list[float], floor: float, a: float, b: float, c: float, n_clean: int) -> None:
+def test_property_oasis_beta_calibration_and_ltt_invariants(
+    probs: list[float], floor: float, a: float, b: float, c: float, n_clean: int
+) -> None:
     """Property (W3-S3-06): OASIS propensities sum to 1 & >= floor/n, beta calibration is monotone, and LTT certifies tau_lo < tau_hi."""
     props = compute_oasis_f1_propensities(probs, threshold_p=0.5, exploration_floor=floor)
     assert len(props) == len(probs)

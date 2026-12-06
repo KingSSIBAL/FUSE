@@ -18,7 +18,17 @@ import pyarrow as pa
 import sqlglot
 from sqlglot import exp
 
-from fused_engine.sqlutil import canonical_source_name, drop_rel, escape_identifier, normalize_link_mode, resolve_link_type, resolve_resources_dir, resolve_unique_id_col, table_exists, unquote_identifier
+from fused_engine.sqlutil import (
+    canonical_source_name,
+    drop_rel,
+    escape_identifier,
+    normalize_link_mode,
+    resolve_link_type,
+    resolve_resources_dir,
+    resolve_unique_id_col,
+    table_exists,
+    unquote_identifier,
+)
 
 from . import _compat as _c
 from .charts import normalize_splink_chart_spec
@@ -42,9 +52,19 @@ type _Con = duckdb.DuckDBPyConnection
 logger = logging.getLogger(__name__)
 _SKIP_PFX = ("tf_", "gamma_", "bf_", "__row")
 _FIXED_ARRAY_RE = re.compile(r"\[\d+\]$")
-_FIXED_ARRAY_FNS = frozenset({"array_cosine_similarity", "array_cosine_distance", "array_distance", "array_inner_product", "array_negative_inner_product"})
+_FIXED_ARRAY_FNS = frozenset(
+    {
+        "array_cosine_similarity",
+        "array_cosine_distance",
+        "array_distance",
+        "array_inner_product",
+        "array_negative_inner_product",
+    }
+)
 _FIXED_ARRAY_FN_RE = re.compile(r"\b(?:" + "|".join(sorted(_FIXED_ARRAY_FNS)) + r")\s*\(", re.I)
-_SLT_SLOT_SPLIT_RE = re.compile(r"@@\{(pairwise_comparison_data|splink_settings_data|fuse_nonce|fuse_nonce_json|fuse_body_header|fuse_body_tail)\}")
+_SLT_SLOT_SPLIT_RE = re.compile(
+    r"@@\{(pairwise_comparison_data|splink_settings_data|fuse_nonce|fuse_nonce_json|fuse_body_header|fuse_body_tail)\}"
+)
 _FUSE_SLT_CSS = (
     '<style id="fuse-slt-dark-theme">'
     ":root{--fuse-bg:#020617;--fuse-surface:#0F172A;--fuse-surface-alt:#1E293B;--fuse-border:#1E293B;"
@@ -100,7 +120,9 @@ __all__ = [
 ]
 
 
-def _register_wide_tf_lookups(con: _Con, lnk: Linker, tf_sources: Sequence[str] | None, temp_tf_tables: list[str]) -> list[Any]:
+def _register_wide_tf_lookups(
+    con: _Con, lnk: Linker, tf_sources: Sequence[str] | None, temp_tf_tables: list[str]
+) -> list[Any]:
     tf_sdfs: list[Any] = []
     seen: set[str] = set()
     for raw_col in _c.linker_tf_column_names(lnk):
@@ -114,11 +136,20 @@ def _register_wide_tf_lookups(con: _Con, lnk: Linker, tf_sources: Sequence[str] 
                 tf_sdfs.append(register_term_frequency_lookup(lnk, con, tf_tbl, col))
             elif tf_sources:
                 temp_tf_tables.append(tf_tbl)
-                tf_sdfs.extend(materialize_tf_tables(con, lnk, tf_sources, cache_dir=None, columns=[col], register=True))
+                tf_sdfs.extend(
+                    materialize_tf_tables(con, lnk, tf_sources, cache_dir=None, columns=[col], register=True)
+                )
     return tf_sdfs
 
 
-def _cleanup_wide_linker(con: _Con, lnk: Linker | None, tf_sdfs: Sequence[Any], temp_tf_tables: Sequence[str], temp_views: Sequence[str], dt: str | None) -> None:
+def _cleanup_wide_linker(
+    con: _Con,
+    lnk: Linker | None,
+    tf_sdfs: Sequence[Any],
+    temp_tf_tables: Sequence[str],
+    temp_views: Sequence[str],
+    dt: str | None,
+) -> None:
     if lnk is not None:
         _c.drop_sdfs(*tf_sdfs, *(getattr(lnk, "_input_tables_dict", None) or {}).values(), force=True)
         _c.drop_created_tables(con, lnk)
@@ -139,7 +170,14 @@ def _resolve_wide_link_type(cfg: _Rec, tbls: Mapping[str, str], project_cfg: Map
 
 
 @contextlib.contextmanager
-def _wide_linker(con: _Con, cfg: _Rec, td: Any, keys: Sequence[str], tbls: Mapping[str, str] | None = None, project_cfg: Mapping[str, Any] | None = None) -> Iterator[Linker]:
+def _wide_linker(
+    con: _Con,
+    cfg: _Rec,
+    td: Any,
+    keys: Sequence[str],
+    tbls: Mapping[str, str] | None = None,
+    project_cfg: Mapping[str, Any] | None = None,
+) -> Iterator[Linker]:
     wf = {"retain_matching_columns": True, "retain_intermediate_calculation_columns": True}
     lnk: Linker | None = None
     dt: str | None = None
@@ -155,8 +193,16 @@ def _wide_linker(con: _Con, cfg: _Rec, td: Any, keys: Sequence[str], tbls: Mappi
             with contextlib.suppress(Exception):
                 if multi:
                     uid_col = str(cfg.get("unique_id_column_name") or "unique_id")
-                    eff_pcfg = {**(project_cfg or {}), "source_dataset_column_name": sc_col} if (sc_col := cfg.get("source_dataset_column_name")) and not (project_cfg or {}).get("source_dataset_column_name") else project_cfg
-                    it, lt = prepare_widened_multisource_views(con, tbls, temp_views, cfg=eff_pcfg, uid_col=uid_col), rlt
+                    eff_pcfg = (
+                        {**(project_cfg or {}), "source_dataset_column_name": sc_col}
+                        if (sc_col := cfg.get("source_dataset_column_name"))
+                        and not (project_cfg or {}).get("source_dataset_column_name")
+                        else project_cfg
+                    )
+                    it, lt = (
+                        prepare_widened_multisource_views(con, tbls, temp_views, cfg=eff_pcfg, uid_col=uid_col),
+                        rlt,
+                    )
                 else:
                     it, lt = {fa: ft}, "dedupe_only"
                 lnk = create_splink_linker(con, it, {**cfg, "link_type": lt, **wf}, td, validate_settings=False)
@@ -165,7 +211,9 @@ def _wide_linker(con: _Con, cfg: _Rec, td: Any, keys: Sequence[str], tbls: Mappi
             dt = f"_fuse_dummy_wide_{uuid.uuid4().hex[:8]}"
             cols = ", ".join(f"{escape_identifier(k)} VARCHAR" for k in keys) or "dummy_col VARCHAR"
             con.execute(f'CREATE OR REPLACE TEMP TABLE "{dt}" ({cols}); INSERT INTO "{dt}" DEFAULT VALUES;')
-            lnk = create_splink_linker(con, {dt: dt}, {**cfg, "link_type": "dedupe_only", **wf}, td, validate_settings=False)
+            lnk = create_splink_linker(
+                con, {dt: dt}, {**cfg, "link_type": "dedupe_only", **wf}, td, validate_settings=False
+            )
         tf_sdfs = _register_wide_tf_lookups(con, lnk, tf_sources, temp_tf_tables)
         yield lnk
     finally:
@@ -183,7 +231,12 @@ def _linker_schema_types(linker: Linker, con: _Con) -> tuple[dict[str, str], dic
     lower: dict[str, str] = {}
     for alias, sdf in (getattr(linker, "_input_tables_dict", None) or {}).items():
         pn = getattr(sdf, "physical_name", None)
-        names = (str(alias), str(pn or ""), str(getattr(sdf, "templated_name", "")), str(getattr(sdf, "dataset_display_name", "")))
+        names = (
+            str(alias),
+            str(pn or ""),
+            str(getattr(sdf, "templated_name", "")),
+            str(getattr(sdf, "dataset_display_name", "")),
+        )
         if not isinstance(pn, str) or not pn or any(n.startswith("_fuse_dummy_wide_") for n in names):
             continue
         with contextlib.suppress(Exception):
@@ -220,20 +273,31 @@ def _cols_from_fixed_array_sql(sql_cond: str) -> set[str]:
 def _fixed_array_cmp_cols(linker: Linker) -> set[str]:
     cols: set[str] = set()
     for cmp in getattr(_c.get_settings_obj(linker), "comparisons", None) or ():
-        for lv in (cmp.get("comparison_levels") if isinstance(cmp, dict) else getattr(cmp, "comparison_levels", None)) or ():
+        for lv in (
+            cmp.get("comparison_levels") if isinstance(cmp, dict) else getattr(cmp, "comparison_levels", None)
+        ) or ():
             sql_cond = lv.get("sql_condition") if isinstance(lv, dict) else getattr(lv, "sql_condition", None)
             if isinstance(sql_cond, str):
                 cols.update(_cols_from_fixed_array_sql(sql_cond))
     return cols
 
 
-def _infer_fixed_double_arrays(pa_l: pa.Table, pa_r: pa.Table, recs_l: list[_Rec], recs_r: list[_Rec], schema_types: tuple[dict[str, str], dict[str, str]], target_cols: set[str]) -> dict[str, str]:
+def _infer_fixed_double_arrays(
+    pa_l: pa.Table,
+    pa_r: pa.Table,
+    recs_l: list[_Rec],
+    recs_r: list[_Rec],
+    schema_types: tuple[dict[str, str], dict[str, str]],
+    target_cols: set[str],
+) -> dict[str, str]:
     if not target_cols:
         return {}
     exact, lower = schema_types
     target_lower = {c.lower() for c in target_cols}
     num_cols = {f.name for f in (*pa_l.schema, *pa_r.schema) if _is_numeric_list_field(f)}
-    bad_cols = {f.name for f in (*pa_l.schema, *pa_r.schema) if not pa.types.is_null(f.type) and not _is_numeric_list_field(f)}
+    bad_cols = {
+        f.name for f in (*pa_l.schema, *pa_r.schema) if not pa.types.is_null(f.type) and not _is_numeric_list_field(f)
+    }
     inferred: dict[str, str] = {}
     for col in num_cols - bad_cols:
         if col not in target_cols and col.lower() not in target_lower:
@@ -250,7 +314,14 @@ def _infer_fixed_double_arrays(pa_l: pa.Table, pa_r: pa.Table, recs_l: list[_Rec
 
 
 def _typed_rel(
-    con: _Con, rel: duckdb.DuckDBPyRelation, null_cols: set[str], schema_types: tuple[dict[str, str], dict[str, str]], opp_types: dict[str, str], *, uid_col: str = "unique_id", fixed_arrays: dict[str, str] | None = None
+    con: _Con,
+    rel: duckdb.DuckDBPyRelation,
+    null_cols: set[str],
+    schema_types: tuple[dict[str, str], dict[str, str]],
+    opp_types: dict[str, str],
+    *,
+    uid_col: str = "unique_id",
+    fixed_arrays: dict[str, str] | None = None,
 ) -> duckdb.DuckDBPyRelation:
     exact, lower = schema_types
     fa = fixed_arrays or {}
@@ -267,9 +338,17 @@ def _typed_rel(
             exprs.append(f"NULL::{ctype} AS {qc}")
         elif arr_type is not None:
             exprs.append(f"TRY_CAST({qc} AS {arr_type}) AS {qc}")
-        elif st_type and (_FIXED_ARRAY_RE.search(st_type.strip()) or (col.lower() != uid_low and st_type.strip().upper() != cur_s.strip().upper())):
+        elif st_type and (
+            _FIXED_ARRAY_RE.search(st_type.strip())
+            or (col.lower() != uid_low and st_type.strip().upper() != cur_s.strip().upper())
+        ):
             exprs.append(f"TRY_CAST({qc} AS {st_type}) AS {qc}")
-        elif col.lower() != uid_low and st_type is None and opp_type and opp_type.strip().upper() != cur_s.strip().upper():
+        elif (
+            col.lower() != uid_low
+            and st_type is None
+            and opp_type
+            and opp_type.strip().upper() != cur_s.strip().upper()
+        ):
             wtype = _widen_type(con, cur_s, opp_type)
             exprs.append(f"TRY_CAST({qc} AS {wtype}) AS {qc}" if wtype.strip().upper() != cur_s.strip().upper() else qc)
         else:
@@ -277,13 +356,23 @@ def _typed_rel(
     return rel.project(", ".join(exprs)) if exprs else rel
 
 
-def _score_typed_batch(linker: Linker, recs_l: list[_Rec], recs_r: list[_Rec], *, single: bool = False) -> _c.SplinkDataFrame:
+def _score_typed_batch(
+    linker: Linker, recs_l: list[_Rec], recs_r: list[_Rec], *, single: bool = False
+) -> _c.SplinkDataFrame:
     if (con := _real_linker_con(linker)) is None:
-        return linker.inference.score_pair(recs_l[0], recs_r[0]) if single else linker.inference.score_pairs(recs_l, recs_r)
+        return (
+            linker.inference.score_pair(recs_l[0], recs_r[0])
+            if single
+            else linker.inference.score_pairs(recs_l, recs_r)
+        )
     pa_l, pa_r = pa.Table.from_pylist(recs_l), pa.Table.from_pylist(recs_r)
     rel_l, rel_r = con.from_arrow(pa_l), con.from_arrow(pa_r)
-    null_l = {f.name for f in pa_l.schema if pa.types.is_null(f.type)} | {c for c, t in zip(rel_l.columns, rel_l.types, strict=True) if str(t).upper() in ("SQLNULL", "NULL")}
-    null_r = {f.name for f in pa_r.schema if pa.types.is_null(f.type)} | {c for c, t in zip(rel_r.columns, rel_r.types, strict=True) if str(t).upper() in ("SQLNULL", "NULL")}
+    null_l = {f.name for f in pa_l.schema if pa.types.is_null(f.type)} | {
+        c for c, t in zip(rel_l.columns, rel_l.types, strict=True) if str(t).upper() in ("SQLNULL", "NULL")
+    }
+    null_r = {f.name for f in pa_r.schema if pa.types.is_null(f.type)} | {
+        c for c, t in zip(rel_r.columns, rel_r.types, strict=True) if str(t).upper() in ("SQLNULL", "NULL")
+    }
     types_l = {c: str(t) for c, t in zip(rel_l.columns, rel_l.types, strict=True) if c not in null_l}
     types_r = {c: str(t) for c, t in zip(rel_r.columns, rel_r.types, strict=True) if c not in null_r}
     st = _linker_schema_types(linker, con)
@@ -293,8 +382,14 @@ def _score_typed_batch(linker: Linker, recs_l: list[_Rec], recs_r: list[_Rec], *
     sdf_l: _c.SplinkDataFrame | None = None
     sdf_r: _c.SplinkDataFrame | None = None
     try:
-        sdf_l = api.register(_typed_rel(con, rel_l, null_l, st, types_r, uid_col=uid_col, fixed_arrays=fa), table_name=f"__splink__in_{uuid.uuid4().hex[:8]}")
-        sdf_r = api.register(_typed_rel(con, rel_r, null_r, st, types_l, uid_col=uid_col, fixed_arrays=fa), table_name=f"__splink__in_{uuid.uuid4().hex[:8]}")
+        sdf_l = api.register(
+            _typed_rel(con, rel_l, null_l, st, types_r, uid_col=uid_col, fixed_arrays=fa),
+            table_name=f"__splink__in_{uuid.uuid4().hex[:8]}",
+        )
+        sdf_r = api.register(
+            _typed_rel(con, rel_r, null_r, st, types_l, uid_col=uid_col, fixed_arrays=fa),
+            table_name=f"__splink__in_{uuid.uuid4().hex[:8]}",
+        )
         return linker.inference.score_pair(sdf_l, sdf_r) if single else linker.inference.score_pairs(sdf_l, sdf_r)
     finally:
         _c.drop_sdfs(sdf_l, sdf_r, force=True, evict_linker=linker)
@@ -314,7 +409,9 @@ def _format_waterfall_spec(th: _Rec, num_recs: int) -> _Rec:
 
 
 def score_pair_waterfall(linker: Linker, record_l: _Rec, record_r: _Rec) -> _Rec:
-    eff_lnk = _c.clone_linker_with_settings(linker, retain_matching_columns=True, retain_intermediate_calculation_columns=True)
+    eff_lnk = _c.clone_linker_with_settings(
+        linker, retain_matching_columns=True, retain_intermediate_calculation_columns=True
+    )
     pad = dict.fromkeys(record_l.keys() | record_r.keys())
     rec_l, rec_r = {**pad, **record_l}, {**pad, **record_r}
     res = None
@@ -325,8 +422,19 @@ def score_pair_waterfall(linker: Linker, record_l: _Rec, record_r: _Rec) -> _Rec
         else:
             mw, mp = _c.linker_prior_mw_mp(eff_lnk)
             uc, _ = _c.linker_uid_and_src_cols(eff_lnk, default_src=None)
-            recs = [{"match_weight": mw, "match_probability": mp, f"{uc}_l": rec_l.get(uc, 0), f"{uc}_r": rec_r.get(uc, 1), **{f"{k}_l": v for k, v in rec_l.items()}, **{f"{k}_r": v for k, v in rec_r.items()}}]
-        return _format_waterfall_spec(normalize_splink_chart_spec(eff_lnk.visualisations.waterfall_chart(recs)), len(recs))
+            recs = [
+                {
+                    "match_weight": mw,
+                    "match_probability": mp,
+                    f"{uc}_l": rec_l.get(uc, 0),
+                    f"{uc}_r": rec_r.get(uc, 1),
+                    **{f"{k}_l": v for k, v in rec_l.items()},
+                    **{f"{k}_r": v for k, v in rec_r.items()},
+                }
+            ]
+        return _format_waterfall_spec(
+            normalize_splink_chart_spec(eff_lnk.visualisations.waterfall_chart(recs)), len(recs)
+        )
     finally:
         _c.drop_sdfs(res)
 
@@ -349,7 +457,9 @@ def _collect_cfg_uid_hints(project_cfg: Mapping[str, Any], cfg_by_src: dict[str,
         extras.append(top.strip())
 
 
-def _wide_uid_hints(con: _Con, project_cfg: Mapping[str, Any] | None, input_tables: Any) -> tuple[dict[str, str], dict[str, str], list[str]]:
+def _wide_uid_hints(
+    con: _Con, project_cfg: Mapping[str, Any] | None, input_tables: Any
+) -> tuple[dict[str, str], dict[str, str], list[str]]:
     cfg_by_src: dict[str, str] = {}
     tbl_by_src: dict[str, str] = {}
     extras: list[str] = []
@@ -365,7 +475,9 @@ def _wide_uid_hints(con: _Con, project_cfg: Mapping[str, Any] | None, input_tabl
     return cfg_by_src, tbl_by_src, list(dict.fromkeys(extras))
 
 
-def _resolve_wide_uid(rec: _Rec, idx: int, uc: str, sc: str, cfg_by_src: dict[str, str], tbl_by_src: dict[str, str], extras: list[str]) -> Any:
+def _resolve_wide_uid(
+    rec: _Rec, idx: int, uc: str, sc: str, cfg_by_src: dict[str, str], tbl_by_src: dict[str, str], extras: list[str]
+) -> Any:
     src_val = v if (v := _pick_rec(rec, sc)) is not None else _pick_rec(rec, "source_dataset")
     src_canon = canonical_source_name(src_val.strip().lower()) if isinstance(src_val, str) and src_val.strip() else ""
     if src_canon and (pk := cfg_by_src.get(src_canon)) and (val := _pick_rec(rec, pk)) is not None:
@@ -397,7 +509,9 @@ def _canon_rec(rec: _Rec, cmap: dict[str, str]) -> _Rec:
     return out
 
 
-def score_pair_waterfall_from_settings(con: _Con, settings: _Rec, temp_dir: Path | str | None, record_l: _Rec, record_r: _Rec, **kw: Any) -> _Rec:
+def score_pair_waterfall_from_settings(
+    con: _Con, settings: _Rec, temp_dir: Path | str | None, record_l: _Rec, record_r: _Rec, **kw: Any
+) -> _Rec:
     uc = str(settings.get("unique_id_column_name") or "unique_id")
     ks, cmap = _canon_keys(uc, record_l, record_r, _extract_model_columns(settings))
     pad = dict.fromkeys(ks)
@@ -406,12 +520,19 @@ def score_pair_waterfall_from_settings(con: _Con, settings: _Rec, temp_dir: Path
         return score_pair_waterfall(lnk, {**pad, **_canon_rec(record_l, cmap)}, {**pad, **_canon_rec(record_r, cmap)})
 
 
-def _score_wide_microbatches(lnk: Linker, canon_pairs: Sequence[tuple[_Rec, _Rec]], pad: _Rec, uc: str) -> dict[tuple[str, str], _Rec]:
+def _score_wide_microbatches(
+    lnk: Linker, canon_pairs: Sequence[tuple[_Rec, _Rec]], pad: _Rec, uc: str
+) -> dict[tuple[str, str], _Rec]:
     scored: dict[tuple[str, str], _Rec] = {}
     if not _c.linker_has_comparisons(lnk):
         mw, mp = _c.linker_prior_mw_mp(lnk)
         for j, (clr, crr) in enumerate(canon_pairs):
-            scored[(f"__fuse_l_{j}", f"__fuse_r_{j}")] = {"match_weight": mw, "match_probability": mp, **{f"{k}_l": v for k, v in clr.items()}, **{f"{k}_r": v for k, v in crr.items()}}
+            scored[(f"__fuse_l_{j}", f"__fuse_r_{j}")] = {
+                "match_weight": mw,
+                "match_probability": mp,
+                **{f"{k}_l": v for k, v in clr.items()},
+                **{f"{k}_r": v for k, v in crr.items()},
+            }
         return scored
     for i in range(0, len(canon_pairs), 20):
         chk = canon_pairs[i : i + 20]
@@ -449,7 +570,9 @@ def _prior_mw_mp_from_settings(settings: _Rec) -> tuple[float, float]:
     return math.log2(p / (1.0 - p)), p
 
 
-def score_pairs_wide(con: _Con, settings: _Rec, temp_dir: Path | str | None, pairs: Sequence[tuple[_Rec, _Rec]], **kw: Any) -> list[_Rec]:
+def score_pairs_wide(
+    con: _Con, settings: _Rec, temp_dir: Path | str | None, pairs: Sequence[tuple[_Rec, _Rec]], **kw: Any
+) -> list[_Rec]:
     if not pairs:
         return []
     uc = str(settings.get("unique_id_column_name") or "unique_id")
@@ -464,7 +587,12 @@ def score_pairs_wide(con: _Con, settings: _Rec, temp_dir: Path | str | None, pai
         mw, mp = _prior_mw_mp_from_settings(settings)
         return [
             _merge_scored_wide_pair(
-                {"match_weight": mw, "match_probability": mp, **{f"{k}_l": v for k, v in clr.items()}, **{f"{k}_r": v for k, v in crr.items()}},
+                {
+                    "match_weight": mw,
+                    "match_probability": mp,
+                    **{f"{k}_l": v for k, v in clr.items()},
+                    **{f"{k}_r": v for k, v in crr.items()},
+                },
                 lr,
                 rr,
                 sc,
@@ -507,7 +635,12 @@ def _first_nonempty(r: _Rec, *keys: str, default: str) -> str:
 
 
 def _slt_row(row: _Rec, uc: str, sc: str, pcols: set[str], hidden_low: frozenset[str] = frozenset()) -> _Rec:
-    r = {k: v for k, v in row.items() if not k.startswith(("__row", "gamma_", "bf_")) and not (k.endswith(("_l", "_r")) and k[:-2].lower() in hidden_low)}
+    r = {
+        k: v
+        for k, v in row.items()
+        if not k.startswith(("__row", "gamma_", "bf_"))
+        and not (k.endswith(("_l", "_r")) and k[:-2].lower() in hidden_low)
+    }
     r[f"{uc}_l"] = _first_nonempty(r, f"{uc}_l", "unique_id_l", "uid_l", default="0")
     r[f"{uc}_r"] = _first_nonempty(r, f"{uc}_r", "unique_id_r", "uid_r", default="0")
     if f"{sc}_l" in r or f"{sc}_r" in r or "source_dataset_l" in r:
@@ -536,10 +669,21 @@ def _is_self_slt_row(r: _Rec, uc: str, sc: str) -> bool:
 
 
 def _strip_holdout_candidate_scores(recs: list[_Rec], uc: str, sc: str) -> list[_Rec]:
-    return [r if _is_self_slt_row(r, uc, sc) else {k: v for k, v in r.items() if k.lower() not in {"match_weight", "match_probability"} and not k.lower().startswith(("bf_", "tf_"))} for r in recs]
+    return [
+        r
+        if _is_self_slt_row(r, uc, sc)
+        else {
+            k: v
+            for k, v in r.items()
+            if k.lower() not in {"match_weight", "match_probability"} and not k.lower().startswith(("bf_", "tf_"))
+        }
+        for r in recs
+    ]
 
 
-def _orient_slt_rows(cleaned: list[_Rec], uc: str, sc: str, pcols: set[str], hidden_low: frozenset[str]) -> tuple[list[_Rec], list[_Rec]]:
+def _orient_slt_rows(
+    cleaned: list[_Rec], uc: str, sc: str, pcols: set[str], hidden_low: frozenset[str]
+) -> tuple[list[_Rec], list[_Rec]]:
     cnts: dict[tuple[str, str], int] = {}
     for r in cleaned:
         kl = (str(r.get(f"{sc}_l", "default")), str(r.get(f"{uc}_l", "")))
@@ -567,7 +711,13 @@ def _orient_slt_rows(cleaned: list[_Rec], uc: str, sc: str, pcols: set[str], hid
     return self_rows, oriented
 
 
-def _normalize_slt_inputs(comparisons_recs: list[_Rec], settings: _Rec, hidden_columns: Iterable[str] = (), *, model_cols: Sequence[str] | None = None) -> tuple[list[_Rec], _Rec]:
+def _normalize_slt_inputs(
+    comparisons_recs: list[_Rec],
+    settings: _Rec,
+    hidden_columns: Iterable[str] = (),
+    *,
+    model_cols: Sequence[str] | None = None,
+) -> tuple[list[_Rec], _Rec]:
     uc = str(settings.get("unique_id_column_name") or "unique_id")
     sc = str(settings.get("source_dataset_column_name") or "source_dataset")
     sn: _Rec = {
@@ -579,11 +729,17 @@ def _normalize_slt_inputs(comparisons_recs: list[_Rec], settings: _Rec, hidden_c
         **settings,
     }
     mc_low = {c.lower() for c in (model_cols if model_cols is not None else _extract_model_columns(sn))}
-    base_hidden = {"cluster", "ground_truth", "__fuse_truth_cluster", "__raw_rec_id"} | {str(c).strip().lower() for c in hidden_columns if c}
+    base_hidden = {"cluster", "ground_truth", "__fuse_truth_cluster", "__raw_rec_id"} | {
+        str(c).strip().lower() for c in hidden_columns if c
+    }
     hidden_low = frozenset(base_hidden - mc_low - {uc.lower(), sc.lower()})
     pcols = {uc}
     for r in comparisons_recs:
-        pcols.update(k[:-2] for k in r if k.endswith(("_l", "_r")) and not k.startswith(_SKIP_PFX) and k[:-2].lower() not in hidden_low)
+        pcols.update(
+            k[:-2]
+            for k in r
+            if k.endswith(("_l", "_r")) and not k.startswith(_SKIP_PFX) and k[:-2].lower() not in hidden_low
+        )
     if not (cleaned := [_slt_row(r, uc, sc, pcols, hidden_low) for r in comparisons_recs]):
         d0 = {f"{uc}_l": "0", f"{uc}_r": "0", "match_weight": 20.0, "match_probability": 1.0}
         d1 = {f"{uc}_l": "0", f"{uc}_r": "1", "match_weight": -10.0, "match_probability": 0.001}
@@ -628,7 +784,17 @@ def _extract_model_columns(nset: _Rec) -> list[str]:
     return mc
 
 
-def _slt_bridge_js(n_json: str, ac_j: str, vc_j: str, uc_j: str, sc_j: str, po_j: str, *, initial_scores_visible: bool = False, holdout_locked: bool = False) -> str:
+def _slt_bridge_js(
+    n_json: str,
+    ac_j: str,
+    vc_j: str,
+    uc_j: str,
+    sc_j: str,
+    po_j: str,
+    *,
+    initial_scores_visible: bool = False,
+    holdout_locked: bool = False,
+) -> str:
     hl_j = "true" if holdout_locked else "false"
     iv_j = "true" if initial_scores_visible and not holdout_locked else "false"
     return (
@@ -703,7 +869,11 @@ def _slt_bridge_js(n_json: str, ac_j: str, vc_j: str, uc_j: str, sc_j: str, po_j
 def _slt_body_header(n_attr: str, *, initial_vis: bool, holdout_locked: bool) -> str:
     b_cls = "" if initial_vis else ' class="scores-hidden"'
     b_disp = "none" if initial_vis else "block"
-    b_txt = "Blind Holdout Mode Locked — Model predictions hidden to prevent annotator bias" if holdout_locked else "Blind Review Mode Active — Model predictions hidden (press B or toggle Blind Mode to reveal)"
+    b_txt = (
+        "Blind Holdout Mode Locked — Model predictions hidden to prevent annotator bias"
+        if holdout_locked
+        else "Blind Review Mode Active — Model predictions hidden (press B or toggle Blind Mode to reveal)"
+    )
     return f'<body{b_cls}>\n<div id="fuse-labelling-tool-root" data-fuse-nonce="{n_attr}" style="display:none"><h3>FUSE Labelling Tool</h3></div>\n<div id="slt-blind-banner" style="display:{b_disp}">{b_txt}</div>'
 
 
@@ -715,12 +885,21 @@ def _stamp_script_nonces(raw_html: str, n_attr: str) -> str:
 def _cached_slt_template_parts(lt_dir_str: str, mount_preds: bool) -> tuple[str, ...]:
     lt_dir = Path(lt_dir_str)
     jfh: Any = _c.json_for_html
-    assets = {fn: p.read_text("utf-8") if (p := lt_dir / fn).is_file() else _c.read_splink_labelling_resource(fn) for fn in ("slt.js", "d3.js", "stdlib.js")}
+    assets = {
+        fn: p.read_text("utf-8") if (p := lt_dir / fn).is_file() else _c.read_splink_labelling_resource(fn)
+        for fn in ("slt.js", "d3.js", "stdlib.js")
+    }
     tpl_path = lt_dir / "template.html"
-    tpl = tpl_path.read_text(encoding="utf-8") if tpl_path.is_file() else _c.read_splink_labelling_resource("template.html")
+    tpl = (
+        tpl_path.read_text(encoding="utf-8")
+        if tpl_path.is_file()
+        else _c.read_splink_labelling_resource("template.html")
+    )
     tpl = tpl.replace('"@@{fuse_nonce}"', "@@{fuse_nonce_json}")
     tpl = _stamp_script_nonces(tpl, "@@{fuse_nonce}")
-    tpl = tpl.replace("<title>Splink Clerical Labelling Tool (FUSE Offline Bundle)</title>", "<title>FUSE Labelling Tool</title>")
+    tpl = tpl.replace(
+        "<title>Splink Clerical Labelling Tool (FUSE Offline Bundle)</title>", "<title>FUSE Labelling Tool</title>"
+    )
     tpl = tpl.replace("<body>", "@@{fuse_body_header}", 1).replace("</body>", "@@{fuse_body_tail}", 1)
     static_td: dict[str, str] = {
         "slt": assets["slt.js"],
@@ -735,7 +914,14 @@ def _cached_slt_template_parts(lt_dir_str: str, mount_preds: bool) -> tuple[str,
 
 
 def render_labelling_tool_html(
-    comparisons_recs: list[_Rec], settings: _Rec, nonce: str, show_predictions: bool = False, *, hidden_columns: Iterable[str] = (), holdout_locked: bool = False, parent_origin: str = "http://tauri.localhost"
+    comparisons_recs: list[_Rec],
+    settings: _Rec,
+    nonce: str,
+    show_predictions: bool = False,
+    *,
+    hidden_columns: Iterable[str] = (),
+    holdout_locked: bool = False,
+    parent_origin: str = "http://tauri.localhost",
 ) -> str:
     jfh: Any = _c.json_for_html
     mc = _extract_model_columns(settings)
@@ -756,7 +942,16 @@ def render_labelling_tool_html(
     initial_vis = bool(show_predictions) and not holdout_locked
     parts = _cached_slt_template_parts(str(lt_dir), mount_preds)
     hdr = _slt_body_header(n_attr, initial_vis=initial_vis, holdout_locked=holdout_locked)
-    bridge = _slt_bridge_js(n_json, str(jfh(ac)), str(jfh(vc)), str(jfh(uc)), str(jfh(sc)), str(jfh(eff_origin)), initial_scores_visible=initial_vis, holdout_locked=holdout_locked)
+    bridge = _slt_bridge_js(
+        n_json,
+        str(jfh(ac)),
+        str(jfh(vc)),
+        str(jfh(uc)),
+        str(jfh(sc)),
+        str(jfh(eff_origin)),
+        initial_scores_visible=initial_vis,
+        holdout_locked=holdout_locked,
+    )
     tail = f'{_FUSE_SLT_CSS}<script nonce="{n_attr}">\n{bridge}\n</script></body>'
     slots = {
         "pairwise_comparison_data": str(jfh(recs, cls=_c.EverythingEncoder)),

@@ -24,7 +24,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_cancel_store_jobs_timeout_returns_false_and_logs_warning(temp_project_store: ProjectStore, caplog: pytest.LogCaptureFixture) -> None:
+def test_cancel_store_jobs_timeout_returns_false_and_logs_warning(
+    temp_project_store: ProjectStore, caplog: pytest.LogCaptureFixture
+) -> None:
     """Verify cancel_store_jobs returns False and logs a warning when draining times out."""
     st = temp_project_store
     jm = JobManager()
@@ -99,7 +101,12 @@ def test_mark_done_cancel_race_branches(temp_project_store: ProjectStore) -> Non
         return orig_pub(et, d)
 
     try:
-        with patch.object(event_bus, "publish_sync", side_effect=_spy), patch.object(manager_mod, "invalidate_cache_sync", side_effect=lambda: jm.signal_cancel_flag("j_late_canc")):
+        with (
+            patch.object(event_bus, "publish_sync", side_effect=_spy),
+            patch.object(
+                manager_mod, "invalidate_cache_sync", side_effect=lambda: jm.signal_cancel_flag("j_late_canc")
+            ),
+        ):
             jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_late_canc")
             assert late_ev.wait(timeout=5.0)
             assert jm.wait_for_job_idle("j_late_canc", timeout=5.0)
@@ -130,7 +137,12 @@ def test_terminal_sse_after_cleanup_active_and_sleep_reset(temp_project_store: P
     def _spy_pub(et: str, d: dict[str, Any]) -> Any:
         jid = str(d.get("job_id") or "")
         if jid.startswith("j_term_") and et in ("job.done", "job.failed", "job.cancelled"):
-            snapshots[jid] = (et, jm.has_store_jobs(st), jm.is_job_id_free(jid), bool(sleep_calls and sleep_calls[-1] is False))
+            snapshots[jid] = (
+                et,
+                jm.has_store_jobs(st),
+                jm.is_job_id_free(jid),
+                bool(sleep_calls and sleep_calls[-1] is False),
+            )
             term_ev.set()
         return orig_pub(et, d)
 
@@ -140,14 +152,25 @@ def test_terminal_sse_after_cleanup_active_and_sleep_reset(temp_project_store: P
     def _canc_runner(_ctx: JobContext) -> None:
         raise JobCancelledException("runner stop")
 
-    cases: tuple[tuple[str, Callable[[JobContext], None]], ...] = (("j_term_done", lambda _c: None), ("j_term_fail", _fail_runner), ("j_term_canc", _canc_runner))
+    cases: tuple[tuple[str, Callable[[JobContext], None]], ...] = (
+        ("j_term_done", lambda _c: None),
+        ("j_term_fail", _fail_runner),
+        ("j_term_canc", _canc_runner),
+    )
     try:
-        with patch.object(manager_mod, "_set_thread_sleep_prevention", side_effect=_spy_sleep), patch.object(event_bus, "publish_sync", side_effect=_spy_pub):
+        with (
+            patch.object(manager_mod, "_set_thread_sleep_prevention", side_effect=_spy_sleep),
+            patch.object(event_bus, "publish_sync", side_effect=_spy_pub),
+        ):
             for jid, runner in cases:
                 term_ev.clear()
                 jm.submit_job(st, "predict", {}, runner, job_id=jid)
                 assert term_ev.wait(timeout=5.0)
-        assert snapshots == {"j_term_done": ("job.done", False, True, True), "j_term_fail": ("job.failed", False, True, True), "j_term_canc": ("job.cancelled", False, True, True)}
+        assert snapshots == {
+            "j_term_done": ("job.done", False, True, True),
+            "j_term_fail": ("job.failed", False, True, True),
+            "j_term_canc": ("job.cancelled", False, True, True),
+        }
     finally:
         jm.shutdown()
 
@@ -175,7 +198,10 @@ def test_enqueue_failure_marks_sqlite_row_failed(temp_project_store: ProjectStor
             assert not jm.has_store_jobs(st)
             assert jm.is_job_id_free("j_enq_fail")
 
-            with patch.object(jm, "_mark_job_status", side_effect=OSError("db unavailable")), pytest.raises(RuntimeError, match="queue boom"):
+            with (
+                patch.object(jm, "_mark_job_status", side_effect=OSError("db unavailable")),
+                pytest.raises(RuntimeError, match="queue boom"),
+            ):
                 jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_enq_dberr")
             assert not jm.has_store_jobs(st)
             assert jm.is_job_id_free("j_enq_dberr")
@@ -192,7 +218,13 @@ def test_enqueue_failure_marks_sqlite_row_failed(temp_project_store: ProjectStor
         ("unknown_kind_xyz", None),
     ],
 )
-def test_resolve_runner_prefixes_store_matches_and_cancel_errors(kind: str, expected: tuple[str, str] | None, temp_project_store: ProjectStore, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_resolve_runner_prefixes_store_matches_and_cancel_errors(
+    kind: str,
+    expected: tuple[str, str] | None,
+    temp_project_store: ProjectStore,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Verify train_*/predict_* runner fallbacks, _store_matches across ProjectStore instances, and cancel_job False paths."""
     fn = manager_mod._resolve_runner(kind)
     assert (None if fn is None else (fn.__module__, fn.__name__)) == expected
@@ -216,7 +248,12 @@ def test_resolve_runner_prefixes_store_matches_and_cancel_errors(kind: str, expe
                 sess.delete(row)
                 sess.commit()
 
-        with ProjectStore(st.project_dir) as st_same, ProjectStore(tmp_path / "other") as st_other, ProjectStore(":memory:", in_memory=True) as mem1, ProjectStore(":memory:", in_memory=True) as mem2:
+        with (
+            ProjectStore(st.project_dir) as st_same,
+            ProjectStore(tmp_path / "other") as st_other,
+            ProjectStore(":memory:", in_memory=True) as mem1,
+            ProjectStore(":memory:", in_memory=True) as mem2,
+        ):
             assert st is not st_same
             assert manager_mod._store_matches(st, st_same) is True
             assert manager_mod._store_matches(st, st_other) is False
@@ -228,7 +265,10 @@ def test_resolve_runner_prefixes_store_matches_and_cancel_errors(kind: str, expe
 
         assert jm.cancel_job("unknown_job_id") is False
         assert jm.cancel_job("j_same") is False
-        with caplog.at_level(logging.WARNING, logger="fused_engine.jobs.manager"), patch.object(manager_mod, "_cancel_in_db", side_effect=RuntimeError("sqlite locked")):
+        with (
+            caplog.at_level(logging.WARNING, logger="fused_engine.jobs.manager"),
+            patch.object(manager_mod, "_cancel_in_db", side_effect=RuntimeError("sqlite locked")),
+        ):
             assert jm.cancel_job("j_same") is False
         assert "Error cancelling job j_same in SQLite" in caplog.text
     finally:
@@ -277,8 +317,21 @@ def test_queued_cancel_cleans_active_state_and_allows_immediate_resubmit(temp_pr
         jm.shutdown()
 
 
-@pytest.mark.parametrize(("initial_status", "target_status"), [(None, "running"), (None, "failed"), ("cancelled", "running"), ("done", "running"), ("failed", "running"), ("cancelled", "failed"), ("done", "failed")])
-def test_mark_job_status_terminal_and_missing_guards(temp_project_store: ProjectStore, initial_status: str | None, target_status: str) -> None:
+@pytest.mark.parametrize(
+    ("initial_status", "target_status"),
+    [
+        (None, "running"),
+        (None, "failed"),
+        ("cancelled", "running"),
+        ("done", "running"),
+        ("failed", "running"),
+        ("cancelled", "failed"),
+        ("done", "failed"),
+    ],
+)
+def test_mark_job_status_terminal_and_missing_guards(
+    temp_project_store: ProjectStore, initial_status: str | None, target_status: str
+) -> None:
     """Verify _mark_job_status returns False without mutating terminal or missing SQLite rows."""
     st = temp_project_store
     jm = JobManager()
@@ -289,7 +342,12 @@ def test_mark_job_status_terminal_and_missing_guards(temp_project_store: Project
                 s.add(Job(id=jid, kind="predict", params_json={}, status=initial_status, error="orig_err", eta_s=12))
                 s.commit()
 
-        assert jm._mark_job_status(st, jid, target_status, error="new_err", started_at=datetime.now(UTC), finished_at=datetime.now(UTC)) is False
+        assert (
+            jm._mark_job_status(
+                st, jid, target_status, error="new_err", started_at=datetime.now(UTC), finished_at=datetime.now(UTC)
+            )
+            is False
+        )
         with st.get_sqlite_session() as s:
             row = s.get(Job, jid)
             if initial_status is None:
@@ -359,8 +417,13 @@ def test_worker_loop_skips_and_cleans_non_queued_meta(temp_project_store: Projec
         jm.shutdown()
 
 
-@pytest.mark.parametrize(("first_event", "first_exc"), [("job.done", None), ("job.failed", RuntimeError("boom")), ("job.cancelled", JobCancelledException("stop"))])
-def test_terminal_sse_resubmit_preserves_queued_job_across_finally(temp_project_store: ProjectStore, first_event: str, first_exc: Exception | None) -> None:
+@pytest.mark.parametrize(
+    ("first_event", "first_exc"),
+    [("job.done", None), ("job.failed", RuntimeError("boom")), ("job.cancelled", JobCancelledException("stop"))],
+)
+def test_terminal_sse_resubmit_preserves_queued_job_across_finally(
+    temp_project_store: ProjectStore, first_event: str, first_exc: Exception | None
+) -> None:
     """Verify resubmitting the same job_id inside terminal SSE callbacks survives _execute_ctx finally and runs to done."""
     st = temp_project_store
     jm = JobManager()
@@ -383,7 +446,9 @@ def test_terminal_sse_resubmit_preserves_queued_job_across_finally(temp_project_
             ctx_unbound_before_start.append(get_context_vars().get("job_id") is None)
         elif d.get("job_id") == jid and et == first_event and not resubmitted:
             resubmitted = True
-            jm.submit_job(st, "predict", {}, lambda _c: tracked_queued.append(jm.is_job_tracked(jid)), job_id=f"{jid}_gate")
+            jm.submit_job(
+                st, "predict", {}, lambda _c: tracked_queued.append(jm.is_job_tracked(jid)), job_id=f"{jid}_gate"
+            )
             jm.submit_job(st, "predict", {}, lambda _c: runs.append("second"), job_id=jid)
             tracked_queued.append(jm.is_job_tracked(jid))
         elif d.get("job_id") == jid and et == "job.done" and resubmitted:
@@ -465,7 +530,9 @@ def test_shutdown_timeout_allows_fresh_worker_for_subsequent_jobs(temp_project_s
         jm.shutdown()
 
 
-def test_f113_shutdown_blocks_concurrent_submit_resume_and_cancels_drained_queue(temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_f113_shutdown_blocks_concurrent_submit_resume_and_cancels_drained_queue(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify F-113: concurrent submit_job/resume_job during shutdown fail cleanly without orphaning workers or stranding queued jobs."""
     from fused_engine.errors import FuseProblemError
 

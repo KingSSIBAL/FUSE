@@ -12,7 +12,12 @@ import orjson
 from fastapi.responses import JSONResponse
 
 _JS_SAFE_MAX = (1 << 53) - 1
-_PRIMITIVE_ENCODERS: tuple[tuple[type | tuple[type, ...], Any], ...] = (((uuid.UUID, Path), str), (decimal.Decimal, float), ((set, frozenset), list), (bytes, lambda b: b.decode("utf-8", errors="replace")))
+_PRIMITIVE_ENCODERS: tuple[tuple[type | tuple[type, ...], Any], ...] = (
+    ((uuid.UUID, Path), str),
+    (decimal.Decimal, float),
+    ((set, frozenset), list),
+    (bytes, lambda b: b.decode("utf-8", errors="replace")),
+)
 
 
 def custom_orjson_default(obj: Any) -> Any:
@@ -54,4 +59,8 @@ class CustomORJSONResponse(JSONResponse):
         except TypeError as exc:
             if "53-bit" not in str(exc) and "64-bit" not in str(exc):
                 raise
-            return orjson.dumps(_coerce_oversized_ints(content), default=lambda o: _coerce_oversized_ints(custom_orjson_default(o)), option=opts)
+            return orjson.dumps(
+                _coerce_oversized_ints(content),
+                default=lambda o: _coerce_oversized_ints(custom_orjson_default(o)),
+                option=opts,
+            )

@@ -16,12 +16,24 @@ import sqlglot
 from splink import DuckDBAPI
 from sqlglot import exp
 
-from fused_engine.sqlutil import drop_rel, escape_identifier, normalize_link_mode, resolve_unique_id_col, validate_arrays_to_explode
+from fused_engine.sqlutil import (
+    drop_rel,
+    escape_identifier,
+    normalize_link_mode,
+    resolve_unique_id_col,
+    validate_arrays_to_explode,
+)
 
 from . import _compat as _c
 from .predict import create_splink_linker
 from .settings import _build_blocking_rule_creator, create_custom_blocking_rule
-from .type_align import describe_cols_types, deterministic_synth_uid_expr, project_union_targets, union_proj_exprs, widened_union_cols
+from .type_align import (
+    describe_cols_types,
+    deterministic_synth_uid_expr,
+    project_union_targets,
+    union_proj_exprs,
+    widened_union_cols,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -49,20 +61,29 @@ def _build_ba_brs(engine_sqls: Sequence[Any]) -> list[Any]:
 def _register_ba_sdfs(raw: Any, api: DuckDBAPI, use_t: list[str], kw: Mapping[str, Any]) -> tuple[list[Any], str]:
     tok, t_desc = uuid.uuid4().hex[:8], {t: describe_cols_types(raw, t) for t in use_t}
     cfg = kw.get("cfg") if isinstance(kw.get("cfg"), Mapping) else None
-    uid_col = str(kw.get("unique_id_col") or (resolve_unique_id_col(raw, use_t[0], cfg) if cfg is not None else "unique_id"))
+    uid_col = str(
+        kw.get("unique_id_col") or (resolve_unique_id_col(raw, use_t[0], cfg) if cfg is not None else "unique_id")
+    )
     t_col_sets = [{c.lower() for c, _ in t_desc[t]} for t in use_t]
     synth_uid = uid_col.lower() == "__fuse_uid" or not all(uid_col.lower() in cs for cs in t_col_sets)
     eff_in = "__fuse_uid" if synth_uid else uid_col
     if len(use_t) > 1 or synth_uid:
         rels, union_cols = project_union_targets(raw, {t: t for t in use_t}, t_desc, synth_uid=synth_uid)
         eff_uid = "__fuse_uid" if synth_uid else union_cols[eff_in.lower()][0]
-        return [api.register(rels[t], dataset_display_name=t, table_name=f"_fuse_ba_{i}_{tok}") for i, t in enumerate(use_t)], eff_uid
+        return [
+            api.register(rels[t], dataset_display_name=t, table_name=f"_fuse_ba_{i}_{tok}") for i, t in enumerate(use_t)
+        ], eff_uid
     eff_uid = next((c for c, _ in t_desc[use_t[0]] if c.lower() == eff_in.lower()), eff_in)
-    return [api.register(raw.table(t), dataset_display_name=t, table_name=f"_fuse_ba_{i}_{tok}") for i, t in enumerate(use_t)], eff_uid
+    return [
+        api.register(raw.table(t), dataset_display_name=t, table_name=f"_fuse_ba_{i}_{tok}")
+        for i, t in enumerate(use_t)
+    ], eff_uid
 
 
 @contextlib.contextmanager
-def _splink_blocking_sdfs(con: object, tables: list[str], engine_sqls: Sequence[Any], kw: Mapping[str, Any]) -> Iterator[tuple[list[Any], _Rec] | None]:
+def _splink_blocking_sdfs(
+    con: object, tables: list[str], engine_sqls: Sequence[Any], kw: Mapping[str, Any]
+) -> Iterator[tuple[list[Any], _Rec] | None]:
     raw: Any = getattr(con, "_raw", con)
     api, lt_in = DuckDBAPI(connection=raw), normalize_link_mode(kw.get("link_type"))
     multi = lt_in in ("link", "link_only", "link_and_dedupe") and len(tables) >= 2
@@ -73,7 +94,12 @@ def _splink_blocking_sdfs(con: object, tables: list[str], engine_sqls: Sequence[
         return
     sdfs, eff_uid = _register_ba_sdfs(raw, api, tables if multi else tables[:1], kw)
     try:
-        ak: _Rec = {"blocking_rules": brs, "link_type": lt, "unique_id_column_name": eff_uid, "record_sample_proportion": float(kw.get("record_sample_proportion", 1.0))}
+        ak: _Rec = {
+            "blocking_rules": brs,
+            "link_type": lt,
+            "unique_id_column_name": eff_uid,
+            "record_sample_proportion": float(kw.get("record_sample_proportion", 1.0)),
+        }
         yield sdfs, ak
     finally:
         with contextlib.suppress(Exception):
@@ -83,13 +109,17 @@ def _splink_blocking_sdfs(con: object, tables: list[str], engine_sqls: Sequence[
         _c.drop_created_tables(raw, api)
 
 
-def count_splink_comparisons_from_blocking_rules(con: object, tables: list[str], engine_sqls: Sequence[Any], **kw: Any) -> list[_Rec]:
+def count_splink_comparisons_from_blocking_rules(
+    con: object, tables: list[str], engine_sqls: Sequence[Any], **kw: Any
+) -> list[_Rec]:
     with _splink_blocking_sdfs(con, tables, engine_sqls, kw) as ctx:
         if ctx is None:
             return []
         sdfs, ak = ctx
         with SPLINK_BLOCKING_ANALYSIS_LOCK:
-            return cast("list[_Rec]", ba.count_comparisons_from_blocking_rules(sdfs if len(sdfs) > 1 else sdfs[0], **ak))
+            return cast(
+                "list[_Rec]", ba.count_comparisons_from_blocking_rules(sdfs if len(sdfs) > 1 else sdfs[0], **ak)
+            )
 
 
 def _rewrite_col_for_table(col: exp.Column, t_cols: set[str], t_idx: int, multi: bool) -> bool:
@@ -126,11 +156,20 @@ def _exploded_query_sql(q: str, arr_cols: Sequence[str], all_cols: Sequence[str]
     if not arr_cols:
         return f"({q})"
     arr_low = {c.lower() for c in arr_cols}
-    proj = ", ".join(f"unnest({escape_identifier(c)}) AS {escape_identifier(c)}" if c.lower() in arr_low else escape_identifier(c) for c in all_cols)
+    proj = ", ".join(
+        f"unnest({escape_identifier(c)}) AS {escape_identifier(c)}" if c.lower() in arr_low else escape_identifier(c)
+        for c in all_cols
+    )
     return f"(SELECT {proj} FROM ({q}))"  # noqa: S608
 
 
-def _multi_link_asymmetric_sql(ordered: Sequence[tuple[str, str]], ejc: Sequence[tuple[str, str]], arr_cols: Sequence[str], all_cols: Sequence[str], n_largest: int) -> str:
+def _multi_link_asymmetric_sql(
+    ordered: Sequence[tuple[str, str]],
+    ejc: Sequence[tuple[str, str]],
+    arr_cols: Sequence[str],
+    all_cols: Sequence[str],
+    n_largest: int,
+) -> str:
     n_k = len(ejc)
     key_names = ", ".join(f"key_{k}" for k in range(n_k))
     not_null = " AND ".join(f"key_{k} IS NOT NULL" for k in range(n_k))
@@ -140,10 +179,14 @@ def _multi_link_asymmetric_sql(ordered: Sequence[tuple[str, str]], ejc: Sequence
         base_q = _exploded_query_sql(q, arr_cols, all_cols)
         if idx < len(ordered) - 1:
             l_proj = ", ".join(f"({le}) AS key_{k}" for k, (le, _) in enumerate(ejc))
-            l_ctes.append(f"SELECT {idx} AS src_idx, {key_names}, COUNT(*)::HUGEINT AS c_l FROM (SELECT {l_proj} FROM {base_q}) WHERE {not_null} GROUP BY {key_names}")  # noqa: S608
+            l_ctes.append(
+                f"SELECT {idx} AS src_idx, {key_names}, COUNT(*)::HUGEINT AS c_l FROM (SELECT {l_proj} FROM {base_q}) WHERE {not_null} GROUP BY {key_names}"  # noqa: S608
+            )
         if idx > 0:
             r_proj = ", ".join(f"({re_}) AS key_{k}" for k, (_, re_) in enumerate(ejc))
-            r_ctes.append(f"SELECT {idx} AS src_idx, {key_names}, COUNT(*)::HUGEINT AS c_r FROM (SELECT {r_proj} FROM {base_q}) WHERE {not_null} GROUP BY {key_names}")  # noqa: S608
+            r_ctes.append(
+                f"SELECT {idx} AS src_idx, {key_names}, COUNT(*)::HUGEINT AS c_r FROM (SELECT {r_proj} FROM {base_q}) WHERE {not_null} GROUP BY {key_names}"  # noqa: S608
+            )
     l_keys = ", ".join(f"l.key_{k} AS key_{k}" for k in range(n_k))
     c_keys = ", ".join(f"c.key_{k} AS key_{k}" for k in range(n_k))
     join_lr = " AND ".join(f"l.key_{k} = r.key_{k}" for k in range(n_k))
@@ -162,7 +205,15 @@ def _multi_link_asymmetric_sql(ordered: Sequence[tuple[str, str]], ejc: Sequence
     )
 
 
-def _n_largest_blocks_multi_link(raw: Any, tbls: Sequence[str], queries: Sequence[str], all_cols: Sequence[str], engine_sql: str, n_largest: int, arrays_to_explode: Any) -> list[tuple[str, int]]:
+def _n_largest_blocks_multi_link(
+    raw: Any,
+    tbls: Sequence[str],
+    queries: Sequence[str],
+    all_cols: Sequence[str],
+    engine_sql: str,
+    n_largest: int,
+    arrays_to_explode: Any,
+) -> list[tuple[str, int]]:
     brc = create_custom_blocking_rule(engine_sql, arrays_to_explode=arrays_to_explode)
     br = brc.get_blocking_rule("duckdb")
     ejc = [(str(le), str(re_)) for le, re_ in (getattr(br, "_equi_join_conditions", None) or ())]
@@ -180,7 +231,9 @@ def _n_largest_blocks_multi_link(raw: Any, tbls: Sequence[str], queries: Sequenc
         for idx, q in enumerate(queries):
             base_q = _exploded_query_sql(q, arr_cols, all_cols)
             key_exprs = ", ".join(f"({le}) AS key_{k}" for k, (le, _) in enumerate(ejc))
-            src_ctes.append(f"SELECT {idx} AS __src_idx, {key_names}, COUNT(*)::HUGEINT AS c FROM (SELECT {key_exprs} FROM {base_q}) WHERE {not_null} GROUP BY {key_names}")  # noqa: S608
+            src_ctes.append(
+                f"SELECT {idx} AS __src_idx, {key_names}, COUNT(*)::HUGEINT AS c FROM (SELECT {key_exprs} FROM {base_q}) WHERE {not_null} GROUP BY {key_names}"  # noqa: S608
+            )
         agg_sql = (
             f"WITH per_src AS ({' UNION ALL '.join(src_ctes)}) "  # noqa: S608
             f"SELECT {key_names}, CAST(SUM(c) AS BIGINT) AS total_c "
@@ -188,10 +241,16 @@ def _n_largest_blocks_multi_link(raw: Any, tbls: Sequence[str], queries: Sequenc
             f"ORDER BY ((SUM(c) * SUM(c) - SUM(c * c)) // 2) DESC, total_c DESC LIMIT {int(n_largest)}"
         )
     rows = raw.execute(agg_sql).fetchall()
-    return [(ks, int(row[len(ejc)])) for row in rows if (ks := " - ".join(str(v) for v in row[: len(ejc)])) not in ("None", "NULL", "null", "")]
+    return [
+        (ks, int(row[len(ejc)]))
+        for row in rows
+        if (ks := " - ".join(str(v) for v in row[: len(ejc)])) not in ("None", "NULL", "null", "")
+    ]
 
 
-def compute_splink_n_largest_blocks(con: object, table_name: str | Sequence[str], engine_sql: str, where_valid: str, n_keys: int, **kw: Any) -> list[tuple[str, int]]:
+def compute_splink_n_largest_blocks(
+    con: object, table_name: str | Sequence[str], engine_sql: str, where_valid: str, n_keys: int, **kw: Any
+) -> list[tuple[str, int]]:
     raw: Any = getattr(con, "_raw", con)
     api = DuckDBAPI(connection=raw)
     n_largest = int(kw.get("n_largest", 10))
@@ -208,11 +267,16 @@ def compute_splink_n_largest_blocks(con: object, table_name: str | Sequence[str]
         queries.append(f"SELECT {', '.join(proj)} FROM {escape_identifier(t)} WHERE {w_t}")  # noqa: S608
     if lt in ("link", "link_only") and len(tbls) >= 3:
         all_cols = [cname for cname, _ in union_cols.values()]
-        return _n_largest_blocks_multi_link(raw, tbls, queries, all_cols, engine_sql, n_largest, kw.get("arrays_to_explode"))
+        return _n_largest_blocks_multi_link(
+            raw, tbls, queries, all_cols, engine_sql, n_largest, kw.get("arrays_to_explode")
+        )
     two_link = lt in ("link", "link_only") and len(tbls) == 2
     tok = uuid.uuid4().hex[:8]
     sdfs = (
-        [api.register(raw.sql(q), dataset_display_name=t, table_name=f"_fuse_sk_{i}_{tok}") for i, (t, q) in enumerate(zip(tbls, queries, strict=True))]
+        [
+            api.register(raw.sql(q), dataset_display_name=t, table_name=f"_fuse_sk_{i}_{tok}")
+            for i, (t, q) in enumerate(zip(tbls, queries, strict=True))
+        ]
         if two_link
         else [api.register(raw.sql(" UNION ALL ".join(queries)), table_name=f"_fuse_sk_{tok}")]
     )
@@ -220,12 +284,23 @@ def compute_splink_n_largest_blocks(con: object, table_name: str | Sequence[str]
     try:
         with SPLINK_BLOCKING_ANALYSIS_LOCK:
             br = create_custom_blocking_rule(engine_sql, arrays_to_explode=kw.get("arrays_to_explode"))
-            bsdf = ba.n_largest_blocks(sdfs if two_link else sdfs[0], blocking_rule=br, link_type="link_only" if two_link else "dedupe_only", n_largest=n_largest)
+            bsdf = ba.n_largest_blocks(
+                sdfs if two_link else sdfs[0],
+                blocking_rule=br,
+                link_type="link_only" if two_link else "dedupe_only",
+                n_largest=n_largest,
+            )
             rows = bsdf.as_record_list()
         if not rows:
             return []
-        kcols = [f"key_{i}" for i in range(n_keys) if f"key_{i}" in rows[0]] or [k for k in rows[0] if k.startswith("key_")]
-        return [(ks, int(r["count_l"]) + int(r["count_r"]) if two_link else max(int(r["count_l"]), int(r["count_r"]))) for r in rows if (ks := " - ".join(str(r[k]) for k in kcols)) not in ("None", "NULL", "null", "")]
+        kcols = [f"key_{i}" for i in range(n_keys) if f"key_{i}" in rows[0]] or [
+            k for k in rows[0] if k.startswith("key_")
+        ]
+        return [
+            (ks, int(r["count_l"]) + int(r["count_r"]) if two_link else max(int(r["count_l"]), int(r["count_r"])))
+            for r in rows
+            if (ks := " - ".join(str(r[k]) for k in kcols)) not in ("None", "NULL", "null", "")
+        ]
     finally:
         _c.drop_sdfs(bsdf, *sdfs, force=True)
         _c.drop_created_tables(raw, api)
@@ -242,7 +317,11 @@ def _clamp(val: float) -> float:
 
 
 def _is_fixed_m(lv: Any) -> bool:
-    return bool(lv.get("fix_m_probability", False)) if isinstance(lv, Mapping) else bool(getattr(lv, "_fix_m_probability", False))
+    return (
+        bool(lv.get("fix_m_probability", False))
+        if isinstance(lv, Mapping)
+        else bool(getattr(lv, "_fix_m_probability", False))
+    )
 
 
 def _raw_level_m(lv: Any) -> Any:
@@ -262,7 +341,9 @@ def _parse_fixed_values(fixed_lvs: Sequence[Any], total_levels: int, cname: str)
     for lv in fixed_lvs:
         val = _raw_level_m(lv)
         if not _is_finite_num(val) or not (PROB_EPSILON <= float(val) <= hi):
-            raise ValueError(f"Fixed m probabilities for comparison '{cname}' must be finite numbers in [{PROB_EPSILON}, {1.0 - PROB_EPSILON}].")
+            raise ValueError(
+                f"Fixed m probabilities for comparison '{cname}' must be finite numbers in [{PROB_EPSILON}, {1.0 - PROB_EPSILON}]."
+            )
         out.append((lv, float(val)))
     return out
 
@@ -277,9 +358,13 @@ def _validate_fixed_levels(nn: Sequence[Any], cname: str) -> tuple[list[tuple[An
     if mass > 1.0 + 1e-9:
         raise ValueError(f"Fixed m probabilities for comparison '{cname}' sum to {mass:.6f}, exceeding 1.0.")
     if not unfixed and abs(mass - 1.0) > 1e-9:
-        raise ValueError(f"Fixed m probabilities for comparison '{cname}' cover all levels and must sum to 1.0 (got {mass:.6f}).")
+        raise ValueError(
+            f"Fixed m probabilities for comparison '{cname}' cover all levels and must sum to 1.0 (got {mass:.6f})."
+        )
     if unfixed and mass > 1.0 - len(unfixed) * PROB_EPSILON + 1e-12:
-        raise ValueError(f"Fixed m probabilities for comparison '{cname}' leave insufficient residual mass for {len(unfixed)} unfixed level(s).")
+        raise ValueError(
+            f"Fixed m probabilities for comparison '{cname}' leave insufficient residual mass for {len(unfixed)} unfixed level(s)."
+        )
     return fixed, unfixed, mass
 
 
@@ -325,7 +410,9 @@ def _needs_simplex_project(fvals: Sequence[float], total_mass: float, *, all_fin
     return force_simplex or any(f <= PROB_EPSILON or f >= 1.0 - PROB_EPSILON for f in fvals)
 
 
-def _project_level_probs(targets: Sequence[dict[str, Any]], key: str, total_mass: float, *, force_simplex: bool = False) -> None:
+def _project_level_probs(
+    targets: Sequence[dict[str, Any]], key: str, total_mass: float, *, force_simplex: bool = False
+) -> None:
     if not targets:
         return
     raw = [lv.get(key) for lv in targets]
@@ -340,7 +427,9 @@ def _project_level_probs(targets: Sequence[dict[str, Any]], key: str, total_mass
             lv[key] = _clamp(f)
         return
     vals = [float(v) if _is_finite_num(v) else 0.0 for v in raw]
-    for lv, prob in zip(targets, _project_bounded_simplex(vals, max(len(targets) * PROB_EPSILON, total_mass)), strict=True):
+    for lv, prob in zip(
+        targets, _project_bounded_simplex(vals, max(len(targets) * PROB_EPSILON, total_mass)), strict=True
+    ):
         lv[key] = prob
 
 
@@ -356,7 +445,9 @@ def _clamp_u_levels(nn: list[dict[str, Any]]) -> None:
             lv["u_probability"] = clamped
             fixed_mass += clamped
     unfixed_u = [lv for lv in nn if not bool(lv.get("fix_u_probability", False))]
-    _project_level_probs(unfixed_u, "u_probability", max(len(unfixed_u) * PROB_EPSILON, 1.0 - fixed_mass), force_simplex=True)
+    _project_level_probs(
+        unfixed_u, "u_probability", max(len(unfixed_u) * PROB_EPSILON, 1.0 - fixed_mass), force_simplex=True
+    )
 
 
 def _clamp_comparison_levels(comp: Mapping[str, Any]) -> dict[str, Any]:
@@ -368,7 +459,9 @@ def _clamp_comparison_levels(comp: Mapping[str, Any]) -> dict[str, Any]:
     _clamp_u_levels(nn)
     if any(_is_fixed_m(lv) for lv in nn):
         _, unfixed, fixed_mass = _validate_fixed_levels(nn, str(cd.get("output_column_name") or ""))
-        _project_level_probs(unfixed, "m_probability", max(len(unfixed) * PROB_EPSILON, 1.0 - fixed_mass), force_simplex=True)
+        _project_level_probs(
+            unfixed, "m_probability", max(len(unfixed) * PROB_EPSILON, 1.0 - fixed_mass), force_simplex=True
+        )
     else:
         _project_level_probs(nn, "m_probability", 1.0)
     cd["comparison_levels"] = levels
@@ -425,10 +518,17 @@ def probe_em_rule_pair_count(linker: Any, blocking_rule: _Rule, record_sample_pr
         _c.drop_created_tables(con, linker, before)
 
 
-def estimate_u_using_random_sampling(linker: Linker, max_pairs: int | float = 5_000_000, seed: int | None = 42, **kw: Any) -> Linker:
+def estimate_u_using_random_sampling(
+    linker: Linker, max_pairs: int | float = 5_000_000, seed: int | None = 42, **kw: Any
+) -> Linker:
     before, con = _c.splink_table_names(linker), _c.get_linker_duckdb_con(linker)
     try:
-        linker.training.estimate_u_using_random_sampling(max_pairs=float(max(1, max_pairs)), seed=seed, min_count_per_level=int(kw.get("min_count_per_level", 10)), num_chunks=int(kw.get("num_chunks", 1)))
+        linker.training.estimate_u_using_random_sampling(
+            max_pairs=float(max(1, max_pairs)),
+            seed=seed,
+            min_count_per_level=int(kw.get("min_count_per_level", 10)),
+            num_chunks=int(kw.get("num_chunks", 1)),
+        )
         return clamp_linker_probabilities(linker)
     finally:
         if con is not None:
@@ -465,7 +565,9 @@ def _run_em_branch(linker: Linker, norm_rule: Any, ek: _Rec) -> Any:
         raise ValueError(f"Splink training exception: {e}") from e
 
 
-def estimate_parameters_using_expectation_maximisation(linker: Linker, blocking_rule: _Rule | None = None, **kw: Any) -> tuple[Any, Linker]:
+def estimate_parameters_using_expectation_maximisation(
+    linker: Linker, blocking_rule: _Rule | None = None, **kw: Any
+) -> tuple[Any, Linker]:
     if (rule := blocking_rule if blocking_rule is not None else kw.get("training_rule")) is None:
         raise ValueError("A blocking_rule or training_rule must be provided for EM estimation.")
     built = _build_blocking_rule_creator(rule)
@@ -500,16 +602,36 @@ def _chk_lbls(linker: Linker, tbl: str | None) -> tuple[_Con, str, str, set[str]
     uid_col, raw_src_col = _c.linker_uid_and_src_cols(linker, default_src="source_dataset")
     src_col = raw_src_col or "source_dataset"
     alias_map: dict[str, str] = {}
-    if uid_col.lower() != "unique_id" and f"{uid_col.lower()}_l" not in cnames and f"{uid_col.lower()}_r" not in cnames and "unique_id_l" in cnames and "unique_id_r" in cnames:
+    if (
+        uid_col.lower() != "unique_id"
+        and f"{uid_col.lower()}_l" not in cnames
+        and f"{uid_col.lower()}_r" not in cnames
+        and "unique_id_l" in cnames
+        and "unique_id_r" in cnames
+    ):
         alias_map.update(unique_id_l=f"{uid_col}_l", unique_id_r=f"{uid_col}_r")
-    if src_col.lower() != "source_dataset" and f"{src_col.lower()}_l" not in cnames and f"{src_col.lower()}_r" not in cnames and "source_dataset_l" in cnames and "source_dataset_r" in cnames:
+    if (
+        src_col.lower() != "source_dataset"
+        and f"{src_col.lower()}_l" not in cnames
+        and f"{src_col.lower()}_r" not in cnames
+        and "source_dataset_l" in cnames
+        and "source_dataset_r" in cnames
+    ):
         alias_map.update(source_dataset_l=f"{src_col}_l", source_dataset_r=f"{src_col}_r")
     need_alias = bool(alias_map)
-    ecols = ", ".join(f"{escape_identifier(cn)} AS {escape_identifier(alias_map[cn.lower()])}" if cn.lower() in alias_map else escape_identifier(cn) for r in ci if (cn := str(r[0])))
+    ecols = ", ".join(
+        f"{escape_identifier(cn)} AS {escape_identifier(alias_map[cn.lower()])}"
+        if cn.lower() in alias_map
+        else escape_identifier(cn)
+        for r in ci
+        if (cn := str(r[0]))
+    )
     return con, tbl, te, cnames, ecols, cnt, need_alias
 
 
-def _read_mu_nonnull_counts(con: _Con, linker: Linker, before: set[str]) -> tuple[bool, dict[tuple[str, int], float], dict[str, float]]:
+def _read_mu_nonnull_counts(
+    con: _Con, linker: Linker, before: set[str]
+) -> tuple[bool, dict[tuple[str, int], float], dict[str, float]]:
     mu_tbls = sorted(t for t in (_c.splink_table_names(linker) - before) if t.startswith("__splink__m_u_counts_"))
     level_counts: dict[tuple[str, int], float] = {}
     comp_counts: dict[str, float] = {}
@@ -530,7 +652,9 @@ def _read_mu_nonnull_counts(con: _Con, linker: Linker, before: set[str]) -> tupl
     return bool(mu_tbls), level_counts, comp_counts
 
 
-def _prepare_positive_labels_target(con: _Con, tbl: str, te: str, cnames: set[str], ecols: str, pos_cnt: int, need_alias: bool) -> tuple[str, str | None, int]:
+def _prepare_positive_labels_target(
+    con: _Con, tbl: str, te: str, cnames: set[str], ecols: str, pos_cnt: int, need_alias: bool
+) -> tuple[str, str | None, int]:
     if "clerical_match_score" not in cnames and not need_alias:
         return tbl, None, pos_cnt
     pos_tbl = f"_fuse_pos_labels_{uuid.uuid4().hex[:8]}"
@@ -553,7 +677,15 @@ def _shrink_level_m(c_k: float, n_c: float, reg: float, alpha_0: float) -> float
 
 
 def _shrink_comparison_m_dict(
-    comp_d: Mapping[str, Any], cv_vals: Sequence[int], pr: Sequence[float | None], *, has_mu: bool, level_counts: Mapping[tuple[str, int], float], comp_counts: Mapping[str, float], pos_cnt: int, alpha_0: float
+    comp_d: Mapping[str, Any],
+    cv_vals: Sequence[int],
+    pr: Sequence[float | None],
+    *,
+    has_mu: bool,
+    level_counts: Mapping[tuple[str, int], float],
+    comp_counts: Mapping[str, float],
+    pos_cnt: int,
+    alpha_0: float,
 ) -> dict[str, Any]:
     cd = dict(comp_d)
     raw_levels = cd.get("comparison_levels")
@@ -569,10 +701,20 @@ def _shrink_comparison_m_dict(
         return cd
     unfixed = [(lv, cv, pv) for lv, cv, pv in zip(nn, cv_vals, pr, strict=True) if not _is_fixed_m(lv)]
     residual_mass = max(len(unfixed) * PROB_EPSILON, 1.0 - sum_fixed)
-    raw_regs = [float(pv) if pv is not None and _is_finite_num(pv) and pv > 0.0 else (1.0 / len(unfixed)) for _, _, pv in unfixed]
+    raw_regs = [
+        float(pv) if pv is not None and _is_finite_num(pv) and pv > 0.0 else (1.0 / len(unfixed))
+        for _, _, pv in unfixed
+    ]
     reg_sum = sum(raw_regs)
     norm_regs = [r / reg_sum for r in raw_regs] if reg_sum > 0.0 else [1.0 / len(unfixed)] * len(unfixed)
-    counts = [0.0] * len(unfixed) if n_c <= 0.0 else [level_counts.get((cname, cv), 0.0) if has_mu else n_c * float(_c.safe_level_probabilities(lv)[0] or 0.0) for lv, cv, _ in unfixed]
+    counts = (
+        [0.0] * len(unfixed)
+        if n_c <= 0.0
+        else [
+            level_counts.get((cname, cv), 0.0) if has_mu else n_c * float(_c.safe_level_probabilities(lv)[0] or 0.0)
+            for lv, cv, _ in unfixed
+        ]
+    )
     n_unfixed = sum(counts)
     raw_post = [_shrink_level_m(c_k, n_unfixed, nreg, alpha_0) for c_k, nreg in zip(counts, norm_regs, strict=True)]
     for (lv, _, _), prob in zip(unfixed, _project_bounded_simplex(raw_post, residual_mass), strict=True):
@@ -589,7 +731,9 @@ def estimate_m_from_pairwise_labels(linker: Linker, labels_table_name: str | Non
     comps = list(getattr(_c.get_settings_obj(linker), "comparisons", None) or ())
     try:
         tgt, pos_tbl, pos_cnt = _prepare_positive_labels_target(con, tbl, te, cnames, ecols, pos_cnt, need_alias)
-        nn_list = [[lv for lv in getattr(c, "comparison_levels", ()) if not getattr(lv, "is_null_level", False)] for c in comps]
+        nn_list = [
+            [lv for lv in getattr(c, "comparison_levels", ()) if not getattr(lv, "is_null_level", False)] for c in comps
+        ]
         priors = [[_c.safe_level_probabilities(lv, raw=False)[0] for lv in nn] for nn in nn_list]
         cv_lists = [[int(getattr(lv, "comparison_vector_value", -1)) for lv in nn] for nn in nn_list]
         for comp, nn in zip(comps, nn_list, strict=True):
@@ -597,7 +741,19 @@ def estimate_m_from_pairwise_labels(linker: Linker, labels_table_name: str | Non
         cast("Any", linker.training).estimate_m_from_pairwise_labels(tgt)
         has_mu, level_counts, comp_counts = _read_mu_nonnull_counts(con, linker, before)
         if pos_cnt > 0 and isinstance(comp_dicts := _c.linker_settings_dict(linker).get("comparisons"), list):
-            patched = [_shrink_comparison_m_dict(cd, cvs, pr, has_mu=has_mu, level_counts=level_counts, comp_counts=comp_counts, pos_cnt=pos_cnt, alpha_0=alpha_0) for cd, cvs, pr in zip(comp_dicts, cv_lists, priors, strict=True)]
+            patched = [
+                _shrink_comparison_m_dict(
+                    cd,
+                    cvs,
+                    pr,
+                    has_mu=has_mu,
+                    level_counts=level_counts,
+                    comp_counts=comp_counts,
+                    pos_cnt=pos_cnt,
+                    alpha_0=alpha_0,
+                )
+                for cd, cvs, pr in zip(comp_dicts, cv_lists, priors, strict=True)
+            ]
             linker = cast("Linker", _c.clone_linker_with_settings(linker, comparisons=patched))
         return clamp_linker_probabilities(linker)
     finally:
@@ -606,7 +762,11 @@ def estimate_m_from_pairwise_labels(linker: Linker, labels_table_name: str | Non
 
 
 def _resolve_prior_uid(con: _Con, table_name: str, cl: dict[str, str], kw: dict[str, Any]) -> str | None:
-    if isinstance(raw_kw := kw.get("unique_id_column_name"), str) and raw_kw.strip() and (hit := cl.get(raw_kw.strip().lower())):
+    if (
+        isinstance(raw_kw := kw.get("unique_id_column_name"), str)
+        and raw_kw.strip()
+        and (hit := cl.get(raw_kw.strip().lower()))
+    ):
         return hit
     if hit := cl.get("unique_id") or cl.get("id"):
         return hit
@@ -640,31 +800,55 @@ def _prior_candidate_denom(cnts: Sequence[int], link_type: str) -> int:
     return (tot * (tot - 1)) // 2
 
 
-def _union_dedupe_prior_rel(con: _Con, non_empty_map: Mapping[str, Any], t_desc: Mapping[str, list[tuple[str, str]]], skip_src: frozenset[str]) -> duckdb.DuckDBPyRelation:
+def _union_dedupe_prior_rel(
+    con: _Con, non_empty_map: Mapping[str, Any], t_desc: Mapping[str, list[tuple[str, str]]], skip_src: frozenset[str]
+) -> duckdb.DuckDBPyRelation:
     tgt_map, union_cols = project_union_targets(con, non_empty_map, t_desc, synth_uid=True, skip_src_cols=skip_src)
     u_cols_sql = ", ".join(escape_identifier(cn) for cn, _ in union_cols.values())
-    tagged = [rel.project(f"concat('{idx}:', CAST(__fuse_uid AS VARCHAR)) AS __fuse_uid" + (f", {u_cols_sql}" if u_cols_sql else "")) for idx, rel in enumerate(tgt_map.values())]
+    tagged = [
+        rel.project(
+            f"concat('{idx}:', CAST(__fuse_uid AS VARCHAR)) AS __fuse_uid" + (f", {u_cols_sql}" if u_cols_sql else "")
+        )
+        for idx, rel in enumerate(tgt_map.values())
+    ]
     unioned = tagged[0]
     for r in tagged[1:]:
         unioned = unioned.union(r)
     return unioned
 
 
-def _build_prior_targets(con: _Con, table_name: str, cols: list[str], cl: dict[str, str], kw: dict[str, Any], non_empty_map: Mapping[str, Any]) -> tuple[str, Any, str]:
+def _build_prior_targets(
+    con: _Con,
+    table_name: str,
+    cols: list[str],
+    cl: dict[str, str],
+    kw: dict[str, Any],
+    non_empty_map: Mapping[str, Any],
+) -> tuple[str, Any, str]:
     del cols
     uc = _resolve_prior_uid(con, table_name, cl, kw)
     link_type = normalize_link_mode(kw.get("link_type"))
-    src_col_low = str(kw.get("source_dataset_column_name") or (kw.get("cfg") or {}).get("source_dataset_column_name") or "source_dataset").lower()
+    src_col_low = str(
+        kw.get("source_dataset_column_name")
+        or (kw.get("cfg") or {}).get("source_dataset_column_name")
+        or "source_dataset"
+    ).lower()
     skip_src = frozenset({"source_dataset", src_col_low})
     if len(non_empty_map) > 1:
         t_desc = {k: describe_cols_types(con, v) for k, v in non_empty_map.items()}
         if link_type in ("dedupe", "dedupe_only"):
-            return "__fuse_uid", {"_prior": _union_dedupe_prior_rel(con, non_empty_map, t_desc, skip_src)}, "dedupe_only"
+            return (
+                "__fuse_uid",
+                {"_prior": _union_dedupe_prior_rel(con, non_empty_map, t_desc, skip_src)},
+                "dedupe_only",
+            )
         if uc is not None and not all(uc.lower() in {c.lower() for c, _ in cs} for cs in t_desc.values()):
             uc = None
         lt = "link_only" if link_type in ("link", "link_only") else link_type
         synth_uid = uc is None
-        tgt_map, union_cols = project_union_targets(con, non_empty_map, t_desc, synth_uid=synth_uid, skip_src_cols=skip_src)
+        tgt_map, union_cols = project_union_targets(
+            con, non_empty_map, t_desc, synth_uid=synth_uid, skip_src_cols=skip_src
+        )
         eff_uc = "__fuse_uid" if synth_uid or uc is None else union_cols[uc.lower()][0]
         return eff_uc, tgt_map, lt
     only_tbl = next(iter(non_empty_map.values())) if len(non_empty_map) == 1 else table_name
@@ -686,7 +870,12 @@ def _resolve_prior_rules(cols: list[str], cl: dict[str, str], deterministic_matc
         raw_rules: list[Any] = [f"l.{escape_identifier(c)} = r.{escape_identifier(c)}"] if c else []
     else:
         raw_rules = [dr] if isinstance(dr, (str, _c.BlockingRuleCreator, dict)) else list(dr)
-    return [x for r in raw_rules if r and (not isinstance(r, str) or r.strip()) and (b := _build_blocking_rule_creator(r)) for x in (b if isinstance(b, list) else [b])]
+    return [
+        x
+        for r in raw_rules
+        if r and (not isinstance(r, str) or r.strip()) and (b := _build_blocking_rule_creator(r))
+        for x in (b if isinstance(b, list) else [b])
+    ]
 
 
 def _probe_prior_counts(con: _Con, table_name: str, it_map: Mapping[str, Any]) -> tuple[int, dict[str, Any], list[int]]:
@@ -712,7 +901,11 @@ def _cleanup_prior_linker(con: _Con, lnk: Any, table_name: str, input_tables: An
         getattr(con, "_raw", con).unregister("result_df")
     drop_rel(con, "result_df")
     if lnk is not None:
-        extra = input_tables.values() if isinstance(input_tables, dict) else (input_tables if isinstance(input_tables, (list, tuple, set)) else ())
+        extra = (
+            input_tables.values()
+            if isinstance(input_tables, dict)
+            else (input_tables if isinstance(input_tables, (list, tuple, set)) else ())
+        )
         caller_tbls = {table_name, *extra}
         for s in (getattr(lnk, "_input_tables_dict", None) or {}).values():
             if getattr(s, "physical_name", None) not in caller_tbls:
@@ -720,11 +913,17 @@ def _cleanup_prior_linker(con: _Con, lnk: Any, table_name: str, input_tables: An
     _c.drop_created_tables(con, lnk)
 
 
-def _run_prior_linker_estimate(con: _Con, tgt: Any, lt: str, uc: str, rules: list[Any], recall: float, tot: int, rsp: float) -> tuple[Any, float]:
-    lnk = create_splink_linker(con, tgt, {"link_type": lt, "unique_id_column_name": uc, "comparisons": []}, validate_settings=False)
+def _run_prior_linker_estimate(
+    con: _Con, tgt: Any, lt: str, uc: str, rules: list[Any], recall: float, tot: int, rsp: float
+) -> tuple[Any, float]:
+    lnk = create_splink_linker(
+        con, tgt, {"link_type": lt, "unique_id_column_name": uc, "comparisons": []}, validate_settings=False
+    )
     try:
         with SPLINK_BLOCKING_ANALYSIS_LOCK:
-            lnk.training.estimate_probability_two_random_records_match(rules, recall=recall, record_sample_proportion=1.0 if tot <= 100_000 else rsp)
+            lnk.training.estimate_probability_two_random_records_match(
+                rules, recall=recall, record_sample_proportion=1.0 if tot <= 100_000 else rsp
+            )
     except ValueError as ve:
         if "recall must be at least" in str(ve):
             return lnk, 1.0 - 1e-9
@@ -733,11 +932,15 @@ def _run_prior_linker_estimate(con: _Con, tgt: Any, lt: str, uc: str, rules: lis
     return lnk, float(max(1e-9, min(1.0 - 1e-9, float(rp) if _is_finite_num(rp) else 0.0001)))
 
 
-def estimate_probability_two_random_records_match(con: _Con, table_name: str, deterministic_matching_rules: Any = None, recall: float = 1.0, **kw: Any) -> float:
+def estimate_probability_two_random_records_match(
+    con: _Con, table_name: str, deterministic_matching_rules: Any = None, recall: float = 1.0, **kw: Any
+) -> float:
     rsp = float(kw.get("record_sample_proportion", 1.0))
     input_tables = kw.get("input_tables")
     if not (0.0 < recall <= 1.0) or not (0.0 < rsp <= 1.0):
-        raise ValueError(f"{'recall' if not (0.0 < recall <= 1.0) else 'record_sample_proportion'} must be in (0.0, 1.0]")
+        raise ValueError(
+            f"{'recall' if not (0.0 < recall <= 1.0) else 'record_sample_proportion'} must be in (0.0, 1.0]"
+        )
     it_map = _normalize_prior_input_map(input_tables)
     tot, non_empty_map, active_cnts = _probe_prior_counts(con, table_name, it_map)
     if tot == 0:

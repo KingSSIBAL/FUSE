@@ -24,13 +24,33 @@ from fused_engine.app import create_app
 from fused_engine.errors import FuseProblemError
 from fused_engine.ingest import IngestPipeline, get_source_preview
 from fused_engine.jobs.context import JobContext
-from fused_engine.schemas import LttConfig, MetablockingConfig, ProjectConfigV1, SurvivorshipConfig, upcast_project_config
-from fused_engine.storage.manifest import CURRENT_FORMAT_VERSION, MANIFEST_FILENAME, parse_semver, validate_or_create_manifest
+from fused_engine.schemas import (
+    LttConfig,
+    MetablockingConfig,
+    ProjectConfigV1,
+    SurvivorshipConfig,
+    upcast_project_config,
+)
+from fused_engine.storage.manifest import (
+    CURRENT_FORMAT_VERSION,
+    MANIFEST_FILENAME,
+    parse_semver,
+    validate_or_create_manifest,
+)
 from fused_engine.storage.models import ClusterTombstone, Job, JobCheckpoint
 from fused_engine.storage.store import ProjectStore, duckdb_platform_dir
 
 
-@pytest.mark.parametrize(("plat", "mach", "expected"), [("win32", "AMD64", "windows_amd64"), ("darwin", "arm64", "osx_arm64"), ("darwin", "x86_64", "osx_amd64"), ("linux", "aarch64", "linux_arm64"), ("linux", "x86_64", "linux_amd64")])
+@pytest.mark.parametrize(
+    ("plat", "mach", "expected"),
+    [
+        ("win32", "AMD64", "windows_amd64"),
+        ("darwin", "arm64", "osx_arm64"),
+        ("darwin", "x86_64", "osx_amd64"),
+        ("linux", "aarch64", "linux_arm64"),
+        ("linux", "x86_64", "linux_amd64"),
+    ],
+)
 def test_duckdb_platform_dir_mapping(monkeypatch: pytest.MonkeyPatch, plat: str, mach: str, expected: str) -> None:
     import platform
     import sys
@@ -53,7 +73,9 @@ def test_manifest_creation_and_fail_closed_on_newer_versions(tmp_path: Path) -> 
     for newer in ("0.5.1", "0.6.0", "1.0.0"):
         bad_proj = tmp_path / f"proj_{newer.replace('.', '_')}"
         bad_proj.mkdir()
-        (bad_proj / MANIFEST_FILENAME).write_text(json.dumps({"format_version": newer, "app_version": newer, "schema_version": "2.0.0"}), encoding="utf-8")
+        (bad_proj / MANIFEST_FILENAME).write_text(
+            json.dumps({"format_version": newer, "app_version": newer, "schema_version": "2.0.0"}), encoding="utf-8"
+        )
         with pytest.raises(FuseProblemError) as exc_info:
             ProjectStore.open_project(bad_proj)
         assert exc_info.value.status_code == 409
@@ -142,7 +164,9 @@ def test_migration_120_to_130_and_fail_closed_backup(tmp_path: Path, monkeypatch
     db_fail = tmp_path / "fail_closed" / "project.sqlite"
     db_fail.parent.mkdir()
     _create_v12_db(db_fail)
-    monkeypatch.setattr(sdb, "backup_sqlite", lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left")))
+    monkeypatch.setattr(
+        sdb, "backup_sqlite", lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left"))
+    )
     eng_fail = sdb.create_sqlite_engine(db_fail)
     try:
         with pytest.raises(FuseProblemError) as exc_info:
@@ -150,7 +174,9 @@ def test_migration_120_to_130_and_fail_closed_backup(tmp_path: Path, monkeypatch
         assert exc_info.value.code == "MIGRATION_BACKUP_FAILED"
         with eng_fail.connect() as conn:
             assert conn.execute(text("SELECT schema_version FROM meta WHERE id = 1")).scalar() == "1.2.0"
-            tbl = conn.execute(text("SELECT name FROM sqlite_master WHERE type='table' AND name='cluster_tombstones'")).fetchone()
+            tbl = conn.execute(
+                text("SELECT name FROM sqlite_master WHERE type='table' AND name='cluster_tombstones'")
+            ).fetchone()
             assert tbl is None
     finally:
         eng_fail.dispose()
@@ -284,13 +310,17 @@ def test_portable_project_move_preserves_checkpoints_and_views(tmp_path: Path) -
         assert con.execute("SELECT COUNT(*) FROM clusters").fetchone() == (2,)
 
 
-def test_legacy_v04_open_project_manifest_written_only_after_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_legacy_v04_open_project_manifest_written_only_after_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     legacy_dir = tmp_path / "legacy_v04_proj"
     legacy_dir.mkdir()
     _create_v12_db(legacy_dir / "project.sqlite")
     assert not (legacy_dir / MANIFEST_FILENAME).exists()
 
-    monkeypatch.setattr(sdb, "backup_sqlite", lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left")))
+    monkeypatch.setattr(
+        sdb, "backup_sqlite", lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left"))
+    )
     with pytest.raises(FuseProblemError) as fail_exc:
         ProjectStore.open_project(legacy_dir)
     assert fail_exc.value.code == "MIGRATION_BACKUP_FAILED"
@@ -305,10 +335,17 @@ def test_legacy_v04_open_project_manifest_written_only_after_migration(tmp_path:
         assert manifest["schema_version"] == "1.3.0"
         with st.get_sqlite_engine().connect() as conn:
             assert conn.execute(text("SELECT schema_version FROM meta WHERE id = 1")).scalar() == "1.3.0"
-            assert conn.execute(text("SELECT name FROM sqlite_master WHERE type='table' AND name='cluster_tombstones'")).fetchone() is not None
+            assert (
+                conn.execute(
+                    text("SELECT name FROM sqlite_master WHERE type='table' AND name='cluster_tombstones'")
+                ).fetchone()
+                is not None
+            )
 
 
-def test_preview_fallback_resolves_relative_file_path_outside_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_preview_fallback_resolves_relative_file_path_outside_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     other_cwd = tmp_path / "unrelated_cwd"
     other_cwd.mkdir()
     proj_dir = tmp_path / "rel_preview_proj"

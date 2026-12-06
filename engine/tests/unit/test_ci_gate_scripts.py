@@ -52,23 +52,45 @@ def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: 
     (root / "site/assets").mkdir(parents=True, exist_ok=True)
     (root / "package.json").write_text(json.dumps({"version": version}), encoding="utf-8")
     (root / "apps/desktop/package.json").write_text(json.dumps({"version": version}), encoding="utf-8")
-    (root / "apps/desktop/src-tauri/Cargo.toml").write_text(f'[package]\nname = "fuse-desktop"\nversion = "{version}"\n', encoding="utf-8")
+    (root / "apps/desktop/src-tauri/Cargo.toml").write_text(
+        f'[package]\nname = "fuse-desktop"\nversion = "{version}"\n', encoding="utf-8"
+    )
     (root / "apps/desktop/src-tauri/tauri.conf.json").write_text(json.dumps({"version": version}), encoding="utf-8")
-    (root / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text(f'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><assemblyIdentity version="{version}.0" name="FUSE"/></assembly>', encoding="utf-8")
-    (root / "apps/desktop/src-tauri/src/supervisor.rs").write_text(f'fn default_version() -> String {{ "{version}".to_string() }}\n', encoding="utf-8")
-    (root / "engine/pyproject.toml").write_text(f'[project]\nname = "fused-engine"\nversion = "{version}"\n', encoding="utf-8")
+    (root / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text(
+        f'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><assemblyIdentity version="{version}.0" name="FUSE"/></assembly>',
+        encoding="utf-8",
+    )
+    (root / "apps/desktop/src-tauri/src/supervisor.rs").write_text(
+        f'fn default_version() -> String {{ "{version}".to_string() }}\n', encoding="utf-8"
+    )
+    (root / "engine/pyproject.toml").write_text(
+        f'[project]\nname = "fused-engine"\nversion = "{version}"\n', encoding="utf-8"
+    )
     (root / "engine/src/fused_engine/__init__.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
-    (root / "CITATION.cff").write_text(f'cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nversion: "{version}"\ndate-released: "{rel_date}"\nlicense: "GPL-3.0-or-later"\n', encoding="utf-8")
-    (root / "site/cite.html").write_text(f'<pre id="cff-download-source">\nversion: "{version}"\ndate-released: "{rel_date}"\n</pre>\n', encoding="utf-8")
-    (root / "site/assets/citation-studio.js").write_text(f'const CFF = `\nversion: "{version}"\ndate-released: "{rel_date}"\n`;\n', encoding="utf-8")
+    (root / "CITATION.cff").write_text(
+        f'cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nversion: "{version}"\ndate-released: "{rel_date}"\nlicense: "GPL-3.0-or-later"\n',
+        encoding="utf-8",
+    )
+    (root / "site/cite.html").write_text(
+        f'<pre id="cff-download-source">\nversion: "{version}"\ndate-released: "{rel_date}"\n</pre>\n', encoding="utf-8"
+    )
+    (root / "site/assets/citation-studio.js").write_text(
+        f'const CFF = `\nversion: "{version}"\ndate-released: "{rel_date}"\n`;\n', encoding="utf-8"
+    )
     major_minor = ".".join(version.split(".")[:2])
-    (root / "site/index.html").write_text(f'<span class="version-pill">v{version}</span><span>Published {rel_date}</span>\n', encoding="utf-8")
+    (root / "site/index.html").write_text(
+        f'<span class="version-pill">v{version}</span><span>Published {rel_date}</span>\n', encoding="utf-8"
+    )
     (root / "site/benchmarks.html").write_text(f'<span class="version-pill">v{version}</span>\n', encoding="utf-8")
-    (root / "SECURITY.md").write_text(f"| `{major_minor}.x` | :white_check_mark: Yes |\n| `< {major_minor}.0` | :x: No |\n", encoding="utf-8")
+    (root / "SECURITY.md").write_text(
+        f"| `{major_minor}.x` | :white_check_mark: Yes |\n| `< {major_minor}.0` | :x: No |\n", encoding="utf-8"
+    )
     (root / "THIRD_PARTY_NOTICES.txt").write_text(f"FUSE — Version {version}\n", encoding="utf-8")
 
 
-def _html_page(filename: str, title: str, h1: str, *, lab_id: str | None = None, extra_body: str = "", extra_head: str = "") -> str:
+def _html_page(
+    filename: str, title: str, h1: str, *, lab_id: str | None = None, extra_body: str = "", extra_head: str = ""
+) -> str:
     lab_div = f'<div id="{lab_id}">lab</div>' if lab_id else ""
     nav_items = ("index.html", "methodology.html", "systems.html", "benchmarks.html", "cite.html")
     nav_links = "".join(f'<a href="{n}"{' aria-current="page"' if n == filename else ""}>{n}</a>' for n in nav_items)
@@ -94,8 +116,13 @@ def _write_synthetic_site(root: Path) -> None:
     ]
     for fname, title, h1, lab in pages:
         (root / "site" / fname).write_text(_html_page(fname, title, h1, lab_id=lab), encoding="utf-8")
-    (root / "CITATION.cff").write_text('cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nlicense: "GPL-3.0-or-later"\n', encoding="utf-8")
-    (root / ".github/workflows/pages.yml").write_text("permissions: {}\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n", encoding="utf-8")
+    (root / "CITATION.cff").write_text(
+        'cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nlicense: "GPL-3.0-or-later"\n',
+        encoding="utf-8",
+    )
+    (root / ".github/workflows/pages.yml").write_text(
+        "permissions: {}\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n", encoding="utf-8"
+    )
 
 
 def test_check_drift_real_repo_and_synthetic_happy_path(tmp_path: Path) -> None:
@@ -109,7 +136,9 @@ def test_check_drift_real_repo_and_synthetic_happy_path(tmp_path: Path) -> None:
     _write_synthetic_version_tree(tmp_path, version="1.2.3", rel_date="2026-12-03")
     assert drift.check_version_parity(tmp_path) == "1.2.3"
 
-    (tmp_path / "apps/desktop/src-tauri/src/supervisor.rs").write_text('fn default_version() -> String {\n    env!("CARGO_PKG_VERSION").to_string()\n}\n', encoding="utf-8")
+    (tmp_path / "apps/desktop/src-tauri/src/supervisor.rs").write_text(
+        'fn default_version() -> String {\n    env!("CARGO_PKG_VERSION").to_string()\n}\n', encoding="utf-8"
+    )
     assert drift.check_version_parity(tmp_path) == "1.2.3"
 
 
@@ -118,7 +147,10 @@ def test_check_drift_version_and_citation_failure_modes(tmp_path: Path) -> None:
     drift = _load_tool("fuse_test_check_drift_fail", "check_drift.py")
     _write_synthetic_version_tree(tmp_path)
 
-    (tmp_path / "CITATION.cff").write_text('cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nversion: "0.2.9"\ndate-released: "2026-12-03"\nlicense: "GPL-3.0-or-later"\n', encoding="utf-8")
+    (tmp_path / "CITATION.cff").write_text(
+        'cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nversion: "0.2.9"\ndate-released: "2026-12-03"\nlicense: "GPL-3.0-or-later"\n',
+        encoding="utf-8",
+    )
     with pytest.raises(RuntimeError, match=r"Version parity drift.*CITATION\.cff"):
         drift.check_version_parity(tmp_path)
 
@@ -133,7 +165,10 @@ def test_check_drift_version_and_citation_failure_modes(tmp_path: Path) -> None:
         drift.check_version_parity(tmp_path)
 
     _write_synthetic_version_tree(tmp_path)
-    (tmp_path / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text('<assembly xmlns="urn:schemas-microsoft-com:asm.v1"><assemblyIdentity version="0.3.1.0" name="FUSE"/></assembly>', encoding="utf-8")
+    (tmp_path / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text(
+        '<assembly xmlns="urn:schemas-microsoft-com:asm.v1"><assemblyIdentity version="0.3.1.0" name="FUSE"/></assembly>',
+        encoding="utf-8",
+    )
     with pytest.raises(RuntimeError, match="windows-app-manifest"):
         drift.check_version_parity(tmp_path)
 
@@ -143,7 +178,9 @@ def test_check_drift_version_and_citation_failure_modes(tmp_path: Path) -> None:
         drift.check_version_parity(tmp_path)
 
     _write_synthetic_version_tree(tmp_path)
-    (tmp_path / "SECURITY.md").write_text("| `0.2.x` | :white_check_mark: Yes |\n| `< 0.2.0` | :x: No |\n", encoding="utf-8")
+    (tmp_path / "SECURITY.md").write_text(
+        "| `0.2.x` | :white_check_mark: Yes |\n| `< 0.2.0` | :x: No |\n", encoding="utf-8"
+    )
     with pytest.raises(RuntimeError, match=r"Docs/site version parity drift.*SECURITY\.md"):
         drift.check_version_parity(tmp_path)
 
@@ -185,7 +222,9 @@ def test_check_academic_site_real_repo_and_case_insensitive_schemes(tmp_path: Pa
         site_mod.main(["--subset", "deep"])
 
     _write_synthetic_site(tmp_path)
-    (tmp_path / "site/assets/styles.css").write_text(".a{background:url('DATA:image/gif;base64,R0lGODlhAQABAAAAACw=');clip-path:url(#top);}\n", encoding="utf-8")
+    (tmp_path / "site/assets/styles.css").write_text(
+        ".a{background:url('DATA:image/gif;base64,R0lGODlhAQABAAAAACw=');clip-path:url(#top);}\n", encoding="utf-8"
+    )
     links = (
         '<a href="HTTPS://github.com/KingSSIBAL/FUSE">Repo</a>'
         '<a href="HTTP://example.org/doc">Http</a>'
@@ -194,7 +233,9 @@ def test_check_academic_site_real_repo_and_case_insensitive_schemes(tmp_path: Pa
         '<img src="DATA:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="px">'
         '<img src="" alt="empty">'
     )
-    (tmp_path / "site/index.html").write_text(_html_page("index.html", "FUSE Overview", "Overview Heading", extra_body=links), encoding="utf-8")
+    (tmp_path / "site/index.html").write_text(
+        _html_page("index.html", "FUSE Overview", "Overview Heading", extra_body=links), encoding="utf-8"
+    )
     assert site_mod.check_academic_site(tmp_path) == []
 
 
@@ -203,7 +244,9 @@ def test_check_academic_site_blocks_javascript_traversal_and_broken_anchors(tmp_
     site_mod = _load_tool("fuse_test_site_links", "check_academic_site.py")
     _write_synthetic_site(tmp_path)
     (tmp_path / "outside.css").write_text("body{}", encoding="utf-8")
-    (tmp_path / "site/assets/styles.css").write_text(".x{background:url('../../outside.css');}.y{background:url('JavaScript:void');}\n", encoding="utf-8")
+    (tmp_path / "site/assets/styles.css").write_text(
+        ".x{background:url('../../outside.css');}.y{background:url('JavaScript:void');}\n", encoding="utf-8"
+    )
     bad_body = (
         '<a href="JavaScript:index.html">Bypass1</a>'
         '<a href="jAvAsCrIpT:alert(1)">Bypass2</a>'
@@ -213,7 +256,10 @@ def test_check_academic_site_blocks_javascript_traversal_and_broken_anchors(tmp_
         '<a href="cite.html#missing-frag">BrokenFrag</a>'
     )
     bad_head = '<script src="https://cdn.example.com/x.js"></script><script src="JavaScript:void"></script>'
-    (tmp_path / "site/index.html").write_text(_html_page("index.html", "FUSE Overview", "Overview Heading", extra_body=bad_body, extra_head=bad_head), encoding="utf-8")
+    (tmp_path / "site/index.html").write_text(
+        _html_page("index.html", "FUSE Overview", "Overview Heading", extra_body=bad_body, extra_head=bad_head),
+        encoding="utf-8",
+    )
 
     errors = site_mod.check_academic_site(tmp_path)
     assert any("disallowed anchor href 'JavaScript:index.html'" in e for e in errors)
@@ -227,13 +273,17 @@ def test_check_academic_site_blocks_javascript_traversal_and_broken_anchors(tmp_
     assert any("external CSS URL is forbidden (JavaScript:void)" in e for e in errors)
 
 
-def test_check_academic_site_catches_malformed_yaml_banned_tokens_and_css(tmp_path: Path, capsys: CaptureFixture[str]) -> None:
+def test_check_academic_site_catches_malformed_yaml_banned_tokens_and_css(
+    tmp_path: Path, capsys: CaptureFixture[str]
+) -> None:
     """Verify malformed YAML, missing YAML keys, banned tokens, and external CSS URLs append structured errors."""
     site_mod = _load_tool("fuse_test_site_yaml", "check_academic_site.py")
     _write_synthetic_site(tmp_path)
     (tmp_path / "CITATION.cff").write_text("title: [unterminated\n", encoding="utf-8")
     (tmp_path / ".github/workflows/pages.yml").write_text("jobs: [\n", encoding="utf-8")
-    (tmp_path / "site/assets/styles.css").write_text(f"@import url('https://fonts.example.com/x.css'); /* {site_mod.BANNED_TOKENS[0]} */\n", encoding="utf-8")
+    (tmp_path / "site/assets/styles.css").write_text(
+        f"@import url('https://fonts.example.com/x.css'); /* {site_mod.BANNED_TOKENS[0]} */\n", encoding="utf-8"
+    )
 
     rc = site_mod.main(["--root", str(tmp_path)])
     stderr = capsys.readouterr().err
@@ -251,7 +301,9 @@ def test_check_academic_site_catches_malformed_yaml_banned_tokens_and_css(tmp_pa
     assert any("invalid GitHub Actions workflow structure" in e for e in key_errors)
 
 
-def test_cr_filter_preserves_runtime_fastapi_pydantic_sqlalchemy_and_dataclass_annotations(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+def test_cr_filter_preserves_runtime_fastapi_pydantic_sqlalchemy_and_dataclass_annotations(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
     """Verify multi-hop indirect Pydantic subclasses, multi-arg FastAPI DI, non-route @pkg.dec, and AST cache."""
     cr = _load_tool("fuse_test_cr_filter_w1", "cr_filter_annotations.py")
     src = (
@@ -322,10 +374,15 @@ def test_cr_filter_preserves_runtime_fastapi_pydantic_sqlalchemy_and_dataclass_a
         con.execute(
             "CREATE TABLE mutation_specs (job_id TEXT, module_path TEXT, operator_name TEXT, operator_args TEXT, occurrence INTEGER, start_pos_row INTEGER, start_pos_col INTEGER, end_pos_row INTEGER, end_pos_col INTEGER, definition_name TEXT)"
         )
-        con.execute("CREATE TABLE work_results (job_id TEXT PRIMARY KEY, worker_outcome TEXT, output TEXT, test_outcome TEXT, diff TEXT)")
+        con.execute(
+            "CREATE TABLE work_results (job_id TEXT PRIMARY KEY, worker_outcome TEXT, output TEXT, test_outcome TEXT, diff TEXT)"
+        )
         for idx in range(5):
             con.execute("INSERT INTO work_items VALUES (?)", (f"j{idx}",))
-            con.execute("INSERT INTO mutation_specs VALUES (?, ?, 'core/Add', '{}', 0, 26, 20, 26, 25, NULL)", (f"j{idx}", str(mod_file)))
+            con.execute(
+                "INSERT INTO mutation_specs VALUES (?, ?, 'core/Add', '{}', 0, 26, 20, 26, 25, NULL)",
+                (f"j{idx}", str(mod_file)),
+            )
         con.commit()
     parse_calls = 0
     orig_collect = cr.collect_unevaluated_spans
@@ -348,17 +405,27 @@ def test_sbom_strict_pins_and_frontend_cycle_guard(tmp_path: Path, monkeypatch: 
 
     pinned_by_name = {c["name"]: c for c in sbom._collect_pinned(real_pins_path, unpinned_python=False)}
     unpinned_by_name = {c["name"]: c for c in sbom._collect_pinned(real_pins_path, unpinned_python=True)}
-    assert pinned_by_name["python-embed-amd64"]["hashes"] == [{"alg": "SHA-256", "content": "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb"}]
+    assert pinned_by_name["python-embed-amd64"]["hashes"] == [
+        {"alg": "SHA-256", "content": "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb"}
+    ]
     assert "hashes" not in unpinned_by_name["python-embed-amd64"]
-    assert pinned_by_name["resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension"]["version"] == "1.5.6"
+    assert (
+        pinned_by_name["resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension"]["version"] == "1.5.6"
+    )
 
     bad_sha_pins = tmp_path / "bad_sha_pins.toml"
-    bad_sha_pins.write_text(real_pins.replace("1b40a2ba52ebe5ac3a01ea3b932bbbd4789ec81225304868eb9f3edad343fdd3", "not_a_sha256"), encoding="utf-8")
+    bad_sha_pins.write_text(
+        real_pins.replace("1b40a2ba52ebe5ac3a01ea3b932bbbd4789ec81225304868eb9f3edad343fdd3", "not_a_sha256"),
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="Invalid SHA-256 digest"):
         sbom._collect_pinned(bad_sha_pins)
 
     commented_pins = tmp_path / "commented_pins.toml"
-    commented_pins.write_text(real_pins.replace('"resources/datasets/fake_1000.parquet"', '# "resources/datasets/fake_1000.parquet"'), encoding="utf-8")
+    commented_pins.write_text(
+        real_pins.replace('"resources/datasets/fake_1000.parquet"', '# "resources/datasets/fake_1000.parquet"'),
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="Missing required resource pin"):
         sbom._collect_pinned(commented_pins)
 
@@ -369,12 +436,26 @@ def test_sbom_strict_pins_and_frontend_cycle_guard(tmp_path: Path, monkeypatch: 
     for d, n, lic in ((pkg_a, "pkg-a", "MIT"), (pkg_b, "pkg-b", "ISC"), (pkg_c, "pkg-c", "0BSD")):
         d.mkdir()
         (d / "package.json").write_text(json.dumps({"name": n, "version": "1.0.0", "license": lic}), encoding="utf-8")
-    node_a_inner = {"version": "1.0.0", "path": str(pkg_a), "dependencies": {"pkg-b": {"version": "1.0.0", "path": str(pkg_b)}}}
+    node_a_inner = {
+        "version": "1.0.0",
+        "path": str(pkg_a),
+        "dependencies": {"pkg-b": {"version": "1.0.0", "path": str(pkg_b)}},
+    }
     cyclic_tree = [
         {
             "dependencies": {
                 "pkg-b": {"version": "1.0.0", "path": str(pkg_b)},
-                "pkg-a": {"version": "1.0.0", "path": str(pkg_a), "dependencies": {"pkg-b": {"version": "1.0.0", "path": str(pkg_b), "dependencies": {"pkg-c": {"version": "1.0.0", "path": str(pkg_c)}, "pkg-a": node_a_inner}}}},
+                "pkg-a": {
+                    "version": "1.0.0",
+                    "path": str(pkg_a),
+                    "dependencies": {
+                        "pkg-b": {
+                            "version": "1.0.0",
+                            "path": str(pkg_b),
+                            "dependencies": {"pkg-c": {"version": "1.0.0", "path": str(pkg_c)}, "pkg-a": node_a_inner},
+                        }
+                    },
+                },
             }
         }
     ]
@@ -530,7 +611,21 @@ def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
 def test_w3_s5_07_third_party_notices_portable_staging_and_release_gate() -> None:
     """Verify THIRD_PARTY_NOTICES.txt, unconditional staging in build_portable.ps1, FUSED_APPDIR, and release.yml checks."""
     notices = (_REPO_ROOT / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
-    for required_token in ("GPL-3.0-or-later", "GPL-2.0-or-later", "3.12.8", "PSF-2.0", "MIT", "Apache-2.0", "ISC", "BSD-3-Clause", "OFL-1.1", "Corresponding Source", "https://github.com/KingSSIBAL/FUSE", "v0.4.0", "sbom.cdx.json"):
+    for required_token in (
+        "GPL-3.0-or-later",
+        "GPL-2.0-or-later",
+        "3.12.8",
+        "PSF-2.0",
+        "MIT",
+        "Apache-2.0",
+        "ISC",
+        "BSD-3-Clause",
+        "OFL-1.1",
+        "Corresponding Source",
+        "https://github.com/KingSSIBAL/FUSE",
+        "v0.4.0",
+        "sbom.cdx.json",
+    ):
         assert required_token in notices
 
     build_ps1 = (_REPO_ROOT / "tools/build_portable.ps1").read_text(encoding="utf-8")
@@ -565,7 +660,9 @@ def test_w3_s5_08_sbom_cargo_toml_fallback_and_040_version_defaults(tmp_path: Pa
 
     sbom = _load_tool("fuse_test_sbom_w3", "generate_sbom.py")
     (tmp_path / "apps/desktop/src-tauri").mkdir(parents=True)
-    (tmp_path / "apps/desktop/src-tauri/Cargo.toml").write_text('[package]\nname = "fuse-desktop"\nversion = "9.8.7"\n', encoding="utf-8")
+    (tmp_path / "apps/desktop/src-tauri/Cargo.toml").write_text(
+        '[package]\nname = "fuse-desktop"\nversion = "9.8.7"\n', encoding="utf-8"
+    )
     monkeypatch.setattr(sbom, "_run", lambda *_a, **_kw: json.dumps({"packages": []}))
     rust_comps, app_ver = sbom._collect_rust_components(tmp_path)
     assert rust_comps == []
@@ -640,7 +737,9 @@ def test_check_splink_compat_catches_aliased_settings_dict_setattr_and_private_c
         encoding="utf-8",
     )
     issues = mod.scan_splink_compat(pkg)
-    assert any("forbidden mutation of '_settings_obj' attribute 'probability_two_random_records_match'" in i for i in issues)
+    assert any(
+        "forbidden mutation of '_settings_obj' attribute 'probability_two_random_records_match'" in i for i in issues
+    )
     assert any("forbidden mutation of '_settings_obj' item" in i for i in issues)
     assert any("forbidden mutation of '__dict__'" in i for i in issues)
     assert any("forbidden mutation of '__dict__' via '.update()'" in i for i in issues)

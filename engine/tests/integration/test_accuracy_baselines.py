@@ -26,7 +26,12 @@ from hypothesis import strategies as st
 from splink import SettingsCreator, block_on
 from sqlalchemy import select as sa_select
 
-from fused_engine.api.routers.dashboard import get_dashboard_curves, get_dashboard_errors, get_dashboard_kpis, get_evaluation_report
+from fused_engine.api.routers.dashboard import (
+    get_dashboard_curves,
+    get_dashboard_errors,
+    get_dashboard_kpis,
+    get_evaluation_report,
+)
 from fused_engine.api.routers.projects import load_project_dataset
 from fused_engine.api.routers.review import auto_label_round, create_label_set
 from fused_engine.cluster.runner import cluster_predictions, compute_bcubed_metrics, compute_pairwise_truth_metrics
@@ -101,14 +106,26 @@ def _extract_nonnull_mu(linker: Any) -> list[tuple[float, float]]:
     return out
 
 
-def _compute_brier_and_f1(con: duckdb.DuckDBPyConnection, scored_files: list[Path], src_name: str, view_tag: str) -> tuple[float, float]:
+def _compute_brier_and_f1(
+    con: duckdb.DuckDBPyConnection, scored_files: list[Path], src_name: str, view_tag: str
+) -> tuple[float, float]:
     pq_list = ", ".join(sql_str(p) for p in scored_files)
     scored_view = f"scored_{view_tag}"
     truth_view = f"truth_{view_tag}"
     con.execute(f"CREATE OR REPLACE VIEW {scored_view} AS SELECT * FROM read_parquet([{pq_list}])")
-    con.execute(f'CREATE OR REPLACE VIEW {truth_view} AS SELECT {sql_str(src_name)} AS source_dataset, CAST(unique_id AS VARCHAR) AS unique_id, CAST(cluster AS VARCHAR) AS cluster FROM "src_{src_name}"')
-    pw0 = compute_pairwise_truth_metrics(con, scored_table=scored_view, truth_table=truth_view, truth_col="cluster", threshold_weight=0.0)
-    pw_opt = compute_pairwise_truth_metrics(con, scored_table=scored_view, truth_table=truth_view, truth_col="cluster", threshold_weight=float(pw0["optimal_threshold_weight"]))
+    con.execute(
+        f'CREATE OR REPLACE VIEW {truth_view} AS SELECT {sql_str(src_name)} AS source_dataset, CAST(unique_id AS VARCHAR) AS unique_id, CAST(cluster AS VARCHAR) AS cluster FROM "src_{src_name}"'
+    )
+    pw0 = compute_pairwise_truth_metrics(
+        con, scored_table=scored_view, truth_table=truth_view, truth_col="cluster", threshold_weight=0.0
+    )
+    pw_opt = compute_pairwise_truth_metrics(
+        con,
+        scored_table=scored_view,
+        truth_table=truth_view,
+        truth_col="cluster",
+        threshold_weight=float(pw0["optimal_threshold_weight"]),
+    )
     brier_row = con.execute(
         f"SELECT AVG(POWER(CAST(s.match_probability AS DOUBLE) - CASE WHEN l.cluster IS NOT NULL AND l.cluster = r.cluster THEN 1.0 ELSE 0.0 END, 2)) "
         f'FROM {scored_view} s JOIN "src_{src_name}" l ON CAST(s.unique_id_l AS VARCHAR) = CAST(l.unique_id AS VARCHAR) '
@@ -126,7 +143,9 @@ def _make_job_ctx(store: ProjectStore, job_id: str, params: dict[str, Any]) -> A
     return ctx
 
 
-def _verify_positive_only_m_estimation(con: duckdb.DuckDBPyConnection, src_name: str, v1_settings: dict[str, Any], tmp_path: Path) -> None:
+def _verify_positive_only_m_estimation(
+    con: duckdb.DuckDBPyConnection, src_name: str, v1_settings: dict[str, Any], tmp_path: Path
+) -> None:
     extreme_comp = _comp_as_dict(cl.ExactMatch("first_name"))
     for lvl in extreme_comp["comparison_levels"]:
         if not lvl.get("is_null_level"):
@@ -134,7 +153,16 @@ def _verify_positive_only_m_estimation(con: duckdb.DuckDBPyConnection, src_name:
             lvl["m_probability"] = 1e-12 if is_else else 1.0 - 1e-12
             lvl["u_probability"] = 1.0 - 1e-12 if is_else else 1e-12
     extreme_linker = create_splink_linker(
-        con, {src_name: f"src_{src_name}"}, {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 1e-15, "comparisons": [extreme_comp]}, tmp_path / "clamp_work", validate_settings=False
+        con,
+        {src_name: f"src_{src_name}"},
+        {
+            "link_type": "dedupe_only",
+            "unique_id_column_name": "unique_id",
+            "probability_two_random_records_match": 1e-15,
+            "comparisons": [extreme_comp],
+        },
+        tmp_path / "clamp_work",
+        validate_settings=False,
     )
     extreme_linker = clamp_linker_probabilities(extreme_linker)
     _assert_settings_clamped(cast("dict[str, Any]", cast("Any", extreme_linker._settings_obj).as_dict()))
@@ -148,8 +176,12 @@ def _verify_positive_only_m_estimation(con: duckdb.DuckDBPyConnection, src_name:
         f'FROM "src_{src_name}" l JOIN "src_{src_name}" r ON l.unique_id < r.unique_id AND l.cluster IS NOT NULL AND r.cluster IS NOT NULL AND l.cluster != r.cluster LIMIT 40; '
         f"CREATE OR REPLACE TABLE _cal_mixed AS SELECT * FROM _cal_pos_only UNION ALL SELECT * FROM _cal_neg_only;"
     )
-    lnk_pos = create_splink_linker(con, {src_name: f"src_{src_name}"}, v1_settings, tmp_path / "m_pos", validate_settings=False)
-    lnk_mix = create_splink_linker(con, {src_name: f"src_{src_name}"}, v1_settings, tmp_path / "m_mix", validate_settings=False)
+    lnk_pos = create_splink_linker(
+        con, {src_name: f"src_{src_name}"}, v1_settings, tmp_path / "m_pos", validate_settings=False
+    )
+    lnk_mix = create_splink_linker(
+        con, {src_name: f"src_{src_name}"}, v1_settings, tmp_path / "m_mix", validate_settings=False
+    )
     lnk_pos = estimate_m_from_pairwise_labels(lnk_pos, "_cal_pos_only")
     lnk_mix = estimate_m_from_pairwise_labels(lnk_mix, "_cal_mixed")
     mu_pos = _extract_nonnull_mu(lnk_pos)
@@ -193,22 +225,44 @@ def test_fake_1000_calibration_clamping_and_positive_only_label_invariants(tmp_p
         brier_v1, f1_v1 = _compute_brier_and_f1(con, v1_files, src_name, "cal_v1")
 
         ls = create_label_set(LabelSetCreateRequest(name="Calibration Oracle", kind="simulation"), store=store)
-        rep_pairs = con.execute(f"SELECT CAST(unique_id_l AS VARCHAR), CAST(unique_id_r AS VARCHAR) FROM read_parquet([{', '.join(sql_str(p) for p in v1_files)}]) ORDER BY hash(unique_id_l, unique_id_r) LIMIT 50").fetchall()
+        rep_pairs = con.execute(
+            f"SELECT CAST(unique_id_l AS VARCHAR), CAST(unique_id_r AS VARCHAR) FROM read_parquet([{', '.join(sql_str(p) for p in v1_files)}]) ORDER BY hash(unique_id_l, unique_id_r) LIMIT 50"
+        ).fetchall()
         batch = sample_review_batch_cte(con, v1_files, batch_size=20, threshold_weight=0.0, seed=42)
-        pair_ids = list(dict.fromkeys([*(f"{r[0]}:{r[1]}" for r in rep_pairs), *(f"{r['unique_id']}:{r['best_candidate_id']}" for r in batch)]))
+        pair_ids = list(
+            dict.fromkeys(
+                [*(f"{r[0]}:{r[1]}" for r in rep_pairs), *(f"{r['unique_id']}:{r['best_candidate_id']}" for r in batch)]
+            )
+        )
         round_id = str(uuid.uuid4())
         with store.get_sqlite_session() as sess:
-            sess.add(ReviewRound(id=round_id, label_set_id=ls.id, model_in_version="v1", record_ids_json=pair_ids, started_at=datetime.now(UTC)))
+            sess.add(
+                ReviewRound(
+                    id=round_id,
+                    label_set_id=ls.id,
+                    model_in_version="v1",
+                    record_ids_json=pair_ids,
+                    started_at=datetime.now(UTC),
+                )
+            )
             sess.commit()
         assert auto_label_round(round_id, store=store).status == "ready_to_retrain"
-        run_retrain_round_job(_make_job_ctx(store, "cal_retrain", {"round_id": round_id, "label_set_id": ls.id, "kind": "retrain_round", "seed": 42}))
+        run_retrain_round_job(
+            _make_job_ctx(
+                store, "cal_retrain", {"round_id": round_id, "label_set_id": ls.id, "kind": "retrain_round", "seed": 42}
+            )
+        )
 
         with store.get_sqlite_session() as sess:
             v2 = sess.scalar(sa_select(ModelVersion).where(ModelVersion.version == "v2"))
             assert v2 is not None
             _assert_settings_clamped(v2.settings_json)
 
-        run_predict_job(_make_job_ctx(store, "cal_pred_v2", {"mode": "full", "model_version": "v2", "score_floor": -10.0, "seed": 42}))
+        run_predict_job(
+            _make_job_ctx(
+                store, "cal_pred_v2", {"mode": "full", "model_version": "v2", "score_floor": -10.0, "seed": 42}
+            )
+        )
         v2_files = sorted(store.project_dir.glob("pairs/*/scored/v2/*.parquet"))
         assert v2_files
         brier_v2, f1_v2 = _compute_brier_and_f1(con, v2_files, src_name, "cal_v2")
@@ -240,20 +294,45 @@ def _run_unsupervised_preset(tmp_path: Path, dataset_id: str) -> dict[str, Any]:
         input_tables = resolve_input_tables(con, cfg)
         scored_files = sorted(proj_dir.glob("pairs/*/scored/*/*.parquet"))
         assert scored_files, f"No scored parquet files for {dataset_id}"
-        con.execute(f"CREATE OR REPLACE VIEW scored_bench AS SELECT * FROM read_parquet([{', '.join(sql_str(p) for p in scored_files)}])")
-        parts = [f'SELECT {sql_str(s)} AS source_dataset, CAST(unique_id AS VARCHAR) AS unique_id, CAST(cluster AS VARCHAR) AS cluster FROM "src_{s}"' for s in load_res.sources]
+        con.execute(
+            f"CREATE OR REPLACE VIEW scored_bench AS SELECT * FROM read_parquet([{', '.join(sql_str(p) for p in scored_files)}])"
+        )
+        parts = [
+            f'SELECT {sql_str(s)} AS source_dataset, CAST(unique_id AS VARCHAR) AS unique_id, CAST(cluster AS VARCHAR) AS cluster FROM "src_{s}"'
+            for s in load_res.sources
+        ]
         con.execute(f"CREATE OR REPLACE VIEW truth_bench AS {' UNION ALL '.join(parts)}")
-        pw0 = compute_pairwise_truth_metrics(con, scored_table="scored_bench", truth_table="truth_bench", truth_col="cluster", threshold_weight=0.0)
+        pw0 = compute_pairwise_truth_metrics(
+            con, scored_table="scored_bench", truth_table="truth_bench", truth_col="cluster", threshold_weight=0.0
+        )
         opt_tw = float(pw0["optimal_threshold_weight"])
-        pw_opt = compute_pairwise_truth_metrics(con, scored_table="scored_bench", truth_table="truth_bench", truth_col="cluster", threshold_weight=opt_tw)
+        pw_opt = compute_pairwise_truth_metrics(
+            con, scored_table="scored_bench", truth_table="truth_bench", truth_col="cluster", threshold_weight=opt_tw
+        )
         is_lo = cfg.get("link_mode") in ("link", "link_only")
         best_b3: dict[str, float] = {"b3_precision": 0.0, "b3_recall": 0.0, "b3_f1": -1.0}
         for c_tw in [opt_tw] if is_lo else [opt_tw, opt_tw + 1.0, opt_tw + 2.0, opt_tw + 3.0]:
-            cluster_predictions(con, scored_table="scored_bench", threshold_match_weight=c_tw, output_table="clusters_bench", single_best_links=is_lo, input_tables=list(input_tables.values()))
-            b3_c = compute_bcubed_metrics(con, clustered_table="clusters_bench", truth_table="truth_bench", truth_col="cluster")
+            cluster_predictions(
+                con,
+                scored_table="scored_bench",
+                threshold_match_weight=c_tw,
+                output_table="clusters_bench",
+                single_best_links=is_lo,
+                input_tables=list(input_tables.values()),
+            )
+            b3_c = compute_bcubed_metrics(
+                con, clustered_table="clusters_bench", truth_table="truth_bench", truth_col="cluster"
+            )
             if b3_c["b3_f1"] > best_b3["b3_f1"]:
                 best_b3 = b3_c
-        return {"dataset": dataset_id, "rows": load_res.row_count, "mode": cfg.get("link_mode"), "optimal_threshold_weight": opt_tw, **{k: pw_opt[k] for k in ("f1", "precision", "recall", "f0_5", "f2", "mcc", "pr_auc")}, **best_b3}
+        return {
+            "dataset": dataset_id,
+            "rows": load_res.row_count,
+            "mode": cfg.get("link_mode"),
+            "optimal_threshold_weight": opt_tw,
+            **{k: pw_opt[k] for k in ("f1", "precision", "recall", "f0_5", "f2", "mcc", "pr_auc")},
+            **best_b3,
+        }
     finally:
         store.close()
         gc.collect()
@@ -263,9 +342,18 @@ def _run_unsupervised_preset(tmp_path: Path, dataset_id: str) -> dict[str, Any]:
 class TestUnsupervisedPresetBaselines:
     @pytest.mark.parametrize(
         ("preset_name", "expected_min_f1", "expected_min_b3_f1"),
-        [("fake_1000", 0.90, 0.95), ("febrl3", 0.99, 0.99), ("febrl3_link_and_dedupe", 0.99, 0.99), ("febrl4", 0.99, 0.99), ("historical_50k", 0.82, 0.90), ("transactions_origin_destination", 0.85, 0.94)],
+        [
+            ("fake_1000", 0.90, 0.95),
+            ("febrl3", 0.99, 0.99),
+            ("febrl3_link_and_dedupe", 0.99, 0.99),
+            ("febrl4", 0.99, 0.99),
+            ("historical_50k", 0.82, 0.90),
+            ("transactions_origin_destination", 0.85, 0.94),
+        ],
     )
-    def test_all_five_unsupervised_preset_baselines(self, tmp_path: Path, preset_name: str, expected_min_f1: float, expected_min_b3_f1: float) -> None:
+    def test_all_five_unsupervised_preset_baselines(
+        self, tmp_path: Path, preset_name: str, expected_min_f1: float, expected_min_b3_f1: float
+    ) -> None:
         result = _run_unsupervised_preset(tmp_path, preset_name)
         assert result["f1"] >= expected_min_f1
         assert result["b3_f1"] >= expected_min_b3_f1
@@ -283,23 +371,43 @@ class TestUnsupervisedPresetBaselines:
             con = store.get_duckdb_cursor()
             scored_files = sorted(proj_dir.glob("pairs/*/scored/*/*.parquet"))
             assert scored_files
-            top_rows = con.execute(f"SELECT CAST(unique_id_l AS VARCHAR), CAST(unique_id_r AS VARCHAR) FROM read_parquet([{', '.join(sql_str(p) for p in scored_files)}]) ORDER BY match_weight DESC LIMIT 5").fetchall()
+            top_rows = con.execute(
+                f"SELECT CAST(unique_id_l AS VARCHAR), CAST(unique_id_r AS VARCHAR) FROM read_parquet([{', '.join(sql_str(p) for p in scored_files)}]) ORDER BY match_weight DESC LIMIT 5"
+            ).fetchall()
             seed_pair_ids = [f"{r[0]}:{r[1]}" for r in top_rows]
             seen_uids: list[str] = []
             completed_rr: ReviewRound | None = None
             for r_idx in range(1, 6):
-                batch = sample_review_batch_cte(con, scored_files, batch_size=10, threshold_weight=0.0, seed=42 + r_idx, seen_uids=seen_uids)
+                batch = sample_review_batch_cte(
+                    con, scored_files, batch_size=10, threshold_weight=0.0, seed=42 + r_idx, seen_uids=seen_uids
+                )
                 assert batch
                 seen_uids.extend(str(r["unique_id"]) for r in batch)
-                pair_ids = (seed_pair_ids if r_idx == 1 else []) + [f"{r['unique_id']}:{r['best_candidate_id']}" for r in batch]
+                pair_ids = (seed_pair_ids if r_idx == 1 else []) + [
+                    f"{r['unique_id']}:{r['best_candidate_id']}" for r in batch
+                ]
                 round_id = str(uuid.uuid4())
                 with store.get_sqlite_session() as s:
                     mv = s.scalar(sa_select(ModelVersion).where(ModelVersion.applied.is_(True)))
                     assert mv is not None
-                    s.add(ReviewRound(id=round_id, label_set_id=ls.id, model_in_version=mv.version, record_ids_json=pair_ids, started_at=datetime.now(UTC)))
+                    s.add(
+                        ReviewRound(
+                            id=round_id,
+                            label_set_id=ls.id,
+                            model_in_version=mv.version,
+                            record_ids_json=pair_ids,
+                            started_at=datetime.now(UTC),
+                        )
+                    )
                     s.commit()
                 assert auto_label_round(round_id, store=store).status == "ready_to_retrain"
-                run_retrain_round_job(_make_job_ctx(store, f"retrain_r{r_idx}", {"round_id": round_id, "label_set_id": ls.id, "kind": "retrain_round", "seed": 42 + r_idx}))
+                run_retrain_round_job(
+                    _make_job_ctx(
+                        store,
+                        f"retrain_r{r_idx}",
+                        {"round_id": round_id, "label_set_id": ls.id, "kind": "retrain_round", "seed": 42 + r_idx},
+                    )
+                )
                 with store.get_sqlite_session() as s:
                     completed_rr = s.get(ReviewRound, round_id)
                     assert completed_rr is not None
@@ -320,45 +428,77 @@ class TestUnsupervisedPresetBaselines:
 
 @pytest.fixture
 def fake_1000_table(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> tuple[duckdb.DuckDBPyConnection, str]:
-    ephemeral_duckdb_con.execute(f"CREATE TABLE fake_1000 AS SELECT * FROM read_parquet('{(DATASETS_DIR / 'fake_1000.parquet').as_posix()}')")
+    ephemeral_duckdb_con.execute(
+        f"CREATE TABLE fake_1000 AS SELECT * FROM read_parquet('{(DATASETS_DIR / 'fake_1000.parquet').as_posix()}')"
+    )
     return ephemeral_duckdb_con, "fake_1000"
 
 
 @pytest.mark.accuracy
 class TestRealWorldFake1000Pipeline:
-    def test_rw1_fake_1000_full_deduplication_pipeline(self, fake_1000_table: tuple[duckdb.DuckDBPyConnection, str], tmp_path: Path) -> None:
+    def test_rw1_fake_1000_full_deduplication_pipeline(
+        self, fake_1000_table: tuple[duckdb.DuckDBPyConnection, str], tmp_path: Path
+    ) -> None:
         con, tbl = fake_1000_table
         settings = SettingsCreator(
             link_type="dedupe_only",
             blocking_rules_to_generate_predictions=[block_on("first_name"), block_on("surname")],
-            comparisons=[cl.NameComparison("first_name"), cl.NameComparison("surname"), cl.ExactMatch("dob"), cl.ExactMatch("city").configure(term_frequency_adjustments=True), cl.ExactMatch("email")],
+            comparisons=[
+                cl.NameComparison("first_name"),
+                cl.NameComparison("surname"),
+                cl.ExactMatch("dob"),
+                cl.ExactMatch("city").configure(term_frequency_adjustments=True),
+                cl.ExactMatch("email"),
+            ],
             retain_intermediate_calculation_columns=True,
         )
-        linker = create_splink_linker(con=con, input_tables={tbl: tbl}, settings=settings, temp_dir=tmp_path / "splink_work")
+        linker = create_splink_linker(
+            con=con, input_tables={tbl: tbl}, settings=settings, temp_dir=tmp_path / "splink_work"
+        )
         linker.table_management.compute_tf_table("city")
         linker = estimate_u_using_random_sampling(linker, max_pairs=10000, seed=42)
-        _, linker = estimate_parameters_using_expectation_maximisation(linker, training_rule="l.first_name = r.first_name AND l.surname = r.surname")
+        _, linker = estimate_parameters_using_expectation_maximisation(
+            linker, training_rule="l.first_name = r.first_name AND l.surname = r.surname"
+        )
         _, linker = estimate_parameters_using_expectation_maximisation(linker, training_rule="l.dob = r.dob")
         b_dir = tmp_path / "blocked"
         s_dir = tmp_path / "scored"
-        block_pairs_chunked(con=con, table_name=tbl, output_dir=b_dir, num_chunks=2, linker=linker, rules=["l.first_name = r.first_name", "l.surname = r.surname"])
+        block_pairs_chunked(
+            con=con,
+            table_name=tbl,
+            output_dir=b_dir,
+            num_chunks=2,
+            linker=linker,
+            rules=["l.first_name = r.first_name", "l.surname = r.surname"],
+        )
         score_pairs_chunked(con=con, blocked_dir=b_dir, output_dir=s_dir, linker=linker, threshold_match_weight=-5.0)
-        summary = cluster_predictions(con=con, scored_dir=s_dir, threshold_match_weight=0.0, output_table="clusters_v1", input_tables=[tbl])
+        summary = cluster_predictions(
+            con=con, scored_dir=s_dir, threshold_match_weight=0.0, output_table="clusters_v1", input_tables=[tbl]
+        )
         assert summary.total_records == 1000
         assert 100 <= summary.total_clusters <= 950
 
-    def test_rw2_fake_1000_ground_truth_cluster_accuracy(self, fake_1000_table: tuple[duckdb.DuckDBPyConnection, str], tmp_path: Path) -> None:
+    def test_rw2_fake_1000_ground_truth_cluster_accuracy(
+        self, fake_1000_table: tuple[duckdb.DuckDBPyConnection, str], tmp_path: Path
+    ) -> None:
         con, tbl = fake_1000_table
         settings = SettingsCreator(
             link_type="dedupe_only",
             blocking_rules_to_generate_predictions=[block_on("first_name"), block_on("surname"), block_on("dob")],
-            comparisons=[cl.NameComparison("first_name"), cl.NameComparison("surname"), cl.ExactMatch("dob"), cl.ExactMatch("email")],
+            comparisons=[
+                cl.NameComparison("first_name"),
+                cl.NameComparison("surname"),
+                cl.ExactMatch("dob"),
+                cl.ExactMatch("email"),
+            ],
         )
         linker = create_splink_linker(con, {tbl: tbl}, settings, tmp_path / "acc_work")
         linker = estimate_u_using_random_sampling(linker, max_pairs=10000, seed=42)
         _, linker = estimate_parameters_using_expectation_maximisation(linker, training_rule="l.email = r.email")
         pt = linker.inference.predict(threshold_match_weight=0.0).physical_name
-        ev = con.execute(f"SELECT COUNT(*), SUM(CASE WHEN l.cluster = r.cluster THEN 1 ELSE 0 END) FROM {pt} p JOIN {tbl} l ON p.unique_id_l = l.unique_id JOIN {tbl} r ON p.unique_id_r = r.unique_id").fetchone()
+        ev = con.execute(
+            f"SELECT COUNT(*), SUM(CASE WHEN l.cluster = r.cluster THEN 1 ELSE 0 END) FROM {pt} p JOIN {tbl} l ON p.unique_id_l = l.unique_id JOIN {tbl} r ON p.unique_id_r = r.unique_id"
+        ).fetchone()
         assert ev is not None
         assert ev[0] == 0 or (ev[1] / ev[0]) >= 0.65
 
@@ -370,35 +510,76 @@ class TestRealWorldFake1000Pipeline:
                 f"CREATE TABLE trans_dest AS SELECT * FROM read_parquet('{(DATASETS_DIR / 'transactions_destination.parquet').as_posix()}') LIMIT 500"
             )
             tc = next(c[0] for c in con.execute("DESCRIBE trans_orig").fetchall() if c[0] != "unique_id")
-            lv = [{"sql_condition": f'"{tc}_l" IS NULL OR "{tc}_r" IS NULL', "is_null_level": True}, {"sql_condition": f'"{tc}_l" = "{tc}_r"'}, {"sql_condition": "ELSE"}]
-            settings = compile_settings({"link_type": "link_only", "blocking_rules": [f"l.{tc} = r.{tc}"], "comparisons": [{"output_column_name": tc, "comparison_levels": lv}]})
-            assert create_splink_linker(con=con, input_tables={"origin": "trans_orig", "destination": "trans_dest"}, settings=settings, temp_dir=tmp_path / "link_only_work") is not None
+            lv = [
+                {"sql_condition": f'"{tc}_l" IS NULL OR "{tc}_r" IS NULL', "is_null_level": True},
+                {"sql_condition": f'"{tc}_l" = "{tc}_r"'},
+                {"sql_condition": "ELSE"},
+            ]
+            settings = compile_settings(
+                {
+                    "link_type": "link_only",
+                    "blocking_rules": [f"l.{tc} = r.{tc}"],
+                    "comparisons": [{"output_column_name": tc, "comparison_levels": lv}],
+                }
+            )
+            assert (
+                create_splink_linker(
+                    con=con,
+                    input_tables={"origin": "trans_orig", "destination": "trans_dest"},
+                    settings=settings,
+                    temp_dir=tmp_path / "link_only_work",
+                )
+                is not None
+            )
         finally:
             con.close()
 
     def test_rw4_10k_synthetic_benchmark_performance_and_memory(self, tmp_path: Path) -> None:
         con = duckdb.connect(":memory:")
         try:
-            con.execute("CREATE TABLE synth_10k AS SELECT i AS unique_id, 'First_'||(i%200) AS first_name, 'Surname_'||(i%500) AS surname, '19'||(50+(i%50))||'-01-01' AS dob, 'City_'||(i%50) AS city FROM range(1,10001) t(i)")
+            con.execute(
+                "CREATE TABLE synth_10k AS SELECT i AS unique_id, 'First_'||(i%200) AS first_name, 'Surname_'||(i%500) AS surname, '19'||(50+(i%50))||'-01-01' AS dob, 'City_'||(i%50) AS city FROM range(1,10001) t(i)"
+            )
             t0 = time.perf_counter()
             settings = SettingsCreator(
-                link_type="dedupe_only", blocking_rules_to_generate_predictions=[block_on("surname", "first_name")], comparisons=[cl.ExactMatch("first_name"), cl.ExactMatch("surname"), cl.ExactMatch("dob"), cl.ExactMatch("city")]
+                link_type="dedupe_only",
+                blocking_rules_to_generate_predictions=[block_on("surname", "first_name")],
+                comparisons=[
+                    cl.ExactMatch("first_name"),
+                    cl.ExactMatch("surname"),
+                    cl.ExactMatch("dob"),
+                    cl.ExactMatch("city"),
+                ],
             )
             linker = create_splink_linker(con, {"synth_10k": "synth_10k"}, settings, tmp_path / "perf_work")
             linker = estimate_u_using_random_sampling(linker, max_pairs=50000, seed=42)
             b_dir = tmp_path / "perf_blocked"
             s_dir = tmp_path / "perf_scored"
-            block_pairs_chunked(con, "synth_10k", b_dir, num_chunks=2, linker=linker, rules=["l.surname = r.surname AND l.first_name = r.first_name"])
+            block_pairs_chunked(
+                con,
+                "synth_10k",
+                b_dir,
+                num_chunks=2,
+                linker=linker,
+                rules=["l.surname = r.surname AND l.first_name = r.first_name"],
+            )
             score_pairs_chunked(con, b_dir, s_dir, linker, threshold_match_weight=-5.0)
             assert (time.perf_counter() - t0) < 30.0
         finally:
             con.close()
 
 
-_HT_PAIR_STRATEGY = st.tuples(st.floats(min_value=-15.0, max_value=15.0, allow_nan=False, allow_infinity=False), st.sampled_from([0.0, 1.0]), st.booleans(), st.integers(min_value=0, max_value=3))
+_HT_PAIR_STRATEGY = st.tuples(
+    st.floats(min_value=-15.0, max_value=15.0, allow_nan=False, allow_infinity=False),
+    st.sampled_from([0.0, 1.0]),
+    st.booleans(),
+    st.integers(min_value=0, max_value=3),
+)
 
 
-def _seed_holdout_e2e_store(store: ProjectStore, con: duckdb.DuckDBPyConnection, tmp_path: Path) -> tuple[Any, list[tuple[str, str, float, int]], list[int], str, str]:
+def _seed_holdout_e2e_store(
+    store: ProjectStore, con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> tuple[Any, list[tuple[str, str, float, int]], list[int], str, str]:
     load_res = load_project_dataset("fake_1000", store=store)
     src_name = load_res.sources[0]
     cfg = store.read_config()
@@ -416,9 +597,22 @@ def _seed_holdout_e2e_store(store: ProjectStore, con: duckdb.DuckDBPyConnection,
         clean_settings = {k: v for k, v in mv.settings_json.items() if not str(k).startswith("__fuse_")}
         mv_ver = mv.version
 
-    linker = create_splink_linker(con, {src_name: f"src_{src_name}"}, clean_settings, tmp_path / "lnk_tmp", validate_settings=False)
-    cand_rows = con.execute(f'SELECT l.unique_id, r.unique_id FROM "src_{src_name}" l JOIN "src_{src_name}" r ON l.unique_id < r.unique_id AND (l.first_name = r.first_name OR l.surname = r.surname OR l.city = r.city) LIMIT 300').fetchall()
-    con.register("_cand_lbls", pa.table({"unique_id_l": [int(r[0]) for r in cand_rows], "unique_id_r": [int(r[1]) for r in cand_rows], "clerical_match_score": [0.0 for _ in cand_rows]}))
+    linker = create_splink_linker(
+        con, {src_name: f"src_{src_name}"}, clean_settings, tmp_path / "lnk_tmp", validate_settings=False
+    )
+    cand_rows = con.execute(
+        f'SELECT l.unique_id, r.unique_id FROM "src_{src_name}" l JOIN "src_{src_name}" r ON l.unique_id < r.unique_id AND (l.first_name = r.first_name OR l.surname = r.surname OR l.city = r.city) LIMIT 300'
+    ).fetchall()
+    con.register(
+        "_cand_lbls",
+        pa.table(
+            {
+                "unique_id_l": [int(r[0]) for r in cand_rows],
+                "unique_id_r": [int(r[1]) for r in cand_rows],
+                "clerical_match_score": [0.0 for _ in cand_rows],
+            }
+        ),
+    )
     unfloored = score_holdout_labels_with_linker(linker, "_cand_lbls")
     con.unregister("_cand_lbls")
 
@@ -458,13 +652,44 @@ def _seed_holdout_e2e_store(store: ProjectStore, con: duckdb.DuckDBPyConnection,
                 model_in_version=mv_ver,
                 status="in_progress",
                 record_ids_json=[f"{src_name}:::{ul}:::{src_name}:::{ur}" for ul, ur, _, _ in holdout_specs],
-                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": n_pop, "n_sampled": [2, int(bool(by_band[1])), int(bool(by_band[2])), 2], "pair_band": pair_band},
+                metrics_delta_json={
+                    "kind": "holdout_4band",
+                    "cutpoints": [-4.0, 0.0, 4.0],
+                    "N_h": n_pop,
+                    "n_sampled": [2, int(bool(by_band[1])), int(bool(by_band[2])), 2],
+                    "pair_band": pair_band,
+                },
             )
         )
         s.flush()
         for ul, ur, score, _b in holdout_specs[:-1]:
-            s.add(Label(label_set_id=ho_ls_id, round_id=ho_round_id, uid_l=ul, src_l=src_name, uid_r=ur, src_r=src_name, clerical_match_score=score, reviewer="oracle", model_version=mv_ver, queue_source="holdout"))
-        s.add(Label(label_set_id=hu_ls_id, uid_l=str(by_band[3][0]["uid_l"]), src_l=src_name, uid_r=str(by_band[3][0]["uid_r"]), src_r=src_name, clerical_match_score=1.0, reviewer="human", model_version=mv_ver, queue_source="uncertain"))
+            s.add(
+                Label(
+                    label_set_id=ho_ls_id,
+                    round_id=ho_round_id,
+                    uid_l=ul,
+                    src_l=src_name,
+                    uid_r=ur,
+                    src_r=src_name,
+                    clerical_match_score=score,
+                    reviewer="oracle",
+                    model_version=mv_ver,
+                    queue_source="holdout",
+                )
+            )
+        s.add(
+            Label(
+                label_set_id=hu_ls_id,
+                uid_l=str(by_band[3][0]["uid_l"]),
+                src_l=src_name,
+                uid_r=str(by_band[3][0]["uid_r"]),
+                src_r=src_name,
+                clerical_match_score=1.0,
+                reviewer="human",
+                model_version=mv_ver,
+                queue_source="uncertain",
+            )
+        )
         s.commit()
     return linker, holdout_specs, n_pop, ho_ls_id, ho_round_id
 
@@ -479,8 +704,13 @@ class TestHorvitzThompsonHoldoutEvaluation:
         assert "enqueue_df_concat_with_tf" in checked
 
     @hyp_settings(max_examples=40, deadline=None)
-    @given(pairs=st.lists(_HT_PAIR_STRATEGY, min_size=4, max_size=40), scale=st.floats(min_value=1.5, max_value=25.0, allow_nan=False, allow_infinity=False))
-    def test_unit_weights_match_unweighted_splink_and_scale_invariance(self, pairs: list[tuple[float, float, bool, int]], scale: float) -> None:
+    @given(
+        pairs=st.lists(_HT_PAIR_STRATEGY, min_size=4, max_size=40),
+        scale=st.floats(min_value=1.5, max_value=25.0, allow_nan=False, allow_infinity=False),
+    )
+    def test_unit_weights_match_unweighted_splink_and_scale_invariance(
+        self, pairs: list[tuple[float, float, bool, int]], scale: float
+    ) -> None:
         seeded = [(5.0, 1.0, True, 3), (-6.0, 0.0, True, 0), *pairs]
         decided_by_band: dict[int, int] = {0: 0, 1: 0, 2: 0, 3: 0}
         for _mw, _cms, _fb, b_id in seeded:
@@ -490,13 +720,27 @@ class TestHorvitzThompsonHoldoutEvaluation:
 
         con = duckdb.connect(":memory:")
         try:
-            con.register("_hyp_obs", pa.table({"match_weight": [p[0] for p in seeded], "clerical_match_score": [p[1] for p in seeded], "found_by_blocking_rules": [p[2] for p in seeded], "band_id": [p[3] for p in seeded]}))
+            con.register(
+                "_hyp_obs",
+                pa.table(
+                    {
+                        "match_weight": [p[0] for p in seeded],
+                        "clerical_match_score": [p[1] for p in seeded],
+                        "found_by_blocking_rules": [p[2] for p in seeded],
+                        "band_id": [p[3] for p in seeded],
+                    }
+                ),
+            )
             obs_sql = "SELECT clerical_match_score, match_weight, found_by_blocking_rules, band_id FROM _hyp_obs"
             unw_sql = "SELECT clerical_match_score, match_weight, found_by_blocking_rules FROM _hyp_obs"
 
-            ht_unit_recs = compute_horvitz_thompson_truth_space_from_scored(con, obs_sql, unit_pops, match_weight_round_to_nearest=None)
+            ht_unit_recs = compute_horvitz_thompson_truth_space_from_scored(
+                con, obs_sql, unit_pops, match_weight_round_to_nearest=None
+            )
             splink_recs = compute_splink_truth_space_from_scored(con, unw_sql, match_weight_round_to_nearest=None)
-            ht_scaled_recs = compute_horvitz_thompson_truth_space_from_scored(con, obs_sql, scaled_pops, match_weight_round_to_nearest=None)
+            ht_scaled_recs = compute_horvitz_thompson_truth_space_from_scored(
+                con, obs_sql, scaled_pops, match_weight_round_to_nearest=None
+            )
 
             m_unit = extract_truth_space_metrics_at_threshold(ht_unit_recs, threshold_weight=0.0)
             m_splink = extract_truth_space_metrics_at_threshold(splink_recs, threshold_weight=0.0)
@@ -504,7 +748,19 @@ class TestHorvitzThompsonHoldoutEvaluation:
 
             assert len(ht_unit_recs) == len(splink_recs)
             for hr, sr in zip(ht_unit_recs, splink_recs, strict=True):
-                for col in ("truth_threshold", "tp", "fp", "tn", "fn", "precision", "recall", "f1", "f0_5", "f2", "phi"):
+                for col in (
+                    "truth_threshold",
+                    "tp",
+                    "fp",
+                    "tn",
+                    "fn",
+                    "precision",
+                    "recall",
+                    "f1",
+                    "f0_5",
+                    "f2",
+                    "phi",
+                ):
                     assert float(hr[col]) == pytest.approx(float(sr[col]), abs=1e-6)
             for k in ("precision", "recall", "f1", "f0_5", "f2", "mcc", "pr_auc"):
                 assert m_unit[k] == pytest.approx(m_splink[k], abs=1e-6)
@@ -526,17 +782,43 @@ class TestHorvitzThompsonHoldoutEvaluation:
         ]
         con = duckdb.connect(":memory:")
         try:
-            con.register("_synth_ho", pa.table({"match_weight": [r[0] for r in rows], "clerical_match_score": [r[1] for r in rows], "found_by_blocking_rules": [True for _ in rows], "band_id": [r[2] for r in rows]}))
-            partial_recs = compute_horvitz_thompson_truth_space_from_scored(con, "SELECT clerical_match_score, match_weight, found_by_blocking_rules, band_id FROM _synth_ho WHERE band_id >= 2", n_pop, match_weight_round_to_nearest=None)
+            con.register(
+                "_synth_ho",
+                pa.table(
+                    {
+                        "match_weight": [r[0] for r in rows],
+                        "clerical_match_score": [r[1] for r in rows],
+                        "found_by_blocking_rules": [True for _ in rows],
+                        "band_id": [r[2] for r in rows],
+                    }
+                ),
+            )
+            partial_recs = compute_horvitz_thompson_truth_space_from_scored(
+                con,
+                "SELECT clerical_match_score, match_weight, found_by_blocking_rules, band_id FROM _synth_ho WHERE band_id >= 2",
+                n_pop,
+                match_weight_round_to_nearest=None,
+            )
             assert partial_recs == []
             assert extract_truth_space_metrics_at_threshold(partial_recs)["recall"] == 0.0
 
-            naive_recs = compute_splink_truth_space_from_scored(con, "SELECT clerical_match_score, match_weight, found_by_blocking_rules FROM _synth_ho", match_weight_round_to_nearest=None)
+            naive_recs = compute_splink_truth_space_from_scored(
+                con,
+                "SELECT clerical_match_score, match_weight, found_by_blocking_rules FROM _synth_ho",
+                match_weight_round_to_nearest=None,
+            )
             naive_m = extract_truth_space_metrics_at_threshold(naive_recs, threshold_weight=0.0)
 
-            ht_recs = compute_horvitz_thompson_truth_space_from_scored(con, "SELECT clerical_match_score, match_weight, found_by_blocking_rules, band_id FROM _synth_ho", n_pop, match_weight_round_to_nearest=None)
+            ht_recs = compute_horvitz_thompson_truth_space_from_scored(
+                con,
+                "SELECT clerical_match_score, match_weight, found_by_blocking_rules, band_id FROM _synth_ho",
+                n_pop,
+                match_weight_round_to_nearest=None,
+            )
             ht_m = extract_truth_space_metrics_at_threshold(ht_recs, threshold_weight=0.0)
-            row_at_0 = min((r for r in ht_recs if float(r["truth_threshold"]) >= 0.0), key=lambda r: float(r["truth_threshold"]))
+            row_at_0 = min(
+                (r for r in ht_recs if float(r["truth_threshold"]) >= 0.0), key=lambda r: float(r["truth_threshold"])
+            )
             pr_spec = build_splink_accuracy_chart_from_records(ht_recs, "precision_recall")
             roc_spec = build_splink_accuracy_chart_from_records(ht_recs, "roc")
 
@@ -576,16 +858,38 @@ class TestHorvitzThompsonHoldoutEvaluation:
 
             with store.get_sqlite_session() as s:
                 last_ul, last_ur, last_sc, _ = holdout_specs[-1]
-                s.add(Label(label_set_id=ho_ls_id, round_id=ho_round_id, uid_l=last_ul, src_l=src_name, uid_r=last_ur, src_r=src_name, clerical_match_score=last_sc, reviewer="oracle", model_version="v1", queue_source="holdout"))
+                s.add(
+                    Label(
+                        label_set_id=ho_ls_id,
+                        round_id=ho_round_id,
+                        uid_l=last_ul,
+                        src_l=src_name,
+                        uid_r=last_ur,
+                        src_r=src_name,
+                        clerical_match_score=last_sc,
+                        reviewer="oracle",
+                        model_version="v1",
+                        queue_source="holdout",
+                    )
+                )
                 s.commit()
 
             con.register(
                 "_direct_ho",
-                pa.table({"unique_id_l": [int(x[0]) for x in holdout_specs], "unique_id_r": [int(x[1]) for x in holdout_specs], "clerical_match_score": [float(x[2]) for x in holdout_specs], "band_id": [int(x[3]) for x in holdout_specs]}),
+                pa.table(
+                    {
+                        "unique_id_l": [int(x[0]) for x in holdout_specs],
+                        "unique_id_r": [int(x[1]) for x in holdout_specs],
+                        "clerical_match_score": [float(x[2]) for x in holdout_specs],
+                        "band_id": [int(x[3]) for x in holdout_specs],
+                    }
+                ),
             )
             active_mv = store.get_active_or_latest_model()
             assert active_mv is not None
-            direct_recs, direct_m = evaluate_holdout_with_linker(linker, "_direct_ho", n_pop, threshold_weight=float(active_mv.threshold_weight))
+            direct_recs, direct_m = evaluate_holdout_with_linker(
+                linker, "_direct_ho", n_pop, threshold_weight=float(active_mv.threshold_weight)
+            )
             con.unregister("_direct_ho")
 
             kpis_auto = get_dashboard_kpis(store=store)
@@ -598,7 +902,12 @@ class TestHorvitzThompsonHoldoutEvaluation:
             report_ho = get_evaluation_report(store=store, evaluation_mode="holdout")
 
             assert direct_recs
-            assert (kpis_auto.labels_count, kpis_ho.labels_count, kpis_rid.labels_count, kpis_ho.truth_col) == (len(holdout_specs), len(holdout_specs), len(holdout_specs), None)
+            assert (kpis_auto.labels_count, kpis_ho.labels_count, kpis_rid.labels_count, kpis_ho.truth_col) == (
+                len(holdout_specs),
+                len(holdout_specs),
+                len(holdout_specs),
+                None,
+            )
             assert kpis_auto.precision == pytest.approx(direct_m["precision"], abs=1e-5)
             assert kpis_auto.recall == pytest.approx(direct_m["recall"], abs=1e-5)
             assert kpis_auto.f1 == pytest.approx(direct_m["f1"], abs=1e-5)
@@ -624,7 +933,13 @@ class TestHorvitzThompsonHoldoutEvaluation:
         store = ProjectStore(proj_dir)
         store.initialize_layout("Holdout Multi-Source")
         try:
-            store.write_config({"name": "Holdout MS", "link_mode": "link_only", "sources": [{"name": "alpha", "truth_col": "__none__"}, {"name": "beta", "truth_col": "__none__"}]})
+            store.write_config(
+                {
+                    "name": "Holdout MS",
+                    "link_mode": "link_only",
+                    "sources": [{"name": "alpha", "truth_col": "__none__"}, {"name": "beta", "truth_col": "__none__"}],
+                }
+            )
             con = store.get_duckdb_cursor()
             con.execute(
                 "CREATE TABLE src_alpha (unique_id VARCHAR, fn VARCHAR, sn VARCHAR); "
@@ -644,15 +959,27 @@ class TestHorvitzThompsonHoldoutEvaluation:
             sn_comp = _comp_as_dict(cl.ExactMatch("sn"))
             for lv in tf_comp["comparison_levels"]:
                 if not lv.get("is_null_level"):
-                    lv["m_probability"], lv["u_probability"] = (0.95, 0.01) if "ELSE" not in str(lv.get("sql_condition")) else (0.05, 0.99)
+                    lv["m_probability"], lv["u_probability"] = (
+                        (0.95, 0.01) if "ELSE" not in str(lv.get("sql_condition")) else (0.05, 0.99)
+                    )
             for lv in sn_comp["comparison_levels"]:
                 if not lv.get("is_null_level"):
-                    lv["m_probability"], lv["u_probability"] = (0.95, 0.01) if "ELSE" not in str(lv.get("sql_condition")) else (0.05, 0.99)
-            ms_settings = {"link_type": "link_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.2, "blocking_rules_to_generate_predictions": ['l."sn" = r."sn"'], "comparisons": [tf_comp, sn_comp]}
+                    lv["m_probability"], lv["u_probability"] = (
+                        (0.95, 0.01) if "ELSE" not in str(lv.get("sql_condition")) else (0.05, 0.99)
+                    )
+            ms_settings = {
+                "link_type": "link_only",
+                "unique_id_column_name": "unique_id",
+                "probability_two_random_records_match": 0.2,
+                "blocking_rules_to_generate_predictions": ['l."sn" = r."sn"'],
+                "comparisons": [tf_comp, sn_comp],
+            }
             ho_ls_id = str(uuid.uuid4())
             ho_round_id = str(uuid.uuid4())
             with store.get_sqlite_session() as s:
-                s.add(ModelVersion(version="v1", kind="em", settings_json=ms_settings, threshold_weight=0.0, applied=True))
+                s.add(
+                    ModelVersion(version="v1", kind="em", settings_json=ms_settings, threshold_weight=0.0, applied=True)
+                )
                 s.add(model_set := LabelSet(id=ho_ls_id, name="MS Holdout", kind="holdout"))
                 assert model_set.id == ho_ls_id
                 s.flush()
@@ -668,14 +995,57 @@ class TestHorvitzThompsonHoldoutEvaluation:
                             "cutpoints": [-4.0, 0.0, 4.0],
                             "N_h": [1000, 0, 50, 10],
                             "n_sampled": [1, 0, 1, 1],
-                            "pair_band": {"alpha:::1:::beta:::1": 0, "alpha:::3:::beta:::3": 2, "alpha:::2:::beta:::2": 3},
+                            "pair_band": {
+                                "alpha:::1:::beta:::1": 0,
+                                "alpha:::3:::beta:::3": 2,
+                                "alpha:::2:::beta:::2": 3,
+                            },
                         },
                     )
                 )
                 s.flush()
-                s.add(Label(label_set_id=ho_ls_id, round_id=ho_round_id, uid_l="1", src_l="beta", uid_r="1", src_r="alpha", clerical_match_score=0.0, reviewer="r1", model_version="v1", queue_source="holdout"))
-                s.add(Label(label_set_id=ho_ls_id, round_id=ho_round_id, uid_l="2", src_l="alpha", uid_r="2", src_r="beta", clerical_match_score=1.0, reviewer="r1", model_version="v1", queue_source="holdout"))
-                s.add(Label(label_set_id=ho_ls_id, round_id=ho_round_id, uid_l="3", src_l="alpha", uid_r="3", src_r="beta", clerical_match_score=1.0, reviewer="r1", model_version="v1", queue_source="holdout"))
+                s.add(
+                    Label(
+                        label_set_id=ho_ls_id,
+                        round_id=ho_round_id,
+                        uid_l="1",
+                        src_l="beta",
+                        uid_r="1",
+                        src_r="alpha",
+                        clerical_match_score=0.0,
+                        reviewer="r1",
+                        model_version="v1",
+                        queue_source="holdout",
+                    )
+                )
+                s.add(
+                    Label(
+                        label_set_id=ho_ls_id,
+                        round_id=ho_round_id,
+                        uid_l="2",
+                        src_l="alpha",
+                        uid_r="2",
+                        src_r="beta",
+                        clerical_match_score=1.0,
+                        reviewer="r1",
+                        model_version="v1",
+                        queue_source="holdout",
+                    )
+                )
+                s.add(
+                    Label(
+                        label_set_id=ho_ls_id,
+                        round_id=ho_round_id,
+                        uid_l="3",
+                        src_l="alpha",
+                        uid_r="3",
+                        src_r="beta",
+                        clerical_match_score=1.0,
+                        reviewer="r1",
+                        model_version="v1",
+                        queue_source="holdout",
+                    )
+                )
                 s.commit()
 
             kpis_lnk = get_dashboard_kpis(store=store, evaluation_mode="holdout")
@@ -704,37 +1074,73 @@ class TestHorvitzThompsonHoldoutEvaluation:
             gc.collect()
 
 
-def _eval_ablation_arm(con: duckdb.DuckDBPyConnection, scored_files: list[Path], truth_view: str, input_tables: dict[str, str], cfg: dict[str, Any], threshold_weight: float, tag: str) -> dict[str, float]:
+def _eval_ablation_arm(
+    con: duckdb.DuckDBPyConnection,
+    scored_files: list[Path],
+    truth_view: str,
+    input_tables: dict[str, str],
+    cfg: dict[str, Any],
+    threshold_weight: float,
+    tag: str,
+) -> dict[str, float]:
     pq_list = ", ".join(sql_str(p) for p in scored_files)
     s_view = f"abl_scored_{tag}"
     c_tbl = f"abl_clusters_{tag}"
     con.execute(f"CREATE OR REPLACE VIEW {s_view} AS SELECT * FROM read_parquet([{pq_list}])")
-    pw = compute_pairwise_truth_metrics(con, scored_table=s_view, truth_table=truth_view, truth_col="cluster", threshold_weight=threshold_weight)
+    pw = compute_pairwise_truth_metrics(
+        con, scored_table=s_view, truth_table=truth_view, truth_col="cluster", threshold_weight=threshold_weight
+    )
     is_lo = cfg.get("link_mode") in ("link", "link_only")
-    cluster_predictions(con, scored_table=s_view, threshold_match_weight=threshold_weight, output_table=c_tbl, single_best_links=is_lo, input_tables=list(input_tables.values()))
+    cluster_predictions(
+        con,
+        scored_table=s_view,
+        threshold_match_weight=threshold_weight,
+        output_table=c_tbl,
+        single_best_links=is_lo,
+        input_tables=list(input_tables.values()),
+    )
     b3 = compute_bcubed_metrics(con, clustered_table=c_tbl, truth_table=truth_view, truth_col="cluster")
     sc_cols = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {s_view}").fetchall()}
     has_src = "source_dataset_l" in sc_cols and "source_dataset_r" in sc_cols
     ns_l = "LOWER(regexp_replace(CAST(s.source_dataset_l AS VARCHAR), '^(src_|norm_)', '', 'i'))"
     ns_r = "LOWER(regexp_replace(CAST(s.source_dataset_r AS VARCHAR), '^(src_|norm_)', '', 'i'))"
-    l_cond = f"{ns_l} = LOWER(l.source_dataset) AND CAST(s.unique_id_l AS VARCHAR) = l.unique_id" if has_src else "CAST(s.unique_id_l AS VARCHAR) = l.unique_id"
-    r_cond = f"{ns_r} = LOWER(r.source_dataset) AND CAST(s.unique_id_r AS VARCHAR) = r.unique_id" if has_src else "CAST(s.unique_id_r AS VARCHAR) = r.unique_id"
+    l_cond = (
+        f"{ns_l} = LOWER(l.source_dataset) AND CAST(s.unique_id_l AS VARCHAR) = l.unique_id"
+        if has_src
+        else "CAST(s.unique_id_l AS VARCHAR) = l.unique_id"
+    )
+    r_cond = (
+        f"{ns_r} = LOWER(r.source_dataset) AND CAST(s.unique_id_r AS VARCHAR) = r.unique_id"
+        if has_src
+        else "CAST(s.unique_id_r AS VARCHAR) = r.unique_id"
+    )
     brier_row = con.execute(
         f"SELECT AVG(POWER(CAST(s.match_probability AS DOUBLE) - CASE WHEN l.cluster IS NOT NULL AND l.cluster = r.cluster THEN 1.0 ELSE 0.0 END, 2)) FROM {s_view} s JOIN {truth_view} l ON {l_cond} JOIN {truth_view} r ON {r_cond}"
     ).fetchone()
     assert brier_row is not None
     assert brier_row[0] is not None
-    return {"pw_f1": float(pw["f1"]), "b3_f1": float(b3["b3_f1"]), "pr_auc": float(pw["pr_auc"]), "mcc": float(pw["mcc"]), "brier": float(brier_row[0]), "threshold_weight": float(threshold_weight)}
+    return {
+        "pw_f1": float(pw["f1"]),
+        "b3_f1": float(b3["b3_f1"]),
+        "pr_auc": float(pw["pr_auc"]),
+        "mcc": float(pw["mcc"]),
+        "brier": float(brier_row[0]),
+        "threshold_weight": float(threshold_weight),
+    }
 
 
 def _pool_score_fingerprint(con: duckdb.DuckDBPyConnection, pool_file: Path) -> tuple[int, float]:
-    row = con.execute(f"SELECT COUNT(*), COALESCE(SUM(CAST(match_weight AS DOUBLE)), 0.0) FROM read_parquet({sql_str(pool_file)})").fetchone()
+    row = con.execute(
+        f"SELECT COUNT(*), COALESCE(SUM(CAST(match_weight AS DOUBLE)), 0.0) FROM read_parquet({sql_str(pool_file)})"
+    ).fetchone()
     assert row is not None
     return int(row[0]), float(row[1])
 
 
 def _pool_weight_lookup(con: duckdb.DuckDBPyConnection, pool_file: Path) -> dict[tuple[str, str], float]:
-    rows = con.execute(f"SELECT CAST(unique_id_l AS VARCHAR), CAST(unique_id_r AS VARCHAR), CAST(match_weight AS DOUBLE) FROM read_parquet({sql_str(pool_file)})").fetchall()
+    rows = con.execute(
+        f"SELECT CAST(unique_id_l AS VARCHAR), CAST(unique_id_r AS VARCHAR), CAST(match_weight AS DOUBLE) FROM read_parquet({sql_str(pool_file)})"
+    ).fetchall()
     out: dict[tuple[str, str], float] = {}
     for u1, u2, w in rows:
         fw = float(w)
@@ -743,13 +1149,24 @@ def _pool_weight_lookup(con: duckdb.DuckDBPyConnection, pool_file: Path) -> dict
     return out
 
 
-def _apply_reviewer_noise(store: ProjectStore, con: duckdb.DuckDBPyConnection, pool_file: Path, round_id: str, cur_thr: float, seed: int, *, force_flip: bool = False) -> tuple[int, int]:
+def _apply_reviewer_noise(
+    store: ProjectStore,
+    con: duckdb.DuckDBPyConnection,
+    pool_file: Path,
+    round_id: str,
+    cur_thr: float,
+    seed: int,
+    *,
+    force_flip: bool = False,
+) -> tuple[int, int]:
     """Deterministically apply 10% Unsure on boundary pairs (|w - cur_thr| <= 1.5) and 5% random flips to decided round labels."""
     w_map = _pool_weight_lookup(con, pool_file)
     rng = random.Random(seed)
     n_unsure, n_flip = 0, 0
     with store.get_sqlite_session() as s:
-        labels = list(s.scalars(sa_select(Label).where(Label.round_id == round_id).order_by(Label.uid_l, Label.uid_r)).all())
+        labels = list(
+            s.scalars(sa_select(Label).where(Label.round_id == round_id).order_by(Label.uid_l, Label.uid_r)).all()
+        )
         decided: list[Label] = []
         for lb in labels:
             if lb.clerical_match_score is None:
@@ -771,12 +1188,47 @@ def _apply_reviewer_noise(store: ProjectStore, con: duckdb.DuckDBPyConnection, p
     return n_unsure, n_flip
 
 
-def _sample_pool_round_batch(con: duckdb.DuckDBPyConnection, cur_pool: Path, cur_thr: float, seed: int, seen_uids: list[tuple[str, str]], seen_pairs: list[tuple[str, str, str, str]]) -> list[dict[str, Any]]:
-    batch = sample_review_batch_cte(con, [cur_pool], batch_size=10, threshold_weight=cur_thr, seed=seed, seen_uids=seen_uids or None, seen_pairs=seen_pairs or None, mix_uncertain=0.70, mix_random=0.20, mix_suspicious=0.10)
+def _sample_pool_round_batch(
+    con: duckdb.DuckDBPyConnection,
+    cur_pool: Path,
+    cur_thr: float,
+    seed: int,
+    seen_uids: list[tuple[str, str]],
+    seen_pairs: list[tuple[str, str, str, str]],
+) -> list[dict[str, Any]]:
+    batch = sample_review_batch_cte(
+        con,
+        [cur_pool],
+        batch_size=10,
+        threshold_weight=cur_thr,
+        seed=seed,
+        seen_uids=seen_uids or None,
+        seen_pairs=seen_pairs or None,
+        mix_uncertain=0.70,
+        mix_random=0.20,
+        mix_suspicious=0.10,
+    )
     if not seen_uids or len(batch) >= 10:
         return batch
-    extra_seen = [*seen_pairs, *((str(r["source_dataset"]), str(r["unique_id"]), str(r["best_candidate_src"]), str(r["best_candidate_id"])) for r in batch)]
-    extra = sample_review_batch_cte(con, [cur_pool], batch_size=10 - len(batch), threshold_weight=cur_thr, seed=seed, seen_uids=None, seen_pairs=extra_seen or None, mix_uncertain=0.70, mix_random=0.20, mix_suspicious=0.10)
+    extra_seen = [
+        *seen_pairs,
+        *(
+            (str(r["source_dataset"]), str(r["unique_id"]), str(r["best_candidate_src"]), str(r["best_candidate_id"]))
+            for r in batch
+        ),
+    ]
+    extra = sample_review_batch_cte(
+        con,
+        [cur_pool],
+        batch_size=10 - len(batch),
+        threshold_weight=cur_thr,
+        seed=seed,
+        seen_uids=None,
+        seen_pairs=extra_seen or None,
+        mix_uncertain=0.70,
+        mix_random=0.20,
+        mix_suspicious=0.10,
+    )
     return [*batch, *extra]
 
 
@@ -822,7 +1274,12 @@ def _run_single_al_round(
         return None
     pair_ids: list[str] = []
     for rec in batch:
-        sl, ul, sr, ur = str(rec["source_dataset"]), str(rec["unique_id"]), str(rec["best_candidate_src"]), str(rec["best_candidate_id"])
+        sl, ul, sr, ur = (
+            str(rec["source_dataset"]),
+            str(rec["unique_id"]),
+            str(rec["best_candidate_src"]),
+            str(rec["best_candidate_id"]),
+        )
         seen_uids.append((sl, ul))
         seen_pairs.append((sl, ul, sr, ur))
         pair_ids.append(f"{sl}:::{ul}:::{sr}:::{ur}")
@@ -830,11 +1287,29 @@ def _run_single_al_round(
     with store.get_sqlite_session() as s:
         mv = s.scalar(sa_select(ModelVersion).where(ModelVersion.applied.is_(True)))
         assert mv is not None
-        s.add(ReviewRound(id=round_id, label_set_id=ls_id, model_in_version=mv.version, record_ids_json=pair_ids, started_at=datetime.now(UTC)))
+        s.add(
+            ReviewRound(
+                id=round_id,
+                label_set_id=ls_id,
+                model_in_version=mv.version,
+                record_ids_json=pair_ids,
+                started_at=datetime.now(UTC),
+            )
+        )
         s.commit()
     assert auto_label_round(round_id, store=store).status == "ready_to_retrain"
-    du, df = _apply_reviewer_noise(store, con, cur_pool, round_id, cur_thr, seed=seed + r_idx * 97, force_flip=force_flip) if inject_noise else (0, 0)
-    run_retrain_round_job(_make_job_ctx(store, f"abl_{arm_tag}_{seed}_r{r_idx}", {"round_id": round_id, "label_set_id": ls_id, "kind": "retrain_round", "seed": seed + r_idx}))
+    du, df = (
+        _apply_reviewer_noise(store, con, cur_pool, round_id, cur_thr, seed=seed + r_idx * 97, force_flip=force_flip)
+        if inject_noise
+        else (0, 0)
+    )
+    run_retrain_round_job(
+        _make_job_ctx(
+            store,
+            f"abl_{arm_tag}_{seed}_r{r_idx}",
+            {"round_id": round_id, "label_set_id": ls_id, "kind": "retrain_round", "seed": seed + r_idx},
+        )
+    )
     with store.get_sqlite_session() as s:
         rr = s.get(ReviewRound, round_id)
         assert rr is not None
@@ -849,7 +1324,15 @@ def _run_single_al_round(
     return out_ver, out_thr, nxt_pool, du, df
 
 
-def _run_five_round_pure_al_arm(store: ProjectStore, con: duckdb.DuckDBPyConnection, v1_pool: Path, arm_tag: str, *, seed: int, inject_noise: bool = False) -> tuple[str, float, dict[str, Any], int, int]:
+def _run_five_round_pure_al_arm(
+    store: ProjectStore,
+    con: duckdb.DuckDBPyConnection,
+    v1_pool: Path,
+    arm_tag: str,
+    *,
+    seed: int,
+    inject_noise: bool = False,
+) -> tuple[str, float, dict[str, Any], int, int]:
     with store.get_sqlite_session() as s:
         rollback_model_version(s, store, target_version="v1")
         v1 = s.get(ModelVersion, "v1")
@@ -864,7 +1347,20 @@ def _run_five_round_pure_al_arm(store: ProjectStore, con: duckdb.DuckDBPyConnect
     rounds_run, pool_updates, tot_unsure, tot_flip = 0, 0, 0, 0
     final_ver = "v1"
     for r_idx in range(1, 6):
-        res = _run_single_al_round(store, con, ls.id, cur_pool, cur_thr, arm_tag, seed, r_idx, seen_uids, seen_pairs, inject_noise=inject_noise, force_flip=inject_noise and r_idx in (3, 5) and tot_flip == 0)
+        res = _run_single_al_round(
+            store,
+            con,
+            ls.id,
+            cur_pool,
+            cur_thr,
+            arm_tag,
+            seed,
+            r_idx,
+            seen_uids,
+            seen_pairs,
+            inject_noise=inject_noise,
+            force_flip=inject_noise and r_idx in (3, 5) and tot_flip == 0,
+        )
         if res is None:
             break
         final_ver, cur_thr, nxt_pool, du, df = res
@@ -886,7 +1382,9 @@ def _run_five_round_pure_al_arm(store: ProjectStore, con: duckdb.DuckDBPyConnect
         return final_ver, float(fin_mv.threshold_weight or 0.0), dict(fin_mv.settings_json), tot_unsure, tot_flip
 
 
-def _setup_ablation_project(store: ProjectStore, proj_dir: Path, preset_name: str) -> tuple[duckdb.DuckDBPyConnection, dict[str, Any], dict[str, str], Path, dict[str, float], dict[str, float]]:
+def _setup_ablation_project(
+    store: ProjectStore, proj_dir: Path, preset_name: str
+) -> tuple[duckdb.DuckDBPyConnection, dict[str, Any], dict[str, str], Path, dict[str, float], dict[str, float]]:
     load_res = load_project_dataset(preset_name, store=store)
     assert load_res.preset_applied is True
     run_training_job(_make_job_ctx(store, f"abl_em_{preset_name}", {"kind": "em", "seed": 42}))
@@ -898,7 +1396,10 @@ def _setup_ablation_project(store: ProjectStore, proj_dir: Path, preset_name: st
     v1_pools = sorted(proj_dir.glob("pairs/*/pool/review_pool_v1.parquet"))
     assert v1_files
     assert v1_pools
-    parts = [f'SELECT {sql_str(s)} AS source_dataset, CAST(unique_id AS VARCHAR) AS unique_id, CAST(cluster AS VARCHAR) AS cluster FROM "src_{s}"' for s in load_res.sources]
+    parts = [
+        f'SELECT {sql_str(s)} AS source_dataset, CAST(unique_id AS VARCHAR) AS unique_id, CAST(cluster AS VARCHAR) AS cluster FROM "src_{s}"'
+        for s in load_res.sources
+    ]
     con.execute(f"CREATE OR REPLACE VIEW truth_abl AS {' UNION ALL '.join(parts)}")
     with store.get_sqlite_session() as s:
         v1 = s.get(ModelVersion, "v1")
@@ -911,7 +1412,17 @@ def _setup_ablation_project(store: ProjectStore, proj_dir: Path, preset_name: st
 
 @pytest.mark.accuracy
 class TestSixPresetActiveLearningAblation:
-    @pytest.mark.parametrize("preset_name", ["fake_1000", "febrl3", "febrl3_link_and_dedupe", "febrl4", "historical_50k", "transactions_origin_destination"])
+    @pytest.mark.parametrize(
+        "preset_name",
+        [
+            "fake_1000",
+            "febrl3",
+            "febrl3_link_and_dedupe",
+            "febrl4",
+            "historical_50k",
+            "transactions_origin_destination",
+        ],
+    )
     def test_five_round_pure_70_20_10_ablation_em_vs_m_only(self, tmp_path: Path, preset_name: str) -> None:
         """Phase 2 Oracle: multi-seed 5-round pure 70/20/10 AL ablation with real per-round rescored review pools (EM-only vs m-only)."""
         proj_dir = tmp_path / f"abl_{preset_name}"
@@ -922,7 +1433,13 @@ class TestSixPresetActiveLearningAblation:
             for seed in seeds:
                 m_ver, m_thr, m_settings, _, _ = _run_five_round_pure_al_arm(store, con, v1_pool, "m_only", seed=seed)
                 assert _exact_u_map(m_settings) == pytest.approx(u_v1, abs=1e-12)
-                run_predict_job(_make_job_ctx(store, f"abl_pm_{preset_name}_{seed}", {"mode": "full", "model_version": m_ver, "score_floor": -10.0, "seed": seed}))
+                run_predict_job(
+                    _make_job_ctx(
+                        store,
+                        f"abl_pm_{preset_name}_{seed}",
+                        {"mode": "full", "model_version": m_ver, "score_floor": -10.0, "seed": seed},
+                    )
+                )
                 m_files = sorted(proj_dir.glob(f"pairs/*/scored/{m_ver}/*.parquet"))
                 assert m_files
                 m_runs.append(_eval_ablation_arm(con, m_files, "truth_abl", input_tables, cfg, m_thr, f"m_only_{seed}"))
@@ -949,13 +1466,21 @@ class TestSixPresetActiveLearningAblation:
         proj_dir = tmp_path / f"noisy_{preset_name}"
         with ProjectStore.open_project(proj_dir) as store:
             con, cfg, input_tables, v1_pool, u_v1, em_m = _setup_ablation_project(store, proj_dir, preset_name)
-            m_ver, m_thr, m_settings, n_unsure, n_flip = _run_five_round_pure_al_arm(store, con, v1_pool, "noisy_m", seed=42, inject_noise=True)
+            m_ver, m_thr, m_settings, n_unsure, n_flip = _run_five_round_pure_al_arm(
+                store, con, v1_pool, "noisy_m", seed=42, inject_noise=True
+            )
             assert _exact_u_map(m_settings) == pytest.approx(u_v1, abs=1e-12)
             assert math.isfinite(m_thr)
             assert -15.0 <= m_thr <= 15.0
             assert n_unsure >= 1
             assert n_flip >= 1
-            run_predict_job(_make_job_ctx(store, f"noisy_pm_{preset_name}", {"mode": "full", "model_version": m_ver, "score_floor": -10.0, "seed": 42}))
+            run_predict_job(
+                _make_job_ctx(
+                    store,
+                    f"noisy_pm_{preset_name}",
+                    {"mode": "full", "model_version": m_ver, "score_floor": -10.0, "seed": 42},
+                )
+            )
             m_files = sorted(proj_dir.glob(f"pairs/*/scored/{m_ver}/*.parquet"))
             assert m_files
             noisy_m = _eval_ablation_arm(con, m_files, "truth_abl", input_tables, cfg, m_thr, "noisy_m")

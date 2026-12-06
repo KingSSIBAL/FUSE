@@ -51,13 +51,27 @@ _PROP_SETTINGS = settings(max_examples=50, deadline=None)
 
 @given(
     samples=st.lists(
-        st.tuples(st.integers(min_value=1024 * 1024**2, max_value=128 * 1024**3), st.integers(min_value=64 * 1024**2, max_value=128 * 1024**3), st.integers(min_value=256 * 1024**2, max_value=64 * 1024**3)), min_size=2, max_size=12
+        st.tuples(
+            st.integers(min_value=1024 * 1024**2, max_value=128 * 1024**3),
+            st.integers(min_value=64 * 1024**2, max_value=128 * 1024**3),
+            st.integers(min_value=256 * 1024**2, max_value=64 * 1024**3),
+        ),
+        min_size=2,
+        max_size=12,
     ),
     est_spill=st.integers(min_value=0, max_value=8 * 1024**3),
 )
-@example(samples=[(8 * 1024**3, LOW_MEMORY_THRESHOLD_BYTES - 1, 1024**3), (8 * 1024**3, LOW_MEMORY_THRESHOLD_BYTES, 10 * 1024**3)], est_spill=2 * 1024**3)
+@example(
+    samples=[
+        (8 * 1024**3, LOW_MEMORY_THRESHOLD_BYTES - 1, 1024**3),
+        (8 * 1024**3, LOW_MEMORY_THRESHOLD_BYTES, 10 * 1024**3),
+    ],
+    est_spill=2 * 1024**3,
+)
 @_PROP_SETTINGS
-def test_memory_governor_hysteresis_and_monotonic_bounds_properties(samples: list[tuple[int, int, int]], est_spill: int) -> None:
+def test_memory_governor_hysteresis_and_monotonic_bounds_properties(
+    samples: list[tuple[int, int, int]], est_spill: int
+) -> None:
     """Property test: MemoryGovernor enforces exact low-memory/thread thresholds, >=256 MiB clamping, and spill hysteresis."""
     gov = MemoryGovernor()
     proj_tmp = Path("/virtual_proj/temp")
@@ -69,7 +83,14 @@ def test_memory_governor_hysteresis_and_monotonic_bounds_properties(samples: lis
 
     for raw_total, raw_avail, proj_free in samples:
         total_b = max(raw_total, raw_avail)
-        with patch.object(gov, "get_memory_info", return_value=MemoryInfo(total_b, raw_avail)), patch.object(gov, "get_disk_free_bytes", side_effect=lambda p, pf=proj_free: 32 * 1024**3 if str(fallback_tmp) in str(p) else pf):
+        with (
+            patch.object(gov, "get_memory_info", return_value=MemoryInfo(total_b, raw_avail)),
+            patch.object(
+                gov,
+                "get_disk_free_bytes",
+                side_effect=lambda p, pf=proj_free: 32 * 1024**3 if str(fallback_tmp) in str(p) else pf,
+            ),
+        ):
             low_flag = gov.is_low_memory()
             threads = gov.calculate_threads()
             limit_b = gov.calculate_duckdb_memory_limit()
@@ -81,19 +102,30 @@ def test_memory_governor_hysteresis_and_monotonic_bounds_properties(samples: lis
         assert max_spill >= MIN_DUCKDB_MEMORY_BYTES
         expected_dir = fallback_tmp if (proj_free < est_spill + (2 << 30) and proj_free < 32 * 1024**3) else proj_tmp
         assert chosen_dir == expected_dir
-        if prev_total is not None and prev_avail is not None and prev_limit is not None and total_b == prev_total and raw_avail >= prev_avail:
+        if (
+            prev_total is not None
+            and prev_avail is not None
+            and prev_limit is not None
+            and total_b == prev_total
+            and raw_avail >= prev_avail
+        ):
             assert limit_b >= prev_limit
         prev_total = total_b
         prev_avail = raw_avail
         prev_limit = limit_b
 
 
-def test_parquet_os_replace_retries_winerror_5_and_32_permission_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_parquet_os_replace_retries_winerror_5_and_32_permission_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify replace_atomic and write_parquet_atomic retry transient WinError 5/32 PermissionErrors and clean up on exhaustion."""
     monkeypatch.setattr(su.replace_atomic.retry, "wait", tenacity.wait_none())
     real_path_replace = Path.replace
     attempts = 0
-    win_errors = (PermissionError(13, "Access is denied", None, 5), PermissionError(13, "The process cannot access the file because it is being used by another process", None, 32))
+    win_errors = (
+        PermissionError(13, "Access is denied", None, 5),
+        PermissionError(13, "The process cannot access the file because it is being used by another process", None, 32),
+    )
 
     def _flaky_replace(self_path: Path, target: Path) -> Path:
         nonlocal attempts
@@ -105,7 +137,9 @@ def test_parquet_os_replace_retries_winerror_5_and_32_permission_errors(tmp_path
     with ProjectStore.open_project(tmp_path / "winerr_proj") as store:
         out_pq = store.cache_dir / "retried.parquet"
         with patch.object(Path, "replace", _flaky_replace):
-            rows = store.write_parquet_atomic("SELECT 1 AS unique_id, 'Ada' AS fn UNION ALL SELECT 2, 'Bob'", out_pq, mount_view_as="norm_retried")
+            rows = store.write_parquet_atomic(
+                "SELECT 1 AS unique_id, 'Ada' AS fn UNION ALL SELECT 2, 'Bob'", out_pq, mount_view_as="norm_retried"
+            )
         assert attempts == 3
         assert rows == 2
         assert pq.read_metadata(out_pq).row_group(0).column(0).compression == "ZSTD"
@@ -157,7 +191,16 @@ def test_sqlite_backup_uses_parameterized_vacuum_for_untrusted_destination(tmp_p
         source.dispose()
 
 
-@pytest.mark.parametrize(("msg", "is_op", "expected"), [("database is locked", True, True), ("database is busy", True, True), ("database table is locked", True, True), ("no such table: test", True, False), ("invalid", False, False)])
+@pytest.mark.parametrize(
+    ("msg", "is_op", "expected"),
+    [
+        ("database is locked", True, True),
+        ("database is busy", True, True),
+        ("database table is locked", True, True),
+        ("no such table: test", True, False),
+        ("invalid", False, False),
+    ],
+)
 def test_c04_sqlite_retry_uow_and_g05_staleness_dag(msg: str, is_op: bool, expected: bool, tmp_path: Path) -> None:
     """Verify C-04 @retriable_uow / retry_sqlite SQLITE_BUSY handling and G-05 stage staleness DAG invalidation."""
     exc = sqlite3.OperationalError(msg) if is_op else ValueError(msg)
@@ -167,7 +210,17 @@ def test_c04_sqlite_retry_uow_and_g05_staleness_dag(msg: str, is_op: bool, expec
     state = StalenessGraph.ensure_initialized(None)
     assert state["ingest"]["status"] == "ready"
     assert state["training"]["status"] == "locked"
-    for stage in ("ingest", "blocking", "comparisons", "training", "predict", "review", "dashboard", "outputs", "export"):
+    for stage in (
+        "ingest",
+        "blocking",
+        "comparisons",
+        "training",
+        "predict",
+        "review",
+        "dashboard",
+        "outputs",
+        "export",
+    ):
         state = StalenessGraph.mark_stage_done(state, stage)
     state = StalenessGraph.invalidate_downstream(state, "blocking")
     assert state["training"]["status"] == "done"
@@ -224,7 +277,9 @@ def test_read_config_mtime_ns_cache_and_invalidation(tmp_path: Path) -> None:
         cst.write_config({**c2, "name": "SavedName"})
         assert cst.read_config()["name"] == "SavedName"
         assert not cst.yaml_path.exists()
-        cst.yaml_path.write_text("name: ManualDiskEdit\ndescription: edited_externally\nlink_mode: link_only\n", encoding="utf-8")
+        cst.yaml_path.write_text(
+            "name: ManualDiskEdit\ndescription: edited_externally\nlink_mode: link_only\n", encoding="utf-8"
+        )
         assert cst.read_config()["name"] == "SavedName"
 
 
@@ -249,7 +304,20 @@ def test_f01_lockfile_s09_wal_pragmas_and_backup(tmp_path: Path) -> None:
             assert (str(vals[0]).lower(), *vals[1:]) == ("wal", 2, 1, 15000, 0, 1)
             s.add(mdl.LabelSet(id="ls1", name="R", kind="human"))
             s.flush()
-            s.add(mdl.Label(id="l1", label_set_id="ls1", uid_l="10", src_l="c", uid_r="20", src_r="e", clerical_match_score=1.0, reviewer="a", queue_source="u", scores_visible=True))
+            s.add(
+                mdl.Label(
+                    id="l1",
+                    label_set_id="ls1",
+                    uid_l="10",
+                    src_l="c",
+                    uid_r="20",
+                    src_r="e",
+                    clerical_match_score=1.0,
+                    reviewer="a",
+                    queue_source="u",
+                    scores_visible=True,
+                )
+            )
 
         bak = st.backup_sqlite()
         assert bak is not None
@@ -257,8 +325,22 @@ def test_f01_lockfile_s09_wal_pragmas_and_backup(tmp_path: Path) -> None:
         assert bak.is_file()
 
         with st.get_sqlite_session() as s:
-            row = s.execute(text("SELECT unique_id_l, source_dataset_l, unique_id_r, source_dataset_r, scores_visible FROM labels_current WHERE label_set_id='ls1'")).mappings().one()
-            assert (row["unique_id_l"], row["source_dataset_l"], row["unique_id_r"], row["source_dataset_r"], bool(row["scores_visible"])) == ("10", "c", "20", "e", True)
+            row = (
+                s.execute(
+                    text(
+                        "SELECT unique_id_l, source_dataset_l, unique_id_r, source_dataset_r, scores_visible FROM labels_current WHERE label_set_id='ls1'"
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            assert (
+                row["unique_id_l"],
+                row["source_dataset_l"],
+                row["unique_id_r"],
+                row["source_dataset_r"],
+                bool(row["scores_visible"]),
+            ) == ("10", "c", "20", "e", True)
 
         assert not hasattr(sdb, "retry_sqlite")
     finally:
@@ -317,7 +399,9 @@ async def test_a11_warmup_gate_immediate_light_routes_vs_awaited_heavy_routes(te
     assert not app.state.warmup_complete.is_set()
 
     auth_hdrs = {"Authorization": f"Bearer {os.environ['FUSED_TOKEN']}"}
-    async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://127.0.0.1", headers=auth_hdrs) as c:
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://127.0.0.1", headers=auth_hdrs
+    ) as c:
         r_health = await asyncio.wait_for(c.get("/api/v1/health"), timeout=10.0)
         r_info = await asyncio.wait_for(c.get("/api/v1/system/info"), timeout=10.0)
         r_proj = await asyncio.wait_for(c.get("/api/v1/projects"), timeout=10.0)
@@ -354,7 +438,9 @@ def test_governor_calibrate_hardware_disables_network_extensions(monkeypatch: py
             executed_sql.append(sql)
             res = self._real.execute(sql, *args, **kwargs)
             if "jaro_winkler_similarity" in sql:
-                rows = self._real.execute("SELECT name, value FROM duckdb_settings() WHERE name IN ('autoinstall_known_extensions', 'autoload_known_extensions')").fetchall()
+                rows = self._real.execute(
+                    "SELECT name, value FROM duckdb_settings() WHERE name IN ('autoinstall_known_extensions', 'autoload_known_extensions')"
+                ).fetchall()
                 observed_settings.update({str(k): str(v) for k, v in rows})
             return res
 
@@ -364,7 +450,9 @@ def test_governor_calibrate_hardware_disables_network_extensions(monkeypatch: py
     monkeypatch.setattr(duckdb, "connect", lambda *a, **kw: _SpyCon(orig_connect(*a, **kw)))
     res = MemoryGovernor().calibrate_hardware(sample_pairs=1000, force=True)
     assert res.pairs_per_sec >= 5000.0
-    assert any("autoinstall_known_extensions=false" in s and "autoload_known_extensions=false" in s for s in executed_sql)
+    assert any(
+        "autoinstall_known_extensions=false" in s and "autoload_known_extensions=false" in s for s in executed_sql
+    )
     assert observed_settings == {"autoinstall_known_extensions": "false", "autoload_known_extensions": "false"}
 
 
@@ -391,17 +479,30 @@ def test_sqlite_url_special_paths_and_single_pool_run_migrations(tmp_path: Path)
         eng.dispose()
 
     single_db = tmp_path / "single_pool.sqlite"
-    single_eng = sa_create_engine(URL.create("sqlite", database=str(single_db.resolve())), poolclass=QueuePool, pool_size=1, max_overflow=0, pool_timeout=0.2)
+    single_eng = sa_create_engine(
+        URL.create("sqlite", database=str(single_db.resolve())),
+        poolclass=QueuePool,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=0.2,
+    )
     try:
         assert sdb.run_migrations(single_eng, single_db) == sdb.CURRENT_SCHEMA_VERSION
         with single_eng.connect() as conn:
-            assert conn.execute(text("SELECT name FROM sqlite_master WHERE type='view' AND name='labels_current'")).scalar() == "labels_current"
+            assert (
+                conn.execute(
+                    text("SELECT name FROM sqlite_master WHERE type='view' AND name='labels_current'")
+                ).scalar()
+                == "labels_current"
+            )
     finally:
         single_eng.dispose()
 
 
 @pytest.mark.parametrize("fail_target", ["apply_governor_limits", "load_bundled_extensions"])
-def test_get_duckdb_connection_closes_connection_on_init_failure(fail_target: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_get_duckdb_connection_closes_connection_on_init_failure(
+    fail_target: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify ProjectStore.get_duckdb_connection closes the new DuckDB connection if post-connect setup raises."""
     orig_connect = duckdb.connect
     created: list[Any] = []
@@ -427,11 +528,19 @@ def test_get_duckdb_connection_closes_connection_on_init_failure(fail_target: st
     store = ProjectStore(":memory:", in_memory=True)
     try:
         if fail_target == "apply_governor_limits":
-            monkeypatch.setattr(store, "apply_governor_limits", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("gov_fail")))
+            monkeypatch.setattr(
+                store, "apply_governor_limits", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("gov_fail"))
+            )
             with pytest.raises(RuntimeError, match="gov_fail"):
                 store.get_duckdb_connection()
         else:
-            monkeypatch.setattr(store_mod, "load_bundled_extensions", lambda *_a, **_kw: (_ for _ in ()).throw(FuseProblemError(500, "ext_fail", code="DUCKDB_EXTENSION_MISSING")))
+            monkeypatch.setattr(
+                store_mod,
+                "load_bundled_extensions",
+                lambda *_a, **_kw: (_ for _ in ()).throw(
+                    FuseProblemError(500, "ext_fail", code="DUCKDB_EXTENSION_MISSING")
+                ),
+            )
             with pytest.raises(FuseProblemError, match="ext_fail"):
                 store.get_duckdb_connection()
 
@@ -442,7 +551,9 @@ def test_get_duckdb_connection_closes_connection_on_init_failure(fail_target: st
         store.close()
 
 
-def test_write_config_yaml_failure_preserves_sqlite_and_read_config_locks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_write_config_yaml_failure_preserves_sqlite_and_read_config_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify write_config persists exclusively to SQLite, read_config synchronizes via store lock, and reopen loads governor overrides from SQLite."""
     proj_dir = tmp_path / "cfg_atomic"
     with ProjectStore.open_project(proj_dir, project_name="Stable") as st:
@@ -480,12 +591,17 @@ def test_write_config_yaml_failure_preserves_sqlite_and_read_config_locks(tmp_pa
         assert reopened.governor.override_threads == 3
 
 
-def test_initialize_layout_failure_releases_lock_and_mapped_sources_and_temp_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_initialize_layout_failure_releases_lock_and_mapped_sources_and_temp_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify lock release on initialize_layout failure, mapped source hydration on reopen, and temp_directory OSError fallback."""
     fail_dir = tmp_path / "init_fail"
     st_fail = ProjectStore(fail_dir)
     try:
-        with patch.object(store_mod, "run_migrations", side_effect=RuntimeError("mig_boom")), pytest.raises(RuntimeError, match="mig_boom"):
+        with (
+            patch.object(store_mod, "run_migrations", side_effect=RuntimeError("mig_boom")),
+            pytest.raises(RuntimeError, match="mig_boom"),
+        ):
             st_fail.initialize_layout("FailProj")
         assert st_fail.holds_lock is False
         assert store_mod.is_path_locked_in_process(fail_dir / ".fuse.lock") is False
@@ -499,7 +615,10 @@ def test_initialize_layout_failure_releases_lock_and_mapped_sources_and_temp_fal
     with ProjectStore.open_project(map_dir) as s1:
         pq.write_table(pa.table({"id": [1], "first_name": ["Ada"]}), s1.sources_dir / "crm.parquet")
         pq.write_table(pa.table({"id": [2], "fname": ["Bob"]}), s1.sources_dir / "erp.parquet")
-        sources_cfg = [{"name": "crm", "columns": ["id", "first_name"], "mapping": {"first_name": "given_name"}}, {"name": "erp", "columns": ["id", "fname"], "mapping": {"fname": "given_name"}}]
+        sources_cfg = [
+            {"name": "crm", "columns": ["id", "first_name"], "mapping": {"first_name": "given_name"}},
+            {"name": "erp", "columns": ["id", "fname"], "mapping": {"fname": "given_name"}},
+        ]
         s1.write_config({**s1.read_config(), "sources": sources_cfg})
 
     with ProjectStore.open_project(map_dir) as s2:
@@ -590,7 +709,9 @@ def test_retry_sqlite_backoff_and_rollback(monkeypatch: pytest.MonkeyPatch) -> N
     sess_direct, sess_held = _FakeSess(), _FakeSess(fail_rollback=True)
     calls = 0
 
-    @sdb.retriable_uow(max_retries=3, base_delay=0.1, max_delay=0.15, backoff_factor=2.0, jitter=False, rollback_on_retry=True)
+    @sdb.retriable_uow(
+        max_retries=3, base_delay=0.1, max_delay=0.15, backoff_factor=2.0, jitter=False, rollback_on_retry=True
+    )
     def _step(_s: _FakeSess, _h: _Holder) -> str:
         nonlocal calls
         calls += 1
@@ -624,7 +745,9 @@ def test_retry_sqlite_jitter_and_max_retries_boundary(monkeypatch: pytest.Monkey
         def rollback(self) -> None:
             self.rollbacks += 1
 
-    @sdb.retriable_uow(max_retries=2, base_delay=0.2, max_delay=1.0, backoff_factor=2.0, jitter=True, rollback_on_retry=False)
+    @sdb.retriable_uow(
+        max_retries=2, base_delay=0.2, max_delay=1.0, backoff_factor=2.0, jitter=True, rollback_on_retry=False
+    )
     def _jitter_fail(s: _NoRollbackSess) -> None:
         del s
         raise sqlite3.OperationalError("database is locked")
@@ -679,7 +802,10 @@ def test_run_migrations_versions_and_backup_failure_fallback(tmp_path: Path, mon
     bak_fail_eng = sdb.create_sqlite_engine(tmp_path / "bak_src.sqlite")
     try:
         sdb.init_db(bak_fail_eng)
-        with patch.object(sdb, "replace_atomic", side_effect=RuntimeError("swap_boom")), pytest.raises(RuntimeError, match="swap_boom"):
+        with (
+            patch.object(sdb, "replace_atomic", side_effect=RuntimeError("swap_boom")),
+            pytest.raises(RuntimeError, match="swap_boom"),
+        ):
             sdb.backup_sqlite(bak_fail_eng, tmp_path / "bak_dst.sqlite")
         assert list(tmp_path.glob("*.tmp")) == []
     finally:
@@ -698,19 +824,70 @@ def test_orm_models_utc_constraints_cascade_and_labels_current_view() -> None:
             job = mdl.Job(id="j1", kind="predict", progress=1.0)
             s.add(job)
             s.flush()
-            s.add(mdl.JobCheckpoint(job_id="j1", step="score", chunk_key="c0", status="done", output_path="p.parquet", row_count=5, duration_ms=12))
+            s.add(
+                mdl.JobCheckpoint(
+                    job_id="j1",
+                    step="score",
+                    chunk_key="c0",
+                    status="done",
+                    output_path="p.parquet",
+                    row_count=5,
+                    duration_ms=12,
+                )
+            )
             s.add(mdl.BridgeResolution(incremental_job_id="j1", uid="u1", src="crm"))
             s.add(mdl.LabelSet(id="ls1", name="R1", kind="human"))
             s.add(mdl.Synonym(category="fn", term="bob", canonical="robert", scope="global"))
             s.flush()
             t_plus2 = timezone(timedelta(hours=2))
-            s.add(mdl.Label(id="l_a", label_set_id="ls1", uid_l="20", src_l="erp", uid_r="10", src_r="crm", clerical_match_score=0.0, reviewer="r", queue_source="q", created_at=datetime(2026, 1, 1, 12, 0, tzinfo=t_plus2)))
-            s.add(mdl.Label(id="l_b", label_set_id="ls1", uid_l="10", src_l="crm", uid_r="20", src_r="erp", clerical_match_score=1.0, reviewer="r", queue_source="q", created_at=datetime(2026, 1, 1, 13, 0, tzinfo=UTC)))
+            s.add(
+                mdl.Label(
+                    id="l_a",
+                    label_set_id="ls1",
+                    uid_l="20",
+                    src_l="erp",
+                    uid_r="10",
+                    src_r="crm",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="q",
+                    created_at=datetime(2026, 1, 1, 12, 0, tzinfo=t_plus2),
+                )
+            )
+            s.add(
+                mdl.Label(
+                    id="l_b",
+                    label_set_id="ls1",
+                    uid_l="10",
+                    src_l="crm",
+                    uid_r="20",
+                    src_r="erp",
+                    clerical_match_score=1.0,
+                    reviewer="r",
+                    queue_source="q",
+                    created_at=datetime(2026, 1, 1, 13, 0, tzinfo=UTC),
+                )
+            )
             s.commit()
 
         with sf() as s:
-            latest = s.execute(text("SELECT id, unique_id_l, source_dataset_l, unique_id_r, source_dataset_r, clerical_match_score FROM labels_current")).mappings().one()
-            assert (latest["id"], latest["unique_id_l"], latest["source_dataset_l"], latest["unique_id_r"], latest["source_dataset_r"], latest["clerical_match_score"]) == ("l_b", "10", "crm", "20", "erp", 1.0)
+            latest = (
+                s.execute(
+                    text(
+                        "SELECT id, unique_id_l, source_dataset_l, unique_id_r, source_dataset_r, clerical_match_score FROM labels_current"
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            assert (
+                latest["id"],
+                latest["unique_id_l"],
+                latest["source_dataset_l"],
+                latest["unique_id_r"],
+                latest["source_dataset_r"],
+                latest["clerical_match_score"],
+            ) == ("l_b", "10", "crm", "20", "erp", 1.0)
             lbl_a = s.get(mdl.Label, "l_a")
             assert lbl_a is not None
             assert lbl_a.created_at == datetime(2026, 1, 1, 10, 0, tzinfo=UTC)
@@ -736,7 +913,11 @@ def test_staleness_graph_unlocking_and_in_memory_store() -> None:
     st_init = StalenessGraph.ensure_initialized({"ingest": "ignored", "custom": {"status": "done"}})
     assert (st_init["ingest"]["status"], st_init["custom"]["status"]) == ("ready", "done")
     s1 = StalenessGraph.mark_stage_done(st_init, "ingest")
-    assert (s1["normalize"]["status"], s1["blocking"]["status"], s1["comparisons"]["status"]) == ("ready", "ready", "ready")
+    assert (s1["normalize"]["status"], s1["blocking"]["status"], s1["comparisons"]["status"]) == (
+        "ready",
+        "ready",
+        "ready",
+    )
     s2 = StalenessGraph.mark_stage_done(s1, "blocking")
     assert s2["training"]["status"] == "locked"
     s3 = StalenessGraph.mark_stage_done(s2, "comparisons")
@@ -755,7 +936,12 @@ def test_staleness_graph_unlocking_and_in_memory_store() -> None:
         mem_store.initialize_layout("MemProj")
         assert mem_store.is_closed is False
         assert mem_store.backup_sqlite() is None
-        assert mem_store.run_in_transaction(lambda sess, v: (sess.add(mdl.LabelSet(id="ls_tx", name=v, kind="human")), v)[1], "TxName") == "TxName"
+        assert (
+            mem_store.run_in_transaction(
+                lambda sess, v: (sess.add(mdl.LabelSet(id="ls_tx", name=v, kind="human")), v)[1], "TxName"
+            )
+            == "TxName"
+        )
 
         def _abort_uow() -> None:
             with mem_store.uow() as sess:
@@ -818,8 +1004,18 @@ def test_phonetic_helpers_and_yaml_ro_config_edge_cases(tmp_path: Path, monkeypa
     assert store_mod.double_metaphone("Smith") == ["SM0", "XMT"]
     assert store_mod.soundex(None) is None
     assert store_mod.soundex("123") == ""
-    assert (store_mod.soundex("Robert"), store_mod.soundex("Ashcraft"), store_mod.soundex("Honeyman")) == ("R163", "A261", "H555")
-    assert (store_mod.soundex("Zack"), store_mod.soundex("Pfister"), store_mod.soundex("Tymczak"), store_mod.soundex("Lloyd"), store_mod.soundex("A1B")) == ("Z200", "P236", "T522", "L300", "A100")
+    assert (store_mod.soundex("Robert"), store_mod.soundex("Ashcraft"), store_mod.soundex("Honeyman")) == (
+        "R163",
+        "A261",
+        "H555",
+    )
+    assert (
+        store_mod.soundex("Zack"),
+        store_mod.soundex("Pfister"),
+        store_mod.soundex("Tymczak"),
+        store_mod.soundex("Lloyd"),
+        store_mod.soundex("A1B"),
+    ) == ("Z200", "P236", "T522", "L300", "A100")
 
     bad_yaml = tmp_path / "bad.yaml"
     bad_yaml.write_text(": [unclosed", encoding="utf-8")
@@ -830,11 +1026,15 @@ def test_phonetic_helpers_and_yaml_ro_config_edge_cases(tmp_path: Path, monkeypa
 
     yaml_gov_dir = tmp_path / "yaml_gov"
     yaml_gov_dir.mkdir()
-    (yaml_gov_dir / "project.yaml").write_text("name: YamlGov\ngovernor_memory_limit_mb: 512\ngovernor_threads: 2\n", encoding="utf-8")
+    (yaml_gov_dir / "project.yaml").write_text(
+        "name: YamlGov\ngovernor_memory_limit_mb: 512\ngovernor_threads: 2\n", encoding="utf-8"
+    )
     gov_st = ProjectStore(yaml_gov_dir)
     assert (gov_st.governor.override_mem_limit, gov_st.governor.override_threads) == (512 * 1024**2, 2)
 
-    monkeypatch.setattr(gov_st.governor, "calibrate_hardware", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("cal_err")))
+    monkeypatch.setattr(
+        gov_st.governor, "calibrate_hardware", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("cal_err"))
+    )
     cfg_cal: dict[str, Any] = {}
     assert store_mod._ensure_calibration(gov_st, cfg_cal) is False
     assert "calibration" not in cfg_cal
@@ -905,7 +1105,14 @@ def test_retry_sqlite_default_params_and_exponential_backoff(monkeypatch: pytest
     monkeypatch.setattr(time, "sleep", cap_sleeps.append)
     with pytest.raises(sqlite3.OperationalError, match="database is locked"):
         _cap_retry()
-    assert cap_sleeps == [pytest.approx(0.5), pytest.approx(1.0), pytest.approx(1.0), pytest.approx(1.0), pytest.approx(1.0), pytest.approx(1.0)]
+    assert cap_sleeps == [
+        pytest.approx(0.5),
+        pytest.approx(1.0),
+        pytest.approx(1.0),
+        pytest.approx(1.0),
+        pytest.approx(1.0),
+        pytest.approx(1.0),
+    ]
 
     exp_sleeps: list[float] = []
     monkeypatch.setattr(time, "sleep", exp_sleeps.append)
@@ -983,10 +1190,22 @@ def test_orm_column_defaults_and_staleness_graph_non_invalidating_done() -> None
             s.add_all([meta, bc, job, ls, mv])
             s.flush()
             rr = mdl.ReviewRound(label_set_id="ls_d", model_in_version="v_def")
-            lbl = mdl.Label(label_set_id="ls_d", uid_l="1", src_l="a", uid_r="2", src_r="b", reviewer="r", queue_source="q")
+            lbl = mdl.Label(
+                label_set_id="ls_d", uid_l="1", src_l="a", uid_r="2", src_r="b", reviewer="r", queue_source="q"
+            )
             s.add_all([rr, lbl])
             s.commit()
-            assert (meta.id, bc.est_pairs, job.progress, mv.seed, mv.label_count, mv.threshold_weight, mv.applied, rr.current_index, lbl.scores_visible) == (1, None, 0.0, 42, 0, 0.0, False, 0, False)
+            assert (
+                meta.id,
+                bc.est_pairs,
+                job.progress,
+                mv.seed,
+                mv.label_count,
+                mv.threshold_weight,
+                mv.applied,
+                rr.current_index,
+                lbl.scores_visible,
+            ) == (1, None, 0.0, 42, 0, 0.0, False, 0, False)
     finally:
         eng.dispose()
 
@@ -1044,7 +1263,9 @@ def test_project_store_sqlite_retry_decorators(tmp_path: Path, monkeypatch: pyte
             event.remove(eng, "before_cursor_execute", _inject_busy)
 
 
-def test_project_store_edge_lifecycle_calibration_and_ro_sqlite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_project_store_edge_lifecycle_calibration_and_ro_sqlite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify relative path in_memory=False, lazy session/uow init, calibration persistence, close(), and RO SQLite invalid JSON."""
     monkeypatch.chdir(tmp_path)
     rel_st = ProjectStore("0_rel_proj")
@@ -1052,7 +1273,9 @@ def test_project_store_edge_lifecycle_calibration_and_ro_sqlite(tmp_path: Path, 
 
     ro_db = tmp_path / "ro_bad.sqlite"
     raw = sqlite3.connect(ro_db)
-    raw.executescript("CREATE TABLE meta (id INT PRIMARY KEY, draft_config_json TEXT); INSERT INTO meta VALUES (1, '{bad_json');")
+    raw.executescript(
+        "CREATE TABLE meta (id INT PRIMARY KEY, draft_config_json TEXT); INSERT INTO meta VALUES (1, '{bad_json');"
+    )
     raw.close()
     assert store_mod._read_sqlite_config_ro(ro_db) is None
 
@@ -1256,8 +1479,12 @@ def test_batch_table_counts_padded_model_lookup_and_close_reset(tmp_path: Path) 
             event.remove(eng, "before_cursor_execute", _count_sql)
 
         with st.uow() as s:
-            s.add(mdl.ModelVersion(version="v01", kind="em", applied=False, created_at=datetime(2026, 1, 1, tzinfo=UTC)))
-            s.add(mdl.ModelVersion(version="v0002", kind="em", applied=False, created_at=datetime(2026, 1, 2, tzinfo=UTC)))
+            s.add(
+                mdl.ModelVersion(version="v01", kind="em", applied=False, created_at=datetime(2026, 1, 1, tzinfo=UTC))
+            )
+            s.add(
+                mdl.ModelVersion(version="v0002", kind="em", applied=False, created_at=datetime(2026, 1, 2, tzinfo=UTC))
+            )
             s.add(mdl.ModelVersion(version="v3", kind="em", applied=False, created_at=datetime(2026, 1, 3, tzinfo=UTC)))
         m_p1 = st.get_active_or_latest_model("v1")
         m_p1_4d = st.get_active_or_latest_model("v0001")
@@ -1331,7 +1558,13 @@ def test_store_concurrent_uow_config_and_hydrated_views_lock_order(tmp_path: Pat
     with ProjectStore.open_project(tmp_path / "conc_lock_proj") as st:
         st.get_duckdb_connection()
         barrier = threading.Barrier(5)
-        workers = (_conc_uow_worker, _conc_cfg_worker, _conc_legacy_locked_write_worker, _conc_cnt_worker, _conc_view_worker)
+        workers = (
+            _conc_uow_worker,
+            _conc_cfg_worker,
+            _conc_legacy_locked_write_worker,
+            _conc_cnt_worker,
+            _conc_view_worker,
+        )
         with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
             for fut in [pool.submit(fn, st, barrier) for fn in workers]:
                 fut.result(timeout=10.0)
@@ -1447,13 +1680,20 @@ def test_w3_store_version_community_ext_inmem_cleanup_and_deterministic_row(tmp_
             meta = s.get(mdl.Meta, 1)
             assert meta is not None
             assert meta.fused_version == __version__
-        pq.write_table(pa.table({"file_row_number": [20, 10], "name": ["Zoe", "Ada"]}), st.sources_dir / "frn_src.parquet")
+        pq.write_table(
+            pa.table({"file_row_number": [20, 10], "name": ["Zoe", "Ada"]}), st.sources_dir / "frn_src.parquet"
+        )
         st.write_config({**st.read_config(), "sources": [{"name": "frn_src", "columns": ["file_row_number", "name"]}]})
         con = st.get_duckdb_connection()
         st.hydrate_views(con=con)
-        assert con.execute("SELECT value FROM duckdb_settings() WHERE name = 'allow_community_extensions'").fetchone() == ("false",)
+        assert con.execute(
+            "SELECT value FROM duckdb_settings() WHERE name = 'allow_community_extensions'"
+        ).fetchone() == ("false",)
         assert con.execute("SELECT damerau_levenshtein('ab', 'ba')").fetchone() == (1,)
-        assert con.execute('SELECT __row, file_row_number, name FROM "src_frn_src" ORDER BY __row').fetchall() == [(1, 10, "Ada"), (2, 20, "Zoe")]
+        assert con.execute('SELECT __row, file_row_number, name FROM "src_frn_src" ORDER BY __row').fetchall() == [
+            (1, 10, "Ada"),
+            (2, 20, "Zoe"),
+        ]
 
     mem_st = ProjectStore(":memory:", in_memory=True)
     mem_st.initialize_layout("InMemLeakCheck")
@@ -1496,9 +1736,17 @@ def test_f016_resolve_model_version_variants_and_strict_non_fallback(tmp_path: P
     assert not hasattr(cluster_runner, "_model_version_variants")
     with ProjectStore.open_project(tmp_path / "f016_mv") as st:
         with st.uow() as s:
-            s.add(mdl.ModelVersion(version="v01", kind="em", applied=False, created_at=datetime(2026, 1, 1, tzinfo=UTC)))
-            s.add(mdl.ModelVersion(version="v0002", kind="em", applied=True, created_at=datetime(2026, 1, 2, tzinfo=UTC)))
-            s.add(mdl.ModelVersion(version="custom_tag", kind="em", applied=False, created_at=datetime(2026, 1, 3, tzinfo=UTC)))
+            s.add(
+                mdl.ModelVersion(version="v01", kind="em", applied=False, created_at=datetime(2026, 1, 1, tzinfo=UTC))
+            )
+            s.add(
+                mdl.ModelVersion(version="v0002", kind="em", applied=True, created_at=datetime(2026, 1, 2, tzinfo=UTC))
+            )
+            s.add(
+                mdl.ModelVersion(
+                    version="custom_tag", kind="em", applied=False, created_at=datetime(2026, 1, 3, tzinfo=UTC)
+                )
+            )
 
         with st.get_sqlite_session() as s:
             # Variant resolution across padded/unpadded/bare forms
@@ -1594,7 +1842,15 @@ def test_f058_closed_store_never_recreates_engines_or_bypasses_lock(tmp_path: Pa
 
     assert st.is_closed is True
     assert st.holds_lock is False
-    for call in (st.get_sqlite_engine, st.get_duckdb_connection, st.get_duckdb_cursor, st.read_config, lambda: st.write_config({"name": "Illegal"}), lambda: st.acquire_lock(allow_reentrant=True), st.get_active_or_latest_model):
+    for call in (
+        st.get_sqlite_engine,
+        st.get_duckdb_connection,
+        st.get_duckdb_cursor,
+        st.read_config,
+        lambda: st.write_config({"name": "Illegal"}),
+        lambda: st.acquire_lock(allow_reentrant=True),
+        st.get_active_or_latest_model,
+    ):
         with pytest.raises(ProjectStoreClosedError):
             call()
     assert st._sqlite_engine is None

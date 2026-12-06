@@ -67,7 +67,9 @@ _BUNDLED_PARQUET_SPECS: tuple[tuple[str, int, str], ...] = (
     ("transactions_destination.parquet", 45326, "amount"),
 )
 _SEED_LIBRARY_CSVS: tuple[str, ...] = ("company_legal_forms.csv", "person_given_names.csv", "address_terms.csv")
-_PIN_METADATA_KEYS: frozenset[str] = frozenset({"encoding", "compression", "compression_level", "row_group_size", "version", "platform"})
+_PIN_METADATA_KEYS: frozenset[str] = frozenset(
+    {"encoding", "compression", "compression_level", "row_group_size", "version", "platform"}
+)
 
 
 def _build_sidecar_env(extra_env: dict[str, str] | None) -> dict[str, str]:
@@ -93,7 +95,9 @@ def _start_stdout_reader(proc: subprocess.Popen[str], lines: list[str], line_que
     reader.start()
 
 
-def _await_fused_ready(proc: subprocess.Popen[str], line_queue: queue.Queue[str], timeout_s: float = 15.0) -> dict[str, Any]:
+def _await_fused_ready(
+    proc: subprocess.Popen[str], line_queue: queue.Queue[str], timeout_s: float = 15.0
+) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_s
     handshake: dict[str, Any] = {}
     while time.monotonic() < deadline and not handshake:
@@ -124,10 +128,20 @@ def _terminate_sidecar(proc: subprocess.Popen[str]) -> None:
 
 
 @contextlib.contextmanager
-def spawn_sidecar(args: list[str], *, extra_env: dict[str, str] | None = None) -> Generator[tuple[dict[str, Any], list[str]], None, None]:
+def spawn_sidecar(
+    args: list[str], *, extra_env: dict[str, str] | None = None
+) -> Generator[tuple[dict[str, Any], list[str]], None, None]:
     env = _build_sidecar_env(extra_env)
     creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
-    proc = subprocess.Popen([sys.executable, "-u", "-m", "fused_engine", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1, env=env, creationflags=creation_flags)
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-m", "fused_engine", *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+        env=env,
+        creationflags=creation_flags,
+    )
     lines: list[str] = []
     line_queue: queue.Queue[str] = queue.Queue()
     _start_stdout_reader(proc, lines, line_queue)
@@ -154,7 +168,9 @@ def test_openapi_export_matches_committed_spec(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("endpoint", ["/health", "/api/v1/health"])
-async def test_health_endpoints_allow_unauthenticated_access(endpoint: str, client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_health_endpoints_allow_unauthenticated_access(
+    endpoint: str, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Arrange
     monkeypatch.setenv("FUSED_TOKEN", "tok-health-guard")
 
@@ -167,7 +183,9 @@ async def test_health_endpoints_allow_unauthenticated_access(endpoint: str, clie
 
 
 @pytest.mark.asyncio
-async def test_bearer_auth_rfc9457_challenge_and_valid_token_contract(client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_bearer_auth_rfc9457_challenge_and_valid_token_contract(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Arrange
     endpoint = "/api/v1/projects/config"
     monkeypatch.setenv("FUSED_TOKEN", "tok-abc")
@@ -197,7 +215,13 @@ async def test_bearer_auth_rfc9457_challenge_and_valid_token_contract(client: As
 @pytest.mark.asyncio
 async def test_readonly_sql_violation_maps_to_rfc9457_403(client: AsyncClient) -> None:
     # Arrange
-    macro = {"id": "m1", "name": "Bad SQL", "input_column": "first_name", "output_column": "first_name_clean", "steps": [{"type": "custom_sql", "params": {"sql_expression": "{col}; DROP TABLE x"}}]}
+    macro = {
+        "id": "m1",
+        "name": "Bad SQL",
+        "input_column": "first_name",
+        "output_column": "first_name_clean",
+        "steps": [{"type": "custom_sql", "params": {"sql_expression": "{col}; DROP TABLE x"}}],
+    }
 
     # Act
     response = await client.post("/api/v1/normalize/macros/preview", json={"macro": macro, "sample_values": ["Alice"]})
@@ -229,14 +253,20 @@ async def test_validation_and_not_found_routes_emit_rfc9457_problem_json(client:
 
 
 @pytest.mark.asyncio
-async def test_unhandled_duckdb_failure_returns_masked_rfc9457_500(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_unhandled_duckdb_failure_returns_masked_rfc9457_500(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
     with contextlib.closing(temp_project_store.get_duckdb_cursor()) as con:
-        existing = con.execute("SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'main' AND table_name LIKE 'clusters%'").fetchall()
+        existing = con.execute(
+            "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'main' AND table_name LIKE 'clusters%'"
+        ).fetchall()
         for tbl_name, tbl_type in existing:
             kind = "VIEW" if tbl_type == "VIEW" else "TABLE"
             con.execute(f"DROP {kind} IF EXISTS {escape_identifier(str(tbl_name))}")
-        con.execute("CREATE VIEW clusters AS SELECT '1' AS cluster_id, '1' AS unique_id, CAST('not_an_int' AS INTEGER) AS err")
+        con.execute(
+            "CREATE VIEW clusters AS SELECT '1' AS cluster_id, '1' AS unique_id, CAST('not_an_int' AS INTEGER) AS err"
+        )
 
     try:
         # Act
@@ -274,7 +304,9 @@ async def test_cors_preflight_enforces_configured_frontend_port(monkeypatch: pyt
     monkeypatch.setenv("FUSED_FRONTEND_PORT", "5193")
     prod_transport = httpx.ASGITransport(app=create_app())
     async with AsyncClient(transport=prod_transport, base_url="http://127.0.0.1") as prod_client:
-        prod_dev_origin = await prod_client.options("/api/v1/health", headers={"Origin": "http://127.0.0.1:5193", "Access-Control-Request-Method": "GET"})
+        prod_dev_origin = await prod_client.options(
+            "/api/v1/health", headers={"Origin": "http://127.0.0.1:5193", "Access-Control-Request-Method": "GET"}
+        )
         prod_docs = await prod_client.get("/docs")
         prod_openapi = await prod_client.get("/openapi.json")
         evil_host = await prod_client.get("/api/v1/health", headers={"Host": "evil.example:8000"})
@@ -289,8 +321,12 @@ async def test_cors_preflight_enforces_configured_frontend_port(monkeypatch: pyt
     monkeypatch.setenv("FUSE_DEV_MODE", "1")
     dev_transport = httpx.ASGITransport(app=create_app())
     async with AsyncClient(transport=dev_transport, base_url="http://127.0.0.1") as port_client:
-        allowed = await port_client.options("/api/v1/health", headers={"Origin": "http://127.0.0.1:5193", "Access-Control-Request-Method": "GET"})
-        blocked = await port_client.options("/api/v1/health", headers={"Origin": "http://127.0.0.1:5999", "Access-Control-Request-Method": "GET"})
+        allowed = await port_client.options(
+            "/api/v1/health", headers={"Origin": "http://127.0.0.1:5193", "Access-Control-Request-Method": "GET"}
+        )
+        blocked = await port_client.options(
+            "/api/v1/health", headers={"Origin": "http://127.0.0.1:5999", "Access-Control-Request-Method": "GET"}
+        )
         dev_docs = await port_client.get("/docs")
         dev_openapi = await port_client.get("/openapi.json")
 
@@ -360,7 +396,9 @@ def test_orjson_response_sanitizes_nan_inf_oversized_ints_and_custom_types() -> 
 
 
 @pytest.mark.asyncio
-async def test_http_grid_query_coerces_duckdb_nan_and_inf_to_null(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_http_grid_query_coerces_duckdb_nan_and_inf_to_null(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
     with contextlib.closing(temp_project_store.get_duckdb_cursor()) as cur:
         cur.execute("CREATE TABLE t_nan AS SELECT CAST('nan' AS DOUBLE) AS n, CAST('inf' AS DOUBLE) AS i")
@@ -376,7 +414,9 @@ async def test_http_grid_query_coerces_duckdb_nan_and_inf_to_null(client: AsyncC
 
 
 @pytest.mark.asyncio
-async def test_fastapi_cache_headers_and_namespace_invalidation(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_fastapi_cache_headers_and_namespace_invalidation(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
     cache_header = "x-fastapi-cache"
     chart_url = "/api/v1/charts/completeness?source_name=ch_ns"
@@ -407,7 +447,9 @@ async def test_fastapi_cache_headers_and_namespace_invalidation(client: AsyncCli
 
 
 @pytest.mark.asyncio
-async def test_cache_key_store_isolation_and_job_completion_invalidation(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_cache_key_store_isolation_and_job_completion_invalidation(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     # Arrange
     cache_header = "x-fastapi-cache"
     second_store = ProjectStore(tmp_path / "p2")
@@ -437,7 +479,13 @@ async def test_cache_key_store_isolation_and_job_completion_invalidation(client:
 
         def _wait_done() -> bool:
             with manager._condition:
-                return manager._condition.wait_for(lambda: job_id not in manager._job_stores and (manager._active_ctx is None or manager._active_ctx.job_id != job_id), timeout=5.0)
+                return manager._condition.wait_for(
+                    lambda: (
+                        job_id not in manager._job_stores
+                        and (manager._active_ctx is None or manager._active_ctx.job_id != job_id)
+                    ),
+                    timeout=5.0,
+                )
 
         finished = await asyncio.to_thread(_wait_done)
         post_job_resp = await client.get("/api/v1/tables")
@@ -460,7 +508,9 @@ def test_cli_parser_and_version_flag_contract() -> None:
     # Act
     default_args = parser.parse_args([])
     custom_args = parser.parse_args(["--port", "9123", "--host", "localhost"])
-    version_proc = subprocess.run([sys.executable, "-m", "fused_engine", "--version"], capture_output=True, text=True, check=False)
+    version_proc = subprocess.run(
+        [sys.executable, "-m", "fused_engine", "--version"], capture_output=True, text=True, check=False
+    )
 
     # Assert
     assert default_args.port == 0
@@ -468,7 +518,14 @@ def test_cli_parser_and_version_flag_contract() -> None:
     assert custom_args.port == 9123
     assert custom_args.host == "localhost"
     assert parse_host("[::1]") == "::1"
-    for bad_cli in (["--port", "-1"], ["--port", "70000"], ["--port", "bad"], ["--token", "s"], ["--host", "0.0.0.0"], ["--host", "192.168.1.5"]):
+    for bad_cli in (
+        ["--port", "-1"],
+        ["--port", "70000"],
+        ["--port", "bad"],
+        ["--token", "s"],
+        ["--host", "0.0.0.0"],
+        ["--host", "192.168.1.5"],
+    ):
         with pytest.raises(SystemExit):
             parser.parse_args(bad_cli)
     with pytest.raises(argparse.ArgumentTypeError, match="integer"):
@@ -584,7 +641,10 @@ def test_cyclonedx_v16_sbom_schema_keys_and_strict_validation() -> None:
     assert validation_error is None
     assert sbom["bomFormat"] == "CycloneDX"
     assert sbom["specVersion"] == "1.6"
-    assert re.fullmatch(r"urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", str(sbom.get("serialNumber", "")))
+    assert re.fullmatch(
+        r"urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+        str(sbom.get("serialNumber", "")),
+    )
     assert sbom["version"] == 1
     metadata = sbom["metadata"]
     assert isinstance(metadata["timestamp"], str)
@@ -600,7 +660,9 @@ def test_cyclonedx_v16_sbom_schema_keys_and_strict_validation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_slt_html_csp_nonce_offline_assets_and_single_use_ticket_contract(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_slt_html_csp_nonce_offline_assets_and_single_use_ticket_contract(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
     review_dir = temp_project_store.project_dir / "review"
     review_dir.mkdir(exist_ok=True)
@@ -610,12 +672,18 @@ async def test_slt_html_csp_nonce_offline_assets_and_single_use_ticket_contract(
         con.execute("INSERT INTO src_a VALUES ('1', 'John', 'src_a')")
         con.execute("CREATE TABLE src_b (unique_id VARCHAR, fn VARCHAR, source_dataset VARCHAR)")
         con.execute("INSERT INTO src_b VALUES ('1', 'John', 'src_b')")
-        con.execute(f"COPY (SELECT 'src_a:1' AS anchor_uid, '1' AS unique_id_l, '1' AS unique_id_r, 'src_a' AS source_dataset_l, 'src_b' AS source_dataset_r, 4.5 AS match_weight, 0.9 AS match_probability) TO '{cand_pq}' (FORMAT PARQUET)")
+        con.execute(
+            f"COPY (SELECT 'src_a:1' AS anchor_uid, '1' AS unique_id_l, '1' AS unique_id_r, 'src_a' AS source_dataset_l, 'src_b' AS source_dataset_r, 4.5 AS match_weight, 0.9 AS match_probability) TO '{cand_pq}' (FORMAT PARQUET)"
+        )
     cfg = temp_project_store.read_config()
-    temp_project_store.write_config({**cfg, "link_type": "link_only", "input_tables": {"src_a": "src_a", "src_b": "src_b"}})
+    temp_project_store.write_config(
+        {**cfg, "link_type": "link_only", "input_tables": {"src_a": "src_a", "src_b": "src_b"}}
+    )
 
     # Act
-    ticket_resp = await client.get("/api/v1/review/tool-ticket", params={"record_id": "src_a:1:src_b:1", "round_id": "rcsp"})
+    ticket_resp = await client.get(
+        "/api/v1/review/tool-ticket", params={"record_id": "src_a:1:src_b:1", "round_id": "rcsp"}
+    )
     ticket_id = ticket_resp.json()["ticket_id"]
     page_resp = await client.get(f"/api/v1/review/tool/{ticket_id}")
     replay_resp = await client.get(f"/api/v1/review/tool/{ticket_id}")

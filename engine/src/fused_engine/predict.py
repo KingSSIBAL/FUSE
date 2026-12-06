@@ -85,7 +85,11 @@ def _normalize_rule(r: Any, idx: int) -> dict[str, Any]:
     if isinstance(r, dict):
         return {"id": str(r.get("id", rid)), "rule_sql": str(r.get("sql") or bc.extract_rule_sql(r)), **extra}
     sql = getattr(r, "_engine_sql", getattr(r, "sql_condition", None))
-    return {"id": str(getattr(r, "id", None) or rid), "rule_sql": str(sql) if sql is not None else bc.extract_rule_sql(r), **extra}
+    return {
+        "id": str(getattr(r, "id", None) or rid),
+        "rule_sql": str(sql) if sql is not None else bc.extract_rule_sql(r),
+        **extra,
+    }
 
 
 def _register_or_validate_input_ref(con: duckdb.DuckDBPyConnection, alias: str, ref: Any, tvs: list[str]) -> str:
@@ -104,7 +108,9 @@ def _register_or_validate_input_ref(con: duckdb.DuckDBPyConnection, alias: str, 
     raise TypeError(f"Unsupported table reference type for '{alias}': {type(ref)}")
 
 
-def _normalize_input_tables(con: duckdb.DuckDBPyConnection, input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str) -> tuple[dict[str, str], list[str]]:
+def _normalize_input_tables(
+    con: duckdb.DuckDBPyConnection, input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str
+) -> tuple[dict[str, str], list[str]]:
     if isinstance(input_tables, str):
         items: list[tuple[str, Any]] = [(input_tables, input_tables)]
     elif isinstance(input_tables, Mapping):
@@ -137,11 +143,25 @@ def _fallback_est_pairs(con: duckdb.DuckDBPyConnection, norm_tables: dict[str, s
     return min(sum(cnts) * 20, bc.total_pairs_from_counts(cnts, lt_n))
 
 
-def _estimate_enabled_pairs(con: duckdb.DuckDBPyConnection, norm_tables: dict[str, str], enabled: list[Any], sample_fraction: float, store: Any, link_type: str) -> int:
+def _estimate_enabled_pairs(
+    con: duckdb.DuckDBPyConnection,
+    norm_tables: dict[str, str],
+    enabled: list[Any],
+    sample_fraction: float,
+    store: Any,
+    link_type: str,
+) -> int:
     sprop = float(sample_fraction) if 0.0 < sample_fraction < 1.0 else None
     try:
         norm_rules = [_normalize_rule(r, i) for i, r in enumerate(enabled)]
-        res = bc.count_comparisons(con=con, input_tables=norm_tables, rules=norm_rules, record_sample_proportion=sprop, store=store, link_type=link_type)
+        res = bc.count_comparisons(
+            con=con,
+            input_tables=norm_tables,
+            rules=norm_rules,
+            record_sample_proportion=sprop,
+            store=store,
+            link_type=link_type,
+        )
         return res[-1].cumulative_pair_count if res else 0
     except Exception as exc:
         if type(exc).__name__ in ("JobCancelledException", "InterruptException"):
@@ -169,7 +189,9 @@ def estimate_predict_resources(
     norm_tables, temp_views = _normalize_input_tables(con, input_tables)
     enabled = [r for r in rules if bc.is_rule_enabled(r)] if rules else []
     try:
-        est_pairs = _estimate_enabled_pairs(con, norm_tables, enabled, sample_fraction, store, link_type) if enabled else 0
+        est_pairs = (
+            _estimate_enabled_pairs(con, norm_tables, enabled, sample_fraction, store, link_type) if enabled else 0
+        )
     finally:
         for tv in temp_views:
             with contextlib.suppress(Exception):
@@ -218,14 +240,20 @@ def _resolve_scored_paths(src: Path | Sequence[Path | str] | str) -> list[Path]:
     raise TypeError(f"Unsupported scored_dir_or_files type: {type(src)}")
 
 
-def _jk_expr(cols: list[str], col_map: Mapping[str, str], s: str, preferred_uid: str | None = None, *, multi_source: bool = False) -> str:
+def _jk_expr(
+    cols: list[str], col_map: Mapping[str, str], s: str, preferred_uid: str | None = None, *, multi_source: bool = False
+) -> str:
     uid = su.resolve_pair_id_col(cols, s, preferred_uid=preferred_uid)
-    if expr := su.format_join_key_expr(uid, col_map.get(f"source_dataset_{s}"), col_map.get(f"join_key_{s}"), s, multi_source=multi_source):
+    if expr := su.format_join_key_expr(
+        uid, col_map.get(f"source_dataset_{s}"), col_map.get(f"join_key_{s}"), s, multi_source=multi_source
+    ):
         return expr
     raise ValueError(f"Scored input files must contain 'join_key_{s}' or 'unique_id_{s}' column. Found: {cols}")
 
 
-def _infer_pool_multi_source(con: duckdb.DuckDBPyConnection, input_paths: list[Path], col_map: Mapping[str, str], multi_source: bool | None) -> bool:
+def _infer_pool_multi_source(
+    con: duckdb.DuckDBPyConnection, input_paths: list[Path], col_map: Mapping[str, str], multi_source: bool | None
+) -> bool:
     if multi_source is not None:
         return multi_source
     src_l = col_map.get("source_dataset_l")
@@ -245,7 +273,9 @@ def _write_empty_pool(con: duckdb.DuckDBPyConnection, input_paths: list[Path], t
     if input_paths:
         cols, bnames = list(pq.read_schema(input_paths[0]).names), {k for k, _ in _BASE_EMPTY}
         col_map = {c.lower(): c for c in cols}
-        sel = [su.escape_identifier(col_map[k]) if k in col_map else ex for k, ex in _BASE_EMPTY] + [su.escape_identifier(c) for c in cols if c.lower() not in bnames]
+        sel = [su.escape_identifier(col_map[k]) if k in col_map else ex for k, ex in _BASE_EMPTY] + [
+            su.escape_identifier(c) for c in cols if c.lower() not in bnames
+        ]
         q_empty = f"SELECT {', '.join(sel)} FROM read_parquet({su.sql_str(input_paths[0])}) WHERE 1=0"  # noqa: S608
     else:
         q_empty = f"SELECT {', '.join(ex for _, ex in _BASE_EMPTY)} WHERE 1=0"
@@ -300,8 +330,16 @@ def generate_review_pool(
     names_lower = {n.lower() for n in names}
     acols = ", ".join(su.escape_identifier(c) for c in names)
     flist = ", ".join(su.sql_str(p) for p in input_paths)
-    sl = f"COALESCE(CAST({su.escape_identifier(src_l)} AS VARCHAR), 'default')" if (src_l := col_map.get("source_dataset_l")) else "'default'"
-    sr = f"COALESCE(CAST({su.escape_identifier(src_r)} AS VARCHAR), 'default')" if (src_r := col_map.get("source_dataset_r")) else "'default'"
+    sl = (
+        f"COALESCE(CAST({su.escape_identifier(src_l)} AS VARCHAR), 'default')"
+        if (src_l := col_map.get("source_dataset_l"))
+        else "'default'"
+    )
+    sr = (
+        f"COALESCE(CAST({su.escape_identifier(src_r)} AS VARCHAR), 'default')"
+        if (src_r := col_map.get("source_dataset_r"))
+        else "'default'"
+    )
     q_pid = su.escape_identifier(col_map.get("pair_id", "pair_id"))
     pid_sel = "" if "pair_id" in names_lower else f", {_sp.canonical_pair_id_sql(sl, q_uid_l, sr, q_uid_r)} AS {q_pid}"
     eff_seed = su.resolve_project_seed(override_seed=seed)
@@ -339,7 +377,11 @@ def _rule_hash_token(r: Any) -> str:
     return f"{s}|arr={','.join(arr)}" if (s and arr is not None) else s
 
 
-def _blocking_table_entries(con: duckdb.DuckDBPyConnection, input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str, tvs: list[str]) -> list[tuple[str, str]]:
+def _blocking_table_entries(
+    con: duckdb.DuckDBPyConnection,
+    input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str,
+    tvs: list[str],
+) -> list[tuple[str, str]]:
     if isinstance(input_tables, str):
         return [(c := input_tables.strip('"'), c)]
     if isinstance(input_tables, Mapping):
@@ -357,8 +399,14 @@ def _blocking_table_entries(con: duckdb.DuckDBPyConnection, input_tables: Mappin
     raise TypeError(f"Unsupported input_tables type: {type(input_tables)}")
 
 
-def _resolve_metablocking_cfg(cfg: Mapping[str, Any] | None, params: Mapping[str, Any] | None = None) -> tuple[bool, bc.MetaBlockingMode, int, int]:
-    raw = (params or {}).get("metablocking") if (params and params.get("metablocking") is not None) else (cfg or {}).get("metablocking")
+def _resolve_metablocking_cfg(
+    cfg: Mapping[str, Any] | None, params: Mapping[str, Any] | None = None
+) -> tuple[bool, bc.MetaBlockingMode, int, int]:
+    raw = (
+        (params or {}).get("metablocking")
+        if (params and params.get("metablocking") is not None)
+        else (cfg or {}).get("metablocking")
+    )
     if raw is None:
         return False, "arcs_rcnp", 15, 400
     getter = raw.get if isinstance(raw, Mapping) else lambda k, d=None: getattr(raw, k, d)
@@ -374,7 +422,13 @@ def _resolve_metablocking_cfg(cfg: Mapping[str, Any] | None, params: Mapping[str
 
 
 def compute_blocking_hash(
-    con: duckdb.DuckDBPyConnection, input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str, rules: Sequence[Any], hash_len: int = 16, *, link_type: str | None = None, metablocking: Mapping[str, Any] | None = None
+    con: duckdb.DuckDBPyConnection,
+    input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str,
+    rules: Sequence[Any],
+    hash_len: int = 16,
+    *,
+    link_type: str | None = None,
+    metablocking: Mapping[str, Any] | None = None,
 ) -> str:
     nrules = sorted(s for r in rules if bc.is_rule_enabled(r) and (s := _rule_hash_token(r)))
     tvs: list[str] = []
@@ -384,7 +438,9 @@ def compute_blocking_hash(
         eff_lt = "dedupe_only" if len(entries) < 2 else su.canonical_link_type(link_type, default="link_only")
         base_payload = f"{'|'.join(nrules)}||{'|'.join(fps)}"
         payload = base_payload if (len(entries) < 2 or eff_lt == "link_only") else f"{eff_lt}||{base_payload}"
-        mb_on, mb_mode, mb_k, mb_max = _resolve_metablocking_cfg({"metablocking": metablocking} if metablocking else None)
+        mb_on, mb_mode, mb_k, mb_max = _resolve_metablocking_cfg(
+            {"metablocking": metablocking} if metablocking else None
+        )
         if mb_on:
             payload = f"{payload}||mb:{mb_mode}:{mb_k}:{mb_max}"
         digest = hashlib.sha256(payload.encode()).hexdigest()
@@ -401,11 +457,16 @@ def get_blocking_cache_dir(base_dir: Path | str, blocking_hash: str) -> Path:
 
 
 def get_scored_cache_dir(base_dir: Path | str, blocking_hash: str, model_version: str | int = "v1") -> Path:
-    b, vs = Path(base_dir).resolve(), (str(model_version) if str(model_version).startswith("v") else f"v{model_version}")
+    b, vs = (
+        Path(base_dir).resolve(),
+        (str(model_version) if str(model_version).startswith("v") else f"v{model_version}"),
+    )
     return (b if b.name == "pairs" else b / "pairs") / blocking_hash / "scored" / vs
 
 
-def _cached_block_files(ctx: JobContext | None, is_1d: bool, tot_r: int, skey: str, ckey: str, target: Path, parts: list[Path]) -> list[Path] | None:
+def _cached_block_files(
+    ctx: JobContext | None, is_1d: bool, tot_r: int, skey: str, ckey: str, target: Path, parts: list[Path]
+) -> list[Path] | None:
     if ctx is None:
         return None
     ctx.check_cancelled()
@@ -434,7 +495,10 @@ class _PartitionWriterState:
             self.part_idx += 1
             self.written = 0
             self.pp = self.out_path / f"blocked_slice_{self.slice_idx}_part_{self.part_idx}.parquet"
-            self.pt = self.out_path / f"blocked_slice_{self.slice_idx}_part_{self.part_idx}.tmp_{uuid.uuid4().hex[:8]}.parquet"
+            self.pt = (
+                self.out_path
+                / f"blocked_slice_{self.slice_idx}_part_{self.part_idx}.tmp_{uuid.uuid4().hex[:8]}.parquet"
+            )
             self.writer = pq.ParquetWriter(self.pt, self.schema, compression="ZSTD")
         self.writer.write_batch(batch, row_group_size=122880)
         self.written += int(batch.num_rows)
@@ -460,7 +524,9 @@ class _PartitionWriterState:
                 f.unlink(missing_ok=True)
 
 
-def _write_slice_partitions(target: Path, out_path: Path, slice_idx: int | str, psize: int, ctx: JobContext | None) -> list[Path]:
+def _write_slice_partitions(
+    target: Path, out_path: Path, slice_idx: int | str, psize: int, ctx: JobContext | None
+) -> list[Path]:
     pfiles: list[Path] = []
     state: _PartitionWriterState | None = None
     batch_cap = max(1, min(psize, PARTITION_ARROW_BATCH_SIZE))
@@ -488,7 +554,9 @@ def _write_slice_partitions(target: Path, out_path: Path, slice_idx: int | str, 
     return pfiles
 
 
-def _block_grid(num_chunks: int, left_chunk: tuple[int, int] | None, right_chunk: tuple[int, int] | None) -> tuple[list[tuple[int, int, int, int]], bool]:
+def _block_grid(
+    num_chunks: int, left_chunk: tuple[int, int] | None, right_chunk: tuple[int, int] | None
+) -> tuple[list[tuple[int, int, int, int]], bool]:
     tot = max(1, num_chunks)
     if left_chunk and right_chunk:
         return [(left_chunk[0], left_chunk[1], right_chunk[0], right_chunk[1])], False
@@ -497,7 +565,9 @@ def _block_grid(num_chunks: int, left_chunk: tuple[int, int] | None, right_chunk
     return [(i, tot, 1, 1) for i in range(1, tot + 1)], True
 
 
-def _record_block_slice_ckpt(ctx: JobContext | None, tot_r: int, skey: str, ckey: str, path: Path, rows: int, dur: int) -> None:
+def _record_block_slice_ckpt(
+    ctx: JobContext | None, tot_r: int, skey: str, ckey: str, path: Path, rows: int, dur: int
+) -> None:
     if ctx is None:
         return
     if tot_r == 1:
@@ -505,7 +575,9 @@ def _record_block_slice_ckpt(ctx: JobContext | None, tot_r: int, skey: str, ckey
     ctx.record_checkpoint("block", ckey, str(path), rows, dur)
 
 
-def _report_stage_progress(ctx: JobContext | None, done: int, total: int, lo: int, hi: int, *, rows_out: int | None = None) -> None:
+def _report_stage_progress(
+    ctx: JobContext | None, done: int, total: int, lo: int, hi: int, *, rows_out: int | None = None
+) -> None:
     if ctx is None or total <= 0:
         return
     units = lo + round((hi - lo) * min(1.0, max(0.0, done / total)))
@@ -519,7 +591,17 @@ def _clean_stale_slice_parts(out_path: Path, slice_tag: str, raw_parts: Sequence
                 stale_p.unlink(missing_ok=True)
 
 
-def _block_single_slice(out_path: Path, slice_tup: tuple[int, int, int, int], is_1d: bool, psize: int, linker: Linker, ctx: JobContext | None, *, slice_pos: int = 1, total_slices: int = 1) -> list[Path]:
+def _block_single_slice(
+    out_path: Path,
+    slice_tup: tuple[int, int, int, int],
+    is_1d: bool,
+    psize: int,
+    linker: Linker,
+    ctx: JobContext | None,
+    *,
+    slice_pos: int = 1,
+    total_slices: int = 1,
+) -> list[Path]:
     i, tot_l, j, tot_r = slice_tup
     ckey = f"{i}_{j}"
     skey = f"slice_{i}_of_{tot_l}"
@@ -532,7 +614,9 @@ def _block_single_slice(out_path: Path, slice_tup: tuple[int, int, int, int], is
         return cached
     _clean_stale_slice_parts(out_path, slice_tag, raw_parts)
     t0 = time.perf_counter()
-    _sp.compute_blocked_pairs_for_chunk(linker=linker, left_chunk=(i, tot_l), right_chunk=(j, tot_r), output_path=target, overwrite=True)
+    _sp.compute_blocked_pairs_for_chunk(
+        linker=linker, left_chunk=(i, tot_l), right_chunk=(j, tot_r), output_path=target, overwrite=True
+    )
     num_rows = pq.read_metadata(target).num_rows
     dur = int((time.perf_counter() - t0) * 1000)
     if num_rows > psize:
@@ -571,7 +655,11 @@ def block_pairs_chunked(
     total_slices = len(grid)
     chunk_files: list[Path] = []
     for slice_pos, slice_tup in enumerate(grid, start=1):
-        chunk_files.extend(_block_single_slice(out_path, slice_tup, is_1d, psize, linker, ctx, slice_pos=slice_pos, total_slices=total_slices))
+        chunk_files.extend(
+            _block_single_slice(
+                out_path, slice_tup, is_1d, psize, linker, ctx, slice_pos=slice_pos, total_slices=total_slices
+            )
+        )
     return chunk_files
 
 
@@ -596,7 +684,14 @@ def _is_score_chunk_cached(ctx: JobContext | None, target: Path, ckey: str, b_pa
 
 
 def score_pairs_chunked(
-    con: duckdb.DuckDBPyConnection, blocked_dir: Path | str, output_dir: Path | str, linker: Linker | None = None, threshold_match_weight: float = -8.0, ctx: JobContext | None = None, *, blocked_files: Sequence[Path | str] | None = None
+    con: duckdb.DuckDBPyConnection,
+    blocked_dir: Path | str,
+    output_dir: Path | str,
+    linker: Linker | None = None,
+    threshold_match_weight: float = -8.0,
+    ctx: JobContext | None = None,
+    *,
+    blocked_files: Sequence[Path | str] | None = None,
 ) -> list[Path]:
     del con
     if linker is None:
@@ -617,7 +712,15 @@ def score_pairs_chunked(
             scored.append(target)
             continue
         t0 = time.perf_counter()
-        _sp.score_blocked_pairs_chunk(linker=linker, blocked_pairs_path=b_path, output_path=target, threshold_match_weight=threshold_match_weight, retain_matching_columns=False, retain_intermediate_calculation_columns=False, overwrite=True)
+        _sp.score_blocked_pairs_chunk(
+            linker=linker,
+            blocked_pairs_path=b_path,
+            output_path=target,
+            threshold_match_weight=threshold_match_weight,
+            retain_matching_columns=False,
+            retain_intermediate_calculation_columns=False,
+            overwrite=True,
+        )
         if ctx is not None:
             nr = pq.read_metadata(target).num_rows
             dur = int((time.perf_counter() - t0) * 1000)
@@ -633,20 +736,31 @@ def _resolve_predict_model(ctx: JobContext, params: dict[str, Any]) -> tuple[Mod
     req_ver = str(raw_ver).strip() if raw_ver is not None else None
     mode = str(params.get("mode", "pool")).lower()
     if req_ver == "":
-        raise FuseProblemError(status_code=400, detail="Invalid empty model_version parameter.", code="INVALID_MODEL_VERSION", remediation="Provide a non-empty model_version string or omit it to use the active model.")
+        raise FuseProblemError(
+            status_code=400,
+            detail="Invalid empty model_version parameter.",
+            code="INVALID_MODEL_VERSION",
+            remediation="Provide a non-empty model_version string or omit it to use the active model.",
+        )
     req_canon = canonical_model_version_id(req_ver) if req_ver is not None else None
     mv: ModelVersion | None = ctx.store.get_active_or_latest_model(req_ver)
     if mv is None:
         raise FuseProblemError(
             status_code=404,
-            detail=f"Model version '{req_ver}' not found." if req_ver else "No trained model version exists in the project.",
+            detail=f"Model version '{req_ver}' not found."
+            if req_ver
+            else "No trained model version exists in the project.",
             code="MODEL_NOT_FOUND",
             remediation="Train a model first via POST /api/v1/train/em or ensure a model version is applied.",
         )
     mver = canonical_model_version_id(mv.version) if mv.version else (req_canon or "v1")
     tval = params["threshold"] if params.get("threshold") is not None else params.get("threshold_match_weight")
     center = float(tval) if tval is not None else float(mv.threshold_weight or 0.0)
-    floor = float(params["score_floor"]) if params.get("score_floor") is not None else (min(-8.0, center - 6.0) if mode == "pool" else min(-4.0, center - 6.0))
+    floor = (
+        float(params["score_floor"])
+        if params.get("score_floor") is not None
+        else (min(-8.0, center - 6.0) if mode == "pool" else min(-4.0, center - 6.0))
+    )
     return mv, mver, center, floor
 
 
@@ -666,7 +780,9 @@ def _pool_link_type_matches(pool_path: Path, expected_link_type: str | None, *, 
     with contextlib.suppress(OSError, ValueError):
         lt_raw, sep, seed_raw = meta_path.read_text(encoding="utf-8").strip().partition("|")
         stored_seed = int(seed_raw) if sep else 42
-        lt_ok = expected_link_type is None or su.normalize_link_mode(lt_raw) == su.normalize_link_mode(expected_link_type)
+        lt_ok = expected_link_type is None or su.normalize_link_mode(lt_raw) == su.normalize_link_mode(
+            expected_link_type
+        )
         seed_ok = seed is None or stored_seed == su.resolve_project_seed(override_seed=seed)
         return lt_ok and seed_ok
     return False
@@ -728,34 +844,67 @@ def write_pool_link_type(pool_path: Path, link_type: str, seed: int = 42) -> Non
 _write_pool_link_type = write_pool_link_type
 
 
-def _find_prior_pool(pool_dir: Path, mv: ModelVersion | None, current_pfile: Path, *, link_type: str | None = None, seed: int | None = None) -> Path | None:
+def _find_prior_pool(
+    pool_dir: Path,
+    mv: ModelVersion | None,
+    current_pfile: Path,
+    *,
+    link_type: str | None = None,
+    seed: int | None = None,
+) -> Path | None:
     if not pool_dir.is_dir():
         return None
     if mv is not None and mv.parent_version:
         pc = canonical_model_version_id(mv.parent_version)
         for name in (f"review_pool_{pc}.parquet", f"review_pool_{mv.parent_version}.parquet"):
-            if (cand := pool_dir / name).is_file() and su.is_valid_parquet(cand) and _pool_link_type_matches(cand, link_type, seed=seed):
+            if (
+                (cand := pool_dir / name).is_file()
+                and su.is_valid_parquet(cand)
+                and _pool_link_type_matches(cand, link_type, seed=seed)
+            ):
                 return cand
     pools = sorted(
-        (p for p in pool_dir.glob("review_pool_*.parquet") if p.is_file() and su.is_valid_parquet(p) and _pool_link_type_matches(p, link_type, seed=seed)),
+        (
+            p
+            for p in pool_dir.glob("review_pool_*.parquet")
+            if p.is_file() and su.is_valid_parquet(p) and _pool_link_type_matches(p, link_type, seed=seed)
+        ),
         key=lambda p: (int(m.group(1)) if (m := re.search(r"(\d+)$", p.stem)) else 0, p.name),
     )
     other = [p for p in pools if p.resolve() != current_pfile.resolve()]
     return other[-1] if other else (pools[-1] if pools else None)
 
 
-def _build_predict_settings(con: duckdb.DuckDBPyConnection, mv: ModelVersion | None, cfg: dict[str, Any], first_tbl: str, link_mode: str, rules: list[Any], *, source_name: str | None = None, num_tables: int | None = None) -> dict[str, Any]:
+def _build_predict_settings(
+    con: duckdb.DuckDBPyConnection,
+    mv: ModelVersion | None,
+    cfg: dict[str, Any],
+    first_tbl: str,
+    link_mode: str,
+    rules: list[Any],
+    *,
+    source_name: str | None = None,
+    num_tables: int | None = None,
+) -> dict[str, Any]:
     sdict: dict[str, Any] = dict(mv.settings_json) if (mv and mv.settings_json) else {}
     sdict.pop("__fuse_splink_version", None)
     if not sdict.get("comparisons"):
         if not (comps := list(cfg.get("comparisons") or [])):
             raise ValueError("Comparisons are required for prediction")
         sdict["comparisons"] = comps
-    nt = (1 if su.normalize_link_mode(link_mode) in ("dedupe", "dedupe_only") else 2) if num_tables is None else num_tables
+    nt = (
+        (1 if su.normalize_link_mode(link_mode) in ("dedupe", "dedupe_only") else 2)
+        if num_tables is None
+        else num_tables
+    )
     if nt < 2:
         sdict["link_type"] = "dedupe_only"
     elif su.normalize_link_mode(stored_lt := sdict.get("link_type")) in ("dedupe", "dedupe_only"):
-        sdict["link_type"] = su.resolve_link_type(cfg, nt) if cfg.get("link_mode") is not None else su.resolve_link_type({"link_mode": link_mode}, nt)
+        sdict["link_type"] = (
+            su.resolve_link_type(cfg, nt)
+            if cfg.get("link_mode") is not None
+            else su.resolve_link_type({"link_mode": link_mode}, nt)
+        )
     else:
         sdict["link_type"] = su.resolve_link_type({"link_mode": stored_lt or cfg.get("link_mode", "dedupe_only")}, nt)
     if not sdict.get("unique_id_column_name"):
@@ -766,7 +915,9 @@ def _build_predict_settings(con: duckdb.DuckDBPyConnection, mv: ModelVersion | N
     return sdict
 
 
-def _cleanup_predict_cursor(con: duckdb.DuckDBPyConnection, linker: Linker | None, temp_views: Sequence[str] = ()) -> None:
+def _cleanup_predict_cursor(
+    con: duckdb.DuckDBPyConnection, linker: Linker | None, temp_views: Sequence[str] = ()
+) -> None:
     if linker is not None:
         if isinstance(itd := getattr(linker, "_input_tables_dict", None), dict):
             with contextlib.suppress(Exception):
@@ -828,8 +979,12 @@ def _restore_scored_pairs_count(ctx: JobContext, base_dir: Path, bhash: str, cfg
         ctx.store.clear_table_counts("scored_pairs")
 
 
-def _create_predict_linker(con: duckdb.DuckDBPyConnection, aligned_tables: Mapping[str, str], sdict: dict[str, Any], temp_dir: Path, store: Any) -> Linker:
-    linker = create_splink_linker(con=con, input_tables=aligned_tables, settings=sdict, temp_dir=temp_dir, validate_settings=False)
+def _create_predict_linker(
+    con: duckdb.DuckDBPyConnection, aligned_tables: Mapping[str, str], sdict: dict[str, Any], temp_dir: Path, store: Any
+) -> Linker:
+    linker = create_splink_linker(
+        con=con, input_tables=aligned_tables, settings=sdict, temp_dir=temp_dir, validate_settings=False
+    )
     with contextlib.suppress(Exception):
         cache_dir = None if getattr(store, "in_memory", False) else getattr(store, "cache_dir", None)
         _tf.materialize_tf_tables(con, linker, list(aligned_tables.values()), cache_dir=cache_dir, force=False)
@@ -845,13 +1000,30 @@ def _resolve_predict_base_dir(store: Any) -> tuple[Path, Path]:
     return base_dir, base_dir / "temp"
 
 
-def _resolve_num_chunks(con: duckdb.DuckDBPyConnection, ctx: JobContext, params: dict[str, Any], tbl_map: dict[str, str], rules: list[Any], base_dir: Path, link_mode: str) -> int:
+def _resolve_num_chunks(
+    con: duckdb.DuckDBPyConnection,
+    ctx: JobContext,
+    params: dict[str, Any],
+    tbl_map: dict[str, str],
+    rules: list[Any],
+    base_dir: Path,
+    link_mode: str,
+) -> int:
     if (rf := params.get("sample_fraction")) is not None:
         sfrac = float(rf)
     else:
         tot_r = sum(su.count_table_rows(con, t, ctx.store) for t in tbl_map.values())
         sfrac = 1.0 if tot_r <= 100_000 else (0.20 if tot_r <= 1_000_000 else 0.05)
-    est = estimate_predict_resources(con=con, input_tables=tbl_map, rules=rules, sample_fraction=sfrac, project_dir=None if ctx.store.in_memory else base_dir, raise_if_insufficient=True, store=ctx.store, link_type=link_mode)
+    est = estimate_predict_resources(
+        con=con,
+        input_tables=tbl_map,
+        rules=rules,
+        sample_fraction=sfrac,
+        project_dir=None if ctx.store.in_memory else base_dir,
+        raise_if_insufficient=True,
+        store=ctx.store,
+        link_type=link_mode,
+    )
     with contextlib.suppress(Exception):
         ctx.store.apply_governor_limits(con, estimated_spill_bytes=est.projected_disk_bytes)
     ctx.check_cancelled()
@@ -876,7 +1048,17 @@ def _prune_stale_pair_files(bdir: Path, bfiles: list[Path], sdir: Path, sfiles: 
 
 
 def _finalize_review_pool(
-    con: duckdb.DuckDBPyConnection, ctx: JobContext, cfg: dict[str, Any], params: dict[str, Any], sfiles: list[Path], pfile: Path, center: float, pool_size: int, eff_link_type: str, sdict: dict[str, Any], mode: str
+    con: duckdb.DuckDBPyConnection,
+    ctx: JobContext,
+    cfg: dict[str, Any],
+    params: dict[str, Any],
+    sfiles: list[Path],
+    pfile: Path,
+    center: float,
+    pool_size: int,
+    eff_link_type: str,
+    sdict: dict[str, Any],
+    mode: str,
 ) -> None:
     try:
         ctx.check_cancelled()
@@ -885,20 +1067,54 @@ def _finalize_review_pool(
         su.apply_deterministic_seed(con, seed)
         is_multi = su.normalize_link_mode(eff_link_type) not in ("dedupe", "dedupe_only")
         pref_uid = sdict.get("unique_id_column_name")
-        generate_review_pool(con, sfiles, pfile, threshold_weight=center, pool_size=pool_size, seed=seed, preferred_uid=pref_uid, multi_source=is_multi)
+        generate_review_pool(
+            con,
+            sfiles,
+            pfile,
+            threshold_weight=center,
+            pool_size=pool_size,
+            seed=seed,
+            preferred_uid=pref_uid,
+            multi_source=is_multi,
+        )
         pool_rows = pq.read_metadata(pfile).num_rows
         if pool_rows == 0 and any(pq.read_metadata(sf).num_rows > 0 for sf in sfiles):
-            generate_review_pool(con, sfiles, pfile, threshold_weight=center, pool_size=pool_size, boundary_width=1e9, seed=seed, preferred_uid=pref_uid, multi_source=is_multi)
+            generate_review_pool(
+                con,
+                sfiles,
+                pfile,
+                threshold_weight=center,
+                pool_size=pool_size,
+                boundary_width=1e9,
+                seed=seed,
+                preferred_uid=pref_uid,
+                multi_source=is_multi,
+            )
             pool_rows = pq.read_metadata(pfile).num_rows
         _write_pool_link_type(pfile, eff_link_type, seed=seed)
         ctx.record_checkpoint("pool", "0_0", str(pfile), pool_rows, 0)
     except Exception as exc:
-        if mode == "pool" or type(exc).__name__ in ("JobCancelledException", "InterruptException") or ctx.is_cancelled():
+        if (
+            mode == "pool"
+            or type(exc).__name__ in ("JobCancelledException", "InterruptException")
+            or ctx.is_cancelled()
+        ):
             raise
 
 
 def _run_pool_rescore_fast_path(
-    con: duckdb.DuckDBPyConnection, ctx: JobContext, mv: ModelVersion | None, cfg: dict[str, Any], base_dir: Path, bhash: str, prev_pool: Path, pfile: Path, eff_link_type: str, linker: Linker, *, seed: int = 42
+    con: duckdb.DuckDBPyConnection,
+    ctx: JobContext,
+    mv: ModelVersion | None,
+    cfg: dict[str, Any],
+    base_dir: Path,
+    bhash: str,
+    prev_pool: Path,
+    pfile: Path,
+    eff_link_type: str,
+    linker: Linker,
+    *,
+    seed: int = 42,
 ) -> None:
     ctx.check_cancelled()
     ctx.report_progress(500, _PROGRESS_TOTAL, eta_s=2)
@@ -918,7 +1134,9 @@ def _mb_union_select(con: Any, alias: str, tbl: str) -> str:
     return f"SELECT {sel} FROM {su.escape_identifier(tbl)}"  # noqa: S608
 
 
-def _prepare_metablocking_input(con: duckdb.DuckDBPyConnection, aligned_tables: Mapping[str, str], temp_views: list[str]) -> tuple[str, str | None]:
+def _prepare_metablocking_input(
+    con: duckdb.DuckDBPyConnection, aligned_tables: Mapping[str, str], temp_views: list[str]
+) -> tuple[str, str | None]:
     if len(aligned_tables) == 1:
         return next(iter(aligned_tables.values())), None
     vn = f"_fuse_mb_in_{uuid.uuid4().hex[:8]}"
@@ -971,12 +1189,17 @@ def _mb_join_predicate(cols: Sequence[str], *, preferred_uid: str | None, mode: 
     uid_r = su.resolve_pair_id_col(cols, "r", preferred_uid=preferred_uid, default="unique_id_r") or "unique_id_r"
     q_ul, q_ur = su.escape_identifier(uid_l), su.escape_identifier(uid_r)
     if mode == "src_uid":
-        q_sl, q_sr = su.escape_identifier(col_map["source_dataset_l"]), su.escape_identifier(col_map["source_dataset_r"])
+        q_sl, q_sr = (
+            su.escape_identifier(col_map["source_dataset_l"]),
+            su.escape_identifier(col_map["source_dataset_r"]),
+        )
         return f"CAST(b.{q_sl} AS VARCHAR) = m.sl AND CAST(b.{q_ul} AS VARCHAR) = m.ul AND CAST(b.{q_sr} AS VARCHAR) = m.sr AND CAST(b.{q_ur} AS VARCHAR) = m.ur"
     return f"CAST(b.{q_ul} AS VARCHAR) = m.ul AND CAST(b.{q_ur} AS VARCHAR) = m.ur"
 
 
-def build_metablocking_filter_sql(bf: Path, mb_table: str, cols: Sequence[str], *, preferred_uid: str | None, has_src: bool, symmetrized: bool = False) -> str:
+def build_metablocking_filter_sql(
+    bf: Path, mb_table: str, cols: Sequence[str], *, preferred_uid: str | None, has_src: bool, symmetrized: bool = False
+) -> str:
     """Build a spillable HASH_JOIN SQL query filtering blocked parquet pairs against mb_table."""
     mode = _mb_filter_mode(cols, has_src=has_src)
     b_proj = ", ".join(f"b.{su.escape_identifier(c)}" for c in cols)
@@ -1018,20 +1241,40 @@ def _copy_passthrough_blocked_files(pairs: Sequence[tuple[Path, Path]], ctx: Job
                 tmp.unlink(missing_ok=True)
             raise
         if ctx is not None:
-            ctx.record_checkpoint("metablock_chunk", tf.name, str(tf), pq.read_metadata(tf).num_rows, int((time.perf_counter() - t0) * 1000))
+            ctx.record_checkpoint(
+                "metablock_chunk",
+                tf.name,
+                str(tf),
+                pq.read_metadata(tf).num_rows,
+                int((time.perf_counter() - t0) * 1000),
+            )
         out.append(tf)
     return out
 
 
-def _get_or_materialize_sym_mb(con: duckdb.DuckDBPyConnection, mb_tbl: str, mode: str, sym_tables: dict[str, str]) -> str:
+def _get_or_materialize_sym_mb(
+    con: duckdb.DuckDBPyConnection, mb_tbl: str, mode: str, sym_tables: dict[str, str]
+) -> str:
     if mode not in sym_tables:
         sym_name = f"_fuse_mb_sym_{mode}_{uuid.uuid4().hex[:8]}"
-        con.execute(f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(sym_name)} AS {_symmetrized_mb_select_sql(mb_tbl, mode)}")
+        con.execute(
+            f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(sym_name)} AS {_symmetrized_mb_select_sql(mb_tbl, mode)}"
+        )
         sym_tables[mode] = sym_name
     return sym_tables[mode]
 
 
-def _filter_pending_mb_chunks(con: duckdb.DuckDBPyConnection, pending: Sequence[tuple[Path, Path]], mb_tbl: str, sym_tables: dict[str, str], *, uid_col: str, has_src: bool, record_ckpt: bool, ctx: JobContext | None) -> None:
+def _filter_pending_mb_chunks(
+    con: duckdb.DuckDBPyConnection,
+    pending: Sequence[tuple[Path, Path]],
+    mb_tbl: str,
+    sym_tables: dict[str, str],
+    *,
+    uid_col: str,
+    has_src: bool,
+    record_ckpt: bool,
+    ctx: JobContext | None,
+) -> None:
     for rf, tf in pending:
         if ctx is not None:
             ctx.check_cancelled()
@@ -1043,7 +1286,13 @@ def _filter_pending_mb_chunks(con: duckdb.DuckDBPyConnection, pending: Sequence[
         tf.parent.mkdir(parents=True, exist_ok=True)
         su.copy_parquet_atomic(con, q, tf)
         if record_ckpt and ctx is not None:
-            ctx.record_checkpoint("metablock_chunk", tf.name, str(tf), pq.read_metadata(tf).num_rows, int((time.perf_counter() - t0) * 1000))
+            ctx.record_checkpoint(
+                "metablock_chunk",
+                tf.name,
+                str(tf),
+                pq.read_metadata(tf).num_rows,
+                int((time.perf_counter() - t0) * 1000),
+            )
 
 
 def _mb_link_type_for_predict(src_col: str | None, link_type: str) -> bc.MetaBlockingLinkType:
@@ -1054,7 +1303,9 @@ def _mb_link_type_for_predict(src_col: str | None, link_type: str) -> bc.MetaBlo
     return "link_and_dedupe" if link_type == "link_and_dedupe" else "dedupe_only"
 
 
-def _resolve_mb_pending(bfiles: Sequence[Path], out_dir: Path | None, ctx: JobContext | None) -> tuple[list[tuple[Path, Path]], list[tuple[Path, Path]]]:
+def _resolve_mb_pending(
+    bfiles: Sequence[Path], out_dir: Path | None, ctx: JobContext | None
+) -> tuple[list[tuple[Path, Path]], list[tuple[Path, Path]]]:
     pairs = [(rf, (out_dir / rf.name) if out_dir is not None else rf) for rf in bfiles]
     if out_dir is None:
         return pairs, list(pairs)
@@ -1093,9 +1344,29 @@ def apply_metablocking_to_blocked_files(
         if not block_cols and not exact_rules:
             return _copy_passthrough_blocked_files(pairs, ctx) if out_dir is not None else bfiles
         mb_lt = _mb_link_type_for_predict(src_col, link_type)
-        mb_res = bc.prune_candidate_pairs_metablocking(con, in_tbl, block_cols, unique_id_col=uid_col, source_dataset_col=src_col, link_type=mb_lt, mode=mode, k=k, max_block_size=max_block_size, exact_key_rules=exact_rules or None)
+        mb_res = bc.prune_candidate_pairs_metablocking(
+            con,
+            in_tbl,
+            block_cols,
+            unique_id_col=uid_col,
+            source_dataset_col=src_col,
+            link_type=mb_lt,
+            mode=mode,
+            k=k,
+            max_block_size=max_block_size,
+            exact_key_rules=exact_rules or None,
+        )
         mb_tbl = mb_res.output_table
-        _filter_pending_mb_chunks(con, pending, mb_tbl, sym_tables, uid_col=uid_col, has_src=src_col is not None, record_ckpt=out_dir is not None, ctx=ctx)
+        _filter_pending_mb_chunks(
+            con,
+            pending,
+            mb_tbl,
+            sym_tables,
+            uid_col=uid_col,
+            has_src=src_col is not None,
+            record_ckpt=out_dir is not None,
+            ctx=ctx,
+        )
         return [tf for _, tf in pairs]
     finally:
         for sym_tbl in sym_tables.values():
@@ -1121,15 +1392,47 @@ def _block_and_metablock(
 ) -> list[Path]:
     use_mb = mb_cfg[0] and not bc.has_array_explode_rules(rules)
     raw_bdir = (bdir.parent / "blocked_raw") if use_mb else bdir
-    raw_bfiles = block_pairs_chunked(con, next(iter(aligned_tables.values())), raw_bdir, num_chunks=nchunks, linker=linker, rules=rules, ctx=ctx, chunk_size=partition_size)
+    raw_bfiles = block_pairs_chunked(
+        con,
+        next(iter(aligned_tables.values())),
+        raw_bdir,
+        num_chunks=nchunks,
+        linker=linker,
+        rules=rules,
+        ctx=ctx,
+        chunk_size=partition_size,
+    )
     if not use_mb:
         return raw_bfiles
-    return apply_metablocking_to_blocked_files(con, aligned_tables, rules, raw_bfiles, uid_col=uid_col, link_type=eff_link_type, mode=mb_cfg[1], k=mb_cfg[2], max_block_size=mb_cfg[3], output_dir=bdir, ctx=ctx)
+    return apply_metablocking_to_blocked_files(
+        con,
+        aligned_tables,
+        rules,
+        raw_bfiles,
+        uid_col=uid_col,
+        link_type=eff_link_type,
+        mode=mb_cfg[1],
+        k=mb_cfg[2],
+        max_block_size=mb_cfg[3],
+        output_dir=bdir,
+        ctx=ctx,
+    )
 
 
-def _score_and_persist_chunks(con: duckdb.DuckDBPyConnection, bdir: Path, sdir: Path, bfiles: list[Path], *, linker: Linker, floor: float, ctx: JobContext) -> list[Path]:
+def _score_and_persist_chunks(
+    con: duckdb.DuckDBPyConnection,
+    bdir: Path,
+    sdir: Path,
+    bfiles: list[Path],
+    *,
+    linker: Linker,
+    floor: float,
+    ctx: JobContext,
+) -> list[Path]:
     _invalidate_stale_scored_floor(sdir, floor)
-    sfiles = score_pairs_chunked(con, bdir, sdir, linker=linker, threshold_match_weight=floor, ctx=ctx, blocked_files=bfiles)
+    sfiles = score_pairs_chunked(
+        con, bdir, sdir, linker=linker, threshold_match_weight=floor, ctx=ctx, blocked_files=bfiles
+    )
     _prune_stale_pair_files(bdir, bfiles, sdir, sfiles)
     write_scored_floor(sdir, floor)
     return sfiles
@@ -1154,18 +1457,36 @@ def run_predict_job(ctx: JobContext) -> None:
         rules = _resolve_predict_rules(con, cfg, list(tbl_map.values()))
         base_dir, temp_dir = _resolve_predict_base_dir(ctx.store)
         link_mode = su.resolve_link_type(cfg, len(tbl_map))
-        sdict = _build_predict_settings(con, mv, cfg, first_tbl, link_mode, rules, source_name=first_src, num_tables=len(tbl_map))
-        aligned_tables = prepare_widened_multisource_views(con, tbl_map, temp_views, cfg=cfg, uid_col=sdict.get("unique_id_column_name"))
+        sdict = _build_predict_settings(
+            con, mv, cfg, first_tbl, link_mode, rules, source_name=first_src, num_tables=len(tbl_map)
+        )
+        aligned_tables = prepare_widened_multisource_views(
+            con, tbl_map, temp_views, cfg=cfg, uid_col=sdict.get("unique_id_column_name")
+        )
         if len(aligned_tables) < 2:
             sdict["link_type"] = "dedupe_only"
         eff_link_type = su.normalize_link_mode(sdict.get("link_type") or link_mode)
         mb_cfg = _resolve_metablocking_cfg(cfg, params)
-        bhash = compute_blocking_hash(con, tbl_map, rules, link_type=eff_link_type, metablocking={"enabled": True, "method": mb_cfg[1], "k": mb_cfg[2], "max_block_size": mb_cfg[3]} if mb_cfg[0] else None)
+        bhash = compute_blocking_hash(
+            con,
+            tbl_map,
+            rules,
+            link_type=eff_link_type,
+            metablocking={"enabled": True, "method": mb_cfg[1], "k": mb_cfg[2], "max_block_size": mb_cfg[3]}
+            if mb_cfg[0]
+            else None,
+        )
         pfile = base_dir / "pairs" / bhash / "pool" / f"review_pool_{mver}.parquet"
         eff_seed = su.resolve_project_seed(cfg, params.get("seed"))
-        if mode == "pool" and (prev_pool := _find_prior_pool(pfile.parent, mv, pfile, link_type=eff_link_type, seed=eff_seed)) is not None:
+        if (
+            mode == "pool"
+            and (prev_pool := _find_prior_pool(pfile.parent, mv, pfile, link_type=eff_link_type, seed=eff_seed))
+            is not None
+        ):
             linker = _create_predict_linker(con, aligned_tables, sdict, temp_dir, ctx.store)
-            _run_pool_rescore_fast_path(con, ctx, mv, cfg, base_dir, bhash, prev_pool, pfile, eff_link_type, linker, seed=eff_seed)
+            _run_pool_rescore_fast_path(
+                con, ctx, mv, cfg, base_dir, bhash, prev_pool, pfile, eff_link_type, linker, seed=eff_seed
+            )
             return
         nchunks = _resolve_num_chunks(con, ctx, params, tbl_map, rules, base_dir, eff_link_type)
         linker = _create_predict_linker(con, aligned_tables, sdict, temp_dir, ctx.store)
@@ -1173,7 +1494,17 @@ def run_predict_job(ctx: JobContext) -> None:
         ctx.check_cancelled()
         ctx.report_progress(100, _PROGRESS_TOTAL, eta_s=8)
         bfiles = _block_and_metablock(
-            con, aligned_tables, rules, bdir, nchunks=nchunks, linker=linker, ctx=ctx, partition_size=partition_size, uid_col=str(sdict.get("unique_id_column_name") or "unique_id"), eff_link_type=eff_link_type, mb_cfg=mb_cfg
+            con,
+            aligned_tables,
+            rules,
+            bdir,
+            nchunks=nchunks,
+            linker=linker,
+            ctx=ctx,
+            partition_size=partition_size,
+            uid_col=str(sdict.get("unique_id_column_name") or "unique_id"),
+            eff_link_type=eff_link_type,
+            mb_cfg=mb_cfg,
         )
         ctx.check_cancelled()
         ctx.report_progress(500, _PROGRESS_TOTAL, eta_s=4)

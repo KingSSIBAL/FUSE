@@ -47,11 +47,31 @@ def test_pypi_dist_metadata_and_audited_overrides(tmp_path: Path) -> None:
     # Arrange
     mod = _load_sbom_mod()
     cases: list[tuple[str, str, list[dict[str, Any]]]] = [
-        ("pep639-pkg", "Metadata-Version: 2.4\nName: pep639-pkg\nVersion: 1.0\nLicense-Expression: MPL-2.0 AND (Apache-2.0 OR MIT)\n", [{"expression": "MPL-2.0 AND (Apache-2.0 OR MIT)"}]),
-        ("spdx-pkg", "Metadata-Version: 2.1\nName: spdx-pkg\nVersion: 1.0\nLicense: BSD-3-Clause\n", [{"license": {"id": "BSD-3-Clause"}}]),
-        ("igraph", "Metadata-Version: 2.1\nName: igraph\nVersion: 1.0.0\nLicense: GNU General Public License (GPL)\n", [{"license": {"id": "GPL-2.0-or-later"}}]),
-        ("doublemetaphone", "Metadata-Version: 2.1\nName: DoubleMetaphone\nVersion: 1.2\nClassifier: License :: OSI Approved :: Artistic License\n", [{"license": {"id": "Artistic-2.0"}}]),
-        ("duckdb", "Metadata-Version: 2.1\nName: duckdb\nVersion: 1.5.6\nLicense: MIT License\n", [{"license": {"id": "MIT"}}]),
+        (
+            "pep639-pkg",
+            "Metadata-Version: 2.4\nName: pep639-pkg\nVersion: 1.0\nLicense-Expression: MPL-2.0 AND (Apache-2.0 OR MIT)\n",
+            [{"expression": "MPL-2.0 AND (Apache-2.0 OR MIT)"}],
+        ),
+        (
+            "spdx-pkg",
+            "Metadata-Version: 2.1\nName: spdx-pkg\nVersion: 1.0\nLicense: BSD-3-Clause\n",
+            [{"license": {"id": "BSD-3-Clause"}}],
+        ),
+        (
+            "igraph",
+            "Metadata-Version: 2.1\nName: igraph\nVersion: 1.0.0\nLicense: GNU General Public License (GPL)\n",
+            [{"license": {"id": "GPL-2.0-or-later"}}],
+        ),
+        (
+            "doublemetaphone",
+            "Metadata-Version: 2.1\nName: DoubleMetaphone\nVersion: 1.2\nClassifier: License :: OSI Approved :: Artistic License\n",
+            [{"license": {"id": "Artistic-2.0"}}],
+        ),
+        (
+            "duckdb",
+            "Metadata-Version: 2.1\nName: duckdb\nVersion: 1.5.6\nLicense: MIT License\n",
+            [{"license": {"id": "MIT"}}],
+        ),
         ("custom-pkg", "Metadata-Version: 2.1\nName: custom-pkg\nVersion: 1.0\nLicense: Custom Vendor EULA v1\n", []),
     ]
 
@@ -70,19 +90,28 @@ def test_npm_package_json_license_resolution(tmp_path: Path) -> None:
     mod = _load_sbom_mod()
     direct_dir = tmp_path / "direct_pkg"
     direct_dir.mkdir()
-    (direct_dir / "package.json").write_text(json.dumps({"name": "direct_pkg", "version": "1.0.0", "license": {"type": "MIT"}}), encoding="utf-8")
+    (direct_dir / "package.json").write_text(
+        json.dumps({"name": "direct_pkg", "version": "1.0.0", "license": {"type": "MIT"}}), encoding="utf-8"
+    )
 
     legacy_dir = tmp_path / "legacy_pkg"
     legacy_dir.mkdir()
-    (legacy_dir / "package.json").write_text(json.dumps({"name": "legacy_pkg", "version": "1.0.0", "licenses": [{"type": "ISC"}, {"type": "BSD-3-Clause"}]}), encoding="utf-8")
+    (legacy_dir / "package.json").write_text(
+        json.dumps({"name": "legacy_pkg", "version": "1.0.0", "licenses": [{"type": "ISC"}, {"type": "BSD-3-Clause"}]}),
+        encoding="utf-8",
+    )
 
     fallback_pkg = tmp_path / "apps" / "desktop" / "node_modules" / "@scope" / "pkg"
     fallback_pkg.mkdir(parents=True)
-    (fallback_pkg / "package.json").write_text(json.dumps({"name": "@scope/pkg", "version": "2.0.0", "license": "SEE LICENSE IN NOTICE.md"}), encoding="utf-8")
+    (fallback_pkg / "package.json").write_text(
+        json.dumps({"name": "@scope/pkg", "version": "2.0.0", "license": "SEE LICENSE IN NOTICE.md"}), encoding="utf-8"
+    )
 
     # Act & Assert
     assert mod._resolve_npm_package_license(direct_dir, tmp_path, "direct_pkg") == [{"license": {"id": "MIT"}}]
-    assert mod._resolve_npm_package_license(legacy_dir, tmp_path, "legacy_pkg") == [{"expression": "ISC OR BSD-3-Clause"}]
+    assert mod._resolve_npm_package_license(legacy_dir, tmp_path, "legacy_pkg") == [
+        {"expression": "ISC OR BSD-3-Clause"}
+    ]
     assert mod._resolve_npm_package_license(None, tmp_path, "@scope/pkg") == []
     assert mod._resolve_npm_package_license(None, tmp_path, "missing-pkg") == []
 
@@ -99,21 +128,52 @@ def test_pinned_resources_and_spdx_validation_gate() -> None:
     assert len(pinned) == 19
     assert all(c.get("licenses") for c in pinned)
     assert by_name["python-embed-amd64"]["licenses"] == [{"license": {"id": "PSF-2.0"}}]
-    assert by_name["resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension"]["licenses"] == [{"license": {"id": "MIT"}}]
+    assert by_name["resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension"]["licenses"] == [
+        {"license": {"id": "MIT"}}
+    ]
     assert by_name["resources/labelling_tool/slt.js"]["licenses"] == [{"license": {"id": "MIT"}}]
     assert by_name["resources/labelling_tool/d3.js"]["licenses"] == [{"license": {"id": "ISC"}}]
-    assert by_name["resources/libraries/seed/company_legal_forms.csv"]["licenses"] == [{"license": {"id": "GPL-3.0-or-later"}}]
+    assert by_name["resources/libraries/seed/company_legal_forms.csv"]["licenses"] == [
+        {"license": {"id": "GPL-3.0-or-later"}}
+    ]
 
-    custom_name_bom = {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": [{"type": "library", "name": "bad-custom", "version": "1.0", "licenses": [{"license": {"name": "Custom Non-SPDX Notice"}}]}]}
+    custom_name_bom = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "components": [
+            {
+                "type": "library",
+                "name": "bad-custom",
+                "version": "1.0",
+                "licenses": [{"license": {"name": "Custom Non-SPDX Notice"}}],
+            }
+        ],
+    }
     with pytest.raises(ValueError, match=r"Disallowed non-SPDX license\.name"):
         mod._validate_sbom_and_licenses(custom_name_bom)
 
-    for missing_comp in ({"type": "library", "name": "no-lic-key", "version": "1.0"}, {"type": "library", "name": "empty-lics", "version": "1.0", "licenses": []}):
+    for missing_comp in (
+        {"type": "library", "name": "no-lic-key", "version": "1.0"},
+        {"type": "library", "name": "empty-lics", "version": "1.0", "licenses": []},
+    ):
         missing_bom = {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": [missing_comp]}
         with pytest.raises(ValueError, match="Missing licenses"):
             mod._validate_sbom_and_licenses(missing_bom)
 
-    disallowed_bom = {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": [{"type": "library", "name": "bad-spdx", "version": "1.0", "licenses": [{"license": {"id": "AGPL-3.0-only"}}]}]}
+    disallowed_bom = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "components": [
+            {
+                "type": "library",
+                "name": "bad-spdx",
+                "version": "1.0",
+                "licenses": [{"license": {"id": "AGPL-3.0-only"}}],
+            }
+        ],
+    }
     with pytest.raises(ValueError, match="Disallowed SPDX license"):
         mod._validate_sbom_and_licenses(disallowed_bom)
 
@@ -127,7 +187,11 @@ def test_real_repo_sbom_has_full_license_coverage() -> None:
     sbom = mod.build_sbom(_REPO_ROOT)
     components: list[dict[str, Any]] = sbom["components"]
     missing = [c["name"] for c in components if not c.get("licenses")]
-    named = [c["name"] for c in components if any(isinstance(e, dict) and "name" in (e.get("license") or {}) for e in c.get("licenses", []))]
+    named = [
+        c["name"]
+        for c in components
+        if any(isinstance(e, dict) and "name" in (e.get("license") or {}) for e in c.get("licenses", []))
+    ]
     by_name = {c["name"]: c for c in components}
 
     # Assert

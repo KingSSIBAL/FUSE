@@ -50,8 +50,13 @@ def test_f27_ci_local_script_exists() -> None:
     assert (REPO_ROOT / "scripts" / "ci_local.ps1").exists()
 
 
-def test_f23_f26_governance_reopen_and_duckdb_invariants(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, dynamic_port: int, tmp_path: Path) -> None:
-    assert ephemeral_duckdb_con.execute("SELECT path FROM duckdb_databases() WHERE database_name = 'memory'").fetchone() is not None
+def test_f23_f26_governance_reopen_and_duckdb_invariants(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, dynamic_port: int, tmp_path: Path
+) -> None:
+    assert (
+        ephemeral_duckdb_con.execute("SELECT path FROM duckdb_databases() WHERE database_name = 'memory'").fetchone()
+        is not None
+    )
     assert dynamic_port > 1024
     assert not Path("project.duckdb").exists()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -62,7 +67,9 @@ def test_f23_f26_governance_reopen_and_duckdb_invariants(ephemeral_duckdb_con: d
     assert verify_splink_compat()["compatible"] is True
     proj_dir = tmp_path / "gov_reopen_proj"
     with ProjectStore.open_project(proj_dir) as s1:
-        rows = s1.write_parquet_atomic("SELECT 1 AS unique_id, 'Ada' AS surname", s1.sources_dir / "ada.parquet", mount_view_as="src_ada")
+        rows = s1.write_parquet_atomic(
+            "SELECT 1 AS unique_id, 'Ada' AS surname", s1.sources_dir / "ada.parquet", mount_view_as="src_ada"
+        )
         assert rows == 1
         assert list(proj_dir.rglob("*.duckdb*")) == []
     with ProjectStore.open_project(proj_dir) as s2:
@@ -73,7 +80,10 @@ def test_f23_f26_governance_reopen_and_duckdb_invariants(ephemeral_duckdb_con: d
     stmts = sqlglot.parse("1=1; DROP TABLE IF EXISTS canary;", read="duckdb")
     assert len(stmts) > 1 or any(isinstance(s, exp.Drop) for s in stmts)
     ephemeral_duckdb_con.interrupt()
-    assert ephemeral_duckdb_con.execute("SELECT isnan('NaN'::DOUBLE), isinf('Infinity'::DOUBLE)").fetchone() == (True, True)
+    assert ephemeral_duckdb_con.execute("SELECT isnan('NaN'::DOUBLE), isinf('Infinity'::DOUBLE)").fetchone() == (
+        True,
+        True,
+    )
 
 
 def test_reopen_parquet_hydration_lock_contention_yaml_and_spills(tmp_path: Path) -> None:
@@ -95,7 +105,14 @@ def test_reopen_parquet_hydration_lock_contention_yaml_and_spills(tmp_path: Path
             f"COPY (SELECT 'c1' AS cluster_id, 1 AS unique_id) TO '{clust_pq.as_posix()}' (FORMAT PARQUET); "
             f"COPY (SELECT 1 AS unique_id_l, 2 AS unique_id_r, 4.5 AS match_weight) TO '{(scored_dir / 'part_0.parquet').as_posix()}' (FORMAT PARQUET)"
         )
-        s1.write_config({**s1.read_config(), "name": "HydratedProj", "link_mode": "link_and_dedupe", "sources": [{"name": "people", "file_path": str(src_pq), "unique_id_col": "unique_id"}]})
+        s1.write_config(
+            {
+                **s1.read_config(),
+                "name": "HydratedProj",
+                "link_mode": "link_and_dedupe",
+                "sources": [{"name": "people", "file_path": str(src_pq), "unique_id_col": "unique_id"}],
+            }
+        )
         with s1.get_sqlite_session() as sess:
             sess.add(m.AuditLog(actor="curator", action="save_cfg", target="project.yaml", details_json={"ok": True}))
             sess.commit()
@@ -191,12 +208,18 @@ def test_job_chunk_checkpoint_resumption(temp_project_store: ProjectStore) -> No
 
     jm = JobManager()
     try:
-        jr0 = wait_for_job(temp_project_store, jm.submit_job(temp_project_store, "score_full", {}, _chunk_runner, job_id="resume-chunks"))
+        jr0 = wait_for_job(
+            temp_project_store,
+            jm.submit_job(temp_project_store, "score_full", {}, _chunk_runner, job_id="resume-chunks"),
+        )
         assert jr0.status == "failed"
         assert ran_chunks == ["chunk_0"]
         crash_once[0] = False
         ran_chunks.clear()
-        jr = wait_for_job(temp_project_store, jm.submit_job(temp_project_store, "score_full", {}, _chunk_runner, job_id="resume-chunks"))
+        jr = wait_for_job(
+            temp_project_store,
+            jm.submit_job(temp_project_store, "score_full", {}, _chunk_runner, job_id="resume-chunks"),
+        )
         assert jr.status == "done"
         assert ran_chunks == ["chunk_1", "chunk_2"]
     finally:
@@ -204,7 +227,9 @@ def test_job_chunk_checkpoint_resumption(temp_project_store: ProjectStore) -> No
 
 
 @pytest.mark.asyncio
-async def test_prewarmup_rfc9457_and_shutdown(client: AsyncClient, clean_env_token: None, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_prewarmup_rfc9457_and_shutdown(
+    client: AsyncClient, clean_env_token: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     del clean_env_token
     r422 = await client.post("/api/v1/projects/create", json={"bad": 1})
     assert r422.status_code == 422
@@ -249,8 +274,25 @@ def test_sqlite_wal_pragmas_constraints_and_concurrent_retry(tmp_path: Path) -> 
             assert c.exec_driver_sql("PRAGMA foreign_keys;").scalar() == 1
         with Session(eng) as s:
             fk_objs = (
-                m.JobCheckpoint(job_id="missing", step="b", chunk_key="0", status="done", output_path="x", row_count=1, duration_ms=1),
-                m.Label(id="l", label_set_id="missing", uid_l="1", src_l="a", uid_r="2", src_r="b", reviewer="r", queue_source="m"),
+                m.JobCheckpoint(
+                    job_id="missing",
+                    step="b",
+                    chunk_key="0",
+                    status="done",
+                    output_path="x",
+                    row_count=1,
+                    duration_ms=1,
+                ),
+                m.Label(
+                    id="l",
+                    label_set_id="missing",
+                    uid_l="1",
+                    src_l="a",
+                    uid_r="2",
+                    src_r="b",
+                    reviewer="r",
+                    queue_source="m",
+                ),
             )
             for obj in fk_objs:
                 s.add(obj)
@@ -259,7 +301,10 @@ def test_sqlite_wal_pragmas_constraints_and_concurrent_retry(tmp_path: Path) -> 
                 s.rollback()
             s.add(m.Meta(id=1, schema_version="1.0.0", fused_version="0.1.0", draft_config_json={"c": 0}))
             s.commit()
-            bad_rows = (m.Meta(id=2, schema_version="1.0.0", fused_version="0.1.0"), *[m.Job(id=f"j_{p}", kind="t", progress=p) for p in (-0.1, 1.1, float("nan"), float("inf"))])
+            bad_rows = (
+                m.Meta(id=2, schema_version="1.0.0", fused_version="0.1.0"),
+                *[m.Job(id=f"j_{p}", kind="t", progress=p) for p in (-0.1, 1.1, float("nan"), float("inf"))],
+            )
             for bad in bad_rows:
                 s.add(bad)
                 with pytest.raises(IntegrityError):
@@ -293,7 +338,9 @@ def test_sqlite_wal_pragmas_constraints_and_concurrent_retry(tmp_path: Path) -> 
         eng.dispose()
 
 
-def test_sqlite_labels_current_view_and_lock_retry_rollback(sqlite_mem_session: Session, sqlite_mem_engine: Any) -> None:
+def test_sqlite_labels_current_view_and_lock_retry_rollback(
+    sqlite_mem_session: Session, sqlite_mem_engine: Any
+) -> None:
     now = datetime.now(UTC)
     sqlite_mem_session.add_all(
         [
@@ -306,7 +353,9 @@ def test_sqlite_labels_current_view_and_lock_retry_rollback(sqlite_mem_session: 
     sqlite_mem_session.commit()
     sqlite_mem_session.add_all(
         [
-            m.JobCheckpoint(job_id="j1", step="c", chunk_key="1", status="done", output_path="p", row_count=5, duration_ms=1),
+            m.JobCheckpoint(
+                job_id="j1", step="c", chunk_key="1", status="done", output_path="p", row_count=5, duration_ms=1
+            ),
             m.ModelVersion(version="v0001", kind="em", settings_json={}, blocking_hash="h", label_set_id="ls1"),
             m.ReviewRound(id="rr1", label_set_id="ls1", model_in_version="v0001", record_ids_json=["r1"]),
         ]
@@ -314,13 +363,34 @@ def test_sqlite_labels_current_view_and_lock_retry_rollback(sqlite_mem_session: 
     sqlite_mem_session.commit()
     sqlite_mem_session.add_all(
         [
-            m.Label(id=f"lb{i}", label_set_id="ls1", uid_l="u1", src_l="a", uid_r="u2", src_r="b", clerical_match_score=sc, reviewer="r", queue_source="m", round_id="rr1", model_version="v0001", created_at=now + timedelta(seconds=i))
+            m.Label(
+                id=f"lb{i}",
+                label_set_id="ls1",
+                uid_l="u1",
+                src_l="a",
+                uid_r="u2",
+                src_r="b",
+                clerical_match_score=sc,
+                reviewer="r",
+                queue_source="m",
+                round_id="rr1",
+                model_version="v0001",
+                created_at=now + timedelta(seconds=i),
+            )
             for i, sc in enumerate((0.2, 0.85, 0.99))
         ]
     )
     sqlite_mem_session.commit()
-    assert sqlite_mem_session.execute(text("SELECT clerical_match_score FROM labels_current WHERE uid_l='u1'")).scalar() == 0.99
-    plan_str = " ".join(str(r) for r in sqlite_mem_session.execute(text("EXPLAIN QUERY PLAN SELECT * FROM labels_current WHERE label_set_id='ls1' AND uid_l='u1'")).fetchall())
+    assert (
+        sqlite_mem_session.execute(text("SELECT clerical_match_score FROM labels_current WHERE uid_l='u1'")).scalar()
+        == 0.99
+    )
+    plan_str = " ".join(
+        str(r)
+        for r in sqlite_mem_session.execute(
+            text("EXPLAIN QUERY PLAN SELECT * FROM labels_current WHERE label_set_id='ls1' AND uid_l='u1'")
+        ).fetchall()
+    )
     assert "ix_labels_pair_created" in plan_str
 
     assert db_mod._is_sqlite_lock_contention(sqlite3.OperationalError("database is locked"))
@@ -362,7 +432,11 @@ async def test_governor_sse_replay_coalescing_and_s19_logging(temp_project_store
     assert gov.get_process_rss_bytes() > 0
 
     hi_thr = min(max(1, os.cpu_count() or 1), max(1, int(0.45 * 64 * 1024**3) // (384 << 20)))
-    cases = ((8 * 1024**3, 500 * 1024**2, True, 1, "MiB"), (4 * 1024**3, 50 * 1024**2, True, 1, "256MiB"), (128 * 1024**3, 64 * 1024**3, False, hi_thr, "GiB"))
+    cases = (
+        (8 * 1024**3, 500 * 1024**2, True, 1, "MiB"),
+        (4 * 1024**3, 50 * 1024**2, True, 1, "256MiB"),
+        (128 * 1024**3, 64 * 1024**3, False, hi_thr, "GiB"),
+    )
     for tot, av, low, thr, unit in cases:
         with patch.object(gov, "get_memory_info", return_value=gov_mod.MemoryInfo(tot, av)):
             assert (gov.is_low_memory(), gov.calculate_threads()) == (low, thr)
@@ -437,15 +511,23 @@ def _verify_s19_structured_logging(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_reserved_sql_identifiers_initcap_and_endpoints(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_reserved_sql_identifiers_initcap_and_endpoints(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE OR REPLACE TABLE \"order\" (\"user\" VARCHAR, \"group\" VARCHAR, amount INT); INSERT INTO \"order\" VALUES ('alice','admin',100),('charlie','user',300)")
+    con.execute(
+        "CREATE OR REPLACE TABLE \"order\" (\"user\" VARCHAR, \"group\" VARCHAR, amount INT); INSERT INTO \"order\" VALUES ('alice','admin',100),('charlie','user',300)"
+    )
     with temp_project_store.get_sqlite_session() as s:
         s.execute(text('CREATE TABLE "select" (id INT PRIMARY KEY, "where" TEXT)'))
         s.execute(text("INSERT INTO \"select\" VALUES (1,'loc_a'),(2,'loc_b')"))
         s.commit()
-    assert (await client.post("/api/v1/grid/query", json={"table_name": "order", "sort_col": "user", "sort_dir": "desc"})).json()["rows"][0]["user"] == "charlie"
-    assert (await client.post("/api/v1/grid/query", json={"table_name": "select", "sort_col": "where", "sort_dir": "desc"})).json()["rows"][0]["where"] == "loc_b"
+    assert (
+        await client.post("/api/v1/grid/query", json={"table_name": "order", "sort_col": "user", "sort_dir": "desc"})
+    ).json()["rows"][0]["user"] == "charlie"
+    assert (
+        await client.post("/api/v1/grid/query", json={"table_name": "select", "sort_col": "where", "sort_dir": "desc"})
+    ).json()["rows"][0]["where"] == "loc_b"
     assert (await client.get("/api/v1/tables/order/stats")).status_code == 404
     assert (await client.get("/api/v1/tables/order")).status_code == 404
     for bad in ("order; DROP TABLE u", "group table", "select*from"):
@@ -453,15 +535,25 @@ async def test_reserved_sql_identifiers_initcap_and_endpoints(client: AsyncClien
 
     assert STEP_REGISTRY["title"]("c", {}) == "INITCAP(c)"
     assert "INITCAP" in MacroCompiler._compile_step("title", "fn")[0]
-    assert con.execute("SELECT initcap('josé da silva'), initcap('москва река'), initcap(NULL)").fetchone() == ("José Da Silva", "Москва Река", None)
-    pv = preview_macro_transformations(macro=MacroDefinition(id="m", name="T", input_column="v", output_column="vo", steps=[MacroStep(type="title")]), sample_values=["new york", None, ""], con=con)
+    assert con.execute("SELECT initcap('josé da silva'), initcap('москва река'), initcap(NULL)").fetchone() == (
+        "José Da Silva",
+        "Москва Река",
+        None,
+    )
+    pv = preview_macro_transformations(
+        macro=MacroDefinition(id="m", name="T", input_column="v", output_column="vo", steps=[MacroStep(type="title")]),
+        sample_values=["new york", None, ""],
+        con=con,
+    )
     assert pv.output_values == ["New York", None, ""]
     assert pv.rows[0].diff_segments == []
 
     con.execute(
         "CREATE OR REPLACE TABLE src_fake (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); INSERT INTO src_fake VALUES ('r1','A','c1'),('r2','B','c2'); CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('r1','r2',5.2)"
     )
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "fake", "table_name": "src_fake"}]})
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "fake", "table_name": "src_fake"}]}
+    )
     assert (await client.get("/api/v1/dashboard/errors")).json()["errors"][0]["error_type"] == "false_positive"
     assert len((await client.get("/api/v1/projects/datasets")).json()) >= 5
     assert (await client.get("/api/v1/outputs/bridges")).status_code == 200
@@ -472,13 +564,21 @@ async def test_reserved_sql_identifiers_initcap_and_endpoints(client: AsyncClien
 
 def test_active_node_connected_components_dsu_oracle(temp_project_store: ProjectStore) -> None:
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE OR REPLACE TABLE s_nodes AS SELECT range::BIGINT AS unique_id FROM range(1, 51); CREATE OR REPLACE TABLE s_edges (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE)")
+    con.execute(
+        "CREATE OR REPLACE TABLE s_nodes AS SELECT range::BIGINT AS unique_id FROM range(1, 51); CREATE OR REPLACE TABLE s_edges (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE)"
+    )
     s0 = cluster_predictions(con=con, scored_table="s_edges", output_table="c_s0", input_tables=["s_nodes"])
     assert (s0.total_records, s0.singletons, s0.multi_record_clusters) == (50, 50, 0)
 
     nodes = {*range(1000, 1015), *range(2000, 2031), *range(3001, 3008), *range(9001, 9011)}
-    edges = [(1000, i) for i in range(1001, 1015)] + [(i - 1, i) for i in range(2001, 2031)] + [(3001 + i, 3001 + ((i + 1) % 7)) for i in range(7)]
-    con.execute("CREATE OR REPLACE TABLE cx_nodes (unique_id BIGINT); CREATE OR REPLACE TABLE cx_edges (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE)")
+    edges = (
+        [(1000, i) for i in range(1001, 1015)]
+        + [(i - 1, i) for i in range(2001, 2031)]
+        + [(3001 + i, 3001 + ((i + 1) % 7)) for i in range(7)]
+    )
+    con.execute(
+        "CREATE OR REPLACE TABLE cx_nodes (unique_id BIGINT); CREATE OR REPLACE TABLE cx_edges (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE)"
+    )
     con.executemany("INSERT INTO cx_nodes VALUES (?)", [(n,) for n in nodes])
     con.executemany("INSERT INTO cx_edges VALUES (?, ?, 8.0)", edges)
     sc = cluster_predictions(con=con, scored_table="cx_edges", output_table="c_cx", input_tables=["cx_nodes"])
@@ -505,5 +605,7 @@ def test_active_node_connected_components_dsu_oracle(temp_project_store: Project
     )
     assert (
         cluster_predictions(con=con, scored_table="st_e", output_table="c_st", input_tables=["st_n"]).max_cluster_size,
-        cluster_predictions(con=con, scored_table="st_e", threshold_match_weight=9.0, output_table="c_hi", input_tables=["st_n"]).singletons,
+        cluster_predictions(
+            con=con, scored_table="st_e", threshold_match_weight=9.0, output_table="c_hi", input_tables=["st_n"]
+        ).singletons,
     ) == (3, 4)

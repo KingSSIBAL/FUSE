@@ -19,7 +19,18 @@ import fused_engine.storage.database as db_mod
 import fused_engine.storage.models as models_mod
 import fused_engine.storage.store as store_mod
 import fused_engine.training as train_mod
-from fused_engine.api.deps import find_pool_parquets, find_scored_parquets, find_scored_source, lookup_model_version, persist_project_seed, read_config_models, reconcile_link_type, save_config_models, verify_token, write_safe_text_export
+from fused_engine.api.deps import (
+    find_pool_parquets,
+    find_scored_parquets,
+    find_scored_source,
+    lookup_model_version,
+    persist_project_seed,
+    read_config_models,
+    reconcile_link_type,
+    save_config_models,
+    verify_token,
+    write_safe_text_export,
+)
 from fused_engine.api.routers.review import split_pair_id
 from fused_engine.app import create_app
 from fused_engine.cache import cache, invalidate_cache_sync
@@ -92,7 +103,9 @@ def test_create_app_ignores_non_ascii_frontend_port(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad_ver", _UNICODE_DIGITS)
-async def test_get_cluster_detail_unicode_version_returns_non_5xx(client: AsyncClient, temp_project_store: ProjectStore, bad_ver: str) -> None:
+async def test_get_cluster_detail_unicode_version_returns_non_5xx(
+    client: AsyncClient, temp_project_store: ProjectStore, bad_ver: str
+) -> None:
     # Arrange
     _write_dummy_scored_parquet(temp_project_store)
 
@@ -106,7 +119,9 @@ async def test_get_cluster_detail_unicode_version_returns_non_5xx(client: AsyncC
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad_ver", _UNICODE_DIGITS)
-async def test_get_cluster_detail_unicode_cluster_id_and_version_returns_non_5xx(client: AsyncClient, temp_project_store: ProjectStore, bad_ver: str) -> None:
+async def test_get_cluster_detail_unicode_cluster_id_and_version_returns_non_5xx(
+    client: AsyncClient, temp_project_store: ProjectStore, bad_ver: str
+) -> None:
     # Arrange
     _write_dummy_scored_parquet(temp_project_store)
 
@@ -119,12 +134,16 @@ async def test_get_cluster_detail_unicode_cluster_id_and_version_returns_non_5xx
 
 
 @pytest.mark.parametrize("bad_ver", _UNICODE_DIGITS)
-def test_storage_training_and_predict_unicode_digits_do_not_crash(temp_project_store: ProjectStore, bad_ver: str) -> None:
+def test_storage_training_and_predict_unicode_digits_do_not_crash(
+    temp_project_store: ProjectStore, bad_ver: str
+) -> None:
     """Verify ASCII-digit guards in models, database, store, training, and predict never raise ValueError on Unicode digits."""
     # Arrange
     scored_dir = temp_project_store.project_dir / "pairs" / "deadbeef" / "scored" / bad_ver
     scored_dir.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), scored_dir / "part_0.parquet")
+    pq.write_table(
+        pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), scored_dir / "part_0.parquet"
+    )
     by_ver: dict[str, str] = {}
 
     # Act
@@ -139,9 +158,13 @@ def test_storage_training_and_predict_unicode_digits_do_not_crash(temp_project_s
         s.flush()
         mv_new = train_mod._insert_model_version(s, {}, {"kind": "em"})
         new_ver = mv_new.version
-    train_mod._sync_activated_store(temp_project_store, models_mod.ModelVersion(version=bad_ver, kind="em", settings_json={}))
+    train_mod._sync_activated_store(
+        temp_project_store, models_mod.ModelVersion(version=bad_ver, kind="em", settings_json={})
+    )
     ctx = JobContext("j_u", "score_full", {}, temp_project_store, threading.Event())
-    pred_mod._restore_scored_pairs_count(ctx, temp_project_store.project_dir, "deadbeef", {"active_model_version": bad_ver})
+    pred_mod._restore_scored_pairs_count(
+        ctx, temp_project_store.project_dir, "deadbeef", {"active_model_version": bad_ver}
+    )
 
     # Assert
     assert canon == bad_ver
@@ -170,7 +193,9 @@ def test_storage_training_and_predict_unicode_digits_do_not_crash(temp_project_s
         ("", "link_and_dedupe", 2, "link_and_dedupe"),
     ],
 )
-def test_reconcile_link_type_coercion_and_mapping_or_str_inputs(stored_lt: str | None, cfg_mode: str, num_tables: int, expected: str) -> None:
+def test_reconcile_link_type_coercion_and_mapping_or_str_inputs(
+    stored_lt: str | None, cfg_mode: str, num_tables: int, expected: str
+) -> None:
     """Verify reconcile_link_type coerces 1-source vs multi-source link modes for both Mapping and raw str inputs."""
     cfg: dict[str, Any] = {"link_mode": cfg_mode}
     settings_dict: dict[str, Any] = {"link_type": stored_lt} if stored_lt is not None else {}
@@ -179,7 +204,9 @@ def test_reconcile_link_type_coercion_and_mapping_or_str_inputs(stored_lt: str |
     assert reconcile_link_type(stored_lt, cfg, num_tables) == expected
 
 
-def test_persist_project_seed_change_detection_staleness_and_cache_invalidation(temp_project_store: ProjectStore) -> None:
+def test_persist_project_seed_change_detection_staleness_and_cache_invalidation(
+    temp_project_store: ProjectStore,
+) -> None:
     """Verify persist_project_seed handles unchanged/changed/zero/negative seeds, stage invalidation, and scoped cache eviction."""
     invalidate_cache_sync()
 
@@ -195,7 +222,17 @@ def test_persist_project_seed_change_detection_staleness_and_cache_invalidation(
     def _other_cached(x: int) -> int:
         return x
 
-    for st_name in ("ingest", "blocking", "comparisons", "training", "predict", "review", "dashboard", "outputs", "export"):
+    for st_name in (
+        "ingest",
+        "blocking",
+        "comparisons",
+        "training",
+        "predict",
+        "review",
+        "dashboard",
+        "outputs",
+        "export",
+    ):
         temp_project_store.mark_stage_done(st_name)
 
     _prof_cached(1)
@@ -249,7 +286,9 @@ def test_concurrent_save_config_models_and_persist_seed_preserve_all_sections(te
             ],
         )
     ]
-    macros = [MacroDefinition(id="m1", name="Trim", input_column="fn", output_column="fn", steps=[MacroStep(type="trim")])]
+    macros = [
+        MacroDefinition(id="m1", name="Trim", input_column="fn", output_column="fn", steps=[MacroStep(type="trim")])
+    ]
 
     def _w_block() -> None:
         barrier.wait(timeout=5.0)
@@ -278,7 +317,9 @@ def test_concurrent_save_config_models_and_persist_seed_preserve_all_sections(te
     assert temp_project_store.read_config()["seed"] == 777
 
 
-def test_verify_token_and_write_safe_text_export_delegation(temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_verify_token_and_write_safe_text_export_delegation(
+    temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify H-03 direct verify_token edge cases and H-01 write_safe_text_export unified path guards + tmp cleanup."""
     monkeypatch.setenv("FUSED_TOKEN", "sec-123")
     assert verify_token(credentials=None, authorization="Bearer sec-123") is True
@@ -296,10 +337,15 @@ def test_verify_token_and_write_safe_text_export_delegation(temp_project_store: 
     assert ext_out == (tmp_path / "ext_dir" / "rep.md").resolve()
 
     with pytest.raises(FuseProblemError) as exc_inproj:
-        write_safe_text_export(str(temp_project_store.project_dir / "project.sqlite.md"), (".md",), "bad", temp_project_store)
+        write_safe_text_export(
+            str(temp_project_store.project_dir / "project.sqlite.md"), (".md",), "bad", temp_project_store
+        )
     assert (exc_inproj.value.status_code, exc_inproj.value.code) == (422, "INVALID_EXPORT_DESTINATION")
 
-    with patch("fused_engine.sqlutil.replace_atomic", side_effect=OSError("swap_err")), pytest.raises(FuseProblemError) as exc_io:
+    with (
+        patch("fused_engine.sqlutil.replace_atomic", side_effect=OSError("swap_err")),
+        pytest.raises(FuseProblemError) as exc_io,
+    ):
         write_safe_text_export("fail.md", (".md",), "x", temp_project_store)
     assert exc_io.value.status_code == 422
     assert list((temp_project_store.project_dir / "exports").glob("*.tmp")) == []
@@ -324,7 +370,9 @@ def test_f120_require_col_enforces_identifier_rule_for_unique_id_columns() -> No
     assert require_col("Record-ID", "mapping column") == "Record-ID"
 
 
-def test_f083_deps_find_pool_scored_and_mount_strictly_scope_active_blocking_hash(temp_project_store: ProjectStore) -> None:
+def test_f083_deps_find_pool_scored_and_mount_strictly_scope_active_blocking_hash(
+    temp_project_store: ProjectStore,
+) -> None:
     """Verify F-083: api.deps find_pool_parquets, find_scored_source, and mount_scored_table never leak artifacts from older blocking hashes."""
     from fused_engine.api.deps import mount_scored_table
 
@@ -338,19 +386,28 @@ def test_f083_deps_find_pool_scored_and_mount_strictly_scope_active_blocking_has
     pq.write_table(tbl, old_scored / "part_0.parquet")
     pq.write_table(tbl, old_pool / "review_pool_v0001.parquet")
 
-    temp_project_store.write_config({**temp_project_store.read_config(), "active_blocking_hash": old_bh, "active_model_version": "v0001"})
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "active_blocking_hash": old_bh, "active_model_version": "v0001"}
+    )
     assert len(find_pool_parquets(temp_project_store, "v0001", fallback_any=True)) == 1
     assert find_scored_source(temp_project_store, "v0001", fallback_any=True, include_pool=True) is not None
 
     # Switch active_blocking_hash to new_bh (no artifacts yet) + verify stale views cannot leak back
-    temp_project_store.write_config({**temp_project_store.read_config(), "active_blocking_hash": new_bh, "active_model_version": "v0001"})
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "active_blocking_hash": new_bh, "active_model_version": "v0001"}
+    )
     con = temp_project_store.get_duckdb_connection()
-    con.execute(f"CREATE OR REPLACE VIEW review_pool AS SELECT * FROM read_parquet('{(old_pool / 'review_pool_v0001.parquet').as_posix()}')")
+    con.execute(
+        f"CREATE OR REPLACE VIEW review_pool AS SELECT * FROM read_parquet('{(old_pool / 'review_pool_v0001.parquet').as_posix()}')"
+    )
 
     assert find_pool_parquets(temp_project_store, "v0001", fallback_any=True) == []
     assert find_pool_parquets(temp_project_store, None, fallback_any=True) == []
     assert find_scored_parquets(temp_project_store, "v0001", fallback_any=True) == []
     assert find_scored_source(temp_project_store, "v0001", fallback_any=True, include_pool=True) is None
     assert find_scored_source(temp_project_store, None, fallback_any=True, include_pool=True) is None
-    with mount_scored_table(con, temp_project_store, "v0001", fallback_any=True, include_pool=True) as (tbl_name, src_sql):
+    with mount_scored_table(con, temp_project_store, "v0001", fallback_any=True, include_pool=True) as (
+        tbl_name,
+        src_sql,
+    ):
         assert (tbl_name, src_sql) == (None, None)

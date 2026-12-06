@@ -19,9 +19,22 @@ from fused_engine.schemas import JobSubmitResponse, ModelVersionSummary, PagedRe
 from fused_engine.schemas.matching_models import ModelDeleteResponse
 from fused_engine.sqlutil import drop_rel
 from fused_engine.storage.database import retriable_uow
-from fused_engine.storage.models import Job, ModelVersion, canonical_model_version_id, resolve_model_version, version_variants
+from fused_engine.storage.models import (
+    Job,
+    ModelVersion,
+    canonical_model_version_id,
+    resolve_model_version,
+    version_variants,
+)
 from fused_engine.storage.store import ProjectStore
-from fused_engine.training import ModelVersionNotFoundError, ModelVersionRollbackError, rollback_model_version, run_retrain_round_job, run_training_job, validate_training_params
+from fused_engine.training import (
+    ModelVersionNotFoundError,
+    ModelVersionRollbackError,
+    rollback_model_version,
+    run_retrain_round_job,
+    run_training_job,
+    validate_training_params,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -50,7 +63,9 @@ def _to_summary(m: ModelVersion, *, applied: bool | None = None) -> ModelVersion
 @router.post("/run", response_model=JobSubmitResponse, status_code=status.HTTP_202_ACCEPTED)
 def submit_training(req: TrainModelRequest, store: ProjectStore = Depends(get_current_store)) -> JobSubmitResponse:
     if req.kind in _RETRAIN_KINDS and not req.label_set_id:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"label_set_id is required for {req.kind} job.")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=f"label_set_id is required for {req.kind} job."
+        )
     try:
         params = req.model_dump()
         is_retrain = req.kind in _RETRAIN_KINDS
@@ -62,7 +77,11 @@ def submit_training(req: TrainModelRequest, store: ProjectStore = Depends(get_cu
         validate_training_params(params, store)
         if req.seed is not None:
             persist_project_seed(store, req.seed)
-        job_kind = "train_retrain_round" if is_retrain else (req.kind if req.kind.startswith("train_") else f"train_{req.kind}")
+        job_kind = (
+            "train_retrain_round"
+            if is_retrain
+            else (req.kind if req.kind.startswith("train_") else f"train_{req.kind}")
+        )
         runner = run_retrain_round_job if is_retrain else run_training_job
         job_id = job_manager.submit_job(store=store, kind=job_kind, params=params, runner=runner)
         return JobSubmitResponse(job_id=job_id, message=f"Training job ({req.kind}) queued")
@@ -71,9 +90,20 @@ def submit_training(req: TrainModelRequest, store: ProjectStore = Depends(get_cu
 
 
 @router.get("/models", response_model=PagedResponse[ModelVersionSummary])
-def list_models(offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0, limit: Annotated[int, Query(ge=1, le=1000)] = 50, store: ProjectStore = Depends(get_current_store)) -> PagedResponse[ModelVersionSummary]:
+def list_models(
+    offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 50,
+    store: ProjectStore = Depends(get_current_store),
+) -> PagedResponse[ModelVersionSummary]:
     with store.get_sqlite_session() as session:
-        return paginate_stmt(session, select(ModelVersion).order_by(ModelVersion.created_at.desc()), select(func.count(ModelVersion.version)), offset, limit, _to_summary)
+        return paginate_stmt(
+            session,
+            select(ModelVersion).order_by(ModelVersion.created_at.desc()),
+            select(func.count(ModelVersion.version)),
+            offset,
+            limit,
+            _to_summary,
+        )
 
 
 def _ensure_no_active_jobs(session: Session) -> None:
@@ -87,21 +117,32 @@ def _serialized_model_mutation(store: ProjectStore) -> Iterator[None]:
     is_cond = isinstance(cond, threading.Condition)
     pending = getattr(job_manager, "_pending_ids", None)
     with cond if is_cond and cond is not None else contextlib.nullcontext():
-        if is_cond and cond is not None and isinstance(pending, set) and pending and not cond.wait_for(lambda: not pending, timeout=2.0):
+        if (
+            is_cond
+            and cond is not None
+            and isinstance(pending, set)
+            and pending
+            and not cond.wait_for(lambda: not pending, timeout=2.0)
+        ):
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_ACTIVE_JOBS_DETAIL)
         if callable(hsj := getattr(job_manager, "has_store_jobs", None)) and hsj(store) is True:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_ACTIVE_JOBS_DETAIL)
         yield
 
 
-def _switch_model(version: str, store: ProjectStore, reason: str, *, strict_rollback: bool = False) -> ModelVersionSummary:
+def _switch_model(
+    version: str, store: ProjectStore, reason: str, *, strict_rollback: bool = False
+) -> ModelVersionSummary:
     with _serialized_model_mutation(store), store.get_sqlite_session() as session:
         _ensure_no_active_jobs(session)
         resolved_ver = mv.version if (mv := resolve_model_version(session, version)) is not None else version
         try:
             target = rollback_model_version(session, store, target_version=resolved_ver)
         except ModelVersionNotFoundError as e:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e) if strict_rollback else f"Model version '{version}' not found: {e}") from e
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(e) if strict_rollback else f"Model version '{version}' not found: {e}",
+            ) from e
         except (ModelVersionRollbackError, ValueError) as e:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
         with contextlib.suppress(Exception):
@@ -151,7 +192,9 @@ def _purge_scored_and_pool_artifacts(root: Path, pairs_dir: Path, v_tags: set[st
             _rm_within_project(root, sbase / f"scored_{v}.parquet")
     pool_re = re.compile(rf"(?:^|[_-])(?:{'|'.join(map(re.escape, sorted(v_tags)))})(?:$|[_-])")
     for entry in pairs_dir.glob("**/pool/*"):
-        if entry.name in v_tags or (entry.suffix in {".parquet", ".link_type"} and pool_re.search(re.sub(r"\.(?:tmp|part)$", "", entry.stem))):
+        if entry.name in v_tags or (
+            entry.suffix in {".parquet", ".link_type"} and pool_re.search(re.sub(r"\.(?:tmp|part)$", "", entry.stem))
+        ):
             _rm_within_project(root, entry)
 
 
@@ -195,16 +238,23 @@ def delete_model(version: str, store: ProjectStore = Depends(get_current_store))
         with store.get_sqlite_session() as session:
             _ensure_no_active_jobs(session)
             if (target := resolve_model_version(session, version)) is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Model version '{version}' not found")
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail=f"Model version '{version}' not found"
+                )
             if target.applied:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot delete the currently applied model version")
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot delete the currently applied model version"
+                )
             target_ver = target.version
             try:
                 session.delete(target)
                 session.commit()
             except IntegrityError as exc:
                 session.rollback()
-                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Cannot delete model version '{version}' because it is still referenced") from exc
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Cannot delete model version '{version}' because it is still referenced",
+                ) from exc
             return target_ver
 
     with _serialized_model_mutation(store):

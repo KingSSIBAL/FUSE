@@ -81,7 +81,9 @@ class EventBus:
         e_norm = _norm_project_id(ev_pid)
         return t_norm is None or e_norm is None or e_norm == t_norm
 
-    def get_replay_window(self, last_event_id: int | str | None, job_id: str | None = None, *, project_id: str | None = None) -> tuple[list[EngineEvent], bool]:
+    def get_replay_window(
+        self, last_event_id: int | str | None, job_id: str | None = None, *, project_id: str | None = None
+    ) -> tuple[list[EngineEvent], bool]:
         if last_event_id is None:
             return [], False
         try:
@@ -96,13 +98,23 @@ class EventBus:
             eff_pid = project_id if project_id is not None else self._active_project_id
         oldest_available = snap[0].seq if snap else (seq_head + 1)
         gap_detected = seq_head > min_seq and oldest_available > min_seq + 1
-        events = [ev for ev in snap if ev.seq > min_seq and (job_id is None or ev.data.get("job_id") in (None, job_id)) and self._event_matches_project(ev.project_id, eff_pid)]
+        events = [
+            ev
+            for ev in snap
+            if ev.seq > min_seq
+            and (job_id is None or ev.data.get("job_id") in (None, job_id))
+            and self._event_matches_project(ev.project_id, eff_pid)
+        ]
         return events, gap_detected
 
-    def get_replay_events(self, last_event_id: int | str | None, job_id: str | None = None, *, project_id: str | None = None) -> list[EngineEvent]:
+    def get_replay_events(
+        self, last_event_id: int | str | None, job_id: str | None = None, *, project_id: str | None = None
+    ) -> list[EngineEvent]:
         return self.get_replay_window(last_event_id, job_id=job_id, project_id=project_id)[0]
 
-    async def subscribe_events(self, job_id: str | None = None, last_event_id: int | str | None = None, *, project_id: str | None = None) -> AsyncGenerator[EngineEvent, None]:
+    async def subscribe_events(
+        self, job_id: str | None = None, last_event_id: int | str | None = None, *, project_id: str | None = None
+    ) -> AsyncGenerator[EngineEvent, None]:
         sub = _Subscriber(asyncio.Queue(maxsize=self._queue_maxsize), asyncio.get_running_loop(), job_id, project_id)
         with self._thread_lock:
             if self._shutting_down:
@@ -114,7 +126,11 @@ class EventBus:
             if gap_detected:
                 yield EngineEvent(
                     event_type="engine.resync",
-                    data={"reason": "replay_gap", "last_event_id": str(last_event_id) if last_event_id is not None else None, "oldest_available_seq": replayed[0].seq if replayed else None},
+                    data={
+                        "reason": "replay_gap",
+                        "last_event_id": str(last_event_id) if last_event_id is not None else None,
+                        "oldest_available_seq": replayed[0].seq if replayed else None,
+                    },
                     seq=0,
                     project_id=resync_pid,
                 )
@@ -144,7 +160,11 @@ class EventBus:
 
     def publish_sync(self, event_type: str, data: dict[str, Any], *, project_id: str | None = None) -> EngineEvent:
         ej = data.get("job_id")
-        raw_pid = project_id if project_id is not None else (data.get("project_id") if isinstance(data.get("project_id"), str) else None)
+        raw_pid = (
+            project_id
+            if project_id is not None
+            else (data.get("project_id") if isinstance(data.get("project_id"), str) else None)
+        )
         eff_pid = raw_pid.strip() if isinstance(raw_pid, str) and raw_pid.strip() else None
         payload = {**data, "project_id": eff_pid} if eff_pid is not None and "project_id" not in data else data
         with self._thread_lock:
@@ -161,11 +181,34 @@ class EventBus:
         return ev
 
     def publish_job_event(
-        self, event_type: str, job_id: str | None = None, kind: str | None = None, progress: float | None = 0.0, message: str = "", *, step: str | None = None, error: str | None = None, project_id: str | None = None, **extra: Any
+        self,
+        event_type: str,
+        job_id: str | None = None,
+        kind: str | None = None,
+        progress: float | None = 0.0,
+        message: str = "",
+        *,
+        step: str | None = None,
+        error: str | None = None,
+        project_id: str | None = None,
+        **extra: Any,
     ) -> EngineEvent:
         known = {k: v for k, v in extra.items() if k in JobEventEnvelope.model_fields}
-        env = JobEventEnvelope(event_type=event_type, job_id=job_id, kind=kind, progress=progress, step=step, message=message, error=error, timestamp=datetime.now(UTC).isoformat(), **known)
-        payload = {**env.model_dump(exclude_unset=True), **{k: v for k, v in extra.items() if k not in JobEventEnvelope.model_fields}}
+        env = JobEventEnvelope(
+            event_type=event_type,
+            job_id=job_id,
+            kind=kind,
+            progress=progress,
+            step=step,
+            message=message,
+            error=error,
+            timestamp=datetime.now(UTC).isoformat(),
+            **known,
+        )
+        payload = {
+            **env.model_dump(exclude_unset=True),
+            **{k: v for k, v in extra.items() if k not in JobEventEnvelope.model_fields},
+        }
         if project_id is not None and "project_id" not in payload:
             payload["project_id"] = project_id
         return self.publish_sync(event_type, payload)
@@ -189,11 +232,18 @@ class EventBus:
         except asyncio.QueueFull:
             evicted = False
             dq = getattr(queue, "_queue", None)
-            if isinstance(dq, deque) and (prog := next((i for i in dq if i and i.event_type == "job.progress"), None)) is not None:
+            if (
+                isinstance(dq, deque)
+                and (prog := next((i for i in dq if i and i.event_type == "job.progress"), None)) is not None
+            ):
                 dq.remove(prog)
                 evicted = True
             elif event is None or event.event_type in _TERMINAL:
-                if isinstance(dq, deque) and (non_term := next((i for i in dq if i is not None and i.event_type not in _TERMINAL), None)) is not None:
+                if (
+                    isinstance(dq, deque)
+                    and (non_term := next((i for i in dq if i is not None and i.event_type not in _TERMINAL), None))
+                    is not None
+                ):
                     dq.remove(non_term)
                 else:
                     with suppress(asyncio.QueueEmpty):

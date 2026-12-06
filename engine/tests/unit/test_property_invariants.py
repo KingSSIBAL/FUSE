@@ -23,11 +23,24 @@ from fused_engine import profile as _profile
 from fused_engine import schemas as _schemas
 from fused_engine.blocking import split_top_level_or_rules, validate_blocking_sql
 from fused_engine.comparisons import list_builtin_templates
-from fused_engine.normalize import DISTINCT_EVAL_OPS, NON_SPILLABLE_FUNCS, STEP_ALIASES, STEP_REGISTRY, MacroCompiler, escape_literal
+from fused_engine.normalize import (
+    DISTINCT_EVAL_OPS,
+    NON_SPILLABLE_FUNCS,
+    STEP_ALIASES,
+    STEP_REGISTRY,
+    MacroCompiler,
+    escape_literal,
+)
 from fused_engine.schemas import FuseBaseModel, HistogramBucket, MacroDefinition, MacroStep
 from fused_engine.splink_layer.settings import build_splink_comparison
 from fused_engine.splink_layer.training import clamp_linker_probabilities
-from fused_engine.sqlutil import ReadOnlySQLViolationError, escape_identifier, unquote_identifier, validate_read_only_sql, validate_where_clause
+from fused_engine.sqlutil import (
+    ReadOnlySQLViolationError,
+    escape_identifier,
+    unquote_identifier,
+    validate_read_only_sql,
+    validate_where_clause,
+)
 from fused_engine.storage.database import create_sqlite_engine, init_db
 from fused_engine.storage.models import Label, LabelSet
 from fused_engine.training import _clamp_settings_probabilities
@@ -49,13 +62,17 @@ def _iter_concrete_fuse_models() -> tuple[type[FuseBaseModel], ...]:
             continue
         seen.add(subcls)
         pending.extend(subcls.__subclasses__())
-        if subcls.__module__.startswith("fused_engine.") and not getattr(subcls, "__pydantic_generic_metadata__", {}).get("parameters"):
+        if subcls.__module__.startswith("fused_engine.") and not getattr(
+            subcls, "__pydantic_generic_metadata__", {}
+        ).get("parameters"):
             found.append(subcls)
     return tuple(sorted(found, key=lambda c: c.__name__))
 
 
 _CONCRETE_FUSE_MODELS: tuple[type[FuseBaseModel], ...] = _iter_concrete_fuse_models()
-_EXTRA_FORBID_MODELS: tuple[type[FuseBaseModel], ...] = tuple(cls for cls in _CONCRETE_FUSE_MODELS if cls.model_config.get("extra") == "forbid")
+_EXTRA_FORBID_MODELS: tuple[type[FuseBaseModel], ...] = tuple(
+    cls for cls in _CONCRETE_FUSE_MODELS if cls.model_config.get("extra") == "forbid"
+)
 _SAFE_IDENT_STRAT = st.from_regex(r"ident_[a-z0-9_]{1,10}", fullmatch=True)
 
 _MACRO_STEP_PARAMS: dict[str, dict[str, Any]] = {
@@ -91,10 +108,15 @@ def _has_excluded_fields(cls: type[FuseBaseModel], seen: set[type[Any]] | None =
     if cls in visited:
         return False
     visited.add(cls)
-    return any(finfo.exclude or _annotation_has_excluded_fields(finfo.annotation, visited) for finfo in cls.model_fields.values())
+    return any(
+        finfo.exclude or _annotation_has_excluded_fields(finfo.annotation, visited)
+        for finfo in cls.model_fields.values()
+    )
 
 
-_ROUNDTRIP_EXACT_MODELS: frozenset[type[FuseBaseModel]] = frozenset(cls for cls in _CONCRETE_FUSE_MODELS if not _has_excluded_fields(cls))
+_ROUNDTRIP_EXACT_MODELS: frozenset[type[FuseBaseModel]] = frozenset(
+    cls for cls in _CONCRETE_FUSE_MODELS if not _has_excluded_fields(cls)
+)
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +138,9 @@ def test_fuse_base_model_json_roundtrip(cls: type[FuseBaseModel], data: st.DataO
 
 @given(cls=st.sampled_from(_EXTRA_FORBID_MODELS), data=st.data(), extra_suffix=st.text(min_size=1, max_size=10))
 @_PROP_SETTINGS
-def test_fuse_base_model_extra_forbid_rejects_unknown_keys(cls: type[FuseBaseModel], data: st.DataObject, extra_suffix: str) -> None:
+def test_fuse_base_model_extra_forbid_rejects_unknown_keys(
+    cls: type[FuseBaseModel], data: st.DataObject, extra_suffix: str
+) -> None:
     """Models configured with extra='forbid' reject any unexpected key."""
     instance = data.draw(st.from_type(cls))
     payload = instance.model_dump()
@@ -178,20 +202,45 @@ def _hostile_sql_ast(draw: st.DrawFn) -> str:
     tbl_name = draw(_SAFE_IDENT_STRAT)
     tbl_expr = exp.table_(tbl_name, quoted=True)
     q_tbl = escape_identifier(tbl_name)
-    file_fn = draw(st.sampled_from(["read_parquet", "read_csv_auto", "read_xlsx", "read_json", "sqlite_scan", "getenv", "duckdb_secrets"]))
+    file_fn = draw(
+        st.sampled_from(
+            ["read_parquet", "read_csv_auto", "read_xlsx", "read_json", "sqlite_scan", "getenv", "duckdb_secrets"]
+        )
+    )
     ext = draw(st.sampled_from(["parquet", "csv", "jsonl", "xlsx", "ddb", "csv.gz"]))
-    kind = draw(st.sampled_from(["drop", "delete", "insert", "update", "create", "alter", "copy", "pragma", "attach", "file_func", "file_table", "multi"]))
+    kind = draw(
+        st.sampled_from(
+            [
+                "drop",
+                "delete",
+                "insert",
+                "update",
+                "create",
+                "alter",
+                "copy",
+                "pragma",
+                "attach",
+                "file_func",
+                "file_table",
+                "multi",
+            ]
+        )
+    )
     builders: dict[str, str] = {
         "drop": exp.Drop(this=tbl_expr, kind="TABLE").sql("duckdb"),
         "delete": exp.delete(tbl_expr).sql("duckdb"),
-        "insert": exp.insert(exp.Values(expressions=[exp.Tuple(expressions=[exp.Literal.number(1)])]), into=tbl_expr).sql("duckdb"),
+        "insert": exp.insert(
+            exp.Values(expressions=[exp.Tuple(expressions=[exp.Literal.number(1)])]), into=tbl_expr
+        ).sql("duckdb"),
         "update": exp.update(tbl_expr, {q_tbl: exp.Literal.number(1)}).sql("duckdb"),
         "create": exp.Create(this=tbl_expr, kind="TABLE", expression=exp.select("1")).sql("duckdb"),
         "alter": f"ALTER TABLE {q_tbl} DROP COLUMN x",
         "copy": f"COPY {q_tbl} TO 'out.{ext}'",
         "pragma": "PRAGMA memory_limit='1G'",
         "attach": f"ATTACH 'other.{ext}' AS ext_db",
-        "file_func": exp.select("*").from_(exp.Anonymous(this=file_fn, expressions=[exp.Literal.string(f"x.{ext}")])).sql("duckdb"),
+        "file_func": exp.select("*")
+        .from_(exp.Anonymous(this=file_fn, expressions=[exp.Literal.string(f"x.{ext}")]))
+        .sql("duckdb"),
         "file_table": exp.select("*").from_(exp.Table(this=exp.Literal.string(f"secret.{ext}"))).sql("duckdb"),
         "multi": f"SELECT 1 FROM {q_tbl}; DROP TABLE {q_tbl}",
     }
@@ -200,7 +249,9 @@ def _hostile_sql_ast(draw: st.DrawFn) -> str:
 
 @given(select_ast=_safe_readonly_select_ast(), where_ast=_safe_where_predicate_ast())
 @_PROP_SETTINGS
-def test_sqlglot_grammar_safe_asts_accepted_by_readonly_and_where_validators(select_ast: exp.Expression, where_ast: exp.Expression) -> None:
+def test_sqlglot_grammar_safe_asts_accepted_by_readonly_and_where_validators(
+    select_ast: exp.Expression, where_ast: exp.Expression
+) -> None:
     """Grammar-generated safe SELECT and scalar WHERE ASTs always pass read-only validation."""
     parsed = validate_read_only_sql(select_ast.sql("duckdb"))
     assert isinstance(parsed, exp.Expression)
@@ -245,7 +296,9 @@ def _assert_no_nonspillable_ast_ops(stmt: exp.Expression) -> None:
     assert stmt.find(exp.AggFunc, exp.Pivot, exp.SortArray, exp.ArrayFilter, exp.Transform) is None
     for fn in stmt.find_all(exp.Func):
         fn_name = (fn.name if isinstance(fn, exp.Anonymous) else fn.sql_name()).lower()
-        assert not any(bad in fn_name for bad in NON_SPILLABLE_FUNCS), f"Non-spillable op leaked outside @distinct_values: {fn_name}"
+        assert not any(bad in fn_name for bad in NON_SPILLABLE_FUNCS), (
+            f"Non-spillable op leaked outside @distinct_values: {fn_name}"
+        )
 
 
 def test_golden_sqlglot_ast_all_builtin_normalization_macros() -> None:
@@ -256,8 +309,16 @@ def test_golden_sqlglot_ast_all_builtin_normalization_macros() -> None:
     all_step_names = sorted({*STEP_REGISTRY, *STEP_ALIASES})
     for idx, step_name in enumerate(all_step_names):
         params = _MACRO_STEP_PARAMS.get(step_name, {})
-        macro = MacroDefinition(id=f"m_{idx}", name=f"M {step_name}", input_column=adv_in, output_column=adv_out, steps=[MacroStep(type=step_name, params=params)])
-        mat_sql = MacroCompiler.compile_table_materialization_sql(adv_src, [macro], ["__row", adv_in], distinct_ratios={adv_in: 0.9})
+        macro = MacroDefinition(
+            id=f"m_{idx}",
+            name=f"M {step_name}",
+            input_column=adv_in,
+            output_column=adv_out,
+            steps=[MacroStep(type=step_name, params=params)],
+        )
+        mat_sql = MacroCompiler.compile_table_materialization_sql(
+            adv_src, [macro], ["__row", adv_in], distinct_ratios={adv_in: 0.9}
+        )
         stmts = [s for s in sqlglot.parse(mat_sql, read="duckdb") if s is not None]
         create_main = [s for s in stmts if isinstance(s, exp.Create) and not s.args.get("properties")]
         assert len(create_main) == 1
@@ -313,14 +374,25 @@ def test_golden_sqlglot_ast_builtin_comparison_templates_and_sentinel_hoisting()
 # ---------------------------------------------------------------------------
 
 
-@given(op_name=st.sampled_from(sorted(DISTINCT_EVAL_OPS)), ratio=st.floats(min_value=0.25, max_value=1.0, allow_nan=False, allow_infinity=False))
+@given(
+    op_name=st.sampled_from(sorted(DISTINCT_EVAL_OPS)),
+    ratio=st.floats(min_value=0.25, max_value=1.0, allow_nan=False, allow_infinity=False),
+)
 @example(op_name="double_metaphone", ratio=0.95)
 @_PROP_SETTINGS
 def test_macro_compiler_distinct_eval_ops_always_route_via_distinct_values(op_name: str, ratio: float) -> None:
     """Heavy/non-spillable ops in DISTINCT_EVAL_OPS always push down via @distinct_values regardless of ratio."""
     params = _MACRO_STEP_PARAMS.get(op_name, {})
-    macro = MacroDefinition(id=f"m_{op_name}", name=f"Macro {op_name}", input_column="col", output_column="col_norm", steps=[MacroStep(type=op_name, params=params)])
-    sql = MacroCompiler.compile_table_materialization_sql("src", [macro], ["__row", "col"], distinct_ratios={"col": ratio})
+    macro = MacroDefinition(
+        id=f"m_{op_name}",
+        name=f"Macro {op_name}",
+        input_column="col",
+        output_column="col_norm",
+        steps=[MacroStep(type=op_name, params=params)],
+    )
+    sql = MacroCompiler.compile_table_materialization_sql(
+        "src", [macro], ["__row", "col"], distinct_ratios={"col": ratio}
+    )
     assert "SELECT DISTINCT" in sql
     assert "__dict_" in sql
 
@@ -334,9 +406,19 @@ def test_macro_compiler_distinct_eval_ops_always_route_via_distinct_values(op_na
 @_PROP_SETTINGS
 def test_macro_compiler_cardinality_threshold_routing(op_name: str, low_ratio: float, high_ratio: float) -> None:
     """Simple ops route via @distinct_values iff distinct ratio < 0.25."""
-    macro = MacroDefinition(id=f"m_{op_name}", name=f"Macro {op_name}", input_column="col", output_column="col_norm", steps=[MacroStep(type=op_name)])
-    low_sql = MacroCompiler.compile_table_materialization_sql("src", [macro], ["__row", "col"], distinct_ratios={"col": low_ratio})
-    high_sql = MacroCompiler.compile_table_materialization_sql("src", [macro], ["__row", "col"], distinct_ratios={"col": high_ratio})
+    macro = MacroDefinition(
+        id=f"m_{op_name}",
+        name=f"Macro {op_name}",
+        input_column="col",
+        output_column="col_norm",
+        steps=[MacroStep(type=op_name)],
+    )
+    low_sql = MacroCompiler.compile_table_materialization_sql(
+        "src", [macro], ["__row", "col"], distinct_ratios={"col": low_ratio}
+    )
+    high_sql = MacroCompiler.compile_table_materialization_sql(
+        "src", [macro], ["__row", "col"], distinct_ratios={"col": high_ratio}
+    )
     assert "SELECT DISTINCT" in low_sql
     assert "__dict_" in low_sql
     assert "__dict_" not in high_sql
@@ -348,15 +430,21 @@ def test_macro_compiler_cardinality_threshold_routing(op_name: str, low_ratio: f
 def test_sort_macros_topologically_preserves_dag_order_and_is_idempotent(perm: list[int]) -> None:
     """Topological macro sorting deterministically recovers DAG order, puts producers before in-place steps, and is idempotent."""
     chain_macros = [
-        MacroDefinition(id="m_c1", name="C1", input_column="raw_name", output_column="c1", steps=[MacroStep(type="lower")]),
+        MacroDefinition(
+            id="m_c1", name="C1", input_column="raw_name", output_column="c1", steps=[MacroStep(type="lower")]
+        ),
         MacroDefinition(id="m_c2", name="C2", input_column="c1", output_column="c2", steps=[MacroStep(type="trim")]),
         MacroDefinition(id="m_c3", name="C3", input_column="c2", output_column="c3", steps=[MacroStep(type="upper")]),
         MacroDefinition(id="m_c4", name="C4", input_column="c3", output_column="c4", steps=[MacroStep(type="soundex")]),
     ]
     shuffled_chain = [chain_macros[idx] for idx in perm]
     inplace_pair = [
-        MacroDefinition(id="m_in", name="Inplace", input_column="clean", output_column="clean", steps=[MacroStep(type="upper")]),
-        MacroDefinition(id="m_prod", name="Producer", input_column="raw_name", output_column="clean", steps=[MacroStep(type="trim")]),
+        MacroDefinition(
+            id="m_in", name="Inplace", input_column="clean", output_column="clean", steps=[MacroStep(type="upper")]
+        ),
+        MacroDefinition(
+            id="m_prod", name="Producer", input_column="raw_name", output_column="clean", steps=[MacroStep(type="trim")]
+        ),
     ]
     ordered_chain = MacroCompiler.sort_macros_topologically(shuffled_chain)
     ordered_inplace = MacroCompiler.sort_macros_topologically(inplace_pair)
@@ -366,12 +454,29 @@ def test_sort_macros_topologically_preserves_dag_order_and_is_idempotent(perm: l
 
 
 @given(
-    step_type=st.sampled_from(["lower", "upper", "trim", "collapse_whitespace", "title", "soundex", "strip_accents", "nfkc", "token_sort", "email_rfc5321", "null_if", "date_iso"]),
+    step_type=st.sampled_from(
+        [
+            "lower",
+            "upper",
+            "trim",
+            "collapse_whitespace",
+            "title",
+            "soundex",
+            "strip_accents",
+            "nfkc",
+            "token_sort",
+            "email_rfc5321",
+            "null_if",
+            "date_iso",
+        ]
+    ),
     sample_text=st.none() | st.text(alphabet=st.characters(blacklist_characters="\x00"), max_size=32),
 )
 @example(step_type="null_if", sample_text="O'Connor")
 @_PROP_SETTINGS
-def test_macro_compiler_arbitrary_unicode_and_null_compiles_parseable_duckdb_sql(step_type: str, sample_text: str | None) -> None:
+def test_macro_compiler_arbitrary_unicode_and_null_compiles_parseable_duckdb_sql(
+    step_type: str, sample_text: str | None
+) -> None:
     """Compiling arbitrary Unicode and NULL inputs produces valid DuckDB SQL ASTs."""
     params: dict[str, Any] = {"values": [sample_text]} if step_type == "null_if" and sample_text is not None else {}
     expr_sql, _ = MacroCompiler._compile_step(step_type, escape_literal(sample_text), params)
@@ -391,7 +496,11 @@ def test_validate_blocking_sql_top_level_or_split_preserves_conjunct_count(cols:
         assert validate_blocking_sql(branch)
 
 
-@given(col_l=_SAFE_IDENT_STRAT, col_r=_SAFE_IDENT_STRAT, mode=st.sampled_from(["gt", "lt", "gte", "lte", "neq", "same_l", "same_r"]))
+@given(
+    col_l=_SAFE_IDENT_STRAT,
+    col_r=_SAFE_IDENT_STRAT,
+    mode=st.sampled_from(["gt", "lt", "gte", "lte", "neq", "same_l", "same_r"]),
+)
 @example(col_l="age", col_r="age", mode="gt")
 @_PROP_SETTINGS
 def test_validate_blocking_sql_rejects_rules_without_lr_equi_anchor(col_l: str, col_r: str, mode: str) -> None:
@@ -415,14 +524,26 @@ def _multi_threshold_string_cmp(draw: st.DrawFn) -> tuple[str, str, list[int] | 
     if kind in ("levenshtein", "dameraulevenshtein"):
         dists = sorted(draw(st.lists(st.integers(min_value=1, max_value=8), min_size=2, max_size=3, unique=True)))
         return kind, "distance_thresholds", dists
-    scores = sorted(draw(st.lists(st.floats(min_value=0.5, max_value=0.95, allow_nan=False, allow_infinity=False), min_size=2, max_size=3, unique=True)), reverse=True)
+    scores = sorted(
+        draw(
+            st.lists(
+                st.floats(min_value=0.5, max_value=0.95, allow_nan=False, allow_infinity=False),
+                min_size=2,
+                max_size=3,
+                unique=True,
+            )
+        ),
+        reverse=True,
+    )
     return kind, "score_thresholds", scores
 
 
 @given(spec=_multi_threshold_string_cmp(), col_name=_SAFE_IDENT_STRAT)
 @example(spec=("levenshtein", "distance_thresholds", [1, 2]), col_name="surname")
 @_PROP_SETTINGS
-def test_sentinel_hoisted_comparisons_emit_suffix_null_level_without_lr_aliases(spec: tuple[str, str, list[int] | list[float]], col_name: str) -> None:
+def test_sentinel_hoisted_comparisons_emit_suffix_null_level_without_lr_aliases(
+    spec: tuple[str, str, list[int] | list[float]], col_name: str
+) -> None:
     """Multi-threshold string comparisons emit _l/_r null levels and never leak l./r. aliases."""
     ctype, kw_arg, thresholds = spec
     comp_obj: Any = build_splink_comparison(ctype, col_name, **{kw_arg: thresholds}).get_comparison("duckdb")
@@ -482,14 +603,18 @@ def test_probability_clamping_strict_bounds(m_val: float, u_val: float, prior_va
     if 1e-12 <= prior_val <= 1.0 - 1e-12 and 1e-12 <= m_val <= 1.0 - 1e-12 and 1e-12 <= u_val <= 1.0 - 1e-12:
         con = duckdb.connect(":memory:")
         try:
-            con.execute("CREATE TABLE prop_clamp_t (unique_id INT, name VARCHAR); INSERT INTO prop_clamp_t VALUES (1, 'Ada'), (2, 'Bob');")
+            con.execute(
+                "CREATE TABLE prop_clamp_t (unique_id INT, name VARCHAR); INSERT INTO prop_clamp_t VALUES (1, 'Ada'), (2, 'Bob');"
+            )
             comp = cl.ExactMatch("name").get_comparison("duckdb").as_dict()  # type: ignore[no-untyped-call]
             for lv in comp["comparison_levels"][1:]:
                 lv["m_probability"] = m_val
                 lv["u_probability"] = u_val
             db_api = splink.DuckDBAPI(connection=con)
             sdf = db_api.register(con.table("prop_clamp_t"), table_name="prop_clamp_reg")
-            sc = splink.SettingsCreator.from_path_or_dict({"link_type": "dedupe_only", "probability_two_random_records_match": prior_val, "comparisons": [comp]})
+            sc = splink.SettingsCreator.from_path_or_dict(
+                {"link_type": "dedupe_only", "probability_two_random_records_match": prior_val, "comparisons": [comp]}
+            )
             lnk = clamp_linker_probabilities(splink.Linker(sdf, settings=sc, validate_settings=False))
             out_d = lnk.misc.save_model_to_json()
             assert out_d["probability_two_random_records_match"] == pytest.approx(exp_prior)
@@ -523,7 +648,13 @@ def prop_sqlite_engine() -> Iterator[Any]:
     engine = create_sqlite_engine(":memory:")
     init_db(engine)
     with Session(engine) as session:
-        session.add_all([LabelSet(id="ls_ab", name="ls_ab", kind="human"), LabelSet(id="ls_ba", name="ls_ba", kind="human"), LabelSet(id="ls_id", name="ls_id", kind="human")])
+        session.add_all(
+            [
+                LabelSet(id="ls_ab", name="ls_ab", kind="human"),
+                LabelSet(id="ls_ba", name="ls_ba", kind="human"),
+                LabelSet(id="ls_id", name="ls_id", kind="human"),
+            ]
+        )
         session.commit()
     try:
         yield engine
@@ -531,10 +662,16 @@ def prop_sqlite_engine() -> Iterator[Any]:
         engine.dispose()
 
 
-@given(raw_ident=st.text(alphabet=st.characters(blacklist_characters="\x00", blacklist_categories=["Cs"]), min_size=1, max_size=32).filter(lambda s: bool(unquote_identifier(s.strip()))))
+@given(
+    raw_ident=st.text(
+        alphabet=st.characters(blacklist_characters="\x00", blacklist_categories=["Cs"]), min_size=1, max_size=32
+    ).filter(lambda s: bool(unquote_identifier(s.strip())))
+)
 @example(raw_ident='weird "col"; DROP TABLE _canary')
 @_PROP_SETTINGS
-def test_escape_identifier_roundtrips_through_duckdb_without_injection(prop_duckdb_con: duckdb.DuckDBPyConnection, raw_ident: str) -> None:
+def test_escape_identifier_roundtrips_through_duckdb_without_injection(
+    prop_duckdb_con: duckdb.DuckDBPyConnection, raw_ident: str
+) -> None:
     """escape_identifier safely quotes arbitrary identifiers with quotes/semicolons in DuckDB."""
     expected_name = unquote_identifier(raw_ident.strip())
     escaped = escape_identifier(raw_ident)
@@ -547,21 +684,70 @@ def test_escape_identifier_roundtrips_through_duckdb_without_injection(prop_duck
     assert canary == (42,)
 
 
-@given(src_a=st.text(min_size=1, max_size=12), uid_a=st.text(min_size=1, max_size=12), src_b=st.text(min_size=1, max_size=12), uid_b=st.text(min_size=1, max_size=12))
+@given(
+    src_a=st.text(min_size=1, max_size=12),
+    uid_a=st.text(min_size=1, max_size=12),
+    src_b=st.text(min_size=1, max_size=12),
+    uid_b=st.text(min_size=1, max_size=12),
+)
 @example(src_a="b", uid_a="20", src_b="a", uid_b="10")
 @_PROP_SETTINGS
-def test_canonical_pair_ordering_symmetry_and_idempotency(prop_sqlite_engine: Any, src_a: str, uid_a: str, src_b: str, uid_b: str) -> None:
+def test_canonical_pair_ordering_symmetry_and_idempotency(
+    prop_sqlite_engine: Any, src_a: str, uid_a: str, src_b: str, uid_b: str
+) -> None:
     """labels_current canonicalizes (l, r) pairs symmetrically and idempotently."""
     tag = uuid4().hex[:12]
     with Session(prop_sqlite_engine) as session:
-        session.add(Label(id=f"l1_{tag}", label_set_id="ls_ab", uid_l=uid_a, src_l=src_a, uid_r=uid_b, src_r=src_b, clerical_match_score=1.0, reviewer="tester", queue_source="manual"))
-        session.add(Label(id=f"l2_{tag}", label_set_id="ls_ba", uid_l=uid_b, src_l=src_b, uid_r=uid_a, src_r=src_a, clerical_match_score=1.0, reviewer="tester", queue_source="manual"))
+        session.add(
+            Label(
+                id=f"l1_{tag}",
+                label_set_id="ls_ab",
+                uid_l=uid_a,
+                src_l=src_a,
+                uid_r=uid_b,
+                src_r=src_b,
+                clerical_match_score=1.0,
+                reviewer="tester",
+                queue_source="manual",
+            )
+        )
+        session.add(
+            Label(
+                id=f"l2_{tag}",
+                label_set_id="ls_ba",
+                uid_l=uid_b,
+                src_l=src_b,
+                uid_r=uid_a,
+                src_r=src_a,
+                clerical_match_score=1.0,
+                reviewer="tester",
+                queue_source="manual",
+            )
+        )
         session.flush()
-        row_ab = session.execute(text("SELECT uid_l, src_l, uid_r, src_r FROM labels_current WHERE label_set_id = 'ls_ab'")).one()
-        row_ba = session.execute(text("SELECT uid_l, src_l, uid_r, src_r FROM labels_current WHERE label_set_id = 'ls_ba'")).one()
-        session.add(Label(id=f"l3_{tag}", label_set_id="ls_id", uid_l=row_ab[0], src_l=row_ab[1], uid_r=row_ab[2], src_r=row_ab[3], clerical_match_score=1.0, reviewer="tester", queue_source="manual"))
+        row_ab = session.execute(
+            text("SELECT uid_l, src_l, uid_r, src_r FROM labels_current WHERE label_set_id = 'ls_ab'")
+        ).one()
+        row_ba = session.execute(
+            text("SELECT uid_l, src_l, uid_r, src_r FROM labels_current WHERE label_set_id = 'ls_ba'")
+        ).one()
+        session.add(
+            Label(
+                id=f"l3_{tag}",
+                label_set_id="ls_id",
+                uid_l=row_ab[0],
+                src_l=row_ab[1],
+                uid_r=row_ab[2],
+                src_r=row_ab[3],
+                clerical_match_score=1.0,
+                reviewer="tester",
+                queue_source="manual",
+            )
+        )
         session.flush()
-        row_id = session.execute(text("SELECT uid_l, src_l, uid_r, src_r FROM labels_current WHERE label_set_id = 'ls_id'")).one()
+        row_id = session.execute(
+            text("SELECT uid_l, src_l, uid_r, src_r FROM labels_current WHERE label_set_id = 'ls_id'")
+        ).one()
         assert tuple(row_ab) == tuple(row_ba)
         assert tuple(row_id) == tuple(row_ab)
         assert (row_ab[1], row_ab[0]) <= (row_ab[3], row_ab[2])

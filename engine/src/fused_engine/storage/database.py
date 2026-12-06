@@ -59,15 +59,27 @@ def set_sqlite_pragmas(dbapi_connection: Any, connection_record: Any, busy_timeo
     cur.close()
 
 
-def create_sqlite_engine(db_path: Path | str, timeout: float = 15.0, pool_size: int = 5, max_overflow: int = 10, poolclass: type | None = None) -> Engine:
+def create_sqlite_engine(
+    db_path: Path | str,
+    timeout: float = 15.0,
+    pool_size: int = 5,
+    max_overflow: int = 10,
+    poolclass: type | None = None,
+) -> Engine:
     is_mem = str(db_path) == ":memory:"
     url: str | URL = "sqlite:///:memory:" if is_mem else URL.create("sqlite", database=str(Path(db_path).resolve()))
     cargs = {"check_same_thread": False, "timeout": timeout}
     kw: dict[str, Any] = {"connect_args": cargs, "future": True}
-    kw.update({"poolclass": poolclass or StaticPool} if poolclass or is_mem else {"pool_size": pool_size, "max_overflow": max_overflow})
+    kw.update(
+        {"poolclass": poolclass or StaticPool}
+        if poolclass or is_mem
+        else {"pool_size": pool_size, "max_overflow": max_overflow}
+    )
     eng = create_engine(url, **kw)
     busy_ms = max(1, int(timeout * 1000))
-    event.listen(eng, "connect", set_sqlite_pragmas if busy_ms == 15000 else lambda c, r: set_sqlite_pragmas(c, r, busy_ms))
+    event.listen(
+        eng, "connect", set_sqlite_pragmas if busy_ms == 15000 else lambda c, r: set_sqlite_pragmas(c, r, busy_ms)
+    )
     return eng
 
 
@@ -85,7 +97,10 @@ def _is_sqlite_lock_contention(exc: BaseException) -> bool:
     orig = getattr(exc, "orig", exc)
     if getattr(orig, "sqlite_errorname", None) in ("SQLITE_BUSY", "SQLITE_LOCKED"):
         return True
-    if getattr(orig, "sqlite_errorcode", None) in (getattr(sqlite3, "SQLITE_BUSY", 5), getattr(sqlite3, "SQLITE_LOCKED", 6)):
+    if getattr(orig, "sqlite_errorcode", None) in (
+        getattr(sqlite3, "SQLITE_BUSY", 5),
+        getattr(sqlite3, "SQLITE_LOCKED", 6),
+    ):
         return True
     return any(p in str(exc).lower() for p in _LOCK_PHRASES)
 
@@ -112,7 +127,14 @@ def _rollback_sessions(objs: tuple[Any, ...]) -> None:
                     logger.debug("Session rollback failed before retry: %s", exc)
 
 
-def retriable_uow(max_retries: int = 5, base_delay: float = 0.05, max_delay: float = 1.0, backoff_factor: float = 2.0, jitter: bool = True, rollback_on_retry: bool = True) -> Callable[[Callable[P, R]], Callable[P, R]]:
+def retriable_uow(
+    max_retries: int = 5,
+    base_delay: float = 0.05,
+    max_delay: float = 1.0,
+    backoff_factor: float = 2.0,
+    jitter: bool = True,
+    rollback_on_retry: bool = True,
+) -> Callable[[Callable[P, R]], Callable[P, R]]:
     if max_retries < 1:
         raise ValueError("max_retries must be at least 1")
     wait_s = _SQLiteWaitBackoff(base_delay, max_delay, backoff_factor, jitter)
@@ -122,12 +144,24 @@ def retriable_uow(max_retries: int = 5, base_delay: float = 0.05, max_delay: flo
     def _on_sleep(rs: RetryCallState, a: tuple[Any, ...], kw: dict[str, Any]) -> None:
         if rollback_on_retry:
             _rollback_sessions((*(rs.args or a), *(rs.kwargs or kw).values()))
-        logger.warning("Database locked (attempt %d/%d). Retrying in %.3fs...", rs.attempt_number, max_retries, rs.next_action.sleep if rs.next_action else 0.0)
+        logger.warning(
+            "Database locked (attempt %d/%d). Retrying in %.3fs...",
+            rs.attempt_number,
+            max_retries,
+            rs.next_action.sleep if rs.next_action else 0.0,
+        )
 
     def decorator(func: Callable[P, R]) -> Callable[P, R]:
         @functools.wraps(func)
         def sync_w(*args: P.args, **kwargs: P.kwargs) -> R:
-            r = Retrying(stop=stop_s, retry=retry_s, wait=wait_s, before_sleep=lambda rs: _on_sleep(rs, args, kwargs), sleep=time.sleep, reraise=True)
+            r = Retrying(
+                stop=stop_s,
+                retry=retry_s,
+                wait=wait_s,
+                before_sleep=lambda rs: _on_sleep(rs, args, kwargs),
+                sleep=time.sleep,
+                reraise=True,
+            )
             return r(func, *args, **kwargs)
 
         return sync_w
@@ -148,7 +182,9 @@ def backup_sqlite(engine: Engine, backup_path: Path | str) -> None:
     tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         with engine.connect() as conn:
-            conn.execution_options(isolation_level="AUTOCOMMIT").execute(text("VACUUM INTO :dest"), {"dest": tmp.as_posix()})
+            conn.execution_options(isolation_level="AUTOCOMMIT").execute(
+                text("VACUUM INTO :dest"), {"dest": tmp.as_posix()}
+            )
         replace_atomic(tmp, target)
     finally:
         with suppress(OSError):
@@ -161,7 +197,11 @@ def _add_col(conn: Connection, tbl: str, col: str, ddl: str) -> None:
 
 
 def _recreate_views(conn: Connection) -> None:
-    for stmt in ("DROP VIEW IF EXISTS labels_current", "DROP VIEW IF EXISTS labels_current_positive", CREATE_LABELS_CURRENT_VIEW_SQL):
+    for stmt in (
+        "DROP VIEW IF EXISTS labels_current",
+        "DROP VIEW IF EXISTS labels_current_positive",
+        CREATE_LABELS_CURRENT_VIEW_SQL,
+    ):
         conn.execute(text(stmt))
 
 
@@ -179,7 +219,9 @@ def _m_1_2(conn: Connection) -> None:
 
 def _m_1_3(conn: Connection) -> None:
     conn.execute(text(_CREATE_CLUSTER_TOMBSTONES_SQL))
-    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_cluster_tombstones_old_cluster ON cluster_tombstones (old_cluster_id)"))
+    conn.execute(
+        text("CREATE INDEX IF NOT EXISTS ix_cluster_tombstones_old_cluster ON cluster_tombstones (old_cluster_id)")
+    )
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_cluster_tombstones_batch ON cluster_tombstones (batch_id)"))
 
 
@@ -222,7 +264,12 @@ def run_migrations(engine: Engine, sqlite_path: Path | None = None) -> str:
             _recreate_views(tx)
         return CURRENT_SCHEMA_VERSION
     if _vtuple(cur) > _vtuple(CURRENT_SCHEMA_VERSION):
-        raise FuseProblemError(409, f"Project schema {cur} is newer than engine schema {CURRENT_SCHEMA_VERSION}.", code="PROJECT_SCHEMA_NEWER_THAN_APP", remediation="Upgrade FUSE to open this project.")
+        raise FuseProblemError(
+            409,
+            f"Project schema {cur} is newer than engine schema {CURRENT_SCHEMA_VERSION}.",
+            code="PROJECT_SCHEMA_NEWER_THAN_APP",
+            remediation="Upgrade FUSE to open this project.",
+        )
     if _vtuple(cur) == _vtuple(CURRENT_SCHEMA_VERSION):
         return cur
     _backup_before_migration(engine, sqlite_path)

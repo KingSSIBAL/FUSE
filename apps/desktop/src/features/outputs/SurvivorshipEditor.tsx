@@ -144,7 +144,10 @@ export function SurvivorshipEditor(): React.JSX.Element {
     const isStale = () => isProjectStale() || seq !== loadSeqRef.current;
     setLoading(true);
     try {
-      const data = unwrap(await getSurvivorshipConfigApiV1OutputsSurvivorshipGet(undefined, { client })) as unknown as SurvivorshipConfigResponse;
+      const data = unwrap(await getSurvivorshipConfigApiV1OutputsSurvivorshipGet(
+        undefined,
+        { client }
+      )) as unknown as SurvivorshipConfigResponse;
       if (isStale()) return;
       applyResponse(data);
     } catch (e: unknown) {
@@ -170,7 +173,11 @@ export function SurvivorshipEditor(): React.JSX.Element {
       fd_groups: parseFdGroups(fdGroupsText),
     };
     try {
-      const data = unwrap(await updateSurvivorshipConfigApiV1OutputsSurvivorshipPut(payload, undefined, { client })) as unknown as SurvivorshipConfigResponse;
+      const data = unwrap(await updateSurvivorshipConfigApiV1OutputsSurvivorshipPut(
+        payload,
+        undefined,
+        { client }
+      )) as unknown as SurvivorshipConfigResponse;
       if (isStale()) return;
       applyResponse(data);
       showToast.success('Golden-record survivorship rules saved.');
@@ -205,7 +212,15 @@ export function SurvivorshipEditor(): React.JSX.Element {
             <Badge
               size="xs"
               color={totalConflicts > 0 ? 'yellow' : 'teal'}
-              leftSection={totalConflicts > 0 ? <AlertTriangle size={11} aria-hidden="true" /> : <CheckCircle2 size={11} aria-hidden="true" />}
+              leftSection={totalConflicts > 0
+                ? <AlertTriangle
+                  size={11}
+                  aria-hidden="true"
+                />
+                : <CheckCircle2
+                  size={11}
+                  aria-hidden="true"
+                />}
               data-testid="survivorship-conflict-badge"
             >
               {totalConflicts} conflict{totalConflicts === 1 ? '' : 's'} in preview
@@ -303,7 +318,13 @@ export function SurvivorshipEditor(): React.JSX.Element {
                       <Select
                         size="xs"
                         aria-label={`Strategy for ${col}`}
-                        data={[{ value: '__default__', label: `Inherit (${config.default_strategy})` }, ...STRATEGY_OPTIONS]}
+                        data={[
+                          {
+                            value: '__default__',
+                            label: `Inherit (${config.default_strategy})`
+                          },
+                          ...STRATEGY_OPTIONS
+                        ]}
                         value={config.column_strategies[col] ?? '__default__'}
                         onChange={(v) => handleColumnStrategyChange(col, v)}
                         data-testid={`survivorship-col-select-${col}`}
@@ -319,7 +340,10 @@ export function SurvivorshipEditor(): React.JSX.Element {
         <Stack gap="xs">
           <Text size="xs" fw={600}>Conflict-Resolution Preview</Text>
           {preview.length === 0 ? (
-            <Text size="xs" c="dimmed">No resolved clusters available yet. Run clustering to preview golden records and conflicts.</Text>
+            <Text
+              size="xs"
+              c="dimmed"
+            >No resolved clusters available yet. Run clustering to preview golden records and conflicts.</Text>
           ) : (
             <Table striped highlightOnHover withTableBorder fz="xs" data-testid="survivorship-preview-table">
               <Table.Thead>

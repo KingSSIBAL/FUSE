@@ -27,7 +27,16 @@ if TYPE_CHECKING:
 
 def _register_graph(con: duckdb.DuckDBPyConnection, nodes: list[str], edges: list[tuple[str, str, float]]) -> None:
     con.register("t_nodes", pa.table({"unique_id": pa.array(nodes, type=pa.string())}))
-    con.register("t_edges", pa.table({"unique_id_l": pa.array([e[0] for e in edges], type=pa.string()), "unique_id_r": pa.array([e[1] for e in edges], type=pa.string()), "match_weight": pa.array([e[2] for e in edges], type=pa.float64())}))
+    con.register(
+        "t_edges",
+        pa.table(
+            {
+                "unique_id_l": pa.array([e[0] for e in edges], type=pa.string()),
+                "unique_id_r": pa.array([e[1] for e in edges], type=pa.string()),
+                "match_weight": pa.array([e[2] for e in edges], type=pa.float64()),
+            }
+        ),
+    )
 
 
 def _cluster_map(con: duckdb.DuckDBPyConnection, table: str = "t_out") -> dict[str, str]:
@@ -39,7 +48,15 @@ def test_validation_boundaries_and_schema_edge_cases() -> None:
     con = duckdb.connect(":memory:")
     try:
         # Null unique_ids, self-loops, NaN/Inf/NULL weights, duplicate & reversed edges (MAX wins), and partial multisource columns
-        con.register("e_nodes", pa.table({"unique_id": pa.array(["a", "b", "c", None], type=pa.string()), "source_dataset": pa.array(["S1", "S1", "S1", "S1"], type=pa.string())}))
+        con.register(
+            "e_nodes",
+            pa.table(
+                {
+                    "unique_id": pa.array(["a", "b", "c", None], type=pa.string()),
+                    "source_dataset": pa.array(["S1", "S1", "S1", "S1"], type=pa.string()),
+                }
+            ),
+        )
         con.register(
             "e_edges",
             pa.table(
@@ -51,7 +68,18 @@ def test_validation_boundaries_and_schema_edge_cases() -> None:
             ),
         )
         # resolution=0.0, n_iterations=1, max_component_nodes=1, max_component_edges=1 are valid boundaries
-        cluster_correlation_leiden(con, "e_nodes", "e_edges", output_table="t_out", threshold_match_weight=0.0, resolution=0.0, n_iterations=1, max_component_nodes=1, max_component_edges=1, seed=42)
+        cluster_correlation_leiden(
+            con,
+            "e_nodes",
+            "e_edges",
+            output_table="t_out",
+            threshold_match_weight=0.0,
+            resolution=0.0,
+            n_iterations=1,
+            max_component_nodes=1,
+            max_component_edges=1,
+            seed=42,
+        )
         non_null_rows = con.execute("SELECT unique_id, cluster_id FROM t_out WHERE unique_id IS NOT NULL").fetchall()
         cmap = {str(u): str(c) for u, c in non_null_rows}
         assert set(cmap) == {"a", "b", "c"}
@@ -59,8 +87,13 @@ def test_validation_boundaries_and_schema_edge_cases() -> None:
         assert con.execute("SELECT cluster_id FROM t_out WHERE unique_id IS NULL").fetchone() == (None,)
 
         # Negative weight replaced by 0.0 for NaN/Inf stays unmerged at positive threshold 0.1
-        cluster_correlation_leiden(con, "e_nodes", "e_edges", output_table="t_pos", threshold_match_weight=0.1, resolution=0.25, seed=42)
-        cmap_pos = {str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM t_pos WHERE unique_id IS NOT NULL").fetchall()}
+        cluster_correlation_leiden(
+            con, "e_nodes", "e_edges", output_table="t_pos", threshold_match_weight=0.1, resolution=0.25, seed=42
+        )
+        cmap_pos = {
+            str(u): str(c)
+            for u, c in con.execute("SELECT unique_id, cluster_id FROM t_pos WHERE unique_id IS NOT NULL").fetchall()
+        }
         assert cmap_pos["a"] == cmap_pos["b"]
         assert cmap_pos["c"] != cmap_pos["a"]
 
@@ -86,19 +119,34 @@ def test_cpm_resolution_and_constraint_override_weights() -> None:
         # 2 nodes with small positive weight (0.3) at negative threshold (-0.1) and resolution=0.25:
         # CPM weight must be w + resolution (net +0.3 > 0 => merged), NOT w - resolution (net -0.2 < 0 => split).
         _register_graph(con, ["a", "b"], [("a", "b", 0.3)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_cpm2", threshold_match_weight=-0.1, resolution=0.25, seed=42)
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="t_cpm2", threshold_match_weight=-0.1, resolution=0.25, seed=42
+        )
         c2 = _cluster_map(con, "t_cpm2")
         assert c2["a"] == c2["b"]
 
         # 3-node triangle with weak 0.3 edges at resolution=0.25 stays merged; default resolution=0.25 splits sparse 4-path with w=0.05
         _register_graph(con, ["p0", "p1", "p2", "p3"], [("p0", "p1", 0.05), ("p1", "p2", 0.05), ("p2", "p3", 0.05)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_sparse", threshold_match_weight=0.0, seed=42)
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="t_sparse", threshold_match_weight=0.0, seed=42
+        )
         cs = _cluster_map(con, "t_sparse")
         assert len(set(cs.values())) >= 2
 
         # ML overrides strong negative edge regardless of node ordering; CL overrides strong positive edge
-        _register_graph(con, ["n0", "n1", "n2"], [("n0", "n1", -12_000.0), ("n1", "n2", 12_000.0), ("n0", "n2", 12_000.0)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_ov", threshold_match_weight=-20_000.0, must_link_pairs=[("n1", "n0"), ("n0", "n0"), ("n0", "missing")], cannot_link_pairs=[("n2", "n1")], seed=42)
+        _register_graph(
+            con, ["n0", "n1", "n2"], [("n0", "n1", -12_000.0), ("n1", "n2", 12_000.0), ("n0", "n2", 12_000.0)]
+        )
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_ov",
+            threshold_match_weight=-20_000.0,
+            must_link_pairs=[("n1", "n0"), ("n0", "n0"), ("n0", "missing")],
+            cannot_link_pairs=[("n2", "n1")],
+            seed=42,
+        )
         cov = _cluster_map(con, "t_ov")
         assert cov["n0"] == cov["n1"]
         assert cov["n1"] != cov["n2"]
@@ -116,9 +164,28 @@ def test_cannot_link_split_tiebreak_ml_priority_and_cluster_conflict() -> None:
         # - "m" has equal weight (2.0 == 2.0) and "m" < "y" -> joins "b"
         # - "z2" has equal weight (2.0 == 2.0) and "z2" > "y" -> joins "y"
         nodes = ["a", "b", "m", "y", "z", "z2"]
-        edges = [("b", "y", 9.0), ("z", "b", 5.0), ("z", "y", 1.0), ("a", "b", 1.0), ("a", "y", 5.0), ("m", "b", 2.0), ("m", "y", 2.0), ("z2", "b", 2.0), ("z2", "y", 2.0)]
+        edges = [
+            ("b", "y", 9.0),
+            ("z", "b", 5.0),
+            ("z", "y", 1.0),
+            ("a", "b", 1.0),
+            ("a", "y", 5.0),
+            ("m", "b", 2.0),
+            ("m", "y", 2.0),
+            ("z2", "b", 2.0),
+            ("z2", "y", 2.0),
+        ]
         _register_graph(con, nodes, edges)
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_tie", threshold_match_weight=0.0, cannot_link_pairs=[("b", "y")], max_component_edges=3, seed=42)
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_tie",
+            threshold_match_weight=0.0,
+            cannot_link_pairs=[("b", "y")],
+            max_component_edges=3,
+            seed=42,
+        )
         ctie = _cluster_map(con, "t_tie")
         assert ctie["b"] != ctie["y"]
         assert ctie["z"] == ctie["b"]
@@ -128,8 +195,22 @@ def test_cannot_link_split_tiebreak_ml_priority_and_cluster_conflict() -> None:
 
         # ML component priority during CL split: ML(a, c) pulls "c" to "a" even though w(c, b) > w(c, a);
         # ML(b, d) pulls "d" to "b" even though w(d, a) > w(d, b).
-        _register_graph(con, ["a", "b", "c", "d"], [("a", "b", 9.0), ("c", "b", 8.0), ("c", "a", 1.0), ("d", "a", 8.0), ("d", "b", 1.0)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_ml_prio", threshold_match_weight=0.0, cannot_link_pairs=[("a", "b")], must_link_pairs=[("a", "c"), ("b", "d")], max_component_edges=2, seed=42)
+        _register_graph(
+            con,
+            ["a", "b", "c", "d"],
+            [("a", "b", 9.0), ("c", "b", 8.0), ("c", "a", 1.0), ("d", "a", 8.0), ("d", "b", 1.0)],
+        )
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_ml_prio",
+            threshold_match_weight=0.0,
+            cannot_link_pairs=[("a", "b")],
+            must_link_pairs=[("a", "c"), ("b", "d")],
+            max_component_edges=2,
+            seed=42,
+        )
         cprio = _cluster_map(con, "t_ml_prio")
         assert cprio["a"] == cprio["c"]
         assert cprio["b"] == cprio["d"]
@@ -137,15 +218,39 @@ def test_cannot_link_split_tiebreak_ml_priority_and_cluster_conflict() -> None:
 
         # Transitive CL conflict blocks ML merge vs non-conflicting ML merges back after multi-CL split:
         # 1) Conflict: CL(a, c), ML(b, d), edges pull b->a and d->c so {a, b} vs {c, d} conflict => ML(b, d) cannot merge them
-        _register_graph(con, ["a", "b", "c", "d"], [("a", "c", 9.0), ("b", "a", 8.0), ("b", "c", 1.0), ("d", "c", 8.0), ("d", "a", 1.0)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_conflict", threshold_match_weight=0.0, cannot_link_pairs=[("a", "c")], must_link_pairs=[("b", "d")], max_component_edges=2, seed=42)
+        _register_graph(
+            con,
+            ["a", "b", "c", "d"],
+            [("a", "c", 9.0), ("b", "a", 8.0), ("b", "c", 1.0), ("d", "c", 8.0), ("d", "a", 1.0)],
+        )
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_conflict",
+            threshold_match_weight=0.0,
+            cannot_link_pairs=[("a", "c")],
+            must_link_pairs=[("b", "d")],
+            max_component_edges=2,
+            seed=42,
+        )
         cconf = _cluster_map(con, "t_conflict")
         assert cconf["a"] != cconf["c"]
         assert cconf["b"] != cconf["d"]
 
         # 2) Non-conflicting ML recovery: CL(a, b) & CL(b, c) split [a, b, c] into [a], [b], [c]; ML(a, c) has no conflict so [a] and [c] merge
         _register_graph(con, ["a", "b", "c"], [("a", "b", 9.0), ("b", "c", 9.0), ("a", "c", 1.0)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_recover", threshold_match_weight=0.0, cannot_link_pairs=[("a", "b"), ("b", "c")], must_link_pairs=[("a", "c")], max_component_edges=2, seed=42)
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_recover",
+            threshold_match_weight=0.0,
+            cannot_link_pairs=[("a", "b"), ("b", "c")],
+            must_link_pairs=[("a", "c")],
+            max_component_edges=2,
+            seed=42,
+        )
         crec = _cluster_map(con, "t_recover")
         assert crec["a"] == crec["c"]
         assert crec["b"] != crec["a"]
@@ -156,7 +261,15 @@ def test_cannot_link_split_tiebreak_ml_priority_and_cluster_conflict() -> None:
 def test_multisource_whitespace_case_and_all_singletons() -> None:
     con = duckdb.connect(":memory:")
     try:
-        con.register("ms_n", pa.table({"unique_id": pa.array([1, 2], type=pa.int64()), "source_dataset": pa.array(["  SRC_A ", "src_b"], type=pa.string())}))
+        con.register(
+            "ms_n",
+            pa.table(
+                {
+                    "unique_id": pa.array([1, 2], type=pa.int64()),
+                    "source_dataset": pa.array(["  SRC_A ", "src_b"], type=pa.string()),
+                }
+            ),
+        )
         con.register(
             "ms_e",
             pa.table(
@@ -174,8 +287,12 @@ def test_multisource_whitespace_case_and_all_singletons() -> None:
         assert rows[0][1] == rows[1][1]
 
         # Negative threshold: above-threshold edge (-0.5 >= -1.0) merges (excess +0.5 > 0); sub-threshold (-1.5 < -1.0) stays split
-        _register_graph(con, ["u1", "u2", "u3", "u4", "u5", "u6"], [("u1", "u2", -0.5), ("u3", "u4", 5.0), ("u5", "u6", -1.5)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_neg2", threshold_match_weight=-1.0, seed=42)
+        _register_graph(
+            con, ["u1", "u2", "u3", "u4", "u5", "u6"], [("u1", "u2", -0.5), ("u3", "u4", 5.0), ("u5", "u6", -1.5)]
+        )
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="t_neg2", threshold_match_weight=-1.0, seed=42
+        )
         cneg = _cluster_map(con, "t_neg2")
         assert cneg["u1"] == cneg["u2"]
         assert cneg["u3"] == cneg["u4"]
@@ -189,35 +306,92 @@ def test_leiden_directed_resolution_cweight_boundaries_and_fallback_exact_limits
     try:
         # 1) Undirected CPM vs directed=True mutant: 2 nodes with w=0.2, resolution=0.5 => net +0.2 > 0 (merged), directed would be -0.3 (split)
         _register_graph(con, ["a", "b"], [("a", "b", 0.2)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_dir", threshold_match_weight=-0.1, resolution=0.5, seed=42)
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="t_dir", threshold_match_weight=-0.1, resolution=0.5, seed=42
+        )
         cdir = _cluster_map(con, "t_dir")
         assert cdir["a"] == cdir["b"]
 
         # 2) Default resolution (0.25 vs 1.25 mutant): 3-path w=0.5 stays merged at 0.25 (+0.75) vs splits at 1.25 (-0.25)
         _register_graph(con, ["p0", "p1", "p2"], [("p0", "p1", 0.5), ("p1", "p2", 0.5)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_def_res", threshold_match_weight=0.0, seed=42)
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="t_def_res", threshold_match_weight=0.0, seed=42
+        )
         cdres = _cluster_map(con, "t_def_res")
         assert cdres["p0"] == cdres["p1"] == cdres["p2"]
 
         # 3) ML overwrite & c_weight scaling above _MIN_CONSTRAINT_WEIGHT (kills iu<iv->iu>iv and abs_sum mutants via 3rd node d)
-        _register_graph(con, ["a", "b", "c", "d"], [("a", "b", -100_000.0), ("a", "c", 12_000.0), ("b", "c", -11_000.0), ("c", "d", 500.0), ("b", "d", -600.0)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_cw", threshold_match_weight=0.0, resolution=1.0, must_link_pairs=[("a", "b")], seed=42)
+        _register_graph(
+            con,
+            ["a", "b", "c", "d"],
+            [
+                ("a", "b", -100_000.0),
+                ("a", "c", 12_000.0),
+                ("b", "c", -11_000.0),
+                ("c", "d", 500.0),
+                ("b", "d", -600.0),
+            ],
+        )
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_cw",
+            threshold_match_weight=0.0,
+            resolution=1.0,
+            must_link_pairs=[("a", "b")],
+            seed=42,
+        )
         ccw = _cluster_map(con, "t_cw")
         assert ccw["a"] == ccw["b"] == ccw["c"]
         assert ccw["d"] != ccw["a"]
 
         # 4) _enforce_must_links merge (iu != iv, lo < hi, conflict check) + _prefer_side_u cu==cv fallback
-        _register_graph(con, ["a", "b", "c", "x"], [("a", "b", 9.0), ("b", "c", 8.0), ("a", "c", 1.0), ("a", "x", 9.0), ("b", "x", 1.0)])
+        _register_graph(
+            con,
+            ["a", "b", "c", "x"],
+            [("a", "b", 9.0), ("b", "c", 8.0), ("a", "c", 1.0), ("a", "x", 9.0), ("b", "x", 1.0)],
+        )
         cluster_correlation_leiden(
-            con, "t_nodes", "t_edges", output_table="t_ml_merge", threshold_match_weight=0.0, cannot_link_pairs=[("a", "b"), ("b", "c")], must_link_pairs=[("a", "x"), ("b", "x"), ("a", "c")], max_component_edges=2, seed=42
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_ml_merge",
+            threshold_match_weight=0.0,
+            cannot_link_pairs=[("a", "b"), ("b", "c")],
+            must_link_pairs=[("a", "x"), ("b", "x"), ("a", "c")],
+            max_component_edges=2,
+            seed=42,
         )
         cmlm = _cluster_map(con, "t_ml_merge")
         assert cmlm["a"] == cmlm["c"] == cmlm["x"]
         assert cmlm["b"] != cmlm["a"]
 
         # 5) _prefer_side_u cn==cv vs cn>=cv when cn=1 > cv=0 and cu=None
-        _register_graph(con, ["a", "b", "d", "z", "z2"], [("a", "b", 9.0), ("b", "d", 1.0), ("a", "d", 1.0), ("z", "a", 8.0), ("z", "b", 1.0), ("z2", "a", 8.0), ("z2", "b", 1.0)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_cncv", threshold_match_weight=0.0, cannot_link_pairs=[("a", "b")], must_link_pairs=[("b", "d"), ("z", "z2")], max_component_edges=2, seed=42)
+        _register_graph(
+            con,
+            ["a", "b", "d", "z", "z2"],
+            [
+                ("a", "b", 9.0),
+                ("b", "d", 1.0),
+                ("a", "d", 1.0),
+                ("z", "a", 8.0),
+                ("z", "b", 1.0),
+                ("z2", "a", 8.0),
+                ("z2", "b", 1.0),
+            ],
+        )
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_cncv",
+            threshold_match_weight=0.0,
+            cannot_link_pairs=[("a", "b")],
+            must_link_pairs=[("b", "d"), ("z", "z2")],
+            max_component_edges=2,
+            seed=42,
+        )
         ccncv = _cluster_map(con, "t_cncv")
         assert ccncv["z"] == ccncv["z2"] == ccncv["a"]
         assert ccncv["b"] == ccncv["d"]
@@ -230,13 +404,30 @@ def test_leiden_directed_resolution_cweight_boundaries_and_fallback_exact_limits
         b_edges.append(("a2", "b0", 0.1))
         _register_graph(con, left + right, b_edges)
 
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_exact_lim", threshold_match_weight=0.0, max_component_nodes=6, max_component_edges=7, seed=42)
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_exact_lim",
+            threshold_match_weight=0.0,
+            max_component_nodes=6,
+            max_component_edges=7,
+            seed=42,
+        )
         cex = _cluster_map(con, "t_exact_lim")
         assert cex["a0"] == cex["a1"] == cex["a2"] == "a0"
         assert cex["b0"] == cex["b1"] == cex["b2"] == "b0"
         assert cex["a0"] != cex["b0"]
 
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_over_nodes", threshold_match_weight=0.0, max_component_nodes=5, seed=42)
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_over_nodes",
+            threshold_match_weight=0.0,
+            max_component_nodes=5,
+            seed=42,
+        )
         covn = _cluster_map(con, "t_over_nodes")
         assert set(covn.values()) == {"a0"}
     finally:
@@ -247,16 +438,48 @@ def test_leiden_cl_objective_reverse_ml_merge_and_fastpath_guard() -> None:
     con = duckdb.connect(":memory:")
     try:
         # 7) cl_in inside Leiden vs greedy _enforce_cannot_links: Leiden keeps strong (c, d) intact as {c, d, x} + {a}
-        _register_graph(con, ["a", "c", "d", "x"], [("a", "x", 10.0), ("c", "a", 2.1), ("c", "x", 2.0), ("d", "x", 3.0), ("d", "a", 0.5), ("c", "d", 10.0)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_cl_leiden", threshold_match_weight=0.0, cannot_link_pairs=[("a", "x")], seed=42)
+        _register_graph(
+            con,
+            ["a", "c", "d", "x"],
+            [("a", "x", 10.0), ("c", "a", 2.1), ("c", "x", 2.0), ("d", "x", 3.0), ("d", "a", 0.5), ("c", "d", 10.0)],
+        )
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_cl_leiden",
+            threshold_match_weight=0.0,
+            cannot_link_pairs=[("a", "x")],
+            seed=42,
+        )
         ccll = _cluster_map(con, "t_cl_leiden")
         assert ccll["c"] == ccll["d"] == ccll["x"]
         assert ccll["a"] != ccll["c"]
 
         # 8) _enforce_must_links reverse cluster order (iu > iv)
-        _register_graph(con, ["0", "1", "a", "c", "z"], [("0", "1", 9.0), ("0", "a", 8.0), ("1", "a", 1.0), ("1", "c", 8.0), ("0", "c", 1.0), ("z", "0", 9.0), ("z", "1", 1.0)])
+        _register_graph(
+            con,
+            ["0", "1", "a", "c", "z"],
+            [
+                ("0", "1", 9.0),
+                ("0", "a", 8.0),
+                ("1", "a", 1.0),
+                ("1", "c", 8.0),
+                ("0", "c", 1.0),
+                ("z", "0", 9.0),
+                ("z", "1", 1.0),
+            ],
+        )
         cluster_correlation_leiden(
-            con, "t_nodes", "t_edges", output_table="t_ml_rev", threshold_match_weight=0.0, cannot_link_pairs=[("0", "1"), ("0", "a")], must_link_pairs=[("a", "c"), ("0", "z"), ("1", "z")], max_component_edges=2, seed=42
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_ml_rev",
+            threshold_match_weight=0.0,
+            cannot_link_pairs=[("0", "1"), ("0", "a")],
+            must_link_pairs=[("a", "c"), ("0", "z"), ("1", "z")],
+            max_component_edges=2,
+            seed=42,
         )
         crev = _cluster_map(con, "t_ml_rev")
         assert crev["1"] == crev["a"] == crev["c"]
@@ -264,16 +487,60 @@ def test_leiden_cl_objective_reverse_ml_merge_and_fastpath_guard() -> None:
         assert crev["0"] != crev["1"]
 
         # 9) Missing-edge default excess 0.0 (vs +/-1.0 mutant) in _prefer_side_u; x keeps component connected after CL subtraction
-        _register_graph(con, ["a", "b", "n1", "n2", "p", "q", "x"], [("a", "x", 9.0), ("x", "b", 9.0), ("q", "a", 0.5), ("p", "b", 0.5), ("n1", "x", 1.0), ("n2", "x", 1.0), ("n1", "a", -1.5), ("n2", "b", -1.5)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_def0", threshold_match_weight=-1.0, cannot_link_pairs=[("a", "b")], max_component_edges=2, seed=42)
+        _register_graph(
+            con,
+            ["a", "b", "n1", "n2", "p", "q", "x"],
+            [
+                ("a", "x", 9.0),
+                ("x", "b", 9.0),
+                ("q", "a", 0.5),
+                ("p", "b", 0.5),
+                ("n1", "x", 1.0),
+                ("n2", "x", 1.0),
+                ("n1", "a", -1.5),
+                ("n2", "b", -1.5),
+            ],
+        )
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_def0",
+            threshold_match_weight=-1.0,
+            cannot_link_pairs=[("a", "b")],
+            max_component_edges=2,
+            seed=42,
+        )
         cdef0 = _cluster_map(con, "t_def0")
         assert cdef0["q"] == cdef0["n2"] == cdef0["a"]
         assert cdef0["p"] == cdef0["n1"] == cdef0["b"]
         assert cdef0["a"] != cdef0["b"]
 
         # 10) _prefer_side_u cn < cv (kills cn == cv -> cn <= cv)
-        _register_graph(con, ["a0", "a1", "c", "d", "e"], [("c", "d", 9.0), ("d", "e", 9.0), ("c", "e", 1.0), ("a0", "c", 8.0), ("a0", "d", 1.0), ("a1", "c", 8.0), ("a1", "d", 1.0)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_cn_lt_cv", threshold_match_weight=0.0, cannot_link_pairs=[("c", "d")], must_link_pairs=[("a0", "a1"), ("d", "e")], max_component_edges=2, seed=42)
+        _register_graph(
+            con,
+            ["a0", "a1", "c", "d", "e"],
+            [
+                ("c", "d", 9.0),
+                ("d", "e", 9.0),
+                ("c", "e", 1.0),
+                ("a0", "c", 8.0),
+                ("a0", "d", 1.0),
+                ("a1", "c", 8.0),
+                ("a1", "d", 1.0),
+            ],
+        )
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_cn_lt_cv",
+            threshold_match_weight=0.0,
+            cannot_link_pairs=[("c", "d")],
+            must_link_pairs=[("a0", "a1"), ("d", "e")],
+            max_component_edges=2,
+            seed=42,
+        )
         clt = _cluster_map(con, "t_cn_lt_cv")
         assert clt["a0"] == clt["a1"] == clt["c"]
         assert clt["d"] == clt["e"]
@@ -281,7 +548,9 @@ def test_leiden_cl_objective_reverse_ml_merge_and_fastpath_guard() -> None:
 
         # 11) 3-node weak component must NOT hit len<=2 fast-path
         _register_graph(con, ["s0", "s1", "s2"], [("s0", "s1", 0.1), ("s1", "s2", 0.1)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_3weak", threshold_match_weight=0.0, resolution=1.0, seed=42)
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="t_3weak", threshold_match_weight=0.0, resolution=1.0, seed=42
+        )
         c3w = _cluster_map(con, "t_3weak")
         assert len(set(c3w.values())) >= 2
     finally:
@@ -294,7 +563,16 @@ def test_cannot_link_takes_precedence_over_must_link() -> None:
     con = duckdb.connect(":memory:")
     try:
         _register_graph(con, nodes, edges)
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_out", threshold_match_weight=0.0, must_link_pairs=[("a", "b"), ("b", "c")], cannot_link_pairs=[("a", "b")], seed=42)
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_out",
+            threshold_match_weight=0.0,
+            must_link_pairs=[("a", "b"), ("b", "c")],
+            cannot_link_pairs=[("a", "b")],
+            seed=42,
+        )
         cmap = _cluster_map(con)
         assert cmap["a"] != cmap["b"]
         assert cmap["b"] == cmap["c"]
@@ -314,15 +592,41 @@ def test_oom_fallback_to_connected_components_and_cl_guard() -> None:
     try:
         _register_graph(con, nodes, edges)
         # Node cap fallback -> stays single CC
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="out_node_cap", threshold_match_weight=0.0, max_component_nodes=5, seed=42)
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="out_node_cap",
+            threshold_match_weight=0.0,
+            max_component_nodes=5,
+            seed=42,
+        )
         assert len(set(_cluster_map(con, "out_node_cap").values())) == 1
 
         # Edge cap fallback -> stays single CC
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="out_edge_cap", threshold_match_weight=0.0, max_component_edges=5, seed=42)
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="out_edge_cap",
+            threshold_match_weight=0.0,
+            max_component_edges=5,
+            seed=42,
+        )
         assert len(set(_cluster_map(con, "out_edge_cap").values())) == 1
 
         # Node cap fallback STILL honors Cannot-Link separation AND non-conflicting Must-Link cohesion
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="out_node_cap_cl", threshold_match_weight=0.0, max_component_nodes=5, cannot_link_pairs=[("a0", "b1")], must_link_pairs=[("b0", "b1")], seed=42)
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="out_node_cap_cl",
+            threshold_match_weight=0.0,
+            max_component_nodes=5,
+            cannot_link_pairs=[("a0", "b1")],
+            must_link_pairs=[("b0", "b1")],
+            seed=42,
+        )
         cmap_cl = _cluster_map(con, "out_node_cap_cl")
         assert cmap_cl["a0"] != cmap_cl["b1"]
         assert cmap_cl["b0"] == cmap_cl["b1"]
@@ -335,17 +639,29 @@ def test_negative_weight_pair_at_negative_threshold_splits_unless_must_link() ->
     try:
         # Above-threshold negative weight (-1.5 >= -2.0 -> excess +0.5 > 0) merges
         _register_graph(con, ["a", "b"], [("a", "b", -1.5)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="out_merge", threshold_match_weight=-2.0, seed=42)
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="out_merge", threshold_match_weight=-2.0, seed=42
+        )
         cmap_merge = _cluster_map(con, "out_merge")
         assert cmap_merge["a"] == cmap_merge["b"]
 
         # Sub-threshold negative weight (-2.5 < -2.0 -> excess -0.5 < 0) splits unless must-link
         _register_graph(con, ["a", "b"], [("a", "b", -2.5)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="out_split", threshold_match_weight=-2.0, seed=42)
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="out_split", threshold_match_weight=-2.0, seed=42
+        )
         cmap_split = _cluster_map(con, "out_split")
         assert cmap_split["a"] != cmap_split["b"]
 
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="out_ml", threshold_match_weight=-2.0, must_link_pairs=[("a", "b")], seed=42)
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="out_ml",
+            threshold_match_weight=-2.0,
+            must_link_pairs=[("a", "b")],
+            seed=42,
+        )
         cmap_ml = _cluster_map(con, "out_ml")
         assert cmap_ml["a"] == cmap_ml["b"]
     finally:
@@ -363,7 +679,9 @@ def test_correlation_clustering_optimizes_threshold_shifted_excess() -> None:
         edges += [(right[i], right[j], 8.0) for i in range(3) for j in range(i + 1, 3)]
         edges += [("a0", "b0", 4.1), ("a1", "b1", 1.0), ("a2", "b2", 1.0), ("a1", "b2", 1.0), ("a2", "b1", 1.0)]
         _register_graph(con, left + right, edges)
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_pos_tau", threshold_match_weight=4.0, resolution=0.25, seed=42)
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="t_pos_tau", threshold_match_weight=4.0, resolution=0.25, seed=42
+        )
         cpos = _cluster_map(con, "t_pos_tau")
         assert cpos["a0"] == cpos["a1"] == cpos["a2"]
         assert cpos["b0"] == cpos["b1"] == cpos["b2"]
@@ -371,7 +689,9 @@ def test_correlation_clustering_optimizes_threshold_shifted_excess() -> None:
 
         # 2) tau = -3.0 < 0: above-threshold negative clique (w = -1.0 >= -3.0 -> excess +2.0 > 0) stays merged
         _register_graph(con, ["x0", "x1", "x2"], [("x0", "x1", -1.0), ("x1", "x2", -1.0), ("x0", "x2", -1.0)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_neg_tau", threshold_match_weight=-3.0, resolution=0.25, seed=42)
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="t_neg_tau", threshold_match_weight=-3.0, resolution=0.25, seed=42
+        )
         cneg = _cluster_map(con, "t_neg_tau")
         assert cneg["x0"] == cneg["x1"] == cneg["x2"]
     finally:
@@ -383,7 +703,9 @@ def test_materialize_output_replaces_existing_view() -> None:
     try:
         _register_graph(con, ["n1", "n2", "n3"], [("n1", "n2", 6.0)])
         con.execute("CREATE OR REPLACE VIEW hydrated_clusters AS SELECT 'old' AS cluster_id, 'n1' AS unique_id")
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="hydrated_clusters", threshold_match_weight=0.0, seed=42)
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="hydrated_clusters", threshold_match_weight=0.0, seed=42
+        )
         cmap = _cluster_map(con, "hydrated_clusters")
         assert cmap["n1"] == cmap["n2"]
         assert cmap["n3"] != cmap["n1"]
@@ -394,7 +716,15 @@ def test_materialize_output_replaces_existing_view() -> None:
 def test_multisource_schema_empty_edges_and_validation() -> None:
     con = duckdb.connect(":memory:")
     try:
-        con.register("ms_nodes", pa.table({"unique_id": pa.array([1, 2, 1, 2], type=pa.int64()), "source_dataset": pa.array(["src_a", "src_a", "src_b", "src_b"], type=pa.string())}))
+        con.register(
+            "ms_nodes",
+            pa.table(
+                {
+                    "unique_id": pa.array([1, 2, 1, 2], type=pa.int64()),
+                    "source_dataset": pa.array(["src_a", "src_a", "src_b", "src_b"], type=pa.string()),
+                }
+            ),
+        )
         con.register(
             "ms_edges",
             pa.table(
@@ -407,7 +737,9 @@ def test_multisource_schema_empty_edges_and_validation() -> None:
                 }
             ),
         )
-        cluster_correlation_leiden(con, "ms_nodes", "ms_edges", output_table="ms_out", threshold_match_weight=0.0, seed=42)
+        cluster_correlation_leiden(
+            con, "ms_nodes", "ms_edges", output_table="ms_out", threshold_match_weight=0.0, seed=42
+        )
         cols = [str(r[0]) for r in con.execute("DESCRIBE ms_out").fetchall()]
         assert cols == ["cluster_id", "unique_id", "source_dataset"]
         rows = con.execute("SELECT source_dataset, unique_id, cluster_id FROM ms_out ORDER BY 1, 2").fetchall()
@@ -417,11 +749,15 @@ def test_multisource_schema_empty_edges_and_validation() -> None:
         assert by_key[("src_b", 2)] != by_key[("src_a", 1)]
 
         # High threshold yields zero positive edges -> all singletons
-        cluster_correlation_leiden(con, "ms_nodes", "ms_edges", output_table="ms_empty", threshold_match_weight=50.0, seed=42)
+        cluster_correlation_leiden(
+            con, "ms_nodes", "ms_edges", output_table="ms_empty", threshold_match_weight=50.0, seed=42
+        )
         assert len({str(r[0]) for r in con.execute("SELECT cluster_id FROM ms_empty").fetchall()}) == 4
 
         with pytest.raises(ValueError, match="threshold_match_weight"):
-            cluster_correlation_leiden(con, "ms_nodes", "ms_edges", output_table="ms_bad", threshold_match_weight=float("nan"))
+            cluster_correlation_leiden(
+                con, "ms_nodes", "ms_edges", output_table="ms_bad", threshold_match_weight=float("nan")
+            )
         with pytest.raises(ValueError, match="resolution"):
             cluster_correlation_leiden(con, "ms_nodes", "ms_edges", output_table="ms_bad", resolution=-0.1)
         with pytest.raises(ValueError, match="n_iterations"):
@@ -444,7 +780,11 @@ def test_default_threshold_partial_multisource_dangling_edges_and_2node_cid() ->
     con = duckdb.connect(":memory:")
     try:
         # 1) Default threshold_match_weight=0.0, 2-node fast-path cid == members[0], and dangling ghost node excluded
-        _register_graph(con, ["u1", "u2", "u3", "u4"], [("u1", "u2", 0.5), ("u3", "u4", -0.5), ("u1", "ghost", 9.0), ("ghost", "u3", 9.0)])
+        _register_graph(
+            con,
+            ["u1", "u2", "u3", "u4"],
+            [("u1", "u2", 0.5), ("u3", "u4", -0.5), ("u1", "ghost", 9.0), ("ghost", "u3", 9.0)],
+        )
         cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_def_thr", seed=42)
         cdef = _cluster_map(con, "t_def_thr")
         assert cdef["u1"] == cdef["u2"] == "u1"
@@ -452,31 +792,70 @@ def test_default_threshold_partial_multisource_dangling_edges_and_2node_cid() ->
         assert cdef["u1"] != cdef["u3"]
 
         # 2) Partial multisource schema (source_dataset + source_dataset_l without source_dataset_r) falls back to single-source
-        con.register("pm_nodes", pa.table({"unique_id": pa.array(["x1", "x2"], type=pa.string()), "source_dataset": pa.array(["s1", "s2"], type=pa.string())}))
+        con.register(
+            "pm_nodes",
+            pa.table(
+                {
+                    "unique_id": pa.array(["x1", "x2"], type=pa.string()),
+                    "source_dataset": pa.array(["s1", "s2"], type=pa.string()),
+                }
+            ),
+        )
         con.register(
             "pm_edges",
-            pa.table({"unique_id_l": pa.array(["x1"], type=pa.string()), "source_dataset_l": pa.array(["s1"], type=pa.string()), "unique_id_r": pa.array(["x2"], type=pa.string()), "match_weight": pa.array([5.0], type=pa.float64())}),
+            pa.table(
+                {
+                    "unique_id_l": pa.array(["x1"], type=pa.string()),
+                    "source_dataset_l": pa.array(["s1"], type=pa.string()),
+                    "unique_id_r": pa.array(["x2"], type=pa.string()),
+                    "match_weight": pa.array([5.0], type=pa.float64()),
+                }
+            ),
         )
-        cluster_correlation_leiden(con, "pm_nodes", "pm_edges", output_table="pm_out", threshold_match_weight=0.0, seed=42)
+        cluster_correlation_leiden(
+            con, "pm_nodes", "pm_edges", output_table="pm_out", threshold_match_weight=0.0, seed=42
+        )
         assert _cluster_map(con, "pm_out") == {"x1": "x1", "x2": "x1"}
 
         # 3) Default threshold_match_weight=0.0 excludes -0.5 bridge (vs -1.0 mutant merging > max_component_nodes=4)
         l3, r3 = ["a0", "a1", "a2"], ["b0", "b1", "b2"]
-        e3 = [(l3[i], l3[j], 8.0) for i in range(3) for j in range(i + 1, 3)] + [(r3[i], r3[j], 8.0) for i in range(3) for j in range(i + 1, 3)] + [("a2", "b0", -0.5)]
+        e3 = (
+            [(l3[i], l3[j], 8.0) for i in range(3) for j in range(i + 1, 3)]
+            + [(r3[i], r3[j], 8.0) for i in range(3) for j in range(i + 1, 3)]
+            + [("a2", "b0", -0.5)]
+        )
         _register_graph(con, l3 + r3, e3)
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_def_neg_bridge", max_component_nodes=4, seed=42)
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="t_def_neg_bridge", max_component_nodes=4, seed=42
+        )
         cnb = _cluster_map(con, "t_def_neg_bridge")
         assert cnb["a0"] != cnb["b0"]
 
         # 4) 2-node fast-path at exact threshold=0.0 and w=0.0 stays merged even when resolution=1.0 (Leiden alone would split)
         _register_graph(con, ["z0", "z1"], [("z0", "z1", 0.0)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_2fp", threshold_match_weight=0.0, resolution=1.0, seed=42)
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="t_2fp", threshold_match_weight=0.0, resolution=1.0, seed=42
+        )
         c2fp = _cluster_map(con, "t_2fp")
         assert c2fp["z0"] == c2fp["z1"]
 
         # 5) _prefer_side_u cn is None with cu != cv (cv is None) falls through to w_adj rather than returning False
-        _register_graph(con, ["a", "b", "c", "x"], [("a", "b", 9.0), ("a", "c", 1.0), ("b", "c", 1.0), ("x", "a", 8.0), ("x", "b", 1.0)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_cn_none", threshold_match_weight=0.0, cannot_link_pairs=[("a", "b")], must_link_pairs=[("a", "c")], max_component_edges=2, seed=42)
+        _register_graph(
+            con,
+            ["a", "b", "c", "x"],
+            [("a", "b", 9.0), ("a", "c", 1.0), ("b", "c", 1.0), ("x", "a", 8.0), ("x", "b", 1.0)],
+        )
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_cn_none",
+            threshold_match_weight=0.0,
+            cannot_link_pairs=[("a", "b")],
+            must_link_pairs=[("a", "c")],
+            max_component_edges=2,
+            seed=42,
+        )
         ccn = _cluster_map(con, "t_cn_none")
         assert ccn["x"] == ccn["a"] == ccn["c"]
         assert ccn["b"] != ccn["a"]
@@ -490,13 +869,18 @@ def _random_graph(draw: st.DrawFn) -> tuple[list[str], list[tuple[str, str, floa
     nodes = [f"n{i:02d}" for i in range(n)]
     all_pairs = [(nodes[i], nodes[j]) for i in range(n) for j in range(i + 1, n)]
     chosen = draw(st.lists(st.sampled_from(all_pairs), max_size=min(24, len(all_pairs)), unique=True))
-    edges = [(u, v, draw(st.floats(min_value=-6.0, max_value=10.0, allow_nan=False, allow_infinity=False))) for u, v in chosen]
+    edges = [
+        (u, v, draw(st.floats(min_value=-6.0, max_value=10.0, allow_nan=False, allow_infinity=False)))
+        for u, v in chosen
+    ]
     return nodes, edges
 
 
 @given(graph=_random_graph(), tau=st.floats(min_value=-3.0, max_value=3.0, allow_nan=False, allow_infinity=False))
 @settings(max_examples=25, deadline=None)
-def test_exact_node_partition_and_determinism(graph: tuple[list[str], list[tuple[str, str, float]]], tau: float) -> None:
+def test_exact_node_partition_and_determinism(
+    graph: tuple[list[str], list[tuple[str, str, float]]], tau: float
+) -> None:
     nodes, edges = graph
     con = duckdb.connect(":memory:")
     try:
@@ -513,7 +897,10 @@ def test_exact_node_partition_and_determinism(graph: tuple[list[str], list[tuple
         con.close()
 
 
-@given(clique_size=st.integers(min_value=3, max_value=7), weight=st.floats(min_value=4.0, max_value=12.0, allow_nan=False, allow_infinity=False))
+@given(
+    clique_size=st.integers(min_value=3, max_value=7),
+    weight=st.floats(min_value=4.0, max_value=12.0, allow_nan=False, allow_infinity=False),
+)
 @settings(max_examples=20, deadline=None)
 def test_positive_clique_stays_intact(clique_size: int, weight: float) -> None:
     nodes = [f"c{i}" for i in range(clique_size)] + ["singleton_x"]
@@ -530,7 +917,11 @@ def test_positive_clique_stays_intact(clique_size: int, weight: float) -> None:
         con.close()
 
 
-@given(k1=st.integers(min_value=3, max_value=6), k2=st.integers(min_value=3, max_value=6), bridge_w=st.floats(min_value=-2.0, max_value=0.4, allow_nan=False, allow_infinity=False))
+@given(
+    k1=st.integers(min_value=3, max_value=6),
+    k2=st.integers(min_value=3, max_value=6),
+    bridge_w=st.floats(min_value=-2.0, max_value=0.4, allow_nan=False, allow_infinity=False),
+)
 @settings(max_examples=20, deadline=None)
 def test_bridge_cut_splits_two_cliques_joined_by_weak_bridge(k1: int, k2: int, bridge_w: float) -> None:
     left = [f"a{i}" for i in range(k1)]
@@ -545,7 +936,9 @@ def test_bridge_cut_splits_two_cliques_joined_by_weak_bridge(k1: int, k2: int, b
     con = duckdb.connect(":memory:")
     try:
         _register_graph(con, nodes, edges)
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_out", threshold_match_weight=-2.0, seed=42)
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="t_out", threshold_match_weight=-2.0, seed=42
+        )
         cmap = _cluster_map(con)
         left_cids = {cmap[u] for u in left}
         right_cids = {cmap[u] for u in right}
@@ -558,14 +951,24 @@ def test_bridge_cut_splits_two_cliques_joined_by_weak_bridge(k1: int, k2: int, b
 
 @given(graph=_random_graph(), data=st.data())
 @settings(max_examples=25, deadline=None)
-def test_cannot_link_pairs_always_separated(graph: tuple[list[str], list[tuple[str, str, float]]], data: st.DataObject) -> None:
+def test_cannot_link_pairs_always_separated(
+    graph: tuple[list[str], list[tuple[str, str, float]]], data: st.DataObject
+) -> None:
     nodes, edges = graph
     all_pairs = [(nodes[i], nodes[j]) for i in range(len(nodes)) for j in range(i + 1, len(nodes))]
     cl_pairs = data.draw(st.lists(st.sampled_from(all_pairs), min_size=1, max_size=min(5, len(all_pairs)), unique=True))
     con = duckdb.connect(":memory:")
     try:
         _register_graph(con, nodes, edges)
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_out", threshold_match_weight=-2.0, cannot_link_pairs=cl_pairs, seed=42)
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_out",
+            threshold_match_weight=-2.0,
+            cannot_link_pairs=cl_pairs,
+            seed=42,
+        )
         cmap = _cluster_map(con)
         for u, v in cl_pairs:
             assert cmap[u] != cmap[v]
@@ -575,14 +978,24 @@ def test_cannot_link_pairs_always_separated(graph: tuple[list[str], list[tuple[s
 
 @given(graph=_random_graph(), data=st.data())
 @settings(max_examples=25, deadline=None)
-def test_must_link_cohesion_without_cl_conflict(graph: tuple[list[str], list[tuple[str, str, float]]], data: st.DataObject) -> None:
+def test_must_link_cohesion_without_cl_conflict(
+    graph: tuple[list[str], list[tuple[str, str, float]]], data: st.DataObject
+) -> None:
     nodes, edges = graph
     all_pairs = [(nodes[i], nodes[j]) for i in range(len(nodes)) for j in range(i + 1, len(nodes))]
     ml_pairs = data.draw(st.lists(st.sampled_from(all_pairs), min_size=1, max_size=min(3, len(all_pairs)), unique=True))
     con = duckdb.connect(":memory:")
     try:
         _register_graph(con, nodes, edges)
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_out", threshold_match_weight=2.0, must_link_pairs=ml_pairs, seed=42)
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_out",
+            threshold_match_weight=2.0,
+            must_link_pairs=ml_pairs,
+            seed=42,
+        )
         cmap = _cluster_map(con)
         for u, v in ml_pairs:
             assert cmap[u] == cmap[v]
@@ -614,15 +1027,31 @@ def test_fake_1000_low_threshold_improves_bcubed_f1_over_cc(tmp_path: Path) -> N
         con.execute(f"CREATE OR REPLACE VIEW scored_f1k AS SELECT * FROM read_parquet([{pq_sql}])")
         con.execute(f"CREATE OR REPLACE TEMP TABLE nodes_f1k AS SELECT DISTINCT unique_id FROM {src_tbl}")
 
-        cluster_predictions(con, scored_table="scored_f1k", threshold_match_weight=-2.0, output_table="cl_cc", single_best_links=False, input_tables=list(input_tables.values()), cfg=cfg)
-        cluster_correlation_leiden(con, "nodes_f1k", "scored_f1k", output_table="cl_corr", threshold_match_weight=-2.0, seed=42)
+        cluster_predictions(
+            con,
+            scored_table="scored_f1k",
+            threshold_match_weight=-2.0,
+            output_table="cl_cc",
+            single_best_links=False,
+            input_tables=list(input_tables.values()),
+            cfg=cfg,
+        )
+        cluster_correlation_leiden(
+            con, "nodes_f1k", "scored_f1k", output_table="cl_corr", threshold_match_weight=-2.0, seed=42
+        )
 
-        b3_cc = compute_bcubed_metrics(con, clustered_table="cl_cc", truth_table=f"src_{src_name}", truth_col="cluster", cfg=cfg)
-        b3_corr = compute_bcubed_metrics(con, clustered_table="cl_corr", truth_table=f"src_{src_name}", truth_col="cluster", cfg=cfg)
+        b3_cc = compute_bcubed_metrics(
+            con, clustered_table="cl_cc", truth_table=f"src_{src_name}", truth_col="cluster", cfg=cfg
+        )
+        b3_corr = compute_bcubed_metrics(
+            con, clustered_table="cl_corr", truth_table=f"src_{src_name}", truth_col="cluster", cfg=cfg
+        )
         assert b3_corr["b3_f1"] > b3_cc["b3_f1"] + 0.01
 
 
-def test_correlation_duckdb_node_filtering_constraint_bucketing_and_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_correlation_duckdb_node_filtering_constraint_bucketing_and_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify PA1-A6-04, PA1-A6-05, PA2-A6-05, and PA4-A6-03 in cluster/correlation.py."""
     import fused_engine.cluster.correlation as corr_mod
 
@@ -630,10 +1059,25 @@ def test_correlation_duckdb_node_filtering_constraint_bucketing_and_cancellation
     try:
         # 500 singletons + 2 multi-node components + dangling ML/CL endpoints + chained CL splits
         nodes = [*(f"s{i}" for i in range(500)), "c1", "c2", "c3", "c4", "d1", "d2", "d3"]
-        edges = [("c1", "c2", 8.0), ("c2", "c3", 8.0), ("c3", "c4", 8.0), ("c1", "c4", 8.0), ("d1", "d2", 7.0), ("d2", "d3", 7.0), ("c1", "missing_node", 9.0)]
+        edges = [
+            ("c1", "c2", 8.0),
+            ("c2", "c3", 8.0),
+            ("c3", "c4", 8.0),
+            ("c1", "c4", 8.0),
+            ("d1", "d2", 7.0),
+            ("d2", "d3", 7.0),
+            ("c1", "missing_node", 9.0),
+        ]
         _register_graph(con, nodes, edges)
         cluster_correlation_leiden(
-            con, "t_nodes", "t_edges", output_table="t_scale_corr", threshold_match_weight=0.0, must_link_pairs=[("d1", "d3"), ("c1", "ghost_ml")], cannot_link_pairs=[("c1", "c2"), ("c2", "c3"), ("c3", "c4"), ("d1", "ghost_cl")], seed=42
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_scale_corr",
+            threshold_match_weight=0.0,
+            must_link_pairs=[("d1", "d3"), ("c1", "ghost_ml")],
+            cannot_link_pairs=[("c1", "c2"), ("c2", "c3"), ("c3", "c4"), ("d1", "ghost_cl")],
+            seed=42,
         )
         cmap = _cluster_map(con, "t_scale_corr")
         assert len(cmap) == len(nodes)
@@ -653,12 +1097,16 @@ def test_correlation_duckdb_node_filtering_constraint_bucketing_and_cancellation
 
         monkeypatch.setattr(corr_mod, "_check_con_cancelled", _abort_on_second_component)
         with pytest.raises(duckdb.InterruptException, match="cancelled"):
-            cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_cancel_corr", threshold_match_weight=0.0, seed=42)
+            cluster_correlation_leiden(
+                con, "t_nodes", "t_edges", output_table="t_cancel_corr", threshold_match_weight=0.0, seed=42
+            )
     finally:
         con.close()
 
 
-def test_m02_streaming_window_batching_fallback_counts_and_bool_guards(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+def test_m02_streaming_window_batching_fallback_counts_and_bool_guards(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """Verify M-02 bounded batch windows, chunked flushing, returned fallback counts, warning summary, and bool guards."""
     import logging
 
@@ -680,10 +1128,20 @@ def test_m02_streaming_window_batching_fallback_counts_and_bool_guards(monkeypat
         monkeypatch.setattr(corr_mod, "_CORR_BATCH_BUDGET", 4)
         monkeypatch.setattr(corr_mod, "_CORR_FLUSH_SIZE", 3)
         nodes = ["a0", "a1", "a2", "b0", "b1", "b2", "c0", "c1", "c2", "s0"]
-        edges = [("a0", "a1", 8.0), ("a1", "a2", 8.0), ("a0", "a2", 8.0), ("b0", "b1", 8.0), ("b1", "b2", 8.0), ("c0", "c1", 8.0), ("c1", "c2", 8.0)]
+        edges = [
+            ("a0", "a1", 8.0),
+            ("a1", "a2", 8.0),
+            ("a0", "a2", 8.0),
+            ("b0", "b1", 8.0),
+            ("b1", "b2", 8.0),
+            ("c0", "c1", 8.0),
+            ("c1", "c2", 8.0),
+        ]
         _register_graph(con, nodes, edges)
 
-        fb0 = cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_win", threshold_match_weight=0.0, seed=42)
+        fb0 = cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="t_win", threshold_match_weight=0.0, seed=42
+        )
         assert fb0 == 0
         cmap = _cluster_map(con, "t_win")
         assert cmap["a0"] == cmap["a1"] == cmap["a2"]
@@ -692,7 +1150,17 @@ def test_m02_streaming_window_batching_fallback_counts_and_bool_guards(monkeypat
 
         # Trigger both SQL-only unconstrained node-cap fallback and constrained edge-cap fallback
         with caplog.at_level(logging.WARNING, logger="fused_engine.cluster.correlation"):
-            fb_cnt = cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_fb", threshold_match_weight=0.0, cannot_link_pairs=[("a0", "a2")], max_component_nodes=2, max_component_edges=1, seed=42)
+            fb_cnt = cluster_correlation_leiden(
+                con,
+                "t_nodes",
+                "t_edges",
+                output_table="t_fb",
+                threshold_match_weight=0.0,
+                cannot_link_pairs=[("a0", "a2")],
+                max_component_nodes=2,
+                max_component_edges=1,
+                seed=42,
+            )
         assert fb_cnt == 3
         assert "completed with 3 oversized CC fallback" in caplog.text
     finally:
@@ -701,13 +1169,17 @@ def test_m02_streaming_window_batching_fallback_counts_and_bool_guards(monkeypat
 
 @given(graph=_random_graph())
 @settings(max_examples=40, deadline=None)
-def test_property_correlation_fallback_count_and_singleton_completeness(graph: tuple[list[str], list[tuple[str, str, float]]]) -> None:
+def test_property_correlation_fallback_count_and_singleton_completeness(
+    graph: tuple[list[str], list[tuple[str, str, float]]],
+) -> None:
     """Property (W3-S3-06): cluster_correlation_leiden returns 0 fallbacks under default caps and covers all nodes bijectively."""
     nodes, edges = graph
     con = duckdb.connect(":memory:")
     try:
         _register_graph(con, nodes, edges)
-        fb = cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="p_out", threshold_match_weight=0.0, seed=42)
+        fb = cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="p_out", threshold_match_weight=0.0, seed=42
+        )
         assert fb == 0
         cmap = _cluster_map(con, "p_out")
         assert set(cmap) == set(nodes)

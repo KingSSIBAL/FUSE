@@ -21,14 +21,21 @@ type LineRange = tuple[int, int]
 type ShardSpec = tuple[int, int]
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$")
+_SAFE_GIT_REF_RE = re.compile(
+    r"^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$"
+)
 _SHARD_RE = re.compile(r"^([0-9]+)/([0-9]+)$")
 _RUNTIME_BASES = frozenset({"BaseModel", "FuseBaseModel", "DeclarativeBase", "Base"})
 _FASTAPI_DI_NAMES = frozenset({"Depends", "Header", "Query", "Body", "Security", "Cookie", "Form", "File"})
 
 
 def _is_type_checking(test: ast.expr) -> bool:
-    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING" and isinstance(test.value, ast.Name) and test.value.id == "typing")
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute)
+        and test.attr == "TYPE_CHECKING"
+        and isinstance(test.value, ast.Name)
+        and test.value.id == "typing"
+    )
 
 
 def _node_span(lines: list[bytes], node: ast.AST) -> Span | None:
@@ -53,7 +60,11 @@ def _expr_tail_name(node: ast.expr) -> str | None:
 
 def _is_route_decorator(dec: ast.expr) -> bool:
     target = dec.func if isinstance(dec, ast.Call) else dec
-    return isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id in {"router", "api_router", "app"}
+    return (
+        isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Name)
+        and target.value.id in {"router", "api_router", "app"}
+    )
 
 
 def _is_runtime_model_class(cls: ast.ClassDef, runtime_bases: set[str]) -> bool:
@@ -84,7 +95,11 @@ def _collect_runtime_bases(tree: ast.Module) -> set[str]:
 
 
 def _has_fastapi_marker(node: ast.AST) -> bool:
-    return any(_expr_tail_name(sub) in _FASTAPI_DI_NAMES for sub in ast.walk(node) if isinstance(sub, (ast.Name, ast.Attribute)))
+    return any(
+        _expr_tail_name(sub) in _FASTAPI_DI_NAMES
+        for sub in ast.walk(node)
+        if isinstance(sub, (ast.Name, ast.Attribute))
+    )
 
 
 def _record_func_unevaluated(fn: ast.FunctionDef | ast.AsyncFunctionDef, out: list[ast.AST]) -> None:
@@ -100,18 +115,32 @@ def _record_func_unevaluated(fn: ast.FunctionDef | ast.AsyncFunctionDef, out: li
             out.append(arg.annotation)
 
 
-def _walk_nodes(nodes: Iterable[ast.AST], *, has_pep563: bool, in_runtime_class: bool, runtime_bases: set[str], out: list[ast.AST]) -> None:
+def _walk_nodes(
+    nodes: Iterable[ast.AST], *, has_pep563: bool, in_runtime_class: bool, runtime_bases: set[str], out: list[ast.AST]
+) -> None:
     for child in nodes:
-        _walk_unevaluated(child, has_pep563=has_pep563, in_runtime_class=in_runtime_class, runtime_bases=runtime_bases, out=out)
+        _walk_unevaluated(
+            child, has_pep563=has_pep563, in_runtime_class=in_runtime_class, runtime_bases=runtime_bases, out=out
+        )
 
 
-def _walk_unevaluated(node: ast.AST, *, has_pep563: bool, in_runtime_class: bool, runtime_bases: set[str], out: list[ast.AST]) -> None:
+def _walk_unevaluated(
+    node: ast.AST, *, has_pep563: bool, in_runtime_class: bool, runtime_bases: set[str], out: list[ast.AST]
+) -> None:
     if isinstance(node, ast.If) and _is_type_checking(node.test):
         out.extend(node.body)
-        _walk_nodes(node.orelse, has_pep563=has_pep563, in_runtime_class=in_runtime_class, runtime_bases=runtime_bases, out=out)
+        _walk_nodes(
+            node.orelse, has_pep563=has_pep563, in_runtime_class=in_runtime_class, runtime_bases=runtime_bases, out=out
+        )
         return
     if isinstance(node, ast.ClassDef):
-        _walk_nodes(node.body, has_pep563=has_pep563, in_runtime_class=_is_runtime_model_class(node, runtime_bases), runtime_bases=runtime_bases, out=out)
+        _walk_nodes(
+            node.body,
+            has_pep563=has_pep563,
+            in_runtime_class=_is_runtime_model_class(node, runtime_bases),
+            runtime_bases=runtime_bases,
+            out=out,
+        )
         return
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         if has_pep563:
@@ -120,7 +149,13 @@ def _walk_unevaluated(node: ast.AST, *, has_pep563: bool, in_runtime_class: bool
         return
     if isinstance(node, ast.AnnAssign) and has_pep563 and not in_runtime_class:
         out.append(node.annotation)
-    _walk_nodes(ast.iter_child_nodes(node), has_pep563=has_pep563, in_runtime_class=in_runtime_class, runtime_bases=runtime_bases, out=out)
+    _walk_nodes(
+        ast.iter_child_nodes(node),
+        has_pep563=has_pep563,
+        in_runtime_class=in_runtime_class,
+        runtime_bases=runtime_bases,
+        out=out,
+    )
 
 
 def _unevaluated_nodes(tree: ast.Module, *, has_pep563: bool) -> list[ast.AST]:
@@ -136,8 +171,13 @@ def collect_unevaluated_spans(source_path: Path) -> list[Span]:
     raw = source_path.read_bytes().removeprefix(b"\xef\xbb\xbf")
     tree = ast.parse(raw, filename=str(source_path))
     lines = raw.splitlines(keepends=True)
-    has_pep563 = any(isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names) for n in tree.body)
-    return [sp for node in _unevaluated_nodes(tree, has_pep563=has_pep563) if (sp := _node_span(lines, node)) is not None]
+    has_pep563 = any(
+        isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names)
+        for n in tree.body
+    )
+    return [
+        sp for node in _unevaluated_nodes(tree, has_pep563=has_pep563) if (sp := _node_span(lines, node)) is not None
+    ]
 
 
 def _parse_diff_target(line: str) -> str | None:
@@ -206,7 +246,9 @@ def _repo_relative_posix(module_path: str, repo_root: Path) -> str | None:
         return None
 
 
-def _resolve_diff_ranges(module_path: str, diff_ranges: Mapping[str, Sequence[LineRange]], repo_root: Path | None) -> Sequence[LineRange]:
+def _resolve_diff_ranges(
+    module_path: str, diff_ranges: Mapping[str, Sequence[LineRange]], repo_root: Path | None
+) -> Sequence[LineRange]:
     if repo_root is not None and (rel := _repo_relative_posix(module_path, repo_root)) is not None:
         return diff_ranges.get(rel, ())
     norm = PurePosixPath(module_path.replace("\\", "/")).as_posix().lstrip("./")
@@ -229,7 +271,15 @@ def _resolve_source_path(module_path: str, repo_root: Path | None) -> Path:
     return candidate if candidate.is_file() else path
 
 
-def _should_keep_spec(module_path: str, span: Span, *, spans_cache: dict[str, list[Span]], diff_ranges: Mapping[str, Sequence[LineRange]] | None, ranges_cache: dict[str, Sequence[LineRange]], repo_root: Path | None) -> bool:
+def _should_keep_spec(
+    module_path: str,
+    span: Span,
+    *,
+    spans_cache: dict[str, list[Span]],
+    diff_ranges: Mapping[str, Sequence[LineRange]] | None,
+    ranges_cache: dict[str, Sequence[LineRange]],
+    repo_root: Path | None,
+) -> bool:
     start, end = span
     if module_path not in spans_cache:
         spans_cache[module_path] = collect_unevaluated_spans(_resolve_source_path(module_path, repo_root))
@@ -264,13 +314,27 @@ def _delete_job_ids(con: sqlite3.Connection, job_ids: Sequence[str]) -> None:
     con.executemany("DELETE FROM work_items WHERE job_id = ?", params)
 
 
-def _collect_filter_drops(con: sqlite3.Connection, *, diff_ranges: Mapping[str, Sequence[LineRange]] | None, repo_root: Path | None) -> list[str]:
+def _collect_filter_drops(
+    con: sqlite3.Connection, *, diff_ranges: Mapping[str, Sequence[LineRange]] | None, repo_root: Path | None
+) -> list[str]:
     spans_cache: dict[str, list[Span]] = {}
     ranges_cache: dict[str, Sequence[LineRange]] = {}
     by_job: dict[str, list[tuple[str, Span]]] = {}
-    for jid, mp, sr, sc, er, ec in con.execute("SELECT job_id, module_path, start_pos_row, start_pos_col, end_pos_row, end_pos_col FROM mutation_specs").fetchall():
+    for jid, mp, sr, sc, er, ec in con.execute(
+        "SELECT job_id, module_path, start_pos_row, start_pos_col, end_pos_row, end_pos_col FROM mutation_specs"
+    ).fetchall():
         by_job.setdefault(jid, []).append((mp, ((sr, sc), (er, ec))))
-    return [jid for jid, specs in by_job.items() if specs and not any(_should_keep_spec(mp, sp, spans_cache=spans_cache, diff_ranges=diff_ranges, ranges_cache=ranges_cache, repo_root=repo_root) for mp, sp in specs)]
+    return [
+        jid
+        for jid, specs in by_job.items()
+        if specs
+        and not any(
+            _should_keep_spec(
+                mp, sp, spans_cache=spans_cache, diff_ranges=diff_ranges, ranges_cache=ranges_cache, repo_root=repo_root
+            )
+            for mp, sp in specs
+        )
+    ]
 
 
 def _shard_drop_ids(con: sqlite3.Connection, shard: ShardSpec) -> list[str]:
@@ -292,7 +356,13 @@ def _shard_drop_ids(con: sqlite3.Connection, shard: ShardSpec) -> list[str]:
     return [str(r[0]) for pos, r in enumerate(rows) if pos % total != idx]
 
 
-def filter_session_stats(db_path: Path, *, diff_ranges: Mapping[str, Sequence[LineRange]] | None = None, repo_root: Path | None = None, shard: ShardSpec | None = None) -> tuple[int, int]:
+def filter_session_stats(
+    db_path: Path,
+    *,
+    diff_ranges: Mapping[str, Sequence[LineRange]] | None = None,
+    repo_root: Path | None = None,
+    shard: ShardSpec | None = None,
+) -> tuple[int, int]:
     """Delete unevaluated annotation/TYPE_CHECKING, non-diff, and non-shard mutants; return (removed, remaining)."""
     if shard is not None and (shard[1] < 1 or not 0 <= shard[0] < shard[1]):
         raise ValueError(f"Shard out of range (need 0 <= K < N, N >= 1): {shard[0]}/{shard[1]}")
@@ -309,7 +379,13 @@ def filter_session_stats(db_path: Path, *, diff_ranges: Mapping[str, Sequence[Li
     return removed, remaining
 
 
-def filter_session_db(db_path: Path, *, diff_ranges: Mapping[str, Sequence[LineRange]] | None = None, repo_root: Path | None = None, shard: ShardSpec | None = None) -> int:
+def filter_session_db(
+    db_path: Path,
+    *,
+    diff_ranges: Mapping[str, Sequence[LineRange]] | None = None,
+    repo_root: Path | None = None,
+    shard: ShardSpec | None = None,
+) -> int:
     """Filter unevaluated, optional non-diff, and optional non-shard mutants from a Cosmic Ray DB and return the removed count."""
     removed, _ = filter_session_stats(db_path, diff_ranges=diff_ranges, repo_root=repo_root, shard=shard)
     return removed
@@ -318,7 +394,14 @@ def filter_session_db(db_path: Path, *, diff_ranges: Mapping[str, Sequence[LineR
 def _detect_git_root(start: Path) -> Path | None:
     if (git_exe := shutil.which("git")) is None:
         return None
-    proc = subprocess.run([git_exe, "-C", str(start), "rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)  # noqa: S603
+    proc = subprocess.run(  # noqa: S603
+        [git_exe, "-C", str(start), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     if proc.returncode != 0 or not proc.stdout.strip():
         return None
     return Path(proc.stdout.strip()).resolve()
@@ -330,7 +413,14 @@ def _load_diff_from_git(diff_arg: str, repo_root: Path | None) -> str:
     if (git_exe := shutil.which("git")) is None:
         raise RuntimeError("git executable not found on PATH")
     git_root = repo_root if repo_root is not None else Path.cwd()
-    proc = subprocess.run([git_exe, "-C", str(git_root), "diff", "-U0", diff_arg], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)  # noqa: S603
+    proc = subprocess.run(  # noqa: S603
+        [git_exe, "-C", str(git_root), "diff", "-U0", diff_arg],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"git diff failed for ref: {diff_arg}")
     return proc.stdout
@@ -351,12 +441,16 @@ def _load_diff_text(diff_arg: str | None, diff_file: Path | None, repo_root: Pat
 
 
 def _parse_cli_args(argv: list[str] | None) -> argparse.Namespace | int:
-    parser = argparse.ArgumentParser(description="Filter unevaluated annotation/TYPE_CHECKING, non-diff, and non-shard mutants from a Cosmic Ray DB.")
+    parser = argparse.ArgumentParser(
+        description="Filter unevaluated annotation/TYPE_CHECKING, non-diff, and non-shard mutants from a Cosmic Ray DB."
+    )
     parser.add_argument("session", type=Path, help="Path to Cosmic Ray session SQLite database")
     diff_group = parser.add_mutually_exclusive_group()
     diff_group.add_argument("--diff", help="Path to unified diff file or git diff ref/range")
     diff_group.add_argument("--diff-file", type=Path, help="Path to unified diff file")
-    parser.add_argument("--repo-root", type=Path, default=None, help="Repository root for resolving relative module paths")
+    parser.add_argument(
+        "--repo-root", type=Path, default=None, help="Repository root for resolving relative module paths"
+    )
     parser.add_argument("--shard", default=None, help="0-based deterministic shard K/N (0 <= K < N, N >= 1)")
     try:
         return parser.parse_args(sys.argv[1:] if argv is None else argv)

@@ -106,7 +106,9 @@ def _assert_closed_cleanly(store: ProjectStore) -> None:
     assert store._sqlite_engine is None
     assert store.lock_path.resolve() not in store_mod._PROCESS_LOCKS
     if store.lock_path.exists():
-        probe_lock = portalocker.Lock(str(store.lock_path.resolve()), mode="a+", flags=portalocker.LOCK_EX | portalocker.LOCK_NB)
+        probe_lock = portalocker.Lock(
+            str(store.lock_path.resolve()), mode="a+", flags=portalocker.LOCK_EX | portalocker.LOCK_NB
+        )
         probe_lock.acquire(timeout=0, fail_when_locked=True)
         probe_lock.release()
 
@@ -117,17 +119,28 @@ def _assert_no_temp_parquet_or_duckdb_leaks(proj_dir: Path) -> None:
     for sub in ("sources", "cache", "pairs", "models"):
         folder = proj_dir / sub
         if folder.is_dir():
-            leaked = [p for p in folder.rglob("*") if ".tmp_" in p.name or p.name.endswith((".tmp.parquet", ".part.parquet"))]
+            leaked = [
+                p for p in folder.rglob("*") if ".tmp_" in p.name or p.name.endswith((".tmp.parquet", ".part.parquet"))
+            ]
             assert leaked == []
 
 
 def _extract_linker_m_vector(linker: Any) -> list[float]:
     settings_dict = cast("dict[str, Any]", cast("Any", linker._settings_obj).as_dict())
-    return [float(lvl["m_probability"]) for comp in settings_dict["comparisons"] for lvl in comp["comparison_levels"] if not lvl.get("is_null_level")]
+    return [
+        float(lvl["m_probability"])
+        for comp in settings_dict["comparisons"]
+        for lvl in comp["comparison_levels"]
+        if not lvl.get("is_null_level")
+    ]
 
 
-def _verify_positive_only_m_filter(store: ProjectStore, model_ver: str, labels: dict[tuple[str, str, str, str, str], float | None]) -> None:
-    pos_rows = [(ul, ur) for (_ls, _sl, ul, _sr, ur), sc in labels.items() if sc == 1.0 and ul.isdigit() and ur.isdigit()]
+def _verify_positive_only_m_filter(
+    store: ProjectStore, model_ver: str, labels: dict[tuple[str, str, str, str, str], float | None]
+) -> None:
+    pos_rows = [
+        (ul, ur) for (_ls, _sl, ul, _sr, ur), sc in labels.items() if sc == 1.0 and ul.isdigit() and ur.isdigit()
+    ]
     if not pos_rows:
         return
     with store.get_sqlite_session() as sess:
@@ -213,12 +226,21 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
         return f"{prefix}_{self.step_seq}"
 
     def _capture_backup_snapshot(self) -> _BackupSnapshot:
-        return _BackupSnapshot(expected_labels=copy.deepcopy(self.expected_labels), model_versions=list(self.model_versions), active_model_ver=self.active_model_ver, label_set_id=self.label_set_id, round_ids=list(self.round_ids))
+        return _BackupSnapshot(
+            expected_labels=copy.deepcopy(self.expected_labels),
+            model_versions=list(self.model_versions),
+            active_model_ver=self.active_model_ver,
+            label_set_id=self.label_set_id,
+            round_ids=list(self.round_ids),
+        )
 
     def _read_scored_edges(self, model_ver: str, threshold: float) -> set[tuple[str, str]]:
         con = self.store.get_duckdb_connection()
         scored_view = f"scored_{model_ver}"
-        rows = con.execute(f"SELECT CAST(unique_id_l AS VARCHAR), CAST(unique_id_r AS VARCHAR) FROM {sqlutil.escape_identifier(scored_view)} WHERE match_weight >= ?", [threshold]).fetchall()
+        rows = con.execute(
+            f"SELECT CAST(unique_id_l AS VARCHAR), CAST(unique_id_r AS VARCHAR) FROM {sqlutil.escape_identifier(scored_view)} WHERE match_weight >= ?",
+            [threshold],
+        ).fetchall()
         edges = {(min(str(u), str(v)), max(str(u), str(v))) for u, v in rows if str(u) != str(v)}
         for (_, _, ul, _, ur), sc in self.expected_labels.items():
             pair = (min(ul, ur), max(ul, ur))
@@ -236,7 +258,14 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
         cfg = {
             **self.store.read_config(),
             "link_mode": "dedupe_only",
-            "sources": [{"name": "people", "file_path": str(res.parquet_path), "unique_id_col": "unique_id", "truth_col": "cluster"}],
+            "sources": [
+                {
+                    "name": "people",
+                    "file_path": str(res.parquet_path),
+                    "unique_id_col": "unique_id",
+                    "truth_col": "cluster",
+                }
+            ],
             "blocking": ["l.surname = r.surname", "l.dob = r.dob"],
             "comparisons": default_people_comparisons(),
         }
@@ -250,7 +279,9 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
     @precondition(lambda self: self.ingested)
     @rule()
     def run_profile(self) -> None:
-        job = run_job_sync(self.store, "profile", {"source_name": "people"}, profile.run_profile_job, job_id=self._next_job_id("prof"))
+        job = run_job_sync(
+            self.store, "profile", {"source_name": "people"}, profile.run_profile_job, job_id=self._next_job_id("prof")
+        )
         assert job is not None
         assert (self.store.cache_dir / "profile_people.parquet").is_file()
         cached = profile.get_profile_cache(self.store.get_duckdb_connection(), "people")
@@ -262,11 +293,22 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
     @rule(use_collapse=st.booleans())
     def add_or_edit_normalization_macro(self, use_collapse: bool) -> None:
         prior_stages = self.store.get_stage_state()
-        done_downstream = [s for s in ("blocking", "comparisons", "training", "export") if prior_stages[s]["status"] == "done"]
+        done_downstream = [
+            s for s in ("blocking", "comparisons", "training", "export") if prior_stages[s]["status"] == "done"
+        ]
 
         self.macro_gen += 1
-        steps = [{"type": "trim", "params": {}}, {"type": "collapse_spaces" if use_collapse else "lowercase", "params": {}}]
-        macro = {"id": "m_fn_norm", "name": f"norm_fn_{self.macro_gen}", "input_column": "first_name", "output_column": "first_name_norm", "steps": steps}
+        steps = [
+            {"type": "trim", "params": {}},
+            {"type": "collapse_spaces" if use_collapse else "lowercase", "params": {}},
+        ]
+        macro = {
+            "id": "m_fn_norm",
+            "name": f"norm_fn_{self.macro_gen}",
+            "input_column": "first_name",
+            "output_column": "first_name_norm",
+            "steps": steps,
+        }
         cfg = {**self.store.read_config(), "macros": [macro]}
         self.store.write_config(cfg)
         updated_stages = self.store.invalidate_downstream_stages("normalize", reason="Macro chain edited")
@@ -275,7 +317,9 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
             assert updated_stages[st_name]["stale_reason"] == "Macro chain edited"
             assert str(updated_stages[st_name]["stale_since"]).endswith("Z")
 
-        run_job_sync(self.store, "normalize", {"source_name": "people"}, run_normalize_job, job_id=self._next_job_id("norm"))
+        run_job_sync(
+            self.store, "normalize", {"source_name": "people"}, run_normalize_job, job_id=self._next_job_id("norm")
+        )
         assert (self.store.cache_dir / "norm_people.parquet").is_file()
         ready_stages: tuple[StageName, ...] = ("normalize", "blocking", "comparisons")
         for st_name in ready_stages:
@@ -285,7 +329,13 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
     @precondition(lambda self: self.ingested)
     @rule(seed=st.sampled_from([42, 77]))
     def run_fast_em_training(self, seed: int) -> None:
-        run_job_sync(self.store, "train_em", {"kind": "em", "max_pairs": 500, "seed": seed, "training_rule": "l.surname = r.surname"}, run_training_job, job_id=self._next_job_id("em"))
+        run_job_sync(
+            self.store,
+            "train_em",
+            {"kind": "em", "max_pairs": 500, "seed": seed, "training_rule": "l.surname = r.surname"},
+            run_training_job,
+            job_id=self._next_job_id("em"),
+        )
         mv = self.store.get_active_or_latest_model()
         assert mv is not None
         if mv.version not in self.model_versions:
@@ -297,9 +347,27 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
     def run_skinny_predict_and_cluster(self, threshold: float) -> None:
         assert self.active_model_ver is not None
         ver = self.active_model_ver
-        run_job_sync(self.store, "score_full", {"mode": "full", "model_version": ver, "num_chunks": 2, "score_floor": -6.0}, run_predict_job, job_id=self._next_job_id("pred"))
-        run_job_sync(self.store, "score_pool", {"mode": "pool", "model_version": ver, "pool_size": 40}, run_predict_job, job_id=self._next_job_id("pool"))
-        run_job_sync(self.store, "cluster", {"model_version": ver, "threshold_match_weight": threshold}, run_cluster_job, job_id=self._next_job_id("clust"))
+        run_job_sync(
+            self.store,
+            "score_full",
+            {"mode": "full", "model_version": ver, "num_chunks": 2, "score_floor": -6.0},
+            run_predict_job,
+            job_id=self._next_job_id("pred"),
+        )
+        run_job_sync(
+            self.store,
+            "score_pool",
+            {"mode": "pool", "model_version": ver, "pool_size": 40},
+            run_predict_job,
+            job_id=self._next_job_id("pool"),
+        )
+        run_job_sync(
+            self.store,
+            "cluster",
+            {"model_version": ver, "threshold_match_weight": threshold},
+            run_cluster_job,
+            job_id=self._next_job_id("clust"),
+        )
 
         scored_pqs = sorted(self.store.pairs_dir.glob(f"*/scored/{ver}/*.parquet"))
         assert scored_pqs
@@ -318,7 +386,9 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
         con = self.store.get_duckdb_connection()
         pool_files = sorted(self.store.pairs_dir.glob("*/pool/*.parquet"))
         scored_src: Any = pool_files if pool_files else f"scored_{self.active_model_ver}"
-        batch = sample_review_batch_cte(con, scored_src, batch_size=4, threshold_weight=0.0, seed=42 + len(self.round_ids))
+        batch = sample_review_batch_cte(
+            con, scored_src, batch_size=4, threshold_weight=0.0, seed=42 + len(self.round_ids)
+        )
         pair_ids = [f"{r['unique_id']}:{r['best_candidate_id']}" for r in batch] or ["1:2", "4:5"]
         round_id = str(uuid.uuid4())
         with self.store.uow() as sess:
@@ -326,11 +396,22 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
                 self.label_set_id = str(uuid.uuid4())
                 sess.add(LabelSet(id=self.label_set_id, name="Human Active", kind="human"))
                 sess.flush()
-            sess.add(ReviewRound(id=round_id, label_set_id=self.label_set_id, model_in_version=self.active_model_ver, record_ids_json=pair_ids))
+            sess.add(
+                ReviewRound(
+                    id=round_id,
+                    label_set_id=self.label_set_id,
+                    model_in_version=self.active_model_ver,
+                    record_ids_json=pair_ids,
+                )
+            )
         self.round_ids.append(round_id)
 
     @precondition(lambda self: self.ingested and self.active_model_ver is not None)
-    @rule(pair=st.sampled_from([("1", "2"), ("4", "5"), ("7", "8"), ("9", "10"), ("1", "15"), ("4", "16")]), flip_order=st.booleans(), score=st.sampled_from([1.0, 0.0, None]))
+    @rule(
+        pair=st.sampled_from([("1", "2"), ("4", "5"), ("7", "8"), ("9", "10"), ("1", "15"), ("4", "16")]),
+        flip_order=st.booleans(),
+        score=st.sampled_from([1.0, 0.0, None]),
+    )
     def submit_human_label(self, pair: tuple[str, str], flip_order: bool, score: float | None) -> None:
         uid_l, uid_r = (pair[1], pair[0]) if flip_order else pair
         self.label_ts_offset += 1
@@ -369,7 +450,9 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
         params: dict[str, Any] = {"kind": "retrain_round", "label_set_id": self.label_set_id, "seed": 42}
         if round_id is not None:
             params["round_id"] = round_id
-        run_job_sync(self.store, "train_retrain_round", params, run_retrain_round_job, job_id=self._next_job_id("retrain"))
+        run_job_sync(
+            self.store, "train_retrain_round", params, run_retrain_round_job, job_id=self._next_job_id("retrain")
+        )
         assert self.store.sqlite_backup_path.is_file()
         if round_id is not None:
             with self.store.get_sqlite_session() as sess:
@@ -397,7 +480,13 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
     def cancel_mid_job_and_reopen_hydrate(self) -> None:
         cancel_ev = threading.Event()
         cancel_ev.set()
-        ctx = JobContext(job_id=self._next_job_id("cancel"), kind="train_em", params={"kind": "em", "training_rule": "l.surname = r.surname"}, store=self.store, cancel_flag=cancel_ev)
+        ctx = JobContext(
+            job_id=self._next_job_id("cancel"),
+            kind="train_em",
+            params={"kind": "em", "training_rule": "l.surname = r.surname"},
+            store=self.store,
+            cancel_flag=cancel_ev,
+        )
         with pytest.raises(JobCancelledException, match="cancelled"):
             run_training_job(ctx)
         _assert_no_temp_parquet_or_duckdb_leaks(self.proj_dir)
@@ -463,7 +552,9 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
         ver = self.active_model_ver
         con = self.store.get_duckdb_connection()
         threshold = self.clustered_thresholds[ver]
-        before_map = dict(con.execute("SELECT CAST(unique_id AS VARCHAR), CAST(cluster_id AS VARCHAR) FROM clusters").fetchall())
+        before_map = dict(
+            con.execute("SELECT CAST(unique_id AS VARCHAR), CAST(cluster_id AS VARCHAR) FROM clusters").fetchall()
+        )
         target_uid = "1"
         target_cluster = before_map[target_uid]
         untouched_uids = {u for u, cid in before_map.items() if cid != target_cluster}
@@ -472,15 +563,37 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
         uid_join = f"inc_j_{self.step_seq}"
         uid_solo = f"inc_s_{self.step_seq}"
         deltas = [
-            {"unique_id": uid_join, "first_name": "John", "surname": "Smith", "dob": "1980-01-01", "candidate_links": [{"target_uid": target_uid, "match_weight": threshold + 5.0}]},
-            {"unique_id": uid_solo, "first_name": "Zelda", "surname": "Unmatched", "dob": "2001-01-01", "candidate_links": [{"target_uid": target_uid, "match_weight": threshold - 5.0}]},
+            {
+                "unique_id": uid_join,
+                "first_name": "John",
+                "surname": "Smith",
+                "dob": "1980-01-01",
+                "candidate_links": [{"target_uid": target_uid, "match_weight": threshold + 5.0}],
+            },
+            {
+                "unique_id": uid_solo,
+                "first_name": "Zelda",
+                "surname": "Unmatched",
+                "dob": "2001-01-01",
+                "candidate_links": [{"target_uid": target_uid, "match_weight": threshold - 5.0}],
+            },
         ]
-        res = match_incremental_subgraph(con=con, store=self.store, new_records=deltas, clusters_table=f"clusters_{ver}", threshold_weight=threshold, model_version=ver, persist=True)
+        res = match_incremental_subgraph(
+            con=con,
+            store=self.store,
+            new_records=deltas,
+            clusters_table=f"clusters_{ver}",
+            threshold_weight=threshold,
+            model_version=ver,
+            persist=True,
+        )
         by_uid = {a["unique_id"]: a for a in res["assigned"]}
         assert by_uid[uid_join]["status"] == "joined"
         assert by_uid[uid_solo]["status"] == "singleton"
 
-        after_map = dict(con.execute("SELECT CAST(unique_id AS VARCHAR), CAST(cluster_id AS VARCHAR) FROM clusters").fetchall())
+        after_map = dict(
+            con.execute("SELECT CAST(unique_id AS VARCHAR), CAST(cluster_id AS VARCHAR) FROM clusters").fetchall()
+        )
         for u in untouched_uids:
             assert after_map[u] == before_map[u]
 
@@ -516,17 +629,32 @@ class ProjectStoreStateMachine(RuleBasedStateMachine):
     @invariant()
     def inv_c_labels_current_canonical_and_positive_filter(self) -> None:
         with self.store.get_sqlite_session() as sess:
-            rows = sess.execute(text("SELECT label_set_id, unique_id_l, source_dataset_l, unique_id_r, source_dataset_r, uid_l, src_l, uid_r, src_r, clerical_match_score FROM labels_current")).mappings().all()
+            rows = (
+                sess.execute(
+                    text(
+                        "SELECT label_set_id, unique_id_l, source_dataset_l, unique_id_r, source_dataset_r, uid_l, src_l, uid_r, src_r, clerical_match_score FROM labels_current"
+                    )
+                )
+                .mappings()
+                .all()
+            )
             actual: dict[tuple[str, str, str, str, str], float | None] = {}
             for r in rows:
-                ul, sl, ur, sr = str(r["unique_id_l"]), str(r["source_dataset_l"]), str(r["unique_id_r"]), str(r["source_dataset_r"])
+                ul, sl, ur, sr = (
+                    str(r["unique_id_l"]),
+                    str(r["source_dataset_l"]),
+                    str(r["unique_id_r"]),
+                    str(r["source_dataset_r"]),
+                )
                 assert (ul, sl, ur, sr) == (str(r["uid_l"]), str(r["src_l"]), str(r["uid_r"]), str(r["src_r"]))
                 assert sl < sr or (sl == sr and ul <= ur)
                 sc = None if r["clerical_match_score"] is None else float(r["clerical_match_score"])
                 actual[(str(r["label_set_id"]), sl, ul, sr, ur)] = sc
             assert actual == self.expected_labels
 
-            pos_sql_cnt = sess.execute(text("SELECT COUNT(*) FROM labels_current WHERE clerical_match_score = 1.0")).scalar()
+            pos_sql_cnt = sess.execute(
+                text("SELECT COUNT(*) FROM labels_current WHERE clerical_match_score = 1.0")
+            ).scalar()
             expected_pos_cnt = sum(1 for v in self.expected_labels.values() if v == 1.0)
             assert int(pos_sql_cnt or 0) == expected_pos_cnt
 
@@ -665,7 +793,9 @@ def test_fault_injection_sqlite_operational_error_retriable_uow(tmp_path: Path) 
             assert conn.exec_driver_sql("PRAGMA integrity_check;").scalar() == "ok"
 
 
-def test_fault_injection_winerror5_permission_retry_atomic_parquet_replace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fault_injection_winerror5_permission_retry_atomic_parquet_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Deterministic fault injection for PermissionError (WinError 5) retry and exhaustion on atomic Parquet replace."""
     monkeypatch.setattr(sqlutil.replace_atomic.retry, "wait", tenacity.wait_none())
 
@@ -684,7 +814,11 @@ def test_fault_injection_winerror5_permission_retry_atomic_parquet_replace(tmp_p
 
         with monkeypatch.context() as mp:
             mp.setattr(Path, "replace", _transient_winerror5)
-            rows = store.write_parquet_atomic("SELECT 1 AS unique_id, 'alice' AS first_name UNION ALL SELECT 2, 'bob'", target_pq, mount_view_as="norm_people")
+            rows = store.write_parquet_atomic(
+                "SELECT 1 AS unique_id, 'alice' AS first_name UNION ALL SELECT 2, 'bob'",
+                target_pq,
+                mount_view_as="norm_people",
+            )
 
         assert transient_calls == 3
         assert rows == 2
@@ -704,7 +838,9 @@ def test_fault_injection_winerror5_permission_retry_atomic_parquet_replace(tmp_p
         with monkeypatch.context() as mp:
             mp.setattr(Path, "replace", _persistent_winerror5)
             with pytest.raises(PermissionError, match="Access is denied") as exc_info:
-                store.write_parquet_atomic("SELECT 99 AS unique_id, 'corrupt' AS first_name", target_pq, mount_view_as="norm_people")
+                store.write_parquet_atomic(
+                    "SELECT 99 AS unique_id, 'corrupt' AS first_name", target_pq, mount_view_as="norm_people"
+                )
             assert getattr(exc_info.value, "winerror", None) == 5
 
         assert persistent_calls == 5

@@ -21,7 +21,27 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 EvalModeParam = Literal["auto", "holdout", "training"]
-_INT_TYPES = frozenset({"TINYINT", "SMALLINT", "INTEGER", "INT", "INT1", "INT2", "INT4", "INT8", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT", "INT128", "UINT128"})
+_INT_TYPES = frozenset(
+    {
+        "TINYINT",
+        "SMALLINT",
+        "INTEGER",
+        "INT",
+        "INT1",
+        "INT2",
+        "INT4",
+        "INT8",
+        "BIGINT",
+        "HUGEINT",
+        "UTINYINT",
+        "USMALLINT",
+        "UINTEGER",
+        "UBIGINT",
+        "UHUGEINT",
+        "INT128",
+        "UINT128",
+    }
+)
 _UNSURE_SCORE_SENTINEL = -1.0
 _HOLDOUT_CACHE_LOCK = threading.Lock()
 _HOLDOUT_SCORED_CACHE: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
@@ -72,11 +92,15 @@ def _infer_single_label_source(sess: Any, raw_rows: Sequence[Any]) -> str | None
     has_cfg, cfg_src = _cfg_single_dedupe_source(sess)
     if has_cfg:
         return cfg_src
-    named = {c for r in raw_rows for s in (r[3], r[4]) if (c := canonical_source_name(s, lower=True)) not in ("", "default")}
+    named = {
+        c for r in raw_rows for s in (r[3], r[4]) if (c := canonical_source_name(s, lower=True)) not in ("", "default")
+    }
     return next(iter(named)) if len(named) == 1 else None
 
 
-def _canon_label_pair(uid_l: Any, uid_r: Any, src_l: Any, src_r: Any, single_src: str | None) -> tuple[str, str, str, str]:
+def _canon_label_pair(
+    uid_l: Any, uid_r: Any, src_l: Any, src_r: Any, single_src: str | None
+) -> tuple[str, str, str, str]:
     fb = single_src if single_src else "default"
     sl_raw = canonical_source_name(src_l, lower=True)
     sr_raw = canonical_source_name(src_r, lower=True)
@@ -105,7 +129,12 @@ def _dedup_sqlite_label_rows(sess: Any, raw_rows: Sequence[Any]) -> list[tuple[s
 
 def _query_raw_sqlite_labels_view(sess: Any, active_lsid: str | None) -> list[Any]:
     if active_lsid:
-        if sess.execute(text("SELECT 1 FROM labels WHERE label_set_id = :lsid LIMIT 1"), {"lsid": active_lsid}).fetchone() is None:
+        if (
+            sess.execute(
+                text("SELECT 1 FROM labels WHERE label_set_id = :lsid LIMIT 1"), {"lsid": active_lsid}
+            ).fetchone()
+            is None
+        ):
             return []
         merged_q = (
             "SELECT lc.uid_l, lc.uid_r, lc.clerical_match_score, lc.src_l, lc.src_r "
@@ -124,14 +153,26 @@ def _query_raw_sqlite_labels_view(sess: Any, active_lsid: str | None) -> list[An
 
 
 def _query_raw_sqlite_labels_orm(sess: Any, active_lsid: str | None) -> list[Any]:
-    base = select(Label.uid_l, Label.uid_r, Label.clerical_match_score, Label.src_l, Label.src_r).join(LabelSet, LabelSet.id == Label.label_set_id)
+    base = select(Label.uid_l, Label.uid_r, Label.clerical_match_score, Label.src_l, Label.src_r).join(
+        LabelSet, LabelSet.id == Label.label_set_id
+    )
     if active_lsid:
         if sess.scalar(select(Label.id).where(Label.label_set_id == active_lsid).limit(1)) is None:
             return []
         prio = case((Label.label_set_id == active_lsid, 0), else_=1)
-        return list(sess.execute(base.where((Label.label_set_id == active_lsid) | (LabelSet.kind == "imported")).order_by(prio.asc(), Label.created_at.desc(), Label.id.desc())).all())
+        return list(
+            sess.execute(
+                base.where((Label.label_set_id == active_lsid) | (LabelSet.kind == "imported")).order_by(
+                    prio.asc(), Label.created_at.desc(), Label.id.desc()
+                )
+            ).all()
+        )
     prio = case((LabelSet.kind == "imported", 1), else_=0)
-    return list(sess.execute(base.where(LabelSet.kind != "holdout").order_by(prio.asc(), Label.created_at.desc(), Label.id.desc())).all())
+    return list(
+        sess.execute(
+            base.where(LabelSet.kind != "holdout").order_by(prio.asc(), Label.created_at.desc(), Label.id.desc())
+        ).all()
+    )
 
 
 def load_sqlite_label_rows(sess: Any, active_lsid: str | None) -> list[Any]:
@@ -211,7 +252,13 @@ def _fallback_cfg_row_counts(cfg: Mapping[str, Any], store: ProjectStore | None)
     return counts
 
 
-def compute_source_row_counts(con: Any, cfg: Mapping[str, Any], store: ProjectStore | None = None, *, input_tables: Mapping[str, str] | None = None) -> dict[str, int]:
+def compute_source_row_counts(
+    con: Any,
+    cfg: Mapping[str, Any],
+    store: ProjectStore | None = None,
+    *,
+    input_tables: Mapping[str, str] | None = None,
+) -> dict[str, int]:
     counts: dict[str, int] = {}
     if con is not None:
         with contextlib.suppress(Exception):
@@ -230,15 +277,21 @@ def store_source_row_counts(store: ProjectStore, cfg: Mapping[str, Any] | None =
     return _fallback_cfg_row_counts(eff_cfg, store)
 
 
-def resolve_single_holdout_src(con: Any, cfg: Mapping[str, Any], *, input_tables: Mapping[str, str] | None = None) -> str | None:
-    tbls = input_tables if input_tables is not None else (resolve_input_tables(con, dict(cfg)) if con is not None else {})
+def resolve_single_holdout_src(
+    con: Any, cfg: Mapping[str, Any], *, input_tables: Mapping[str, str] | None = None
+) -> str | None:
+    tbls = (
+        input_tables if input_tables is not None else (resolve_input_tables(con, dict(cfg)) if con is not None else {})
+    )
     if len(tbls) == 1:
         return canonical_source_name(next(iter(tbls)), lower=True)
     srcs = [s for s in (cfg.get("sources") or ()) if isinstance(s, Mapping) and s.get("name")]
     return canonical_source_name(str(srcs[0]["name"]), lower=True) if len(srcs) == 1 else None
 
 
-def _check_holdout_staleness(raw_meta: Any, mv_blocking_hash: str | None, cur_row_counts: Mapping[str, int] | None) -> tuple[bool, str | None]:
+def _check_holdout_staleness(
+    raw_meta: Any, mv_blocking_hash: str | None, cur_row_counts: Mapping[str, int] | None
+) -> tuple[bool, str | None]:
     md = raw_meta if isinstance(raw_meta, Mapping) else {}
     reasons: list[str] = []
     ho_bhash = str(md.get("blocking_hash") or "").strip()
@@ -271,37 +324,76 @@ def _is_holdout_round_blind_locked(session: Any, rr: ReviewRound | None) -> bool
     if total_target <= 0:
         return False
     try:
-        cnt = int(session.scalar(text("SELECT COUNT(*) FROM labels_current WHERE label_set_id = :lsid AND round_id = :rid AND clerical_match_score IS NOT NULL"), {"lsid": rr.label_set_id, "rid": rr.id}) or 0)
+        cnt = int(
+            session.scalar(
+                text(
+                    "SELECT COUNT(*) FROM labels_current WHERE label_set_id = :lsid AND round_id = :rid AND clerical_match_score IS NOT NULL"
+                ),
+                {"lsid": rr.label_set_id, "rid": rr.id},
+            )
+            or 0
+        )
     except Exception:
-        cnt = len(list(session.scalars(select(Label.id).where(Label.label_set_id == rr.label_set_id, Label.round_id == rr.id, Label.clerical_match_score.is_not(None))).all()))
+        cnt = len(
+            list(
+                session.scalars(
+                    select(Label.id).where(
+                        Label.label_set_id == rr.label_set_id,
+                        Label.round_id == rr.id,
+                        Label.clerical_match_score.is_not(None),
+                    )
+                ).all()
+            )
+        )
     return cnt < total_target
 
 
-def _query_holdout_rows(session: Any, label_set_id: str, round_id: str | None) -> list[tuple[str, str, float, str, str]]:
+def _query_holdout_rows(
+    session: Any, label_set_id: str, round_id: str | None
+) -> list[tuple[str, str, float, str, str]]:
     base = "SELECT uid_l, uid_r, clerical_match_score, src_l, src_r FROM labels_current WHERE clerical_match_score IS NOT NULL AND label_set_id = :lsid"
     sql_q = f"{base} AND round_id = :rid" if round_id is not None else f"{base} AND round_id IS NULL"
     params: dict[str, Any] = {"lsid": label_set_id, **({"rid": round_id} if round_id is not None else {})}
     try:
         raw = list(session.execute(text(sql_q), params).all())
     except Exception:
-        conds = [Label.clerical_match_score.is_not(None), Label.label_set_id == label_set_id, Label.round_id == round_id if round_id is not None else Label.round_id.is_(None)]
-        raw = list(session.execute(select(Label.uid_l, Label.uid_r, Label.clerical_match_score, Label.src_l, Label.src_r).where(*conds)).all())
+        conds = [
+            Label.clerical_match_score.is_not(None),
+            Label.label_set_id == label_set_id,
+            Label.round_id == round_id if round_id is not None else Label.round_id.is_(None),
+        ]
+        raw = list(
+            session.execute(
+                select(Label.uid_l, Label.uid_r, Label.clerical_match_score, Label.src_l, Label.src_r).where(*conds)
+            ).all()
+        )
     return [(str(r[0]), str(r[1]), float(r[2]), str(r[3] or ""), str(r[4] or "")) for r in raw]
 
 
-def _query_holdout_unsure_rows(session: Any, label_set_id: str, round_id: str | None) -> list[tuple[str, str, str, str]]:
+def _query_holdout_unsure_rows(
+    session: Any, label_set_id: str, round_id: str | None
+) -> list[tuple[str, str, str, str]]:
     base = "SELECT uid_l, uid_r, src_l, src_r FROM labels_current WHERE clerical_match_score IS NULL AND label_set_id = :lsid"
     sql_q = f"{base} AND round_id = :rid" if round_id is not None else f"{base} AND round_id IS NULL"
     params: dict[str, Any] = {"lsid": label_set_id, **({"rid": round_id} if round_id is not None else {})}
     try:
         raw = list(session.execute(text(sql_q), params).all())
     except Exception:
-        conds = [Label.clerical_match_score.is_(None), Label.label_set_id == label_set_id, Label.round_id == round_id if round_id is not None else Label.round_id.is_(None)]
+        conds = [
+            Label.clerical_match_score.is_(None),
+            Label.label_set_id == label_set_id,
+            Label.round_id == round_id if round_id is not None else Label.round_id.is_(None),
+        ]
         raw = list(session.execute(select(Label.uid_l, Label.uid_r, Label.src_l, Label.src_r).where(*conds)).all())
     return [(str(r[0]), str(r[1]), str(r[2] or ""), str(r[3] or "")) for r in raw]
 
 
-def _unannotated_holdout_pairs(session: Any, rr: ReviewRound, rows: Sequence[tuple[str, str, float, str, str]], unsure_rows: Sequence[tuple[str, str, str, str]]) -> list[tuple[str, str, str, str]]:
+def _unannotated_holdout_pairs(
+    session: Any,
+    rr: ReviewRound,
+    rows: Sequence[tuple[str, str, float, str, str]],
+    unsure_rows: Sequence[tuple[str, str, str, str]],
+) -> list[tuple[str, str, str, str]]:
     single_src = _infer_single_label_source(session, [(r[0], r[1], None, r[3], r[4]) for r in rows])
     seen = {_canon_label_pair(r[0], r[1], r[3], r[4], single_src) for r in rows}
     seen.update(_canon_label_pair(r[0], r[1], r[2], r[3], single_src) for r in unsure_rows)
@@ -318,13 +410,30 @@ def _unannotated_holdout_pairs(session: Any, rr: ReviewRound, rows: Sequence[tup
     return extra
 
 
-def _build_holdout_ctx(session: Any, lsid: str, rr: ReviewRound | None, mv_blocking_hash: str | None, cur_row_counts: Mapping[str, int] | None) -> HoldoutEvalContext:
+def _build_holdout_ctx(
+    session: Any,
+    lsid: str,
+    rr: ReviewRound | None,
+    mv_blocking_hash: str | None,
+    cur_row_counts: Mapping[str, int] | None,
+) -> HoldoutEvalContext:
     raw_meta = rr.metrics_delta_json if rr is not None else None
     cp, pops, pb = _parse_holdout_meta(raw_meta)
-    stale, stale_reason = _check_holdout_staleness(raw_meta, mv_blocking_hash, cur_row_counts) if rr is not None else (False, None)
+    stale, stale_reason = (
+        _check_holdout_staleness(raw_meta, mv_blocking_hash, cur_row_counts) if rr is not None else (False, None)
+    )
     rid = rr.id if rr is not None else None
     if _is_holdout_round_blind_locked(session, rr):
-        return HoldoutEvalContext(round_id=rid, label_set_id=lsid, cutpoints=cp, band_populations=pops, pair_band_ci=pb, rows=[], stale=stale, stale_reason=stale_reason)
+        return HoldoutEvalContext(
+            round_id=rid,
+            label_set_id=lsid,
+            cutpoints=cp,
+            band_populations=pops,
+            pair_band_ci=pb,
+            rows=[],
+            stale=stale,
+            stale_reason=stale_reason,
+        )
     rows = _query_holdout_rows(session, lsid, rid)
     unsure_rows = _query_holdout_unsure_rows(session, lsid, rid)
     target_n = len(rr.record_ids_json or []) if rr is not None else 0
@@ -351,10 +460,20 @@ def _build_holdout_ctx(session: Any, lsid: str, rr: ReviewRound | None, mv_block
 
 
 def _collect_holdout_candidates(session: Any) -> list[tuple[str, ReviewRound | None]]:
-    ho_lsids = list(session.scalars(select(LabelSet.id).where(LabelSet.kind == "holdout").order_by(LabelSet.created_at.desc(), text("rowid DESC"))).all())
+    ho_lsids = list(
+        session.scalars(
+            select(LabelSet.id)
+            .where(LabelSet.kind == "holdout")
+            .order_by(LabelSet.created_at.desc(), text("rowid DESC"))
+        ).all()
+    )
     ho_set = set(ho_lsids)
     candidates: list[tuple[str, ReviewRound | None]] = []
-    for rr in session.scalars(select(ReviewRound).where(ReviewRound.status != "aborted").order_by(ReviewRound.started_at.desc(), text("rowid DESC"))).all():
+    for rr in session.scalars(
+        select(ReviewRound)
+        .where(ReviewRound.status != "aborted")
+        .order_by(ReviewRound.started_at.desc(), text("rowid DESC"))
+    ).all():
         md = rr.metrics_delta_json if isinstance(rr.metrics_delta_json, Mapping) else {}
         if rr.label_set_id in ho_set or md.get("kind") == "holdout_4band":
             candidates.append((rr.label_set_id, rr))
@@ -364,30 +483,53 @@ def _collect_holdout_candidates(session: Any) -> list[tuple[str, ReviewRound | N
 
 
 def has_blind_locked_holdout_round(session: Any) -> bool:
-    return any(_is_holdout_round_blind_locked(session, rr) for _, rr in _collect_holdout_candidates(session) if rr is not None)
+    return any(
+        _is_holdout_round_blind_locked(session, rr) for _, rr in _collect_holdout_candidates(session) if rr is not None
+    )
 
 
-def _select_auto_holdout_target(session: Any, *, mv_blocking_hash: str | None = None, cur_row_counts: Mapping[str, int] | None = None, skip_stale: bool = False) -> tuple[str, ReviewRound | None] | None:
+def _select_auto_holdout_target(
+    session: Any,
+    *,
+    mv_blocking_hash: str | None = None,
+    cur_row_counts: Mapping[str, int] | None = None,
+    skip_stale: bool = False,
+) -> tuple[str, ReviewRound | None] | None:
     candidates = _collect_holdout_candidates(session)
     if not candidates:
         return None
     for lsid, rr in candidates:
         if rr is not None and _is_holdout_round_blind_locked(session, rr):
             continue
-        if skip_stale and rr is not None and _check_holdout_staleness(rr.metrics_delta_json, mv_blocking_hash, cur_row_counts)[0]:
+        if (
+            skip_stale
+            and rr is not None
+            and _check_holdout_staleness(rr.metrics_delta_json, mv_blocking_hash, cur_row_counts)[0]
+        ):
             continue
         if _query_holdout_rows(session, lsid, rr.id if rr is not None else None):
             return lsid, rr
     return None if skip_stale else candidates[0]
 
 
-def resolve_holdout_evaluation_context(session: Any, *, holdout_round_id: str | None = None, mv_blocking_hash: str | None = None, cur_row_counts: Mapping[str, int] | None = None, skip_stale: bool = False) -> HoldoutEvalContext | None:
+def resolve_holdout_evaluation_context(
+    session: Any,
+    *,
+    holdout_round_id: str | None = None,
+    mv_blocking_hash: str | None = None,
+    cur_row_counts: Mapping[str, int] | None = None,
+    skip_stale: bool = False,
+) -> HoldoutEvalContext | None:
     if isinstance(holdout_round_id, str) and (rid := holdout_round_id.strip()):
         rr = session.get(ReviewRound, rid)
         if rr is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Holdout review round '{rid}' not found.")
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=f"Holdout review round '{rid}' not found."
+            )
         return _build_holdout_ctx(session, rr.label_set_id, rr, mv_blocking_hash, cur_row_counts)
-    target = _select_auto_holdout_target(session, mv_blocking_hash=mv_blocking_hash, cur_row_counts=cur_row_counts, skip_stale=skip_stale)
+    target = _select_auto_holdout_target(
+        session, mv_blocking_hash=mv_blocking_hash, cur_row_counts=cur_row_counts, skip_stale=skip_stale
+    )
     if target is None:
         return None
     lsid, rr = target

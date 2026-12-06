@@ -114,8 +114,20 @@ export function DriftTombstonePanel({ refreshNonce = 0 }: { refreshNonce?: numbe
         <Alert
           variant="light"
           color={drift.alarmed ? 'orange' : 'blue'}
-          icon={drift.alarmed ? <AlertTriangle size={16} aria-hidden="true" style={{ color: 'var(--mantine-color-orange-text)' }} /> : <CheckCircle2 size={16} aria-hidden="true" style={{ color: 'var(--mantine-color-teal-text)' }} />}
-          title={drift.alarmed ? 'Sequential E-C2ST Drift Alarm Triggered' : 'Sequential E-C2ST Drift Monitor: Stationary'}
+          icon={drift.alarmed
+            ? <AlertTriangle
+              size={16}
+              aria-hidden="true"
+              style={{ color: 'var(--mantine-color-orange-text)' }}
+            />
+            : <CheckCircle2
+              size={16}
+              aria-hidden="true"
+              style={{ color: 'var(--mantine-color-teal-text)' }}
+            />}
+          title={drift.alarmed
+            ? 'Sequential E-C2ST Drift Alarm Triggered'
+            : 'Sequential E-C2ST Drift Monitor: Stationary'}
           data-testid="ec2st-drift-banner"
         >
           <Group gap="xs" wrap="wrap" mt={4}>
@@ -131,7 +143,15 @@ export function DriftTombstonePanel({ refreshNonce = 0 }: { refreshNonce?: numbe
                 size="xs"
                 ff="monospace"
                 color={drift.online_em_accepted ? 'teal' : 'yellow'}
-                leftSection={drift.online_em_accepted ? <CheckCircle2 size={11} aria-hidden="true" /> : <AlertTriangle size={11} aria-hidden="true" />}
+                leftSection={drift.online_em_accepted
+                  ? <CheckCircle2
+                    size={11}
+                    aria-hidden="true"
+                  />
+                  : <AlertTriangle
+                    size={11}
+                    aria-hidden="true"
+                  />}
                 data-testid="online-em-gate-badge"
               >
                 Online EM: {drift.online_em_accepted ? 'Accepted' : 'Shock-Gated'}
@@ -173,7 +193,18 @@ export function DriftTombstonePanel({ refreshNonce = 0 }: { refreshNonce?: numbe
                 { value: 'retire', label: 'Retire' },
               ]}
             />
-            <Button size="compact-xs" variant="default" loading={loading} leftSection={<RefreshCw size={12} aria-hidden="true" />} onClick={() => { void loadLedger(eventFilter); }}>
+            <Button
+              size="compact-xs"
+              variant="default"
+              loading={loading}
+              leftSection={<RefreshCw
+                size={12}
+                aria-hidden="true"
+              />}
+              onClick={() => {
+                void loadLedger(eventFilter);
+              }}
+            >
               Refresh
             </Button>
           </Group>

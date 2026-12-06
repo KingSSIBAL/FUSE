@@ -18,7 +18,13 @@ from fused_engine.jobs.manager import job_manager
 from fused_engine.schemas import ComparisonPaletteResponse, EvaluationReportResponse
 from fused_engine.storage.models import BridgeResolution, Job, JobCheckpoint, Label, LabelSet, ModelVersion, ReviewRound
 
-from .migrated_router_cases import seed_canary_duckdb_tables, seed_isolated_label_sets, seed_link_only_two_source_project, verify_deps_config_models_and_none_uids, verify_fetch_records_explicit_cfg_and_aliases
+from .migrated_router_cases import (
+    seed_canary_duckdb_tables,
+    seed_isolated_label_sets,
+    seed_link_only_two_source_project,
+    verify_deps_config_models_and_none_uids,
+    verify_fetch_records_explicit_cfg_and_aliases,
+)
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
@@ -29,15 +35,22 @@ pytestmark = pytest.mark.contract
 
 
 @pytest.mark.asyncio
-async def test_sql_injection_guards_preserve_canary_table(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_sql_injection_guards_preserve_canary_table(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
     seed_canary_duckdb_tables(temp_project_store)
 
     # Act
     schema_resp = await client.get("/api/v1/tables/dup_t/schema")
     bad_type = await client.get("/api/v1/tables?table_type=x'; DROP TABLE norm_canary; --")
-    bad_tbl = await client.post("/api/v1/outputs/export", json={"destination_path": "exports/o.csv", "table_name": "c; DROP TABLE x"})
-    bad_where = await client.post("/api/v1/outputs/export", json={"destination_path": "exports/o.csv", "table_name": "norm_canary", "where_clause": "1=1; DROP TABLE x"})
+    bad_tbl = await client.post(
+        "/api/v1/outputs/export", json={"destination_path": "exports/o.csv", "table_name": "c; DROP TABLE x"}
+    )
+    bad_where = await client.post(
+        "/api/v1/outputs/export",
+        json={"destination_path": "exports/o.csv", "table_name": "norm_canary", "where_clause": "1=1; DROP TABLE x"},
+    )
     bad_block = await client.put("/api/v1/blocking/rules", json=[{"id": "b", "rule_sql": "l.id = r.id; DROP TABLE x"}])
     literal_resp = await client.post("/api/v1/queries/execute", json={"sql": "SELECT 'a; DROP TABLE b -- c' AS v"})
 
@@ -47,7 +60,12 @@ async def test_sql_injection_guards_preserve_canary_table(client: AsyncClient, t
     assert bad_tbl.status_code == 400
     assert bad_where.status_code == 403
     assert bad_block.status_code == 400
-    for forbidden_sql in ("DROP TABLE norm_canary", "SELECT * FROM read_text('x')", "SELECT * FROM read_csv('x')", "SELECT * FROM glob('*')"):
+    for forbidden_sql in (
+        "DROP TABLE norm_canary",
+        "SELECT * FROM read_text('x')",
+        "SELECT * FROM read_csv('x')",
+        "SELECT * FROM glob('*')",
+    ):
         blocked_resp = await client.post("/api/v1/queries/execute", json={"sql": forbidden_sql})
         assert blocked_resp.status_code == 403
     assert literal_resp.json()["rows"][0]["v"] == "a; DROP TABLE b -- c"
@@ -73,7 +91,9 @@ async def test_project_open_and_create_reject_blank_or_file_paths(client: AsyncC
 
 
 @pytest.mark.asyncio
-async def test_active_running_job_blocks_project_switch_with_409(client: AsyncClient, temp_project_store: ProjectStore, temp_project_dir: Path, tmp_path: Path) -> None:
+async def test_active_running_job_blocks_project_switch_with_409(
+    client: AsyncClient, temp_project_store: ProjectStore, temp_project_dir: Path, tmp_path: Path
+) -> None:
     # Arrange
     with temp_project_store.get_sqlite_session() as session:
         session.add(Job(id="j_run", kind="test", status="running", progress=0.5))
@@ -83,7 +103,9 @@ async def test_active_running_job_blocks_project_switch_with_409(client: AsyncCl
         # Act
         close_resp = await client.post("/api/v1/projects/close")
         open_resp = await client.post("/api/v1/projects/open", json={"path": str(temp_project_dir)})
-        create_resp = await client.post("/api/v1/projects/create", json={"path": str(tmp_path / "other_proj"), "name": "S"})
+        create_resp = await client.post(
+            "/api/v1/projects/create", json={"path": str(tmp_path / "other_proj"), "name": "S"}
+        )
 
         # Assert
         assert close_resp.status_code == 409
@@ -98,7 +120,9 @@ async def test_active_running_job_blocks_project_switch_with_409(client: AsyncCl
 
 
 @pytest.mark.asyncio
-async def test_job_resume_states_and_parent_model_delete_conflict(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_job_resume_states_and_parent_model_delete_conflict(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
     with temp_project_store.get_sqlite_session() as session:
         session.add(Job(id="j_int", kind="profile", status="interrupted"))
@@ -123,7 +147,9 @@ async def test_job_resume_states_and_parent_model_delete_conflict(client: AsyncC
 
 
 @pytest.mark.asyncio
-async def test_comparisons_palette_templates_and_blocking_analyse_contracts(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_comparisons_palette_templates_and_blocking_analyse_contracts(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
     seed_canary_duckdb_tables(temp_project_store)
 
@@ -131,8 +157,16 @@ async def test_comparisons_palette_templates_and_blocking_analyse_contracts(clie
     palette_resp = await client.get("/api/v1/comparisons/palette")
     settings_resp = await client.get("/api/v1/comparisons/settings-json")
     templates_resp = await client.get("/api/v1/comparisons/templates")
-    analyse_resp = await client.post("/api/v1/blocking/analyse", json={"rules": [{"id": "r1", "rule_sql": "l.surname = r.surname"}]})
-    temp_project_store.write_config({**temp_project_store.read_config(), "comparisons": [{"output_column_name": "x", "comparison_levels": [{"bad": 1}]}], "blocking": ["bad ???"]})
+    analyse_resp = await client.post(
+        "/api/v1/blocking/analyse", json={"rules": [{"id": "r1", "rule_sql": "l.surname = r.surname"}]}
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "comparisons": [{"output_column_name": "x", "comparison_levels": [{"bad": 1}]}],
+            "blocking": ["bad ???"],
+        }
+    )
     invalidate_cache_sync("comparisons")
     invalid_settings_resp = await client.get("/api/v1/comparisons/settings-json")
 
@@ -148,7 +182,9 @@ async def test_comparisons_palette_templates_and_blocking_analyse_contracts(clie
 
 
 @pytest.mark.asyncio
-async def test_csv_charset_preview_and_async_job_submission_contracts(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_csv_charset_preview_and_async_job_submission_contracts(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     # Arrange
     cp1252_csv = tmp_path / "cp.csv"
     utf16_csv = tmp_path / "u16.csv"
@@ -162,7 +198,9 @@ async def test_csv_charset_preview_and_async_job_submission_contracts(client: As
         missing_cluster = await client.get("/api/v1/outputs/clusters/missing")
         missing_compare = await client.get("/api/v1/dashboard/compare-models?left_version=a&right_version=b")
         bridges_resp = await client.get("/api/v1/outputs/bridges")
-        inc_resp = await client.post("/api/v1/outputs/incremental", json={"source_name": "s", "file_path": str(cp1252_csv)})
+        inc_resp = await client.post(
+            "/api/v1/outputs/incremental", json={"source_name": "s", "file_path": str(cp1252_csv)}
+        )
         src_resp = await client.post("/api/v1/sources", json={"name": "as", "file_path": str(cp1252_csv)})
         pred_resp = await client.post("/api/v1/predict", json={"mode": "pool", "model_version": "v1"})
 
@@ -180,11 +218,17 @@ async def test_csv_charset_preview_and_async_job_submission_contracts(client: As
 
 
 @pytest.mark.asyncio
-async def test_link_only_charts_preflight_and_review_round_contracts(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_link_only_charts_preflight_and_review_round_contracts(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
     seed_link_only_two_source_project(temp_project_store)
     with temp_project_store.get_sqlite_session() as session:
-        round_kw: dict[str, Any] = {"label_set_id": "ls1", "model_in_version": "v_lo", "record_ids_json": ["src_a:1:src_b:1"]}
+        round_kw: dict[str, Any] = {
+            "label_set_id": "ls1",
+            "model_in_version": "v_lo",
+            "record_ids_json": ["src_a:1:src_b:1"],
+        }
         session.add(LabelSet(id="ls1", name="S", kind="human"))
         session.add(ReviewRound(id="rr1", status="in_progress", **round_kw))
         session.add(ReviewRound(id="rr_p", status="completed", **round_kw))
@@ -216,10 +260,15 @@ async def test_link_only_charts_preflight_and_review_round_contracts(client: Asy
 
 
 @pytest.mark.asyncio
-async def test_canonical_outputs_cluster_and_dashboard_report_contracts(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_canonical_outputs_cluster_and_dashboard_report_contracts(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange & Act
     try:
-        exp_resp = await client.post("/api/v1/outputs/export", json={"export_type": "clusters", "format": "csv", "destination_path": "exports/canon.csv"})
+        exp_resp = await client.post(
+            "/api/v1/outputs/export",
+            json={"export_type": "clusters", "format": "csv", "destination_path": "exports/canon.csv"},
+        )
         pkg_get = await client.get("/api/v1/outputs/model-package")
         cls_resp = await client.post("/api/v1/predict/cluster", json={"threshold": 0.8})
         rep_resp = await client.get("/api/v1/dashboard/report")
@@ -238,17 +287,49 @@ async def test_canonical_outputs_cluster_and_dashboard_report_contracts(client: 
 
 
 @pytest.mark.asyncio
-async def test_label_submit_and_model_delete_canonicalize_numeric_version(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_label_submit_and_model_delete_canonicalize_numeric_version(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
     with temp_project_store.get_sqlite_session() as session:
         session.add(LabelSet(id="ls_alias", name="LS Alias", kind="human"))
-        session.add(ModelVersion(version="v1", kind="initial", blocking_hash="h1", settings_json={}, metrics_json={}, applied=True))
-        session.add(ModelVersion(version="v9", kind="initial", blocking_hash="h9", settings_json={}, metrics_json={}, applied=False))
+        session.add(
+            ModelVersion(
+                version="v1", kind="initial", blocking_hash="h1", settings_json={}, metrics_json={}, applied=True
+            )
+        )
+        session.add(
+            ModelVersion(
+                version="v9", kind="initial", blocking_hash="h9", settings_json={}, metrics_json={}, applied=False
+            )
+        )
         session.commit()
 
     # Act
-    lbl_resp = await client.post("/api/v1/review/labels", json={"label_set_id": "ls_alias", "uid_l": "u1", "src_l": "s1", "uid_r": "u2", "src_r": "s1", "clerical_match_score": 1.0, "model_version": "1"})
-    unknown_mv_resp = await client.post("/api/v1/review/labels", json={"label_set_id": "ls_alias", "uid_l": "u3", "src_l": "s1", "uid_r": "u4", "src_r": "s1", "clerical_match_score": 0.0, "model_version": "99"})
+    lbl_resp = await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": "ls_alias",
+            "uid_l": "u1",
+            "src_l": "s1",
+            "uid_r": "u2",
+            "src_r": "s1",
+            "clerical_match_score": 1.0,
+            "model_version": "1",
+        },
+    )
+    unknown_mv_resp = await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": "ls_alias",
+            "uid_l": "u3",
+            "src_l": "s1",
+            "uid_r": "u4",
+            "src_r": "s1",
+            "clerical_match_score": 0.0,
+            "model_version": "99",
+        },
+    )
     del_resp = await client.delete("/api/v1/training/models/9")
 
     # Assert
@@ -270,12 +351,24 @@ async def test_label_submit_and_model_delete_canonicalize_numeric_version(client
 
 
 @pytest.mark.asyncio
-async def test_predict_status_counts_only_completed_job_checkpoints(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_predict_status_counts_only_completed_job_checkpoints(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
     with temp_project_store.get_sqlite_session() as session:
         session.add(Job(id="j_failed", kind="score_full", status="failed", params_json={"model_version": "v1"}))
         session.flush()
-        session.add(JobCheckpoint(job_id="j_failed", step="score", chunk_key="c1", status="done", output_path="out1.parquet", row_count=999, duration_ms=10))
+        session.add(
+            JobCheckpoint(
+                job_id="j_failed",
+                step="score",
+                chunk_key="c1",
+                status="done",
+                output_path="out1.parquet",
+                row_count=999,
+                duration_ms=10,
+            )
+        )
         session.commit()
 
     # Act
@@ -283,7 +376,17 @@ async def test_predict_status_counts_only_completed_job_checkpoints(client: Asyn
     with temp_project_store.get_sqlite_session() as session:
         session.add(Job(id="j_done", kind="score_full", status="done", params_json={"model_version": "v1"}))
         session.flush()
-        session.add(JobCheckpoint(job_id="j_done", step="score", chunk_key="c2", status="done", output_path="out2.parquet", row_count=123, duration_ms=10))
+        session.add(
+            JobCheckpoint(
+                job_id="j_done",
+                step="score",
+                chunk_key="c2",
+                status="done",
+                output_path="out2.parquet",
+                row_count=123,
+                duration_ms=10,
+            )
+        )
         session.commit()
     completed_status = await client.get("/api/v1/predict/status")
 
@@ -293,7 +396,9 @@ async def test_predict_status_counts_only_completed_job_checkpoints(client: Asyn
 
 
 @pytest.mark.asyncio
-async def test_settings_null_seed_fallback_and_febrl3_split_load(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_settings_null_seed_fallback_and_febrl3_split_load(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     # Arrange
     cfg = temp_project_store.read_config()
     cfg["seed"] = None
@@ -304,7 +409,10 @@ async def test_settings_null_seed_fallback_and_febrl3_split_load(client: AsyncCl
         # Act
         settings_resp = await client.put("/api/v1/projects/settings", json={"name": "Test"})
         status_resp = await client.get("/api/v1/projects/status")
-        split_resp = await client.post("/api/v1/projects/datasets/febrl3_link_and_dedupe/load", json={"create_or_switch": True, "path": str(split_dir)})
+        split_resp = await client.post(
+            "/api/v1/projects/datasets/febrl3_link_and_dedupe/load",
+            json={"create_or_switch": True, "path": str(split_dir)},
+        )
 
         # Assert
         assert settings_resp.status_code == 200
@@ -327,7 +435,9 @@ async def test_settings_null_seed_fallback_and_febrl3_split_load(client: AsyncCl
 
 
 @pytest.mark.asyncio
-async def test_cold_start_preset_load_initializes_store_when_closed(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_cold_start_preset_load_initializes_store_when_closed(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     # Arrange
     await client.post("/api/v1/projects/close")
     preset_dir = tmp_path / "welcome_preset"
@@ -347,7 +457,9 @@ async def test_cold_start_preset_load_initializes_store_when_closed(client: Asyn
 
 
 @pytest.mark.asyncio
-async def test_mutation_routes_invalidate_charts_and_tables_caches(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_mutation_routes_invalidate_charts_and_tables_caches(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
     cache_header = "x-fastapi-cache"
     chart_url = "/api/v1/charts/completeness?source_name=c_inv"
@@ -359,7 +471,16 @@ async def test_mutation_routes_invalidate_charts_and_tables_caches(client: Async
         session.add(ModelVersion(version="v_del_test", kind="initial", blocking_hash="h", applied=False))
         session.add(Job(id="job_test", kind="incremental_match", status="done"))
         session.flush()
-        session.add(BridgeResolution(id="br_test", incremental_job_id="job_test", uid="uid_test", src="src_test", candidate_cluster_ids_json=["c1", "c2"], status="pending"))
+        session.add(
+            BridgeResolution(
+                id="br_test",
+                incremental_job_id="job_test",
+                uid="uid_test",
+                src="src_test",
+                candidate_cluster_ids_json=["c1", "c2"],
+                status="pending",
+            )
+        )
         session.commit()
 
     # Act & Assert — model delete invalidates charts cache
@@ -371,7 +492,12 @@ async def test_mutation_routes_invalidate_charts_and_tables_caches(client: Async
 
     # Act & Assert — comparisons update invalidates charts cache
     assert (await client.get(chart_url)).headers.get(cache_header) == "HIT"
-    cmp_payload = [{"output_column_name": "fn", "comparison_levels": [{"sql_condition": '"fn_l" = "fn_r"'}, {"sql_condition": "ELSE"}]}]
+    cmp_payload = [
+        {
+            "output_column_name": "fn",
+            "comparison_levels": [{"sql_condition": '"fn_l" = "fn_r"'}, {"sql_condition": "ELSE"}],
+        }
+    ]
     cmp_resp = await client.put("/api/v1/comparisons", json=cmp_payload)
     assert cmp_resp.status_code == 200
     assert (await client.get(chart_url)).headers.get(cache_header) == "MISS"
@@ -385,18 +511,30 @@ async def test_mutation_routes_invalidate_charts_and_tables_caches(client: Async
 
 
 @pytest.mark.asyncio
-async def test_auto_label_round_retries_transient_sqlite_operational_error(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_auto_label_round_retries_transient_sqlite_operational_error(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Arrange
     with temp_project_store.get_sqlite_session() as session:
         session.add(LabelSet(id="ls_rev", name="LS Rev", kind="human"))
         session.add(ModelVersion(version="v_rev_model", kind="initial", blocking_hash="h", applied=True))
         session.flush()
-        session.add(ReviewRound(id="rr_rev", label_set_id="ls_rev", model_in_version="v_rev_model", status="in_progress", record_ids_json=["src_rev:1:src_rev:1"]))
+        session.add(
+            ReviewRound(
+                id="rr_rev",
+                label_set_id="ls_rev",
+                model_in_version="v_rev_model",
+                status="in_progress",
+                record_ids_json=["src_rev:1:src_rev:1"],
+            )
+        )
         session.commit()
     with contextlib.closing(temp_project_store.get_duckdb_cursor()) as con:
         con.execute("CREATE TABLE src_rev (unique_id VARCHAR, cluster VARCHAR)")
         con.execute("INSERT INTO src_rev VALUES ('1', 'c1')")
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "src_rev", "truth_col": "cluster"}]})
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "src_rev", "truth_col": "cluster"}]}
+    )
 
     original_commit = Session.commit
     attempts = 0
@@ -420,16 +558,40 @@ async def test_auto_label_round_retries_transient_sqlite_operational_error(clien
 
 
 @pytest.mark.asyncio
-async def test_dashboard_kpis_empty_label_set_does_not_leak_other_labels(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_dashboard_kpis_empty_label_set_does_not_leak_other_labels(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
     seed_isolated_label_sets(temp_project_store)
     with contextlib.closing(temp_project_store.get_duckdb_cursor()) as con:
         con.execute("CREATE TABLE src_iso (unique_id VARCHAR, fn VARCHAR)")
         con.execute("INSERT INTO src_iso VALUES ('1', 'Ada'), ('2', 'Ada')")
-        con.execute("CREATE TABLE scored_pairs AS SELECT 'src_iso' AS source_dataset_l, '1' AS unique_id_l, 'src_iso' AS source_dataset_r, '2' AS unique_id_r, 3.0::DOUBLE AS match_weight, 0.88::DOUBLE AS match_probability")
+        con.execute(
+            "CREATE TABLE scored_pairs AS SELECT 'src_iso' AS source_dataset_l, '1' AS unique_id_l, 'src_iso' AS source_dataset_r, '2' AS unique_id_r, 3.0::DOUBLE AS match_weight, 0.88::DOUBLE AS match_probability"
+        )
     with temp_project_store.get_sqlite_session() as session:
-        session.add(ModelVersion(version="v_empty_ls", kind="em", blocking_hash="h", applied=True, label_set_id="ls_empty", threshold_weight=0.0, settings_json={"link_type": "dedupe_only", "unique_id_column_name": "unique_id"}))
-        session.add(ModelVersion(version="v_populated_ls", kind="em", blocking_hash="h", applied=False, label_set_id="ls_has_labels", threshold_weight=0.0, settings_json={"link_type": "dedupe_only", "unique_id_column_name": "unique_id"}))
+        session.add(
+            ModelVersion(
+                version="v_empty_ls",
+                kind="em",
+                blocking_hash="h",
+                applied=True,
+                label_set_id="ls_empty",
+                threshold_weight=0.0,
+                settings_json={"link_type": "dedupe_only", "unique_id_column_name": "unique_id"},
+            )
+        )
+        session.add(
+            ModelVersion(
+                version="v_populated_ls",
+                kind="em",
+                blocking_hash="h",
+                applied=False,
+                label_set_id="ls_has_labels",
+                threshold_weight=0.0,
+                settings_json={"link_type": "dedupe_only", "unique_id_column_name": "unique_id"},
+            )
+        )
         session.commit()
 
     # Act
@@ -450,9 +612,17 @@ def test_migrated_deps_helper_contracts(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_create_review_round_uses_preferred_uid_over_decoy_id_columns(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_create_review_round_uses_preferred_uid_over_decoy_id_columns(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
-    temp_project_store.write_config({**temp_project_store.read_config(), "unique_id_column_name": "person_ref", "sources": [{"name": "src_cust", "unique_id_col": "person_ref"}]})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "unique_id_column_name": "person_ref",
+            "sources": [{"name": "src_cust", "unique_id_col": "person_ref"}],
+        }
+    )
     with contextlib.closing(temp_project_store.get_duckdb_cursor()) as con:
         con.execute(
             "CREATE TABLE scored_pairs AS SELECT 'src_cust' AS source_dataset_l, 'src_cust' AS source_dataset_r, "
@@ -461,7 +631,16 @@ async def test_create_review_round_uses_preferred_uid_over_decoy_id_columns(clie
         )
     with temp_project_store.get_sqlite_session() as session:
         session.add(LabelSet(id="ls_pref_uid", name="LS Pref UID", kind="human"))
-        session.add(ModelVersion(version="v_pref_uid", kind="em", blocking_hash="h_pref", applied=True, threshold_weight=0.0, settings_json={}))
+        session.add(
+            ModelVersion(
+                version="v_pref_uid",
+                kind="em",
+                blocking_hash="h_pref",
+                applied=True,
+                threshold_weight=0.0,
+                settings_json={},
+            )
+        )
         session.commit()
 
     # Act
@@ -477,9 +656,17 @@ async def test_create_review_round_uses_preferred_uid_over_decoy_id_columns(clie
 
 
 @pytest.mark.asyncio
-async def test_dashboard_curves_and_report_use_custom_uid_over_decoy_columns(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_dashboard_curves_and_report_use_custom_uid_over_decoy_columns(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
-    temp_project_store.write_config({**temp_project_store.read_config(), "unique_id_column_name": "record_ref", "sources": [{"name": "src_pr", "unique_id_col": "record_ref"}]})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "unique_id_column_name": "record_ref",
+            "sources": [{"name": "src_pr", "unique_id_col": "record_ref"}],
+        }
+    )
     with contextlib.closing(temp_project_store.get_duckdb_cursor()) as con:
         con.execute(
             "CREATE TABLE scored_pairs AS "
@@ -492,9 +679,40 @@ async def test_dashboard_curves_and_report_use_custom_uid_over_decoy_columns(cli
     with temp_project_store.get_sqlite_session() as session:
         session.add(LabelSet(id="ls_pr_cust", name="LS PR Custom", kind="human"))
         session.flush()
-        session.add(ModelVersion(version="v_pr_cust", kind="em", blocking_hash="h_pr", applied=True, label_set_id="ls_pr_cust", settings_json={"link_type": "dedupe_only", "unique_id_column_name": "record_ref"}))
-        session.add(Label(label_set_id="ls_pr_cust", uid_l="REC_1", src_l="src_pr", uid_r="REC_2", src_r="src_pr", clerical_match_score=1.0, reviewer="human", queue_source="manual"))
-        session.add(Label(label_set_id="ls_pr_cust", uid_l="REC_3", src_l="src_pr", uid_r="REC_4", src_r="src_pr", clerical_match_score=0.0, reviewer="human", queue_source="manual"))
+        session.add(
+            ModelVersion(
+                version="v_pr_cust",
+                kind="em",
+                blocking_hash="h_pr",
+                applied=True,
+                label_set_id="ls_pr_cust",
+                settings_json={"link_type": "dedupe_only", "unique_id_column_name": "record_ref"},
+            )
+        )
+        session.add(
+            Label(
+                label_set_id="ls_pr_cust",
+                uid_l="REC_1",
+                src_l="src_pr",
+                uid_r="REC_2",
+                src_r="src_pr",
+                clerical_match_score=1.0,
+                reviewer="human",
+                queue_source="manual",
+            )
+        )
+        session.add(
+            Label(
+                label_set_id="ls_pr_cust",
+                uid_l="REC_3",
+                src_l="src_pr",
+                uid_r="REC_4",
+                src_r="src_pr",
+                clerical_match_score=0.0,
+                reviewer="human",
+                queue_source="manual",
+            )
+        )
         session.commit()
 
     # Act
@@ -512,7 +730,9 @@ async def test_dashboard_curves_and_report_use_custom_uid_over_decoy_columns(cli
 
 
 @pytest.mark.asyncio
-async def test_outputs_clusters_pagination_and_min_density_contracts(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_outputs_clusters_pagination_and_min_density_contracts(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     # Arrange
     from fused_engine.schemas.review_outputs import ClusterSummaryItem
 

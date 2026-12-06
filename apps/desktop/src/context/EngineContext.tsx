@@ -51,7 +51,11 @@ async function recoverAfterRestart(
       useUIStore.getState().resetUIStore();
       useReviewStore.getState().resetReviewStore();
       useJobStore.getState().clearJobs();
-      showToast.problem(`Failed to reopen workspace "${prevMeta.name || prevMeta.path}" after engine restart`, reopenErr);
+      showToast.problem(
+        `Failed to reopen workspace "${prevMeta.name ||
+        prevMeta.path}" after engine restart`,
+        reopenErr
+      );
     }
   }
   return !isStale();
@@ -73,7 +77,8 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
   const connect = useCallback(async () => {
     if (!mountedRef.current) return;
     const seq = ++restartSeqRef.current;
-    setStatus((prev) => (prev === 'online' ? prev : 'connecting')); setError(null);
+    setStatus((prev) => (prev === 'online' ? prev : 'connecting'));
+    setError(null);
     try {
       let resolved: EngineEndpoint;
       try {
@@ -83,11 +88,39 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
           if (res.status === 'error') throw new Error(res.error);
           resolved = toEndpoint(res.data);
         } else {
-          const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null, portParam = sp?.get('port');
-          const rawUrl = (sp?.get('engine_url') || sp?.get('engineUrl') || (portParam ? `http://127.0.0.1:${portParam}` : '') || (import.meta.env.VITE_ENGINE_URL as string | undefined) || 'http://127.0.0.1:8001').replace(/\/+$/, '');
+          const sp = typeof window !== 'undefined'
+            ? new URLSearchParams(window.location.search)
+            : null,
+            portParam = sp?.get('port');
+          const rawUrl = (sp?.get('engine_url') ||
+            sp?.get('engineUrl') ||
+            (portParam
+              ? `http://127.0.0.1:${portParam}`
+              : '') ||
+            (import.meta.env.VITE_ENGINE_URL as string |
+              undefined) ||
+            'http://127.0.0.1:8001').replace(
+              /\/+$/,
+              ''
+            );
           const baseUrl = rawUrl.endsWith('/api/v1') ? rawUrl : `${rawUrl}/api/v1`;
-          let port = 8001; try { const p = new URL(baseUrl).port; if (p) port = parseInt(p, 10); } catch { /* ignore */ }
-          resolved = { port, token: sp?.get('token') || (import.meta.env.VITE_ENGINE_TOKEN as string) || 'dev-token', baseUrl, version: `${APP_VERSION}-dev` };
+          let port = 8001;
+          try {
+            const p = new URL(baseUrl).port;
+            if (p)
+              port = parseInt(
+                p,
+                10
+              );
+          } catch { /* ignore */ }
+          resolved = {
+            port,
+            token: sp?.get('token') ||
+              (import.meta.env.VITE_ENGINE_TOKEN as string) ||
+              'dev-token',
+            baseUrl,
+            version: `${APP_VERSION}-dev`
+          };
         }
         await healthCheckApiV1HealthGet({ client: new ApiClient(resolved), skipAuth: true });
         if (!mountedRef.current || seq !== restartSeqRef.current) return;
@@ -119,7 +152,12 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
         setRestartCounter((n) => n + 1);
       }
       if (!mountedRef.current || seq !== restartSeqRef.current) return;
-      setEndpoint((prev) => (prev && prev.port === resolved.port && prev.token === resolved.token && prev.baseUrl === resolved.baseUrl ? prev : resolved));
+      setEndpoint((prev) => (prev &&
+        prev.port === resolved.port &&
+        prev.token === resolved.token &&
+        prev.baseUrl === resolved.baseUrl
+        ? prev
+        : resolved));
       setError(null);
       setStatus('online');
     } catch (err) {
@@ -187,15 +225,15 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
     const typedEvents = 'events' in bindings ? bindings.events : undefined;
     const attachListeners = typedEvents
       ? Promise.all([
-          typedEvents.engineRestarted.listen(onEngineRestarted),
-          typedEvents.engineWatchdogTripped.listen(onWatchdogTripped),
-        ])
+        typedEvents.engineRestarted.listen(onEngineRestarted),
+        typedEvents.engineWatchdogTripped.listen(onWatchdogTripped),
+      ])
       : import('@tauri-apps/api/event').then(({ listen }) =>
-          Promise.all([
-            listen<BindingsEngineEndpoint>('engine-restarted', onEngineRestarted),
-            listen<number>('engine-watchdog-tripped', onWatchdogTripped),
-          ]),
-        );
+        Promise.all([
+          listen<BindingsEngineEndpoint>('engine-restarted', onEngineRestarted),
+          listen<number>('engine-watchdog-tripped', onWatchdogTripped),
+        ]),
+      );
     void attachListeners
       .then((fns) => {
         if (cancelled) fns.forEach((fn) => fn());
@@ -229,7 +267,26 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
       }
     };
   }, [client, queryClient]);
-  const value = useMemo<EngineContextValue>(() => ({ endpoint, status, error, isTauriMode, restartSeq: restartCounter, client, retryConnect: connect }), [endpoint, status, error, isTauriMode, restartCounter, client, connect]);
+  const value = useMemo<EngineContextValue>(
+    () => ({
+      endpoint,
+      status,
+      error,
+      isTauriMode,
+      restartSeq: restartCounter,
+      client,
+      retryConnect: connect
+    }),
+    [
+      endpoint,
+      status,
+      error,
+      isTauriMode,
+      restartCounter,
+      client,
+      connect
+    ]
+  );
   return <EngineContext.Provider value={value}>{children}</EngineContext.Provider>;
 };
 

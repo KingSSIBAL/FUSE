@@ -30,7 +30,10 @@ def test_a08_reopen_view_hydration_f03_atomic_parquet_and_g03_yaml(tmp_path: Pat
         assert pq.read_metadata(spq).row_group(0).column(0).compression == "ZSTD"
 
         fpq = s1.cache_dir / "fail.parquet"
-        with patch("fused_engine.sqlutil.replace_atomic", side_effect=RuntimeError("swap_err")), pytest.raises(RuntimeError, match="swap_err"):
+        with (
+            patch("fused_engine.sqlutil.replace_atomic", side_effect=RuntimeError("swap_err")),
+            pytest.raises(RuntimeError, match="swap_err"),
+        ):
             s1.write_parquet_atomic("SELECT 1 AS a", fpq)
         assert not fpq.with_suffix(".parquet.tmp").exists()
 
@@ -118,13 +121,17 @@ def test_reopen_yaml_sync_and_prelock_mkdir(tmp_path: Path) -> None:
         assert s3.read_config()["description"] == "Edited offline"
         assert "calibration" in s3.read_config()
 
-    (proj_dir / "project.yaml").write_text(yaml.safe_dump({**edited, "name": "Ignored Second Edit"}, sort_keys=False), encoding="utf-8")
+    (proj_dir / "project.yaml").write_text(
+        yaml.safe_dump({**edited, "name": "Ignored Second Edit"}, sort_keys=False), encoding="utf-8"
+    )
     with ProjectStore.open_project(proj_dir) as s4:
         assert s4.read_config()["name"] == "Disk Edited Name"
 
     legacy_new = tmp_path / "legacy_yaml_only"
     legacy_new.mkdir()
-    (legacy_new / "project.yaml").write_text(yaml.safe_dump({"name": "Legacy Migrated", "link_mode": "link_only"}, sort_keys=False), encoding="utf-8")
+    (legacy_new / "project.yaml").write_text(
+        yaml.safe_dump({"name": "Legacy Migrated", "link_mode": "link_only"}, sort_keys=False), encoding="utf-8"
+    )
     with ProjectStore.open_project(legacy_new) as s_leg:
         assert s_leg.read_config()["name"] == "Legacy Migrated"
         assert s_leg.read_config()["link_mode"] == "link_only"
@@ -132,7 +139,9 @@ def test_reopen_yaml_sync_and_prelock_mkdir(tmp_path: Path) -> None:
 
     locked_dir = tmp_path / "locked_before_init"
     locked_dir.mkdir()
-    ext_lock = portalocker.Lock(str(locked_dir / ".fuse.lock"), mode="a+", flags=portalocker.LOCK_EX | portalocker.LOCK_NB)
+    ext_lock = portalocker.Lock(
+        str(locked_dir / ".fuse.lock"), mode="a+", flags=portalocker.LOCK_EX | portalocker.LOCK_NB
+    )
     ext_lock.acquire(fail_when_locked=True)
     try:
         st = ProjectStore(locked_dir)
@@ -149,12 +158,21 @@ def test_hydrate_views_drops_stale_tables_for_missing_clusters_and_scored_pairs(
     proj_dir = tmp_path / "stale_table_proj"
     with ProjectStore.open_project(proj_dir, project_name="Stale Table Test") as store:
         con = store.get_duckdb_connection()
-        con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'u1')")
-        con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('u1', 'u2', 1.0)")
+        con.execute(
+            "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'u1')"
+        )
+        con.execute(
+            "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('u1', 'u2', 1.0)"
+        )
 
         store_mod.hydrate_views(store)
 
-        remaining = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_schema='main' AND table_name IN ('clusters', 'scored_pairs')").fetchall()}
+        remaining = {
+            r[0]
+            for r in con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema='main' AND table_name IN ('clusters', 'scored_pairs')"
+            ).fetchall()
+        }
         assert remaining == set()
 
 
@@ -164,17 +182,25 @@ def test_inmemory_write_parquet_atomic_overwrites_view_including_self_referentia
         con = store.get_duckdb_connection()
         con.execute("CREATE VIEW tgt_view AS SELECT 1 AS id, 10 AS val UNION ALL SELECT 2 AS id, 20 AS val")
 
-        rows = store.write_parquet_atomic("SELECT id, val + 5 AS val FROM tgt_view", "ignored.parquet", mount_view_as="tgt_view")
+        rows = store.write_parquet_atomic(
+            "SELECT id, val + 5 AS val FROM tgt_view", "ignored.parquet", mount_view_as="tgt_view"
+        )
         assert rows == 2
         assert store.get_table_count("tgt_view") == 2
         assert con.execute("SELECT id, val FROM tgt_view ORDER BY id").fetchall() == [(1, 15), (2, 25)]
-        rel_type = con.execute("SELECT table_type FROM information_schema.tables WHERE table_schema='main' AND table_name='tgt_view'").fetchone()
+        rel_type = con.execute(
+            "SELECT table_type FROM information_schema.tables WHERE table_schema='main' AND table_name='tgt_view'"
+        ).fetchone()
         assert rel_type == ("BASE TABLE",)
-        leftover_tmps = con.execute("SELECT table_name FROM duckdb_tables() WHERE temporary AND table_name LIKE '__fuse_tmp_%'").fetchall()
+        leftover_tmps = con.execute(
+            "SELECT table_name FROM duckdb_tables() WHERE temporary AND table_name LIKE '__fuse_tmp_%'"
+        ).fetchall()
         assert leftover_tmps == []
 
 
-def test_hydrate_views_preserves_active_tmp_parquet_and_phonetic_udfs_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hydrate_views_preserves_active_tmp_parquet_and_phonetic_udfs_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify hydrate_views keeps active staging *.tmp_*.parquet files and register_phonetic_udfs disables network loads."""
     proj_dir = tmp_path / "active_tmp_proj"
     with ProjectStore.open_project(proj_dir) as st:
@@ -218,7 +244,11 @@ def test_hydrate_views_preserves_active_tmp_parquet_and_phonetic_udfs_offline(tm
 
         proxy: Any = _ConProxy()
         store_mod.register_phonetic_udfs(proxy)
-        flags = dict(raw_con.execute("SELECT name, value FROM duckdb_settings() WHERE name IN ('autoinstall_known_extensions', 'autoload_known_extensions')").fetchall())
+        flags = dict(
+            raw_con.execute(
+                "SELECT name, value FROM duckdb_settings() WHERE name IN ('autoinstall_known_extensions', 'autoload_known_extensions')"
+            ).fetchall()
+        )
         assert flags == {"autoinstall_known_extensions": "false", "autoload_known_extensions": "false"}
         assert not any("LOAD splink_udfs" in s for s in executed)
         assert find_calls == 1
@@ -230,18 +260,28 @@ def test_hydrate_views_preserves_active_tmp_parquet_and_phonetic_udfs_offline(tm
     try:
         store_mod.register_phonetic_udfs(bundled_con)
         if store_mod._find_bundled_extension_dir() is not None:
-            assert bundled_con.execute("SELECT double_metaphone('Smith'), soundex('Smith')").fetchone() == (["SM0", "XMT"], "S530")
+            assert bundled_con.execute("SELECT double_metaphone('Smith'), soundex('Smith')").fetchone() == (
+                ["SM0", "XMT"],
+                "S530",
+            )
     finally:
         bundled_con.close()
 
 
 @pytest.mark.parametrize(("disk_ver", "active_ver"), [("v0001", "v1"), ("v1", "v0001")])
-def test_hydrate_views_matches_padded_and_unpadded_model_versions(disk_ver: str, active_ver: str, tmp_path: Path) -> None:
+def test_hydrate_views_matches_padded_and_unpadded_model_versions(
+    disk_ver: str, active_ver: str, tmp_path: Path
+) -> None:
     """Verify _hydrate_cache and _hydrate_pairs resolve v1 <-> v0001 version padding in both directions on reopen."""
     proj_dir = tmp_path / f"pad_{disk_ver}_{active_ver}"
     with ProjectStore.open_project(proj_dir) as s1:
         cpq = s1.cache_dir / f"clusters_{disk_ver}.parquet"
-        assert s1.write_parquet_atomic("SELECT 'c1' AS cluster_id, '1' AS unique_id", cpq, mount_view_as=f"clusters_{disk_ver}") == 1
+        assert (
+            s1.write_parquet_atomic(
+                "SELECT 'c1' AS cluster_id, '1' AS unique_id", cpq, mount_view_as=f"clusters_{disk_ver}"
+            )
+            == 1
+        )
         assert f"clusters_{disk_ver}" in s1.hydrated_views
         sdir = s1.pairs_dir / "h1" / "scored" / disk_ver
         sdir.mkdir(parents=True)
@@ -267,8 +307,13 @@ def test_hydrate_views_edge_cases_and_missing_active_model_drops(tmp_path: Path)
         pq.write_table(pa.table({"col": ["fn"], "cnt": [1]}), s1.cache_dir / "profile_crm.parquet")
         pdir = s1.pairs_dir / "scored" / "v_custom"
         pdir.mkdir(parents=True)
-        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [3.0]}), pdir / "p1.parquet")
-        pq.write_table(pa.table({"unique_id_l": ["3"], "unique_id_r": ["4"], "match_weight": [4.0], "extra": ["x"]}), pdir / "p2.parquet")
+        pq.write_table(
+            pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [3.0]}), pdir / "p1.parquet"
+        )
+        pq.write_table(
+            pa.table({"unique_id_l": ["3"], "unique_id_r": ["4"], "match_weight": [4.0], "extra": ["x"]}),
+            pdir / "p2.parquet",
+        )
 
         assert s1.write_parquet_atomic("SELECT 7 AS v", "cache/unmounted_rel.parquet") == 1
         assert s1.get_table_count("unmounted_rel") is None
@@ -281,10 +326,17 @@ def test_hydrate_views_edge_cases_and_missing_active_model_drops(tmp_path: Path)
         pq.write_table(pa.table({"cluster_id": ["c1"], "unique_id": ["a"]}), s1.cache_dir / "clusters_v1.parquet")
         v1_dir = s1.pairs_dir / "scored" / "v1"
         v1_dir.mkdir(parents=True)
-        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), v1_dir / "part.parquet")
+        pq.write_table(
+            pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), v1_dir / "part.parquet"
+        )
         s1.write_config({**s1.read_config(), "active_model_version": "v99"})
         s1.hydrate_views(con)
-        missing = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_schema='main' AND table_name IN ('clusters', 'scored_pairs')").fetchall()}
+        missing = {
+            r[0]
+            for r in con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema='main' AND table_name IN ('clusters', 'scored_pairs')"
+            ).fetchall()
+        }
         assert missing == set()
 
 
@@ -323,7 +375,11 @@ def test_clean_orphan_spills_and_alt_temp_fallback(tmp_path: Path, monkeypatch: 
         assert valid_src.is_file()
 
         orig_iterdir = Path.iterdir
-        monkeypatch.setattr(Path, "iterdir", lambda self_p: (_ for _ in ()).throw(OSError("perm")) if self_p == st.temp_dir else orig_iterdir(self_p))
+        monkeypatch.setattr(
+            Path,
+            "iterdir",
+            lambda self_p: (_ for _ in ()).throw(OSError("perm")) if self_p == st.temp_dir else orig_iterdir(self_p),
+        )
         st.clean_orphan_spills()
         monkeypatch.undo()
 
@@ -374,7 +430,13 @@ def test_invalidate_normalization_artifacts_with_and_without_duckdb(tmp_path: Pa
         assert st.get_table_count("norm_cust") is None
         assert (state["normalize"]["status"], state["blocking"]["status"]) == ("stale", "stale")
         assert state["blocking"]["stale_reason"] == "Macro edited"
-        rem = st.get_duckdb_connection().execute("SELECT table_name FROM information_schema.tables WHERE table_schema='main' AND (starts_with(table_name, 'norm_') OR starts_with(table_name, 'tf_'))").fetchall()
+        rem = (
+            st.get_duckdb_connection()
+            .execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema='main' AND (starts_with(table_name, 'norm_') OR starts_with(table_name, 'tf_'))"
+            )
+            .fetchall()
+        )
         assert rem == []
 
     with ProjectStore.open_project(disk_dir, hydrate=False) as cold_st:
@@ -412,7 +474,9 @@ def test_hydration_version_sorting_unversioned_fallback(tmp_path: Path) -> None:
         (st2.pairs_dir / "readme.txt").write_text("ignore me", encoding="utf-8")
         pdir = st2.pairs_dir / "zzzz" / "scored" / "v_custom"
         pdir.mkdir(parents=True)
-        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [2.5]}), pdir / "part.parquet")
+        pq.write_table(
+            pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [2.5]}), pdir / "part.parquet"
+        )
         st2.write_config({**st2.read_config(), "active_model_version": "v99"})
         con2 = st2.get_duckdb_connection()
         assert con2.execute("SELECT cluster_id FROM clusters").fetchone() == ("c_base",)
@@ -433,7 +497,9 @@ def test_direct_duckdb_spill_cleanup_and_lex_alt_temp(tmp_path: Path, monkeypatc
         assert not (raw_st.temp_dir / "leftover.tmp").exists()
         cur_tmp = con.execute("SELECT current_setting('temp_directory')").fetchone()
         assert cur_tmp is not None
-        assert Path(str(cur_tmp[0])).resolve() == (alt_zzz / store_mod.hash16(str(raw_st.project_dir.resolve()))).resolve()
+        assert (
+            Path(str(cur_tmp[0])).resolve() == (alt_zzz / store_mod.hash16(str(raw_st.project_dir.resolve()))).resolve()
+        )
     finally:
         raw_st.close()
 
@@ -441,7 +507,9 @@ def test_direct_duckdb_spill_cleanup_and_lex_alt_temp(tmp_path: Path, monkeypatc
 def test_parents4_extensions_and_external_con_hydration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify empty ext dir error, parents[4]/resources discovery, pre-connect hydrate_views(con), and adhoc norm_ drop."""
     empty_app = tmp_path / "empty_app"
-    empty_ext = empty_app / "resources" / "duckdb_extensions" / f"v{duckdb.__version__}" / store_mod.duckdb_platform_dir()
+    empty_ext = (
+        empty_app / "resources" / "duckdb_extensions" / f"v{duckdb.__version__}" / store_mod.duckdb_platform_dir()
+    )
     empty_ext.mkdir(parents=True)
     monkeypatch.setenv("FUSED_APPDIR", str(empty_app))
     mc = duckdb.connect(":memory:")
@@ -471,7 +539,10 @@ def test_parents4_extensions_and_external_con_hydration(tmp_path: Path, monkeypa
         con = pre_hyd.get_duckdb_connection()
         con.execute("CREATE TABLE norm_adhoc AS SELECT 1 AS id")
         pre_hyd.invalidate_normalization_artifacts()
-        assert con.execute("SELECT table_name FROM information_schema.tables WHERE table_name='norm_adhoc'").fetchall() == []
+        assert (
+            con.execute("SELECT table_name FROM information_schema.tables WHERE table_name='norm_adhoc'").fetchall()
+            == []
+        )
     finally:
         pre_hyd.close()
 
@@ -482,15 +553,23 @@ def test_hydrate_sources_uses_file_row_number_and_falls_back_when_column_exists(
     with ProjectStore.open_project(proj_dir, hydrate=False) as st:
         pq.write_table(pa.table({"raw_id": ["u1", "u2"], "fn": ["Ada", "Bob"]}), st.sources_dir / "plain.parquet")
         pq.write_table(pa.table({"id": [10, 20], "fn": ["G", "H"]}), st.sources_dir / "unmapped.parquet")
-        pq.write_table(pa.table({"file_row_number": [70, 80], "fn": ["Cat", "Dan"]}), st.sources_dir / "has_frn.parquet")
-        pq.write_table(pa.table({"File_Row_Number": [90, 95], "fn": ["Eve", "Fay"]}), st.sources_dir / "has_frn_ci.parquet")
+        pq.write_table(
+            pa.table({"file_row_number": [70, 80], "fn": ["Cat", "Dan"]}), st.sources_dir / "has_frn.parquet"
+        )
+        pq.write_table(
+            pa.table({"File_Row_Number": [90, 95], "fn": ["Eve", "Fay"]}), st.sources_dir / "has_frn_ci.parquet"
+        )
         st.write_config({**st.read_config(), "sources": [{"name": "plain", "mapping": {"raw_id": "unique_id"}}]})
 
         con = st.get_duckdb_connection()
         mounted = st.hydrate_views(con)
         assert {"src_plain", "src_unmapped", "src_has_frn", "src_has_frn_ci"} <= set(mounted)
 
-        vdefs = dict(con.execute("SELECT view_name, sql FROM duckdb_views() WHERE view_name IN ('src_plain', 'src_unmapped', 'src_has_frn', 'src_has_frn_ci')").fetchall())
+        vdefs = dict(
+            con.execute(
+                "SELECT view_name, sql FROM duckdb_views() WHERE view_name IN ('src_plain', 'src_unmapped', 'src_has_frn', 'src_has_frn_ci')"
+            ).fetchall()
+        )
         for vname in ("src_plain", "src_unmapped"):
             assert "(file_row_number + 1) AS __row" in vdefs[vname]
             assert "file_row_number =" in vdefs[vname]
@@ -499,12 +578,21 @@ def test_hydrate_sources_uses_file_row_number_and_falls_back_when_column_exists(
 
         plain_desc = con.execute("DESCRIBE src_plain").fetchall()
         assert [(r[0], r[1]) for r in plain_desc] == [("__row", "BIGINT"), ("unique_id", "VARCHAR"), ("fn", "VARCHAR")]
-        assert con.execute("SELECT __row, unique_id, fn FROM src_plain ORDER BY __row").fetchall() == [(1, "u1", "Ada"), (2, "u2", "Bob")]
+        assert con.execute("SELECT __row, unique_id, fn FROM src_plain ORDER BY __row").fetchall() == [
+            (1, "u1", "Ada"),
+            (2, "u2", "Bob"),
+        ]
         unmapped_desc = con.execute("DESCRIBE src_unmapped").fetchall()
         assert [(r[0], r[1]) for r in unmapped_desc] == [("__row", "BIGINT"), ("id", "BIGINT"), ("fn", "VARCHAR")]
-        assert con.execute("SELECT __row, id, fn FROM src_unmapped ORDER BY __row").fetchall() == [(1, 10, "G"), (2, 20, "H")]
+        assert con.execute("SELECT __row, id, fn FROM src_unmapped ORDER BY __row").fetchall() == [
+            (1, 10, "G"),
+            (2, 20, "H"),
+        ]
 
-        for vname, expected_vals in (("src_has_frn", [(1, 70, "Cat"), (2, 80, "Dan")]), ("src_has_frn_ci", [(1, 90, "Eve"), (2, 95, "Fay")])):
+        for vname, expected_vals in (
+            ("src_has_frn", [(1, 70, "Cat"), (2, 80, "Dan")]),
+            ("src_has_frn_ci", [(1, 90, "Eve"), (2, 95, "Fay")]),
+        ):
             assert "row_number() OVER (ORDER BY " in vdefs[vname]
             assert ") AS __row" in vdefs[vname]
             assert "file_row_number=true" not in vdefs[vname]
@@ -515,16 +603,22 @@ def test_hydrate_sources_applies_mapping_in_fallback_branch(tmp_path: Path) -> N
     """Verify _hydrate_sources preserves column mapping when falling back from file_row_number=true."""
     proj_dir = tmp_path / "frn_mapped_fallback"
     with ProjectStore.open_project(proj_dir, hydrate=False) as st:
-        pq.write_table(pa.table({"file_row_number": [70, 80], "raw_id": ["m1", "m2"]}), st.sources_dir / "mapped_frn.parquet")
+        pq.write_table(
+            pa.table({"file_row_number": [70, 80], "raw_id": ["m1", "m2"]}), st.sources_dir / "mapped_frn.parquet"
+        )
         st.write_config({**st.read_config(), "sources": [{"name": "mapped_frn", "mapping": {"raw_id": "unique_id"}}]})
         con = st.get_duckdb_connection()
         st.hydrate_views(con)
         desc = [(r[0], r[1]) for r in con.execute("DESCRIBE src_mapped_frn").fetchall()]
         assert desc == [("__row", "BIGINT"), ("file_row_number", "BIGINT"), ("unique_id", "VARCHAR")]
-        assert con.execute("SELECT __row, file_row_number, unique_id FROM src_mapped_frn ORDER BY __row").fetchall() == [(1, 70, "m1"), (2, 80, "m2")]
+        assert con.execute(
+            "SELECT __row, file_row_number, unique_id FROM src_mapped_frn ORDER BY __row"
+        ).fetchall() == [(1, 70, "m1"), (2, 80, "m2")]
 
 
-def test_hydrate_views_ignores_parquet_dirs_logs_corrupt_files_and_lazy_udfs(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_hydrate_views_ignores_parquet_dirs_logs_corrupt_files_and_lazy_udfs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """Verify _valid_pqs skips .parquet directories (PA2-A2-01), hydrate_views logs corrupt artifacts & propagates closed con (PA1-A2-02), and store.py defers UDF imports (PA1-A2-06)."""
     import logging
     import subprocess
@@ -579,8 +673,13 @@ def test_f083_blocking_hash_change_drops_and_blocks_stale_scored_and_pool(tmp_pa
         old_pool = st.pairs_dir / "hash_old" / "pool"
         old_scored.mkdir(parents=True)
         old_pool.mkdir(parents=True)
-        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [4.0]}), old_scored / "part_0.parquet")
-        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [4.0]}), old_pool / "review_pool_v0001.parquet")
+        pq.write_table(
+            pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [4.0]}), old_scored / "part_0.parquet"
+        )
+        pq.write_table(
+            pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [4.0]}),
+            old_pool / "review_pool_v0001.parquet",
+        )
 
         st.write_config({**st.read_config(), "active_blocking_hash": "hash_old", "active_model_version": "v0001"})
         con = st.get_duckdb_connection()
@@ -594,7 +693,9 @@ def test_f083_blocking_hash_change_drops_and_blocks_stale_scored_and_pool(tmp_pa
         assert find_scored_parquets(st, "v0001") == []
         assert find_pool_parquets(st, "v0001") == []
         assert find_scored_source_for_con(con, st, "v0001", fallback_any=True, include_pool=True) is None
-        views = {str(r[0]) for r in con.execute("SELECT view_name FROM duckdb_views() WHERE schema_name = 'main'").fetchall()}
+        views = {
+            str(r[0]) for r in con.execute("SELECT view_name FROM duckdb_views() WHERE schema_name = 'main'").fetchall()
+        }
         assert "scored_pairs" not in views
         assert "scored_v0001" not in views
 
@@ -615,7 +716,13 @@ def test_f102_clean_orphan_spills_preserves_resumable_train_checkpoints_and_vali
     proj_dir = tmp_path / "f102_ckpts"
     with ProjectStore.open_project(proj_dir, project_name="TrainResume") as st:
         with st.uow() as s:
-            s.add_all([Job(id="j_train_run", kind="train_em", status="running"), Job(id="j_retrain_int", kind="retrain_round", status="interrupted"), Job(id="j_train_done", kind="train_em", status="done")])
+            s.add_all(
+                [
+                    Job(id="j_train_run", kind="train_em", status="running"),
+                    Job(id="j_retrain_int", kind="retrain_round", status="interrupted"),
+                    Job(id="j_train_done", kind="train_em", status="done"),
+                ]
+            )
         t_keep = st.temp_dir / "train_ckpt_j_train_run.json"
         r_keep = st.temp_dir / "retrain_ckpt_j_retrain_int.json"
         d_sweep = st.temp_dir / "train_ckpt_j_train_done.json"
@@ -636,7 +743,9 @@ def test_f102_clean_orphan_spills_preserves_resumable_train_checkpoints_and_vali
         assert not (reopened.temp_dir / "train_ckpt_j_train_done.json").exists()
         assert not (reopened.temp_dir / "duckdb_temp_spill.tmp").exists()
 
-        ctx2 = JobContext(job_id="j_train_run", kind="train_em", params={}, store=reopened, cancel_flag=threading.Event())
+        ctx2 = JobContext(
+            job_id="j_train_run", kind="train_em", params={}, store=reopened, cancel_flag=threading.Event()
+        )
         assert ctx2.is_checkpoint_done("estimate_u", "0") is True
         (reopened.temp_dir / "train_ckpt_j_train_run.json").write_text("{corrupt", encoding="utf-8")
         assert ctx2.is_checkpoint_done("estimate_u", "0") is False

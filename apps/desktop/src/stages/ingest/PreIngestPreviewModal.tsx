@@ -92,13 +92,28 @@ export function PreIngestPreviewModal({
       if (mountedRef.current && gen === fetchGenRef.current) {
         setDrafts((prev) => {
           const cur = prev[item.id];
-          return cur ? { ...prev, [item.id]: { ...cur, status: 'error', error: new Error('Engine client is not connected.') } } : prev;
+          return cur
+            ? {
+              ...prev,
+              [item.id]: {
+                ...cur,
+                status: 'error',
+                error: new Error('Engine client is not connected.')
+              }
+            }
+            : prev;
         });
       }
       return;
     }
     try {
-      const res = unwrap(await previewSourcePostApiV1SourcesPreviewPost({ file_path: item.path, limit: 50 }, { client }));
+      const res = unwrap(await previewSourcePostApiV1SourcesPreviewPost(
+        {
+          file_path: item.path,
+          limit: 50
+        },
+        { client }
+      ));
       if (!mountedRef.current || gen !== fetchGenRef.current) return;
       const cols = Array.isArray(res?.columns) ? res.columns : [];
       setDrafts((prev) => {
@@ -111,7 +126,12 @@ export function PreIngestPreviewModal({
             status: 'ready',
             preview: res,
             error: undefined,
-            uniqueIdCol: cur.uidTouched ? cur.uniqueIdCol : resolveDefaultUniqueId(cols, defaultsRef.current.uniqueIdCol),
+            uniqueIdCol: cur.uidTouched
+              ? cur.uniqueIdCol
+              : resolveDefaultUniqueId(
+                cols,
+                defaultsRef.current.uniqueIdCol
+              ),
             truthCol: cur.truthTouched ? cur.truthCol : resolveDefaultTruthCol(cols, defaultsRef.current.truthCol),
           },
         };
@@ -165,7 +185,8 @@ export function PreIngestPreviewModal({
     for (const item of items) {
       const raw = (drafts[item.id]?.name ?? item.name).trim();
       if (!raw) errors[item.id] = 'Source name is required.';
-      else if (!IDENTIFIER_RE.test(raw)) errors[item.id] = 'Use letters, numbers, and underscores starting with a letter or _.';
+      else if (!IDENTIFIER_RE.test(raw))
+        errors[item.id] = 'Use letters, numbers, and underscores starting with a letter or _.';
       else if ((counts.get(raw.toLowerCase()) ?? 0) > 1) errors[item.id] = 'Source names must be unique.';
     }
     return errors;
@@ -315,14 +336,25 @@ export function PreIngestPreviewModal({
             )}
 
             {activeDraft.status === 'error' && parsedError && (
-              <Alert color="red" role="alert" data-testid="preview-error-alert" icon={<AlertTriangle className="w-4 h-4" />} title="Preview failed">
+              <Alert
+                color="red"
+                role="alert"
+                data-testid="preview-error-alert"
+                icon={<AlertTriangle className="w-4 h-4" />}
+                title="Preview failed"
+              >
                 <Stack gap="xs">
                   <Text size="xs">{parsedError.summary}</Text>
                   {parsedError.remediation && (
                     <Text size="xs" c="dimmed">Remediation: {parsedError.remediation}</Text>
                   )}
                   <Group>
-                    <Button size="compact-xs" variant="default" leftSection={<RefreshCw className="w-3 h-3" />} onClick={handleRetry}>
+                    <Button
+                      size="compact-xs"
+                      variant="default"
+                      leftSection={<RefreshCw className="w-3 h-3" />}
+                      onClick={handleRetry}
+                    >
                       Retry
                     </Button>
                   </Group>
@@ -349,8 +381,13 @@ export function PreIngestPreviewModal({
                   </Group>
                 )}
 
-                {/* eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex */}
-                <div tabIndex={0} role="region" aria-label="Sample rows preview" className="max-h-64 overflow-auto border border-border rounded-md focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+                <div
+                  // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
+                  tabIndex={0}
+                  role="region"
+                  aria-label="Sample rows preview"
+                  className="max-h-64 overflow-auto border border-border rounded-md focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+                >
                   <Table striped highlightOnHover withColumnBorders className="text-xs font-mono">
                     <Table.Thead>
                       <Table.Tr>
@@ -387,7 +424,14 @@ export function PreIngestPreviewModal({
 
         <Group justify="flex-end" gap="xs" mt="xs">
           <Button size="xs" variant="default" onClick={onCancel}>Cancel</Button>
-          <Button size="xs" data-testid="confirm-ingest-btn" disabled={isAnyLoading || hasPreviewErrors || hasInvalidNames} onClick={handleConfirm}>
+          <Button
+            size="xs"
+            data-testid="confirm-ingest-btn"
+            disabled={isAnyLoading ||
+              hasPreviewErrors ||
+              hasInvalidNames}
+            onClick={handleConfirm}
+          >
             Confirm &amp; Import
           </Button>
         </Group>

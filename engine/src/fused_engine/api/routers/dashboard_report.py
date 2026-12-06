@@ -11,8 +11,19 @@ from typing import TYPE_CHECKING, Any, Literal
 from sqlalchemy import func, select, text
 
 from fused_engine.api.deps import write_safe_text_export
-from fused_engine.api.routers.dashboard_holdout import HoldoutEvalContext, compute_holdout_evaluation, compute_kish_effective_n, resolve_holdout_evaluation_context, resolve_single_holdout_src
-from fused_engine.api.routers.dashboard_stats import build_ci95, extract_holdout_bounds_and_cis, round_f1_and_delta, safe_float
+from fused_engine.api.routers.dashboard_holdout import (
+    HoldoutEvalContext,
+    compute_holdout_evaluation,
+    compute_kish_effective_n,
+    resolve_holdout_evaluation_context,
+    resolve_single_holdout_src,
+)
+from fused_engine.api.routers.dashboard_stats import (
+    build_ci95,
+    extract_holdout_bounds_and_cis,
+    round_f1_and_delta,
+    safe_float,
+)
 from fused_engine.schemas.review_outputs import EvaluationLineageSummary, HoldoutMetricsSummary, ReviewRoundHistoryItem
 from fused_engine.sqlutil import build_uk_rap_provenance
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound, version_variants
@@ -33,17 +44,35 @@ def _model_version_lookup(session: Any) -> dict[str, ModelVersion]:
 
 def _count_round_labels(session: Any) -> dict[str, int]:
     try:
-        rows = session.execute(text("SELECT round_id, COUNT(*) FROM labels_current WHERE round_id IS NOT NULL AND clerical_match_score IS NOT NULL GROUP BY round_id")).all()
+        rows = session.execute(
+            text(
+                "SELECT round_id, COUNT(*) FROM labels_current WHERE round_id IS NOT NULL AND clerical_match_score IS NOT NULL GROUP BY round_id"
+            )
+        ).all()
     except Exception:
-        rows = session.execute(select(Label.round_id, func.count(Label.id)).where(Label.round_id.is_not(None), Label.clerical_match_score.is_not(None)).group_by(Label.round_id)).all()
+        rows = session.execute(
+            select(Label.round_id, func.count(Label.id))
+            .where(Label.round_id.is_not(None), Label.clerical_match_score.is_not(None))
+            .group_by(Label.round_id)
+        ).all()
     return {str(rid): int(cnt) for rid, cnt in rows if rid}
 
 
-def _build_round_history_item(idx: int, rr: ReviewRound, ls_kinds: Mapping[str, str], lbl_counts: Mapping[str, int], mv_map: Mapping[str, ModelVersion]) -> ReviewRoundHistoryItem:
+def _build_round_history_item(
+    idx: int,
+    rr: ReviewRound,
+    ls_kinds: Mapping[str, str],
+    lbl_counts: Mapping[str, int],
+    mv_map: Mapping[str, ModelVersion],
+) -> ReviewRoundHistoryItem:
     kind = ls_kinds.get(rr.label_set_id)
-    is_ho = kind == "holdout" or bool(isinstance(rr.metrics_delta_json, Mapping) and rr.metrics_delta_json.get("kind") == "holdout_4band")
+    is_ho = kind == "holdout" or bool(
+        isinstance(rr.metrics_delta_json, Mapping) and rr.metrics_delta_json.get("kind") == "holdout_4band"
+    )
     out_ver = str(rr.model_out_version) if rr.model_out_version else None
-    out_f1, delta_f1 = round_f1_and_delta(mv_map.get(str(rr.model_in_version)), mv_map.get(out_ver) if out_ver else None, out_ver is not None)
+    out_f1, delta_f1 = round_f1_and_delta(
+        mv_map.get(str(rr.model_in_version)), mv_map.get(out_ver) if out_ver else None, out_ver is not None
+    )
     return ReviewRoundHistoryItem(
         round_id=str(rr.id),
         round_number=idx,
@@ -73,17 +102,39 @@ def build_round_history(session: Any) -> list[ReviewRoundHistoryItem]:
     return [_build_round_history_item(idx, rr, ls_kinds, lbl_counts, mv_map) for idx, rr in enumerate(rounds, start=1)]
 
 
-def resolve_report_holdout_contexts(session: Any, mode: str, rid: str | None, mv_blocking_hash: str | None, cur_row_counts: Mapping[str, int] | None) -> tuple[HoldoutEvalContext | None, HoldoutEvalContext | None]:
+def resolve_report_holdout_contexts(
+    session: Any, mode: str, rid: str | None, mv_blocking_hash: str | None, cur_row_counts: Mapping[str, int] | None
+) -> tuple[HoldoutEvalContext | None, HoldoutEvalContext | None]:
     if mode == "auto" and rid is None:
-        fresh_ctx = resolve_holdout_evaluation_context(session, holdout_round_id=None, mv_blocking_hash=mv_blocking_hash, cur_row_counts=cur_row_counts, skip_stale=True)
-        ho_ctx = fresh_ctx or resolve_holdout_evaluation_context(session, holdout_round_id=None, mv_blocking_hash=mv_blocking_hash, cur_row_counts=cur_row_counts, skip_stale=False)
+        fresh_ctx = resolve_holdout_evaluation_context(
+            session,
+            holdout_round_id=None,
+            mv_blocking_hash=mv_blocking_hash,
+            cur_row_counts=cur_row_counts,
+            skip_stale=True,
+        )
+        ho_ctx = fresh_ctx or resolve_holdout_evaluation_context(
+            session,
+            holdout_round_id=None,
+            mv_blocking_hash=mv_blocking_hash,
+            cur_row_counts=cur_row_counts,
+            skip_stale=False,
+        )
         return ho_ctx, fresh_ctx
-    ho_ctx = resolve_holdout_evaluation_context(session, holdout_round_id=rid, mv_blocking_hash=mv_blocking_hash, cur_row_counts=cur_row_counts, skip_stale=False)
+    ho_ctx = resolve_holdout_evaluation_context(
+        session,
+        holdout_round_id=rid,
+        mv_blocking_hash=mv_blocking_hash,
+        cur_row_counts=cur_row_counts,
+        skip_stale=False,
+    )
     err_ctx = ho_ctx if (mode == "holdout" or (ho_ctx is not None and not ho_ctx.stale)) else None
     return ho_ctx, err_ctx
 
 
-def _holdout_summary_from_metrics(holdout_ctx: HoldoutEvalContext, ho_m: Mapping[str, Any], single_src: str | None) -> HoldoutMetricsSummary:
+def _holdout_summary_from_metrics(
+    holdout_ctx: HoldoutEvalContext, ho_m: Mapping[str, Any], single_src: str | None
+) -> HoldoutMetricsSummary:
     f1_v = safe_float(ho_m.get("f1", 0.0))
     raw_ci = ho_m.get("f1_ci95")
     ci_v = safe_float(raw_ci) if isinstance(raw_ci, (int, float)) and math.isfinite(float(raw_ci)) else None
@@ -112,12 +163,24 @@ def _holdout_summary_from_metrics(holdout_ctx: HoldoutEvalContext, ho_m: Mapping
 
 
 def build_holdout_summary(
-    store: ProjectStore, mv: ModelVersion | None, cfg: Mapping[str, Any], holdout_ctx: HoldoutEvalContext | None, threshold_w: float, *, con: Any = None, precomputed_metrics: Mapping[str, float] | None = None, single_src: str | None = None
+    store: ProjectStore,
+    mv: ModelVersion | None,
+    cfg: Mapping[str, Any],
+    holdout_ctx: HoldoutEvalContext | None,
+    threshold_w: float,
+    *,
+    con: Any = None,
+    precomputed_metrics: Mapping[str, float] | None = None,
+    single_src: str | None = None,
 ) -> HoldoutMetricsSummary | None:
     if holdout_ctx is None or not holdout_ctx.rows:
         return None
     if precomputed_metrics is not None:
-        eff_src = single_src if single_src is not None else (resolve_single_holdout_src(con, cfg) if con is not None else None)
+        eff_src = (
+            single_src
+            if single_src is not None
+            else (resolve_single_holdout_src(con, cfg) if con is not None else None)
+        )
         return _holdout_summary_from_metrics(holdout_ctx, precomputed_metrics, eff_src)
     if con is not None:
         with contextlib.suppress(Exception):
@@ -131,7 +194,9 @@ def build_holdout_summary(
     return None
 
 
-def build_report_lineage(cfg: Mapping[str, Any], mv: ModelVersion | None, threshold_w: float) -> EvaluationLineageSummary:
+def build_report_lineage(
+    cfg: Mapping[str, Any], mv: ModelVersion | None, threshold_w: float
+) -> EvaluationLineageSummary:
     prov = build_uk_rap_provenance(dict(cfg), seed=mv.seed if mv is not None else None)
     prob_val = 1.0 / (1.0 + math.pow(2.0, -max(-60.0, min(60.0, threshold_w))))
     return EvaluationLineageSummary(
@@ -150,7 +215,15 @@ def build_report_lineage(cfg: Mapping[str, Any], mv: ModelVersion | None, thresh
 
 
 def render_markdown_report(
-    generated_at: str, project_name: str, link_mode: str, kpis: DashboardKpisResponse, cm: ClusterMetricsDetailResponse, ho: HoldoutMetricsSummary | None, lineage: EvaluationLineageSummary, total_errors: int, blind_locked: bool
+    generated_at: str,
+    project_name: str,
+    link_mode: str,
+    kpis: DashboardKpisResponse,
+    cm: ClusterMetricsDetailResponse,
+    ho: HoldoutMetricsSummary | None,
+    lineage: EvaluationLineageSummary,
+    total_errors: int,
+    blind_locked: bool,
 ) -> str:
     lines = [
         f"# FUSE Evaluation Report — {project_name}",
@@ -179,10 +252,26 @@ def render_markdown_report(
         f"- **Mean Cluster Density:** {cm.density_summary.mean_density:.4f}",
     ]
     if ho is not None:
-        ci_txt = f" ±{ho.f1_ci95:.4f}" if ho.f1_ci95 is not None else (f" [{ho.ci_95.lower:.4f}, {ho.ci_95.upper:.4f}]" if ho.ci_95 is not None else "")
-        lines.extend(["", "## Horvitz-Thompson Stratified Holdout", "", f"- **Holdout F1:** {ho.f1:.4f}{ci_txt} (`n={ho.sample_size}`, `n_eff={ho.effective_sample_size}`)"])
+        ci_txt = (
+            f" ±{ho.f1_ci95:.4f}"
+            if ho.f1_ci95 is not None
+            else (f" [{ho.ci_95.lower:.4f}, {ho.ci_95.upper:.4f}]" if ho.ci_95 is not None else "")
+        )
+        lines.extend(
+            [
+                "",
+                "## Horvitz-Thompson Stratified Holdout",
+                "",
+                f"- **Holdout F1:** {ho.f1:.4f}{ci_txt} (`n={ho.sample_size}`, `n_eff={ho.effective_sample_size}`)",
+            ]
+        )
     if blind_locked:
-        lines.extend(["", "> **Blind Holdout Lock Active:** Pairwise error drill-down is omitted until holdout annotation completes."])
+        lines.extend(
+            [
+                "",
+                "> **Blind Holdout Lock Active:** Pairwise error drill-down is omitted until holdout annotation completes.",
+            ]
+        )
     else:
         lines.extend(["", f"- **Total Benchmark Discrepancy Pairs:** {total_errors:,}"])
     return "\n".join(lines) + "\n"
@@ -191,7 +280,11 @@ def render_markdown_report(
 def _format_html_holdout_block(ho: HoldoutMetricsSummary | None) -> str:
     if ho is None:
         return ""
-    ci_str = f" &plusmn; {ho.f1_ci95:.4f}" if ho.f1_ci95 is not None else (f" [{ho.ci_95.lower:.4f}, {ho.ci_95.upper:.4f}]" if ho.ci_95 is not None else "")
+    ci_str = (
+        f" &plusmn; {ho.f1_ci95:.4f}"
+        if ho.f1_ci95 is not None
+        else (f" [{ho.ci_95.lower:.4f}, {ho.ci_95.upper:.4f}]" if ho.ci_95 is not None else "")
+    )
     return f"<section><h2>Horvitz-Thompson Holdout</h2><p>F1: <strong>{ho.f1:.4f}{ci_str}</strong> (P={ho.precision:.4f}, R={ho.recall:.4f}, n={ho.sample_size})</p></section>"
 
 
@@ -199,7 +292,10 @@ def _format_html_errors_block(errors: Sequence[BenchmarkErrorPair], blind_locked
     if blind_locked:
         return "<p class='notice'>Blind holdout lock active: pairwise error records hidden.</p>"
     esc = html.escape
-    err_rows = "".join(f"<tr><td>{esc(e.src_l)}:{esc(e.left_id)}</td><td>{esc(e.src_r)}:{esc(e.right_id)}</td><td>{esc(e.error_type)}</td><td>{e.match_weight:.2f}</td></tr>" for e in errors[:25])
+    err_rows = "".join(
+        f"<tr><td>{esc(e.src_l)}:{esc(e.left_id)}</td><td>{esc(e.src_r)}:{esc(e.right_id)}</td><td>{esc(e.error_type)}</td><td>{e.match_weight:.2f}</td></tr>"
+        for e in errors[:25]
+    )
     if not err_rows:
         return ""
     return f"<section><h2>Top Discrepancy Pairs</h2><table><thead><tr><th>Left</th><th>Right</th><th>Type</th><th>Weight</th></tr></thead><tbody>{err_rows}</tbody></table></section>"
@@ -236,9 +332,23 @@ def render_offline_html_report(
     )
 
 
-def maybe_write_report_dest(destination_path: str | None, report_format: Literal["html", "md"] | None, html_rep: str, md_rep: str, store: ProjectStore) -> None:
+def maybe_write_report_dest(
+    destination_path: str | None,
+    report_format: Literal["html", "md"] | None,
+    html_rep: str,
+    md_rep: str,
+    store: ProjectStore,
+) -> None:
     if destination_path is None:
         return
-    eff_fmt: Literal["html", "md"] = report_format or ("md" if destination_path.strip().lower().endswith(".md") else "html")
+    eff_fmt: Literal["html", "md"] = report_format or (
+        "md" if destination_path.strip().lower().endswith(".md") else "html"
+    )
     allowed = (".md",) if eff_fmt == "md" else (".html", ".htm")
-    write_safe_text_export(destination_path, allowed, md_rep if eff_fmt == "md" else html_rep, store, error_code="INVALID_REPORT_DESTINATION")
+    write_safe_text_export(
+        destination_path,
+        allowed,
+        md_rep if eff_fmt == "md" else html_rep,
+        store,
+        error_code="INVALID_REPORT_DESTINATION",
+    )

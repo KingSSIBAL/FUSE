@@ -43,7 +43,14 @@ def _register_hypothesis_profiles() -> None:
     hyp_settings.register_profile("dev", max_examples=50, deadline=None)
     hyp_settings.register_profile("ci", max_examples=200, deadline=None, derandomize=True)
     hyp_settings.register_profile("nightly", max_examples=1000, deadline=None)
-    hyp_settings.register_profile("mutate", max_examples=5, deadline=None, derandomize=True, database=None, phases=(Phase.explicit, Phase.generate))
+    hyp_settings.register_profile(
+        "mutate",
+        max_examples=5,
+        deadline=None,
+        derandomize=True,
+        database=None,
+        phases=(Phase.explicit, Phase.generate),
+    )
     default_profile = "ci" if os.environ.get("CI") else "dev"
     hyp_settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", default_profile))
 
@@ -53,7 +60,11 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         return
     kept, deselected = [], []
     for item in items:
-        if "monte_carlo" in item.name or "mc_coverage" in item.name or item.name == "test_static_splink_compat_scanner_and_repo_hygiene_tools":
+        if (
+            "monte_carlo" in item.name
+            or "mc_coverage" in item.name
+            or item.name == "test_static_splink_compat_scanner_and_repo_hygiene_tools"
+        ):
             deselected.append(item)
         else:
             kept.append(item)
@@ -65,7 +76,11 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 _register_hypothesis_profiles()
 
 _JSON_VALUE_STRATEGY: st.SearchStrategy[Any] = st.recursive(
-    st.none() | st.booleans() | st.integers(-1000, 1000) | st.floats(allow_nan=False, allow_infinity=False, width=32) | st.text(max_size=16),
+    st.none()
+    | st.booleans()
+    | st.integers(-1000, 1000)
+    | st.floats(allow_nan=False, allow_infinity=False, width=32)
+    | st.text(max_size=16),
     lambda ch: st.lists(ch, max_size=3) | st.dictionaries(st.text(max_size=8), ch, max_size=3),
     max_leaves=6,
 )
@@ -119,17 +134,28 @@ def _float_strategy(metadata: tuple[Any, ...]) -> st.SearchStrategy[float]:
     for item in metadata:
         if (v := _num_attr(item, "ge")) is not None and (min_val is None or v > min_val):
             min_val, exclude_min = v, False
-        if (v := _num_attr(item, "gt")) is not None and (min_val is None or v > min_val or (v == min_val and not exclude_min)):
+        if (v := _num_attr(item, "gt")) is not None and (
+            min_val is None or v > min_val or (v == min_val and not exclude_min)
+        ):
             min_val, exclude_min = v, True
         if (v := _num_attr(item, "le")) is not None and (max_val is None or v < max_val):
             max_val, exclude_max = v, False
-        if (v := _num_attr(item, "lt")) is not None and (max_val is None or v < max_val or (v == max_val and not exclude_max)):
+        if (v := _num_attr(item, "lt")) is not None and (
+            max_val is None or v < max_val or (v == max_val and not exclude_max)
+        ):
             max_val, exclude_max = v, True
     if min_val is None:
         min_val = -1000.0 if max_val is None else min(-1000.0, max_val - 1000.0)
     if max_val is None:
         max_val = max(1000.0, min_val + 1000.0)
-    return st.floats(min_value=min_val, max_value=max_val, exclude_min=exclude_min, exclude_max=exclude_max, allow_nan=False, allow_infinity=False)
+    return st.floats(
+        min_value=min_val,
+        max_value=max_val,
+        exclude_min=exclude_min,
+        exclude_max=exclude_max,
+        allow_nan=False,
+        allow_infinity=False,
+    )
 
 
 def _len_bounds(metadata: tuple[Any, ...]) -> tuple[int, int | None]:
@@ -143,7 +169,9 @@ def _str_strategy(metadata: tuple[Any, ...]) -> st.SearchStrategy[str]:
     patterns = [str(pat) for item in metadata if (pat := getattr(item, "pattern", None)) is not None]
     if patterns:
         strat = st.from_regex(patterns[0], fullmatch=True)
-        return strat.filter(lambda s: len(s) >= lo and (hi is None or len(s) <= hi)) if lo > 0 or hi is not None else strat
+        return (
+            strat.filter(lambda s: len(s) >= lo and (hi is None or len(s) <= hi)) if lo > 0 or hi is not None else strat
+        )
     capped_hi = min(hi, max(lo, 24)) if hi is not None else max(lo, 16)
     return st.text(min_size=lo, max_size=capped_hi)
 
@@ -291,7 +319,9 @@ def isolate_engine_test_state() -> Generator[None, None, None]:
             set_active_store(None)
             invalidate_cache_sync()
             for folder in (engine_dir, repo_root):
-                leaked = [p for p in folder.iterdir() if p.name.endswith((".duckdb", ".duckdb.wal", ".sqlite", ".parquet"))]
+                leaked = [
+                    p for p in folder.iterdir() if p.name.endswith((".duckdb", ".duckdb.wal", ".sqlite", ".parquet"))
+                ]
                 assert not leaked, f"Database leakage detected in {folder}: {leaked}"
 
 
@@ -373,5 +403,7 @@ async def client(app: FastAPI) -> AsyncGenerator[AsyncClient, None]:
     """Canonical AsyncClient for app targeting loopback Host with Bearer auth."""
     tok = (os.environ.get("FUSED_TOKEN") or "").strip() or _DEFAULT_TEST_TOKEN
     transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://127.0.0.1", headers={"Authorization": f"Bearer {tok}"}) as c:
+    async with AsyncClient(
+        transport=transport, base_url="http://127.0.0.1", headers={"Authorization": f"Bearer {tok}"}
+    ) as c:
         yield c

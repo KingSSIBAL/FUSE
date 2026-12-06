@@ -3,7 +3,15 @@ import CodeMirror, { EditorView, keymap, oneDark, oneDarkHighlightStyle } from '
 import { sql } from '@codemirror/lang-sql';
 import { useUIStore } from '@/state/useUIStore';
 
-export interface SqlCodeEditorProps { value: string; onChange: (value: string) => void; onSubmit?: (() => void) | undefined; ariaLabel: string; placeholder?: string | undefined; }
+export interface SqlCodeEditorProps {
+  value: string;
+  onChange: (value: string) => void;
+  onSubmit?: (() => void) |
+  undefined;
+  ariaLabel: string;
+  placeholder?: string |
+  undefined;
+}
 
 const wcagDarkTheme = (() => {
   const rules = oneDarkHighlightStyle.module?.getRules() ?? '';
@@ -20,13 +28,49 @@ const wcagDarkTheme = (() => {
   return [oneDark, EditorView.theme(spec, { dark: true })];
 })();
 
-export default function SqlCodeEditorInner({ value, onChange, onSubmit, ariaLabel, placeholder }: SqlCodeEditorProps): React.JSX.Element {
+export default function SqlCodeEditorInner({
+  value,
+  onChange,
+  onSubmit,
+  ariaLabel,
+  placeholder
+}: SqlCodeEditorProps): React.JSX.Element {
   const theme = useUIStore((s) => s.theme);
   const submitRef = useRef(onSubmit);
   submitRef.current = onSubmit;
-  const extensions = useMemo(() => [sql(), EditorView.contentAttributes.of({ 'aria-label': ariaLabel }), keymap.of([{ key: 'Mod-Enter', run: () => { submitRef.current?.(); return true; } }])], [ariaLabel]);
+  const extensions = useMemo(
+    () => [
+      sql(),
+      EditorView.contentAttributes.of({ 'aria-label': ariaLabel }),
+      keymap.of([{
+        key: 'Mod-Enter',
+        run: () => {
+          submitRef.current?.();
+          return true;
+        }
+      }])
+    ],
+    [ariaLabel]
+  );
 
   return (
-    <CodeMirror value={value} height="56px" theme={theme === 'light' ? 'light' : wcagDarkTheme} extensions={extensions} {...(placeholder !== undefined ? { placeholder } : {})} basicSetup={{ lineNumbers: false, foldGutter: false, highlightActiveLine: false }} onChange={onChange} className="flex-1 font-mono text-xs bg-background border border-border focus-within:border-ring rounded overflow-hidden" />
+    <CodeMirror
+      value={value}
+      height="56px"
+      theme={theme === 'light'
+        ? 'light'
+        : wcagDarkTheme}
+      extensions={extensions}
+      {...(placeholder !== undefined
+        ? { placeholder }
+        : {})}
+      basicSetup={{
+        lineNumbers: false,
+        foldGutter: false,
+        highlightActiveLine: false
+      }}
+      onChange={onChange}
+      className="flex-1 font-mono text-xs bg-background border border-border focus-within:border-ring rounded overflow-hidden"
+    />
   );
 }

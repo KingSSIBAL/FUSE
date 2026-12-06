@@ -42,12 +42,38 @@ export function WaterfallChartViewer({
   const activeVer = useUIStore((s) => s.projectMetadata?.activeModelVersion);
   const resolvedVer = modelVersion != null && modelVersion !== '' ? modelVersion : activeVer;
   const modelKey = resolvedVer != null && resolvedVer !== '' ? String(resolvedVer) : undefined;
-  const holdoutInProgress = useReviewStore((s) => s.queueSource === 'holdout' && s.candidatePairs.length > 0 && s.labelledCount < s.candidatePairs.length);
+  const holdoutInProgress = useReviewStore((s) => s.queueSource === 'holdout' &&
+    s.candidatePairs.length > 0 &&
+    s.labelledCount < s.candidatePairs.length);
 
   const [sel, setSel] = useState<{ proj: string | null; idx: number }>({ proj: selectedProject, idx: 0 });
-  const [draft, setDraft] = useState<{ proj: string | null; uidL: string; uidR: string; srcL: string; srcR: string }>({ proj: selectedProject, uidL: '', uidR: '', srcL: '', srcR: '' });
+  const [draft, setDraft] = useState<{
+    proj: string |
+    null;
+    uidL: string;
+    uidR: string;
+    srcL: string;
+    srcR: string
+  }>({
+    proj: selectedProject,
+    uidL: '',
+    uidR: '',
+    srcL: '',
+    srcR: ''
+  });
   const propSig = `${String(uid_l ?? '')}:::${src_l ?? ''}:::${String(uid_r ?? '')}:::${src_r ?? ''}`;
-  const [customPair, setCustomPair] = useState<{ proj: string | null; propSig: string; uidL: string; uidR: string; srcL?: string | undefined; srcR?: string | undefined } | null>(null);
+  const [customPair, setCustomPair] = useState<{
+    proj: string |
+    null;
+    propSig: string;
+    uidL: string;
+    uidR: string;
+    srcL?: string |
+    undefined;
+    srcR?: string |
+    undefined
+  } |
+    null>(null);
 
   const { data: sourceNames = [] } = useQuery({
     queryKey: [...queryKeys.projects.config(selectedProject ?? undefined), 'waterfall-sources'],
@@ -68,9 +94,24 @@ export function WaterfallChartViewer({
   const idx = sel.proj === selectedProject ? sel.idx : 0;
   const draftL = draft.proj === selectedProject ? draft.uidL : '';
   const draftR = draft.proj === selectedProject ? draft.uidR : '';
-  const draftSrcL = draft.proj === selectedProject && draft.srcL && sourceNames.includes(draft.srcL) ? draft.srcL : (sourceNames[0] ?? '');
-  const draftSrcR = draft.proj === selectedProject && draft.srcR && sourceNames.includes(draft.srcR) ? draft.srcR : (sourceNames[1] ?? sourceNames[0] ?? '');
-  const activeCustom = !holdoutInProgress && customPair?.proj === selectedProject && customPair.propSig === propSig ? customPair : null;
+  const draftSrcL = draft.proj === selectedProject &&
+    draft.srcL &&
+    sourceNames.includes(draft.srcL)
+    ? draft.srcL
+    : (sourceNames[0] ??
+      '');
+  const draftSrcR = draft.proj === selectedProject &&
+    draft.srcR &&
+    sourceNames.includes(draft.srcR)
+    ? draft.srcR
+    : (sourceNames[1] ??
+      sourceNames[0] ??
+      '');
+  const activeCustom = !holdoutInProgress &&
+    customPair?.proj === selectedProject &&
+    customPair.propSig === propSig
+    ? customPair
+    : null;
   const needsPreview = !activeCustom && (uid_l === undefined || uid_r === undefined);
 
   const { data: previewPairs = [] } = useQuery({
@@ -78,7 +119,15 @@ export function WaterfallChartViewer({
     queryFn: async () => {
       if (!client) return [];
       try {
-        const r = unwrap(await previewScoredPairsApiV1PredictPairsGet({ limit: 25, ...(modelKey ? { model_version: modelKey } : {}) }, { client })) as { rows?: PreviewPairRow[] };
+        const r = unwrap(await previewScoredPairsApiV1PredictPairsGet(
+          {
+            limit: 25,
+            ...(modelKey
+              ? { model_version: modelKey }
+              : {})
+          },
+          { client }
+        )) as { rows?: PreviewPairRow[] };
         return Array.isArray(r?.rows) ? r.rows : [];
       } catch {
         return [];
@@ -96,7 +145,18 @@ export function WaterfallChartViewer({
 
   const { data: chartRes, isFetching } = useQuery({
     queryKey: [
-      ...queryKeys.charts.spec('waterfall', { record_l: effL !== undefined ? String(effL) : undefined, record_r: effR !== undefined ? String(effR) : undefined, modelVersion: modelKey }),
+      ...queryKeys.charts.spec(
+        'waterfall',
+        {
+          record_l: effL !== undefined
+            ? String(effL)
+            : undefined,
+          record_r: effR !== undefined
+            ? String(effR)
+            : undefined,
+          modelVersion: modelKey
+        }
+      ),
       effSrcL, effSrcR, selectedProject, Boolean(activeCustom),
     ],
     queryFn: async (): Promise<{ spec: VisualizationSpec | null; error: string | null; blindLocked: boolean }> => {
@@ -114,7 +174,15 @@ export function WaterfallChartViewer({
         if (err instanceof ApiError && err.problem?.code === 'HOLDOUT_BLIND_LOCKED') {
           return { spec: null, error: null, blindLocked: true };
         }
-        return { spec: null, error: activeCustom ? (err instanceof Error ? err.message : String(err)) : null, blindLocked: false };
+        return {
+          spec: null,
+          error: activeCustom
+            ? (err instanceof Error
+              ? err.message
+              : String(err))
+            : null,
+          blindLocked: false
+        };
       }
     },
     enabled: Boolean(client) && !holdoutInProgress && effL !== undefined && effR !== undefined,
@@ -125,7 +193,12 @@ export function WaterfallChartViewer({
 
   if (holdoutInProgress || chartRes?.blindLocked) {
     return (
-      <div role="status" aria-label="No pair selected for waterfall breakdown" className="flex flex-col items-center justify-center p-8 border border-border rounded bg-muted/60 text-muted-foreground text-xs" style={{ minHeight: height }}>
+      <div
+        role="status"
+        aria-label="No pair selected for waterfall breakdown"
+        className="flex flex-col items-center justify-center p-8 border border-border rounded bg-muted/60 text-muted-foreground text-xs"
+        style={{ minHeight: height }}
+      >
         <Activity className="w-6 h-6 mb-2 text-subtle" />
         <span>Blind holdout active: waterfall breakdown and pair lookup are quarantined until holdout labeling completes.</span>
       </div>
@@ -163,32 +236,115 @@ export function WaterfallChartViewer({
               onChange={(e) => setSel({ proj: selectedProject, idx: Number(e.currentTarget.value) })}
               data={previewPairs.map((p, i) => ({
                 value: String(i),
-                label: `${p.source_dataset_l ? `${p.source_dataset_l}:` : ''}${String(p.join_key_l)} ↔ ${p.source_dataset_r ? `${p.source_dataset_r}:` : ''}${String(p.join_key_r)} (${formatWeight(p.match_weight, true)})`,
+                label: `${p.source_dataset_l
+                  ? `${p.source_dataset_l}:`
+                  : ''}${String(p.join_key_l)} ↔ ${p.source_dataset_r
+                    ? `${p.source_dataset_r}:`
+                    : ''}${String(p.join_key_r)} (${formatWeight(
+                      p.match_weight,
+                      true
+                    )})`,
               }))}
             />
           )}
         </div>
-        {net !== undefined && <span className="font-mono tabular-nums">Net Match Weight: <span className="font-bold text-primary">{formatWeight(net, true)}</span></span>}
+        {net !== undefined &&
+          <span className="font-mono tabular-nums">Net Match Weight: <span className="font-bold text-primary">
+            {formatWeight(
+              net,
+              true
+            )}
+          </span></span>}
       </div>
       <form onSubmit={submitLookup} className="px-1">
         <Group gap="xs" align="flex-end" wrap="wrap">
           {multiSource && (
-            <NativeSelect size="xs" w={120} aria-label="Left source dataset" data={sourceNames} value={draftSrcL} onChange={(e) => setDraft({ proj: selectedProject, uidL: draftL, uidR: draftR, srcL: e.currentTarget.value, srcR: draftSrcR })} />
+            <NativeSelect
+              size="xs"
+              w={120}
+              aria-label="Left source dataset"
+              data={sourceNames}
+              value={draftSrcL}
+              onChange={(e) => setDraft({
+                proj: selectedProject,
+                uidL: draftL,
+                uidR: draftR,
+                srcL: e.currentTarget.value,
+                srcR: draftSrcR
+              })}
+            />
           )}
-          <TextInput size="xs" w={140} placeholder="uid_l" aria-label="Lookup left record ID" value={draftL} onChange={(e) => setDraft({ proj: selectedProject, uidL: e.currentTarget.value, uidR: draftR, srcL: draftSrcL, srcR: draftSrcR })} />
+          <TextInput
+            size="xs"
+            w={140}
+            placeholder="uid_l"
+            aria-label="Lookup left record ID"
+            value={draftL}
+            onChange={(e) => setDraft({
+              proj: selectedProject,
+              uidL: e.currentTarget.value,
+              uidR: draftR,
+              srcL: draftSrcL,
+              srcR: draftSrcR
+            })}
+          />
           {multiSource && (
-            <NativeSelect size="xs" w={120} aria-label="Right source dataset" data={sourceNames} value={draftSrcR} onChange={(e) => setDraft({ proj: selectedProject, uidL: draftL, uidR: draftR, srcL: draftSrcL, srcR: e.currentTarget.value })} />
+            <NativeSelect
+              size="xs"
+              w={120}
+              aria-label="Right source dataset"
+              data={sourceNames}
+              value={draftSrcR}
+              onChange={(e) => setDraft({
+                proj: selectedProject,
+                uidL: draftL,
+                uidR: draftR,
+                srcL: draftSrcL,
+                srcR: e.currentTarget.value
+              })}
+            />
           )}
-          <TextInput size="xs" w={140} placeholder="uid_r" aria-label="Lookup right record ID" value={draftR} onChange={(e) => setDraft({ proj: selectedProject, uidL: draftL, uidR: e.currentTarget.value, srcL: draftSrcL, srcR: draftSrcR })} />
-          <Button type="submit" size="xs" variant="default" disabled={!draftL.trim() || !draftR.trim()} leftSection={<Search size={12} />}>Inspect Pair</Button>
+          <TextInput
+            size="xs"
+            w={140}
+            placeholder="uid_r"
+            aria-label="Lookup right record ID"
+            value={draftR}
+            onChange={(e) => setDraft({
+              proj: selectedProject,
+              uidL: draftL,
+              uidR: e.currentTarget.value,
+              srcL: draftSrcL,
+              srcR: draftSrcR
+            })}
+          />
+          <Button
+            type="submit"
+            size="xs"
+            variant="default"
+            disabled={!draftL.trim() ||
+              !draftR.trim()}
+            leftSection={<Search size={12} />}
+          >Inspect Pair</Button>
           {activeCustom && (
-            <Button type="button" size="xs" variant="subtle" leftSection={<X size={12} />} onClick={() => setCustomPair(null)}>Clear</Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="subtle"
+              leftSection={<X size={12} />}
+              onClick={() => setCustomPair(null)}
+            >Clear</Button>
           )}
         </Group>
       </form>
       {chartRes?.error && <Alert color="orange" icon={<AlertCircle size={14} />} role="alert">{chartRes.error}</Alert>}
       {showEmpty ? (
-        <div role="status" aria-label="No pair selected for waterfall breakdown" className="flex flex-col items-center justify-center p-8 border border-border rounded bg-muted/60 text-muted-foreground text-xs" style={{ minHeight: height }}>
+        <div
+          role="status"
+          aria-label="No pair selected for waterfall breakdown"
+          className="flex flex-col items-center justify-center p-8 border border-border rounded bg-muted/60 text-muted-foreground text-xs"
+          style={{ minHeight: height }}
+        >
           <Activity className="w-6 h-6 mb-2 text-subtle" />
           <span>No pair selected for waterfall breakdown. Enter a pair above or select a candidate pair to inspect match weights.</span>
         </div>

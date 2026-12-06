@@ -6,7 +6,14 @@ export type PipelineStage = 'projects' | 'ingest' | 'matching' | 'review' | 'out
 export type StageStatus = 'not_started' | 'ready' | 'done' | 'stale' | 'running' | 'locked';
 export type ThemeMode = 'light' | 'dark';
 export type ThemePreference = 'light' | 'dark' | 'system';
-export type ModalType = 'intro' | 'new_project' | 'splink_preset' | 'shortcuts' | 'command_palette' | 'sql_console' | 'about' | 'docs';
+export type ModalType = 'intro' |
+  'new_project' |
+  'splink_preset' |
+  'shortcuts' |
+  'command_palette' |
+  'sql_console' |
+  'about' |
+  'docs';
 export interface DocsModalPayload {
   tab?: 'quickstart' | 'stages' | 'glossary' | 'sql' | undefined;
   stage?: PipelineStage | undefined;
@@ -19,13 +26,76 @@ export type OutputsSubStep = 'clusters' | 'graph' | 'export' | 'incremental';
 export type ProjectsSubStep = 'recent' | 'settings' | 'list';
 export type PipelineSubStep = IngestSubStep | MatchingSubStep | ReviewSubStep | OutputsSubStep | ProjectsSubStep;
 export type LinkMode = 'dedupe_only' | 'link_only' | 'link_and_dedupe';
-export interface StageStatusRecord { status: StageStatus; reason?: string | undefined; origin?: StaleOriginStage | undefined; }
-export interface NextStepGuidance { message: string; actionLabel: string; targetStage: PipelineStage; targetSubStep?: PipelineSubStep | undefined; runsAction?: boolean | undefined; }
-export interface ProjectMetadata { id: string; name: string; path: string; linkMode: LinkMode; seed?: number | undefined; activeModelVersion: string | number | null; isModelApplied: boolean; hasSources: boolean; isProfiled: boolean; isNormalized: boolean; hasModel: boolean; hasPredictions: boolean; hasClusters: boolean; labelCount: number; totalRows?: number | undefined; decisionThreshold?: number | undefined; }
+export interface StageStatusRecord {
+  status: StageStatus;
+  reason?: string |
+  undefined;
+  origin?: StaleOriginStage |
+  undefined;
+}
+export interface NextStepGuidance {
+  message: string;
+  actionLabel: string;
+  targetStage: PipelineStage;
+  targetSubStep?: PipelineSubStep |
+  undefined;
+  runsAction?: boolean |
+  undefined;
+}
+export interface ProjectMetadata {
+  id: string;
+  name: string;
+  path: string;
+  linkMode: LinkMode;
+  seed?: number |
+  undefined;
+  activeModelVersion: string |
+  number |
+  null;
+  isModelApplied: boolean;
+  hasSources: boolean;
+  isProfiled: boolean;
+  isNormalized: boolean;
+  hasModel: boolean;
+  hasPredictions: boolean;
+  hasClusters: boolean;
+  labelCount: number;
+  totalRows?: number |
+  undefined;
+  decisionThreshold?: number |
+  undefined;
+}
 export interface IncrementalBridgeClusterSnap { id: string; matchWeight?: number | undefined; }
-export interface IncrementalBridgeItemSnap { id: string; incomingRecordId: string; sourceDataset: string; recordSummary: string; candidateClusters: IncrementalBridgeClusterSnap[]; status: 'pending' | 'resolved'; resolution?: string | undefined; modelVersion?: string | undefined; }
-export interface IncrementalStatsSnap { newRecordsIngested: number; directlyAttached: number; newSingletons: number; bridgeItemsQueued: number; }
-export interface IncrementalSessionSnapshot { projectId: string | null; bridges: IncrementalBridgeItemSnap[]; stats: IncrementalStatsSnap; filePath: string; sourceName: string; modelVersion: string; userPickedModel: boolean; hasRunStats: boolean; }
+export interface IncrementalBridgeItemSnap {
+  id: string;
+  incomingRecordId: string;
+  sourceDataset: string;
+  recordSummary: string;
+  candidateClusters: IncrementalBridgeClusterSnap[];
+  status: 'pending' |
+  'resolved';
+  resolution?: string |
+  undefined;
+  modelVersion?: string |
+  undefined;
+}
+export interface IncrementalStatsSnap {
+  newRecordsIngested: number;
+  directlyAttached: number;
+  newSingletons: number;
+  bridgeItemsQueued: number;
+}
+export interface IncrementalSessionSnapshot {
+  projectId: string |
+  null;
+  bridges: IncrementalBridgeItemSnap[];
+  stats: IncrementalStatsSnap;
+  filePath: string;
+  sourceName: string;
+  modelVersion: string;
+  userPickedModel: boolean;
+  hasRunStats: boolean;
+}
 
 export interface UIState {
   activeStage: PipelineStage;
@@ -75,17 +145,108 @@ const FUSE_THEME_KEY = 'fuse_theme';
 const FUSE_FIT_ZOOM_KEY = 'fuse_fit_to_screen_zoom';
 const FUSE_FIT_ZOOM_NOTICE_KEY = 'fuse_fit_zoom_notice_dismissed';
 
-const SUB_STEPS: Record<PipelineStage, string> = { projects: 'list', ingest: 'sources', matching: 'blocking', review: 'queue', outputs: 'clusters' };
-const LOCKED_STATUSES: Record<PipelineStage, StageStatusRecord> = { projects: { status: 'ready' }, ingest: { status: 'locked', reason: 'Open or create a project first' }, matching: { status: 'locked', reason: 'Complete data ingestion and normalization first' }, review: { status: 'locked', reason: 'Train a model and score candidate pairs first' }, outputs: { status: 'locked', reason: 'Execute clustering at threshold first' } };
-const CLEARED = { selectedProject: null, currentProjectId: null, projectMetadata: null, activeStage: 'projects' as PipelineStage, stageStatuses: LOCKED_STATUSES, isFocusMode: false, pendingAction: null, manualThresholdProject: null as string | null, activeSubStep: SUB_STEPS, incrementalSession: null as IncrementalSessionSnapshot | null };
+const SUB_STEPS: Record<PipelineStage, string> = {
+  projects: 'list',
+  ingest: 'sources',
+  matching: 'blocking',
+  review: 'queue',
+  outputs: 'clusters'
+};
+const LOCKED_STATUSES: Record<PipelineStage, StageStatusRecord> = {
+  projects: { status: 'ready' },
+  ingest: {
+    status: 'locked',
+    reason: 'Open or create a project first'
+  },
+  matching: {
+    status: 'locked',
+    reason: 'Complete data ingestion and normalization first'
+  },
+  review: {
+    status: 'locked',
+    reason: 'Train a model and score candidate pairs first'
+  },
+  outputs: {
+    status: 'locked',
+    reason: 'Execute clustering at threshold first'
+  }
+};
+const CLEARED = {
+  selectedProject: null,
+  currentProjectId: null,
+  projectMetadata: null,
+  activeStage: 'projects' as PipelineStage,
+  stageStatuses: LOCKED_STATUSES,
+  isFocusMode: false,
+  pendingAction: null,
+  manualThresholdProject: null as string |
+    null,
+  activeSubStep: SUB_STEPS,
+  incrementalSession: null as IncrementalSessionSnapshot |
+    null
+};
 const normVer = (v: string | number): string => String(v).replace(/^v/i, '') || '1';
 let projectStateEpoch = 0;
 let systemThemeCleanup: (() => void) | null = null;
 
 export const getProjectStateEpoch = (): number => projectStateEpoch;
 
-const makeMeta = (id: string): ProjectMetadata => ({ id, name: 'Untitled Project', path: '', linkMode: 'dedupe_only', seed: 42, activeModelVersion: null, isModelApplied: false, hasSources: false, isProfiled: false, isNormalized: false, hasModel: false, hasPredictions: false, hasClusters: false, labelCount: 0 });
-const deriveStatuses = (m: ProjectMetadata): Record<PipelineStage, StageStatusRecord> => { const mr = m.hasSources && m.isNormalized; return { projects: { status: 'done' }, ingest: { status: m.hasSources ? (m.isNormalized ? 'done' : 'ready') : 'ready' }, matching: { status: mr ? (m.hasClusters ? 'done' : 'ready') : 'locked', reason: mr ? undefined : 'Complete ingestion first' }, review: { status: m.hasPredictions ? 'ready' : 'locked', reason: m.hasPredictions ? undefined : 'Score candidate pairs first' }, outputs: { status: m.hasClusters ? 'ready' : 'locked', reason: m.hasClusters ? undefined : 'Run clustering first' } }; };
+const makeMeta = (id: string): ProjectMetadata => ({
+  id,
+  name: 'Untitled Project',
+  path: '',
+  linkMode: 'dedupe_only',
+  seed: 42,
+  activeModelVersion: null,
+  isModelApplied: false,
+  hasSources: false,
+  isProfiled: false,
+  isNormalized: false,
+  hasModel: false,
+  hasPredictions: false,
+  hasClusters: false,
+  labelCount: 0
+});
+const deriveStatuses = (m: ProjectMetadata): Record<PipelineStage, StageStatusRecord> => {
+  const mr = m.hasSources &&
+    m.isNormalized;
+  return {
+    projects: { status: 'done' },
+    ingest: {
+      status: m.hasSources
+        ? (m.isNormalized
+          ? 'done'
+          : 'ready')
+        : 'ready'
+    },
+    matching: {
+      status: mr
+        ? (m.hasClusters
+          ? 'done'
+          : 'ready')
+        : 'locked',
+      reason: mr
+        ? undefined
+        : 'Complete ingestion first'
+    },
+    review: {
+      status: m.hasPredictions
+        ? 'ready'
+        : 'locked',
+      reason: m.hasPredictions
+        ? undefined
+        : 'Score candidate pairs first'
+    },
+    outputs: {
+      status: m.hasClusters
+        ? 'ready'
+        : 'locked',
+      reason: m.hasClusters
+        ? undefined
+        : 'Run clustering first'
+    }
+  };
+};
 
 function readStorage(key: string): string | null {
   try {
@@ -125,7 +286,10 @@ function bindSystemThemeListener(onChange: (isDark: boolean) => void): ThemeMode
 
 export function detectCompactScaledScreen(): boolean {
   if (typeof window === 'undefined' || !window.screen) return false;
-  return window.screen.width > 0 && window.screen.width <= 1400 && window.devicePixelRatio >= 1.2 && window.innerWidth < 1200;
+  return window.screen.width > 0 &&
+    window.screen.width <= 1400 &&
+    window.devicePixelRatio >= 1.2 &&
+    window.innerWidth < 1200;
 }
 
 function applyDocumentZoom(enabled: boolean): void {
@@ -164,7 +328,9 @@ export const useUIStore = create<UIState>()((set, get) => {
     set({ themePreference: pref, theme: pref });
   };
 
-  const initialEffectiveTheme: ThemeMode = initialPref === 'system' ? bindSystemThemeListener(syncSystemScheme) : initialPref;
+  const initialEffectiveTheme: ThemeMode = initialPref === 'system'
+    ? bindSystemThemeListener(syncSystemScheme)
+    : initialPref;
 
   return {
     ...CLEARED,
@@ -194,24 +360,133 @@ export const useUIStore = create<UIState>()((set, get) => {
       applyDocumentZoom(nextZoom.fitToScreenZoom);
       set(nextZoom);
     },
-    isStageUnlocked: (st) => { const { selectedProject, projectMetadata: m } = get(); return st === 'projects' ? true : !selectedProject || !m ? false : st === 'ingest' ? true : st === 'matching' ? m.hasSources && m.isNormalized : st === 'review' ? m.hasPredictions : m.hasClusters; },
-    setActiveStage: (stage, subStep) => { if (!get().isStageUnlocked(stage)) return false; set((s) => ({ activeStage: stage, activeSubStep: subStep ? { ...s.activeSubStep, [stage]: subStep } : s.activeSubStep, isFocusMode: stage === 'review' ? s.isFocusMode : false })); return true; },
+    isStageUnlocked: (st) => {
+      const {
+        selectedProject,
+        projectMetadata: m
+      } = get();
+      return st === 'projects'
+        ? true
+        : !selectedProject ||
+          !m
+          ? false
+          : st === 'ingest'
+            ? true
+            : st === 'matching'
+              ? m.hasSources &&
+              m.isNormalized
+              : st === 'review'
+                ? m.hasPredictions
+                : m.hasClusters;
+    },
+    setActiveStage: (
+      stage,
+      subStep
+    ) => {
+      if (!get().isStageUnlocked(stage))
+        return false;
+      set((s) => ({
+        activeStage: stage,
+        activeSubStep: subStep
+          ? {
+            ...s.activeSubStep,
+            [stage]: subStep
+          }
+          : s.activeSubStep,
+        isFocusMode: stage === 'review'
+          ? s.isFocusMode
+          : false
+      }));
+      return true;
+    },
     setActiveSubStep: (stage, subStep) => set((s) => ({ activeSubStep: { ...s.activeSubStep, [stage]: subStep } })),
-    setSelectedProject: (id, metadata) => { if (!id) { projectStateEpoch += 1; set(CLEARED); return; } const switched = id !== get().selectedProject; if (switched) projectStateEpoch += 1; const m = metadata ?? makeMeta(id), reset = switched ? { isFocusMode: false, pendingAction: null, manualThresholdProject: null, activeSubStep: SUB_STEPS, incrementalSession: null } : {}; set({ selectedProject: id, currentProjectId: id, projectMetadata: m, activeStage: 'ingest', stageStatuses: deriveStatuses(m), ...reset }); },
+    setSelectedProject: (
+      id,
+      metadata
+    ) => {
+      if (!id) {
+        projectStateEpoch += 1;
+        set(CLEARED);
+        return;
+      }
+      const switched = id !== get().selectedProject;
+      if (switched)
+        projectStateEpoch += 1;
+      const m = metadata ??
+        makeMeta(id),
+        reset = switched
+          ? {
+            isFocusMode: false,
+            pendingAction: null,
+            manualThresholdProject: null,
+            activeSubStep: SUB_STEPS,
+            incrementalSession: null
+          }
+          : {};
+      set({
+        selectedProject: id,
+        currentProjectId: id,
+        projectMetadata: m,
+        activeStage: 'ingest',
+        stageStatuses: deriveStatuses(m),
+        ...reset
+      });
+    },
     updateProjectMetadata: (partial) => set((s) => {
       if (!s.projectMetadata) return s;
       const meta = { ...s.projectMetadata, ...partial }, derived = deriveStatuses(meta), next = { ...s.stageStatuses };
-      for (const st of Object.keys(derived) as PipelineStage[]) if (derived[st].status === 'locked' || (next[st].status !== 'stale' && next[st].status !== 'running')) next[st] = derived[st];
+      for (const st of Object.keys(derived) as PipelineStage[])
+        if (derived[st].status === 'locked' ||
+          (next[st].status !== 'stale' &&
+            next[st].status !== 'running'))
+          next[st] = derived[st];
       const prevVer = s.projectMetadata.activeModelVersion, nextVer = meta.activeModelVersion;
-      const clearManual = (prevVer != null && nextVer != null && normVer(nextVer) !== normVer(prevVer)) || (!s.projectMetadata.isModelApplied && meta.isModelApplied);
+      const clearManual = (prevVer != null &&
+        nextVer != null &&
+        normVer(nextVer) !== normVer(prevVer)) ||
+        (!s.projectMetadata.isModelApplied &&
+          meta.isModelApplied);
       return { projectMetadata: meta, stageStatuses: next, ...(clearManual ? { manualThresholdProject: null } : {}) };
     }),
-    setStageStatus: (stage, status, reason, origin) => set((s) => ({ stageStatuses: { ...s.stageStatuses, [stage]: { status, reason, ...(origin ? { origin } : {}) } } })),
+    setStageStatus: (
+      stage,
+      status,
+      reason,
+      origin
+    ) => set((s) => ({
+      stageStatuses: {
+        ...s.stageStatuses,
+        [stage]: {
+          status,
+          reason,
+          ...(origin
+            ? { origin }
+            : {})
+        }
+      }
+    })),
     setManualThresholdProject: (manualThresholdProject) => set({ manualThresholdProject }),
-    openModal: (modalId, payload = null) => set({ activeModal: modalId, modalPayload: payload, commandPaletteOpen: modalId === 'command_palette' }),
+    openModal: (
+      modalId,
+      payload = null
+    ) => set({
+      activeModal: modalId,
+      modalPayload: payload,
+      commandPaletteOpen: modalId === 'command_palette'
+    }),
     closeModal: () => set({ activeModal: null, modalPayload: null, commandPaletteOpen: false }),
-    setCommandPaletteOpen: (open) => set((s) => ({ commandPaletteOpen: open, activeModal: open ? 'command_palette' : (s.activeModal === 'command_palette' ? null : s.activeModal) })),
-    setSidebarCollapsed: (collapsed) => { if (get().sidebarCollapsed !== collapsed) set({ sidebarCollapsed: collapsed }); },
+    setCommandPaletteOpen: (open) => set((s) => ({
+      commandPaletteOpen: open,
+      activeModal: open
+        ? 'command_palette'
+        : (s.activeModal === 'command_palette'
+          ? null
+          : s.activeModal)
+    })),
+    setSidebarCollapsed: (collapsed) => {
+      if (get().sidebarCollapsed !== collapsed)
+        set({ sidebarCollapsed: collapsed });
+    },
     toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
     setFocusMode: (isFocusMode) => set({ isFocusMode }),
     setPendingAction: (pendingAction) => set({ pendingAction }),
@@ -238,22 +513,99 @@ export const useUIStore = create<UIState>()((set, get) => {
     getNextStepGuidance: () => {
       const { selectedProject, projectMetadata: m } = get();
       if (!selectedProject || !m) return null;
-      if (!m.hasSources) return { message: 'Add your first CSV, Excel, or Parquet dataset to begin linkage.', actionLabel: 'Import Source', targetStage: 'ingest', targetSubStep: 'sources' };
-      if (!m.isProfiled) return { message: 'Source imported. Profile columns to detect distinct values and null rates.', actionLabel: 'Profile Columns', targetStage: 'ingest', targetSubStep: 'profile' };
-      if (!m.isNormalized) return { message: 'Column profiles ready. Configure cleaning macros and synonym rules.', actionLabel: 'Configure Normalization', targetStage: 'ingest', targetSubStep: 'macros' };
-      if (!m.hasModel) return { message: 'Data normalized. Configure blocking rules and train initial Splink model.', actionLabel: 'Train Model', targetStage: 'matching', targetSubStep: 'training', runsAction: true };
-      if (!m.hasPredictions || !m.hasClusters) return { message: 'Model trained. Run pre-flight checks and score candidate record pairs.', actionLabel: 'Predict & Cluster', targetStage: 'matching', targetSubStep: 'predict', runsAction: true };
-      if (m.isModelApplied && get().stageStatuses.outputs.status === 'stale') return { message: get().stageStatuses.outputs.reason || 'Model updated. Re-run Predict & Cluster to update clusters.', actionLabel: 'Predict & Cluster', targetStage: 'matching', targetSubStep: 'predict', runsAction: true };
-      if (Math.max(m.labelCount, useReviewStore.getState().labelledCount) === 0) return { message: 'Candidate pairs scored. Review high-uncertainty pairs in Focus Mode.', actionLabel: 'Start Review Round', targetStage: 'review', targetSubStep: 'queue', runsAction: true };
-      if (!m.isModelApplied) return { message: 'Review round completed. Retrain model parameters and apply updated weights.', actionLabel: 'Apply Model', targetStage: 'review', targetSubStep: 'rounds' };
-      return m.hasClusters ? { message: 'Entity clusters resolved. Export cluster tables and model package.', actionLabel: 'Export Results', targetStage: 'outputs', targetSubStep: 'export' } : null;
+      if (!m.hasSources)
+        return {
+          message: 'Add your first CSV, Excel, or Parquet dataset to begin linkage.',
+          actionLabel: 'Import Source',
+          targetStage: 'ingest',
+          targetSubStep: 'sources'
+        };
+      if (!m.isProfiled)
+        return {
+          message: 'Source imported. Profile columns to detect distinct values and null rates.',
+          actionLabel: 'Profile Columns',
+          targetStage: 'ingest',
+          targetSubStep: 'profile'
+        };
+      if (!m.isNormalized)
+        return {
+          message: 'Column profiles ready. Configure cleaning macros and synonym rules.',
+          actionLabel: 'Configure Normalization',
+          targetStage: 'ingest',
+          targetSubStep: 'macros'
+        };
+      if (!m.hasModel)
+        return {
+          message: 'Data normalized. Configure blocking rules and train initial Splink model.',
+          actionLabel: 'Train Model',
+          targetStage: 'matching',
+          targetSubStep: 'training',
+          runsAction: true
+        };
+      if (!m.hasPredictions ||
+        !m.hasClusters)
+        return {
+          message: 'Model trained. Run pre-flight checks and score candidate record pairs.',
+          actionLabel: 'Predict & Cluster',
+          targetStage: 'matching',
+          targetSubStep: 'predict',
+          runsAction: true
+        };
+      if (m.isModelApplied &&
+        get().stageStatuses.outputs.status === 'stale')
+        return {
+          message: get().stageStatuses.outputs.reason ||
+            'Model updated. Re-run Predict & Cluster to update clusters.',
+          actionLabel: 'Predict & Cluster',
+          targetStage: 'matching',
+          targetSubStep: 'predict',
+          runsAction: true
+        };
+      if (Math.max(
+        m.labelCount,
+        useReviewStore.getState().labelledCount
+      ) === 0)
+        return {
+          message: 'Candidate pairs scored. Review high-uncertainty pairs in Focus Mode.',
+          actionLabel: 'Start Review Round',
+          targetStage: 'review',
+          targetSubStep: 'queue',
+          runsAction: true
+        };
+      if (!m.isModelApplied)
+        return {
+          message: 'Review round completed. Retrain model parameters and apply updated weights.',
+          actionLabel: 'Apply Model',
+          targetStage: 'review',
+          targetSubStep: 'rounds'
+        };
+      return m.hasClusters
+        ? {
+          message: 'Entity clusters resolved. Export cluster tables and model package.',
+          actionLabel: 'Export Results',
+          targetStage: 'outputs',
+          targetSubStep: 'export'
+        }
+        : null;
     },
   };
 });
 
 registerStaleHandler((stage, reason) => {
   if (stage === 'normalize') useUIStore.getState().updateProjectMetadata({ isNormalized: false });
-  const targets: readonly PipelineStage[] = stage === 'review' ? ['outputs'] : stage === 'train' || stage === 'predict' ? ['review', 'outputs'] : ['matching', 'review', 'outputs'];
+  const targets: readonly PipelineStage[] = stage === 'review'
+    ? ['outputs']
+    : stage === 'train' ||
+      stage === 'predict'
+      ? [
+        'review',
+        'outputs'
+      ]
+      : [
+        'matching',
+        'review',
+        'outputs'
+      ];
   for (const st of targets) {
     if (useUIStore.getState().isStageUnlocked(st)) useUIStore.getState().setStageStatus(st, 'stale', reason, stage);
   }

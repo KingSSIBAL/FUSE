@@ -3,7 +3,11 @@ import { isTauri } from '@tauri-apps/api/core';
 export async function copyToClipboard(text: string): Promise<boolean> {
   const safe = typeof text === 'string' ? text : '';
   if (isTauri()) {
-    try { const { writeText } = await import('@tauri-apps/plugin-clipboard-manager'); await writeText(safe); return true; }
+    try {
+      const { writeText } = await import('@tauri-apps/plugin-clipboard-manager');
+      await writeText(safe);
+      return true;
+    }
     catch (err) { console.warn('[clipboard] Tauri writeText failed:', err); }
   }
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
@@ -27,7 +31,14 @@ export function sanitizeClipboardSelection(selection: string): string {
     .join('\n');
 }
 
-export function handleGridCopy(e: { clipboardData: { setData: (format: string, data: string) => void }; preventDefault: () => void }, selection: string | undefined): boolean {
+export function handleGridCopy(
+  e: {
+    clipboardData: { setData: (format: string, data: string) => void };
+    preventDefault: () => void
+  },
+  selection: string |
+    undefined
+): boolean {
   if (!selection) return false;
   e.clipboardData.setData('text/plain', sanitizeClipboardSelection(selection));
   e.preventDefault();

@@ -14,7 +14,12 @@ import pytest
 
 from fused_engine.blocking import extract_metablocking_columns
 from fused_engine.predict import compute_blocking_hash, get_scored_cache_dir, run_predict_job
-from fused_engine.review import compute_oasis_f1_propensities, compute_oasis_f1_propensities_duckdb, estimate_active_inference_metrics, estimate_active_inference_metrics_duckdb
+from fused_engine.review import (
+    compute_oasis_f1_propensities,
+    compute_oasis_f1_propensities_duckdb,
+    estimate_active_inference_metrics,
+    estimate_active_inference_metrics_duckdb,
+)
 from fused_engine.schemas import MetablockingConfig, ProjectConfigV1
 from fused_engine.storage.models import ModelVersion
 from fused_engine.storage.store import ProjectStore
@@ -51,22 +56,42 @@ def _seed_project(tmp_path: Path) -> ProjectStore:
             # 12 noise records sharing mega-block city='METRO'
             *[(str(i), f"Noise{i}", f"Other{i}", f"P{i}", "METRO") for i in range(7, 19)],
         ]
-        con.execute("CREATE TABLE norm_people (unique_id VARCHAR, first_name VARCHAR, surname VARCHAR, postcode VARCHAR, city VARCHAR)")
+        con.execute(
+            "CREATE TABLE norm_people (unique_id VARCHAR, first_name VARCHAR, surname VARCHAR, postcode VARCHAR, city VARCHAR)"
+        )
         con.executemany("INSERT INTO norm_people VALUES (?, ?, ?, ?, ?)", rows)
     comparisons = [
         {
             "output_column_name": "first_name",
             "comparison_levels": [
-                {"sql_condition": "first_name_l IS NULL OR first_name_r IS NULL", "label_for_charts": "Null", "is_null_level": True},
-                {"sql_condition": "first_name_l = first_name_r", "label_for_charts": "Exact", "m_probability": 0.9, "u_probability": 0.05},
+                {
+                    "sql_condition": "first_name_l IS NULL OR first_name_r IS NULL",
+                    "label_for_charts": "Null",
+                    "is_null_level": True,
+                },
+                {
+                    "sql_condition": "first_name_l = first_name_r",
+                    "label_for_charts": "Exact",
+                    "m_probability": 0.9,
+                    "u_probability": 0.05,
+                },
                 {"sql_condition": "ELSE", "label_for_charts": "Else", "m_probability": 0.1, "u_probability": 0.95},
             ],
         },
         {
             "output_column_name": "surname",
             "comparison_levels": [
-                {"sql_condition": "surname_l IS NULL OR surname_r IS NULL", "label_for_charts": "Null", "is_null_level": True},
-                {"sql_condition": "surname_l = surname_r", "label_for_charts": "Exact", "m_probability": 0.92, "u_probability": 0.02},
+                {
+                    "sql_condition": "surname_l IS NULL OR surname_r IS NULL",
+                    "label_for_charts": "Null",
+                    "is_null_level": True,
+                },
+                {
+                    "sql_condition": "surname_l = surname_r",
+                    "label_for_charts": "Exact",
+                    "m_probability": 0.92,
+                    "u_probability": 0.02,
+                },
                 {"sql_condition": "ELSE", "label_for_charts": "Else", "m_probability": 0.08, "u_probability": 0.98},
             ],
         },
@@ -76,7 +101,10 @@ def _seed_project(tmp_path: Path) -> ProjectStore:
             "name": "MetaBlocking OASIS E2E",
             "link_mode": "dedupe",
             "sources": [{"name": "people", "unique_id_col": "unique_id"}],
-            "blocking": [{"id": "b_surname", "rule_sql": "l.surname = r.surname", "enabled": True}, {"id": "b_city", "rule_sql": "l.city = r.city", "enabled": True}],
+            "blocking": [
+                {"id": "b_surname", "rule_sql": "l.surname = r.surname", "enabled": True},
+                {"id": "b_city", "rule_sql": "l.city = r.city", "enabled": True},
+            ],
             "comparisons": comparisons,
             "metablocking": MetablockingConfig(enabled=False, method="arcs_rcnp", k=2, max_block_size=5).model_dump(),
         }
@@ -90,7 +118,16 @@ def _seed_project(tmp_path: Path) -> ProjectStore:
         "blocking_rules_to_generate_predictions": ["l.surname = r.surname", "l.city = r.city"],
     }
     with store.get_sqlite_session() as session:
-        session.add(ModelVersion(version="v1", kind="em", settings_json=settings_json, threshold_weight=0.0, applied=True, created_at=datetime.now(UTC)))
+        session.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                settings_json=settings_json,
+                threshold_weight=0.0,
+                applied=True,
+                created_at=datetime.now(UTC),
+            )
+        )
         session.commit()
     return store
 
@@ -115,7 +152,9 @@ def test_block_metablock_predict_oasis_e2e(tmp_path: Path) -> None:
     run_predict_job(_make_job_ctx(store, {"model_version": "v1", "mode": "full", "score_floor": -100.0}))
 
     with contextlib.closing(store.get_duckdb_cursor()) as con:
-        mb_hash = compute_blocking_hash(con, {"people": "norm_people"}, cfg["blocking"], link_type="dedupe_only", metablocking=cfg["metablocking"])
+        mb_hash = compute_blocking_hash(
+            con, {"people": "norm_people"}, cfg["blocking"], link_type="dedupe_only", metablocking=cfg["metablocking"]
+        )
         assert mb_hash != raw_hash
         mb_scored_files = sorted(get_scored_cache_dir(store.project_dir, mb_hash, "v1").glob("*.parquet"))
         mb_count = sum(pq.read_metadata(f).num_rows for f in mb_scored_files)
@@ -129,12 +168,16 @@ def test_block_metablock_predict_oasis_e2e(tmp_path: Path) -> None:
         assert n_pop == mb_count
         db_props = [float(r[0]) for r in con.execute(f"SELECT propensity FROM {prop_tbl} ORDER BY row_idx").fetchall()]
         pop_probs = [float(r[0]) for r in con.execute(src_sql).fetchall()]
-        assert db_props == pytest.approx(compute_oasis_f1_propensities(pop_probs, threshold_p=0.5, exploration_floor=0.15), rel=1e-9, abs=1e-9)
+        assert db_props == pytest.approx(
+            compute_oasis_f1_propensities(pop_probs, threshold_p=0.5, exploration_floor=0.15), rel=1e-9, abs=1e-9
+        )
 
         # Sample all 3 pruned true-match pairs with their OASIS propensities
         sample_rows = [(pop_probs[i], 1.0, db_props[i]) for i in range(n_pop)]
         oasis_db = estimate_active_inference_metrics_duckdb(con, src_sql, sample_rows, threshold_p=0.5)
-        oasis_py = estimate_active_inference_metrics(pop_probs, list(range(n_pop)), [1] * n_pop, db_props, threshold_p=0.5)
+        oasis_py = estimate_active_inference_metrics(
+            pop_probs, list(range(n_pop)), [1] * n_pop, db_props, threshold_p=0.5
+        )
         for key in ("tp", "fp", "fn", "total_matches", "precision", "recall", "f1"):
             assert math.isfinite(oasis_db[key])
             assert oasis_db[key] == pytest.approx(oasis_py[key], rel=1e-9, abs=1e-9)

@@ -12,7 +12,12 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from fused_engine.cluster import incremental as inc_mod
-from fused_engine.cluster.incremental import SequentialEC2STMonitor, compute_prior_shift_bits, match_cluster_ids_hungarian, update_online_em_m_gated
+from fused_engine.cluster.incremental import (
+    SequentialEC2STMonitor,
+    compute_prior_shift_bits,
+    match_cluster_ids_hungarian,
+    update_online_em_m_gated,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -66,7 +71,12 @@ def test_hungarian_handles_empty_disjoint_and_merge_cases() -> None:
 def test_sequential_ec2st_null_safety_under_stationary_stream() -> None:
     rng = random.Random(101)
     ref = _sample_gamma_batch(rng, 400, drift=False)
-    monitor = SequentialEC2STMonitor(ref, feature_names=("gamma_first_name", "gamma_surname", "gamma_dob", "gamma_postcode", "gamma_email"), alpha=0.05, seed=7)
+    monitor = SequentialEC2STMonitor(
+        ref,
+        feature_names=("gamma_first_name", "gamma_surname", "gamma_dob", "gamma_postcode", "gamma_email"),
+        alpha=0.05,
+        seed=7,
+    )
 
     steps = [monitor.update(_sample_gamma_batch(rng, 80, drift=False)) for _ in range(25)]
 
@@ -246,7 +256,9 @@ def test_ec2st_split_disjointness_and_step1_defaults() -> None:
     assert len(mon10._ref_train) == 5
     assert {tuple(r) for r in mon10._ref_eval}.isdisjoint({tuple(r) for r in mon10._ref_train})
     assert mon10._scales[0] > 1.0
-    assert mon10._standardize([10.0, 20.0]) == pytest.approx([(10.0 - mon10._means[0]) / mon10._scales[0], (20.0 - mon10._means[1]) / mon10._scales[1]])
+    assert mon10._standardize([10.0, 20.0]) == pytest.approx(
+        [(10.0 - mon10._means[0]) / mon10._scales[0], (20.0 - mon10._means[1]) / mon10._scales[1]]
+    )
 
     s1 = mon10.update([[50.0, 100.0], [60.0, 120.0]])
     assert s1.step == 1
@@ -288,7 +300,9 @@ def test_ec2st_ties_resampling_boundaries_and_feature_ties() -> None:
     with pytest.raises(ValueError, match="alternatives"):
         SequentialEC2STMonitor(ref10, alternatives=(1.0,))
 
-    mon_tie = SequentialEC2STMonitor([[0.0, 1.0, 2.0], [1.0, 2.0, 3.0]], feature_names=("z_feat", "a_feat", "m_feat"), seed=1)
+    mon_tie = SequentialEC2STMonitor(
+        [[0.0, 1.0, 2.0], [1.0, 2.0, 3.0]], feature_names=("z_feat", "a_feat", "m_feat"), seed=1
+    )
     assert mon_tie.top_drift_features(k=2) == [("a_feat", 0.0), ("m_feat", 0.0)]
 
 
@@ -374,10 +388,11 @@ def test_stack_e_inclusive_endpoints_and_component_size_boundary() -> None:
     m_ad0, u_ad0 = update_online_em_m_gated(0.5, 0.6, 0, alpha_decay=0.0)
     assert u_ad0 is True
     assert m_ad0 == pytest.approx(0.6)
-    assert match_cluster_ids_hungarian({"c1": {f"a{i}" for i in range(10)}, "c2": {f"b{i}" for i in range(4)}}, [{f"a{i}" for i in range(6)} | {f"b{i}" for i in range(4)}, {f"a{i}" for i in range(6, 10)}], max_component_size=4) == [
-        "c2",
-        "c1",
-    ]
+    assert match_cluster_ids_hungarian(
+        {"c1": {f"a{i}" for i in range(10)}, "c2": {f"b{i}" for i in range(4)}},
+        [{f"a{i}" for i in range(6)} | {f"b{i}" for i in range(4)}, {f"a{i}" for i in range(6, 10)}],
+        max_component_size=4,
+    ) == ["c2", "c1"]
     with pytest.raises(ValueError, match="reference_vectors"):
         inc_mod._ref_moments([[]])
     with pytest.raises(ValueError, match="reference_vectors"):
@@ -435,7 +450,9 @@ def _partition_pair_strategy(draw: st.DrawFn) -> tuple[dict[str, set[str]], list
 
 @given(data=_partition_pair_strategy())
 @settings(max_examples=40, deadline=None)
-def test_property_hungarian_bijection_and_permutation_invariance(data: tuple[dict[str, set[str]], list[set[str]], list[int]]) -> None:
+def test_property_hungarian_bijection_and_permutation_invariance(
+    data: tuple[dict[str, set[str]], list[set[str]], list[int]],
+) -> None:
     """Property (W3-S3-06): Hungarian matching is injective on assigned IDs, overlaps > 0, and is permutation-invariant."""
     old_clusters, new_clusters, perm = data
     assigned = match_cluster_ids_hungarian(old_clusters, new_clusters)
@@ -452,14 +469,30 @@ def test_property_hungarian_bijection_and_permutation_invariance(data: tuple[dic
 
 
 @given(
-    ref_vals=st.lists(st.tuples(st.floats(-5.0, 5.0, allow_nan=False, allow_infinity=False), st.floats(-5.0, 5.0, allow_nan=False, allow_infinity=False)), min_size=4, max_size=16),
-    batch_vals=st.lists(st.tuples(st.floats(-5.0, 5.0, allow_nan=False, allow_infinity=False), st.floats(-5.0, 5.0, allow_nan=False, allow_infinity=False)), min_size=2, max_size=10),
+    ref_vals=st.lists(
+        st.tuples(
+            st.floats(-5.0, 5.0, allow_nan=False, allow_infinity=False),
+            st.floats(-5.0, 5.0, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=4,
+        max_size=16,
+    ),
+    batch_vals=st.lists(
+        st.tuples(
+            st.floats(-5.0, 5.0, allow_nan=False, allow_infinity=False),
+            st.floats(-5.0, 5.0, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=2,
+        max_size=10,
+    ),
     m_hat=st.floats(0.0, 1.0, allow_nan=False, allow_infinity=False),
     obs_rate=st.floats(0.0, 1.0, allow_nan=False, allow_infinity=False),
     step=st.integers(min_value=0, max_value=50),
 )
 @settings(max_examples=40, deadline=None)
-def test_property_ec2st_and_online_em_invariants(ref_vals: list[tuple[float, float]], batch_vals: list[tuple[float, float]], m_hat: float, obs_rate: float, step: int) -> None:
+def test_property_ec2st_and_online_em_invariants(
+    ref_vals: list[tuple[float, float]], batch_vals: list[tuple[float, float]], m_hat: float, obs_rate: float, step: int
+) -> None:
     """Property (W3-S3-06): E-C2ST keeps finite wealth > 0 across updates; online EM stays strictly in [1e-6, 1 - 1e-6]."""
     mon = SequentialEC2STMonitor([list(r) for r in ref_vals], seed=17)
     b_list = [list(r) for r in batch_vals]
@@ -493,8 +526,14 @@ def test_hungarian_deterministic_sorted_old_i_invariance() -> None:
 def test_classify_tombstone_events_merge_split_retire() -> None:
     from fused_engine.cluster.incremental_persist import classify_tombstone_events
 
-    events = classify_tombstone_events({"c_same": {"c_same"}, "c_merged": {"c_target"}, "c_split": {"c_split", "c_split_child"}, "c_retired": set()})
-    assert events == [("c_merged", "c_target", "merge"), ("c_retired", None, "retire"), ("c_split", "c_split_child", "split")]
+    events = classify_tombstone_events(
+        {"c_same": {"c_same"}, "c_merged": {"c_target"}, "c_split": {"c_split", "c_split_child"}, "c_retired": set()}
+    )
+    assert events == [
+        ("c_merged", "c_target", "merge"),
+        ("c_retired", None, "retire"),
+        ("c_split", "c_split_child", "split"),
+    ]
 
 
 def test_drift_telemetry_persistence_short_batch_and_rollback() -> None:
@@ -515,7 +554,15 @@ def test_drift_telemetry_persistence_short_batch_and_rollback() -> None:
                 "UNION ALL SELECT 'd', 'u3', 'u3', 'd', 'u4', 'u4', 3.5::DOUBLE, 0.92::DOUBLE"
             )
             telem1: dict[str, object] = {}
-            persist_incremental_results(con, store, [{"unique_id": "u1", "cluster_id": "c1"}], [], model_version="v0001", job_id="j1", telemetry_out=telem1)
+            persist_incremental_results(
+                con,
+                store,
+                [{"unique_id": "u1", "cluster_id": "c1"}],
+                [],
+                model_version="v0001",
+                job_id="j1",
+                telemetry_out=telem1,
+            )
             dt1 = telem1["drift_telemetry"]
             assert isinstance(dt1, dict)
             assert dt1["steps"] == 1
@@ -535,7 +582,15 @@ def test_drift_telemetry_persistence_short_batch_and_rollback() -> None:
                 raise RuntimeError(msg)
 
             with pytest.raises(RuntimeError, match="boom"):
-                persist_incremental_results(con, store, [{"unique_id": "u5", "cluster_id": "c2"}], [], model_version="v0001", job_id="j_fail", on_commit=_boom)
+                persist_incremental_results(
+                    con,
+                    store,
+                    [{"unique_id": "u5", "cluster_id": "c2"}],
+                    [],
+                    model_version="v0001",
+                    job_id="j_fail",
+                    on_commit=_boom,
+                )
             mv_after_rb = store.get_active_or_latest_model()
             assert mv_after_rb is not None
             assert isinstance(mv_after_rb.metrics_json, dict)
@@ -550,7 +605,15 @@ def test_drift_telemetry_persistence_short_batch_and_rollback() -> None:
                 "UNION ALL SELECT 'd', 'u11', 'u11', 'd', 'u12', 'u12', -4.5::DOUBLE, 0.04::DOUBLE"
             )
             telem2: dict[str, object] = {}
-            persist_incremental_results(con, store, [{"unique_id": "u5", "cluster_id": "c2"}], [], model_version="v0001", job_id="j2", telemetry_out=telem2)
+            persist_incremental_results(
+                con,
+                store,
+                [{"unique_id": "u5", "cluster_id": "c2"}],
+                [],
+                model_version="v0001",
+                job_id="j2",
+                telemetry_out=telem2,
+            )
             dt2 = telem2["drift_telemetry"]
             assert isinstance(dt2, dict)
             assert dt2["steps"] == 2
@@ -580,9 +643,13 @@ def test_incremental_persisted_pair_id_matches_canonical_predict_hash(tmp_path: 
                 "'norm_a' AS source_dataset_r, '1' AS unique_id_r, 'norm_a:1' AS qual_uid_r, 5.0::DOUBLE AS match_weight, 0.97::DOUBLE AS match_probability "
                 "UNION ALL SELECT '', '9', '9', '', '3', '3', -2.0::DOUBLE, 0.2::DOUBLE"
             )
-            persist_incremental_results(con, store, [{"unique_id": "src_b:2", "cluster_id": "c1"}], [], model_version="v0001", job_id="j_pid")
+            persist_incremental_results(
+                con, store, [{"unique_id": "src_b:2", "cluster_id": "c1"}], [], model_version="v0001", job_id="j_pid"
+            )
             inc_pq = next(store.pairs_dir.glob("*/scored/v0001/incremental_edges.parquet"))
-            inc_rows = con.execute(f"SELECT pair_id, match_weight FROM read_parquet('{inc_pq.as_posix()}') ORDER BY match_weight DESC").fetchall()
+            inc_rows = con.execute(
+                f"SELECT pair_id, match_weight FROM read_parquet('{inc_pq.as_posix()}') ORDER BY match_weight DESC"
+            ).fetchall()
             ref_pq = tmp_path / "ref_pool.parquet"
             pid_sql = canonical_pair_id_sql("source_dataset_l", "unique_id_l", "source_dataset_r", "unique_id_r")
             con.execute(
@@ -591,9 +658,13 @@ def test_incremental_persisted_pair_id_matches_canonical_predict_hash(tmp_path: 
                 "UNION ALL SELECT 'default', '3', 'default', '9', 3.0::DOUBLE"
                 f")) TO '{ref_pq.as_posix()}' (FORMAT PARQUET)"
             )
-            ref_rows = con.execute(f"SELECT pair_id FROM read_parquet('{ref_pq.as_posix()}') ORDER BY match_weight DESC").fetchall()
+            ref_rows = con.execute(
+                f"SELECT pair_id FROM read_parquet('{ref_pq.as_posix()}') ORDER BY match_weight DESC"
+            ).fetchall()
             assert [int(r[0]) for r in inc_rows] == [int(r[0]) for r in ref_rows]
-            flips, flip_rate = compute_pool_flip_rate(con, ref_pq, inc_pq, threshold_weight=0.0, prev_threshold_weight=0.0)
+            flips, flip_rate = compute_pool_flip_rate(
+                con, ref_pq, inc_pq, threshold_weight=0.0, prev_threshold_weight=0.0
+            )
             assert flips == 1
             assert flip_rate == pytest.approx(0.5)
         finally:
@@ -613,7 +684,9 @@ def test_drift_telemetry_prior_shift_small_batch_ec2st_and_online_em_estimator()
         con = store.get_duckdb_cursor()
         try:
             # 100 base records in clusters and 20 reference edges (10 matches p=0.95, 10 non-matches p=0.01)
-            con.execute("CREATE TABLE clusters AS SELECT ('c' || i)::VARCHAR AS cluster_id, ('u' || i)::VARCHAR AS unique_id FROM range(100) t(i)")
+            con.execute(
+                "CREATE TABLE clusters AS SELECT ('c' || i)::VARCHAR AS cluster_id, ('u' || i)::VARCHAR AS unique_id FROM range(100) t(i)"
+            )
             con.execute(
                 "CREATE TABLE scored_pairs AS "
                 "SELECT 'd' AS source_dataset_l, ('u' || i)::VARCHAR AS unique_id_l, 'd' AS source_dataset_r, ('u' || (i + 1))::VARCHAR AS unique_id_r, "
@@ -632,7 +705,9 @@ def test_drift_telemetry_prior_shift_small_batch_ec2st_and_online_em_estimator()
             )
             telem_prior: dict[str, object] = {}
             new_100 = [{"unique_id": f"u{100 + i}", "cluster_id": f"c{100 + i}"} for i in range(100)]
-            persist_incremental_results(con, store, new_100, [], model_version="v0001", job_id="j_f072_1", telemetry_out=telem_prior)
+            persist_incremental_results(
+                con, store, new_100, [], model_version="v0001", job_id="j_f072_1", telemetry_out=telem_prior
+            )
             dt1 = telem_prior["drift_telemetry"]
             assert isinstance(dt1, dict)
             # 100 -> 200 records => log2(100/200) = -1.0 bits (NOT edge counts)
@@ -653,7 +728,15 @@ def test_drift_telemetry_prior_shift_small_batch_ec2st_and_online_em_estimator()
                 "UNION ALL SELECT 'd', 'sb3', 'sb3', 'd', 'sb4', 'sb4', -6.5::DOUBLE, 0.01::DOUBLE"
             )
             telem_small: dict[str, object] = {}
-            persist_incremental_results(con, store, [{"unique_id": "sb1", "cluster_id": "csb1"}], [], model_version="v0001", job_id="j_f072_2", telemetry_out=telem_small)
+            persist_incremental_results(
+                con,
+                store,
+                [{"unique_id": "sb1", "cluster_id": "csb1"}],
+                [],
+                model_version="v0001",
+                job_id="j_f072_2",
+                telemetry_out=telem_small,
+            )
             dt2 = telem_small["drift_telemetry"]
             assert isinstance(dt2, dict)
             assert float(dt2["e_value"]) > 1.0
@@ -666,7 +749,15 @@ def test_drift_telemetry_prior_shift_small_batch_ec2st_and_online_em_estimator()
                 "SELECT 'd' AS source_dataset_l, 'sb5' AS unique_id_l, 'sb5' AS qual_uid_l, 'd' AS source_dataset_r, 'sb6' AS unique_id_r, 'sb6' AS qual_uid_r, -6.0::DOUBLE AS match_weight, 0.01::DOUBLE AS match_probability"
             )
             telem_one: dict[str, object] = {}
-            persist_incremental_results(con, store, [{"unique_id": "sb5", "cluster_id": "csb5"}], [], model_version="v0001", job_id="j_f072_3", telemetry_out=telem_one)
+            persist_incremental_results(
+                con,
+                store,
+                [{"unique_id": "sb5", "cluster_id": "csb5"}],
+                [],
+                model_version="v0001",
+                job_id="j_f072_3",
+                telemetry_out=telem_one,
+            )
             dt3 = telem_one["drift_telemetry"]
             assert isinstance(dt3, dict)
             assert float(dt3["e_value"]) == pytest.approx(1.0)

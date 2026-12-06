@@ -8,7 +8,11 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from fused_engine.cluster import correlation as corr_mod
-from fused_engine.cluster.correlation import compute_edge_trussness, compute_maxst_bottleneck_confidence, detect_hairball_ktruss_cascade
+from fused_engine.cluster.correlation import (
+    compute_edge_trussness,
+    compute_maxst_bottleneck_confidence,
+    detect_hairball_ktruss_cascade,
+)
 
 
 def _clique_edges(start: int, size: int) -> list[tuple[int, int]]:
@@ -95,8 +99,14 @@ def test_hairball_cascade_detects_bowties_parallel_bridges_and_chains() -> None:
     bowtie_k3 = ig.Graph(n=6, edges=_clique_edges(0, 3) + _clique_edges(3, 3) + [(0, 3)], directed=False)
     bowtie_k4 = ig.Graph(n=8, edges=_clique_edges(0, 4) + _clique_edges(4, 4) + [(0, 4)], directed=False)
     parallel_bridge = ig.Graph(n=8, edges=_clique_edges(0, 4) + _clique_edges(4, 4) + [(0, 4), (1, 5)], directed=False)
-    chain_3_single = ig.Graph(n=12, edges=_clique_edges(0, 4) + _clique_edges(4, 4) + _clique_edges(8, 4) + [(0, 4), (5, 8)], directed=False)
-    chain_3_parallel = ig.Graph(n=12, edges=_clique_edges(0, 4) + _clique_edges(4, 4) + _clique_edges(8, 4) + [(0, 4), (1, 5), (6, 8), (7, 9)], directed=False)
+    chain_3_single = ig.Graph(
+        n=12, edges=_clique_edges(0, 4) + _clique_edges(4, 4) + _clique_edges(8, 4) + [(0, 4), (5, 8)], directed=False
+    )
+    chain_3_parallel = ig.Graph(
+        n=12,
+        edges=_clique_edges(0, 4) + _clique_edges(4, 4) + _clique_edges(8, 4) + [(0, 4), (1, 5), (6, 8), (7, 9)],
+        directed=False,
+    )
     sparse_ring = ig.Graph.Ring(6)
 
     assert detect_hairball_ktruss_cascade(bowtie_k3) is True
@@ -271,7 +281,9 @@ def test_truss_cascading_peel_oob_boundaries_and_bipartite_075_boundary() -> Non
     assert detect_hairball_ktruss_cascade(g_bip_below) is True
 
     # Disconnected K_{10,10} + K_{2,2} has bipartite density 104 / 144 < 0.75, and K_{20,20} + K_{2,2} has 404 / 484 > 0.75 -> still hairball!
-    disconn_edges = [(i, 20 + j) for i in range(20) for j in range(20)] + [(40 + i, 42 + j) for i in range(2) for j in range(2)]
+    disconn_edges = [(i, 20 + j) for i in range(20) for j in range(20)] + [
+        (40 + i, 42 + j) for i in range(2) for j in range(2)
+    ]
     g_disconn_bip = ig.Graph(n=44, edges=disconn_edges, directed=False)
     assert detect_hairball_ktruss_cascade(g_disconn_bip) is True
 
@@ -289,7 +301,9 @@ def _simple_graph_and_probs(draw: st.DrawFn) -> tuple[int, list[tuple[int, int]]
 
 @given(data=_simple_graph_and_probs())
 @settings(max_examples=40, deadline=None)
-def test_property_trussness_maxst_and_complete_bipartite_invariants(data: tuple[int, list[tuple[int, int]], list[float], int, int]) -> None:
+def test_property_trussness_maxst_and_complete_bipartite_invariants(
+    data: tuple[int, list[tuple[int, int]], list[float], int, int],
+) -> None:
     """Property (W3-S3-06): trussness >= 2 & reversal-invariant, MaxST bottleneck in [min(p), max(p)], and K_{a,b} never flagged hairball."""
     n, edges, probs, a, b = data
     tr = compute_edge_trussness(edges, n)
@@ -321,8 +335,17 @@ def test_default_ktruss_caps_and_cluster_topology_diagnostics() -> None:
     # compute_cluster_topology_diagnostics edge cases & cap degradation
     assert corr_mod.compute_cluster_topology_diagnostics(1, []) == (False, 1.0)
     assert corr_mod.compute_cluster_topology_diagnostics(0, []) == (False, 1.0)
-    assert corr_mod.compute_cluster_topology_diagnostics(corr_mod._MAX_KTRUSS_NODES + 1, [("a", "b", 0.9)]) == (True, 0.0)
+    assert corr_mod.compute_cluster_topology_diagnostics(corr_mod._MAX_KTRUSS_NODES + 1, [("a", "b", 0.9)]) == (
+        True,
+        0.0,
+    )
     assert corr_mod.compute_cluster_topology_diagnostics(4, [("a", "a", 0.9)]) == (False, 0.0)
-    assert corr_mod.compute_cluster_topology_diagnostics(2, [("a", "b", 0.9), ("b", "a", 0.7), ("a", "b", float("nan"))]) == (False, 0.9)
-    assert corr_mod.compute_cluster_topology_diagnostics(2, [("a", "b", 0.9), ("c", "d", 0.9), ("e", "f", 0.9)], max_vertices=4) == (True, 0.0)
-    assert corr_mod.compute_cluster_topology_diagnostics(4, [("a", "b", 0.9), ("b", "c", 0.9), ("c", "d", 0.9)], max_edges=2) == (True, 0.0)
+    assert corr_mod.compute_cluster_topology_diagnostics(
+        2, [("a", "b", 0.9), ("b", "a", 0.7), ("a", "b", float("nan"))]
+    ) == (False, 0.9)
+    assert corr_mod.compute_cluster_topology_diagnostics(
+        2, [("a", "b", 0.9), ("c", "d", 0.9), ("e", "f", 0.9)], max_vertices=4
+    ) == (True, 0.0)
+    assert corr_mod.compute_cluster_topology_diagnostics(
+        4, [("a", "b", 0.9), ("b", "c", 0.9), ("c", "d", 0.9)], max_edges=2
+    ) == (True, 0.0)

@@ -24,7 +24,9 @@ if TYPE_CHECKING:
     from fused_engine.storage.store import ProjectStore
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
-bearer_scheme = HTTPBearer(auto_error=False, scheme_name="BearerAuth", description="FUSE engine Bearer token authentication via FUSED_TOKEN")
+bearer_scheme = HTTPBearer(
+    auto_error=False, scheme_name="BearerAuth", description="FUSE engine Bearer token authentication via FUSED_TOKEN"
+)
 _ACTIVE_STORE_LOCK = threading.RLock()
 _ACTIVE_STORE: ProjectStore | None = None
 
@@ -46,17 +48,32 @@ def get_current_store() -> ProjectStore:
     return store
 
 
-def verify_token(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)] = None, authorization: Annotated[str | None, Header()] = None) -> bool:
+def verify_token(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)] = None,
+    authorization: Annotated[str | None, Header()] = None,
+) -> bool:
     expected = (os.environ.get("FUSED_TOKEN") or "").strip()
     if not expected:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing authentication token", headers={"WWW-Authenticate": "Bearer"})
-    tok = credentials.credentials.strip() if credentials else (authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else "")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    tok = (
+        credentials.credentials.strip()
+        if credentials
+        else (authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else "")
+    )
     try:
         ok = bool(tok) and secrets.compare_digest(tok.encode("utf-8"), expected.encode("utf-8"))
     except (TypeError, UnicodeEncodeError):
         ok = False
     if not ok:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing authentication token", headers={"WWW-Authenticate": "Bearer"})
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     return True
 
 
@@ -66,13 +83,23 @@ def prob(sc: int, code: str, detail: str, remediation: str, *, title: str | None
 
 def require_ident(val: str | None, label: str) -> str:
     if not val or not _IDENT_RE.fullmatch(val):
-        raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_IDENTIFIER", f"Invalid {label} identifier: '{val}'", f"Ensure {label} contains only alphanumeric characters and underscores.")
+        raise prob(
+            status.HTTP_400_BAD_REQUEST,
+            "INVALID_IDENTIFIER",
+            f"Invalid {label} identifier: '{val}'",
+            f"Ensure {label} contains only alphanumeric characters and underscores.",
+        )
     return val
 
 
 def require_col(val: str | None, label: str = "column") -> str:
     if val is None or not val.strip() or len(val) > 256 or "\x00" in val:
-        raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_COLUMN_NAME", f"Invalid {label}: {val!r}", f"Provide a non-empty {label} name (<= 256 chars, no null bytes).")
+        raise prob(
+            status.HTTP_400_BAD_REQUEST,
+            "INVALID_COLUMN_NAME",
+            f"Invalid {label}: {val!r}",
+            f"Provide a non-empty {label} name (<= 256 chars, no null bytes).",
+        )
     if any(tok in label.lower() for tok in ("unique id", "unique_id")) and not _IDENT_RE.fullmatch(val):
         raise prob(
             status.HTTP_400_BAD_REQUEST,
@@ -102,7 +129,11 @@ def _parse_blocking_dict(r: Mapping[str, Any], idx: int) -> BlockingRule:
     raw_arr = r.get("arrays_to_explode")
     arr = [str(x) for x in raw_arr if x] if isinstance(raw_arr, (list, tuple)) else None
     return BlockingRule(
-        id=str(r.get("id") or f"rule_{idx}"), rule_sql=str(r.get("rule_sql") or r.get("sql") or r.get("blocking_rule", "")), description=str(r.get("description", "")), enabled=bool(r.get("enabled", True)), arrays_to_explode=arr
+        id=str(r.get("id") or f"rule_{idx}"),
+        rule_sql=str(r.get("rule_sql") or r.get("sql") or r.get("blocking_rule", "")),
+        description=str(r.get("description", "")),
+        enabled=bool(r.get("enabled", True)),
+        arrays_to_explode=arr,
     )
 
 
@@ -131,19 +162,27 @@ def save_config_models(store: ProjectStore, key: str, items: Sequence[FuseBaseMo
     store.update_config(_apply)
 
 
-def paginate_stmt[T](session: Any, q: Any, cq: Any, offset: int, limit: int, mapper: Callable[[Any], T]) -> PagedResponse[T]:
+def paginate_stmt[T](
+    session: Any, q: Any, cq: Any, offset: int, limit: int, mapper: Callable[[Any], T]
+) -> PagedResponse[T]:
     total = int(session.scalar(cq) or 0)
     rows = [mapper(item) for item in session.execute(q.offset(offset).limit(limit)).scalars()]
-    return PagedResponse[T](rows=rows, total=total, next_offset=offset + len(rows) if offset + len(rows) < total else None)
+    return PagedResponse[T](
+        rows=rows, total=total, next_offset=offset + len(rows) if offset + len(rows) < total else None
+    )
 
 
-def find_scored_parquets(store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True) -> list[Path]:
+def find_scored_parquets(
+    store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True
+) -> list[Path]:
     from fused_engine.storage.store import find_scored_parquets as _find_scored_parquets
 
     return _find_scored_parquets(store, model_version, fallback_any=fallback_any)
 
 
-def find_pool_parquets(store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True) -> list[Path]:
+def find_pool_parquets(
+    store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True
+) -> list[Path]:
     from fused_engine.storage.store import find_pool_parquets as _find_pool_parquets
 
     return _find_pool_parquets(store, model_version, fallback_any=fallback_any)
@@ -155,13 +194,17 @@ def _parquet_relation_sql(files: Sequence[Path]) -> str:
     return f"read_parquet([{', '.join(sql_str(p.resolve()) for p in files)}], union_by_name=true)"
 
 
-def find_scored_source(store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True, include_pool: bool = False) -> str | None:
+def find_scored_source(
+    store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True, include_pool: bool = False
+) -> str | None:
     from fused_engine.storage.store import find_scored_source_for_con
 
     if target_files := find_scored_parquets(store, model_version, fallback_any=fallback_any):
         return _parquet_relation_sql(target_files)
     with contextlib.closing(store.get_duckdb_cursor()) as con:
-        return find_scored_source_for_con(con, store, model_version, fallback_any=fallback_any, include_pool=include_pool)
+        return find_scored_source_for_con(
+            con, store, model_version, fallback_any=fallback_any, include_pool=include_pool
+        )
 
 
 def lookup_model_version(session: Any, model_version: str) -> ModelVersion | None:
@@ -175,23 +218,36 @@ def get_model_version(session: Any, model_version: str | None) -> ModelVersion |
 
     if model_version:
         if (mv := resolve_model_version(session, model_version)) is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Model version '{model_version}' not found")
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=f"Model version '{model_version}' not found"
+            )
         return mv
     return resolve_model_version(session, None, fallback_active=True)
 
 
 @contextlib.contextmanager
-def mount_scored_table(con: Any, store: ProjectStore, mv_version: str | None, *, fallback_any: bool | None = None, include_pool: bool = False) -> Iterator[tuple[str | None, str | None]]:
+def mount_scored_table(
+    con: Any,
+    store: ProjectStore,
+    mv_version: str | None,
+    *,
+    fallback_any: bool | None = None,
+    include_pool: bool = False,
+) -> Iterator[tuple[str | None, str | None]]:
     from fused_engine.sqlutil import drop_rel, escape_identifier, project_select_sql
     from fused_engine.storage.store import find_scored_source_for_con
 
     fb = (mv_version is None) if fallback_any is None else fallback_any
-    if (scored_src := find_scored_source_for_con(con, store, mv_version, fallback_any=fb, include_pool=include_pool)) is None:
+    if (
+        scored_src := find_scored_source_for_con(con, store, mv_version, fallback_any=fb, include_pool=include_pool)
+    ) is None:
         yield None, None
         return
     if scored_src.lstrip().lower().startswith("read_parquet"):
         tmp = f"_fuse_scored_{uuid.uuid4().hex[:8]}"
-        con.execute(f"CREATE OR REPLACE TEMP VIEW {escape_identifier(tmp)} AS {project_select_sql(con, scored_src, is_table=False)}")
+        con.execute(
+            f"CREATE OR REPLACE TEMP VIEW {escape_identifier(tmp)} AS {project_select_sql(con, scored_src, is_table=False)}"
+        )
         try:
             yield tmp, scored_src
         finally:
@@ -212,7 +268,9 @@ def count_decided_labels(session: Any) -> int:
     from fused_engine.storage.models import Label
 
     with contextlib.suppress(Exception):
-        return int(session.scalar(text("SELECT COUNT(*) FROM labels_current WHERE clerical_match_score IS NOT NULL")) or 0)
+        return int(
+            session.scalar(text("SELECT COUNT(*) FROM labels_current WHERE clerical_match_score IS NOT NULL")) or 0
+        )
     return int(session.scalar(select(func.count(Label.id)).where(Label.clerical_match_score.is_not(None))) or 0)
 
 
@@ -222,7 +280,14 @@ def preferred_uid_from_cfg(cfg: Mapping[str, Any]) -> str | None:
     return _preferred_uid_from_cfg(cfg)
 
 
-def write_safe_text_export(raw_dest: str, allowed_suffixes: tuple[str, ...], content: str, store: ProjectStore, *, error_code: str = "INVALID_EXPORT_DESTINATION") -> Path:
+def write_safe_text_export(
+    raw_dest: str,
+    allowed_suffixes: tuple[str, ...],
+    content: str,
+    store: ProjectStore,
+    *,
+    error_code: str = "INVALID_EXPORT_DESTINATION",
+) -> Path:
     from fused_engine.export import resolve_export_destination
     from fused_engine.sqlutil import replace_atomic
 
@@ -237,14 +302,30 @@ def write_safe_text_export(raw_dest: str, allowed_suffixes: tuple[str, ...], con
                 tmp.unlink(missing_ok=True)
             raise
     except (ValueError, OSError) as exc:
-        raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, error_code, str(exc), "Provide a valid writable export destination path and file extension.") from exc
+        raise prob(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            error_code,
+            str(exc),
+            "Provide a valid writable export destination path and file extension.",
+        ) from exc
     return dest
 
 
 def fetch_records_by_uids(  # noqa: C901  # ponytail: split when next touched
-    con: Any, input_tables: dict[str, str], uids: Sequence[Any], *, skip_internal_cols: bool = False, cfg: Mapping[str, Any] | None = None
+    con: Any,
+    input_tables: dict[str, str],
+    uids: Sequence[Any],
+    *,
+    skip_internal_cols: bool = False,
+    cfg: Mapping[str, Any] | None = None,
 ) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]], str]:
-    from fused_engine.sqlutil import canonical_source_name, describe_cols, escape_identifier, resolve_source_column_mapping, resolve_unique_id_col
+    from fused_engine.sqlutil import (
+        canonical_source_name,
+        describe_cols,
+        escape_identifier,
+        resolve_source_column_mapping,
+        resolve_unique_id_col,
+    )
 
     by_key, by_uid, fallback_ucol = dict[tuple[str, str], dict[str, Any]](), dict[str, dict[str, Any]](), "unique_id"
     clean_uids = [str(u) for u in uids if str(u).strip() and str(u) != "None"]
@@ -255,7 +336,9 @@ def fetch_records_by_uids(  # noqa: C901  # ponytail: split when next touched
         with contextlib.suppress(Exception):
             eff_cfg = store.read_config()
     srcs = [s for s in (eff_cfg.get("sources") or []) if isinstance(s, dict)]
-    src_entries: dict[str, dict[str, Any]] = {str(s["name"]).strip().lower(): s for s in srcs if s.get("name") and str(s["name"]).strip()}
+    src_entries: dict[str, dict[str, Any]] = {
+        str(s["name"]).strip().lower(): s for s in srcs if s.get("name") and str(s["name"]).strip()
+    }
     for s in srcs:
         for raw_k in (s.get("name"), s.get("alias")):
             if raw_k and (kl := str(raw_k).strip().lower()):
@@ -269,17 +352,27 @@ def fetch_records_by_uids(  # noqa: C901  # ponytail: split when next touched
             raw_cols = describe_cols(con, tbl_name)
             col_map = {c.lower(): c for c in raw_cols}
             al, tl = alias.lower(), tbl_name.lower()
-            s_entry = src_entries.get(al) or src_entries.get(canonical_source_name(al)) or src_entries.get(tl) or src_entries.get(canonical_source_name(tl)) or {}
+            s_entry = (
+                src_entries.get(al)
+                or src_entries.get(canonical_source_name(al))
+                or src_entries.get(tl)
+                or src_entries.get(canonical_source_name(tl))
+                or {}
+            )
             raw_u = str(s_entry.get("unique_id_col") or top_ucol or "").strip() or None
             u_col: str | None = None
             if raw_u:
                 s_name = str(s_entry.get("name") or canon)
-                mapped_u = resolve_source_column_mapping(srcs, s_name, s_entry.get("columns") or [raw_u]).get(raw_u, raw_u)
+                mapped_u = resolve_source_column_mapping(srcs, s_name, s_entry.get("columns") or [raw_u]).get(
+                    raw_u, raw_u
+                )
                 for cand in dict.fromkeys((mapped_u, raw_u)):
                     if (hit := cand if cand in raw_cols else col_map.get(cand.lower())) is not None:
                         u_col = hit
                         break
-            u_col = u_col or resolve_unique_id_col(con, tbl_name, cfg=eff_cfg, source_name=str(s_entry.get("name") or alias))
+            u_col = u_col or resolve_unique_id_col(
+                con, tbl_name, cfg=eff_cfg, source_name=str(s_entry.get("name") or alias)
+            )
             cols = [c for c in raw_cols if not (skip_internal_cols and c.startswith("__") and c != u_col)]
             if not cols:
                 continue

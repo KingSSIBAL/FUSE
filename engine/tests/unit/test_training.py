@@ -48,7 +48,9 @@ def _exact(col: str) -> dict[str, Any]:
     return cast("dict[str, Any]", cast("Any", cl.ExactMatch(col).get_comparison("duckdb")).as_dict())
 
 
-def _run_job(st: ProjectStore, jid: str, kind: str, p: dict[str, Any], fn: Callable[[JobContext], None] | None = None) -> JobContext:
+def _run_job(
+    st: ProjectStore, jid: str, kind: str, p: dict[str, Any], fn: Callable[[JobContext], None] | None = None
+) -> JobContext:
     with st.get_sqlite_session() as s:
         s.add(Job(id=jid, kind=kind, status="running", params_json=p))
         s.commit()
@@ -58,7 +60,17 @@ def _run_job(st: ProjectStore, jid: str, kind: str, p: dict[str, Any], fn: Calla
 
 
 def _lbl(lid: str, ls: str, ul: str, ur: str, sc: float, src: str = "rp") -> Label:
-    return Label(id=lid, label_set_id=ls, uid_l=ul, uid_r=ur, clerical_match_score=sc, src_l=src, src_r=src, reviewer="e", queue_source="al")
+    return Label(
+        id=lid,
+        label_set_id=ls,
+        uid_l=ul,
+        uid_r=ur,
+        clerical_match_score=sc,
+        src_l=src,
+        src_r=src,
+        reviewer="e",
+        queue_source="al",
+    )
 
 
 def _raiser(exc: BaseException) -> Callable[..., Any]:
@@ -104,8 +116,18 @@ def test_validate_training_params_coverage_and_cancel_guards(t_store: ProjectSto
 def test_fast_em_flags_large_sampling_and_clamping(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify P-09 fast EM flags, >500k row sampling defaults, and S-18 [1e-6, 1-1e-6] probability clamping."""
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE sc (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO sc VALUES (1,'f','x'),(2,'f','y'),(3,'g','x')")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "sc"}], "link_mode": "dedupe_only", "blocking": ["l.fn = r.fn"], "comparisons": [_exact("fn"), _exact("sn")]})
+    con.execute(
+        "CREATE TABLE sc (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO sc VALUES (1,'f','x'),(2,'f','y'),(3,'g','x')"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "sc"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.fn = r.fn"],
+            "comparisons": [_exact("fn"), _exact("sn")],
+        }
+    )
 
     calls: list[dict[str, Any]] = []
 
@@ -129,18 +151,35 @@ def test_fast_em_flags_large_sampling_and_clamping(t_store: ProjectStore, monkey
         _assert_comparisons_clamped(mv.settings_json["comparisons"])
 
     calls.clear()
-    lnk = create_splink_linker(con, {"sc": "sc"}, {"link_type": "dedupe_only", "comparisons": [_exact("fn")]}, t_store.temp_dir, validate_settings=False)
+    lnk = create_splink_linker(
+        con,
+        {"sc": "sc"},
+        {"link_type": "dedupe_only", "comparisons": [_exact("fn")]},
+        t_store.temp_dir,
+        validate_settings=False,
+    )
     ctx_big = JobContext("j_big", "train_em", {}, t_store, threading.Event())
     tr_mod._run_em_sessions(ctx_big, lnk, ["l.fn = r.fn"], 1, 1_000_000, {})
     assert calls[0]["max_pairs"] == 1_000_000
     assert calls[0]["record_sample_proportion"] == pytest.approx(0.5)
 
 
-def test_training_and_retrain_cleanup_splink_tables_and_close_cursor(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_training_and_retrain_cleanup_splink_tables_and_close_cursor(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify run_training_job and run_retrain_round_job drop Splink/label tables and close cursors on success and failure."""
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE sc_cln (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO sc_cln VALUES (1,'Alice','Smith'),(2,'Bob','Smith')")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "sc_cln"}], "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+    con.execute(
+        "CREATE TABLE sc_cln (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO sc_cln VALUES (1,'Alice','Smith'),(2,'Bob','Smith')"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "sc_cln"}],
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+        }
+    )
 
     cursors: list[Any] = []
     orig_get_cursor = t_store.get_duckdb_cursor
@@ -156,7 +195,12 @@ def test_training_and_retrain_cleanup_splink_tables_and_close_cursor(t_store: Pr
     for c in cursors:
         with pytest.raises(duckdb.ConnectionException):
             c.execute("SELECT 1")
-    leftover = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%'").fetchall()]
+    leftover = [
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%'"
+        ).fetchall()
+    ]
     assert leftover == []
 
     with t_store.get_sqlite_session() as s:
@@ -168,25 +212,45 @@ def test_training_and_retrain_cleanup_splink_tables_and_close_cursor(t_store: Pr
     prev_cnt = len(cursors)
     monkeypatch.setattr(tr_mod, "estimate_m_from_pairwise_labels", _raiser(RuntimeError("m fail")))
     with pytest.raises(RuntimeError, match="m fail"):
-        _run_job(t_store, "j_cln_rt_fail", "train_retrain_round", {"kind": "retrain_round", "label_set_id": "ls_fail"}, tr_mod.run_retrain_round_job)
+        _run_job(
+            t_store,
+            "j_cln_rt_fail",
+            "train_retrain_round",
+            {"kind": "retrain_round", "label_set_id": "ls_fail"},
+            tr_mod.run_retrain_round_job,
+        )
     assert len(cursors) > prev_cnt
     for c in cursors[prev_cnt:]:
         with pytest.raises(duckdb.ConnectionException):
             c.execute("SELECT 1")
-    leftover_after_fail = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_labels_%'").fetchall()]
+    leftover_after_fail = [
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_labels_%'"
+        ).fetchall()
+    ]
     assert leftover_after_fail == []
 
 
 @pytest.mark.asyncio
-async def test_training_router_seed_canonical_lookup_and_tables_cache(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_training_router_seed_canonical_lookup_and_tables_cache(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify submit_training validates before persisting seed, _switch_model handles canonical IDs/HTTP 400, and charts+tables caches invalidate."""
     temp_project_store.write_config({**temp_project_store.read_config(), "seed": 111})
-    bad_res = await client.post("/api/v1/training/run", json={"kind": "retrain_round", "label_set_id": "nonexistent_ls", "seed": 999})
+    bad_res = await client.post(
+        "/api/v1/training/run", json={"kind": "retrain_round", "label_set_id": "nonexistent_ls", "seed": 999}
+    )
     assert bad_res.status_code == 400
     assert temp_project_store.read_config()["seed"] == 111
 
     with temp_project_store.get_sqlite_session() as s:
-        s.add_all([ModelVersion(version="v1", kind="em", applied=False), ModelVersion(version="v2", parent_version="v1", kind="labels", applied=True)])
+        s.add_all(
+            [
+                ModelVersion(version="v1", kind="em", applied=False),
+                ModelVersion(version="v2", parent_version="v1", kind="labels", applied=True),
+            ]
+        )
         s.commit()
 
     @cache(namespace="charts")
@@ -238,11 +302,29 @@ def test_activate_target_preserves_scored_pairs_count_after_hydrate(t_store: Pro
     for ver, nrows in (("v1", 3), ("v2", 5)):
         sdir = t_store.pairs_dir / bhash / "scored" / ver
         sdir.mkdir(parents=True, exist_ok=True)
-        pq.write_table(pa.table({"unique_id_l": list(range(nrows)), "unique_id_r": list(range(10, 10 + nrows)), "match_weight": [1.0] * nrows}), sdir / "scored_slice_1_part_1.parquet")
+        pq.write_table(
+            pa.table(
+                {
+                    "unique_id_l": list(range(nrows)),
+                    "unique_id_r": list(range(10, 10 + nrows)),
+                    "match_weight": [1.0] * nrows,
+                }
+            ),
+            sdir / "scored_slice_1_part_1.parquet",
+        )
 
     with t_store.get_sqlite_session() as s:
-        mv1 = ModelVersion(version="v1", kind="em", blocking_hash=bhash, applied=False, settings_json={"comparisons": []})
-        mv2 = ModelVersion(version="v2", parent_version="v1", kind="labels", blocking_hash=bhash, applied=True, settings_json={"comparisons": []})
+        mv1 = ModelVersion(
+            version="v1", kind="em", blocking_hash=bhash, applied=False, settings_json={"comparisons": []}
+        )
+        mv2 = ModelVersion(
+            version="v2",
+            parent_version="v1",
+            kind="labels",
+            blocking_hash=bhash,
+            applied=True,
+            settings_json={"comparisons": []},
+        )
         s.add_all([mv1, mv2])
         s.commit()
 
@@ -256,7 +338,14 @@ def test_activate_target_preserves_scored_pairs_count_after_hydrate(t_store: Pro
         assert t_store.get_table_counts().get("scored_pairs") == 5
         assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (5,)
 
-        mv3 = ModelVersion(version="v3", parent_version="v2", kind="labels", blocking_hash=bhash, applied=False, settings_json={"comparisons": []})
+        mv3 = ModelVersion(
+            version="v3",
+            parent_version="v2",
+            kind="labels",
+            blocking_hash=bhash,
+            applied=False,
+            settings_json={"comparisons": []},
+        )
         s.add(mv3)
         s.commit()
         tr_mod._activate_target(s, t_store, mv3)
@@ -265,7 +354,9 @@ def test_activate_target_preserves_scored_pairs_count_after_hydrate(t_store: Pro
 
 
 @pytest.mark.parametrize(("disk_ver", "active_ver"), [("v1", "v0001"), ("v0001", "v1")])
-def test_sync_activated_store_matches_padded_and_unpadded_versions(disk_ver: str, active_ver: str, tmp_path: Path) -> None:
+def test_sync_activated_store_matches_padded_and_unpadded_versions(
+    disk_ver: str, active_ver: str, tmp_path: Path
+) -> None:
     """Verify _sync_activated_store resolves v1 <-> v0001 padding alongside v2 on disk."""
     with ProjectStore(tmp_path / f"pad_act_{disk_ver}_{active_ver}") as st:
         st.initialize_layout("PadActivate")
@@ -274,11 +365,29 @@ def test_sync_activated_store_matches_padded_and_unpadded_versions(disk_ver: str
         for ver, nrows in ((disk_ver, 3), ("v2", 5)):
             sdir = st.pairs_dir / bhash / "scored" / ver
             sdir.mkdir(parents=True, exist_ok=True)
-            pq.write_table(pa.table({"unique_id_l": list(range(nrows)), "unique_id_r": list(range(10, 10 + nrows)), "match_weight": [1.0] * nrows}), sdir / "part.parquet")
+            pq.write_table(
+                pa.table(
+                    {
+                        "unique_id_l": list(range(nrows)),
+                        "unique_id_r": list(range(10, 10 + nrows)),
+                        "match_weight": [1.0] * nrows,
+                    }
+                ),
+                sdir / "part.parquet",
+            )
 
         with st.get_sqlite_session() as s:
-            mv1 = ModelVersion(version=active_ver, kind="em", blocking_hash=bhash, applied=False, settings_json={"comparisons": []})
-            mv2 = ModelVersion(version="v2", parent_version=active_ver, kind="labels", blocking_hash=bhash, applied=True, settings_json={"comparisons": []})
+            mv1 = ModelVersion(
+                version=active_ver, kind="em", blocking_hash=bhash, applied=False, settings_json={"comparisons": []}
+            )
+            mv2 = ModelVersion(
+                version="v2",
+                parent_version=active_ver,
+                kind="labels",
+                blocking_hash=bhash,
+                applied=True,
+                settings_json={"comparisons": []},
+            )
             s.add_all([mv1, mv2])
             s.commit()
 
@@ -288,7 +397,9 @@ def test_sync_activated_store_matches_padded_and_unpadded_versions(disk_ver: str
             assert st.get_duckdb_connection().execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (3,)
 
 
-def _train_initial_blocking_hash_with_flaky_uow(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> tuple[duckdb.DuckDBPyConnection, list[str], str, str]:
+def _train_initial_blocking_hash_with_flaky_uow(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> tuple[duckdb.DuckDBPyConnection, list[str], str, str]:
     con = t_store.get_duckdb_connection()
     con.execute(
         "CREATE TABLE src_bh (unique_id INT, fn VARCHAR, sn VARCHAR, city VARCHAR); "
@@ -299,7 +410,16 @@ def _train_initial_blocking_hash_with_flaky_uow(t_store: ProjectStore, monkeypat
     rule_b = ["l.city = r.city"]
     bhash_a = pred_mod.compute_blocking_hash(con, {"bh": "src_bh"}, rule_a)
     bhash_b = pred_mod.compute_blocking_hash(con, {"bh": "src_bh"}, rule_b)
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "bh"}], "link_mode": "dedupe_only", "blocking": rule_a, "comparisons": [_exact("sn"), _exact("fn")], "seed": 42})
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "bh"}],
+            "link_mode": "dedupe_only",
+            "blocking": rule_a,
+            "comparisons": [_exact("sn"), _exact("fn")],
+            "seed": 42,
+        }
+    )
 
     orig_uow = t_store.uow
     attempts = {"n": 0}
@@ -321,17 +441,28 @@ def _train_initial_blocking_hash_with_flaky_uow(t_store: ProjectStore, monkeypat
         mv1 = s.get(ModelVersion, "v1")
         assert mv1 is not None
         assert mv1.blocking_hash == bhash_a
-    assert json.loads((t_store.models_dir / "v1" / "manifest.json").read_text(encoding="utf-8"))["blocking_hash"] == bhash_a
+    assert (
+        json.loads((t_store.models_dir / "v1" / "manifest.json").read_text(encoding="utf-8"))["blocking_hash"]
+        == bhash_a
+    )
     assert (t_store.models_dir / "v1" / "settings.json").is_file()
     assert not (t_store.models_dir / "v1" / "model.json").exists()
     return con, rule_b, bhash_a, bhash_b
 
 
-def test_model_version_blocking_hash_sync_uow_retry_and_artifacts(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_model_version_blocking_hash_sync_uow_retry_and_artifacts(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify training/retrain/predict sync blocking_hash, _activate_target hydrates target blocking_hash, save_model_version retries locks, and omits model.json."""
     con, rule_b, bhash_a, bhash_b = _train_initial_blocking_hash_with_flaky_uow(t_store, monkeypatch)
 
-    _run_job(t_store, "j_bh_p1", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0, "score_floor": -15.0}, pred_mod.run_predict_job)
+    _run_job(
+        t_store,
+        "j_bh_p1",
+        "score_full",
+        {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0, "score_floor": -15.0},
+        pred_mod.run_predict_job,
+    )
     assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (1,)
 
     t_store.write_config({**t_store.read_config(), "blocking": rule_b})
@@ -340,7 +471,13 @@ def test_model_version_blocking_hash_sync_uow_retry_and_artifacts(t_store: Proje
         s.flush()
         s.add_all([_lbl("lbh1", "ls_bh", "4", "3", 1.0, "bh"), _lbl("lbh2", "ls_bh", "5", "1", 0.0, "bh")])
         s.commit()
-    _run_job(t_store, "j_bh_rt", "train_retrain_round", {"kind": "retrain_round", "label_set_id": "ls_bh"}, tr_mod.run_retrain_round_job)
+    _run_job(
+        t_store,
+        "j_bh_rt",
+        "train_retrain_round",
+        {"kind": "retrain_round", "label_set_id": "ls_bh"},
+        tr_mod.run_retrain_round_job,
+    )
 
     with t_store.get_sqlite_session() as s:
         mv2 = s.get(ModelVersion, "v2")
@@ -348,11 +485,20 @@ def test_model_version_blocking_hash_sync_uow_retry_and_artifacts(t_store: Proje
         assert mv2.blocking_hash == bhash_b
         mv2.blocking_hash = "initial"
         s.commit()
-    assert json.loads((t_store.models_dir / "v2" / "manifest.json").read_text(encoding="utf-8"))["blocking_hash"] == bhash_b
+    assert (
+        json.loads((t_store.models_dir / "v2" / "manifest.json").read_text(encoding="utf-8"))["blocking_hash"]
+        == bhash_b
+    )
     assert not (t_store.models_dir / "v2" / "model.json").exists()
     assert t_store.read_config()["active_blocking_hash"] == bhash_a
 
-    _run_job(t_store, "j_bh_p2", "score_full", {"mode": "full", "model_version": "v2", "num_chunks": 1, "threshold": -15.0, "score_floor": -50.0}, pred_mod.run_predict_job)
+    _run_job(
+        t_store,
+        "j_bh_p2",
+        "score_full",
+        {"mode": "full", "model_version": "v2", "num_chunks": 1, "threshold": -15.0, "score_floor": -50.0},
+        pred_mod.run_predict_job,
+    )
     assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (3,)
     with t_store.get_sqlite_session() as s:
         mv2_after = s.get(ModelVersion, "v2")
@@ -373,8 +519,18 @@ def test_ensure_em_comparison_coverage_custom_output_column_name_synthesis(t_sto
     assert rules == ["l.sn = r.sn", 'l."fn" = r."fn" AND l."dob" = r."dob"']
 
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE cust_em (unique_id INT, fn VARCHAR, sn VARCHAR, dob VARCHAR); INSERT INTO cust_em VALUES (1,'Ann','Lee','1990'),(2,'Ann','Kim','1990'),(3,'Bob','Lee','1985');")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "cust_em"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": comps})
+    con.execute(
+        "CREATE TABLE cust_em (unique_id INT, fn VARCHAR, sn VARCHAR, dob VARCHAR); INSERT INTO cust_em VALUES (1,'Ann','Lee','1990'),(2,'Ann','Kim','1990'),(3,'Bob','Lee','1985');"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "cust_em"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": comps,
+        }
+    )
     _run_job(t_store, "j_cust_out", "train_em", {"kind": "em", "training_rules": ["l.sn = r.sn"]})
     with t_store.get_sqlite_session() as s:
         assert s.get(ModelVersion, "v1") is not None
@@ -404,15 +560,34 @@ def test_em_session_single_and_multi_rule_failures(t_store: ProjectStore, monkey
             raise RuntimeError("rule 1 empty")
 
     monkeypatch.setattr(tr_mod, "estimate_parameters_using_expectation_maximisation", _fail_first_succeed_second)
-    tr_mod._run_em_sessions(JobContext("j_em_f3", "train_em", {}, t_store, threading.Event()), SimpleNamespace(), ["l.fn = r.fn", "l.sn = r.sn"], 2, 100, {})
+    tr_mod._run_em_sessions(
+        JobContext("j_em_f3", "train_em", {}, t_store, threading.Event()),
+        SimpleNamespace(),
+        ["l.fn = r.fn", "l.sn = r.sn"],
+        2,
+        100,
+        {},
+    )
     assert calls == 2
 
 
-def test_training_checkpoint_resume_and_save_model_idempotency(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_training_checkpoint_resume_and_save_model_idempotency(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify run_training_job resumes from u_estimation checkpoint and handles save_model cancellation without duplicate ModelVersion."""
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE res_em (unique_id INT, rec_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO res_em VALUES (1, 10, 'Alice', 'Smith'), (2, 20, 'Alice', 'Smith'), (3, 30, 'Bob', 'Jones')")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "res_em"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+    con.execute(
+        "CREATE TABLE res_em (unique_id INT, rec_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO res_em VALUES (1, 10, 'Alice', 'Smith'), (2, 20, 'Alice', 'Smith'), (3, 30, 'Bob', 'Jones')"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "res_em"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+        }
+    )
     params = {"kind": "em"}
     with t_store.get_sqlite_session() as s:
         s.add(Job(id="j_tr_res", kind="train_em", status="running", params_json=params))
@@ -432,7 +607,9 @@ def test_training_checkpoint_resume_and_save_model_idempotency(t_store: ProjectS
     saved_payload["settings_dict"]["unique_id_column_name"] = ""
     ckpt_path.write_text(json.dumps(saved_payload), encoding="utf-8")
     monkeypatch.setattr(tr_mod, "_run_em_sessions", orig_em_sessions)
-    monkeypatch.setattr(tr_mod, "estimate_u_using_random_sampling", _raiser(AssertionError("u_estimation must not re-run")))
+    monkeypatch.setattr(
+        tr_mod, "estimate_u_using_random_sampling", _raiser(AssertionError("u_estimation must not re-run"))
+    )
 
     orig_save = tr_mod.save_model_version
     ev2 = threading.Event()
@@ -472,10 +649,25 @@ def test_training_checkpoint_resume_and_save_model_idempotency(t_store: ProjectS
 def test_training_resume_realigns_saved_unique_id_column_name(t_store: ProjectStore) -> None:
     """Verify resuming run_training_job with a distinct saved unique_id_column_name re-aligns views."""
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE res_em (unique_id INT, rec_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO res_em VALUES (1, 10, 'Alice', 'Smith'), (2, 20, 'Alice', 'Smith'), (3, 30, 'Bob', 'Jones')")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "res_em"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+    con.execute(
+        "CREATE TABLE res_em (unique_id INT, rec_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO res_em VALUES (1, 10, 'Alice', 'Smith'), (2, 20, 'Alice', 'Smith'), (3, 30, 'Bob', 'Jones')"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "res_em"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+        }
+    )
     with t_store.get_sqlite_session() as s:
-        s.add_all([ModelVersion(version="v1", kind="em", applied=True), Job(id="j_tr_uid", kind="train_u", status="running", params_json={"kind": "u"})])
+        s.add_all(
+            [
+                ModelVersion(version="v1", kind="em", applied=True),
+                Job(id="j_tr_uid", kind="train_u", status="running", params_json={"kind": "u"}),
+            ]
+        )
         s.commit()
 
     ctx_uid = JobContext("j_tr_uid", "train_u", {"kind": "u"}, t_store, threading.Event())
@@ -483,7 +675,19 @@ def test_training_resume_realigns_saved_unique_id_column_name(t_store: ProjectSt
         ctx_uid.record_checkpoint(step, "0", "", 0, 0)
     uid_ckpt = t_store.cache_dir / "checkpoints" / "train_ckpt_j_tr_uid.json"
     uid_ckpt.parent.mkdir(parents=True, exist_ok=True)
-    uid_ckpt.write_text(json.dumps({"settings_dict": {"link_type": "dedupe_only", "unique_id_column_name": "rec_id", "blocking_rules_to_generate_predictions": ["l.sn = r.sn"], "comparisons": [_exact("sn")]}}), encoding="utf-8")
+    uid_ckpt.write_text(
+        json.dumps(
+            {
+                "settings_dict": {
+                    "link_type": "dedupe_only",
+                    "unique_id_column_name": "rec_id",
+                    "blocking_rules_to_generate_predictions": ["l.sn = r.sn"],
+                    "comparisons": [_exact("sn")],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     tr_mod.run_training_job(ctx_uid)
     with t_store.get_sqlite_session() as s:
         mv2 = s.get(ModelVersion, "v2")
@@ -494,13 +698,33 @@ def test_training_resume_realigns_saved_unique_id_column_name(t_store: ProjectSt
 def test_run_training_job_resume_array_blocking_hash(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify resuming run_training_job from u_estimation or em_training hashes pre-Splink array blocking rules."""
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE arr_tr (unique_id INT, tags VARCHAR[], fn VARCHAR, sn VARCHAR); INSERT INTO arr_tr VALUES (1, ['a','b'], 'Alice', 'Smith'), (2, ['a'], 'Alice', 'Smith'), (3, ['c'], 'Bob', 'Jones')")
-    raw_blocking: list[Any] = [{"rule_sql": "ARRAY_HAS_ANY(l.tags, r.tags)", "arrays_to_explode": ["tags"]}, "l.sn = r.sn"]
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "arr_tr"}], "link_mode": "dedupe_only", "blocking": raw_blocking, "comparisons": [_exact("sn"), _exact("fn")]})
-    expected_bhash = pred_mod.compute_blocking_hash(con, {"arr_tr": "arr_tr"}, [b for r in raw_blocking for b in bc.expand_blocking_rule(r)])
+    con.execute(
+        "CREATE TABLE arr_tr (unique_id INT, tags VARCHAR[], fn VARCHAR, sn VARCHAR); INSERT INTO arr_tr VALUES (1, ['a','b'], 'Alice', 'Smith'), (2, ['a'], 'Alice', 'Smith'), (3, ['c'], 'Bob', 'Jones')"
+    )
+    raw_blocking: list[Any] = [
+        {"rule_sql": "ARRAY_HAS_ANY(l.tags, r.tags)", "arrays_to_explode": ["tags"]},
+        "l.sn = r.sn",
+    ]
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "arr_tr"}],
+            "link_mode": "dedupe_only",
+            "blocking": raw_blocking,
+            "comparisons": [_exact("sn"), _exact("fn")],
+        }
+    )
+    expected_bhash = pred_mod.compute_blocking_hash(
+        con, {"arr_tr": "arr_tr"}, [b for r in raw_blocking for b in bc.expand_blocking_rule(r)]
+    )
 
     with t_store.get_sqlite_session() as s:
-        s.add_all([Job(id="j_arr_u", kind="train_em", status="running", params_json={"kind": "em"}), Job(id="j_arr_em", kind="train_em", status="running", params_json={"kind": "em"})])
+        s.add_all(
+            [
+                Job(id="j_arr_u", kind="train_em", status="running", params_json={"kind": "em"}),
+                Job(id="j_arr_em", kind="train_em", status="running", params_json={"kind": "em"}),
+            ]
+        )
         s.commit()
 
     orig_em = tr_mod._run_em_sessions
@@ -531,17 +755,46 @@ def test_run_training_job_resume_array_blocking_hash(t_store: ProjectStore, monk
 
 
 @pytest.mark.asyncio
-async def test_training_tf_materialization_session_charts_and_chart_column_param(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_training_tf_materialization_session_charts_and_chart_column_param(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify TF parquet materialization, session_charts.json persistence, training option flags, and charts ?column= routing."""
     con = temp_project_store.get_duckdb_connection()
     con.execute(
         "CREATE TABLE src_tf_tr (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_tf_tr VALUES (1, 'Alice', 'Smith'), (2, 'Alice', 'Smith'), (3, 'Bob', 'Smith'), (4, 'Alice', 'Jones'), (5, 'Cara', 'Jones'), (6, 'Cara', 'Brown')"
     )
-    fn_tf = cast("dict[str, Any]", cast("Any", cl.ExactMatch("fn").configure(term_frequency_adjustments=True).get_comparison("duckdb")).as_dict())
-    sn_tf = cast("dict[str, Any]", cast("Any", cl.ExactMatch("sn").configure(term_frequency_adjustments=True).get_comparison("duckdb")).as_dict())
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "tf_tr"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn", "l.fn = r.fn"], "comparisons": [fn_tf, sn_tf], "seed": 42})
+    fn_tf = cast(
+        "dict[str, Any]",
+        cast("Any", cl.ExactMatch("fn").configure(term_frequency_adjustments=True).get_comparison("duckdb")).as_dict(),
+    )
+    sn_tf = cast(
+        "dict[str, Any]",
+        cast("Any", cl.ExactMatch("sn").configure(term_frequency_adjustments=True).get_comparison("duckdb")).as_dict(),
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "tf_tr"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn", "l.fn = r.fn"],
+            "comparisons": [fn_tf, sn_tf],
+            "seed": 42,
+        }
+    )
 
-    _run_job(temp_project_store, "j_tf_sess", "train_em", {"kind": "em", "max_iterations": 8, "record_sample_proportion": 1.0, "fix_u_probabilities": False, "estimate_without_term_frequencies": False, "materialize_tf_tables": True})
+    _run_job(
+        temp_project_store,
+        "j_tf_sess",
+        "train_em",
+        {
+            "kind": "em",
+            "max_iterations": 8,
+            "record_sample_proportion": 1.0,
+            "fix_u_probabilities": False,
+            "estimate_without_term_frequencies": False,
+            "materialize_tf_tables": True,
+        },
+    )
 
     assert (temp_project_store.cache_dir / "tf_fn.parquet").is_file()
     assert (temp_project_store.cache_dir / "tf_sn.parquet").is_file()
@@ -566,19 +819,34 @@ async def test_training_tf_materialization_session_charts_and_chart_column_param
     r_tf_sn = await client.get("/api/v1/charts/tf_adjustment", params={"model_version": "v1", "column": "sn"})
     assert r_tf_sn.status_code == 200
     assert isinstance(r_tf_sn.json()["spec"], dict)
-    r_tf_bad = await client.get("/api/v1/charts/tf_adjustment", params={"model_version": "v1", "column": "nonexistent_col"})
+    r_tf_bad = await client.get(
+        "/api/v1/charts/tf_adjustment", params={"model_version": "v1", "column": "nonexistent_col"}
+    )
     assert r_tf_bad.status_code == 409
     assert r_tf_bad.json()["code"] == "TF_COLUMN_NOT_CONFIGURED"
 
 
 @pytest.mark.asyncio
-async def test_stage2_v2_auto_activates_with_2_4_cutoff_while_round_retrain_stays_unapplied(client: AsyncClient, t_store: ProjectStore) -> None:
+async def test_stage2_v2_auto_activates_with_2_4_cutoff_while_round_retrain_stays_unapplied(
+    client: AsyncClient, t_store: ProjectStore
+) -> None:
     """Verify Stage 2 v2+ training activates immediately with threshold_weight=2.4 while review-round retrain stays unapplied."""
     from fused_engine.storage.models import ReviewRound
 
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_v2_act (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_v2_act VALUES (1, 'Alice', 'Smith'), (2, 'Alice', 'Smith'), (3, 'Bob', 'Jones'), (4, 'Bob', 'Brown')")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "v2_act"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")], "seed": 42})
+    con.execute(
+        "CREATE TABLE src_v2_act (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_v2_act VALUES (1, 'Alice', 'Smith'), (2, 'Alice', 'Smith'), (3, 'Bob', 'Jones'), (4, 'Bob', 'Brown')"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "v2_act"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+            "seed": 42,
+        }
+    )
 
     _run_job(t_store, "j_tr_v1", "train_em", {"kind": "em", "seed": 42})
     _run_job(t_store, "j_tr_v2", "train_em", {"kind": "em", "seed": 99})
@@ -594,12 +862,25 @@ async def test_stage2_v2_auto_activates_with_2_4_cutoff_while_round_retrain_stay
         assert v2.threshold_weight == pytest.approx(2.4)
         assert t_store.read_config().get("active_model_version") == "v2"
 
-        s.add_all([LabelSet(id="ls_rnd_gate", name="RoundGate", kind="human"), ReviewRound(id="rr_gate", label_set_id="ls_rnd_gate", model_in_version="v2", status="ready_to_retrain")])
+        s.add_all(
+            [
+                LabelSet(id="ls_rnd_gate", name="RoundGate", kind="human"),
+                ReviewRound(id="rr_gate", label_set_id="ls_rnd_gate", model_in_version="v2", status="ready_to_retrain"),
+            ]
+        )
         s.flush()
-        s.add_all([_lbl("lg1", "ls_rnd_gate", "1", "2", 1.0, "v2_act"), _lbl("lg2", "ls_rnd_gate", "3", "4", 0.0, "v2_act")])
+        s.add_all(
+            [_lbl("lg1", "ls_rnd_gate", "1", "2", 1.0, "v2_act"), _lbl("lg2", "ls_rnd_gate", "3", "4", 0.0, "v2_act")]
+        )
         s.commit()
 
-    _run_job(t_store, "j_rt_v3", "retrain_round", {"kind": "retrain_round", "label_set_id": "ls_rnd_gate", "round_id": "rr_gate"}, tr_mod.run_retrain_round_job)
+    _run_job(
+        t_store,
+        "j_rt_v3",
+        "retrain_round",
+        {"kind": "retrain_round", "label_set_id": "ls_rnd_gate", "round_id": "rr_gate"},
+        tr_mod.run_retrain_round_job,
+    )
     with t_store.get_sqlite_session() as s:
         v2_mid = s.get(ModelVersion, "v2")
         v3_mid = s.get(ModelVersion, "v3")
@@ -616,27 +897,54 @@ def test_finish_job_invalidates_downstream_only_when_applied(t_store: ProjectSto
     from fused_engine.storage.models import ReviewRound
 
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_st (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_st VALUES (1,'Alice','Smith'),(2,'Alice','Smith'),(3,'Bob','Jones'),(4,'Bob','Brown')")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "st"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+    con.execute(
+        "CREATE TABLE src_st (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_st VALUES (1,'Alice','Smith'),(2,'Alice','Smith'),(3,'Bob','Jones'),(4,'Bob','Brown')"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "st"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+        }
+    )
 
     _run_job(t_store, "j_st_em1", "train_em", {"kind": "em"})
     for stg in ("predict", "review", "dashboard", "outputs", "export"):
         t_store.mark_stage_done(stg)
 
     with t_store.get_sqlite_session() as s:
-        s.add_all([LabelSet(id="ls_st", name="StLS", kind="human"), ReviewRound(id="rr_st", label_set_id="ls_st", model_in_version="v1", status="ready_to_retrain")])
+        s.add_all(
+            [
+                LabelSet(id="ls_st", name="StLS", kind="human"),
+                ReviewRound(id="rr_st", label_set_id="ls_st", model_in_version="v1", status="ready_to_retrain"),
+            ]
+        )
         s.flush()
         s.add_all([_lbl("lst1", "ls_st", "1", "2", 1.0, "st"), _lbl("lst2", "ls_st", "3", "4", 0.0, "st")])
         s.commit()
 
-    _run_job(t_store, "j_st_rt_unapp", "retrain_round", {"kind": "retrain_round", "label_set_id": "ls_st", "round_id": "rr_st"}, tr_mod.run_retrain_round_job)
+    _run_job(
+        t_store,
+        "j_st_rt_unapp",
+        "retrain_round",
+        {"kind": "retrain_round", "label_set_id": "ls_st", "round_id": "rr_st"},
+        tr_mod.run_retrain_round_job,
+    )
     state_unapp = t_store.get_stage_state()
     assert state_unapp["predict"]["status"] == "done"
     assert state_unapp["dashboard"]["status"] == "done"
     assert state_unapp["outputs"]["status"] == "done"
     assert state_unapp["export"]["status"] == "done"
 
-    _run_job(t_store, "j_st_rt_app", "retrain_round", {"kind": "retrain_round", "label_set_id": "ls_st"}, tr_mod.run_retrain_round_job)
+    _run_job(
+        t_store,
+        "j_st_rt_app",
+        "retrain_round",
+        {"kind": "retrain_round", "label_set_id": "ls_st"},
+        tr_mod.run_retrain_round_job,
+    )
     state_app = t_store.get_stage_state()
     assert state_app["training"]["status"] == "done"
     assert state_app["predict"]["status"] == "stale"
@@ -645,13 +953,28 @@ def test_finish_job_invalidates_downstream_only_when_applied(t_store: ProjectSto
     assert state_app["export"]["status"] == "stale"
 
 
-def test_unsupervised_empty_metrics_param_diffs_shorthand_tf_em_probe_and_clamp_guards(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unsupervised_empty_metrics_param_diffs_shorthand_tf_em_probe_and_clamp_guards(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify unsupervised metrics={} (#4-partA), unrounded parameter diffs (#12), shorthand TF override (#23), p_hat probe (#28), and NaN/bool clamp (#39)."""
     # Arrange
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE prb_src AS SELECT i AS unique_id, 'same' AS fn, ('s' || (i % 5)) AS sn FROM range(1, 101) t(i);")
-    shorthand_cmps = [{"comparison_type": "ExactMatch", "column_name": "fn"}, {"comparison_type": "ExactMatch", "column_name": "sn"}]
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "prb_src"}], "link_mode": "dedupe_only", "blocking": ["l.fn = r.fn"], "comparisons": shorthand_cmps})
+    con.execute(
+        "CREATE TABLE prb_src AS SELECT i AS unique_id, 'same' AS fn, ('s' || (i % 5)) AS sn FROM range(1, 101) t(i);"
+    )
+    shorthand_cmps = [
+        {"comparison_type": "ExactMatch", "column_name": "fn"},
+        {"comparison_type": "ExactMatch", "column_name": "sn"},
+    ]
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "prb_src"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.fn = r.fn"],
+            "comparisons": shorthand_cmps,
+        }
+    )
 
     em_calls: list[dict[str, Any]] = []
     orig_em = tr_mod.estimate_parameters_using_expectation_maximisation
@@ -662,12 +985,41 @@ def test_unsupervised_empty_metrics_param_diffs_shorthand_tf_em_probe_and_clamp_
 
     monkeypatch.setattr(tr_mod, "estimate_parameters_using_expectation_maximisation", _spy_em)
 
-    left_s = {"comparisons": [{"output_column_name": "fn", "comparison_levels": [{"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.95, "u_probability": 1.0e-6}]}]}
-    right_s = {"probability_two_random_records_match": 0.01, "comparisons": [{"output_column_name": "fn", "comparison_levels": [{"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.95, "u_probability": 1.49e-6}]}]}
-    nan_settings: dict[str, Any] = {"probability_two_random_records_match": float("nan"), "comparisons": [{"comparison_levels": [{"sql_condition": "ELSE", "m_probability": True, "u_probability": float("inf")}]}]}
+    left_s = {
+        "comparisons": [
+            {
+                "output_column_name": "fn",
+                "comparison_levels": [
+                    {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.95, "u_probability": 1.0e-6}
+                ],
+            }
+        ]
+    }
+    right_s = {
+        "probability_two_random_records_match": 0.01,
+        "comparisons": [
+            {
+                "output_column_name": "fn",
+                "comparison_levels": [
+                    {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.95, "u_probability": 1.49e-6}
+                ],
+            }
+        ],
+    }
+    nan_settings: dict[str, Any] = {
+        "probability_two_random_records_match": float("nan"),
+        "comparisons": [
+            {"comparison_levels": [{"sql_condition": "ELSE", "m_probability": True, "u_probability": float("inf")}]}
+        ],
+    }
 
     # Act
-    _run_job(t_store, "j_prb_em", "train_em", {"kind": "em", "record_sample_proportion": 0.2, "tf_adjustment_columns": ["fn"]})
+    _run_job(
+        t_store,
+        "j_prb_em",
+        "train_em",
+        {"kind": "em", "record_sample_proportion": 0.2, "tf_adjustment_columns": ["fn"]},
+    )
     diffs = tr_mod.compute_model_parameter_diffs(left_s, right_s)
     clamped = tr_mod._clamp_settings_probabilities(nan_settings)
 
@@ -683,7 +1035,11 @@ def test_unsupervised_empty_metrics_param_diffs_shorthand_tf_em_probe_and_clamp_
     assert em_calls[0]["max_pairs"] is not None
     assert 1 <= int(em_calls[0]["max_pairs"]) < 4950
 
-    assert diffs["probability_two_random_records_match"] == {"left": 0.0001, "right": 0.01, "delta": pytest.approx(0.0099)}
+    assert diffs["probability_two_random_records_match"] == {
+        "left": 0.0001,
+        "right": 0.01,
+        "delta": pytest.approx(0.0099),
+    }
     lv_diff = diffs["comparisons"][0]["levels"][0]
     assert lv_diff["weight_left"] == pytest.approx(19.8576)
     assert lv_diff["weight_right"] == pytest.approx(19.2823)
@@ -706,29 +1062,74 @@ def test_holdout_benchmark_job_discovery_seen_pair_tokens_and_quarantine(t_store
     con.execute("CREATE TABLE src_ho (unique_id VARCHAR, fn VARCHAR, sn VARCHAR);")
     rows = [(f"u{i}", f"F{i % 4}", f"S{i % 3}") for i in range(1, 21)]
     con.executemany("INSERT INTO src_ho VALUES (?, ?, ?)", rows)
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "ho"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")], "seed": 42})
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "ho"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+            "seed": 42,
+        }
+    )
     with t_store.get_sqlite_session() as s:
-        s.add_all([LabelSet(id="ls_ho", name="Holdout", kind="holdout"), LabelSet(id="ls_hu", name="Human", kind="human")])
+        s.add_all(
+            [LabelSet(id="ls_ho", name="Holdout", kind="holdout"), LabelSet(id="ls_hu", name="Human", kind="human")]
+        )
         s.commit()
 
     # Act: auto-trains EM v1 + scores + creates first holdout round
-    _run_job(t_store, "j_ho_bench", "holdout_benchmark", {"label_set_id": "ls_ho", "n_per_band": 5, "seed": 42}, tr_mod.run_holdout_benchmark_job)
+    _run_job(
+        t_store,
+        "j_ho_bench",
+        "holdout_benchmark",
+        {"label_set_id": "ls_ho", "n_per_band": 5, "seed": 42},
+        tr_mod.run_holdout_benchmark_job,
+    )
     with t_store.get_sqlite_session() as s:
         mv = s.scalar(select(ModelVersion))
         first_rr = s.scalar(select(ReviewRound).where(ReviewRound.label_set_id == "ls_ho"))
         assert mv is not None
         assert first_rr is not None
         first_rr_id = first_rr.id
-        s.add(Label(id="lh1", label_set_id="ls_hu", uid_l="u1", src_l="ho", uid_r="u4", src_r="ho", clerical_match_score=1.0, reviewer="r", queue_source="uncertain"))
-        s.add(ReviewRound(id="rr_hu_toks", label_set_id="ls_hu", model_in_version=mv.version, status="completed", record_ids_json=["ho:::u2:::ho:::u5", "ho:u3:ho:u6", "u7:u8", "ho:a:b:ho:c:d", "ho:bad", "x:y:z:w"]))
+        s.add(
+            Label(
+                id="lh1",
+                label_set_id="ls_hu",
+                uid_l="u1",
+                src_l="ho",
+                uid_r="u4",
+                src_r="ho",
+                clerical_match_score=1.0,
+                reviewer="r",
+                queue_source="uncertain",
+            )
+        )
+        s.add(
+            ReviewRound(
+                id="rr_hu_toks",
+                label_set_id="ls_hu",
+                model_in_version=mv.version,
+                status="completed",
+                record_ids_json=["ho:::u2:::ho:::u5", "ho:u3:ho:u6", "u7:u8", "ho:a:b:ho:c:d", "ho:bad", "x:y:z:w"],
+            )
+        )
         s.commit()
 
     # Second run aborts stale in_progress holdout round and exercises seen-pair token parsing
-    _run_job(t_store, "j_ho_bench2", "holdout_benchmark", {"label_set_id": "ls_ho", "n_per_band": 5, "seed": 43}, tr_mod.run_holdout_benchmark_job)
+    _run_job(
+        t_store,
+        "j_ho_bench2",
+        "holdout_benchmark",
+        {"label_set_id": "ls_ho", "n_per_band": 5, "seed": 43},
+        tr_mod.run_holdout_benchmark_job,
+    )
     with t_store.get_sqlite_session() as s:
         mv = s.scalar(select(ModelVersion))
         stale = s.get(ReviewRound, first_rr_id)
-        rounds = s.scalars(select(ReviewRound).where(ReviewRound.label_set_id == "ls_ho", ReviewRound.status == "in_progress")).all()
+        rounds = s.scalars(
+            select(ReviewRound).where(ReviewRound.label_set_id == "ls_ho", ReviewRound.status == "in_progress")
+        ).all()
         assert mv is not None
         assert stale is not None
         assert stale.status == "aborted"
@@ -752,21 +1153,49 @@ def test_holdout_benchmark_job_discovery_seen_pair_tokens_and_quarantine(t_store
         assert (e_rr.value.status_code, e_rr.value.code) == (409, "HOLDOUT_RETRAIN_FORBIDDEN")
 
     # Empty holdout pool raises 422 EMPTY_HOLDOUT_POOL
-    con.execute("CREATE TEMP TABLE empty_blk (unique_id_l VARCHAR, unique_id_r VARCHAR); CREATE TEMP TABLE empty_sc (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);")
+    con.execute(
+        "CREATE TEMP TABLE empty_blk (unique_id_l VARCHAR, unique_id_r VARCHAR); CREATE TEMP TABLE empty_sc (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);"
+    )
     with pytest.raises(FuseProblemError) as e_pool:
-        tr_mod.persist_holdout_sample_round(con, t_store, label_set_id="ls_ho", model_version="v1", blocked_src="empty_blk", scored_src="empty_sc")
+        tr_mod.persist_holdout_sample_round(
+            con, t_store, label_set_id="ls_ho", model_version="v1", blocked_src="empty_blk", scored_src="empty_sc"
+        )
     assert (e_pool.value.status_code, e_pool.value.code) == (422, "EMPTY_HOLDOUT_POOL")
 
 
-def test_training_prior_stage_validation_tf_overrides_and_param_diff_edges(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_training_prior_stage_validation_tf_overrides_and_param_diff_edges(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify kind='prior' training, deterministic/training rule validation, TF override edges, sanitize_float, and parameter diff edges."""
     # Arrange
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_pr (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_pr VALUES (1,'Alice','Smith'),(2,'Alice','Smith'),(3,'Bob','Jones'),(4,'Bob','Brown');")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "pr"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+    con.execute(
+        "CREATE TABLE src_pr (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_pr VALUES (1,'Alice','Smith'),(2,'Alice','Smith'),(3,'Bob','Jones'),(4,'Bob','Brown');"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "pr"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+        }
+    )
 
     # Act: prior-only training with deterministic rules, explicit threshold_weight=2.4 calibrated flag, tolerance/max_iterations
-    _run_job(t_store, "j_prior_only", "train_prior", {"kind": "prior", "deterministic_matching_rules": "l.fn = r.fn AND l.sn = r.sn", "threshold_weight": 2.4, "max_iterations": 5, "tolerance": 1e-4, "materialize_tf_tables": False})
+    _run_job(
+        t_store,
+        "j_prior_only",
+        "train_prior",
+        {
+            "kind": "prior",
+            "deterministic_matching_rules": "l.fn = r.fn AND l.sn = r.sn",
+            "threshold_weight": 2.4,
+            "max_iterations": 5,
+            "tolerance": 1e-4,
+            "materialize_tf_tables": False,
+        },
+    )
     with t_store.get_sqlite_session() as s:
         mv = s.get(ModelVersion, "v1")
         assert mv is not None
@@ -775,7 +1204,10 @@ def test_training_prior_stage_validation_tf_overrides_and_param_diff_edges(t_sto
         assert 1e-9 <= float(mv.settings_json["probability_two_random_records_match"]) <= 1.0 - 1e-9
 
     # Validation error branches
-    for bad, pat in (({"training_rule": 123}, "training_rule must be"), ({"deterministic_matching_rules": 123}, "deterministic_matching_rules must be")):
+    for bad, pat in (
+        ({"training_rule": 123}, "training_rule must be"),
+        ({"deterministic_matching_rules": 123}, "deterministic_matching_rules must be"),
+    ):
         with pytest.raises(ValueError, match=pat):
             tr_mod.validate_training_params(bad, t_store)
     assert tr_mod.sanitize_float("bad") == 0.0
@@ -797,8 +1229,31 @@ def test_training_prior_stage_validation_tf_overrides_and_param_diff_edges(t_sto
 
     # Parameter diff edge cases (None settings, null-only levels, non-positive probs, bool/nan)
     assert tr_mod.compute_model_parameter_diffs(None, None) == {}
-    edge_l = {"probability_two_random_records_match": True, "comparisons": ["skip", {"output_column_name": "x", "comparison_levels": [{"is_null_level": True}, {"sql_condition": "ELSE", "m_probability": 0.0, "u_probability": -1.0}]}]}
-    edge_r = {"probability_two_random_records_match": float("nan"), "comparisons": [{"output_column_name": "x", "comparison_levels": [{"is_null_level": True}, {"sql_condition": "ELSE", "m_probability": 0.5, "u_probability": 0.5}]}]}
+    edge_l = {
+        "probability_two_random_records_match": True,
+        "comparisons": [
+            "skip",
+            {
+                "output_column_name": "x",
+                "comparison_levels": [
+                    {"is_null_level": True},
+                    {"sql_condition": "ELSE", "m_probability": 0.0, "u_probability": -1.0},
+                ],
+            },
+        ],
+    }
+    edge_r = {
+        "probability_two_random_records_match": float("nan"),
+        "comparisons": [
+            {
+                "output_column_name": "x",
+                "comparison_levels": [
+                    {"is_null_level": True},
+                    {"sql_condition": "ELSE", "m_probability": 0.5, "u_probability": 0.5},
+                ],
+            }
+        ],
+    }
     diff_edge = tr_mod.compute_model_parameter_diffs(edge_l, edge_r)
     assert len(diff_edge["comparisons"][0]["levels"]) == 1
     assert diff_edge["comparisons"][0]["levels"][0]["weight_left"] is None
@@ -844,33 +1299,111 @@ def test_holdout_token_parsing_exact_matrix() -> None:
     assert tr_mod._match_source_prefixed_token("crm::erp:u2", ["crm", "erp"]) is None
 
 
-def test_holdout_uid_resolution_seen_pairs_and_missing_model(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_holdout_uid_resolution_seen_pairs_and_missing_model(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _resolve_holdout_uid_and_source, _collect_non_holdout_seen_pairs mirroring, discover_holdout_pair_files, and missing-model 409."""
     from fused_engine.errors import FuseProblemError
     from fused_engine.storage.models import ReviewRound
 
     mv_uid = ModelVersion(version="v_uid", kind="em", settings_json={"unique_id_column_name": "mv_pk"})
-    assert tr_mod._resolve_holdout_uid_and_source({"sources": [{"name": "crm", "unique_id_col": "s_pk"}]}, {"crm": "src_crm"}, mv_uid) == ("mv_pk", "crm")
-    assert tr_mod._resolve_holdout_uid_and_source({"unique_id_column_name": "cfg_pk", "sources": [{"name": " "}]}, {"crm": "src_crm"}, None) == ("cfg_pk", "default")
-    assert tr_mod._resolve_holdout_uid_and_source({"sources": [{"name": "a", "unique_id_col": "pk"}, {"name": "b", "unique_id_col": "pk"}], "link_mode": "link_only"}, {"a": "src_a", "b": "src_b"}, None) == ("pk", "default")
-    assert tr_mod._resolve_holdout_uid_and_source({"sources": [{"name": "a", "unique_id_col": "pk1"}, {"name": "b", "unique_id_col": "pk2"}], "link_mode": "link_only"}, {"a": "src_a", "b": "src_b"}, None) == (None, "default")
+    assert tr_mod._resolve_holdout_uid_and_source(
+        {"sources": [{"name": "crm", "unique_id_col": "s_pk"}]}, {"crm": "src_crm"}, mv_uid
+    ) == ("mv_pk", "crm")
+    assert tr_mod._resolve_holdout_uid_and_source(
+        {"unique_id_column_name": "cfg_pk", "sources": [{"name": " "}]}, {"crm": "src_crm"}, None
+    ) == ("cfg_pk", "default")
+    assert tr_mod._resolve_holdout_uid_and_source(
+        {
+            "sources": [{"name": "a", "unique_id_col": "pk"}, {"name": "b", "unique_id_col": "pk"}],
+            "link_mode": "link_only",
+        },
+        {"a": "src_a", "b": "src_b"},
+        None,
+    ) == ("pk", "default")
+    assert tr_mod._resolve_holdout_uid_and_source(
+        {
+            "sources": [{"name": "a", "unique_id_col": "pk1"}, {"name": "b", "unique_id_col": "pk2"}],
+            "link_mode": "link_only",
+        },
+        {"a": "src_a", "b": "src_b"},
+        None,
+    ) == (None, "default")
     assert tr_mod._resolve_holdout_uid_and_source({}, {"solo": "src_solo"}, None) == (None, "solo")
 
     with t_store.get_sqlite_session() as s:
-        s.add_all([ModelVersion(version="v1", kind="em", blocking_hash="initial", applied=True, settings_json={}), LabelSet(id="ls_h1", name="H", kind="human"), LabelSet(id="ls_ho1", name="HO", kind="holdout")])
+        s.add_all(
+            [
+                ModelVersion(version="v1", kind="em", blocking_hash="initial", applied=True, settings_json={}),
+                LabelSet(id="ls_h1", name="H", kind="human"),
+                LabelSet(id="ls_ho1", name="HO", kind="holdout"),
+            ]
+        )
         s.flush()
         s.add_all(
             [
-                Label(id="s1", label_set_id="ls_h1", uid_l="1", src_l="default", uid_r="2", src_r="default", clerical_match_score=1.0, reviewer="r", queue_source="al"),
-                Label(id="s2", label_set_id="ls_h1", uid_l="3", src_l="crm", uid_r="4", src_r="crm", clerical_match_score=0.0, reviewer="r", queue_source="al"),
-                Label(id="s3", label_set_id="ls_h1", uid_l="5", src_l="default", uid_r="6", src_r="crm", clerical_match_score=0.0, reviewer="r", queue_source="al"),
-                Label(id="s4", label_set_id="ls_ho1", uid_l="9", src_l="crm", uid_r="10", src_r="crm", clerical_match_score=1.0, reviewer="r", queue_source="holdout"),
-                ReviewRound(id="rr_ab", label_set_id="ls_h1", model_in_version="v1", status="aborted", record_ids_json=["crm:::7:::crm:::8"]),
+                Label(
+                    id="s1",
+                    label_set_id="ls_h1",
+                    uid_l="1",
+                    src_l="default",
+                    uid_r="2",
+                    src_r="default",
+                    clerical_match_score=1.0,
+                    reviewer="r",
+                    queue_source="al",
+                ),
+                Label(
+                    id="s2",
+                    label_set_id="ls_h1",
+                    uid_l="3",
+                    src_l="crm",
+                    uid_r="4",
+                    src_r="crm",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="al",
+                ),
+                Label(
+                    id="s3",
+                    label_set_id="ls_h1",
+                    uid_l="5",
+                    src_l="default",
+                    uid_r="6",
+                    src_r="crm",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="al",
+                ),
+                Label(
+                    id="s4",
+                    label_set_id="ls_ho1",
+                    uid_l="9",
+                    src_l="crm",
+                    uid_r="10",
+                    src_r="crm",
+                    clerical_match_score=1.0,
+                    reviewer="r",
+                    queue_source="holdout",
+                ),
+                ReviewRound(
+                    id="rr_ab",
+                    label_set_id="ls_h1",
+                    model_in_version="v1",
+                    status="aborted",
+                    record_ids_json=["crm:::7:::crm:::8"],
+                ),
             ]
         )
         s.commit()
     seen = tr_mod._collect_non_holdout_seen_pairs(t_store, "crm")
-    assert {("default", "1", "default", "2"), ("crm", "1", "crm", "2"), ("default", "3", "default", "4"), ("crm", "3", "crm", "4"), ("default", "5", "crm", "6")} <= set(seen)
+    assert {
+        ("default", "1", "default", "2"),
+        ("crm", "1", "crm", "2"),
+        ("default", "3", "default", "4"),
+        ("crm", "3", "crm", "4"),
+        ("default", "5", "crm", "6"),
+    } <= set(seen)
     assert {("crm", "5", "crm", "6"), ("crm", "9", "crm", "10"), ("crm", "7", "crm", "8")}.isdisjoint(seen)
 
     con = t_store.get_duckdb_connection()
@@ -880,11 +1413,15 @@ def test_holdout_uid_resolution_seen_pairs_and_missing_model(t_store: ProjectSto
     monkeypatch.setattr(tr_mod, "run_training_job", lambda _ctx: None)
     monkeypatch.setattr(t_store, "get_active_or_latest_model", lambda *_a, **_kw: None)
     with pytest.raises(FuseProblemError) as exc_nm:
-        _run_job(t_store, "j_ho_nomv", "holdout_benchmark", {"label_set_id": "ls_ho1"}, tr_mod.run_holdout_benchmark_job)
+        _run_job(
+            t_store, "j_ho_nomv", "holdout_benchmark", {"label_set_id": "ls_ho1"}, tr_mod.run_holdout_benchmark_job
+        )
     assert (exc_nm.value.status_code, exc_nm.value.code) == (409, "MODEL_NOT_FOUND")
 
 
-def test_clamping_em_sampling_comp_cols_and_tf_helpers_exact(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_clamping_em_sampling_comp_cols_and_tf_helpers_exact(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify exact boundaries of clamping, _resolve_em_proportion, _resolve_em_rule_max_pairs, _comp_cols, _extract_settings_tf_columns, and _apply_tf_column_overrides."""
     from types import SimpleNamespace
 
@@ -906,12 +1443,25 @@ def test_clamping_em_sampling_comp_cols_and_tf_helpers_exact(t_store: ProjectSto
     }
     clamped = tr_mod._clamp_settings_probabilities(raw_s)
     assert clamped["probability_two_random_records_match"] == pytest.approx(1e-9, abs=0.0)
-    assert tr_mod._clamp_settings_probabilities({"probability_two_random_records_match": 2.0})["probability_two_random_records_match"] == pytest.approx(1.0 - 1e-9, abs=0.0)
-    assert tr_mod._clamp_settings_probabilities({"probability_two_random_records_match": None})["probability_two_random_records_match"] is None
+    assert tr_mod._clamp_settings_probabilities({"probability_two_random_records_match": 2.0})[
+        "probability_two_random_records_match"
+    ] == pytest.approx(1.0 - 1e-9, abs=0.0)
+    assert (
+        tr_mod._clamp_settings_probabilities({"probability_two_random_records_match": None})[
+            "probability_two_random_records_match"
+        ]
+        is None
+    )
     lvs = clamped["comparisons"][1]["comparison_levels"]
     assert (lvs[0]["m_probability"], lvs[0]["u_probability"]) == (0.0, 1.0)
-    assert (lvs[1]["m_probability"], lvs[1]["u_probability"]) == (pytest.approx(1e-6, abs=0.0), pytest.approx(1.0 - 1e-6, abs=0.0))
-    assert (lvs[2]["m_probability"], lvs[2]["u_probability"]) == (pytest.approx(1.0 - 1e-6, abs=0.0), pytest.approx(1e-6, abs=0.0))
+    assert (lvs[1]["m_probability"], lvs[1]["u_probability"]) == (
+        pytest.approx(1e-6, abs=0.0),
+        pytest.approx(1.0 - 1e-6, abs=0.0),
+    )
+    assert (lvs[2]["m_probability"], lvs[2]["u_probability"]) == (
+        pytest.approx(1.0 - 1e-6, abs=0.0),
+        pytest.approx(1e-6, abs=0.0),
+    )
     assert (lvs[3]["m_probability"], lvs[3]["u_probability"]) == (None, pytest.approx(0.5))
     assert "m_probability" not in lvs[4]
     assert "u_probability" not in lvs[4]
@@ -942,14 +1492,27 @@ def test_clamping_em_sampling_comp_cols_and_tf_helpers_exact(t_store: ProjectSto
     assert tr_mod._comp_cols(SimpleNamespace(as_dict=lambda: {"output_column_name": "city"})) == ["city"]
     assert tr_mod._comp_cols(SimpleNamespace(col_name="zip_code")) == ["zip_code"]
     assert tr_mod._comp_cols(SimpleNamespace()) == []
-    assert tr_mod._comp_cols({"comparison_levels": [{"sql_condition": "ELSE"}, {"sql_condition": 'l."sn" = r."sn"'}]}) == ["sn"]
+    assert tr_mod._comp_cols(
+        {"comparison_levels": [{"sql_condition": "ELSE"}, {"sql_condition": 'l."sn" = r."sn"'}]}
+    ) == ["sn"]
     assert tr_mod._comp_cols({"comparison_levels": [{"sql_condition": '"my""col_l" = "my""col_r"'}]}) == ['my"col']
     assert tr_mod._ensure_em_comparison_coverage(["l.a = r.a"], [{"output_column_name": "a"}]) == ["l.a = r.a"]
-    syn = tr_mod._ensure_em_comparison_coverage(["l.a = r.a"], [{"output_column_name": "a"}, {"output_column_name": "b"}, {"output_column_name": "c"}])
+    syn = tr_mod._ensure_em_comparison_coverage(
+        ["l.a = r.a"], [{"output_column_name": "a"}, {"output_column_name": "b"}, {"output_column_name": "c"}]
+    )
     assert 'l."b" = r."b" AND l."c" = r."c"' in syn
 
     # _extract_settings_tf_columns & _apply_tf_column_overrides & _materialize_tf_tables
-    tf_s = {"comparisons": ["bad", {"output_column_name": "fn", "comparison_levels": [{"tf_adjustment_column": "fn_tf"}, {"tf_adjustment": True}]}, {"column_name": "city", "term_frequency_adjustments": True}]}
+    tf_s = {
+        "comparisons": [
+            "bad",
+            {
+                "output_column_name": "fn",
+                "comparison_levels": [{"tf_adjustment_column": "fn_tf"}, {"tf_adjustment": True}],
+            },
+            {"column_name": "city", "term_frequency_adjustments": True},
+        ]
+    }
     assert tr_mod._extract_settings_tf_columns(tf_s) == ["fn_tf", "fn", "city"]
     ov = tr_mod._apply_tf_column_overrides([_exact("fn"), _exact("sn")], ["fn"])
     assert ov[0]["comparison_levels"][0].get("tf_adjustment") is None
@@ -969,13 +1532,18 @@ def test_parameter_diff_helpers_and_atomic_json_exact(tmp_path: Path) -> None:
     assert tr_mod._raw_bayes_weight(0.8, 0.0) is None
     assert tr_mod._bayes_weight(0.8, 0.2) == pytest.approx(2.0)
     assert tr_mod._bayes_weight(None, 0.2) is None
-    assert tr_mod._level_key_and_label({"sql_condition": "  a =   b  ", "label_for_charts": "  Exact  "}, 2) == ("a = b", "Exact")
+    assert tr_mod._level_key_and_label({"sql_condition": "  a =   b  ", "label_for_charts": "  Exact  "}, 2) == (
+        "a = b",
+        "Exact",
+    )
     assert tr_mod._level_key_and_label({}, 2) == ("Level 3", "Level 3")
     same_lv = {"sql_condition": '"x_l" = "x_r"', "m_probability": 0.8, "u_probability": 0.2}
     d_same = tr_mod._diff_level_pair(same_lv, same_lv, "fb")
     assert d_same is not None
     assert (d_same["changed"], d_same["m_delta"], d_same["u_delta"], d_same["weight_delta"]) == (False, 0.0, 0.0, 0.0)
-    d_null_val = tr_mod._diff_level_pair({"is_null_level": True, "m_probability": 0.5, "u_probability": 0.5}, {"is_null_level": True}, "Null")
+    d_null_val = tr_mod._diff_level_pair(
+        {"is_null_level": True, "m_probability": 0.5, "u_probability": 0.5}, {"is_null_level": True}, "Null"
+    )
     assert d_null_val is not None
     assert d_null_val["m_right"] is None
     assert d_null_val["m_delta"] is None
@@ -991,13 +1559,26 @@ def test_parameter_diff_helpers_and_atomic_json_exact(tmp_path: Path) -> None:
     assert jpath.read_text(encoding="utf-8") == '{"a": 1}'
 
 
-def test_prior_stage_prepare_inputs_and_u_only_training_exact(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_prior_stage_prepare_inputs_and_u_only_training_exact(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _run_prior_stage kind='u' vs 'em', _prepare_training_linker_inputs clamping, and _capture_em_session_entry."""
     from types import SimpleNamespace
 
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_pu (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_pu VALUES (1,'Alice','Smith'),(2,'Alice','Smith'),(3,'Bob','Jones');")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "pu"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")], "deterministic_matching_rules": ["l.fn = r.fn"]})
+    con.execute(
+        "CREATE TABLE src_pu (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_pu VALUES (1,'Alice','Smith'),(2,'Alice','Smith'),(3,'Bob','Jones');"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "pu"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+            "deterministic_matching_rules": ["l.fn = r.fn"],
+        }
+    )
 
     prior_calls: list[dict[str, Any]] = []
 
@@ -1023,22 +1604,65 @@ def test_prior_stage_prepare_inputs_and_u_only_training_exact(t_store: ProjectSt
         assert mv_em.settings_json["probability_two_random_records_match"] == pytest.approx(0.02)
         assert "__fuse_threshold_calibrated" not in mv_em.settings_json
 
-    s_lo, *_ = tr_mod._prepare_training_linker_inputs(con, t_store.read_config(), {"pu": "src_pu"}, {"pu": "src_pu"}, [], {"em_convergence": 1e-3, "max_iterations": 7}, "em", "dedupe_only", "unique_id", 0.0, {})
+    s_lo, *_ = tr_mod._prepare_training_linker_inputs(
+        con,
+        t_store.read_config(),
+        {"pu": "src_pu"},
+        {"pu": "src_pu"},
+        [],
+        {"em_convergence": 1e-3, "max_iterations": 7},
+        "em",
+        "dedupe_only",
+        "unique_id",
+        0.0,
+        {},
+    )
     assert s_lo["probability_two_random_records_match"] == pytest.approx(1e-9, abs=0.0)
     assert (s_lo["max_iterations"], s_lo["em_convergence"]) == (7, pytest.approx(1e-3))
-    s_hi, *_ = tr_mod._prepare_training_linker_inputs(con, t_store.read_config(), {"pu": "src_pu"}, {"pu": "src_pu"}, [], {}, "em", "dedupe_only", "unique_id", 2.0, {})
+    s_hi, *_ = tr_mod._prepare_training_linker_inputs(
+        con,
+        t_store.read_config(),
+        {"pu": "src_pu"},
+        {"pu": "src_pu"},
+        [],
+        {},
+        "em",
+        "dedupe_only",
+        "unique_id",
+        2.0,
+        {},
+    )
     assert s_hi["probability_two_random_records_match"] == pytest.approx(1.0 - 1e-9, abs=0.0)
     assert tr_mod._capture_em_session_entry(None, 0, "r") is None
     assert tr_mod._capture_em_session_entry(SimpleNamespace(), 0, "r") is None
-    entry_ok = tr_mod._capture_em_session_entry(SimpleNamespace(m_u_values_interactive_history_chart=lambda: {"mark": "bar"}), 1, "l.fn = r.fn")
-    assert entry_ok == {"session_index": 1, "blocking_rule": "l.fn = r.fn", "m_u_values_interactive_history_chart": {"mark": "bar"}}
+    entry_ok = tr_mod._capture_em_session_entry(
+        SimpleNamespace(m_u_values_interactive_history_chart=lambda: {"mark": "bar"}), 1, "l.fn = r.fn"
+    )
+    assert entry_ok == {
+        "session_index": 1,
+        "blocking_rule": "l.fn = r.fn",
+        "m_u_values_interactive_history_chart": {"mark": "bar"},
+    }
 
 
-def test_run_training_job_u_bounds_chunking_prior_tf_skip_and_progress(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_training_job_u_bounds_chunking_prior_tf_skip_and_progress(
+    t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify run_training_job u max_pairs/num_chunks bounds, prior TF skip, _run_prior_stage ckpt/recall, and _prepare_training_linker_inputs UID widen."""
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_trb (unique_id INT, alt_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_trb VALUES (1,10,'Alice','Smith'),(2,20,'Alice','Smith'),(3,30,'Bob','Jones');")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "trb"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")], "deterministic_recall": 0.6})
+    con.execute(
+        "CREATE TABLE src_trb (unique_id INT, alt_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_trb VALUES (1,10,'Alice','Smith'),(2,20,'Alice','Smith'),(3,30,'Bob','Jones');"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "trb"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+            "deterministic_recall": 0.6,
+        }
+    )
 
     tf_calls: list[Any] = []
     u_calls: list[dict[str, Any]] = []
@@ -1050,7 +1674,9 @@ def test_run_training_job_u_bounds_chunking_prior_tf_skip_and_progress(t_store: 
 
     monkeypatch.setattr(tr_mod, "_materialize_tf_tables", _spy_tf)
     monkeypatch.setattr(tr_mod, "estimate_u_using_random_sampling", lambda _lnk, **kw: u_calls.append(kw))
-    monkeypatch.setattr(tr_mod, "estimate_parameters_using_expectation_maximisation", lambda _lnk, **kw: em_calls.append(kw))
+    monkeypatch.setattr(
+        tr_mod, "estimate_parameters_using_expectation_maximisation", lambda _lnk, **kw: em_calls.append(kw)
+    )
     monkeypatch.setattr(splink_training, "clamp_linker_probabilities", lambda _lnk: None)
 
     # kind='prior': skips TF, u_estimation, and em_training
@@ -1086,11 +1712,31 @@ def test_run_training_job_u_bounds_chunking_prior_tf_skip_and_progress(t_store: 
 
     monkeypatch.setattr(tr_mod, "prepare_widened_multisource_views", _spy_widen)
     tr_mod._prepare_training_linker_inputs(
-        con, t_store.read_config(), {"trb": "src_trb"}, {"trb": "src_trb"}, [], {}, "em", "dedupe_only", "unique_id", None, {"settings_dict": {"unique_id_column_name": "UNIQUE_ID", "comparisons": [_exact("fn")]}}
+        con,
+        t_store.read_config(),
+        {"trb": "src_trb"},
+        {"trb": "src_trb"},
+        [],
+        {},
+        "em",
+        "dedupe_only",
+        "unique_id",
+        None,
+        {"settings_dict": {"unique_id_column_name": "UNIQUE_ID", "comparisons": [_exact("fn")]}},
     )
     assert widen_calls == []
     tr_mod._prepare_training_linker_inputs(
-        con, t_store.read_config(), {"trb": "src_trb"}, {"trb": "src_trb"}, [], {}, "em", "dedupe_only", "unique_id", None, {"settings_dict": {"unique_id_column_name": "alt_id", "comparisons": [_exact("fn")]}}
+        con,
+        t_store.read_config(),
+        {"trb": "src_trb"},
+        {"trb": "src_trb"},
+        [],
+        {},
+        "em",
+        "dedupe_only",
+        "unique_id",
+        None,
+        {"settings_dict": {"unique_id_column_name": "alt_id", "comparisons": [_exact("fn")]}},
     )
     assert widen_calls == ["alt_id"]
 
@@ -1099,7 +1745,19 @@ def test_run_training_job_u_bounds_chunking_prior_tf_skip_and_progress(t_store: 
     with t_store.get_sqlite_session() as s:
         s.add(Job(id="j_pr_no", kind="train_em", status="running", params_json={}))
         s.commit()
-    tr_mod._run_prior_stage(JobContext("j_pr_no", "train_em", {}, t_store, threading.Event()), con, {"trb": "src_trb"}, {"deterministic_recall": 0.6}, {}, "em", "dedupe_only", "unique_id", 42, {}, ckpt_no)
+    tr_mod._run_prior_stage(
+        JobContext("j_pr_no", "train_em", {}, t_store, threading.Event()),
+        con,
+        {"trb": "src_trb"},
+        {"deterministic_recall": 0.6},
+        {},
+        "em",
+        "dedupe_only",
+        "unique_id",
+        42,
+        {},
+        ckpt_no,
+    )
     assert not ckpt_no.exists()
     jdef = tmp_path / "ind.json"
     tr_mod.write_json_atomic(jdef, {"k": "café"})
@@ -1108,7 +1766,9 @@ def test_run_training_job_u_bounds_chunking_prior_tf_skip_and_progress(t_store: 
     assert "café" in jdef_txt
 
 
-def test_em_prop_max_pairs_tf_override_comp_cols_and_diff_precision(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_em_prop_max_pairs_tf_override_comp_cols_and_diff_precision(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify exact precision/boundaries for _resolve_em_proportion, _resolve_em_rule_max_pairs, _apply_tf_column_overrides, _comp_cols, _diff_level_pair, and save_model_version."""
     # _resolve_em_proportion & _resolve_em_rule_max_pairs precision boundaries
     assert tr_mod._resolve_em_proportion(100, {"record_sample_proportion": 0.09}) == pytest.approx(0.1)
@@ -1122,7 +1782,15 @@ def test_em_prop_max_pairs_tf_override_comp_cols_and_diff_precision(t_store: Pro
     assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", None, 0.25) is None
 
     # _apply_tf_column_overrides: non-mapping before target, break after first non-null non-ELSE level, col_name & column fallbacks
-    two_lvl = {"col_name": "fn", "comparison_levels": [{"is_null_level": True}, {"sql_condition": '"fn_l" = "fn_r"'}, {"sql_condition": 'lev("fn_l", "fn_r") <= 1'}, {"sql_condition": "ELSE"}]}
+    two_lvl = {
+        "col_name": "fn",
+        "comparison_levels": [
+            {"is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"'},
+            {"sql_condition": 'lev("fn_l", "fn_r") <= 1'},
+            {"sql_condition": "ELSE"},
+        ],
+    }
     ov2 = tr_mod._apply_tf_column_overrides(["skip", two_lvl, {"column": "city"}], ["fn", "city"])
     assert ov2[1]["comparison_levels"][1]["tf_adjustment"] is True
     assert "tf_adjustment" not in ov2[1]["comparison_levels"][2]
@@ -1132,11 +1800,33 @@ def test_em_prop_max_pairs_tf_override_comp_cols_and_diff_precision(t_store: Pro
     assert tr_mod._comp_cols({"column_name": "c1", "col_name": "c2"}) == ["c1"]
     assert tr_mod._comp_cols({"col_name": "c2", "column": "c3"}) == ["c2"]
     assert tr_mod._comp_cols({"column": "c3", "output_column_name": "c4"}) == ["c3"]
-    assert tr_mod._ensure_em_comparison_coverage(["l.a = r.a"], [{"output_column_name": "a"}, {"output_column_name": "b"}, {"output_column_name": "c"}, {"output_column_name": "d"}])[-1] == 'l."b" = r."b" AND l."c" = r."c"'
-    assert tr_mod._ensure_em_comparison_coverage(['l."x""y" = r."x""y"'], [{"output_column_name": 'x"y'}, {"output_column_name": "b"}, {"output_column_name": "c"}])[-1] == 'l."b" = r."b" AND l."c" = r."c"'
+    assert (
+        tr_mod._ensure_em_comparison_coverage(
+            ["l.a = r.a"],
+            [
+                {"output_column_name": "a"},
+                {"output_column_name": "b"},
+                {"output_column_name": "c"},
+                {"output_column_name": "d"},
+            ],
+        )[-1]
+        == 'l."b" = r."b" AND l."c" = r."c"'
+    )
+    assert (
+        tr_mod._ensure_em_comparison_coverage(
+            ['l."x""y" = r."x""y"'],
+            [{"output_column_name": 'x"y'}, {"output_column_name": "b"}, {"output_column_name": "c"}],
+        )[-1]
+        == 'l."b" = r."b" AND l."c" = r."c"'
+    )
 
     # _diff_level_pair & compute_model_parameter_diffs 9-digit rounding + all changed directions
-    l_lv = {"label_for_charts": "L", "sql_condition": '"a_l"="a_r"', "m_probability": 0.1234567894, "u_probability": 0.2345678916}
+    l_lv = {
+        "label_for_charts": "L",
+        "sql_condition": '"a_l"="a_r"',
+        "m_probability": 0.1234567894,
+        "u_probability": 0.2345678916,
+    }
     r_lv = {"m_probability": 0.2234567896, "u_probability": 0.1345678914}
     d_lr = tr_mod._diff_level_pair(l_lv, r_lv, "FB")
     assert d_lr is not None
@@ -1149,13 +1839,19 @@ def test_em_prop_max_pairs_tf_override_comp_cols_and_diff_precision(t_store: Pro
     assert d_only_l["changed"] is True
     assert d_only_r is not None
     assert (d_only_r["changed"], d_only_r["label"], d_only_r["sql_condition"]) == (True, "FB", "")
-    d_m_down = tr_mod._diff_level_pair({"m_probability": 0.8, "u_probability": 0.2}, {"m_probability": 0.7, "u_probability": 0.2}, "FB")
-    d_u_up = tr_mod._diff_level_pair({"m_probability": 0.8, "u_probability": 0.2}, {"m_probability": 0.8, "u_probability": 0.3}, "FB")
+    d_m_down = tr_mod._diff_level_pair(
+        {"m_probability": 0.8, "u_probability": 0.2}, {"m_probability": 0.7, "u_probability": 0.2}, "FB"
+    )
+    d_u_up = tr_mod._diff_level_pair(
+        {"m_probability": 0.8, "u_probability": 0.2}, {"m_probability": 0.8, "u_probability": 0.3}, "FB"
+    )
     assert d_m_down is not None
     assert d_m_down["changed"] is True
     assert d_u_up is not None
     assert d_u_up["changed"] is True
-    pdiff = tr_mod.compute_model_parameter_diffs({"probability_two_random_records_match": 0.1234567894}, {"probability_two_random_records_match": 0.2234567896})
+    pdiff = tr_mod.compute_model_parameter_diffs(
+        {"probability_two_random_records_match": 0.1234567894}, {"probability_two_random_records_match": 0.2234567896}
+    )
     assert pdiff["probability_two_random_records_match"] == {"left": 0.123456789, "right": 0.22345679, "delta": 0.1}
 
     # save_model_version calibrated flag boundaries (label_count=1 vs 0, exact 1e-9 tolerance)
@@ -1168,30 +1864,79 @@ def test_em_prop_max_pairs_tf_override_comp_cols_and_diff_precision(t_store: Pro
         assert "__fuse_threshold_calibrated" not in mv_out.settings_json
 
 
-def test_holdout_benchmark_defaults_seen_pair_mirroring_and_token_edges(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_holdout_benchmark_defaults_seen_pair_mirroring_and_token_edges(
+    t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify run_holdout_benchmark_job default cutpoints/n_per_band/score_floor, persist_holdout_sample_round defaults, and _collect_non_holdout_seen_pairs ordering."""
     from fused_engine.storage.models import ReviewRound
 
     con = t_store.get_duckdb_connection()
     con.execute("CREATE TABLE src_hm (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_hm VALUES ('1','A'),('2','A');")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "hm"}], "blocking": ["l.fn = r.fn"], "comparisons": [_exact("fn")]})
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "hm"}],
+            "blocking": ["l.fn = r.fn"],
+            "comparisons": [_exact("fn")],
+        }
+    )
     with t_store.get_sqlite_session() as s:
         s.add_all(
-            [ModelVersion(version="v1", kind="em", blocking_hash="bh_hm", applied=True, settings_json={"comparisons": [_exact("fn")]}), LabelSet(id="ls_ho_m", name="HO", kind="holdout"), LabelSet(id="ls_hu_m", name="HU", kind="human")]
+            [
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    blocking_hash="bh_hm",
+                    applied=True,
+                    settings_json={"comparisons": [_exact("fn")]},
+                ),
+                LabelSet(id="ls_ho_m", name="HO", kind="holdout"),
+                LabelSet(id="ls_hu_m", name="HU", kind="human"),
+            ]
         )
         s.flush()
-        s.add_all([ReviewRound(id="rr_hu_ip", label_set_id="ls_hu_m", model_in_version="v1", status="in_progress"), ReviewRound(id="rr_ho_done", label_set_id="ls_ho_m", model_in_version="v1", status="completed")])
         s.add_all(
             [
-                Label(id="m1", label_set_id="ls_hu_m", uid_l="1", src_l="default", uid_r="2", src_r="default", clerical_match_score=1.0, reviewer="r", queue_source="al"),
-                Label(id="m2", label_set_id="ls_hu_m", uid_l="3", src_l="zzz", uid_r="4", src_r="zzz", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                ReviewRound(id="rr_hu_ip", label_set_id="ls_hu_m", model_in_version="v1", status="in_progress"),
+                ReviewRound(id="rr_ho_done", label_set_id="ls_ho_m", model_in_version="v1", status="completed"),
+            ]
+        )
+        s.add_all(
+            [
+                Label(
+                    id="m1",
+                    label_set_id="ls_hu_m",
+                    uid_l="1",
+                    src_l="default",
+                    uid_r="2",
+                    src_r="default",
+                    clerical_match_score=1.0,
+                    reviewer="r",
+                    queue_source="al",
+                ),
+                Label(
+                    id="m2",
+                    label_set_id="ls_hu_m",
+                    uid_l="3",
+                    src_l="zzz",
+                    uid_r="4",
+                    src_r="zzz",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="al",
+                ),
             ]
         )
         s.commit()
 
     # Mirroring for default_src > "default" ("zzz") and default_src == "default"
     seen_z = set(tr_mod._collect_non_holdout_seen_pairs(t_store, "zzz"))
-    assert {("default", "1", "default", "2"), ("zzz", "1", "zzz", "2"), ("zzz", "3", "zzz", "4"), ("default", "3", "default", "4")} <= seen_z
+    assert {
+        ("default", "1", "default", "2"),
+        ("zzz", "1", "zzz", "2"),
+        ("zzz", "3", "zzz", "4"),
+        ("default", "3", "default", "4"),
+    } <= seen_z
     seen_d = set(tr_mod._collect_non_holdout_seen_pairs(t_store, "default"))
     assert {("default", "1", "default", "2"), ("zzz", "3", "zzz", "4")} <= seen_d
 
@@ -1199,7 +1944,12 @@ def test_holdout_benchmark_defaults_seen_pair_mirroring_and_token_edges(t_store:
     assert tr_mod._fallback_colon_token(["a", "b", "a", "c", "d"], "def") == ("a", "b", "a", "c:d")
     assert tr_mod._fallback_colon_token(["solo"], "def") is None
     assert tr_mod._parse_round_pair_token("s1:::u1:::s2:::u2:::extra", "d0") == ("s1", "u1", "s2", "u2:::extra")
-    assert tr_mod._parse_round_pair_token("src_crm:u1:crm:u2", "d0", ["crm", "src_crm"]) == ("src_crm", "u1", "crm", "u2")
+    assert tr_mod._parse_round_pair_token("src_crm:u1:crm:u2", "d0", ["crm", "src_crm"]) == (
+        "src_crm",
+        "u1",
+        "crm",
+        "u2",
+    )
 
     # Spy on run_predict_job & persist_holdout_sample_round inside run_holdout_benchmark_job
     pred_params: list[dict[str, Any]] = []
@@ -1210,10 +1960,18 @@ def test_holdout_benchmark_defaults_seen_pair_mirroring_and_token_edges(t_store:
     _run_job(t_store, "j_ho_def", "holdout_benchmark", {"label_set_id": "ls_ho_m"}, tr_mod.run_holdout_benchmark_job)
     assert pred_params[-1]["score_floor"] == pytest.approx(-4.0)
     assert (persist_kw[-1]["cutpoints"], persist_kw[-1]["n_per_band"]) == ([-4.0, 0.0, 4.0], 250)
-    _run_job(t_store, "j_ho_c6", "holdout_benchmark", {"label_set_id": "ls_ho_m", "cutpoints": [-6.0, 0.0, 4.0], "n_per_band": 10}, tr_mod.run_holdout_benchmark_job)
+    _run_job(
+        t_store,
+        "j_ho_c6",
+        "holdout_benchmark",
+        {"label_set_id": "ls_ho_m", "cutpoints": [-6.0, 0.0, 4.0], "n_per_band": 10},
+        tr_mod.run_holdout_benchmark_job,
+    )
     assert pred_params[-1]["score_floor"] == pytest.approx(-6.0)
     # When both bfiles and sfiles exist, run_predict_job is skipped
-    monkeypatch.setattr(tr_mod, "discover_holdout_pair_files", lambda *_a: ("bh_hm", [tmp_path / "b.parquet"], [tmp_path / "s.parquet"]))
+    monkeypatch.setattr(
+        tr_mod, "discover_holdout_pair_files", lambda *_a: ("bh_hm", [tmp_path / "b.parquet"], [tmp_path / "s.parquet"])
+    )
     n_before = len(pred_params)
     _run_job(t_store, "j_ho_skip", "holdout_benchmark", {"label_set_id": "ls_ho_m"}, tr_mod.run_holdout_benchmark_job)
     assert len(pred_params) == n_before
@@ -1228,18 +1986,49 @@ def test_p4_em_prop_and_comp_cols_exact() -> None:
     assert tr_mod._resolve_em_proportion(100, {"record_sample_proportion": 1.0}) == pytest.approx(1.0)
     assert tr_mod._resolve_em_proportion(0, {"record_sample_proportion": 0.5}) == pytest.approx(0.5)
     assert tr_mod._resolve_em_proportion(-1, {"record_sample_proportion": 0.5}) == pytest.approx(0.5)
-    assert tr_mod._comp_cols({"comparison_levels": [{"sql_condition": '"a""b_l" = "a""b_r"'}, {"sql_condition": "fn_l = fn_r"}, {"sql_condition": "ELSE"}, {"sql_condition": ""}]}) == ['a"b', "fn"]
-    assert tr_mod._comp_cols({"comparison_levels": [{"sql_condition": 'INVALID ((("q""c_l" === ??'}, {"sql_condition": "INVALID (((raw_l === ??"}]}) == ['q"c', "raw"]
-    tf_hi = tr_mod._apply_tf_column_overrides([{"col_name": "zzz", "comparison_levels": [{"sql_condition": "else"}, {"sql_condition": "zzz_l = zzz_r"}]}], ["zzz"])
+    assert tr_mod._comp_cols(
+        {
+            "comparison_levels": [
+                {"sql_condition": '"a""b_l" = "a""b_r"'},
+                {"sql_condition": "fn_l = fn_r"},
+                {"sql_condition": "ELSE"},
+                {"sql_condition": ""},
+            ]
+        }
+    ) == ['a"b', "fn"]
+    assert tr_mod._comp_cols(
+        {
+            "comparison_levels": [
+                {"sql_condition": 'INVALID ((("q""c_l" === ??'},
+                {"sql_condition": "INVALID (((raw_l === ??"},
+            ]
+        }
+    ) == ['q"c', "raw"]
+    tf_hi = tr_mod._apply_tf_column_overrides(
+        [{"col_name": "zzz", "comparison_levels": [{"sql_condition": "else"}, {"sql_condition": "zzz_l = zzz_r"}]}],
+        ["zzz"],
+    )
     assert "tf_adjustment" not in tf_hi[0]["comparison_levels"][0]
     assert tf_hi[0]["comparison_levels"][1]["tf_adjustment"] is True
 
 
-def test_p4_training_u_bounds_prior_and_artifacts(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_p4_training_u_bounds_prior_and_artifacts(
+    t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Kill boundary mutants in run_training_job, _run_em_sessions, _run_prior_stage, write_json_atomic, _commit_applied, and _write_model_artifacts."""
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_p4 (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_p4 VALUES (1,'Ada','Lovelace'),(2,'Ada','Lovelace'),(3,'Bob','Lee');")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "p4"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+    con.execute(
+        "CREATE TABLE src_p4 (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_p4 VALUES (1,'Ada','Lovelace'),(2,'Ada','Lovelace'),(3,'Bob','Lee');"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "p4"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+        }
+    )
 
     tf_calls: list[int] = []
     u_calls: list[dict[str, Any]] = []
@@ -1251,7 +2040,9 @@ def test_p4_training_u_bounds_prior_and_artifacts(t_store: ProjectStore, tmp_pat
 
     monkeypatch.setattr(tr_mod, "_materialize_tf_tables", _spy_tf)
     monkeypatch.setattr(tr_mod, "estimate_u_using_random_sampling", lambda _lnk, **kw: u_calls.append(kw))
-    monkeypatch.setattr(tr_mod, "estimate_parameters_using_expectation_maximisation", lambda _lnk, **kw: em_calls.append(kw))
+    monkeypatch.setattr(
+        tr_mod, "estimate_parameters_using_expectation_maximisation", lambda _lnk, **kw: em_calls.append(kw)
+    )
     monkeypatch.setattr(splink_training, "clamp_linker_probabilities", lambda _lnk: None)
 
     _run_job(t_store, "j_p4_neg", "train_u", {"kind": "u", "max_pairs": 1})
@@ -1272,7 +2063,19 @@ def test_p4_training_u_bounds_prior_and_artifacts(t_store: ProjectStore, tmp_pat
     with t_store.get_sqlite_session() as s:
         s.add(Job(id="j_p4_pr", kind="train_prior", status="running", params_json={}))
         s.commit()
-    tr_mod._run_prior_stage(JobContext("j_p4_pr", "train_prior", {}, t_store, threading.Event()), con, {"p4": "src_p4"}, {}, {}, "prior", "dedupe_only", "unique_id", 42, {}, ckpt_pr)
+    tr_mod._run_prior_stage(
+        JobContext("j_p4_pr", "train_prior", {}, t_store, threading.Event()),
+        con,
+        {"p4": "src_p4"},
+        {},
+        {},
+        "prior",
+        "dedupe_only",
+        "unique_id",
+        42,
+        {},
+        ckpt_pr,
+    )
     assert ckpt_pr.exists()
     assert ckpt_pr.read_text(encoding="utf-8") == '{"prior_prob": 0.03}'
     tr_mod.write_json_atomic(tmp_path / "ind2.json", {"x": 1})
@@ -1297,12 +2100,18 @@ def test_p4_training_u_bounds_prior_and_artifacts(t_store: ProjectStore, tmp_pat
 def test_p4_param_diffs_and_holdout_uid_token_exact() -> None:
     """Kill boundary mutants in _diff_level_pair, compute_model_parameter_diffs, _resolve_holdout_uid_and_source, and _fallback_colon_token."""
     d_eq = tr_mod._diff_level_pair(
-        {"sql_condition": '"x_l" = "x_r"', "m_probability": float("0.8123456"), "u_probability": float("0.2123456")}, {"sql_condition": '"x_l" = "x_r"', "m_probability": float("0.8123456"), "u_probability": float("0.2123456")}, "fb"
+        {"sql_condition": '"x_l" = "x_r"', "m_probability": float("0.8123456"), "u_probability": float("0.2123456")},
+        {"sql_condition": '"x_l" = "x_r"', "m_probability": float("0.8123456"), "u_probability": float("0.2123456")},
+        "fb",
     )
     assert d_eq is not None
     assert d_eq["changed"] is False
-    d_m_up = tr_mod._diff_level_pair({"m_probability": 0.7, "u_probability": 0.2}, {"m_probability": 0.8, "u_probability": 0.2}, "fb")
-    d_u_dn = tr_mod._diff_level_pair({"m_probability": 0.8, "u_probability": 0.3}, {"m_probability": 0.8, "u_probability": 0.2}, "fb")
+    d_m_up = tr_mod._diff_level_pair(
+        {"m_probability": 0.7, "u_probability": 0.2}, {"m_probability": 0.8, "u_probability": 0.2}, "fb"
+    )
+    d_u_dn = tr_mod._diff_level_pair(
+        {"m_probability": 0.8, "u_probability": 0.3}, {"m_probability": 0.8, "u_probability": 0.2}, "fb"
+    )
     d_null_u = tr_mod._diff_level_pair({"is_null_level": True}, {"is_null_level": True, "u_probability": 0.4}, "Null")
     assert d_m_up is not None
     assert d_m_up["changed"] is True
@@ -1313,58 +2122,193 @@ def test_p4_param_diffs_and_holdout_uid_token_exact() -> None:
     cdiff = tr_mod.compute_model_parameter_diffs(
         {
             "comparisons": [
-                {"column_name": "c1", "comparison_levels": [{"sql_condition": "a=b", "m_probability": 0.8, "u_probability": 0.1}]},
-                {"col_name": "c2", "comparison_levels": [{"sql_condition": "x=y", "m_probability": 0.5, "u_probability": 0.2}]},
+                {
+                    "column_name": "c1",
+                    "comparison_levels": [{"sql_condition": "a=b", "m_probability": 0.8, "u_probability": 0.1}],
+                },
+                {
+                    "col_name": "c2",
+                    "comparison_levels": [{"sql_condition": "x=y", "m_probability": 0.5, "u_probability": 0.2}],
+                },
             ]
         },
         {
             "comparisons": [
-                {"column": "c1", "comparison_levels": [{"sql_condition": "a=b", "m_probability": 0.9, "u_probability": 0.1}]},
-                {"column": "c2", "comparison_levels": [{"sql_condition": "x=y", "m_probability": 0.5, "u_probability": 0.2}]},
+                {
+                    "column": "c1",
+                    "comparison_levels": [{"sql_condition": "a=b", "m_probability": 0.9, "u_probability": 0.1}],
+                },
+                {
+                    "column": "c2",
+                    "comparison_levels": [{"sql_condition": "x=y", "m_probability": 0.5, "u_probability": 0.2}],
+                },
             ]
         },
     )
     assert [c["column"] for c in cdiff["comparisons"]] == ["c1", "c2"]
 
-    assert tr_mod._resolve_holdout_uid_and_source({"sources": [{"name": "s1", "unique_id_col": "u1"}], "link_mode": "dedupe_only"}, {}, None) == ("u1", "s1")
-    assert tr_mod._resolve_holdout_uid_and_source({"sources": [{"name": "s1", "unique_id_col": "u1"}, {"name": "s2", "unique_id_col": "u2"}], "link_mode": "link_only"}, {}, None) == (None, "default")
-    assert tr_mod._resolve_holdout_uid_and_source({"sources": [], "link_mode": "link_and_dedupe"}, {}, None) == (None, "default")
+    assert tr_mod._resolve_holdout_uid_and_source(
+        {"sources": [{"name": "s1", "unique_id_col": "u1"}], "link_mode": "dedupe_only"}, {}, None
+    ) == ("u1", "s1")
+    assert tr_mod._resolve_holdout_uid_and_source(
+        {
+            "sources": [{"name": "s1", "unique_id_col": "u1"}, {"name": "s2", "unique_id_col": "u2"}],
+            "link_mode": "link_only",
+        },
+        {},
+        None,
+    ) == (None, "default")
+    assert tr_mod._resolve_holdout_uid_and_source({"sources": [], "link_mode": "link_and_dedupe"}, {}, None) == (
+        None,
+        "default",
+    )
     assert tr_mod._fallback_colon_token(["", "b", "", "c", "d"], "def") is None
     assert tr_mod._fallback_colon_token(["a", "b", "c", "a", "d"], "def") == ("a", "b:c", "a", "d")
     assert tr_mod._fallback_colon_token(["a", "b", "c", "d"], "def") == ("a", "b", "c", "d")
     assert tr_mod._fallback_colon_token(["a", "b", "c", "a"], "def") == ("a", "b", "c", "a")
 
 
-def test_p4_holdout_persist_and_seen_pairs_exact(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_p4_holdout_persist_and_seen_pairs_exact(
+    t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Kill boundary mutants in _collect_non_holdout_seen_pairs, persist_holdout_sample_round, and run_holdout_benchmark_job."""
     from fused_engine.storage.models import ReviewRound
 
     con = t_store.get_duckdb_connection()
     con.execute("CREATE TABLE src_p4h (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_p4h VALUES ('1','A'),('2','A');")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "p4h"}], "blocking": ["l.fn = r.fn"], "comparisons": [_exact("fn")]})
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "p4h"}],
+            "blocking": ["l.fn = r.fn"],
+            "comparisons": [_exact("fn")],
+        }
+    )
     with t_store.get_sqlite_session() as s:
         s.add_all(
-            [ModelVersion(version="v1", kind="em", blocking_hash="bh_p4h", applied=True, settings_json={"comparisons": [_exact("fn")]}), LabelSet(id="ls_ho_p4", name="HO", kind="holdout"), LabelSet(id="ls_hu_p4", name="HU", kind="human")]
+            [
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    blocking_hash="bh_p4h",
+                    applied=True,
+                    settings_json={"comparisons": [_exact("fn")]},
+                ),
+                LabelSet(id="ls_ho_p4", name="HO", kind="holdout"),
+                LabelSet(id="ls_hu_p4", name="HU", kind="human"),
+            ]
         )
         s.flush()
         s.add_all(
             [
-                ReviewRound(id="rr_hu_act", label_set_id="ls_hu_p4", model_in_version="v1", status="in_progress", record_ids_json=["default:::10:::default:::20"]),
-                ReviewRound(id="rr_hu_ab", label_set_id="ls_hu_p4", model_in_version="v1", status="aborted", record_ids_json=["default:::90:::default:::91"]),
+                ReviewRound(
+                    id="rr_hu_act",
+                    label_set_id="ls_hu_p4",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["default:::10:::default:::20"],
+                ),
+                ReviewRound(
+                    id="rr_hu_ab",
+                    label_set_id="ls_hu_p4",
+                    model_in_version="v1",
+                    status="aborted",
+                    record_ids_json=["default:::90:::default:::91"],
+                ),
                 ReviewRound(id="rr_ho_stale", label_set_id="ls_ho_p4", model_in_version="v1", status="in_progress"),
                 ReviewRound(id="rr_ho_done", label_set_id="ls_ho_p4", model_in_version="v1", status="completed"),
             ]
         )
         s.add_all(
             [
-                Label(id="p4l1", label_set_id="ls_hu_p4", uid_l="1", src_l="default", uid_r="2", src_r="default", clerical_match_score=1.0, reviewer="r", queue_source="al"),
-                Label(id="p4l2", label_set_id="ls_hu_p4", uid_l="3", src_l="mmm", uid_r="4", src_r="mmm", clerical_match_score=0.0, reviewer="r", queue_source="al"),
-                Label(id="p4l3", label_set_id="ls_hu_p4", uid_l="5", src_l="aaa", uid_r="6", src_r="default", clerical_match_score=0.0, reviewer="r", queue_source="al"),
-                Label(id="p4l4", label_set_id="ls_hu_p4", uid_l="7", src_l="default", uid_r="8", src_r="zzz", clerical_match_score=0.0, reviewer="r", queue_source="al"),
-                Label(id="p4l5", label_set_id="ls_hu_p4", uid_l="9", src_l="aaa", uid_r="10", src_r="mmm", clerical_match_score=0.0, reviewer="r", queue_source="al"),
-                Label(id="p4l6", label_set_id="ls_hu_p4", uid_l="11", src_l="mmm", uid_r="12", src_r="zzz", clerical_match_score=0.0, reviewer="r", queue_source="al"),
-                Label(id="p4l7", label_set_id="ls_hu_p4", uid_l="13", src_l="zzz", uid_r="14", src_r="mmm", clerical_match_score=0.0, reviewer="r", queue_source="al"),
-                Label(id="p4l8", label_set_id="ls_hu_p4", uid_l="15", src_l="mmm", uid_r="16", src_r="aaa", clerical_match_score=0.0, reviewer="r", queue_source="al"),
+                Label(
+                    id="p4l1",
+                    label_set_id="ls_hu_p4",
+                    uid_l="1",
+                    src_l="default",
+                    uid_r="2",
+                    src_r="default",
+                    clerical_match_score=1.0,
+                    reviewer="r",
+                    queue_source="al",
+                ),
+                Label(
+                    id="p4l2",
+                    label_set_id="ls_hu_p4",
+                    uid_l="3",
+                    src_l="mmm",
+                    uid_r="4",
+                    src_r="mmm",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="al",
+                ),
+                Label(
+                    id="p4l3",
+                    label_set_id="ls_hu_p4",
+                    uid_l="5",
+                    src_l="aaa",
+                    uid_r="6",
+                    src_r="default",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="al",
+                ),
+                Label(
+                    id="p4l4",
+                    label_set_id="ls_hu_p4",
+                    uid_l="7",
+                    src_l="default",
+                    uid_r="8",
+                    src_r="zzz",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="al",
+                ),
+                Label(
+                    id="p4l5",
+                    label_set_id="ls_hu_p4",
+                    uid_l="9",
+                    src_l="aaa",
+                    uid_r="10",
+                    src_r="mmm",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="al",
+                ),
+                Label(
+                    id="p4l6",
+                    label_set_id="ls_hu_p4",
+                    uid_l="11",
+                    src_l="mmm",
+                    uid_r="12",
+                    src_r="zzz",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="al",
+                ),
+                Label(
+                    id="p4l7",
+                    label_set_id="ls_hu_p4",
+                    uid_l="13",
+                    src_l="zzz",
+                    uid_r="14",
+                    src_r="mmm",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="al",
+                ),
+                Label(
+                    id="p4l8",
+                    label_set_id="ls_hu_p4",
+                    uid_l="15",
+                    src_l="mmm",
+                    uid_r="16",
+                    src_r="aaa",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="al",
+                ),
             ]
         )
         s.commit()
@@ -1389,7 +2333,14 @@ def test_p4_holdout_persist_and_seen_pairs_exact(t_store: ProjectStore, tmp_path
 
     def _spy_sample(_c: Any, _b: Any, _s: Any, **kw: Any) -> dict[str, Any]:
         sample_kw.append(kw)
-        return {"record_ids": ["p4h:::1:::p4h:::2"], "pairs": [], "cutpoints": list(kw["cutpoints"]), "N_h": {}, "n_sampled": {}, "pair_band": {}}
+        return {
+            "record_ids": ["p4h:::1:::p4h:::2"],
+            "pairs": [],
+            "cutpoints": list(kw["cutpoints"]),
+            "N_h": {},
+            "n_sampled": {},
+            "pair_band": {},
+        }
 
     def _spy_disc(*_a: Any) -> tuple[str, list[Path], list[Path]]:
         disc_calls.append(1)
@@ -1398,30 +2349,55 @@ def test_p4_holdout_persist_and_seen_pairs_exact(t_store: ProjectStore, tmp_path
     monkeypatch.setattr(tr_mod, "sample_holdout_bands", _spy_sample)
     monkeypatch.setattr(tr_mod, "discover_holdout_pair_files", _spy_disc)
     monkeypatch.setattr(tr_mod, "materialize_holdout_candidates", lambda *_a, **_kw: None)
-    rr_new, _ = tr_mod.persist_holdout_sample_round(con, t_store, label_set_id="ls_ho_p4", model_version="v1", blocked_src="b", scored_src="s")
-    assert (list(sample_kw[-1]["cutpoints"]), sample_kw[-1]["n_per_band"], sample_kw[-1]["seed"]) == ([-4.0, 0.0, 4.0], 250, 42)
+    rr_new, _ = tr_mod.persist_holdout_sample_round(
+        con, t_store, label_set_id="ls_ho_p4", model_version="v1", blocked_src="b", scored_src="s"
+    )
+    assert (list(sample_kw[-1]["cutpoints"]), sample_kw[-1]["n_per_band"], sample_kw[-1]["seed"]) == (
+        [-4.0, 0.0, 4.0],
+        250,
+        42,
+    )
     assert rr_new.metrics_delta_json is not None
     assert (len(disc_calls), rr_new.metrics_delta_json["blocking_hash"]) == (1, "bh_disc")
     with t_store.get_sqlite_session() as s:
         r_stale = s.get(ReviewRound, "rr_ho_stale")
         r_done = s.get(ReviewRound, "rr_ho_done")
         r_hu = s.get(ReviewRound, "rr_hu_act")
-        assert (r_stale and r_stale.status, r_done and r_done.status, r_hu and r_hu.status) == ("aborted", "completed", "in_progress")
+        assert (r_stale and r_stale.status, r_done and r_done.status, r_hu and r_hu.status) == (
+            "aborted",
+            "completed",
+            "in_progress",
+        )
 
     pred_p: list[dict[str, Any]] = []
     prog: list[tuple[int, int]] = []
     monkeypatch.setattr(tr_mod, "run_predict_job", lambda c: pred_p.append(dict(c.params)))
     with t_store.get_sqlite_session() as s:
-        s.add(Job(id="j_ho_pos", kind="holdout_benchmark", status="running", params_json={"label_set_id": "ls_ho_p4", "cutpoints": [1.0, 2.0, 3.0]}))
+        s.add(
+            Job(
+                id="j_ho_pos",
+                kind="holdout_benchmark",
+                status="running",
+                params_json={"label_set_id": "ls_ho_p4", "cutpoints": [1.0, 2.0, 3.0]},
+            )
+        )
         s.commit()
-    ctx_ho = JobContext("j_ho_pos", "holdout_benchmark", {"label_set_id": "ls_ho_p4", "cutpoints": [1.0, 2.0, 3.0]}, t_store, threading.Event())
+    ctx_ho = JobContext(
+        "j_ho_pos",
+        "holdout_benchmark",
+        {"label_set_id": "ls_ho_p4", "cutpoints": [1.0, 2.0, 3.0]},
+        t_store,
+        threading.Event(),
+    )
     monkeypatch.setattr(ctx_ho, "report_progress", lambda a, b: prog.append((int(a), int(b))))
     tr_mod.run_holdout_benchmark_job(ctx_ho)
     assert pred_p[-1]["score_floor"] == pytest.approx(-4.0)
     assert (100, 100) in prog
 
 
-def test_p6_training_misc_guards_em_sessions_tf_and_prior_exact(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_p6_training_misc_guards_em_sessions_tf_and_prior_exact(
+    t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Kill final surviving mutants in save_model_version, _insert_model_version, _write_model_artifacts, _done, _cleanup_linker_cursor, _finish_job, _resolve_rules, _run_em_sessions, _collect_tf_columns, _materialize_tf_tables, and _run_prior_stage."""
     from types import SimpleNamespace
 
@@ -1447,7 +2423,9 @@ def test_p6_training_misc_guards_em_sessions_tf_and_prior_exact(t_store: Project
     baks: list[int] = []
     stages: list[bool] = []
     monkeypatch.setattr(t_store, "backup_sqlite", lambda: baks.append(1))
-    monkeypatch.setattr(t_store, "mark_stage_done", lambda _s, **kw: stages.append(bool(kw.get("invalidate_downstream"))))
+    monkeypatch.setattr(
+        t_store, "mark_stage_done", lambda _s, **kw: stages.append(bool(kw.get("invalidate_downstream")))
+    )
     tr_mod._finish_job(ctx_d, t_store)
     assert (baks, stages) == ([], [True])
 
@@ -1460,23 +2438,45 @@ def test_p6_training_misc_guards_em_sessions_tf_and_prior_exact(t_store: Project
     tr_mod._cleanup_linker_cursor(dummy_con, fake_lnk)
     assert dropped == [fake_lnk]
 
-    assert tr_mod._ensure_em_comparison_coverage(["l.a = r.a"], [{"output_column_name": "a"}], ["l.b = r.b"]) == ["l.a = r.a"]
+    assert tr_mod._ensure_em_comparison_coverage(["l.a = r.a"], [{"output_column_name": "a"}], ["l.b = r.b"]) == [
+        "l.a = r.a"
+    ]
     assert tr_mod._ensure_em_comparison_coverage([], [{"output_column_name": "a"}, {"output_column_name": "b"}]) == []
-    assert tr_mod._collect_tf_columns(SimpleNamespace(), {}, {"tf_adjustment_columns": ["bad col!", "valid_col", "VALID_COL", ""]}) == ["valid_col"]
+    assert tr_mod._collect_tf_columns(
+        SimpleNamespace(), {}, {"tf_adjustment_columns": ["bad col!", "valid_col", "VALID_COL", ""]}
+    ) == ["valid_col"]
     tf_mat: list[int] = []
     monkeypatch.setattr(tr_mod, "materialize_tf_tables", lambda *_a, **_kw: tf_mat.append(1))
-    assert tr_mod._materialize_tf_tables(None, t_store, fake_lnk, {"a": "t"}, {"comparisons": []}, {"materialize_tf_tables": False}) == []
+    assert (
+        tr_mod._materialize_tf_tables(
+            None, t_store, fake_lnk, {"a": "t"}, {"comparisons": []}, {"materialize_tf_tables": False}
+        )
+        == []
+    )
     assert tf_mat == []
 
 
-def test_p6_em_sessions_rules_prior_diffs_and_holdout_exact(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_p6_em_sessions_rules_prior_diffs_and_holdout_exact(
+    t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Kill final surviving mutants in _run_em_sessions, _resolve_rules, _run_prior_stage, _diff_level_pair, _diff_comparison_levels, discover_holdout_pair_files, and _parse_round_pair_token."""
     from types import SimpleNamespace
 
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_p6 (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_p6 VALUES (1,'Ada','Lee'),(2,'Ada','Lee');")
-    _, br1, _ = tr_mod._resolve_rules(con, {"p6": "src_p6"}, {"blocking_rules_to_generate_predictions": ["l.fn = r.fn"], "training_rules": ["l.sn = r.sn"]}, {"blocking": []}, "em", [])
-    _, br2, _ = tr_mod._resolve_rules(con, {"p6": "src_p6"}, {}, {"blocking": ["l.fn = r.fn"], "training_rules": ["l.sn = r.sn"]}, "em", [])
+    con.execute(
+        "CREATE TABLE src_p6 (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_p6 VALUES (1,'Ada','Lee'),(2,'Ada','Lee');"
+    )
+    _, br1, _ = tr_mod._resolve_rules(
+        con,
+        {"p6": "src_p6"},
+        {"blocking_rules_to_generate_predictions": ["l.fn = r.fn"], "training_rules": ["l.sn = r.sn"]},
+        {"blocking": []},
+        "em",
+        [],
+    )
+    _, br2, _ = tr_mod._resolve_rules(
+        con, {"p6": "src_p6"}, {}, {"blocking": ["l.fn = r.fn"], "training_rules": ["l.sn = r.sn"]}, "em", []
+    )
     assert (br1, br2) == (["l.fn = r.fn"], ["l.fn = r.fn"])
 
     def _flaky_em(_lnk: Any, *, training_rule: str, **_kw: Any) -> Any:
@@ -1498,11 +2498,40 @@ def test_p6_em_sessions_rules_prior_diffs_and_holdout_exact(t_store: ProjectStor
 
     monkeypatch.setattr(splink_training, "estimate_probability_two_random_records_match", _spy_pr)
     with t_store.get_sqlite_session() as s:
-        s.add_all([Job(id="j_p6_pe", kind="train_em", status="running", params_json={}), Job(id="j_p6_pu", kind="train_u", status="running", params_json={})])
+        s.add_all(
+            [
+                Job(id="j_p6_pe", kind="train_em", status="running", params_json={}),
+                Job(id="j_p6_pu", kind="train_u", status="running", params_json={}),
+            ]
+        )
         s.commit()
     ck_u = tmp_path / "u_pr.json"
-    tr_mod._run_prior_stage(JobContext("j_p6_pe", "train_em", {}, t_store, threading.Event()), con, {"p6": "src_p6"}, {}, {}, "em", "dedupe_only", "unique_id", 42, {}, tmp_path / "em_pr.json")
-    tr_mod._run_prior_stage(JobContext("j_p6_pu", "train_u", {}, t_store, threading.Event()), con, {"p6": "src_p6"}, {}, {}, "u", "dedupe_only", "unique_id", 42, {}, ck_u)
+    tr_mod._run_prior_stage(
+        JobContext("j_p6_pe", "train_em", {}, t_store, threading.Event()),
+        con,
+        {"p6": "src_p6"},
+        {},
+        {},
+        "em",
+        "dedupe_only",
+        "unique_id",
+        42,
+        {},
+        tmp_path / "em_pr.json",
+    )
+    tr_mod._run_prior_stage(
+        JobContext("j_p6_pu", "train_u", {}, t_store, threading.Event()),
+        con,
+        {"p6": "src_p6"},
+        {},
+        {},
+        "u",
+        "dedupe_only",
+        "unique_id",
+        42,
+        {},
+        ck_u,
+    )
     assert pr_calls == []
     assert not ck_u.exists()
 
@@ -1515,28 +2544,42 @@ def test_p6_em_sessions_rules_prior_diffs_and_holdout_exact(t_store: ProjectStor
     l_comp = [
         {
             "output_column_name": "fn",
-            "comparison_levels": [{"sql_condition": "a = b", "label_for_charts": "Same", "m_probability": 0.9, "u_probability": 0.1}, {"sql_condition": "c = d", "label_for_charts": "Same", "m_probability": 0.5, "u_probability": 0.2}],
+            "comparison_levels": [
+                {"sql_condition": "a = b", "label_for_charts": "Same", "m_probability": 0.9, "u_probability": 0.1},
+                {"sql_condition": "c = d", "label_for_charts": "Same", "m_probability": 0.5, "u_probability": 0.2},
+            ],
         }
     ]
     r_comp = [
         {
             "output_column_name": "fn",
-            "comparison_levels": [{"sql_condition": "a = b", "label_for_charts": "Same", "m_probability": 0.8, "u_probability": 0.1}, {"sql_condition": "c = d", "label_for_charts": "Same", "m_probability": 0.5, "u_probability": 0.2}],
+            "comparison_levels": [
+                {"sql_condition": "a = b", "label_for_charts": "Same", "m_probability": 0.8, "u_probability": 0.1},
+                {"sql_condition": "c = d", "label_for_charts": "Same", "m_probability": 0.5, "u_probability": 0.2},
+            ],
         }
     ]
     cd = tr_mod.compute_model_parameter_diffs({"comparisons": l_comp}, {"comparisons": r_comp})
-    assert [(lv["sql_condition"], lv["label"], lv["changed"]) for lv in cd["comparisons"][0]["levels"]] == [("a = b", "Same", True), ("c = d", "Same", False)]
+    assert [(lv["sql_condition"], lv["label"], lv["changed"]) for lv in cd["comparisons"][0]["levels"]] == [
+        ("a = b", "Same", True),
+        ("c = d", "Same", False),
+    ]
 
     mv_h = ModelVersion(version="v1", kind="em", blocking_hash="bh_mv", settings_json={})
     assert tr_mod.discover_holdout_pair_files(con, t_store, mv_h, {"active_blocking_hash": "bh_cfg"})[0] == "bh_cfg"
     assert tr_mod.discover_holdout_pair_files(con, t_store, mv_h, {})[0] == "bh_mv"
-    assert tr_mod.discover_holdout_pair_files(con, t_store, mv_h, {"sources": [{"name": "p6"}], "blocking": []})[0] == "bh_mv"
+    assert (
+        tr_mod.discover_holdout_pair_files(con, t_store, mv_h, {"sources": [{"name": "p6"}], "blocking": []})[0]
+        == "bh_mv"
+    )
     assert tr_mod._parse_round_pair_token("s1:u1:u2", "d0", ["s1"]) is None
     assert tr_mod._parse_round_pair_token("other:u1", "d0", ["s1"]) == ("d0", "other", "d0", "u1")
     assert tr_mod._parse_round_pair_token("s1:u1:s2:u2", "d0", ["s1"]) == ("s1", "u1", "s2", "u2")
 
 
-def test_holdout_benchmark_child_context_shares_cursors_for_cancellation(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_holdout_benchmark_child_context_shares_cursors_for_cancellation(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _child_job_ctx shares _active_cursors and _cursor_lock with parent so parent.cancel() interrupts child cursors."""
     with t_store.get_sqlite_session() as s:
         s.add(Job(id="j_ho_can", kind="holdout_benchmark", status="running", params_json={"label_set_id": "ls_ho_can"}))
@@ -1557,7 +2600,13 @@ def test_holdout_benchmark_child_context_shares_cursors_for_cancellation(t_store
                 orig_int()
 
             monkeypatch.setattr(cur, "interrupt", _spy_int)
-            shared_state.append((child_ctx._active_cursors is parent_ctx._active_cursors, child_ctx._cursor_lock is parent_ctx._cursor_lock, parent_ctx.active_cursor_count))
+            shared_state.append(
+                (
+                    child_ctx._active_cursors is parent_ctx._active_cursors,
+                    child_ctx._cursor_lock is parent_ctx._cursor_lock,
+                    parent_ctx.active_cursor_count,
+                )
+            )
             parent_ctx.cancel()
             cur.execute("SELECT 1")
         finally:
@@ -1577,20 +2626,38 @@ def test_tf_column_overrides_force_true_over_pydantic_default_false(t_store: Pro
     from fused_engine.schemas import ComparisonConfig, ComparisonLevel
 
     cmp_cfg = ComparisonConfig(
-        output_column_name="fn", comparison_levels=[ComparisonLevel(sql_condition='"fn_l" IS NULL OR "fn_r" IS NULL', is_null_level=True), ComparisonLevel(sql_condition='"fn_l" = "fn_r"'), ComparisonLevel(sql_condition="ELSE")]
+        output_column_name="fn",
+        comparison_levels=[
+            ComparisonLevel(sql_condition='"fn_l" IS NULL OR "fn_r" IS NULL', is_null_level=True),
+            ComparisonLevel(sql_condition='"fn_l" = "fn_r"'),
+            ComparisonLevel(sql_condition="ELSE"),
+        ],
     )
     dumped = cmp_cfg.model_dump()
     assert dumped["comparison_levels"][1]["tf_adjustment"] is False
-    overridden = tr_mod._apply_tf_column_overrides([dumped, {"column_name": "fn", "term_frequency_adjustments": False}], ["fn"])
+    overridden = tr_mod._apply_tf_column_overrides(
+        [dumped, {"column_name": "fn", "term_frequency_adjustments": False}], ["fn"]
+    )
     assert overridden[0]["comparison_levels"][0]["tf_adjustment"] is False
     assert overridden[0]["comparison_levels"][1]["tf_adjustment"] is True
     assert overridden[0]["comparison_levels"][2]["tf_adjustment"] is False
     assert overridden[1]["term_frequency_adjustments"] is True
 
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_tf_ovr (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_tf_ovr VALUES (1,'Ada','Lee'),(2,'Ada','Lee'),(3,'Bob','Kim'),(4,'Bob','Fox');")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "tf_ovr"}], "blocking": ["l.fn = r.fn"], "comparisons": [cmp_cfg.model_dump(), _exact("sn")]})
-    _run_job(t_store, "j_tf_ovr", "train_em", {"kind": "em", "tf_adjustment_columns": ["fn"], "materialize_tf_tables": True})
+    con.execute(
+        "CREATE TABLE src_tf_ovr (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_tf_ovr VALUES (1,'Ada','Lee'),(2,'Ada','Lee'),(3,'Bob','Kim'),(4,'Bob','Fox');"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "tf_ovr"}],
+            "blocking": ["l.fn = r.fn"],
+            "comparisons": [cmp_cfg.model_dump(), _exact("sn")],
+        }
+    )
+    _run_job(
+        t_store, "j_tf_ovr", "train_em", {"kind": "em", "tf_adjustment_columns": ["fn"], "materialize_tf_tables": True}
+    )
     with t_store.get_sqlite_session() as s:
         mv = s.scalar(select(ModelVersion))
         assert mv is not None
@@ -1600,12 +2667,25 @@ def test_tf_column_overrides_force_true_over_pydantic_default_false(t_store: Pro
 
 def test_resolve_rules_and_em_coverage_normalize_lr_suffixed_training_rules(t_store: ProjectStore) -> None:
     """Verify T4-04 normalizes _l/_r-suffixed training_rules before table filtering and EM comparison coverage checks."""
-    covered = tr_mod._ensure_em_comparison_coverage(["first_name_l = first_name_r"], [{"output_column_name": "first_name"}, {"output_column_name": "surname"}], ["l.surname = r.surname"])
+    covered = tr_mod._ensure_em_comparison_coverage(
+        ["first_name_l = first_name_r"],
+        [{"output_column_name": "first_name"}, {"output_column_name": "surname"}],
+        ["l.surname = r.surname"],
+    )
     assert covered == ["first_name_l = first_name_r", "l.surname = r.surname"]
 
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_t404 (unique_id INT, first_name VARCHAR, surname VARCHAR, dob VARCHAR); INSERT INTO src_t404 VALUES (1,'Ada','Lee','1990'),(2,'Ada','Lee','1990');")
-    trs, brs, init_cnt = tr_mod._resolve_rules(con, {"t404": "src_t404"}, {"training_rules": ["first_name_l = first_name_r"]}, {"blocking": ["l.first_name = r.first_name"]}, "em", [_exact("first_name"), _exact("surname"), _exact("dob")])
+    con.execute(
+        "CREATE TABLE src_t404 (unique_id INT, first_name VARCHAR, surname VARCHAR, dob VARCHAR); INSERT INTO src_t404 VALUES (1,'Ada','Lee','1990'),(2,'Ada','Lee','1990');"
+    )
+    trs, brs, init_cnt = tr_mod._resolve_rules(
+        con,
+        {"t404": "src_t404"},
+        {"training_rules": ["first_name_l = first_name_r"]},
+        {"blocking": ["l.first_name = r.first_name"]},
+        "em",
+        [_exact("first_name"), _exact("surname"), _exact("dob")],
+    )
     assert init_cnt == 1
     assert brs == ["l.first_name = r.first_name"]
     assert trs == ["l.first_name = r.first_name", 'l."surname" = r."surname" AND l."dob" = r."dob"']
@@ -1634,23 +2714,36 @@ def test_resolve_rules_and_em_coverage_normalize_lr_suffixed_training_rules(t_st
         ("max_pairs", "100"),
     ],
 )
-def test_validate_training_params_rejects_gt_one_non_finite_and_bools(t_store: ProjectStore, field: str, bad_val: object) -> None:
+def test_validate_training_params_rejects_gt_one_non_finite_and_bools(
+    t_store: ProjectStore, field: str, bad_val: object
+) -> None:
     """Verify T4-05 rejects record_sample_proportion > 1.0, NaN/Inf, booleans, and non-positive max_pairs."""
     with pytest.raises(ValueError, match=field):
         tr_mod.validate_training_params({field: bad_val}, t_store)
 
 
 @pytest.mark.asyncio
-async def test_model_switch_and_delete_serialize_under_job_manager_condition(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_model_switch_and_delete_serialize_under_job_manager_condition(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify PA1-A4-01 blocks model apply/rollback/delete on in-flight jobs or pending reservations and holds _condition during cleanup."""
     from fused_engine.jobs.manager import job_manager
 
     with temp_project_store.get_sqlite_session() as s:
-        s.add_all([ModelVersion(version="v1", kind="em", applied=True, settings_json={"comparisons": []}), ModelVersion(version="v2", kind="em", applied=False, settings_json={"comparisons": []})])
+        s.add_all(
+            [
+                ModelVersion(version="v1", kind="em", applied=True, settings_json={"comparisons": []}),
+                ModelVersion(version="v2", kind="em", applied=False, settings_json={"comparisons": []}),
+            ]
+        )
         s.commit()
 
     monkeypatch.setattr(job_manager, "has_store_jobs", lambda _st: True)
-    for method, url in (("POST", "/api/v1/training/models/v2/apply"), ("POST", "/api/v1/training/models/v2/rollback"), ("DELETE", "/api/v1/training/models/v2")):
+    for method, url in (
+        ("POST", "/api/v1/training/models/v2/apply"),
+        ("POST", "/api/v1/training/models/v2/rollback"),
+        ("DELETE", "/api/v1/training/models/v2"),
+    ):
         resp = await client.request(method, url)
         assert resp.status_code == 409
     monkeypatch.undo()
@@ -1677,7 +2770,9 @@ async def test_model_switch_and_delete_serialize_under_job_manager_condition(cli
     assert held_during_cleanup == [True]
 
 
-def test_submodule_exports_version_variants_cleanup_linker_and_sync_activated_store(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+def test_submodule_exports_version_variants_cleanup_linker_and_sync_activated_store(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """Verify PA1-A4-05, PA1-A4-06, PA2-A4-03, and PA4-A4-01 submodule split, version_variants, and store.update_config propagation."""
     from types import SimpleNamespace
 
@@ -1719,13 +2814,22 @@ def test_submodule_exports_version_variants_cleanup_linker_and_sync_activated_st
     assert "Failed updating active_model_version='v9' in project config" in caplog.text
 
 
-def test_f092_model_activation_and_save_are_atomic_single_transaction(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_f092_model_activation_and_save_are_atomic_single_transaction(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify F-092: _activate_target and save_model_version commit ModelVersion.applied and Meta.draft_config_json atomically."""
     # Arrange
     t_store.write_config({**t_store.read_config(), "active_model_version": "v1"})
     with t_store.get_sqlite_session() as s:
         mv1 = ModelVersion(version="v1", kind="em", blocking_hash="h1", applied=True, settings_json={"comparisons": []})
-        mv2 = ModelVersion(version="v2", kind="labels", parent_version="v1", blocking_hash="h2", applied=False, settings_json={"comparisons": []})
+        mv2 = ModelVersion(
+            version="v2",
+            kind="labels",
+            parent_version="v1",
+            blocking_hash="h2",
+            applied=False,
+            settings_json={"comparisons": []},
+        )
         s.add_all([mv1, mv2])
         s.commit()
 
@@ -1787,16 +2891,28 @@ def test_f092_model_activation_and_save_are_atomic_single_transaction(t_store: P
     assert events[:2] == ["sqlite", "cfg"]
 
 
-def test_f102_training_ckpt_survives_reopen_and_recomputes_when_missing_or_corrupt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_f102_training_ckpt_survives_reopen_and_recomputes_when_missing_or_corrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify F-102: train_ckpt survives clean_orphan_spills on reopen and missing/corrupt ckpt triggers clean recompute."""
     proj_dir = tmp_path / "f102_train"
     params = {"kind": "em"}
     with ProjectStore(proj_dir) as st1:
         st1.initialize_layout("F102Train")
         con = st1.get_duckdb_connection()
-        con.execute("CREATE TABLE src_t (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_t VALUES (1,'Ada','Smith'),(2,'Ada','Smith'),(3,'Bob','Jones'),(4,'Bob','Smyth')")
+        con.execute(
+            "CREATE TABLE src_t (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_t VALUES (1,'Ada','Smith'),(2,'Ada','Smith'),(3,'Bob','Jones'),(4,'Bob','Smyth')"
+        )
         con.execute(f"COPY src_t TO '{(st1.sources_dir / 'src_t.parquet').as_posix()}' (FORMAT PARQUET)")
-        st1.write_config({**st1.read_config(), "sources": [{"name": "t"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+        st1.write_config(
+            {
+                **st1.read_config(),
+                "sources": [{"name": "t"}],
+                "link_mode": "dedupe_only",
+                "blocking": ["l.sn = r.sn"],
+                "comparisons": [_exact("sn"), _exact("fn")],
+            }
+        )
         with st1.get_sqlite_session() as s:
             s.add(Job(id="j_f102_tr", kind="train_em", status="running", params_json=params))
             s.commit()
@@ -1814,7 +2930,9 @@ def test_f102_training_ckpt_survives_reopen_and_recomputes_when_missing_or_corru
         st2.get_duckdb_connection()
         ckpt_file = st2.cache_dir / "checkpoints" / "train_ckpt_j_f102_tr.json"
         assert ckpt_file.is_file()
-        monkeypatch.setattr(tr_mod, "estimate_u_using_random_sampling", _raiser(AssertionError("u must stay skipped across reopen")))
+        monkeypatch.setattr(
+            tr_mod, "estimate_u_using_random_sampling", _raiser(AssertionError("u must stay skipped across reopen"))
+        )
         tr_mod.run_training_job(JobContext("j_f102_tr", "train_em", params, st2, threading.Event()))
         with st2.get_sqlite_session() as s:
             assert s.get(ModelVersion, "v1") is not None
@@ -1850,9 +2968,19 @@ def test_f102_missing_ckpt_after_em_done_reruns_both_u_and_em(tmp_path: Path, mo
     with ProjectStore(proj_dir) as st:
         st.initialize_layout("F102EmDone")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE src_t (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_t VALUES (1,'Ada','Smith'),(2,'Ada','Smith'),(3,'Bob','Jones'),(4,'Bob','Smyth')")
+        con.execute(
+            "CREATE TABLE src_t (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_t VALUES (1,'Ada','Smith'),(2,'Ada','Smith'),(3,'Bob','Jones'),(4,'Bob','Smyth')"
+        )
         con.execute(f"COPY src_t TO '{(st.sources_dir / 'src_t.parquet').as_posix()}' (FORMAT PARQUET)")
-        st.write_config({**st.read_config(), "sources": [{"name": "t"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+        st.write_config(
+            {
+                **st.read_config(),
+                "sources": [{"name": "t"}],
+                "link_mode": "dedupe_only",
+                "blocking": ["l.sn = r.sn"],
+                "comparisons": [_exact("sn"), _exact("fn")],
+            }
+        )
         with st.get_sqlite_session() as s:
             s.add(Job(id="j_f102_em", kind="train_em", status="running", params_json=params))
             s.commit()

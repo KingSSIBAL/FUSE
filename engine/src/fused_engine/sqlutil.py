@@ -37,7 +37,9 @@ _FFS = (
 )
 _FF = set(re.findall(r"\w+", _FFS))
 _PROHIBITED_FUNC_PREFIXES: tuple[str, ...] = ("duckdb_", "pragma_")
-PROHIBITED_FILE_FUNC_PATTERN = re.compile(rf"\b(?:(?:duckdb|pragma)_\w+|{'|'.join(sorted(_FF, key=len)[::-1])})\s*\(", re.I)
+PROHIBITED_FILE_FUNC_PATTERN = re.compile(
+    rf"\b(?:(?:duckdb|pragma)_\w+|{'|'.join(sorted(_FF, key=len)[::-1])})\s*\(", re.I
+)
 _AN = "Drop Delete Insert Update Create Alter Command Copy LoadData Pragma Set Attach Detach Kill Merge Into TruncateTable Use Transaction Commit Rollback Grant Revoke Export Execute"
 _BAD_AST = tuple(getattr(exp, n) for n in re.findall(r"\w+", _AN) if hasattr(exp, n))
 _ROOTS = (exp.Select, exp.SetOperation, exp.Describe, exp.Show, exp.Summarize)
@@ -52,7 +54,14 @@ _COMP_EXT_RE = re.compile(r"\.(?:b?gz|zst)$")
 _EXS = "__ sqlite_ _ profile_ clusters scored pairs tf_ edges_ blocking_ review_ round_ pool labels"
 _EXCL = tuple(re.findall(r"\S+", _EXS))
 _SRC_PFX_RE = re.compile(r"^(?:norm_)?(?:src_)?", re.IGNORECASE)
-_LINK_TYPE_MAP: dict[str, str] = {"dedupe": "dedupe_only", "dedupe_only": "dedupe_only", "link": "link_only", "link_only": "link_only", "link_and_dedupe": "link_and_dedupe", "link_dedupe": "link_and_dedupe"}
+_LINK_TYPE_MAP: dict[str, str] = {
+    "dedupe": "dedupe_only",
+    "dedupe_only": "dedupe_only",
+    "link": "link_only",
+    "link_only": "link_only",
+    "link_and_dedupe": "link_and_dedupe",
+    "link_dedupe": "link_and_dedupe",
+}
 _EXPLAIN_KW_RE = re.compile(r"EXPLAIN(?![A-Za-z0-9_])", re.IGNORECASE)
 _ANALYZE_KW_RE = re.compile(r"ANALYZE(?![A-Za-z0-9_])", re.IGNORECASE)
 _EXPLAIN_OPT_ANALYZE_RE = re.compile(r"\bANALYZE\b(?!\s*(?:FALSE|0)\b)", re.IGNORECASE)
@@ -195,7 +204,12 @@ def _scan_dollar_quote(sql: str, pos: int) -> int | None:
 
 
 def _is_escape_str_start(sql: str, pos: int) -> bool:
-    return pos + 1 < len(sql) and sql[pos] in "eE" and sql[pos + 1] == "'" and (pos == 0 or not (sql[pos - 1].isalnum() or sql[pos - 1] == "_"))
+    return (
+        pos + 1 < len(sql)
+        and sql[pos] in "eE"
+        and sql[pos + 1] == "'"
+        and (pos == 0 or not (sql[pos - 1].isalnum() or sql[pos - 1] == "_"))
+    )
 
 
 def _mask_sql_quote(sql: str, pos: int) -> tuple[str, int] | None:
@@ -249,7 +263,12 @@ def resolve_resources_dir() -> Path:
     return base / "resources"
 
 
-@tenacity.retry(retry=tenacity.retry_if_exception_type((PermissionError, OSError)), stop=tenacity.stop_after_attempt(5), wait=tenacity.wait_exponential(multiplier=0.05, min=0.05, max=0.5), reraise=True)
+@tenacity.retry(
+    retry=tenacity.retry_if_exception_type((PermissionError, OSError)),
+    stop=tenacity.stop_after_attempt(5),
+    wait=tenacity.wait_exponential(multiplier=0.05, min=0.05, max=0.5),
+    reraise=True,
+)
 def replace_atomic(src: Path | str, dst: Path | str) -> None:
     dst_p = Path(dst)
     dst_p.parent.mkdir(parents=True, exist_ok=True)
@@ -289,14 +308,27 @@ def canonical_source_name(name: Any, *, lower: bool = False) -> str:
 
 def _canon_src_case_sql(base: str, source_canon_map: Mapping[str, str], *, lower: bool) -> str:
     lhs = base if lower else f"LOWER({base})"
-    cases = " ".join(f"WHEN {lhs} = {sql_str(k.lower())} THEN {sql_str(v.lower() if lower else v)}" for k, v in source_canon_map.items())
+    cases = " ".join(
+        f"WHEN {lhs} = {sql_str(k.lower())} THEN {sql_str(v.lower() if lower else v)}"
+        for k, v in source_canon_map.items()
+    )
     return f"CASE {cases} ELSE {base} END"
 
 
-def canon_src_sql(expr: str, source_canon_map: Mapping[str, str] | None = None, *, lower: bool = True, default_empty: str | None = "default") -> str:
+def canon_src_sql(
+    expr: str,
+    source_canon_map: Mapping[str, str] | None = None,
+    *,
+    lower: bool = True,
+    default_empty: str | None = "default",
+) -> str:
     if not source_canon_map and lower and default_empty == "default" and expr.strip() == "'default'":
         return "'default'"
-    val = f"TRIM(COALESCE(CAST({expr} AS VARCHAR), ''))" if default_empty is not None else f"TRIM(CAST({expr} AS VARCHAR))"
+    val = (
+        f"TRIM(COALESCE(CAST({expr} AS VARCHAR), ''))"
+        if default_empty is not None
+        else f"TRIM(CAST({expr} AS VARCHAR))"
+    )
     norm = f"LOWER({val})" if lower else val
     stripped = f"regexp_replace({norm}, '^(?:norm_|src_|input_)+', '', 'i')"
     base = f"COALESCE(NULLIF({stripped}, ''), {sql_str(default_empty)})" if default_empty is not None else stripped
@@ -357,7 +389,9 @@ def drop_rel(con: Any, name: str | None) -> None:
 
 def invalidate_tf_cache(con: Any, cache_dir: Path | None = None) -> None:
     with suppress(Exception):
-        for (tn,) in con.execute("SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, 'tf_')").fetchall():
+        for (tn,) in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, 'tf_')"
+        ).fetchall():
             cols = [str(r[0]) for r in con.execute(f"DESCRIBE {escape_identifier(str(tn))}").fetchall()]
             if len(cols) == 2 and str(tn) in cols:
                 drop_rel(con, str(tn))
@@ -425,7 +459,9 @@ def reconcile_link_type(settings_or_lt: Any, cfg: Mapping[str, Any], num_tables:
     return resolve_link_type({"link_mode": stored_lt or cfg.get("link_mode", "dedupe_only")}, num_tables)
 
 
-def _resolve_primary_mapping(m0: dict[Any, Any], rs: set[str], others: list[dict[Any, Any]], shared_targets: set[str], other_cols: set[str]) -> dict[str, str]:
+def _resolve_primary_mapping(
+    m0: dict[Any, Any], rs: set[str], others: list[dict[Any, Any]], shared_targets: set[str], other_cols: set[str]
+) -> dict[str, str]:
     out: dict[str, str] = {}
     for k, v in m0.items():
         if k is None or v is None:
@@ -437,7 +473,9 @@ def _resolve_primary_mapping(m0: dict[Any, Any], rs: set[str], others: list[dict
     return out
 
 
-def _resolve_secondary_mapping(m0: dict[Any, Any], s1: dict[Any, Any], rs: set[str], shared_targets: set[str]) -> dict[str, str]:
+def _resolve_secondary_mapping(
+    m0: dict[Any, Any], s1: dict[Any, Any], rs: set[str], shared_targets: set[str]
+) -> dict[str, str]:
     out: dict[str, str] = {}
     for mp, inv in ((m0, True), (s1.get("mapping"), False)):
         if not isinstance(mp, dict):
@@ -465,7 +503,9 @@ def resolve_source_column_mapping(sources: Any, source_name: str, raw_cols: Any)
     mp0 = p0.get("mapping")
     m0: dict[Any, Any] = mp0 if isinstance(mp0, dict) else {}
     others = [s for s in sources[1:] if isinstance(s, dict)]
-    shared_targets = {str(v) for s in others if isinstance(mp := s.get("mapping"), dict) for v in mp.values() if v is not None}
+    shared_targets = {
+        str(v) for s in others if isinstance(mp := s.get("mapping"), dict) for v in mp.values() if v is not None
+    }
     other_cols = {str(c) for s in others for c in (s.get("columns") or ()) if c is not None}
     if str(p0.get("name", "")) == cn:
         return _resolve_primary_mapping(m0, rs, others, shared_targets, other_cols)
@@ -496,11 +536,17 @@ def register_sql_macros(con: Any) -> None:
 
 def _dedupe_input_tables(con: Any, c: Any, fnd: dict[str, str]) -> dict[str, str]:
     if isinstance(c, Mapping) and not c.get("_skip_delta_union"):
-        inc_names = [sn for s in (c.get("sources") or ())[1:] if isinstance(s, Mapping) and s.get("incremental_delta") and (sn := str(s.get("name") or "")) in fnd]
+        inc_names = [
+            sn
+            for s in (c.get("sources") or ())[1:]
+            if isinstance(s, Mapping) and s.get("incremental_delta") and (sn := str(s.get("name") or "")) in fnd
+        ]
         if inc_names:
             pk = next(iter(fnd))
             sel = [fnd[k] for k in (pk, *inc_names)]
-            con.execute(f'CREATE OR REPLACE TEMP VIEW "_fuse_dedupe_all" AS {" UNION ALL BY NAME ".join(project_select_sql(con, t) for t in sel)}')
+            con.execute(
+                f'CREATE OR REPLACE TEMP VIEW "_fuse_dedupe_all" AS {" UNION ALL BY NAME ".join(project_select_sql(con, t) for t in sel)}'
+            )
             return {pk: "_fuse_dedupe_all"}
     return dict([next(iter(fnd.items()))])
 
@@ -531,7 +577,9 @@ _PAIR_META_PFXS = ("tf_", "gamma_", "bf_", "mw_")
 _PAIR_SKIP_BASES = ("source_dataset", "join_key")
 
 
-def resolve_pair_id_col(cols: Sequence[str], side: str, *, preferred_uid: str | None = None, default: str | None = None) -> str | None:
+def resolve_pair_id_col(
+    cols: Sequence[str], side: str, *, preferred_uid: str | None = None, default: str | None = None
+) -> str | None:
     lmap = {c.lower(): c for c in cols}
     sl = side.lower()
     other, sfx = ("r" if sl == "l" else "l"), f"_{sl}"
@@ -540,7 +588,15 @@ def resolve_pair_id_col(cols: Sequence[str], side: str, *, preferred_uid: str | 
     for k in cands:
         if k in lmap:
             return lmap[k]
-    paired = [(cl, b, orig) for cl, orig in lmap.items() if cl.endswith(sfx) and (b := cl[:-2]) and b not in _PAIR_SKIP_BASES and f"{b}_{other}" in lmap and not cl.startswith(_PAIR_META_PFXS)]
+    paired = [
+        (cl, b, orig)
+        for cl, orig in lmap.items()
+        if cl.endswith(sfx)
+        and (b := cl[:-2])
+        and b not in _PAIR_SKIP_BASES
+        and f"{b}_{other}" in lmap
+        and not cl.startswith(_PAIR_META_PFXS)
+    ]
     if hit := next((orig for _, b, orig in paired if b.endswith("_id")), None):
         return hit
     for b in ("pk", "key"):
@@ -557,7 +613,9 @@ def _match_table_col(name: Any, col_set: set[str], cm: dict[str, str]) -> str | 
     return None
 
 
-def _resolve_cfg_unique_id(cfg: Mapping[str, Any], target_name: str, col_set: set[str], cm: dict[str, str]) -> str | None:
+def _resolve_cfg_unique_id(
+    cfg: Mapping[str, Any], target_name: str, col_set: set[str], cm: dict[str, str]
+) -> str | None:
     target_canon = canonical_source_name(target_name)
     srcs = [s for s in (cfg.get("sources") or ()) if isinstance(s, Mapping)]
     matched_no_uid, src_uids = False, list[str]()
@@ -570,16 +628,26 @@ def _resolve_cfg_unique_id(cfg: Mapping[str, Any], target_name: str, col_set: se
                 return hit
             if not uid:
                 matched_no_uid = True
-    if not matched_no_uid and srcs and all(src_uids) and len(set(src_uids)) == 1 and (hit := _match_table_col(src_uids[0], col_set, cm)):
+    if (
+        not matched_no_uid
+        and srcs
+        and all(src_uids)
+        and len(set(src_uids)) == 1
+        and (hit := _match_table_col(src_uids[0], col_set, cm))
+    ):
         return hit
     return _match_table_col(cfg.get("unique_id_column_name"), col_set, cm)
 
 
-def resolve_unique_id_col(con: Any, table_name: str, cfg: Mapping[str, Any] | None = None, *, source_name: str | None = None) -> str:
+def resolve_unique_id_col(
+    con: Any, table_name: str, cfg: Mapping[str, Any] | None = None, *, source_name: str | None = None
+) -> str:
     with suppress(Exception):
         if table_name and (rows := describe_cols(con, table_name)):
             col_set, cm = set(rows), {c.lower(): c for c in rows}
-            if isinstance(cfg, Mapping) and (hit := _resolve_cfg_unique_id(cfg, source_name or table_name, col_set, cm)):
+            if isinstance(cfg, Mapping) and (
+                hit := _resolve_cfg_unique_id(cfg, source_name or table_name, col_set, cm)
+            ):
                 return hit
             return cm.get("unique_id") or cm.get("id") or rows[0]
     if isinstance(cfg, Mapping) and isinstance(top_uid := cfg.get("unique_id_column_name"), str) and top_uid.strip():
@@ -619,7 +687,12 @@ def _check_ast_node(n: Any) -> None:
             raise ReadOnlySQLViolationError("Replacement scans are prohibited")
     elif (
         (isinstance(n, exp.CTE) and not isinstance(n.this, (exp.Query, exp.Values)))
-        or (isinstance(n, exp.Column) and not getattr(n, "table", None) and not getattr(n.this, "quoted", False) and (n.name or "").strip().lower() in ("table", "current_schema"))
+        or (
+            isinstance(n, exp.Column)
+            and not getattr(n, "table", None)
+            and not getattr(n.this, "quoted", False)
+            and (n.name or "").strip().lower() in ("table", "current_schema")
+        )
         or (isinstance(n, (exp.Summarize, exp.Describe)) and not isinstance(n.this, (exp.Table, exp.Query, exp.Values)))
     ):
         raise ReadOnlySQLViolationError("Replacement scans are prohibited")
@@ -666,9 +739,16 @@ def validate_where_clause(where_clause: str) -> None:
 def _fmt_interval(v: Any) -> str | None:
     if v is None:
         return None
-    m, d, ns = (v, 0, 0) if isinstance(v, int) else ((0, int(v[0]), int(v[1]) * 1_000_000) if len(v) == 2 else (int(v[0]), int(v[1]), int(v[2])))
+    m, d, ns = (
+        (v, 0, 0)
+        if isinstance(v, int)
+        else ((0, int(v[0]), int(v[1]) * 1_000_000) if len(v) == 2 else (int(v[0]), int(v[1]), int(v[2])))
+    )
     y, mo, ms = abs(m) // 12, abs(m) % 12, "-" if m < 0 else ""
-    pts = [*(f"{ms}{x} {u}{'s' * (x != 1)}" for x, u in ((y, "year"), (mo, "month")) if x), *([f"{d} day{'s' * (abs(d) != 1)}"] if d else [])]
+    pts = [
+        *(f"{ms}{x} {u}{'s' * (x != 1)}" for x, u in ((y, "year"), (mo, "month")) if x),
+        *([f"{d} day{'s' * (abs(d) != 1)}"] if d else []),
+    ]
     if ns or not pts:
         hr, rem = divmod(abs(ns), 3_600_000_000_000)
         mn, rem = divmod(rem, 60_000_000_000)
@@ -697,7 +777,9 @@ def fetch_arrow_page(cur: Any, query: str, params: Any = None) -> tuple[list[str
                     with suppress(Exception):
                         tbl = tbl.set_column(i, fld.name, tbl.column(i).cast(pa.float64()))
             elif pa.types.is_interval(fld.type):
-                tbl = tbl.set_column(i, fld.name, pa.array(list(map(_fmt_interval, tbl.column(i).to_pylist())), type=pa.string()))
+                tbl = tbl.set_column(
+                    i, fld.name, pa.array(list(map(_fmt_interval, tbl.column(i).to_pylist())), type=pa.string())
+                )
         return list(tbl.column_names), list(tbl.to_pylist())
     cols = [str(d[0]) for d in (cur.description or ())]
     return cols, [dict(zip(cols, r, strict=False)) for r in res.fetchall()]
@@ -795,11 +877,23 @@ def preferred_uid_from_cfg(cfg: Mapping[str, Any]) -> str | None:
     top = str(cfg.get("unique_id_column_name") or "").strip()
     if top and top != "unique_id":
         return top
-    uids = {str(s["unique_id_col"]).strip() for s in (cfg.get("sources") or ()) if isinstance(s, dict) and s.get("unique_id_col") and str(s["unique_id_col"]).strip()}
+    uids = {
+        str(s["unique_id_col"]).strip()
+        for s in (cfg.get("sources") or ())
+        if isinstance(s, dict) and s.get("unique_id_col") and str(s["unique_id_col"]).strip()
+    }
     return (next(iter(uids)) if len(uids) == 1 else None) or (top or None)
 
 
-def format_join_key_expr(uid_col: str | None, src_col: str | None, jk_col: str | None, side: str, *, multi_source: bool = False, quoted_alias: bool = True) -> str | None:
+def format_join_key_expr(
+    uid_col: str | None,
+    src_col: str | None,
+    jk_col: str | None,
+    side: str,
+    *,
+    multi_source: bool = False,
+    quoted_alias: bool = True,
+) -> str | None:
     jk = f"join_key_{side}"
     alias = escape_identifier(jk) if quoted_alias else jk
     if multi_source and src_col is not None and uid_col is not None and uid_col.lower() != jk:

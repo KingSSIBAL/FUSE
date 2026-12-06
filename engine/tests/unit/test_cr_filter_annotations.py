@@ -24,7 +24,10 @@ def _load_filter_module() -> Any:
 def _init_cr_db(tmp_path: Path, mod_file: Path) -> Path:
     cfg = tmp_path / f"{mod_file.stem}.toml"
     db = tmp_path / f"{mod_file.stem}.sqlite"
-    cfg.write_text(f'[cosmic-ray]\nmodule-path = "{mod_file.as_posix()}"\ntimeout = 10.0\nexcluded-modules = []\ntest-command = "echo ok"\n[cosmic-ray.distributor]\nname = "local"\n', encoding="utf-8")
+    cfg.write_text(
+        f'[cosmic-ray]\nmodule-path = "{mod_file.as_posix()}"\ntimeout = 10.0\nexcluded-modules = []\ntest-command = "echo ok"\n[cosmic-ray.distributor]\nname = "local"\n',
+        encoding="utf-8",
+    )
     cr_exe = Path(sys.executable).with_name("cosmic-ray.exe")
     cmd = [str(cr_exe) if cr_exe.is_file() else "cosmic-ray", "init", str(cfg), str(db)]
     subprocess.run(cmd, check=True, capture_output=True)
@@ -34,7 +37,10 @@ def _init_cr_db(tmp_path: Path, mod_file: Path) -> Path:
 def _remaining_rows(db: Path) -> list[tuple[int, int, int, int, str]]:
     with closing(sqlite3.connect(db)) as con:
         return [
-            (int(r[0]), int(r[1]), int(r[2]), int(r[3]), str(r[4])) for r in con.execute("SELECT start_pos_row, start_pos_col, end_pos_row, end_pos_col, operator_name FROM mutation_specs ORDER BY start_pos_row, start_pos_col").fetchall()
+            (int(r[0]), int(r[1]), int(r[2]), int(r[3]), str(r[4]))
+            for r in con.execute(
+                "SELECT start_pos_row, start_pos_col, end_pos_row, end_pos_col, operator_name FROM mutation_specs ORDER BY start_pos_row, start_pos_col"
+            ).fetchall()
         ]
 
 
@@ -94,10 +100,15 @@ def _seed_synthetic_db(db_path: Path, rows: list[tuple[str, str, int, int, int, 
         con.execute(
             "CREATE TABLE mutation_specs (job_id TEXT, module_path TEXT, operator_name TEXT, operator_args TEXT, occurrence INTEGER, start_pos_row INTEGER, start_pos_col INTEGER, end_pos_row INTEGER, end_pos_col INTEGER, definition_name TEXT)"
         )
-        con.execute("CREATE TABLE work_results (job_id TEXT PRIMARY KEY, worker_outcome TEXT, output TEXT, test_outcome TEXT, diff TEXT)")
+        con.execute(
+            "CREATE TABLE work_results (job_id TEXT PRIMARY KEY, worker_outcome TEXT, output TEXT, test_outcome TEXT, diff TEXT)"
+        )
         for jid, mp, sr, sc, er, ec in rows:
             con.execute("INSERT INTO work_items (job_id) VALUES (?)", (jid,))
-            con.execute("INSERT INTO mutation_specs VALUES (?, ?, 'core/Add', '{}', 0, ?, ?, ?, ?, NULL)", (jid, mp, sr, sc, er, ec))
+            con.execute(
+                "INSERT INTO mutation_specs VALUES (?, ?, 'core/Add', '{}', 0, ?, ?, ?, ?, NULL)",
+                (jid, mp, sr, sc, er, ec),
+            )
         con.commit()
 
 
@@ -183,9 +194,14 @@ def test_cr_diff_filter_preserves_cr_rate_and_handles_zero_mutants(tmp_path: Pat
     # Arrange
     cr_filter = _load_filter_module()
     mod = tmp_path / "calc.py"
-    mod.write_text("def add(a: int, b: int) -> int:\n    return a + b\n\ndef sub(a: int, b: int) -> int:\n    return a - b\n", encoding="utf-8")
+    mod.write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n\ndef sub(a: int, b: int) -> int:\n    return a - b\n",
+        encoding="utf-8",
+    )
     test_file = tmp_path / "test_calc.py"
-    test_file.write_text("from calc import add\n\ndef test_add() -> None:\n    assert add(2, 3) == 5\n", encoding="utf-8")
+    test_file.write_text(
+        "from calc import add\n\ndef test_add() -> None:\n    assert add(2, 3) == 5\n", encoding="utf-8"
+    )
 
     cfg = tmp_path / "calc.toml"
     db = tmp_path / "calc.sqlite"
@@ -200,7 +216,9 @@ def test_cr_diff_filter_preserves_cr_rate_and_handles_zero_mutants(tmp_path: Pat
     subprocess.run([cr_cmd, "init", str(cfg), str(db)], check=True, capture_output=True)
 
     diff_only_add = tmp_path / "only_add.diff"
-    diff_only_add.write_text("--- a/calc.py\n+++ b/calc.py\n@@ -2 +2 @@\n-    return a - b\n+    return a + b\n", encoding="utf-8")
+    diff_only_add.write_text(
+        "--- a/calc.py\n+++ b/calc.py\n@@ -2 +2 @@\n-    return a - b\n+    return a + b\n", encoding="utf-8"
+    )
 
     # Act: filter to line 2 (tested `add`), execute, and check cr-rate
     rc_nonzero = cr_filter.main([str(db), "--diff-file", str(diff_only_add), "--repo-root", str(tmp_path)])
@@ -224,7 +242,9 @@ def test_cr_diff_filter_preserves_cr_rate_and_handles_zero_mutants(tmp_path: Pat
     assert rc_zero == 0
     assert "0 remaining" in captured.out
     assert _remaining_job_ids(db_zero) == set()
-    rate_zero = subprocess.run([rate_cmd, "--fail-over", "10", str(db_zero)], check=True, capture_output=True, text=True)
+    rate_zero = subprocess.run(
+        [rate_cmd, "--fail-over", "10", str(db_zero)], check=True, capture_output=True, text=True
+    )
     assert rate_zero.stdout.strip() == "0.00"
 
 
@@ -237,7 +257,9 @@ def test_cr_filter_cli_git_ref_and_invalid_inputs(tmp_path: Path) -> None:
     mod = repo / "m.py"
     mod.write_text("a = 1 + 2\nb = 3 + 4\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True, capture_output=True
+    )
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(repo), "add", "m.py"], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
@@ -269,7 +291,15 @@ def test_cr_shard_disjoint_partition_and_deterministic_ordering(tmp_path: Path) 
     """Verify --shard 0/N..(N-1)/N partitions remaining work_items disjointly and deterministically regardless of insertion order."""
     # Arrange
     cr_filter = _load_filter_module()
-    rows = [("j_b2", "b.py", 2, 0, 2, 4), ("j_a1_b", "a.py", 1, 0, 1, 4), ("j_a1_a", "a.py", 1, 0, 1, 4), ("j_a2", "a.py", 2, 0, 2, 4), ("j_b1", "b.py", 1, 0, 1, 4), ("j_c1", "c.py", 1, 0, 1, 4), ("j_c2", "c.py", 2, 0, 2, 4)]
+    rows = [
+        ("j_b2", "b.py", 2, 0, 2, 4),
+        ("j_a1_b", "a.py", 1, 0, 1, 4),
+        ("j_a1_a", "a.py", 1, 0, 1, 4),
+        ("j_a2", "a.py", 2, 0, 2, 4),
+        ("j_b1", "b.py", 1, 0, 1, 4),
+        ("j_c1", "c.py", 1, 0, 1, 4),
+        ("j_c2", "c.py", 2, 0, 2, 4),
+    ]
     all_ids = {r[0] for r in rows}
 
     # Act: partition into N=3 shards from original order and reversed insertion order
@@ -302,8 +332,16 @@ def test_cr_shard_combined_with_diff_and_invalid_inputs(tmp_path: Path, capsys: 
     # Arrange
     cr_filter = _load_filter_module()
     target = tmp_path / "m.py"
-    target.write_text("from __future__ import annotations\nx: int = 1 + 2\ny = 3 + 4\nz = 5 + 6\nw = 7 + 8\n", encoding="utf-8")
-    rows = [("ann", str(target), 2, 3, 2, 6), ("d1", str(target), 2, 9, 2, 14), ("d2", str(target), 3, 4, 3, 9), ("d3", str(target), 4, 4, 4, 9), ("out_of_diff", str(target), 5, 4, 5, 9)]
+    target.write_text(
+        "from __future__ import annotations\nx: int = 1 + 2\ny = 3 + 4\nz = 5 + 6\nw = 7 + 8\n", encoding="utf-8"
+    )
+    rows = [
+        ("ann", str(target), 2, 3, 2, 6),
+        ("d1", str(target), 2, 9, 2, 14),
+        ("d2", str(target), 3, 4, 3, 9),
+        ("d3", str(target), 4, 4, 4, 9),
+        ("out_of_diff", str(target), 5, 4, 5, 9),
+    ]
     patch = tmp_path / "m.diff"
     patch.write_text("--- a/m.py\n+++ b/m.py\n@@ -2,3 +2,3 @@\n-a\n+b\n", encoding="utf-8")
 
@@ -312,7 +350,9 @@ def test_cr_shard_combined_with_diff_and_invalid_inputs(tmp_path: Path, capsys: 
     for k in range(2):
         db = tmp_path / f"diff_shard_{k}.sqlite"
         _seed_synthetic_db(db, rows)
-        assert cr_filter.main([str(db), "--diff-file", str(patch), "--repo-root", str(tmp_path), "--shard", f"{k}/2"]) == 0
+        assert (
+            cr_filter.main([str(db), "--diff-file", str(patch), "--repo-root", str(tmp_path), "--shard", f"{k}/2"]) == 0
+        )
         kept.append(_remaining_job_ids(db))
 
     # Assert: exact 2+1 split over {d1, d2, d3}; annotation and out_of_diff excluded first

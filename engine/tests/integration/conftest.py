@@ -27,7 +27,13 @@ def default_people_comparisons(cols: tuple[str, ...] = ("first_name", "surname",
     return [cast("dict[str, Any]", cast("Any", cl.ExactMatch(c).get_comparison("duckdb")).as_dict()) for c in cols]
 
 
-def seed_people_project(store: ProjectStore, source_name: str = "people_records", *, norm_prefix: bool = False, link_mode: str = "dedupe_only") -> ProjectStore:
+def seed_people_project(
+    store: ProjectStore,
+    source_name: str = "people_records",
+    *,
+    norm_prefix: bool = False,
+    link_mode: str = "dedupe_only",
+) -> ProjectStore:
     tbl = f"norm_{source_name}" if norm_prefix else source_name
     store.get_duckdb_connection().execute(
         f"CREATE TABLE {tbl} (unique_id BIGINT, first_name VARCHAR, surname VARCHAR, dob VARCHAR, cluster INT); "
@@ -37,7 +43,15 @@ def seed_people_project(store: ProjectStore, source_name: str = "people_records"
         "(5,'Bob','Johnson','1975-11-20',3),(6,'Rob','Johnson','1975-11-20',3),"
         "(7,'Alice','Brown','1988-03-10',4),(8,'David','Wilson','1995-07-25',5)"
     )
-    store.write_config({**store.read_config(), "sources": [{"name": source_name}], "link_mode": link_mode, "blocking": ["l.surname = r.surname"], "comparisons": default_people_comparisons()})
+    store.write_config(
+        {
+            **store.read_config(),
+            "sources": [{"name": source_name}],
+            "link_mode": link_mode,
+            "blocking": ["l.surname = r.surname"],
+            "comparisons": default_people_comparisons(),
+        }
+    )
     return store
 
 
@@ -56,7 +70,13 @@ async def wait_for_job_async(store: ProjectStore, job_id: str, timeout: float = 
     return await asyncio.to_thread(wait_for_job, store, job_id, timeout)
 
 
-def run_job_sync(store: ProjectStore, kind: str, params: dict[str, Any], runner: Callable[[JobContext], Any], job_id: str | None = None) -> Job:
+def run_job_sync(
+    store: ProjectStore,
+    kind: str,
+    params: dict[str, Any],
+    runner: Callable[[JobContext], Any],
+    job_id: str | None = None,
+) -> Job:
     jid = job_id or f"sync_{kind}"
     with store.get_sqlite_session() as sess:
         if sess.get(Job, jid) is None:

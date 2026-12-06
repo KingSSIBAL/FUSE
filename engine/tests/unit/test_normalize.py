@@ -52,7 +52,9 @@ def norm_con() -> Generator[duckdb.DuckDBPyConnection, None, None]:
 
 
 def _macro(mid: str, name: str, inp: str, out: str, steps_list: list[str]) -> MacroDefinition:
-    return MacroDefinition(id=mid, name=name, input_column=inp, output_column=out, steps=[MacroStep(type=s) for s in steps_list])
+    return MacroDefinition(
+        id=mid, name=name, input_column=inp, output_column=out, steps=[MacroStep(type=s) for s in steps_list]
+    )
 
 
 def test_nfkc_iso_dates_e164_phones_rfc5321_emails_and_uts39(norm_con: duckdb.DuckDBPyConnection) -> None:
@@ -85,16 +87,26 @@ def test_nfkc_iso_dates_e164_phones_rfc5321_emails_and_uts39(norm_con: duckdb.Du
         ("", "GB", None),
     )
     for raw_phone, cc, exp_phone in phone_cases:
-        pm = MacroDefinition(id=f"m_ph_{cc}", name="Phone", input_column="ph", output_column="ph_out", steps=[MacroStep(type="phone_e164", params={"country": cc})])
+        pm = MacroDefinition(
+            id=f"m_ph_{cc}",
+            name="Phone",
+            input_column="ph",
+            output_column="ph_out",
+            steps=[MacroStep(type="phone_e164", params={"country": cc})],
+        )
         assert preview_macro_transformations(pm, [raw_phone], con=norm_con).output_values == [exp_phone]
 
-    norm_con.execute("CREATE TABLE tuts (v VARCHAR); INSERT INTO tuts VALUES ('\u0420aypal'),('Micr\u03bfsoft'),('Apple'),('\u041c\u043e\u0441\u043a\u0432\u0430'),('\ufeffbom'),('Latin\u0500Mix');")
+    norm_con.execute(
+        "CREATE TABLE tuts (v VARCHAR); INSERT INTO tuts VALUES ('\u0420aypal'),('Micr\u03bfsoft'),('Apple'),('\u041c\u043e\u0441\u043a\u0432\u0430'),('\ufeffbom'),('Latin\u0500Mix');"
+    )
     _, junk = profile_column_metrics_and_junk(norm_con, "tuts", "v")
     assert junk.mixed_script_count == 3
     assert junk.control_char_count == 1
 
 
-def test_pyarrow_distinct_values_nfkc_phone_and_phonetic_fallback_without_numpy(temp_project_store: ProjectStore) -> None:
+def test_pyarrow_distinct_values_nfkc_phone_and_phonetic_fallback_without_numpy(
+    temp_project_store: ProjectStore,
+) -> None:
     """Verify PyArrow @distinct_values evaluates NFKC, E.164 phones, double_metaphone, and soundex with zero numpy UDFs (even without splink_udfs)."""
     bare_con = duckdb.connect(":memory:")
     try:
@@ -105,14 +117,30 @@ def test_pyarrow_distinct_values_nfkc_phone_and_phonetic_fallback_without_numpy(
         )
         macros = [
             _macro("m_nf", "NFKC", "txt", "txt_nf", ["nfkc"]),
-            MacroDefinition(id="m_ph", name="Phone", input_column="ph", output_column="ph_e164", steps=[MacroStep(type="trim"), MacroStep(type="phone_e164", params={"country": "GB"})]),
+            MacroDefinition(
+                id="m_ph",
+                name="Phone",
+                input_column="ph",
+                output_column="ph_e164",
+                steps=[MacroStep(type="trim"), MacroStep(type="phone_e164", params={"country": "GB"})],
+            ),
             _macro("m_dm", "DM", "sn", "sn_dm", ["double_metaphone"]),
-            MacroDefinition(id="m_dmp", name="DMPrim", input_column="sn", output_column="sn_dmp", steps=[MacroStep(type="double_metaphone", params={"return_mode": "primary"}), MacroStep(type="lower")]),
+            MacroDefinition(
+                id="m_dmp",
+                name="DMPrim",
+                input_column="sn",
+                output_column="sn_dmp",
+                steps=[MacroStep(type="double_metaphone", params={"return_mode": "primary"}), MacroStep(type="lower")],
+            ),
             _macro("m_sx", "SX", "sn", "sn_sx", ["soundex"]),
         ]
         assert materialize_source_norm(temp_project_store, bare_con, "pa", macros) == 3
         rows = bare_con.execute("SELECT txt_nf, ph_e164, sn_dm, sn_dmp, sn_sx FROM norm_pa ORDER BY __row").fetchall()
-        assert rows == [("file 21", "+442079460921", ["SM0", "XMT"], "sm0", "S530"), ("hello world", None, ["XMT", "SMT"], "xmt", "S530"), (None, None, None, None, None)]
+        assert rows == [
+            ("file 21", "+442079460921", ["SM0", "XMT"], "sm0", "S530"),
+            ("hello world", None, ["XMT", "SMT"], "xmt", "S530"),
+            (None, None, None, None, None),
+        ]
     finally:
         bare_con.close()
 
@@ -120,38 +148,77 @@ def test_pyarrow_distinct_values_nfkc_phone_and_phonetic_fallback_without_numpy(
 def test_pyarrow_sibling_custom_sql_before_after_and_chained_downstream(temp_project_store: ProjectStore) -> None:
     """Verify sibling custom_sql before phone_e164 and chained downstream PyArrow/distinct macros never emit removed fuse_phone_e164 SQL."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE OR REPLACE TABLE src_sib_pa AS SELECT 1 AS __row, '555-123-4567' AS phone, 'US' AS country UNION ALL SELECT 2, '020 7946 0921', 'GB'")
+    con.execute(
+        "CREATE OR REPLACE TABLE src_sib_pa AS SELECT 1 AS __row, '555-123-4567' AS phone, 'US' AS country UNION ALL SELECT 2, '020 7946 0921', 'GB'"
+    )
 
     m_before = MacroDefinition(
         id="m_sib_before",
         name="PrefixThenE164",
         input_column="phone",
         output_column="phone_intl",
-        steps=[MacroStep(type="custom_sql", params={"sql_expression": "CASE WHEN country = 'US' THEN '+1 ' || {col} ELSE '+44 ' || {col} END"}), MacroStep(type="phone_e164", params={"country": ""})],
+        steps=[
+            MacroStep(
+                type="custom_sql",
+                params={"sql_expression": "CASE WHEN country = 'US' THEN '+1 ' || {col} ELSE '+44 ' || {col} END"},
+            ),
+            MacroStep(type="phone_e164", params={"country": ""}),
+        ],
     )
     m_after = MacroDefinition(
         id="m_sib_after",
         name="E164ThenTag",
         input_column="phone",
         output_column="phone_tagged",
-        steps=[MacroStep(type="phone_e164", params={"country": "US"}), MacroStep(type="custom_sql", params={"sql_expression": "COALESCE({col}, 'NONE') || '-' || country"})],
+        steps=[
+            MacroStep(type="phone_e164", params={"country": "US"}),
+            MacroStep(type="custom_sql", params={"sql_expression": "COALESCE({col}, 'NONE') || '-' || country"}),
+        ],
     )
     m_down_nfkc = _macro("m_down_nfkc", "DownNfkc", "phone_tagged", "phone_tagged_nf", ["nfkc"])
     m_down_dm = _macro("m_down_dm", "DownDM", "phone_tagged", "phone_tagged_dm", ["double_metaphone"])
-    m_p1 = MacroDefinition(id="m_p1", name="P1", input_column="phone", output_column="p_us", steps=[MacroStep(type="phone_e164", params={"country": "US"})])
-    m_p2 = MacroDefinition(id="m_p2", name="P2", input_column="p_us", output_column="p_us_cc", steps=[MacroStep(type="custom_sql", params={"sql_expression": "COALESCE({col}, 'NONE') || ' ' || country"})])
+    m_p1 = MacroDefinition(
+        id="m_p1",
+        name="P1",
+        input_column="phone",
+        output_column="p_us",
+        steps=[MacroStep(type="phone_e164", params={"country": "US"})],
+    )
+    m_p2 = MacroDefinition(
+        id="m_p2",
+        name="P2",
+        input_column="p_us",
+        output_column="p_us_cc",
+        steps=[MacroStep(type="custom_sql", params={"sql_expression": "COALESCE({col}, 'NONE') || ' ' || country"})],
+    )
     m_p3 = _macro("m_p3", "P3", "p_us_cc", "p_us_sorted", ["token_sort"])
     m_p4 = _macro("m_p4", "P4", "p_us_cc", "p_us_nf", ["nfkc"])
 
-    assert materialize_source_norm(temp_project_store, con, "sib_pa", [m_before, m_after, m_down_nfkc, m_down_dm, m_p1, m_p2, m_p3, m_p4]) == 2
-    rows = con.execute("SELECT phone_intl, phone_tagged, phone_tagged_nf, p_us_sorted, p_us_nf FROM norm_sib_pa ORDER BY __row").fetchall()
-    assert rows == [("+15551234567", "+15551234567-US", "+15551234567-US", "+15551234567 US", "+15551234567 US"), ("+442079460921", "NONE-GB", "NONE-GB", "GB NONE", "NONE GB")]
+    assert (
+        materialize_source_norm(
+            temp_project_store, con, "sib_pa", [m_before, m_after, m_down_nfkc, m_down_dm, m_p1, m_p2, m_p3, m_p4]
+        )
+        == 2
+    )
+    rows = con.execute(
+        "SELECT phone_intl, phone_tagged, phone_tagged_nf, p_us_sorted, p_us_nf FROM norm_sib_pa ORDER BY __row"
+    ).fetchall()
+    assert rows == [
+        ("+15551234567", "+15551234567-US", "+15551234567-US", "+15551234567 US", "+15551234567 US"),
+        ("+442079460921", "NONE-GB", "NONE-GB", "GB NONE", "NONE GB"),
+    ]
     assert con.execute("SELECT phone_tagged_dm FROM norm_sib_pa WHERE __row = 2").fetchone() == (["NNKP"],)
 
 
-def test_distinct_values_evaluation_sql_injection_and_phonetics(norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore) -> None:
+def test_distinct_values_evaluation_sql_injection_and_phonetics(
+    norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore
+) -> None:
     """Verify P-07 @distinct_values hash-join evaluation, SQL injection defense, phonetics, and normalize runner."""
-    for bad_sql in ("1=1; DROP TABLE users", "col); DROP TABLE users; --", "id IN (SELECT id FROM read_parquet('x.parquet'))"):
+    for bad_sql in (
+        "1=1; DROP TABLE users",
+        "col); DROP TABLE users; --",
+        "id IN (SELECT id FROM read_parquet('x.parquet'))",
+    ):
         with pytest.raises((ValueError, ReadOnlySQLViolationError)):
             MacroCompiler._compile_step("custom_sql", "col", {"sql_expression": bad_sql})
 
@@ -167,24 +234,48 @@ def test_distinct_values_evaluation_sql_injection_and_phonetics(norm_con: duckdb
         with pytest.raises(exc_cls, match=r".+"):
             validate_step(bad_step, bad_p)
 
-    norm_con.execute("CREATE TABLE src_co AS SELECT 1 AS __row, 'Acme Corp' AS name UNION ALL SELECT 2, 'Acme Corp' UNION ALL SELECT 3, 'Globex'")
-    sql_dm = MacroCompiler.compile_table_materialization_sql("co", [_macro("md", "D", "name", "nd", ["double_metaphone"])], ["__row", "name"])
-    assert all(tok in sql_dm for tok in ('CREATE OR REPLACE TEMP TABLE "__dict_', "SELECT DISTINCT", 'LEFT JOIN "__dict_', 'DROP TABLE IF EXISTS "__dict_'))
+    norm_con.execute(
+        "CREATE TABLE src_co AS SELECT 1 AS __row, 'Acme Corp' AS name UNION ALL SELECT 2, 'Acme Corp' UNION ALL SELECT 3, 'Globex'"
+    )
+    sql_dm = MacroCompiler.compile_table_materialization_sql(
+        "co", [_macro("md", "D", "name", "nd", ["double_metaphone"])], ["__row", "name"]
+    )
+    assert all(
+        tok in sql_dm
+        for tok in (
+            'CREATE OR REPLACE TEMP TABLE "__dict_',
+            "SELECT DISTINCT",
+            'LEFT JOIN "__dict_',
+            'DROP TABLE IF EXISTS "__dict_',
+        )
+    )
     norm_con.execute(sql_dm)
     assert norm_con.execute("SELECT nd FROM norm_co WHERE __row = 1").fetchone() == (["AKMKRP"],)
 
-    sql_low_card = MacroCompiler.compile_table_materialization_sql("co", [_macro("ml", "L", "name", "nl", ["lower"])], ["__row", "name"], distinct_ratios={"name": 0.15})
+    sql_low_card = MacroCompiler.compile_table_materialization_sql(
+        "co", [_macro("ml", "L", "name", "nl", ["lower"])], ["__row", "name"], distinct_ratios={"name": 0.15}
+    )
     assert 'CREATE OR REPLACE TEMP TABLE "__dict_' in sql_low_card
 
-    md_dis = MacroDefinition(id="md2", name="md2", input_column="name", output_column="name", steps=[MacroStep(type="soundex", enabled=False), MacroStep(type="lower")])
-    assert "__dict_" not in MacroCompiler.compile_table_materialization_sql("co", [md_dis], ["__row", "name"], distinct_ratios={"name": 0.5})
+    md_dis = MacroDefinition(
+        id="md2",
+        name="md2",
+        input_column="name",
+        output_column="name",
+        steps=[MacroStep(type="soundex", enabled=False), MacroStep(type="lower")],
+    )
+    assert "__dict_" not in MacroCompiler.compile_table_materialization_sql(
+        "co", [md_dis], ["__row", "name"], distinct_ratios={"name": 0.5}
+    )
 
     assert double_metaphone("Smith") == ["SM0", "XMT"]
     assert double_metaphone("Schmidt") == ["XMT", "SMT"]
     assert soundex("Robert") == "R163"
     assert soundex("Rupert") == "R163"
     assert soundex("12345") == ""
-    pv = preview_macro_transformations(_macro("tu", "TU", "name", "nu", ["trim", "upper"]), ["  alice  ", None], con=norm_con)
+    pv = preview_macro_transformations(
+        _macro("tu", "TU", "name", "nu", ["trim", "upper"]), ["  alice  ", None], con=norm_con
+    )
     assert pv.output_values == ["ALICE", None]
     assert pv.rows[0].diff_segments == []
 
@@ -192,7 +283,12 @@ def test_distinct_values_evaluation_sql_injection_and_phonetics(norm_con: duckdb
     con.execute("CREATE OR REPLACE VIEW src_cust AS SELECT 1 AS __row, ' alice ' AS fn, 'Smith' AS sn")
     jm = JobManager()
     try:
-        jid = submit_normalize_job(jm, temp_project_store, "cust", [_macro("m1", "F", "fn", "fn", ["trim", "title"]), _macro("m2", "S", "sn", "sn_dm", ["double_metaphone"])])
+        jid = submit_normalize_job(
+            jm,
+            temp_project_store,
+            "cust",
+            [_macro("m1", "F", "fn", "fn", ["trim", "title"]), _macro("m2", "S", "sn", "sn_dm", ["double_metaphone"])],
+        )
         assert jm.wait_for_store_idle(temp_project_store, timeout=10.0)
         with temp_project_store.get_sqlite_session() as s:
             jb = s.get(Job, jid)
@@ -205,12 +301,36 @@ def test_distinct_values_evaluation_sql_injection_and_phonetics(norm_con: duckdb
 
 def test_norm_01_macro_on_numeric_and_date_columns_casts_to_varchar(norm_con: duckdb.DuckDBPyConnection) -> None:
     """Verify NORM-01: Macros on non-string columns (e.g. INT, DATE, DOUBLE) cast safely without BinderException."""
-    norm_con.execute("CREATE TABLE src_mixed AS SELECT 1 AS id, 42 AS age, 98.6 AS score, DATE '1990-01-15' AS birth_date;")
-    m_age = MacroDefinition(id="m_age", name="Age Clean", input_column="age", output_column="age_clean", steps=[MacroStep(type="trim"), MacroStep(type="lower")])
-    m_date = MacroDefinition(id="m_date", name="Birth Year", input_column="birth_date", output_column="birth_year", steps=[MacroStep(type="substring", params={"start": 1, "length": 4})])
-    m_snd = MacroDefinition(id="m_snd", name="Age Soundex", input_column="age", output_column="age_snd", steps=[MacroStep(type="soundex")])
-    m_score = MacroDefinition(id="m_score", name="Score Metaphone", input_column="score", output_column="score_dm", steps=[MacroStep(type="double_metaphone")])
-    sql = MacroCompiler.compile_table_materialization_sql("mixed", [m_age, m_date, m_snd, m_score], ["id", "age", "score", "birth_date"])
+    norm_con.execute(
+        "CREATE TABLE src_mixed AS SELECT 1 AS id, 42 AS age, 98.6 AS score, DATE '1990-01-15' AS birth_date;"
+    )
+    m_age = MacroDefinition(
+        id="m_age",
+        name="Age Clean",
+        input_column="age",
+        output_column="age_clean",
+        steps=[MacroStep(type="trim"), MacroStep(type="lower")],
+    )
+    m_date = MacroDefinition(
+        id="m_date",
+        name="Birth Year",
+        input_column="birth_date",
+        output_column="birth_year",
+        steps=[MacroStep(type="substring", params={"start": 1, "length": 4})],
+    )
+    m_snd = MacroDefinition(
+        id="m_snd", name="Age Soundex", input_column="age", output_column="age_snd", steps=[MacroStep(type="soundex")]
+    )
+    m_score = MacroDefinition(
+        id="m_score",
+        name="Score Metaphone",
+        input_column="score",
+        output_column="score_dm",
+        steps=[MacroStep(type="double_metaphone")],
+    )
+    sql = MacroCompiler.compile_table_materialization_sql(
+        "mixed", [m_age, m_date, m_snd, m_score], ["id", "age", "score", "birth_date"]
+    )
     norm_con.execute(sql)
     res = norm_con.execute("SELECT age_clean, birth_year, age_snd, score_dm FROM norm_mixed WHERE id = 1").fetchone()
     assert res == ("42", "1990", "0000", [])
@@ -220,7 +340,9 @@ def test_norm_01_macro_on_numeric_and_date_columns_casts_to_varchar(norm_con: du
     assert norm_con.execute(f"SELECT {step_sql} FROM (SELECT 100 AS age)").fetchone() == ("100",)
 
 
-def test_norm_02_persist_failure_propagates_and_cleans_tmp(temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_norm_02_persist_failure_propagates_and_cleans_tmp(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify NORM-02: Failure to write norm cache raises and cleans up temp files rather than silently continuing."""
     con = temp_project_store.get_duckdb_connection()
     con.execute("CREATE TABLE norm_failing (x INT); INSERT INTO norm_failing VALUES (1);")
@@ -246,7 +368,9 @@ def test_norm_03_macro_step_params_none_coercion() -> None:
     object.__setattr__(step1, "params", None)
     step2 = MacroStep(type="lower")
     object.__setattr__(step2, "params", None)
-    macro = MacroDefinition(id="m_none", name="None Params Test", input_column="col_a", output_column="col_b", steps=[step1, step2])
+    macro = MacroDefinition(
+        id="m_none", name="None Params Test", input_column="col_a", output_column="col_b", steps=[step1, step2]
+    )
     compiled = MacroCompiler.compile(macro)
     assert "TRIM" in compiled
     assert "LOWER" in compiled
@@ -258,20 +382,44 @@ def test_norm_03_macro_step_params_none_coercion() -> None:
 
 def test_norm_04_array_step_chaining_validation() -> None:
     """Verify NORM-04: Array-producing steps cannot be chained with subsequent steps unless return_mode='primary'."""
-    m_invalid = MacroDefinition(id="m_inv", name="Invalid Chain", input_column="name", output_column="name_out", steps=[MacroStep(type="double_metaphone"), MacroStep(type="lower")])
+    m_invalid = MacroDefinition(
+        id="m_inv",
+        name="Invalid Chain",
+        input_column="name",
+        output_column="name_out",
+        steps=[MacroStep(type="double_metaphone"), MacroStep(type="lower")],
+    )
     with pytest.raises(ValueError, match="Cannot chain step 'lower' after array-producing step 'double_metaphone'"):
         MacroCompiler.compile(m_invalid)
 
-    m_invalid_double = MacroDefinition(id="m_inv2", name="Invalid Double Array", input_column="name", output_column="name_out", steps=[MacroStep(type="double_metaphone"), MacroStep(type="double_metaphone")])
+    m_invalid_double = MacroDefinition(
+        id="m_inv2",
+        name="Invalid Double Array",
+        input_column="name",
+        output_column="name_out",
+        steps=[MacroStep(type="double_metaphone"), MacroStep(type="double_metaphone")],
+    )
     with pytest.raises(ValueError, match="Cannot chain step 'double_metaphone' after array-producing step"):
         MacroCompiler.compile(m_invalid_double)
 
-    m_valid_primary = MacroDefinition(id="m_vp", name="Valid Primary Chain", input_column="name", output_column="name_out", steps=[MacroStep(type="double_metaphone", params={"return_mode": "primary"}), MacroStep(type="lower")])
+    m_valid_primary = MacroDefinition(
+        id="m_vp",
+        name="Valid Primary Chain",
+        input_column="name",
+        output_column="name_out",
+        steps=[MacroStep(type="double_metaphone", params={"return_mode": "primary"}), MacroStep(type="lower")],
+    )
     compiled_primary = MacroCompiler.compile(m_valid_primary)
     assert "VARCHAR[]" not in compiled_primary
     assert "VARCHAR" in compiled_primary
 
-    m_disabled = MacroDefinition(id="m_dis", name="Disabled Step Chain", input_column="name", output_column="name_out", steps=[MacroStep(type="double_metaphone"), MacroStep(type="lower", enabled=False)])
+    m_disabled = MacroDefinition(
+        id="m_dis",
+        name="Disabled Step Chain",
+        input_column="name",
+        output_column="name_out",
+        steps=[MacroStep(type="double_metaphone"), MacroStep(type="lower", enabled=False)],
+    )
     assert "VARCHAR[]" in MacroCompiler.compile(m_disabled)
 
 
@@ -285,7 +433,12 @@ def test_norm_cleanup_wildcard_overdrop(temp_project_store: ProjectStore) -> Non
         _exec_source_norm_sql(temp_project_store, con, "dummy", [], ["id"])
 
     assert con.execute("SELECT COUNT(*) FROM asdict_users").fetchone() == (1,)
-    tables = [t[0] for t in con.execute("SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__dict_')").fetchall()]
+    tables = [
+        t[0]
+        for t in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__dict_')"
+        ).fetchall()
+    ]
     assert "__dict_orphan" not in tables
 
 
@@ -297,13 +450,19 @@ def test_norm_param_explicit_none_coercion(norm_con: duckdb.DuckDBPyConnection) 
     trim_sql, _ = MacroCompiler._compile_step("trim", "'  test  '", {"side": None, "characters": None})
     assert norm_con.execute(f"SELECT {trim_sql}").fetchone() == ("test",)
 
-    cw_sql, _ = MacroCompiler._compile_step("collapse_whitespace", "'  foo   bar  '", {"replacement": None, "strip_edges": None})
+    cw_sql, _ = MacroCompiler._compile_step(
+        "collapse_whitespace", "'  foo   bar  '", {"replacement": None, "strip_edges": None}
+    )
     assert norm_con.execute(f"SELECT {cw_sql}").fetchone() == ("foo bar",)
 
-    rr_sql, _ = MacroCompiler._compile_step("regex_replace", "'a1b2'", {"pattern": "[0-9]", "replacement": None, "flags": None})
+    rr_sql, _ = MacroCompiler._compile_step(
+        "regex_replace", "'a1b2'", {"pattern": "[0-9]", "replacement": None, "flags": None}
+    )
     assert norm_con.execute(f"SELECT {rr_sql}").fetchone() == ("ab",)
 
-    re_sql, _ = MacroCompiler._compile_step("regex_extract", "'order-12345'", {"pattern": "order-(\\d+)", "group": None})
+    re_sql, _ = MacroCompiler._compile_step(
+        "regex_extract", "'order-12345'", {"pattern": "order-(\\d+)", "group": None}
+    )
     assert norm_con.execute(f"SELECT {re_sql}").fetchone() == ("order-12345",)
 
     dm_sql, _ = MacroCompiler._compile_step("double_metaphone", "'Smith'", {"return_mode": None})
@@ -318,24 +477,43 @@ def test_norm_synonym_mapping_none_coercion(temp_project_store: ProjectStore) ->
     st = SynonymStore(temp_project_store)
     st.create_synonym("company_suffixes", "corp", "Corporation", scope="project")
 
-    step_sql_none, _ = MacroCompiler._compile_step("synonym_replace", "col_a", params={"category": "company_suffixes", "mapping": None}, synonym_store=st)
+    step_sql_none, _ = MacroCompiler._compile_step(
+        "synonym_replace", "col_a", params={"category": "company_suffixes", "mapping": None}, synonym_store=st
+    )
     assert "Corporation" in step_sql_none
 
-    step_sql_empty, _ = MacroCompiler._compile_step("synonym_replace", "col_a", params={"category": "company_suffixes", "mapping": {}}, synonym_store=st)
+    step_sql_empty, _ = MacroCompiler._compile_step(
+        "synonym_replace", "col_a", params={"category": "company_suffixes", "mapping": {}}, synonym_store=st
+    )
     assert "Corporation" in step_sql_empty
 
-    step_sql_omitted, _ = MacroCompiler._compile_step("synonym_replace", "col_a", params={"category": "company_suffixes"}, synonym_store=st)
+    step_sql_omitted, _ = MacroCompiler._compile_step(
+        "synonym_replace", "col_a", params={"category": "company_suffixes"}, synonym_store=st
+    )
     assert "Corporation" in step_sql_omitted
 
-    step_sql_custom, _ = MacroCompiler._compile_step("synonym_replace", "col_a", params={"category": "company_suffixes", "mapping": {"corp": "CustomCorp"}}, synonym_store=st)
+    step_sql_custom, _ = MacroCompiler._compile_step(
+        "synonym_replace",
+        "col_a",
+        params={"category": "company_suffixes", "mapping": {"corp": "CustomCorp"}},
+        synonym_store=st,
+    )
     assert "CustomCorp" in step_sql_custom
 
 
 def test_distinct_values_custom_sql_null_mapping_matches_preview(norm_con: duckdb.DuckDBPyConnection) -> None:
     """Verify @distinct_values omits NULL short-circuit when an enabled custom_sql step maps NULLs."""
     norm_con.execute("CREATE TABLE src_nulls AS SELECT 1 AS __row, 'Alice' AS v UNION ALL SELECT 2, NULL")
-    m_custom = MacroDefinition(id="mc1", name="Coalesce", input_column="v", output_column="v_out", steps=[MacroStep(type="custom_sql", params={"sql_expression": "COALESCE({col}, 'MISSING')"})])
-    sql_custom = MacroCompiler.compile_table_materialization_sql("nulls", [m_custom], ["__row", "v"], distinct_ratios={"v": 0.1})
+    m_custom = MacroDefinition(
+        id="mc1",
+        name="Coalesce",
+        input_column="v",
+        output_column="v_out",
+        steps=[MacroStep(type="custom_sql", params={"sql_expression": "COALESCE({col}, 'MISSING')"})],
+    )
+    sql_custom = MacroCompiler.compile_table_materialization_sql(
+        "nulls", [m_custom], ["__row", "v"], distinct_ratios={"v": 0.1}
+    )
     assert "__dict_" in sql_custom
     norm_con.execute(sql_custom)
     mat_vals = [r[0] for r in norm_con.execute("SELECT v_out FROM norm_nulls ORDER BY __row").fetchall()]
@@ -343,11 +521,23 @@ def test_distinct_values_custom_sql_null_mapping_matches_preview(norm_con: duckd
     assert mat_vals == ["Alice", "MISSING"]
     assert pv_vals == ["Alice", "MISSING"]
 
-    m_chain = MacroDefinition(id="mc2", name="NfkcCoalesce", input_column="v", output_column="v_out2", steps=[MacroStep(type="nfkc"), MacroStep(type="custom_sql", params={"sql_expression": "COALESCE({col}, 'MISSING')"})])
+    m_chain = MacroDefinition(
+        id="mc2",
+        name="NfkcCoalesce",
+        input_column="v",
+        output_column="v_out2",
+        steps=[
+            MacroStep(type="nfkc"),
+            MacroStep(type="custom_sql", params={"sql_expression": "COALESCE({col}, 'MISSING')"}),
+        ],
+    )
     sql_chain = MacroCompiler.compile_table_materialization_sql("nulls", [m_chain], ["__row", "v"])
     assert "__dict_" in sql_chain
     norm_con.execute(sql_chain)
-    assert [r[0] for r in norm_con.execute("SELECT v_out2 FROM norm_nulls ORDER BY __row").fetchall()] == ["Alice", "MISSING"]
+    assert [r[0] for r in norm_con.execute("SELECT v_out2 FROM norm_nulls ORDER BY __row").fetchall()] == [
+        "Alice",
+        "MISSING",
+    ]
 
 
 def test_null_if_empty_string_and_substring_zero_length(norm_con: duckdb.DuckDBPyConnection) -> None:
@@ -371,25 +561,55 @@ def test_nonspillable_ast_nodes_trigger_distinct_values() -> None:
         "array_to_string(list_transform(str_split({col}, ' '), x -> LOWER(x)), ' ')",
         "array_transform(str_split({col}, ' '), x -> upper(x))",
     ):
-        macro = MacroDefinition(id="m_ast", name="AST", input_column="v", output_column="v_out", steps=[MacroStep(type="custom_sql", params={"sql_expression": fn_sql})])
+        macro = MacroDefinition(
+            id="m_ast",
+            name="AST",
+            input_column="v",
+            output_column="v_out",
+            steps=[MacroStep(type="custom_sql", params={"sql_expression": fn_sql})],
+        )
         compiled = MacroCompiler.compile(macro)
         assert _has_non_spillable_or_heavy_op(macro, compiled) is True
-        mat_sql = MacroCompiler.compile_table_materialization_sql("t", [macro], ["__row", "v"], distinct_ratios={"v": 0.9})
+        mat_sql = MacroCompiler.compile_table_materialization_sql(
+            "t", [macro], ["__row", "v"], distinct_ratios={"v": 0.9}
+        )
         assert "__dict_" in mat_sql
 
-    safe_macro = MacroDefinition(id="m_safe", name="Safe", input_column="v", output_column="v_out", steps=[MacroStep(type="custom_sql", params={"sql_expression": "UPPER({col})"})])
+    safe_macro = MacroDefinition(
+        id="m_safe",
+        name="Safe",
+        input_column="v",
+        output_column="v_out",
+        steps=[MacroStep(type="custom_sql", params={"sql_expression": "UPPER({col})"})],
+    )
     assert _has_non_spillable_or_heavy_op(safe_macro, MacroCompiler.compile(safe_macro)) is False
-    assert "__dict_" not in MacroCompiler.compile_table_materialization_sql("t", [safe_macro], ["__row", "v"], distinct_ratios={"v": 0.9})
+    assert "__dict_" not in MacroCompiler.compile_table_materialization_sql(
+        "t", [safe_macro], ["__row", "v"], distinct_ratios={"v": 0.9}
+    )
 
 
-def test_token_sort_unicode_and_custom_sql_sibling_column_skips_distinct_pushdown(norm_con: duckdb.DuckDBPyConnection) -> None:
+def test_token_sort_unicode_and_custom_sql_sibling_column_skips_distinct_pushdown(
+    norm_con: duckdb.DuckDBPyConnection,
+) -> None:
     """Verify token_sort preserves non-ASCII letters when stripping punctuation and sibling-column custom_sql skips @distinct_values pushdown."""
-    norm_con.execute("CREATE TABLE src_sib AS SELECT 1 AS __row, 'Berlin' AS city, 'DE' AS country UNION ALL SELECT 2, 'Berlin', 'AT'")
-    m_sib = MacroDefinition(id="msib", name="CityCountry", input_column="city", output_column="city_cc", steps=[MacroStep(type="custom_sql", params={"sql_expression": "CONCAT({col}, '-', country)"})])
+    norm_con.execute(
+        "CREATE TABLE src_sib AS SELECT 1 AS __row, 'Berlin' AS city, 'DE' AS country UNION ALL SELECT 2, 'Berlin', 'AT'"
+    )
+    m_sib = MacroDefinition(
+        id="msib",
+        name="CityCountry",
+        input_column="city",
+        output_column="city_cc",
+        steps=[MacroStep(type="custom_sql", params={"sql_expression": "CONCAT({col}, '-', country)"})],
+    )
 
     ts_expr, _ = MacroCompiler._compile_step("token_sort", "'Söhne & Müller'", {"strip_punctuation": True})
-    ts_low, _ = MacroCompiler._compile_step("token_sort", "'Söhne & Müller!'", {"strip_punctuation": True, "to_lower": True})
-    mat_sql = MacroCompiler.compile_table_materialization_sql("sib", [m_sib], ["__row", "city", "country"], distinct_ratios={"city": 0.05})
+    ts_low, _ = MacroCompiler._compile_step(
+        "token_sort", "'Söhne & Müller!'", {"strip_punctuation": True, "to_lower": True}
+    )
+    mat_sql = MacroCompiler.compile_table_materialization_sql(
+        "sib", [m_sib], ["__row", "city", "country"], distinct_ratios={"city": 0.05}
+    )
     norm_con.execute(mat_sql)
     rows = [r[0] for r in norm_con.execute("SELECT city_cc FROM norm_sib ORDER BY __row").fetchall()]
 
@@ -399,7 +619,9 @@ def test_token_sort_unicode_and_custom_sql_sibling_column_skips_distinct_pushdow
     assert rows == ["Berlin-DE", "Berlin-AT"]
 
 
-def test_topo_sort_chained_distinct_dict_propagation_and_persist_id_guard(norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore) -> None:
+def test_topo_sort_chained_distinct_dict_propagation_and_persist_id_guard(
+    norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore
+) -> None:
     """Verify sort_macros_topologically, scalar d_by propagation across @distinct_values chains, and persist_normalized_table SAFE_IDENTIFIER_REGEX."""
     norm_con.execute("CREATE TABLE src_ch AS SELECT 1 AS __row, '\ufb01le' AS raw_n UNION ALL SELECT 2, 'smith'")
     m_nf = _macro("m_nf", "NFKC", "raw_n", "c_nf", ["nfkc"])
@@ -407,14 +629,19 @@ def test_topo_sort_chained_distinct_dict_propagation_and_persist_id_guard(norm_c
     m_dm = _macro("m_dm", "DMeta", "c_up", "c_dm", ["double_metaphone"])
 
     ordered = MacroCompiler.sort_macros_topologically([m_dm, m_up, m_nf])
-    sql_chain = MacroCompiler.compile_table_materialization_sql("ch", [m_dm, m_up, m_nf], ["__row", "raw_n"], distinct_ratios={"c_nf": 0.8})
+    sql_chain = MacroCompiler.compile_table_materialization_sql(
+        "ch", [m_dm, m_up, m_nf], ["__row", "raw_n"], distinct_ratios={"c_nf": 0.8}
+    )
     norm_con.execute(sql_chain)
     res = norm_con.execute("SELECT c_nf, c_up, c_dm FROM norm_ch ORDER BY __row").fetchall()
 
     assert [m.id for m in ordered] == ["m_nf", "m_up", "m_dm"]
     ddls = [ln for ln in sql_chain.splitlines() if ln.startswith("CREATE OR REPLACE TEMP TABLE")]
     assert len(ddls) == 2
-    assert 'FROM (SELECT DISTINCT CAST(UPPER(CAST("__norm_val" AS VARCHAR)) AS VARCHAR) AS "__raw_val" FROM "__dict_0_' in ddls[1]
+    assert (
+        'FROM (SELECT DISTINCT CAST(UPPER(CAST("__norm_val" AS VARCHAR)) AS VARCHAR) AS "__raw_val" FROM "__dict_0_'
+        in ddls[1]
+    )
     assert "fuse_nfkc" not in ddls[1]
     assert res == [("file", "FILE", ["FL"]), ("smith", "SMITH", ["SM0", "XMT"])]
 
@@ -446,7 +673,9 @@ def test_topo_sort_inplace_after_producer_multi_writer_and_cycle_fallback(norm_c
     assert norm_con.execute("SELECT clean FROM norm_ord WHERE __row = 1").fetchone() == ("ALICE",)
 
 
-def test_norm_one_resumes_completed_materialize_checkpoint(temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_norm_one_resumes_completed_materialize_checkpoint(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _norm_one skips re-executing materialization when materialize checkpoint is done and norm table exists."""
     con = temp_project_store.get_duckdb_connection()
     con.execute("CREATE OR REPLACE VIEW src_res AS SELECT 1 AS __row, ' alice ' AS fn UNION ALL SELECT 2, ' bob '")
@@ -456,7 +685,10 @@ def test_norm_one_resumes_completed_materialize_checkpoint(temp_project_store: P
         sess.commit()
     ctx = JobContext("j_norm_res", "normalize", {"source_name": "res"}, temp_project_store, threading.Event())
     ctx.record_checkpoint("materialize", "res", output_path="norm_res", row_count=2, duration_ms=1, status="done")
-    monkeypatch.setattr("fused_engine.normalize._exec_source_norm_sql", lambda *_a, **_kw: pytest.fail("must not re-execute materialize SQL"))
+    monkeypatch.setattr(
+        "fused_engine.normalize._exec_source_norm_sql",
+        lambda *_a, **_kw: pytest.fail("must not re-execute materialize SQL"),
+    )
 
     rows_out = _norm_one(ctx, con, "res", [_macro("m_r", "R", "fn", "fn", ["trim"])], None, 0, 3)
 
@@ -466,26 +698,48 @@ def test_norm_one_resumes_completed_materialize_checkpoint(temp_project_store: P
 
 def test_synonym_replace_distinct_pushdown_and_d_by_chaining(norm_con: duckdb.DuckDBPyConnection) -> None:
     """Verify >=50-entry synonym_replace pushes down to @distinct_values and preserves d_by chaining while sibling custom_sql stays inline."""
-    norm_con.execute("CREATE TABLE src_syn60 AS SELECT 1 AS __row, 'corp syn_55' AS name, 'US' AS cc UNION ALL SELECT 2, 'corp syn_55', 'CA'")
+    norm_con.execute(
+        "CREATE TABLE src_syn60 AS SELECT 1 AS __row, 'corp syn_55' AS name, 'US' AS cc UNION ALL SELECT 2, 'corp syn_55', 'CA'"
+    )
     mp60: dict[str, Any] = {"corp": "Corporation", **{f"syn_{i}": f"Canon_{i}" for i in range(60)}}
     syn_params: dict[str, Any] = {"mapping": mp60}
-    m_syn = MacroDefinition(id="msyn", name="Syn60", input_column="name", output_column="c_syn", steps=[MacroStep(type="synonym_replace", params=syn_params)])
+    m_syn = MacroDefinition(
+        id="msyn",
+        name="Syn60",
+        input_column="name",
+        output_column="c_syn",
+        steps=[MacroStep(type="synonym_replace", params=syn_params)],
+    )
     m_up = _macro("mup", "Up", "c_syn", "c_up", ["upper"])
     m_dm = _macro("mdm", "DM", "c_up", "c_dm", ["double_metaphone"])
     m_sib = MacroDefinition(
-        id="msib_syn", name="SibSyn", input_column="name", output_column="c_sib", steps=[MacroStep(type="synonym_replace", params=syn_params), MacroStep(type="custom_sql", params={"sql_expression": "CONCAT({col}, '-', cc)"})]
+        id="msib_syn",
+        name="SibSyn",
+        input_column="name",
+        output_column="c_sib",
+        steps=[
+            MacroStep(type="synonym_replace", params=syn_params),
+            MacroStep(type="custom_sql", params={"sql_expression": "CONCAT({col}, '-', cc)"}),
+        ],
     )
 
-    sql_chain = MacroCompiler.compile_table_materialization_sql("syn60", [m_syn, m_up, m_dm], ["__row", "name", "cc"], distinct_ratios={"c_syn": 0.8})
+    sql_chain = MacroCompiler.compile_table_materialization_sql(
+        "syn60", [m_syn, m_up, m_dm], ["__row", "name", "cc"], distinct_ratios={"c_syn": 0.8}
+    )
     norm_con.execute(sql_chain)
     rows = norm_con.execute("SELECT c_syn, c_up, c_dm FROM norm_syn60 ORDER BY __row").fetchall()
-    sql_sib = MacroCompiler.compile_table_materialization_sql("syn60", [m_sib], ["__row", "name", "cc"], distinct_ratios={"name": 0.1})
+    sql_sib = MacroCompiler.compile_table_materialization_sql(
+        "syn60", [m_sib], ["__row", "name", "cc"], distinct_ratios={"name": 0.1}
+    )
     norm_con.execute(sql_sib)
     sib_rows = [r[0] for r in norm_con.execute("SELECT c_sib FROM norm_syn60 ORDER BY __row").fetchall()]
 
     ddls = [ln for ln in sql_chain.splitlines() if ln.startswith("CREATE OR REPLACE TEMP TABLE")]
     assert len(ddls) == 2
-    assert 'FROM (SELECT DISTINCT CAST(UPPER(CAST("__norm_val" AS VARCHAR)) AS VARCHAR) AS "__raw_val" FROM "__dict_0_' in ddls[1]
+    assert (
+        'FROM (SELECT DISTINCT CAST(UPPER(CAST("__norm_val" AS VARCHAR)) AS VARCHAR) AS "__raw_val" FROM "__dict_0_'
+        in ddls[1]
+    )
     assert rows[0][:2] == ("Corporation Canon_55", "CORPORATION CANON_55")
     assert rows[0] == rows[1]
     assert rows[0][2]
@@ -495,12 +749,25 @@ def test_synonym_replace_distinct_pushdown_and_d_by_chaining(norm_con: duckdb.Du
 
 def test_preview_macro_con_none_and_null_if_csv_string(norm_con: duckdb.DuckDBPyConnection) -> None:
     """Verify preview_macro_transformations(..., con=None) including empty input and null_if comma-separated string with quoted empty strings."""
-    m_preview = MacroDefinition(id="mpv", name="PreviewNullIf", input_column="v", output_column="vo", steps=[MacroStep(type="trim"), MacroStep(type="null_if", params={"values": "N/A, \"\", '', UNKNOWN"}), MacroStep(type="upper")])
+    m_preview = MacroDefinition(
+        id="mpv",
+        name="PreviewNullIf",
+        input_column="v",
+        output_column="vo",
+        steps=[
+            MacroStep(type="trim"),
+            MacroStep(type="null_if", params={"values": "N/A, \"\", '', UNKNOWN"}),
+            MacroStep(type="upper"),
+        ],
+    )
 
     empty_res = preview_macro_transformations(m_preview, [], con=None)
     pv_res = preview_macro_transformations(m_preview, ["  alice  ", "", "N/A", "UNKNOWN", None], con=None)
     null_sql, _ = MacroCompiler._compile_step("null_if", "raw_v", {"values": "N/A, \"\", ''"})
-    sql_outs = [r[0] if (r := norm_con.execute(f"SELECT {null_sql} FROM (SELECT ? AS raw_v)", [v]).fetchone()) else None for v in ("", "N/A", "keep")]
+    sql_outs = [
+        r[0] if (r := norm_con.execute(f"SELECT {null_sql} FROM (SELECT ? AS raw_v)", [v]).fetchone()) else None
+        for v in ("", "N/A", "keep")
+    ]
 
     assert (empty_res.input_values, empty_res.output_values, empty_res.rows) == ([], [], [])
     assert pv_res.output_values == ["ALICE", None, None, None, None]
@@ -513,7 +780,9 @@ def test_materialize_source_with_raw_val_column_and_dict_pushdown(norm_con: duck
     m_dict = _macro("md", "DM", "name", "name_dm", ["double_metaphone"])
     m_plain = _macro("mp", "Plain", "__raw_val", "raw_clean", ["trim", "lower"])
 
-    sql = MacroCompiler.compile_table_materialization_sql("ambig", [m_dict, m_plain], ["__row", "__raw_val", "name"], distinct_ratios={"__raw_val": 0.9, "name": 0.9})
+    sql = MacroCompiler.compile_table_materialization_sql(
+        "ambig", [m_dict, m_plain], ["__row", "__raw_val", "name"], distinct_ratios={"__raw_val": 0.9, "name": 0.9}
+    )
     norm_con.execute(sql)
     row = norm_con.execute('SELECT "__raw_val", name_dm, raw_clean FROM norm_ambig WHERE __row = 1').fetchone()
 
@@ -521,12 +790,19 @@ def test_materialize_source_with_raw_val_column_and_dict_pushdown(norm_con: duck
     assert row == ("  Alice  ", ["SM0", "XMT"], "alice")
 
 
-def test_run_normalize_job_handles_null_config_lists(temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_normalize_job_handles_null_config_lists(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify run_normalize_job coalesces null sources and macros lists from project.yaml without raising TypeError."""
     con = temp_project_store.get_duckdb_connection()
     con.execute("CREATE OR REPLACE VIEW src_nullcfg AS SELECT 1 AS __row, ' alice ' AS fn")
     with temp_project_store.get_sqlite_session() as sess:
-        sess.add_all([Job(id="j_nullcfg_ok", kind="normalize", status="running"), Job(id="j_nullcfg_err", kind="normalize", status="running")])
+        sess.add_all(
+            [
+                Job(id="j_nullcfg_ok", kind="normalize", status="running"),
+                Job(id="j_nullcfg_err", kind="normalize", status="running"),
+            ]
+        )
         sess.commit()
     monkeypatch.setattr(temp_project_store, "read_config", lambda: {"sources": None, "macros": None})
     ctx_ok = JobContext("j_nullcfg_ok", "normalize", {"source_name": "nullcfg"}, temp_project_store, threading.Event())
@@ -538,27 +814,51 @@ def test_run_normalize_job_handles_null_config_lists(temp_project_store: Project
         run_normalize_job(ctx_err)
 
 
-def test_inplace_array_step_rejected_diff_segments_removed_and_10k_sample_fallback(norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore) -> None:
+def test_inplace_array_step_rejected_diff_segments_removed_and_10k_sample_fallback(
+    norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore
+) -> None:
     """Reject scalar->VARCHAR[] in-place overwrites, verify compute_diff_segments removal, and 10k REPEATABLE approx_count_distinct fallback."""
     import fused_engine.normalize as norm_mod
 
     assert not hasattr(norm_mod, "compute_diff_segments")
 
-    bad_inplace = MacroDefinition(id="m_bad_dm", name="InPlaceDM", input_column="first_name", output_column="FIRST_NAME", steps=[MacroStep(type="double_metaphone")])
+    bad_inplace = MacroDefinition(
+        id="m_bad_dm",
+        name="InPlaceDM",
+        input_column="first_name",
+        output_column="FIRST_NAME",
+        steps=[MacroStep(type="double_metaphone")],
+    )
     with pytest.raises(ValueError, match="in-place"):
         MacroCompiler.compile(bad_inplace)
 
-    ok_primary = MacroDefinition(id="m_ok_prim", name="PrimaryDM", input_column="first_name", output_column="first_name", steps=[MacroStep(type="double_metaphone", params={"return_mode": "primary"})])
+    ok_primary = MacroDefinition(
+        id="m_ok_prim",
+        name="PrimaryDM",
+        input_column="first_name",
+        output_column="first_name",
+        steps=[MacroStep(type="double_metaphone", params={"return_mode": "primary"})],
+    )
     assert "VARCHAR[]" not in MacroCompiler.compile(ok_primary)
 
-    ok_derived = MacroDefinition(id="m_ok_drv", name="DerivedDM", input_column="first_name", output_column="first_name_dmeta", steps=[MacroStep(type="double_metaphone")])
+    ok_derived = MacroDefinition(
+        id="m_ok_drv",
+        name="DerivedDM",
+        input_column="first_name",
+        output_column="first_name_dmeta",
+        steps=[MacroStep(type="double_metaphone")],
+    )
     assert "VARCHAR[]" in MacroCompiler.compile(ok_derived)
 
-    norm_con.execute("CREATE TABLE src_unprofiled AS SELECT range + 1 AS __row, concat('uid_', range) AS uid, concat('city_', range % 5) AS city FROM range(12000)")
+    norm_con.execute(
+        "CREATE TABLE src_unprofiled AS SELECT range + 1 AS __row, concat('uid_', range) AS uid, concat('city_', range % 5) AS city FROM range(12000)"
+    )
     m_city = _macro("m_city", "CleanCity", "city", "city_clean", ["trim", "lower"])
     m_uid = _macro("m_uid", "CleanUid", "uid", "uid_clean", ["trim", "lower"])
     rcols_u, eff_u, rts_u = _resolve_norm_inputs(norm_con, "unprofiled", [m_city, m_uid])
-    sql_unprof = MacroCompiler.compile_table_materialization_sql("unprofiled", eff_u, rcols_u, SynonymStore(temp_project_store), rts_u)
+    sql_unprof = MacroCompiler.compile_table_materialization_sql(
+        "unprofiled", eff_u, rcols_u, SynonymStore(temp_project_store), rts_u
+    )
     ddls = [ln for ln in sql_unprof.splitlines() if ln.startswith("CREATE OR REPLACE TEMP TABLE")]
     assert len(ddls) == 1
     assert '"city"' in ddls[0]
@@ -572,16 +872,25 @@ def test_dedupe_only_incremental_delta_normalization_and_union_by_name(temp_proj
     from fused_engine.sqlutil import resolve_input_tables
 
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE OR REPLACE TABLE src_main AS SELECT 1 AS __row, 1 AS unique_id, '  alice  ' AS fn; CREATE OR REPLACE TABLE src_inc_delta AS SELECT 1 AS __row, 2 AS unique_id, '  bob  ' AS fn;")
+    con.execute(
+        "CREATE OR REPLACE TABLE src_main AS SELECT 1 AS __row, 1 AS unique_id, '  alice  ' AS fn; CREATE OR REPLACE TABLE src_inc_delta AS SELECT 1 AS __row, 2 AS unique_id, '  bob  ' AS fn;"
+    )
     m_fn = _macro("m_fn_clean", "CleanFn", "fn", "fn_clean", ["trim", "upper"])
-    cfg = {**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "main"}, {"name": "inc_delta", "incremental_delta": True}], "macros": [m_fn.model_dump()]}
+    cfg = {
+        **temp_project_store.read_config(),
+        "link_mode": "dedupe_only",
+        "sources": [{"name": "main"}, {"name": "inc_delta", "incremental_delta": True}],
+        "macros": [m_fn.model_dump()],
+    }
     temp_project_store.write_config(cfg)
     with temp_project_store.get_sqlite_session() as sess:
         sess.add(Job(id="j_norm_dedupe_delta", kind="normalize", status="running"))
         sess.commit()
 
     # Act
-    run_normalize_job(JobContext("j_norm_dedupe_delta", "normalize", {"source_name": "main"}, temp_project_store, threading.Event()))
+    run_normalize_job(
+        JobContext("j_norm_dedupe_delta", "normalize", {"source_name": "main"}, temp_project_store, threading.Event())
+    )
     tbls_both = resolve_input_tables(con, cfg)
     rows_both = con.execute('SELECT unique_id, fn_clean FROM "_fuse_dedupe_all" ORDER BY unique_id').fetchall()
 
@@ -596,16 +905,24 @@ def test_dedupe_only_incremental_delta_normalization_and_union_by_name(temp_proj
     assert rows_mixed == [(1, "ALICE"), (2, None)]
 
 
-def test_sample_distinct_ratios_uses_full_relation_cardinality(norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore) -> None:
+def test_sample_distinct_ratios_uses_full_relation_cardinality(
+    norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore
+) -> None:
     """Verify unprofiled >10k-row tables compute approx_count_distinct(col) / COUNT(*) over the full relation instead of 10k sample size."""
-    norm_con.execute("CREATE TABLE src_medcard AS SELECT range + 1 AS __row, concat('v_', range % 5000) AS code FROM range(100000)")
+    norm_con.execute(
+        "CREATE TABLE src_medcard AS SELECT range + 1 AS __row, concat('v_', range % 5000) AS code FROM range(100000)"
+    )
     m_code = _macro("m_code", "CleanCode", "code", "code_clean", ["date_iso"])
     rcols_m, eff_m, rts_m = _resolve_norm_inputs(norm_con, "medcard", [m_code])
-    sql_med = MacroCompiler.compile_table_materialization_sql("medcard", eff_m, rcols_m, SynonymStore(temp_project_store), rts_m)
+    sql_med = MacroCompiler.compile_table_materialization_sql(
+        "medcard", eff_m, rcols_m, SynonymStore(temp_project_store), rts_m
+    )
     assert 'CREATE OR REPLACE TEMP TABLE "__dict_' in sql_med
 
 
-def test_streaming_pyarrow_batching_empty_table_and_nfkc_synonym_single_lookup(temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_streaming_pyarrow_batching_empty_table_and_nfkc_synonym_single_lookup(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify bounded chunked PyArrow streaming (incl. empty table), UAX #15 NFKC before synonym_replace, and single SynonymStore lookup per category."""
     import fused_engine.normalize as norm_mod
 
@@ -635,15 +952,39 @@ def test_streaming_pyarrow_batching_empty_table_and_nfkc_synonym_single_lookup(t
             "UNION ALL SELECT 4, 'file \u00b2\u2460', '020 7946 0924' "
             "UNION ALL SELECT 5, NULL, NULL"
         )
-        m_syn = MacroDefinition(id="m_syn", name="Syn", input_column="txt", output_column="txt_syn", steps=[MacroStep(type="synonym_replace", params={"category": "compat_cat"})])
-        m_ph = MacroDefinition(id="m_ph", name="Ph", input_column="ph", output_column="ph_e164", steps=[MacroStep(type="phone_e164", params={"country": "GB"})])
+        m_syn = MacroDefinition(
+            id="m_syn",
+            name="Syn",
+            input_column="txt",
+            output_column="txt_syn",
+            steps=[MacroStep(type="synonym_replace", params={"category": "compat_cat"})],
+        )
+        m_ph = MacroDefinition(
+            id="m_ph",
+            name="Ph",
+            input_column="ph",
+            output_column="ph_e164",
+            steps=[MacroStep(type="phone_e164", params={"country": "GB"})],
+        )
         materialize_table_macros(con, "stream", [m_syn, m_ph], ["__row", "txt", "ph"], st)
         rows = con.execute("SELECT txt_syn, ph_e164 FROM norm_stream ORDER BY __row").fetchall()
-        assert rows == [("Acme Trademark", "+442079460921"), ("Number 5", "+442079460922"), ("Henry Second", "+442079460923"), ("file TwentyOne", "+442079460924"), (None, None)]
+        assert rows == [
+            ("Acme Trademark", "+442079460921"),
+            ("Number 5", "+442079460922"),
+            ("Henry Second", "+442079460923"),
+            ("file TwentyOne", "+442079460924"),
+            (None, None),
+        ]
         assert calls == 1
 
         con.execute("CREATE TABLE src_empty (__row BIGINT, txt VARCHAR, ph VARCHAR);")
-        materialize_table_macros(con, "empty", [m_syn, m_ph, _macro("m_dm", "DM", "txt", "txt_dm", ["double_metaphone"])], ["__row", "txt", "ph"], st)
+        materialize_table_macros(
+            con,
+            "empty",
+            [m_syn, m_ph, _macro("m_dm", "DM", "txt", "txt_dm", ["double_metaphone"])],
+            ["__row", "txt", "ph"],
+            st,
+        )
         assert con.execute("SELECT COUNT(*) FROM norm_empty").fetchone() == (0,)
         desc = {str(r[0]): str(r[1]) for r in con.execute("DESCRIBE norm_empty").fetchall()}
         assert desc["txt_dm"] == "VARCHAR[]"
@@ -651,11 +992,18 @@ def test_streaming_pyarrow_batching_empty_table_and_nfkc_synonym_single_lookup(t
         con.close()
 
 
-def test_normalize_streams_directly_to_parquet_view_and_drops_temp_dicts(temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_normalize_streams_directly_to_parquet_view_and_drops_temp_dicts(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify materialize_source_norm streams directly via write_parquet_atomic without creating an in-memory BASE TABLE and drops __dict_* temp tables on success and error."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE OR REPLACE VIEW src_direct AS SELECT 1 AS __row, '  Smith  ' AS sn, '\ufb01le' AS txt UNION ALL SELECT 2, '  Smyth  ', 'ok'")
-    macros = [_macro("m_sn_dm", "DM", "sn", "sn_dm", ["trim", "double_metaphone"]), _macro("m_txt_nf", "NF", "txt", "txt_nf", ["nfkc"])]
+    con.execute(
+        "CREATE OR REPLACE VIEW src_direct AS SELECT 1 AS __row, '  Smith  ' AS sn, '\ufb01le' AS txt UNION ALL SELECT 2, '  Smyth  ', 'ok'"
+    )
+    macros = [
+        _macro("m_sn_dm", "DM", "sn", "sn_dm", ["trim", "double_metaphone"]),
+        _macro("m_txt_nf", "NF", "txt", "txt_nf", ["nfkc"]),
+    ]
 
     seen_queries: list[str] = []
     orig_write = temp_project_store.write_parquet_atomic
@@ -675,8 +1023,16 @@ def test_normalize_streams_directly_to_parquet_view_and_drops_temp_dicts(temp_pr
     t_row = con.execute("SELECT table_type FROM information_schema.tables WHERE table_name = 'norm_direct'").fetchone()
     assert t_row == ("VIEW",)
     assert (temp_project_store.cache_dir / "norm_direct.parquet").is_file()
-    assert con.execute("SELECT sn_dm, txt_nf FROM norm_direct ORDER BY __row").fetchall() == [(["SM0", "XMT"], "file"), (["SM0", "XMT"], "ok")]
-    assert con.execute("SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__dict_')").fetchall() == []
+    assert con.execute("SELECT sn_dm, txt_nf FROM norm_direct ORDER BY __row").fetchall() == [
+        (["SM0", "XMT"], "file"),
+        (["SM0", "XMT"], "ok"),
+    ]
+    assert (
+        con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__dict_')"
+        ).fetchall()
+        == []
+    )
 
     def _fail_write(*_args: Any, **_kwargs: Any) -> int:
         raise OSError("simulated stream write failure")
@@ -684,7 +1040,12 @@ def test_normalize_streams_directly_to_parquet_view_and_drops_temp_dicts(temp_pr
     monkeypatch.setattr(temp_project_store, "write_parquet_atomic", _fail_write)
     with pytest.raises(OSError, match="simulated stream write failure"):
         materialize_source_norm(temp_project_store, con, "direct", macros)
-    assert con.execute("SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__dict_')").fetchall() == []
+    assert (
+        con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__dict_')"
+        ).fetchall()
+        == []
+    )
 
 
 def test_normalize_in_memory_fallback_and_persist_roundtrip(temp_project_store: ProjectStore) -> None:
@@ -703,10 +1064,32 @@ def test_normalize_in_memory_fallback_and_persist_roundtrip(temp_project_store: 
     con.execute("CREATE OR REPLACE VIEW src_ret AS SELECT 1 AS __row, 'ADA' AS fn UNION ALL SELECT 2, 'BOB'")
     assert materialize_table_macros(con, "ret", macros, ["__row", "fn"], store=temp_project_store) == 2
 
-    duck_store = SimpleNamespace(cache_dir=temp_project_store.cache_dir, write_parquet_atomic=lambda *_a, **_kw: "non_int")
+    duck_store = SimpleNamespace(
+        cache_dir=temp_project_store.cache_dir, write_parquet_atomic=lambda *_a, **_kw: "non_int"
+    )
     assert materialize_table_macros(con, "ret", macros, ["__row", "fn"], store=duck_store) is None
-    assert materialize_table_macros(con, "ret", macros, ["__row", "fn"], target_table="norm_ret_mem_ns", store=SimpleNamespace(in_memory=True, write_parquet_atomic=lambda *_a, **_kw: 1)) is None
-    assert materialize_table_macros(con, "ret", macros, ["__row", "fn"], target_table="norm_ret_nc_ns", store=SimpleNamespace(in_memory=False, write_parquet_atomic="not_callable")) is None
+    assert (
+        materialize_table_macros(
+            con,
+            "ret",
+            macros,
+            ["__row", "fn"],
+            target_table="norm_ret_mem_ns",
+            store=SimpleNamespace(in_memory=True, write_parquet_atomic=lambda *_a, **_kw: 1),
+        )
+        is None
+    )
+    assert (
+        materialize_table_macros(
+            con,
+            "ret",
+            macros,
+            ["__row", "fn"],
+            target_table="norm_ret_nc_ns",
+            store=SimpleNamespace(in_memory=False, write_parquet_atomic="not_callable"),
+        )
+        is None
+    )
 
     con.execute("CREATE OR REPLACE VIEW src_stub_cnt AS SELECT 1 AS __row, 'ADA' AS fn")
     stub_cnt_store = SimpleNamespace(cache_dir=temp_project_store.cache_dir, write_parquet_atomic=lambda *_a, **_kw: 5)
@@ -717,17 +1100,37 @@ def test_normalize_in_memory_fallback_and_persist_roundtrip(temp_project_store: 
     assert con.execute("SELECT __row, fn FROM norm_persisted_ok").fetchall() == [(1, "ada")]
 
 
-def test_normalize_case_insensitive_overwrite_empty_replacement_flags_and_pyarrow_cancel(norm_con: duckdb.DuckDBPyConnection) -> None:
+def test_normalize_case_insensitive_overwrite_empty_replacement_flags_and_pyarrow_cancel(
+    norm_con: duckdb.DuckDBPyConnection,
+) -> None:
     """Verify T3-01 (Name -> name overwrite), T3-04 (replacement=''), P3-A3-01 (flags=''), and PA1-A3-03 (check_cancelled in PyArrow dict streaming)."""
     norm_con.execute("CREATE TABLE src_ci AS SELECT 1 AS __row, '  Ada  Lovelace  ' AS \"Name\", 'a-b-c' AS code")
-    m_name = MacroDefinition(id="m_ci", name="NormName", input_column="Name", output_column="name", steps=[MacroStep(type="trim"), MacroStep(type="collapse_whitespace", params={"replacement": ""}), MacroStep(type="lower")])
-    m_rx = MacroDefinition(id="m_rx", name="FirstDashOnly", input_column="code", output_column="code", steps=[MacroStep(type="regex_replace", params={"pattern": "-", "replacement": "_", "flags": ""})])
+    m_name = MacroDefinition(
+        id="m_ci",
+        name="NormName",
+        input_column="Name",
+        output_column="name",
+        steps=[
+            MacroStep(type="trim"),
+            MacroStep(type="collapse_whitespace", params={"replacement": ""}),
+            MacroStep(type="lower"),
+        ],
+    )
+    m_rx = MacroDefinition(
+        id="m_rx",
+        name="FirstDashOnly",
+        input_column="code",
+        output_column="code",
+        steps=[MacroStep(type="regex_replace", params={"pattern": "-", "replacement": "_", "flags": ""})],
+    )
     materialize_table_macros(norm_con, "ci", [m_name, m_rx], ["__row", "Name", "code"])
     cols = [str(r[0]) for r in norm_con.execute("DESCRIBE norm_ci").fetchall()]
     assert cols == ["__row", "name", "code"]
     assert norm_con.execute("SELECT name, code FROM norm_ci").fetchall() == [("adalovelace", "a_b-c")]
 
-    m_pa = MacroDefinition(id="m_pa", name="NFKC", input_column="Name", output_column="name_nfkc", steps=[MacroStep(type="nfkc")])
+    m_pa = MacroDefinition(
+        id="m_pa", name="NFKC", input_column="Name", output_column="name_nfkc", steps=[MacroStep(type="nfkc")]
+    )
 
     def _cancel_now() -> None:
         raise InterruptedError("cancelled in batch loop")

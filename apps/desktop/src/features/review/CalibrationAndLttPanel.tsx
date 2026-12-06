@@ -131,7 +131,10 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
     const isStale = () => isProjectStale() || seq !== noiseSeqRef.current;
     setNoiseLoading(true);
     try {
-      const data = unwrap(await getLabelNoiseApiV1ReviewLabelNoiseGet(undefined, { client })) as unknown as LabelNoiseResponse;
+      const data = unwrap(await getLabelNoiseApiV1ReviewLabelNoiseGet(
+        undefined,
+        { client }
+      )) as unknown as LabelNoiseResponse;
       if (isStale()) return;
       setNoiseData(data);
     } catch (e: unknown) {
@@ -194,8 +197,26 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
   }, [alphaFdr, alphaFnr, captureGuard, client, delta, gridSteps, useBeta]);
 
   const visibleNoiseItems = (noiseData?.items ?? []).filter((it) => !suspectedOnly || it.suspected_mislabel);
-  const rejectPct = lttData?.certified && lttData.tau_lo !== null ? Math.max(0, Math.min(100, lttData.tau_lo * 100)) : 0;
-  const acceptPct = lttData?.certified && lttData.tau_hi !== null ? Math.max(0, Math.min(100, (1 - lttData.tau_hi) * 100)) : 0;
+  const rejectPct = lttData?.certified &&
+    lttData.tau_lo !== null
+    ? Math.max(
+      0,
+      Math.min(
+        100,
+        lttData.tau_lo * 100
+      )
+    )
+    : 0;
+  const acceptPct = lttData?.certified &&
+    lttData.tau_hi !== null
+    ? Math.max(
+      0,
+      Math.min(
+        100,
+        (1 - lttData.tau_hi) * 100
+      )
+    )
+    : 0;
   const clericalPct = Math.max(0, 100 - rejectPct - acceptPct);
 
   return (
@@ -234,9 +255,19 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
             </Group>
           </Group>
           {noiseData === null ? (
-            <Text size="xs" c="dimmed">Run Confident Learning out-of-fold triage to flag clerical labels that disagree with model features.</Text>
+            <Text
+              size="xs"
+              c="dimmed"
+            >Run Confident Learning out-of-fold triage to flag clerical labels that disagree with model features.</Text>
           ) : visibleNoiseItems.length === 0 ? (
-            <Text size="xs" c="dimmed">{suspectedOnly ? 'No suspected mislabels flagged.' : 'No scored clerical labels found.'}</Text>
+            <Text
+              size="xs"
+              c="dimmed"
+            >
+              {suspectedOnly
+                ? 'No suspected mislabels flagged.'
+                : 'No scored clerical labels found.'}
+            </Text>
           ) : (
             <Table striped highlightOnHover withTableBorder fz="xs" data-testid="label-noise-table">
               <Table.Thead>
@@ -259,7 +290,15 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
                       <Badge
                         size="xs"
                         color={it.suspected_mislabel ? 'orange' : 'blue'}
-                        leftSection={it.suspected_mislabel ? <AlertTriangle size={11} aria-hidden="true" /> : <CheckCircle2 size={11} aria-hidden="true" />}
+                        leftSection={it.suspected_mislabel
+                          ? <AlertTriangle
+                            size={11}
+                            aria-hidden="true"
+                          />
+                          : <CheckCircle2
+                            size={11}
+                            aria-hidden="true"
+                          />}
                       >
                         {it.suspected_mislabel ? 'Suspected Mislabel' : 'Consistent'}
                       </Badge>
@@ -316,15 +355,74 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
           {betaData && (
             <Stack gap="xs" data-testid="beta-readout">
               <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="xs">
-                <Paper withBorder p="xs"><Text size="xs" c="dimmed">Beta (a, b, c)</Text><Text size="xs" fw={700} ff="monospace">{betaData.a.toFixed(3)}, {betaData.b.toFixed(3)}, {betaData.c.toFixed(3)}</Text></Paper>
-                <Paper withBorder p="xs"><Text size="xs" c="dimmed">Estimated Noise η</Text><Text size="xs" fw={700} ff="monospace">{fmtPct(betaData.eta)}</Text></Paper>
-                <Paper withBorder p="xs"><Text size="xs" c="dimmed">ECE (Before → After)</Text><Text size="xs" fw={700} ff="monospace">{betaData.ece_before.toFixed(4)} → {betaData.ece_after.toFixed(4)}</Text></Paper>
-                <Paper withBorder p="xs"><Text size="xs" c="dimmed">Brier (Before → After)</Text><Text size="xs" fw={700} ff="monospace">{betaData.brier_before.toFixed(4)} → {betaData.brier_after.toFixed(4)}</Text></Paper>
+                <Paper
+                  withBorder
+                  p="xs"
+                >
+                  <Text
+                    size="xs"
+                    c="dimmed"
+                  >Beta (a, b, c)</Text>
+                  <Text
+                    size="xs"
+                    fw={700}
+                    ff="monospace"
+                  >{betaData.a.toFixed(3)}, {betaData.b.toFixed(3)}, {betaData.c.toFixed(3)}</Text>
+                </Paper>
+                <Paper
+                  withBorder
+                  p="xs"
+                >
+                  <Text
+                    size="xs"
+                    c="dimmed"
+                  >Estimated Noise η</Text>
+                  <Text
+                    size="xs"
+                    fw={700}
+                    ff="monospace"
+                  >
+                    {fmtPct(betaData.eta)}
+                  </Text>
+                </Paper>
+                <Paper
+                  withBorder
+                  p="xs"
+                >
+                  <Text
+                    size="xs"
+                    c="dimmed"
+                  >ECE (Before → After)</Text>
+                  <Text
+                    size="xs"
+                    fw={700}
+                    ff="monospace"
+                  >{betaData.ece_before.toFixed(4)} → {betaData.ece_after.toFixed(4)}</Text>
+                </Paper>
+                <Paper
+                  withBorder
+                  p="xs"
+                >
+                  <Text
+                    size="xs"
+                    c="dimmed"
+                  >Brier (Before → After)</Text>
+                  <Text
+                    size="xs"
+                    fw={700}
+                    ff="monospace"
+                  >{betaData.brier_before.toFixed(4)} → {betaData.brier_after.toFixed(4)}</Text>
+                </Paper>
               </SimpleGrid>
               {betaData.reliability_bins.length > 0 && (
                 <Table withTableBorder fz="xs">
                   <Table.Thead>
-                    <Table.Tr><Table.Th>Bin</Table.Th><Table.Th>Count</Table.Th><Table.Th>Mean Pred</Table.Th><Table.Th>Empirical Rate</Table.Th></Table.Tr>
+                    <Table.Tr>
+                      <Table.Th>Bin</Table.Th>
+                      <Table.Th>Count</Table.Th>
+                      <Table.Th>Mean Pred</Table.Th>
+                      <Table.Th>Empirical Rate</Table.Th>
+                    </Table.Tr>
                   </Table.Thead>
                   <Table.Tbody>
                     {betaData.reliability_bins.map((b) => (
@@ -366,11 +464,63 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
             </Button>
           </Group>
           <Group gap="sm" wrap="wrap" align="flex-end">
-            <NumberInput size="xs" label="α FDR" value={alphaFdr} min={0.01} max={0.5} step={0.01} decimalScale={2} w={90} onChange={(v) => setAlphaFdr(typeof v === 'number' ? v : 0.05)} />
-            <NumberInput size="xs" label="α FNR" value={alphaFnr} min={0.01} max={0.5} step={0.01} decimalScale={2} w={90} onChange={(v) => setAlphaFnr(typeof v === 'number' ? v : 0.05)} />
-            <NumberInput size="xs" label="δ" value={delta} min={0.01} max={0.5} step={0.01} decimalScale={2} w={80} onChange={(v) => setDelta(typeof v === 'number' ? v : 0.05)} />
-            <NumberInput size="xs" label="Grid Steps" value={gridSteps} min={10} max={1000} step={10} w={95} onChange={(v) => setGridSteps(typeof v === 'number' ? Math.round(v) : 100)} />
-            <Switch size="xs" label="Use Beta calibration" checked={useBeta} onChange={(e) => setUseBeta(e.currentTarget.checked)} />
+            <NumberInput
+              size="xs"
+              label="α FDR"
+              value={alphaFdr}
+              min={0.01}
+              max={0.5}
+              step={0.01}
+              decimalScale={2}
+              w={90}
+              onChange={(v) => setAlphaFdr(typeof v === 'number'
+                ? v
+                : 0.05)}
+            />
+            <NumberInput
+              size="xs"
+              label="α FNR"
+              value={alphaFnr}
+              min={0.01}
+              max={0.5}
+              step={0.01}
+              decimalScale={2}
+              w={90}
+              onChange={(v) => setAlphaFnr(typeof v === 'number'
+                ? v
+                : 0.05)}
+            />
+            <NumberInput
+              size="xs"
+              label="δ"
+              value={delta}
+              min={0.01}
+              max={0.5}
+              step={0.01}
+              decimalScale={2}
+              w={80}
+              onChange={(v) => setDelta(typeof v === 'number'
+                ? v
+                : 0.05)}
+            />
+            <NumberInput
+              size="xs"
+              label="Grid Steps"
+              value={gridSteps}
+              min={10}
+              max={1000}
+              step={10}
+              w={95}
+              onChange={(v) => setGridSteps(typeof v === 'number'
+                ? Math.round(v)
+                : 100)}
+            />
+            <Switch
+              size="xs"
+              label="Use Beta calibration"
+              checked={useBeta}
+              onChange={(e) => setUseBeta(e.currentTarget.checked)}
+            />
           </Group>
 
           {lttData && !lttData.certified && (
@@ -383,36 +533,153 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
             <Stack gap="xs" data-testid="ltt-3zone-band">
               <div
                 aria-label="3-zone LTT threshold band"
-                style={{ display: 'flex', height: 24, width: '100%', borderRadius: 6, overflow: 'hidden', border: '1px solid var(--mantine-color-default-border)' }}
+                style={{
+                  display: 'flex',
+                  height: 24,
+                  width: '100%',
+                  borderRadius: 6,
+                  overflow: 'hidden',
+                  border: '1px solid var(--mantine-color-default-border)'
+                }}
               >
                 <div
                   data-testid="ltt-zone-reject"
                   title={`Auto-Reject: p <= ${lttData.tau_lo.toFixed(3)}`}
-                  style={{ width: `${rejectPct}%`, backgroundColor: 'var(--mantine-color-orange-filled)', color: 'var(--mantine-color-orange-filled-contrast)', fontSize: 11, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', overflow: 'hidden' }}
+                  style={{
+                    width: `${rejectPct}%`,
+                    backgroundColor: 'var(--mantine-color-orange-filled)',
+                    color: 'var(--mantine-color-orange-filled-contrast)',
+                    fontSize: 11,
+                    fontWeight: 600,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden'
+                  }}
                 >
                   {rejectPct >= 14 ? `Reject (${lttData.auto_reject_count})` : ''}
                 </div>
                 <div
                   data-testid="ltt-zone-clerical"
                   title={`Clerical Review: ${lttData.tau_lo.toFixed(3)} < p < ${lttData.tau_hi.toFixed(3)}`}
-                  style={{ width: `${clericalPct}%`, backgroundColor: 'var(--mantine-color-gray-filled)', color: 'var(--mantine-color-gray-filled-contrast)', fontSize: 11, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', overflow: 'hidden' }}
+                  style={{
+                    width: `${clericalPct}%`,
+                    backgroundColor: 'var(--mantine-color-gray-filled)',
+                    color: 'var(--mantine-color-gray-filled-contrast)',
+                    fontSize: 11,
+                    fontWeight: 600,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden'
+                  }}
                 >
                   {clericalPct >= 14 ? `Clerical (${lttData.clerical_count})` : ''}
                 </div>
                 <div
                   data-testid="ltt-zone-accept"
                   title={`Auto-Accept: p >= ${lttData.tau_hi.toFixed(3)}`}
-                  style={{ width: `${acceptPct}%`, backgroundColor: 'var(--mantine-color-blue-filled)', color: 'var(--mantine-color-blue-filled-contrast)', fontSize: 11, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', overflow: 'hidden' }}
+                  style={{
+                    width: `${acceptPct}%`,
+                    backgroundColor: 'var(--mantine-color-blue-filled)',
+                    color: 'var(--mantine-color-blue-filled-contrast)',
+                    fontSize: 11,
+                    fontWeight: 600,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden'
+                  }}
                 >
                   {acceptPct >= 14 ? `Accept (${lttData.auto_accept_count})` : ''}
                 </div>
               </div>
               <SimpleGrid cols={{ base: 2, sm: 5 }} spacing="xs">
-                <Paper withBorder p="xs"><Text size="xs" c="dimmed">τ_lo (Auto-Reject)</Text><Text size="xs" fw={700} ff="monospace" style={{ color: 'var(--mantine-color-orange-text)' }}>{lttData.tau_lo.toFixed(3)}</Text></Paper>
-                <Paper withBorder p="xs"><Text size="xs" c="dimmed">τ_hi (Auto-Accept)</Text><Text size="xs" fw={700} ff="monospace" style={{ color: 'var(--mantine-color-blue-text)' }}>{lttData.tau_hi.toFixed(3)}</Text></Paper>
-                <Paper withBorder p="xs"><Text size="xs" c="dimmed">Certified α</Text><Text size="xs" fw={700} ff="monospace">{lttData.alpha.toFixed(3)}</Text></Paper>
-                <Paper withBorder p="xs"><Text size="xs" c="dimmed">Empirical FDR</Text><Text size="xs" fw={700} ff="monospace">{fmtPct(lttData.empirical_fdr)}</Text></Paper>
-                <Paper withBorder p="xs"><Text size="xs" c="dimmed">Empirical FNR</Text><Text size="xs" fw={700} ff="monospace">{fmtPct(lttData.empirical_fnr)}</Text></Paper>
+                <Paper
+                  withBorder
+                  p="xs"
+                >
+                  <Text
+                    size="xs"
+                    c="dimmed"
+                  >τ_lo (Auto-Reject)</Text>
+                  <Text
+                    size="xs"
+                    fw={700}
+                    ff="monospace"
+                    style={{ color: 'var(--mantine-color-orange-text)' }}
+                  >
+                    {lttData.tau_lo.toFixed(3)}
+                  </Text>
+                </Paper>
+                <Paper
+                  withBorder
+                  p="xs"
+                >
+                  <Text
+                    size="xs"
+                    c="dimmed"
+                  >τ_hi (Auto-Accept)</Text>
+                  <Text
+                    size="xs"
+                    fw={700}
+                    ff="monospace"
+                    style={{ color: 'var(--mantine-color-blue-text)' }}
+                  >
+                    {lttData.tau_hi.toFixed(3)}
+                  </Text>
+                </Paper>
+                <Paper
+                  withBorder
+                  p="xs"
+                >
+                  <Text
+                    size="xs"
+                    c="dimmed"
+                  >Certified α</Text>
+                  <Text
+                    size="xs"
+                    fw={700}
+                    ff="monospace"
+                  >
+                    {lttData.alpha.toFixed(3)}
+                  </Text>
+                </Paper>
+                <Paper
+                  withBorder
+                  p="xs"
+                >
+                  <Text
+                    size="xs"
+                    c="dimmed"
+                  >Empirical FDR</Text>
+                  <Text
+                    size="xs"
+                    fw={700}
+                    ff="monospace"
+                  >
+                    {fmtPct(lttData.empirical_fdr)}
+                  </Text>
+                </Paper>
+                <Paper
+                  withBorder
+                  p="xs"
+                >
+                  <Text
+                    size="xs"
+                    c="dimmed"
+                  >Empirical FNR</Text>
+                  <Text
+                    size="xs"
+                    fw={700}
+                    ff="monospace"
+                  >
+                    {fmtPct(lttData.empirical_fnr)}
+                  </Text>
+                </Paper>
               </SimpleGrid>
             </Stack>
           )}

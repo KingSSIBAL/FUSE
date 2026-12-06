@@ -4,7 +4,19 @@ from datetime import UTC, datetime
 from typing import Any, ClassVar
 
 import uuid_utils
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, select
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    select,
+)
 from sqlalchemy.dialects.sqlite import JSON
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from sqlalchemy.types import TypeDecorator
@@ -46,7 +58,16 @@ class UTCDateTime(TypeDecorator[datetime]):
 
 
 class Base(DeclarativeBase):
-    type_annotation_map: ClassVar[dict[Any, Any]] = {str: String, int: Integer, float: Float, bool: Boolean, datetime: UTCDateTime, dict[str, Any]: JSON, list[Any]: JSON, list[str]: JSON}
+    type_annotation_map: ClassVar[dict[Any, Any]] = {
+        str: String,
+        int: Integer,
+        float: Float,
+        bool: Boolean,
+        datetime: UTCDateTime,
+        dict[str, Any]: JSON,
+        list[Any]: JSON,
+        list[str]: JSON,
+    }
 
 
 class Meta(Base):
@@ -133,14 +154,24 @@ def _parse_version_num(version: str) -> int | None:
 
 
 def _lookup_explicit_model_version(session: Session, raw: str) -> ModelVersion | None:
-    if (hit := next((mv for c in version_variants(raw) if (mv := session.get(ModelVersion, c)) is not None), None)) is not None:
+    if (
+        hit := next((mv for c in version_variants(raw) if (mv := session.get(ModelVersion, c)) is not None), None)
+    ) is not None:
         return hit
     if (num := _parse_version_num(raw)) is None:
         return None
-    return next((mv for mv in session.scalars(select(ModelVersion)) if _parse_version_num(str(mv.version)) == num), None)
+    return next(
+        (mv for mv in session.scalars(select(ModelVersion)) if _parse_version_num(str(mv.version)) == num), None
+    )
 
 
-def resolve_model_version(session: Session, version: str | int | None = None, *, fallback_active: bool = False, cfg_active_version: str | None = None) -> ModelVersion | None:
+def resolve_model_version(
+    session: Session,
+    version: str | int | None = None,
+    *,
+    fallback_active: bool = False,
+    cfg_active_version: str | None = None,
+) -> ModelVersion | None:
     """Resolve a ModelVersion by exact/variant ID; never falls back to active/latest when an explicit version is given (F-001)."""
     vs = str(version).strip() if version is not None else ""
     if vs:
@@ -149,7 +180,9 @@ def resolve_model_version(session: Session, version: str | int | None = None, *,
         return None
     if (applied := session.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True)))) is not None:
         return applied
-    if (cfg_v := (cfg_active_version or "").strip()) and (mv_cfg := _lookup_explicit_model_version(session, cfg_v)) is not None:
+    if (cfg_v := (cfg_active_version or "").strip()) and (
+        mv_cfg := _lookup_explicit_model_version(session, cfg_v)
+    ) is not None:
         return mv_cfg
     return session.scalar(select(ModelVersion).order_by(ModelVersion.created_at.desc(), ModelVersion.version.desc()))
 
@@ -172,7 +205,9 @@ class ReviewRound(Base):
 
 class Label(Base):
     __tablename__ = "labels"
-    __table_args__ = (Index("ix_labels_pair_created", "label_set_id", "uid_l", "src_l", "uid_r", "src_r", "created_at"),)
+    __table_args__ = (
+        Index("ix_labels_pair_created", "label_set_id", "uid_l", "src_l", "uid_r", "src_r", "created_at"),
+    )
     id: Mapped[str] = mapped_column(primary_key=True, default=_uuid7_str)
     label_set_id: Mapped[str] = mapped_column(ForeignKey("label_sets.id"))
     uid_l: Mapped[str]
@@ -205,7 +240,11 @@ class BridgeResolution(Base):
 
 class ClusterTombstone(Base):
     __tablename__ = "cluster_tombstones"
-    __table_args__ = (CheckConstraint("event_type IN ('merge', 'split', 'retire')", name="ck_cluster_tombstones_event_type"), Index("ix_cluster_tombstones_old_cluster", "old_cluster_id"), Index("ix_cluster_tombstones_batch", "batch_id"))
+    __table_args__ = (
+        CheckConstraint("event_type IN ('merge', 'split', 'retire')", name="ck_cluster_tombstones_event_type"),
+        Index("ix_cluster_tombstones_old_cluster", "old_cluster_id"),
+        Index("ix_cluster_tombstones_batch", "batch_id"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     old_cluster_id: Mapped[str]
     new_cluster_id: Mapped[str | None] = mapped_column(default=None)

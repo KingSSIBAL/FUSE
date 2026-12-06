@@ -43,13 +43,20 @@ def _sn_cmp() -> dict[str, Any]:
     }
 
 
-def test_score_pairs_chunked_ignores_stale_slices_and_uses_skinny_flags(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_score_pairs_chunked_ignores_stale_slices_and_uses_skinny_flags(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify score_pairs_chunked ignores stale slice files and passes skinny scoring retention flags."""
     # Arrange
     con = ephemeral_duckdb_con
-    con.execute("CREATE TABLE customers (unique_id BIGINT, first_name VARCHAR, surname VARCHAR, city VARCHAR); INSERT INTO customers VALUES (1,'Alice','Smith','London'),(2,'Bob','Smith','London'),(3,'Charlie','Smith','Bristol');")
+    con.execute(
+        "CREATE TABLE customers (unique_id BIGINT, first_name VARCHAR, surname VARCHAR, city VARCHAR); INSERT INTO customers VALUES (1,'Alice','Smith','London'),(2,'Bob','Smith','London'),(3,'Charlie','Smith','Bristol');"
+    )
     sc = SettingsCreator(
-        link_type="dedupe_only", probability_two_random_records_match=0.01, comparisons=[cl.ExactMatch("first_name"), cl.ExactMatch("surname"), cl.ExactMatch("city")], blocking_rules_to_generate_predictions=[block_on("surname")]
+        link_type="dedupe_only",
+        probability_two_random_records_match=0.01,
+        comparisons=[cl.ExactMatch("first_name"), cl.ExactMatch("surname"), cl.ExactMatch("city")],
+        blocking_rules_to_generate_predictions=[block_on("surname")],
     )
     lnk = create_splink_linker(con, {"customers": "customers"}, sc, tmp_path / "sc")
     bd = tmp_path / "b1d"
@@ -57,7 +64,9 @@ def test_score_pairs_chunked_ignores_stale_slices_and_uses_skinny_flags(ephemera
     (bd / "blocked_slice_99_part_1.parquet").write_bytes(act[0].read_bytes())
 
     # Act
-    scored = pred_mod.score_pairs_chunked(con, bd, tmp_path / "slo", linker=lnk, threshold_match_weight=-10.0, blocked_files=act)
+    scored = pred_mod.score_pairs_chunked(
+        con, bd, tmp_path / "slo", linker=lnk, threshold_match_weight=-10.0, blocked_files=act
+    )
 
     # Assert
     assert len(scored) == 1
@@ -75,13 +84,17 @@ def test_score_pairs_chunked_ignores_stale_slices_and_uses_skinny_flags(ephemera
         return orig_score(*a, **kw)
 
     monkeypatch.setattr(splink_predict_mod, "score_blocked_pairs_chunk", _spy_score)
-    _ = pred_mod.score_pairs_chunked(con, bd, tmp_path / "skinny", linker=lnk, threshold_match_weight=-8.0, blocked_files=act)
+    _ = pred_mod.score_pairs_chunked(
+        con, bd, tmp_path / "skinny", linker=lnk, threshold_match_weight=-8.0, blocked_files=act
+    )
     assert len(calls) == 1
     assert calls[0]["retain_matching_columns"] is False
     assert calls[0]["retain_intermediate_calculation_columns"] is False
 
 
-def test_score_pairs_chunked_invalidates_stale_scored_file_on_recomputed_block(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_score_pairs_chunked_invalidates_stale_scored_file_on_recomputed_block(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify score_pairs_chunked rescores when blocked_slice_i_part_k.parquet has a newer st_mtime_ns than scored file."""
     # Arrange
     with ProjectStore(tmp_path / "proj_mtime") as st:
@@ -108,8 +121,12 @@ def test_score_pairs_chunked_invalidates_stale_scored_file_on_recomputed_block(e
         ctx = JobContext("j_mtime", "score_full", {}, st, threading.Event())
 
         # Act
-        out1 = pred_mod.score_pairs_chunked(ephemeral_duckdb_con, bdir, sdir, linker=MagicMock(), ctx=ctx, blocked_files=[b_path])
-        out2 = pred_mod.score_pairs_chunked(ephemeral_duckdb_con, bdir, sdir, linker=MagicMock(), ctx=ctx, blocked_files=[b_path])
+        out1 = pred_mod.score_pairs_chunked(
+            ephemeral_duckdb_con, bdir, sdir, linker=MagicMock(), ctx=ctx, blocked_files=[b_path]
+        )
+        out2 = pred_mod.score_pairs_chunked(
+            ephemeral_duckdb_con, bdir, sdir, linker=MagicMock(), ctx=ctx, blocked_files=[b_path]
+        )
 
         # Assert
         assert score_calls == 1
@@ -121,7 +138,9 @@ def test_score_pairs_chunked_invalidates_stale_scored_file_on_recomputed_block(e
         newer_ns = s_path.stat().st_mtime_ns + 10_000_000
         os.utime(b_path, ns=(newer_ns, newer_ns))
 
-        out3 = pred_mod.score_pairs_chunked(ephemeral_duckdb_con, bdir, sdir, linker=MagicMock(), ctx=ctx, blocked_files=[b_path])
+        out3 = pred_mod.score_pairs_chunked(
+            ephemeral_duckdb_con, bdir, sdir, linker=MagicMock(), ctx=ctx, blocked_files=[b_path]
+        )
         assert score_calls == 2
         assert pq.read_metadata(out3[0]).num_rows == 2
 
@@ -151,7 +170,15 @@ def test_resolve_predict_model_not_found_and_fallbacks(tmp_path: Path, monkeypat
         monkeypatch.setattr(st, "get_sqlite_session", orig_get_sess)
 
         with st.get_sqlite_session() as s:
-            s.add(ModelVersion(version="v1", kind="trained", applied=True, threshold_weight=-7.5, settings_json={"comparisons": [_sn_cmp()]}))
+            s.add(
+                ModelVersion(
+                    version="v1",
+                    kind="trained",
+                    applied=True,
+                    threshold_weight=-7.5,
+                    settings_json={"comparisons": [_sn_cmp()]},
+                )
+            )
             s.commit()
 
         mv, mver, center, floor = pred_mod._resolve_predict_model(ctx, {"mode": "full"})
@@ -185,7 +212,16 @@ def test_build_predict_settings_link_type_normalization(ephemeral_duckdb_con: du
     rl = ["l.surname = r.surname"]
     cfg_lo = {"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}], "blocking": rl, "comparisons": [cmp]}
     mv_dedupe = ModelVersion(
-        version="v1", kind="em", applied=False, threshold_weight=-5.0, settings_json={"link_type": "dedupe_only", "probability_two_random_records_match": 0.05, "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
+        version="v1",
+        kind="em",
+        applied=False,
+        threshold_weight=-5.0,
+        settings_json={
+            "link_type": "dedupe_only",
+            "probability_two_random_records_match": 0.05,
+            "blocking_rules_to_generate_predictions": rl,
+            "comparisons": [cmp],
+        },
     )
     mv_link_noncanon = ModelVersion(
         version="v2",
@@ -193,13 +229,22 @@ def test_build_predict_settings_link_type_normalization(ephemeral_duckdb_con: du
         kind="labels",
         applied=True,
         threshold_weight=-5.0,
-        settings_json={"link_type": "link_dedupe", "probability_two_random_records_match": 0.05, "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]},
+        settings_json={
+            "link_type": "link_dedupe",
+            "probability_two_random_records_match": 0.05,
+            "blocking_rules_to_generate_predictions": rl,
+            "comparisons": [cmp],
+        },
     )
 
     # Act
     s_override = pred_mod._build_predict_settings(con, mv_dedupe, cfg_lo, "norm_a", "link_only", rl, num_tables=2)
-    s_noncanon = pred_mod._build_predict_settings(con, mv_link_noncanon, cfg_lo, "norm_a", "link_only", rl, num_tables=2)
-    s_clamped = pred_mod._build_predict_settings(con, mv_link_noncanon, {"link_mode": "dedupe_only"}, "norm_a", "dedupe_only", rl, num_tables=1)
+    s_noncanon = pred_mod._build_predict_settings(
+        con, mv_link_noncanon, cfg_lo, "norm_a", "link_only", rl, num_tables=2
+    )
+    s_clamped = pred_mod._build_predict_settings(
+        con, mv_link_noncanon, {"link_mode": "dedupe_only"}, "norm_a", "dedupe_only", rl, num_tables=1
+    )
 
     # Assert
     assert s_override["link_type"] == "link_only"
@@ -207,13 +252,28 @@ def test_build_predict_settings_link_type_normalization(ephemeral_duckdb_con: du
     assert s_clamped["link_type"] == "dedupe_only"
 
 
-def test_predict_wide_scored_tf_precedence_and_sources_unique_id_col(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_predict_wide_scored_tf_precedence_and_sources_unique_id_col(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify wide scored tables ignore tf_*/first_name_* before pk/join_key and _build_predict_settings honors sources[*].unique_id_col."""
     # Arrange
     con = ephemeral_duckdb_con
     pk_in = tmp_path / "wide_pk_scored.parquet"
     pk_out = tmp_path / "wide_pk_pool.parquet"
-    pq.write_table(pa.table({"tf_org_id_l": [0.2], "tf_org_id_r": [0.2], "first_name_l": ["Alice"], "first_name_r": ["Alicia"], "pk_l": ["k1"], "pk_r": ["k2"], "match_weight": [0.5]}), pk_in)
+    pq.write_table(
+        pa.table(
+            {
+                "tf_org_id_l": [0.2],
+                "tf_org_id_r": [0.2],
+                "first_name_l": ["Alice"],
+                "first_name_r": ["Alicia"],
+                "pk_l": ["k1"],
+                "pk_r": ["k2"],
+                "match_weight": [0.5],
+            }
+        ),
+        pk_in,
+    )
 
     # Act
     pred_mod.generate_review_pool(con, pk_in, pk_out, threshold_weight=0.0, boundary_width=6.0, pool_size=10, seed=42)
@@ -227,7 +287,20 @@ def test_predict_wide_scored_tf_precedence_and_sources_unique_id_col(ephemeral_d
 
     jk_in = tmp_path / "wide_jk_scored.parquet"
     jk_out = tmp_path / "wide_jk_pool.parquet"
-    pq.write_table(pa.table({"tf_org_id_l": [0.2], "tf_org_id_r": [0.2], "first_name_l": ["Bob"], "first_name_r": ["Bobby"], "join_key_l": ["jk1"], "join_key_r": ["jk2"], "match_weight": [0.5]}), jk_in)
+    pq.write_table(
+        pa.table(
+            {
+                "tf_org_id_l": [0.2],
+                "tf_org_id_r": [0.2],
+                "first_name_l": ["Bob"],
+                "first_name_r": ["Bobby"],
+                "join_key_l": ["jk1"],
+                "join_key_r": ["jk2"],
+                "match_weight": [0.5],
+            }
+        ),
+        jk_in,
+    )
     pred_mod.generate_review_pool(con, jk_in, jk_out, threshold_weight=0.0, boundary_width=6.0, pool_size=10, seed=42)
     expected_jk = con.execute("SELECT hash('default', 'jk1', 'default', 'jk2')::UBIGINT").fetchone()
     assert expected_jk is not None
@@ -239,17 +312,23 @@ def test_predict_wide_scored_tf_precedence_and_sources_unique_id_col(ephemeral_d
     assert sdict["unique_id_column_name"] == "custom_pk"
 
 
-def test_generate_review_pool_single_pass_and_escaped_identifiers(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_generate_review_pool_single_pass_and_escaped_identifiers(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify generate_review_pool uses single-pass reservoir without band_sample_size and escapes quoted column names."""
     # Arrange
     assert "band_sample_size" not in inspect.signature(pred_mod.generate_review_pool).parameters
     in_pq = tmp_path / "quoted_scored.parquet"
     out_pq = tmp_path / "quoted_pool.parquet"
-    tbl = pa.table({"unique_id_l": ["1", "2"], "unique_id_r": ["3", "4"], "match_weight": [1.0, 20.0], 'col"q': ["a", "b"]})
+    tbl = pa.table(
+        {"unique_id_l": ["1", "2"], "unique_id_r": ["3", "4"], "match_weight": [1.0, 20.0], 'col"q': ["a", "b"]}
+    )
     pq.write_table(tbl, in_pq)
 
     # Act
-    pred_mod.generate_review_pool(ephemeral_duckdb_con, in_pq, out_pq, threshold_weight=0.0, boundary_width=6.0, pool_size=10, seed=42)
+    pred_mod.generate_review_pool(
+        ephemeral_duckdb_con, in_pq, out_pq, threshold_weight=0.0, boundary_width=6.0, pool_size=10, seed=42
+    )
     res_tbl = pq.read_table(out_pq)
 
     # Assert
@@ -257,7 +336,9 @@ def test_generate_review_pool_single_pass_and_escaped_identifiers(ephemeral_duck
     assert {"pair_id", 'col"q', "match_probability"} <= set(res_tbl.schema.names)
 
 
-def test_generate_review_pool_id_l_r_scored_inputs(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_generate_review_pool_id_l_r_scored_inputs(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify generate_review_pool resolves id_l/id_r and custom <base>_l/<base>_r scored inputs before join_key."""
     # Arrange
     con = ephemeral_duckdb_con
@@ -276,25 +357,62 @@ def test_generate_review_pool_id_l_r_scored_inputs(ephemeral_duckdb_con: duckdb.
 
     pid_in = tmp_path / "pid_scored.parquet"
     pid_out = tmp_path / "pid_pool.parquet"
-    pq.write_table(pa.table({"person_id_l": ["p1"], "person_id_r": ["p2"], "join_key_l": ["jk1"], "join_key_r": ["jk2"], "match_weight": [0.5]}), pid_in)
+    pq.write_table(
+        pa.table(
+            {
+                "person_id_l": ["p1"],
+                "person_id_r": ["p2"],
+                "join_key_l": ["jk1"],
+                "join_key_r": ["jk2"],
+                "match_weight": [0.5],
+            }
+        ),
+        pid_in,
+    )
     pred_mod.generate_review_pool(con, pid_in, pid_out, threshold_weight=0.0, boundary_width=6.0, pool_size=10, seed=42)
     expected_pid = con.execute("SELECT hash('default', 'p1', 'default', 'p2')::UBIGINT").fetchone()
     assert expected_pid is not None
     assert pq.read_table(pid_out).column("pair_id").to_pylist() == [expected_pid[0]]
 
 
-def test_multi_source_custom_pk_pool_aliases_unique_id_and_preserves_flip_rate(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_multi_source_custom_pk_pool_aliases_unique_id_and_preserves_flip_rate(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify multi-source custom_pk_l/r pool aliases unique_id_l/r, hashes raw custom_pk into pair_id, and matches flip rate."""
     # Arrange
     con = ephemeral_duckdb_con
-    con.execute("CREATE TABLE src_a (custom_pk VARCHAR, surname VARCHAR); INSERT INTO src_a VALUES ('pk1', 'Smith'); CREATE TABLE src_b (custom_pk VARCHAR, surname VARCHAR); INSERT INTO src_b VALUES ('pk2', 'Smith');")
+    con.execute(
+        "CREATE TABLE src_a (custom_pk VARCHAR, surname VARCHAR); INSERT INTO src_a VALUES ('pk1', 'Smith'); CREATE TABLE src_b (custom_pk VARCHAR, surname VARCHAR); INSERT INTO src_b VALUES ('pk2', 'Smith');"
+    )
     scored_pq = tmp_path / "ms_scored.parquet"
     pool_v1 = tmp_path / "ms_pool_v1.parquet"
     pool_v2 = tmp_path / "ms_pool_v2.parquet"
-    pq.write_table(pa.table({"source_dataset_l": ["src_a"], "custom_pk_l": ["pk1"], "source_dataset_r": ["src_b"], "custom_pk_r": ["pk2"], "surname_l": ["Smith"], "surname_r": ["Smith"], "match_weight": [-1.5]}), scored_pq)
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["src_a"],
+                "custom_pk_l": ["pk1"],
+                "source_dataset_r": ["src_b"],
+                "custom_pk_r": ["pk2"],
+                "surname_l": ["Smith"],
+                "surname_r": ["Smith"],
+                "match_weight": [-1.5],
+            }
+        ),
+        scored_pq,
+    )
 
     # Act
-    pred_mod.generate_review_pool(con, scored_pq, pool_v1, threshold_weight=0.0, boundary_width=6.0, pool_size=10, seed=42, preferred_uid="custom_pk")
+    pred_mod.generate_review_pool(
+        con,
+        scored_pq,
+        pool_v1,
+        threshold_weight=0.0,
+        boundary_width=6.0,
+        pool_size=10,
+        seed=42,
+        preferred_uid="custom_pk",
+    )
     res_v1 = pq.read_table(pool_v1)
     expected_pid = con.execute("SELECT hash('a', 'pk1', 'b', 'pk2')::UBIGINT").fetchone()
 
@@ -316,7 +434,13 @@ def test_multi_source_custom_pk_pool_aliases_unique_id_and_preserves_flip_rate(e
     lnk = create_splink_linker(
         con,
         {"src_a": "src_a", "src_b": "src_b"},
-        {"link_type": "link_only", "probability_two_random_records_match": 0.5, "unique_id_column_name": "custom_pk", "blocking_rules_to_generate_predictions": ["l.surname = r.surname"], "comparisons": [cmp_match]},
+        {
+            "link_type": "link_only",
+            "probability_two_random_records_match": 0.5,
+            "unique_id_column_name": "custom_pk",
+            "blocking_rules_to_generate_predictions": ["l.surname = r.surname"],
+            "comparisons": [cmp_match],
+        },
         tmp_path / "lnk_ms",
         validate_settings=False,
     )
@@ -324,13 +448,26 @@ def test_multi_source_custom_pk_pool_aliases_unique_id_and_preserves_flip_rate(e
     assert compute_pool_flip_rate(con, pool_v1, pool_v2, threshold_weight=0.0) == (1, 1.0)
 
 
-def test_generate_review_pool_uppercase_columns_and_empty_inputs(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_generate_review_pool_uppercase_columns_and_empty_inputs(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify generate_review_pool resolves uppercase source_dataset/pair_id/match_weight columns and empty/0-row inputs."""
     # Arrange
     con = ephemeral_duckdb_con
     up_in = tmp_path / "upper_scored.parquet"
     up_out = tmp_path / "upper_pool.parquet"
-    pq.write_table(pa.table({"SOURCE_DATASET_L": ["src_a"], "UNIQUE_ID_L": ["u1"], "SOURCE_DATASET_R": ["src_b"], "UNIQUE_ID_R": ["u2"], "MATCH_WEIGHT": [1.25]}), up_in)
+    pq.write_table(
+        pa.table(
+            {
+                "SOURCE_DATASET_L": ["src_a"],
+                "UNIQUE_ID_L": ["u1"],
+                "SOURCE_DATASET_R": ["src_b"],
+                "UNIQUE_ID_R": ["u2"],
+                "MATCH_WEIGHT": [1.25],
+            }
+        ),
+        up_in,
+    )
 
     # Act
     pred_mod.generate_review_pool(con, up_in, up_out, threshold_weight=0.0, boundary_width=6.0, pool_size=10, seed=42)
@@ -344,8 +481,22 @@ def test_generate_review_pool_uppercase_columns_and_empty_inputs(ephemeral_duckd
 
     up_pid_in = tmp_path / "upper_pid_scored.parquet"
     up_pid_out = tmp_path / "upper_pid_pool.parquet"
-    pq.write_table(pa.table({"SOURCE_DATASET_L": ["src_a"], "UNIQUE_ID_L": ["u1"], "SOURCE_DATASET_R": ["src_b"], "UNIQUE_ID_R": ["u2"], "MATCH_WEIGHT": [1.25], "PAIR_ID": pa.array([777], type=pa.uint64())}), up_pid_in)
-    pred_mod.generate_review_pool(con, up_pid_in, up_pid_out, threshold_weight=0.0, boundary_width=6.0, pool_size=10, seed=42)
+    pq.write_table(
+        pa.table(
+            {
+                "SOURCE_DATASET_L": ["src_a"],
+                "UNIQUE_ID_L": ["u1"],
+                "SOURCE_DATASET_R": ["src_b"],
+                "UNIQUE_ID_R": ["u2"],
+                "MATCH_WEIGHT": [1.25],
+                "PAIR_ID": pa.array([777], type=pa.uint64()),
+            }
+        ),
+        up_pid_in,
+    )
+    pred_mod.generate_review_pool(
+        con, up_pid_in, up_pid_out, threshold_weight=0.0, boundary_width=6.0, pool_size=10, seed=42
+    )
     up_pid_res = pq.read_table(up_pid_out)
     assert [c.lower() for c in up_pid_res.schema.names].count("pair_id") == 1
     assert up_pid_res.column("PAIR_ID").to_pylist() == [777]
@@ -355,14 +506,27 @@ def test_generate_review_pool_uppercase_columns_and_empty_inputs(ephemeral_duckd
     emp_dir_out = pred_mod.generate_review_pool(con, empty_dir, tmp_path / "empty_dir_pool.parquet")
     emp_dir_tbl = pq.read_table(emp_dir_out)
     assert emp_dir_tbl.num_rows == 0
-    assert set(emp_dir_tbl.schema.names) == {"join_key_l", "join_key_r", "match_key", "match_weight", "match_probability", "pair_id"}
+    assert set(emp_dir_tbl.schema.names) == {
+        "join_key_l",
+        "join_key_r",
+        "match_key",
+        "match_weight",
+        "match_probability",
+        "pair_id",
+    }
 
     zero_in = tmp_path / "zero_rows.parquet"
     zero_out = tmp_path / "zero_rows_pool.parquet"
     zero_cap_out = tmp_path / "zero_cap_pool.parquet"
     pq.write_table(
         pa.table(
-            {"JOIN_KEY_L": pa.array([], type=pa.int64()), "JOIN_KEY_R": pa.array([], type=pa.int64()), "MATCH_WEIGHT": pa.array([], type=pa.float64()), "PAIR_ID": pa.array([], type=pa.uint64()), "extra_col": pa.array([], type=pa.string())}
+            {
+                "JOIN_KEY_L": pa.array([], type=pa.int64()),
+                "JOIN_KEY_R": pa.array([], type=pa.int64()),
+                "MATCH_WEIGHT": pa.array([], type=pa.float64()),
+                "PAIR_ID": pa.array([], type=pa.uint64()),
+                "extra_col": pa.array([], type=pa.string()),
+            }
         ),
         zero_in,
     )
@@ -376,17 +540,25 @@ def test_generate_review_pool_uppercase_columns_and_empty_inputs(ephemeral_duckd
     assert pq.read_table(zero_cap_out).num_rows == 0
 
 
-def test_generate_review_pool_negative_seed_normalizes_for_repeatable(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_generate_review_pool_negative_seed_normalizes_for_repeatable(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify generate_review_pool normalizes negative seeds so REPEATABLE does not fail with ParserException."""
     # Arrange
     in_pq = tmp_path / "neg_seed_in.parquet"
     out_neg = tmp_path / "neg_seed_pool.parquet"
     out_pos = tmp_path / "pos_seed_pool.parquet"
-    pq.write_table(pa.table({"unique_id_l": [1, 2, 3], "unique_id_r": [4, 5, 6], "match_weight": [0.5, 1.0, -0.5]}), in_pq)
+    pq.write_table(
+        pa.table({"unique_id_l": [1, 2, 3], "unique_id_r": [4, 5, 6], "match_weight": [0.5, 1.0, -0.5]}), in_pq
+    )
 
     # Act
-    pred_mod.generate_review_pool(ephemeral_duckdb_con, in_pq, out_neg, threshold_weight=0.0, boundary_width=6.0, pool_size=2, seed=-42)
-    pred_mod.generate_review_pool(ephemeral_duckdb_con, in_pq, out_pos, threshold_weight=0.0, boundary_width=6.0, pool_size=2, seed=42)
+    pred_mod.generate_review_pool(
+        ephemeral_duckdb_con, in_pq, out_neg, threshold_weight=0.0, boundary_width=6.0, pool_size=2, seed=-42
+    )
+    pred_mod.generate_review_pool(
+        ephemeral_duckdb_con, in_pq, out_pos, threshold_weight=0.0, boundary_width=6.0, pool_size=2, seed=42
+    )
 
     # Assert
     assert pq.read_table(out_neg).column("pair_id").to_pylist() == pq.read_table(out_pos).column("pair_id").to_pylist()
@@ -398,7 +570,9 @@ def test_pool_mode_rescores_existing_pool_without_full_reblock(tmp_path: Path, m
     with ProjectStore(tmp_path / "proj_pool_re") as st:
         st.initialize_layout("PoolRescore")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1,'Smith'),(2,'Smith'),(3,'Jones')")
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1,'Smith'),(2,'Smith'),(3,'Jones')"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
         st.write_config({"blocking": rl, "comparisons": [cmp]})
@@ -409,12 +583,27 @@ def test_pool_mode_rescores_existing_pool_without_full_reblock(tmp_path: Path, m
                     Job(id="jf", kind="score_full", status="running"),
                     Job(id="jp2", kind="score_pool", status="running"),
                     ModelVersion(version="v1", kind="em", applied=False, threshold_weight=0.0, settings_json=mvc),
-                    ModelVersion(version="v2", parent_version="v1", kind="labels", applied=True, threshold_weight=0.0, settings_json=mvc),
+                    ModelVersion(
+                        version="v2",
+                        parent_version="v1",
+                        kind="labels",
+                        applied=True,
+                        threshold_weight=0.0,
+                        settings_json=mvc,
+                    ),
                 ]
             )
             s.commit()
 
-        pred_mod.run_predict_job(JobContext("jf", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "jf",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0},
+                st,
+                threading.Event(),
+            )
+        )
         assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (1,)
         assert st.get_table_count("scored_pairs") == 1
         assert st.get_table_counts().get("scored_pairs") == 1
@@ -425,16 +614,36 @@ def test_pool_mode_rescores_existing_pool_without_full_reblock(tmp_path: Path, m
         assert v1_pool.is_file()
         pq.write_table(
             pa.table(
-                {"match_key": ["0", "0"], "unique_id_l": [1, 1], "unique_id_r": [2, 3], "source_dataset_l": ["norm_c", "norm_c"], "source_dataset_r": ["norm_c", "norm_c"], "match_weight": [2.0, -25.0], "match_probability": [0.8, 0.01]}
+                {
+                    "match_key": ["0", "0"],
+                    "unique_id_l": [1, 1],
+                    "unique_id_r": [2, 3],
+                    "source_dataset_l": ["norm_c", "norm_c"],
+                    "source_dataset_r": ["norm_c", "norm_c"],
+                    "match_weight": [2.0, -25.0],
+                    "match_probability": [0.8, 0.01],
+                }
             ),
             v1_pool,
         )
 
-        monkeypatch.setattr(pred_mod, "block_pairs_chunked", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("block_pairs_chunked should not run")))
-        monkeypatch.setattr(pred_mod, "score_pairs_chunked", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("score_pairs_chunked should not run")))
+        monkeypatch.setattr(
+            pred_mod,
+            "block_pairs_chunked",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("block_pairs_chunked should not run")),
+        )
+        monkeypatch.setattr(
+            pred_mod,
+            "score_pairs_chunked",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("score_pairs_chunked should not run")),
+        )
 
         # Act
-        pred_mod.run_predict_job(JobContext("jp2", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 100}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "jp2", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 100}, st, threading.Event()
+            )
+        )
 
         # Assert
         v2_pool = pdir / "review_pool_v2.parquet"
@@ -445,7 +654,9 @@ def test_pool_mode_rescores_existing_pool_without_full_reblock(tmp_path: Path, m
 
 
 @pytest.mark.parametrize(("disk_ver", "active_ver"), [("v1", "v0001"), ("v0001", "v1")])
-def test_restore_scored_pairs_count_matches_padded_and_unpadded_versions(disk_ver: str, active_ver: str, tmp_path: Path) -> None:
+def test_restore_scored_pairs_count_matches_padded_and_unpadded_versions(
+    disk_ver: str, active_ver: str, tmp_path: Path
+) -> None:
     """Verify _restore_scored_pairs_count resolves v1 <-> v0001 padding alongside v2 on disk."""
     # Arrange
     with ProjectStore(tmp_path / f"pad_cnt_{disk_ver}_{active_ver}") as st:
@@ -454,7 +665,16 @@ def test_restore_scored_pairs_count_matches_padded_and_unpadded_versions(disk_ve
         for ver, nrows in ((disk_ver, 2), ("v2", 5)):
             sdir = st.pairs_dir / bhash / "scored" / ver
             sdir.mkdir(parents=True, exist_ok=True)
-            pq.write_table(pa.table({"unique_id_l": list(range(nrows)), "unique_id_r": list(range(10, 10 + nrows)), "match_weight": [1.0] * nrows}), sdir / "part.parquet")
+            pq.write_table(
+                pa.table(
+                    {
+                        "unique_id_l": list(range(nrows)),
+                        "unique_id_r": list(range(10, 10 + nrows)),
+                        "match_weight": [1.0] * nrows,
+                    }
+                ),
+                sdir / "part.parquet",
+            )
         st.write_config({**st.read_config(), "active_model_version": active_ver, "active_blocking_hash": bhash})
         st.hydrate_views()
         assert st.get_table_count("scored_pairs") is None
@@ -475,7 +695,9 @@ def test_run_predict_job_scored_pairs_count_matches_active_model_view(tmp_path: 
     with ProjectStore(tmp_path / "proj_cnt_sync") as st:
         st.initialize_layout("CountSync")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Smith'), (4, 'Jones')")
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Smith'), (4, 'Jones')"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
         mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
@@ -487,21 +709,52 @@ def test_run_predict_job_scored_pairs_count_matches_active_model_view(tmp_path: 
                     Job(id="jc_v2", kind="score_full", status="running"),
                     Job(id="jc_v1_b", kind="score_full", status="running"),
                     ModelVersion(version="v1", kind="em", applied=False, threshold_weight=-15.0, settings_json=mvc),
-                    ModelVersion(version="v2", parent_version="v1", kind="labels", applied=True, threshold_weight=0.0, settings_json=mvc),
+                    ModelVersion(
+                        version="v2",
+                        parent_version="v1",
+                        kind="labels",
+                        applied=True,
+                        threshold_weight=0.0,
+                        settings_json=mvc,
+                    ),
                 ]
             )
             s.commit()
 
         # Act & Assert
-        pred_mod.run_predict_job(JobContext("jc_v1_a", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "score_floor": -50.0}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "jc_v1_a",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 1, "score_floor": -50.0},
+                st,
+                threading.Event(),
+            )
+        )
         assert st.get_table_count("scored_pairs") is None
         assert "scored_pairs" not in st.get_table_counts()
 
-        pred_mod.run_predict_job(JobContext("jc_v2", "score_full", {"mode": "full", "model_version": "v2", "num_chunks": 1, "score_floor": 100.0}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "jc_v2",
+                "score_full",
+                {"mode": "full", "model_version": "v2", "num_chunks": 1, "score_floor": 100.0},
+                st,
+                threading.Event(),
+            )
+        )
         assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (0,)
         assert st.get_table_count("scored_pairs") == 0
 
-        pred_mod.run_predict_job(JobContext("jc_v1_b", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "score_floor": -50.0}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "jc_v1_b",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 1, "score_floor": -50.0},
+                st,
+                threading.Event(),
+            )
+        )
         assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (0,)
         assert st.get_table_count("scored_pairs") == 0
 
@@ -511,7 +764,9 @@ def test_profile_column_chart_prunes_unused_columns_and_rejects_empty_table(monk
     # Arrange
     with duckdb.connect(":memory:") as pcon:
         rows_sql = ", ".join(f"({i}, 'Name{i % 5}', 'Sur{i % 3}', 'Unused{i}')" for i in range(1, 25))
-        pcon.execute(f"CREATE TABLE prof_wide (unique_id INT, first_name VARCHAR, surname VARCHAR, unused_col VARCHAR); INSERT INTO prof_wide VALUES {rows_sql}")
+        pcon.execute(
+            f"CREATE TABLE prof_wide (unique_id INT, first_name VARCHAR, surname VARCHAR, unused_col VARCHAR); INSERT INTO prof_wide VALUES {rows_sql}"
+        )
         sampled_cols: list[list[str]] = []
         orig_prof = splink_expl.profile_columns
 
@@ -522,7 +777,9 @@ def test_profile_column_chart_prunes_unused_columns_and_rejects_empty_table(monk
         monkeypatch.setattr(splink_expl, "profile_columns", _spy_prof)
 
         # Act
-        spec = splink_tr.generate_splink_profile_column_chart(pcon, "prof_wide", "substr(first_name, 1, 3)", max_rows=10, row_count=24)
+        spec = splink_tr.generate_splink_profile_column_chart(
+            pcon, "prof_wide", "substr(first_name, 1, 3)", max_rows=10, row_count=24
+        )
 
         # Assert
         vconcat = spec.get("vconcat")
@@ -539,11 +796,20 @@ def test_training_router_active_job_guard_blocks_model_mutations(tmp_path: Path)
     with ProjectStore(tmp_path / "proj_guard") as st_tr:
         st_tr.initialize_layout("ModelGuard")
         with st_tr.get_sqlite_session() as s:
-            s.add_all([Job(id="j_blk_run", kind="score_full", status="running"), ModelVersion(version="v10", kind="em", applied=False)])
+            s.add_all(
+                [
+                    Job(id="j_blk_run", kind="score_full", status="running"),
+                    ModelVersion(version="v10", kind="em", applied=False),
+                ]
+            )
             s.commit()
 
         # Act & Assert
-        for fn in (lambda: training_router.delete_model("v10", store=st_tr), lambda: training_router.activate_model("v10", store=st_tr), lambda: training_router.rollback_model("v10", store=st_tr)):
+        for fn in (
+            lambda: training_router.delete_model("v10", store=st_tr),
+            lambda: training_router.activate_model("v10", store=st_tr),
+            lambda: training_router.rollback_model("v10", store=st_tr),
+        ):
             with pytest.raises(HTTPException) as exc_409:
                 fn()
             assert exc_409.value.status_code == 409
@@ -563,7 +829,9 @@ def test_training_router_active_job_guard_blocks_model_mutations(tmp_path: Path)
         assert training_router.delete_model("v10", store=st_tr).model_dump() == {"status": "deleted", "version": "v10"}
 
 
-def test_count_comparisons_and_preflight_use_project_seed_and_hit_blocking_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_count_comparisons_and_preflight_use_project_seed_and_hit_blocking_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify count_comparisons and estimate_predict_resources resolve cfg['seed'] from store and hit blocking_cache when seed != 42."""
     import fused_engine.blocking as blk_mod
 
@@ -571,14 +839,22 @@ def test_count_comparisons_and_preflight_use_project_seed_and_hit_blocking_cache
         st.initialize_layout("BlkSeedProj")
         st.write_config({**st.read_config(), "seed": 777})
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE src_bs (unique_id BIGINT, surname VARCHAR); INSERT INTO src_bs VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones')")
+        con.execute(
+            "CREATE TABLE src_bs (unique_id BIGINT, surname VARCHAR); INSERT INTO src_bs VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones')"
+        )
         rule = 'l."surname" = r."surname"'
 
-        warm = blk_mod.count_comparisons(con, {"bs": "src_bs"}, [rule], record_sample_proportion=0.2, seed=777, store=st)
+        warm = blk_mod.count_comparisons(
+            con, {"bs": "src_bs"}, [rule], record_sample_proportion=0.2, seed=777, store=st
+        )
         assert len(warm) == 1
         assert warm[0].pair_count == 1
 
-        monkeypatch.setattr(blk_mod, "count_splink_comparisons_from_blocking_rules", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("expected blocking_cache hit")))
+        monkeypatch.setattr(
+            blk_mod,
+            "count_splink_comparisons_from_blocking_rules",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("expected blocking_cache hit")),
+        )
         cached_cnt = blk_mod.count_comparisons(con, {"bs": "src_bs"}, [rule], record_sample_proportion=0.2, store=st)
         assert cached_cnt[0].pair_count == 1
 
@@ -586,12 +862,16 @@ def test_count_comparisons_and_preflight_use_project_seed_and_hit_blocking_cache
         assert est.estimated_pairs == 1
 
 
-def test_pool_mode_resamples_when_project_seed_changes_and_parses_legacy_sidecar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pool_mode_resamples_when_project_seed_changes_and_parses_legacy_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify .link_type encodes <mode>|<seed>, treats legacy <mode> as seed 42, and resamples mode='pool' when cfg['seed'] changes."""
     with ProjectStore(tmp_path / "proj_pool_seed") as st:
         st.initialize_layout("PoolSeedGuard")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1,'Smith'),(2,'Smith'),(3,'Smith'),(4,'Smith')")
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1,'Smith'),(2,'Smith'),(3,'Smith'),(4,'Smith')"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
         mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
@@ -603,21 +883,51 @@ def test_pool_mode_resamples_when_project_seed_changes_and_parses_legacy_sidecar
                     Job(id="j_ps_2", kind="score_pool", status="running"),
                     Job(id="j_ps_3", kind="score_pool", status="running"),
                     ModelVersion(version="v1", kind="em", applied=False, threshold_weight=0.0, settings_json=mvc),
-                    ModelVersion(version="v2", parent_version="v1", kind="labels", applied=False, threshold_weight=0.0, settings_json=mvc),
-                    ModelVersion(version="v3", parent_version="v2", kind="labels", applied=True, threshold_weight=0.0, settings_json=mvc),
+                    ModelVersion(
+                        version="v2",
+                        parent_version="v1",
+                        kind="labels",
+                        applied=False,
+                        threshold_weight=0.0,
+                        settings_json=mvc,
+                    ),
+                    ModelVersion(
+                        version="v3",
+                        parent_version="v2",
+                        kind="labels",
+                        applied=True,
+                        threshold_weight=0.0,
+                        settings_json=mvc,
+                    ),
                 ]
             )
             s.commit()
 
-        pred_mod.run_predict_job(JobContext("j_ps_1", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "pool_size": 2, "threshold": -15.0}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_ps_1",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 1, "pool_size": 2, "threshold": -15.0},
+                st,
+                threading.Event(),
+            )
+        )
         bhash = pred_mod.compute_blocking_hash(con, {"norm_c": "norm_c"}, rl)
         pdir = st.project_dir / "pairs" / bhash / "pool"
         assert (pdir / "review_pool_v1.link_type").read_text(encoding="utf-8") == "dedupe_only|42"
 
         (pdir / "review_pool_v1.link_type").write_text("dedupe_only", encoding="utf-8")
         orig_block = pred_mod.block_pairs_chunked
-        monkeypatch.setattr(pred_mod, "block_pairs_chunked", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("legacy seed 42 pool should fast-path rescore")))
-        pred_mod.run_predict_job(JobContext("j_ps_2", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 2}, st, threading.Event()))
+        monkeypatch.setattr(
+            pred_mod,
+            "block_pairs_chunked",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("legacy seed 42 pool should fast-path rescore")),
+        )
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_ps_2", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 2}, st, threading.Event()
+            )
+        )
         assert (pdir / "review_pool_v2.link_type").read_text(encoding="utf-8") == "dedupe_only|42"
 
         monkeypatch.setattr(pred_mod, "block_pairs_chunked", orig_block)
@@ -630,12 +940,22 @@ def test_pool_mode_resamples_when_project_seed_changes_and_parses_legacy_sidecar
 
         monkeypatch.setattr(pred_mod, "block_pairs_chunked", _spy_block)
         st.write_config({**st.read_config(), "seed": 999})
-        pred_mod.run_predict_job(JobContext("j_ps_3", "score_pool", {"mode": "pool", "model_version": "v3", "num_chunks": 1, "pool_size": 2, "threshold": -15.0}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_ps_3",
+                "score_pool",
+                {"mode": "pool", "model_version": "v3", "num_chunks": 1, "pool_size": 2, "threshold": -15.0},
+                st,
+                threading.Event(),
+            )
+        )
         assert reblocked == 1
         assert (pdir / "review_pool_v3.link_type").read_text(encoding="utf-8") == "dedupe_only|999"
 
 
-def test_single_source_pool_rescore_canonical_pair_id_and_left_join_flips(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_single_source_pool_rescore_canonical_pair_id_and_left_join_flips(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify #6 bare single-source join_key + canonical pair_id and #7-partB LEFT JOIN flip rate."""
     con = ephemeral_duckdb_con
     con.execute(
@@ -645,11 +965,27 @@ def test_single_source_pool_rescore_canonical_pair_id_and_left_join_flips(epheme
     sc_int = tmp_path / "sc_int.parquet"
     p_int_v1 = tmp_path / "p_int_v1.parquet"
     p_int_v2 = tmp_path / "p_int_v2.parquet"
-    pq.write_table(pa.table({"source_dataset_l": ["norm_int"], "unique_id_l": [2], "source_dataset_r": ["norm_int"], "unique_id_r": [1], "match_weight": [-1.0]}), sc_int)
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["norm_int"],
+                "unique_id_l": [2],
+                "source_dataset_r": ["norm_int"],
+                "unique_id_r": [1],
+                "match_weight": [-1.0],
+            }
+        ),
+        sc_int,
+    )
     pred_mod.generate_review_pool(con, sc_int, p_int_v1, threshold_weight=0.0, pool_size=10, seed=42)
     t_int_v1 = pq.read_table(p_int_v1)
     assert t_int_v1.column("join_key_l").to_pylist() == [2]
-    cfg_dedupe = {"link_type": "dedupe_only", "probability_two_random_records_match": 0.5, "comparisons": [_sn_cmp()], "blocking_rules_to_generate_predictions": ["l.surname = r.surname"]}
+    cfg_dedupe = {
+        "link_type": "dedupe_only",
+        "probability_two_random_records_match": 0.5,
+        "comparisons": [_sn_cmp()],
+        "blocking_rules_to_generate_predictions": ["l.surname = r.surname"],
+    }
     lnk_int = create_splink_linker(con, {"norm_int": "norm_int"}, cfg_dedupe, tmp_path / "li", validate_settings=False)
     score_pool_pairs(lnk_int, p_int_v1, p_int_v2, threshold_match_weight=None)
     assert pq.read_table(p_int_v2).column("pair_id").to_pylist() == t_int_v1.column("pair_id").to_pylist()
@@ -658,7 +994,18 @@ def test_single_source_pool_rescore_canonical_pair_id_and_left_join_flips(epheme
     sc_str = tmp_path / "sc_str.parquet"
     p_str_v1 = tmp_path / "p_str_v1.parquet"
     p_str_v2 = tmp_path / "p_str_v2.parquet"
-    pq.write_table(pa.table({"source_dataset_l": ["norm_str"], "unique_id_l": ["u2"], "source_dataset_r": ["norm_str"], "unique_id_r": ["u1"], "match_weight": [-1.0]}), sc_str)
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["norm_str"],
+                "unique_id_l": ["u2"],
+                "source_dataset_r": ["norm_str"],
+                "unique_id_r": ["u1"],
+                "match_weight": [-1.0],
+            }
+        ),
+        sc_str,
+    )
     pred_mod.generate_review_pool(con, sc_str, p_str_v1, threshold_weight=0.0, pool_size=10, seed=42)
     lnk_str = create_splink_linker(con, {"norm_str": "norm_str"}, cfg_dedupe, tmp_path / "ls", validate_settings=False)
     score_pool_pairs(lnk_str, p_str_v1, p_str_v2, threshold_match_weight=None)
@@ -668,8 +1015,30 @@ def test_single_source_pool_rescore_canonical_pair_id_and_left_join_flips(epheme
     sw_b = tmp_path / "sw_b.parquet"
     pa_out = tmp_path / "pa_out.parquet"
     pb_out = tmp_path / "pb_out.parquet"
-    pq.write_table(pa.table({"source_dataset_l": ["norm_alpha"], "unique_id_l": ["10"], "source_dataset_r": ["input_beta"], "unique_id_r": ["20"], "match_weight": [1.0]}), sw_a)
-    pq.write_table(pa.table({"source_dataset_l": ["BETA"], "unique_id_l": ["20"], "source_dataset_r": ["src_alpha"], "unique_id_r": ["10"], "match_weight": [-1.0]}), sw_b)
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["norm_alpha"],
+                "unique_id_l": ["10"],
+                "source_dataset_r": ["input_beta"],
+                "unique_id_r": ["20"],
+                "match_weight": [1.0],
+            }
+        ),
+        sw_a,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["BETA"],
+                "unique_id_l": ["20"],
+                "source_dataset_r": ["src_alpha"],
+                "unique_id_r": ["10"],
+                "match_weight": [-1.0],
+            }
+        ),
+        sw_b,
+    )
     pred_mod.generate_review_pool(con, sw_a, pa_out, threshold_weight=0.0, pool_size=10, seed=42)
     pred_mod.generate_review_pool(con, sw_b, pb_out, threshold_weight=0.0, pool_size=10, seed=42)
     assert pq.read_table(pa_out).column("pair_id").to_pylist() == pq.read_table(pb_out).column("pair_id").to_pylist()
@@ -680,7 +1049,10 @@ def test_single_source_pool_rescore_canonical_pair_id_and_left_join_flips(epheme
     curr_empty = tmp_path / "curr_empty.parquet"
     pq.write_table(pa.table({"pair_id": pa.array([1, 2], type=pa.uint64()), "match_weight": [2.0, -2.0]}), prev_lj)
     pq.write_table(pa.table({"pair_id": pa.array([2], type=pa.uint64()), "match_weight": [-2.0]}), curr_lj)
-    pq.write_table(pa.table({"pair_id": pa.array([], type=pa.uint64()), "match_weight": pa.array([], type=pa.float64())}), curr_empty)
+    pq.write_table(
+        pa.table({"pair_id": pa.array([], type=pa.uint64()), "match_weight": pa.array([], type=pa.float64())}),
+        curr_empty,
+    )
     assert compute_pool_flip_rate(con, prev_lj, curr_lj, threshold_weight=0.0) == (1, 0.5)
     assert compute_pool_flip_rate(con, prev_lj, curr_empty, threshold_weight=0.0) == (1, 0.5)
 
@@ -690,7 +1062,9 @@ def test_predict_job_full_mode_retains_pool_floor_and_negative_center(tmp_path: 
     with ProjectStore(tmp_path / "proj_floor_band") as st:
         st.initialize_layout("FloorBand")
         scon = st.get_duckdb_connection()
-        scon.execute("CREATE TABLE norm_f (unique_id BIGINT, fn VARCHAR, sn VARCHAR); INSERT INTO norm_f VALUES (1, 'A', 'S'), (2, 'B', 'S'), (3, 'A', 'S');")
+        scon.execute(
+            "CREATE TABLE norm_f (unique_id BIGINT, fn VARCHAR, sn VARCHAR); INSERT INTO norm_f VALUES (1, 'A', 'S'), (2, 'B', 'S'), (3, 'A', 'S');"
+        )
         cmp_fn = {
             "output_column_name": "fn",
             "comparison_levels": [
@@ -699,8 +1073,18 @@ def test_predict_job_full_mode_retains_pool_floor_and_negative_center(tmp_path: 
                 {"sql_condition": "ELSE", "m_probability": 0.05, "u_probability": 0.95},
             ],
         }
-        mvc_0 = {"link_type": "dedupe_only", "probability_two_random_records_match": 0.35, "blocking_rules_to_generate_predictions": ["l.sn = r.sn"], "comparisons": [cmp_fn]}
-        mvc_neg = {"link_type": "dedupe_only", "probability_two_random_records_match": 0.01, "blocking_rules_to_generate_predictions": ["l.sn = r.sn"], "comparisons": [cmp_fn]}
+        mvc_0 = {
+            "link_type": "dedupe_only",
+            "probability_two_random_records_match": 0.35,
+            "blocking_rules_to_generate_predictions": ["l.sn = r.sn"],
+            "comparisons": [cmp_fn],
+        }
+        mvc_neg = {
+            "link_type": "dedupe_only",
+            "probability_two_random_records_match": 0.01,
+            "blocking_rules_to_generate_predictions": ["l.sn = r.sn"],
+            "comparisons": [cmp_fn],
+        }
         st.write_config({"blocking": ["l.sn = r.sn"], "comparisons": [cmp_fn]})
         with st.get_sqlite_session() as s:
             s.add_all(
@@ -712,12 +1096,20 @@ def test_predict_job_full_mode_retains_pool_floor_and_negative_center(tmp_path: 
                 ]
             )
             s.commit()
-        pred_mod.run_predict_job(JobContext("jf0", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "jf0", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1}, st, threading.Event()
+            )
+        )
         bhash = pred_mod.compute_blocking_hash(scon, {"norm_f": "norm_f"}, ["l.sn = r.sn"])
         p_v1 = pq.read_table(st.project_dir / "pairs" / bhash / "pool" / "review_pool_v1.parquet")
         assert any(-6.0 <= float(w) < -4.0 for w in p_v1.column("match_weight").to_pylist())
 
-        pred_mod.run_predict_job(JobContext("jf_neg", "score_full", {"mode": "full", "model_version": "v2", "num_chunks": 1}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "jf_neg", "score_full", {"mode": "full", "model_version": "v2", "num_chunks": 1}, st, threading.Event()
+            )
+        )
         p_v2 = pq.read_table(st.project_dir / "pairs" / bhash / "pool" / "review_pool_v2.parquet")
         assert all(-14.5 <= float(w) <= -2.5 for w in p_v2.column("match_weight").to_pylist())
         assert p_v2.num_rows == 2
@@ -726,13 +1118,29 @@ def test_predict_job_full_mode_retains_pool_floor_and_negative_center(tmp_path: 
 def test_part_sort_key_and_resolve_scored_paths_variants(tmp_path: Path) -> None:
     """Verify _part_sort_key ordering across slice/part formats and _resolve_scored_paths error/glob paths."""
     # Arrange
-    names = ["beta.parquet", "foo_part_10.parquet", "blocked_slice_10_part_1.parquet", "blocked_slice_2_part_10.parquet", "scored_slice_2_part_2.parquet", "foo_part_2.parquet", "alpha.parquet"]
+    names = [
+        "beta.parquet",
+        "foo_part_10.parquet",
+        "blocked_slice_10_part_1.parquet",
+        "blocked_slice_2_part_10.parquet",
+        "scored_slice_2_part_2.parquet",
+        "foo_part_2.parquet",
+        "alpha.parquet",
+    ]
 
     # Act
     ordered = [p.name for p in sorted((tmp_path / n for n in names), key=pred_mod._part_sort_key)]
 
     # Assert
-    assert ordered == ["alpha.parquet", "beta.parquet", "foo_part_2.parquet", "foo_part_10.parquet", "scored_slice_2_part_2.parquet", "blocked_slice_2_part_10.parquet", "blocked_slice_10_part_1.parquet"]
+    assert ordered == [
+        "alpha.parquet",
+        "beta.parquet",
+        "foo_part_2.parquet",
+        "foo_part_10.parquet",
+        "scored_slice_2_part_2.parquet",
+        "blocked_slice_2_part_10.parquet",
+        "blocked_slice_10_part_1.parquet",
+    ]
 
     f1 = tmp_path / "scored_slice_1_part_2.parquet"
     f2 = tmp_path / "scored_slice_1_part_10.parquet"
@@ -741,8 +1149,13 @@ def test_part_sort_key_and_resolve_scored_paths_variants(tmp_path: Path) -> None
     pq.write_table(pa.table({"match_weight": [2.0]}), f2)
     tmp_ignored.write_bytes(b"not-parquet")
 
-    assert [p.name for p in pred_mod._resolve_scored_paths(tmp_path)] == ["scored_slice_1_part_2.parquet", "scored_slice_1_part_10.parquet"]
-    assert [p.name for p in pred_mod._resolve_scored_paths(str(tmp_path / "scored_slice_1_part_?.parquet"))] == ["scored_slice_1_part_2.parquet"]
+    assert [p.name for p in pred_mod._resolve_scored_paths(tmp_path)] == [
+        "scored_slice_1_part_2.parquet",
+        "scored_slice_1_part_10.parquet",
+    ]
+    assert [p.name for p in pred_mod._resolve_scored_paths(str(tmp_path / "scored_slice_1_part_?.parquet"))] == [
+        "scored_slice_1_part_2.parquet"
+    ]
     with pytest.raises(FileNotFoundError, match="does not exist"):
         pred_mod._resolve_scored_paths([f1, tmp_path / "missing.parquet"])
     with pytest.raises(FileNotFoundError, match="does not exist"):
@@ -751,7 +1164,9 @@ def test_part_sort_key_and_resolve_scored_paths_variants(tmp_path: Path) -> None
         pred_mod._resolve_scored_paths(123)  # type: ignore[arg-type]
 
 
-def test_generate_review_pool_validation_and_boundary_cases(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_generate_review_pool_validation_and_boundary_cases(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify generate_review_pool validation errors, same-source inference, boundary_width, and pool_size cap."""
     # Arrange
     con = ephemeral_duckdb_con
@@ -761,7 +1176,18 @@ def test_generate_review_pool_validation_and_boundary_cases(ephemeral_duckdb_con
     same_src = tmp_path / "same_src.parquet"
     pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2]}), no_mw)
     pq.write_table(pa.table({"match_weight": [1.0], "col_a": [1]}), no_uid)
-    pq.write_table(pa.table({"source_dataset_l": ["a"] * 5, "source_dataset_r": ["a"] * 5, "unique_id_l": [1, 2, 3, 4, 5], "unique_id_r": [6, 7, 8, 9, 10], "match_weight": [-1.0, 2.0, 3.0, 5.0, 5.01]}), same_src)
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["a"] * 5,
+                "source_dataset_r": ["a"] * 5,
+                "unique_id_l": [1, 2, 3, 4, 5],
+                "unique_id_r": [6, 7, 8, 9, 10],
+                "match_weight": [-1.0, 2.0, 3.0, 5.0, 5.01],
+            }
+        ),
+        same_src,
+    )
 
     # Act & Assert: validation guards
     with pytest.raises(ValueError, match=r"must end with '\.parquet'"):
@@ -773,24 +1199,32 @@ def test_generate_review_pool_validation_and_boundary_cases(ephemeral_duckdb_con
 
     # Act & Assert: same-source inference uses bare join_key, boundary_width inclusive, pool_size cap
     out_same = tmp_path / "out_same.parquet"
-    pred_mod.generate_review_pool(con, same_src, out_same, threshold_weight=2.0, boundary_width=3.0, pool_size=10, seed=42)
+    pred_mod.generate_review_pool(
+        con, same_src, out_same, threshold_weight=2.0, boundary_width=3.0, pool_size=10, seed=42
+    )
     t_same = pq.read_table(out_same)
     assert t_same.column("unique_id_l").to_pylist() == [1, 2, 3, 4]
     assert t_same.column("join_key_l").to_pylist() == [1, 2, 3, 4]
 
     out_cap = tmp_path / "out_cap.parquet"
-    pred_mod.generate_review_pool(con, same_src, out_cap, threshold_weight=2.0, boundary_width=3.0, pool_size=2, seed=42)
+    pred_mod.generate_review_pool(
+        con, same_src, out_cap, threshold_weight=2.0, boundary_width=3.0, pool_size=2, seed=42
+    )
     assert pq.read_table(out_cap).num_rows == 2
 
     # Missing source_dataset_l -> single-source inference False
     one_src = tmp_path / "one_src.parquet"
     out_one = tmp_path / "out_one.parquet"
-    pq.write_table(pa.table({"source_dataset_r": ["b"], "unique_id_l": [1], "unique_id_r": [2], "match_weight": [0.0]}), one_src)
+    pq.write_table(
+        pa.table({"source_dataset_r": ["b"], "unique_id_l": [1], "unique_id_r": [2], "match_weight": [0.0]}), one_src
+    )
     pred_mod.generate_review_pool(con, one_src, out_one, threshold_weight=0.0, pool_size=5)
     assert pq.read_table(out_one).column("join_key_l").to_pylist() == [1]
 
 
-def test_score_pairs_chunked_inputs_legacy_ckpt_and_defaults(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_score_pairs_chunked_inputs_legacy_ckpt_and_defaults(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify score_pairs_chunked linker guard, empty dir, single file, default threshold, and legacy score checkpoint."""
     # Arrange
     con = ephemeral_duckdb_con
@@ -828,7 +1262,14 @@ def test_score_pairs_chunked_inputs_legacy_ckpt_and_defaults(ephemeral_duckdb_co
 
         # Legacy "score" checkpoint hits cache when target is valid and non-empty
         ctx.record_checkpoint("score", "slice_1_part_1", str(out_single[0]), 1, 1)
-        out_cached = pred_mod.score_pairs_chunked(con, empty_bdir, sdir, linker=MagicMock(), ctx=ctx, blocked_files=[bfile, tmp_path / "blocked_slice_1_part_99.tmp.parquet"])
+        out_cached = pred_mod.score_pairs_chunked(
+            con,
+            empty_bdir,
+            sdir,
+            linker=MagicMock(),
+            ctx=ctx,
+            blocked_files=[bfile, tmp_path / "blocked_slice_1_part_99.tmp.parquet"],
+        )
         assert out_cached == out_single
         assert len(seen_thresh) == 1
 
@@ -838,13 +1279,23 @@ def test_score_pairs_chunked_inputs_legacy_ckpt_and_defaults(ephemeral_duckdb_co
         assert len(seen_thresh) == 2
 
 
-def test_resolve_predict_model_prior_pool_and_settings_edge_cases(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_resolve_predict_model_prior_pool_and_settings_edge_cases(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify _resolve_predict_model, _pool_link_type_matches, _find_prior_pool, and _build_predict_settings edge cases."""
     # Arrange
     with ProjectStore(tmp_path / "proj_mod_edge") as st:
         st.initialize_layout("ModEdge")
         with st.get_sqlite_session() as s:
-            s.add(ModelVersion(version="v1", kind="em", applied=True, threshold_weight=None, settings_json={"comparisons": [_sn_cmp()], "__fuse_splink_version": "5.0.0"}))
+            s.add(
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    applied=True,
+                    threshold_weight=None,
+                    settings_json={"comparisons": [_sn_cmp()], "__fuse_splink_version": "5.0.0"},
+                )
+            )
             s.commit()
         ctx = JobContext("j_me", "score_pool", {}, st, threading.Event())
 
@@ -880,29 +1331,59 @@ def test_resolve_predict_model_prior_pool_and_settings_edge_cases(ephemeral_duck
     con.execute("CREATE TABLE s_edge (unique_id BIGINT, surname VARCHAR); INSERT INTO s_edge VALUES (1, 'Smith')")
     with pytest.raises(ValueError, match="Comparisons are required"):
         pred_mod._build_predict_settings(con, None, {}, "s_edge", "dedupe_only", ["l.surname = r.surname"])
-    mv_ver = ModelVersion(version="v1", kind="em", applied=True, settings_json={"comparisons": [_sn_cmp()], "__fuse_splink_version": "5.0.0", "link_type": "dedupe_only"})
-    s_auto = pred_mod._build_predict_settings(con, mv_ver, {"comparisons": [_sn_cmp()]}, "s_edge", "link_only", ["l.surname = r.surname"], num_tables=None)
+    mv_ver = ModelVersion(
+        version="v1",
+        kind="em",
+        applied=True,
+        settings_json={"comparisons": [_sn_cmp()], "__fuse_splink_version": "5.0.0", "link_type": "dedupe_only"},
+    )
+    s_auto = pred_mod._build_predict_settings(
+        con, mv_ver, {"comparisons": [_sn_cmp()]}, "s_edge", "link_only", ["l.surname = r.surname"], num_tables=None
+    )
     assert "__fuse_splink_version" not in s_auto
     assert s_auto["link_type"] == "link_only"
 
 
-def test_pool_helpers_exact_tuples_and_defaults(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pool_helpers_exact_tuples_and_defaults(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _part_sort_key exact tuples, _jk_expr multi_source=False, _infer_pool_multi_source error, and pool defaults."""
     # Arrange
     con = ephemeral_duckdb_con
     assert pred_mod._part_sort_key(tmp_path / "foo_part_5.parquet") == (0, 5, "foo_part_5.parquet")
     assert pred_mod._part_sort_key(tmp_path / "alpha.parquet") == (0, 0, "alpha.parquet")
-    assert pred_mod._jk_expr(["unique_id_l", "source_dataset_l"], {"unique_id_l": "unique_id_l", "source_dataset_l": "source_dataset_l"}, "l") == '"unique_id_l" AS "join_key_l"'
+    assert (
+        pred_mod._jk_expr(
+            ["unique_id_l", "source_dataset_l"],
+            {"unique_id_l": "unique_id_l", "source_dataset_l": "source_dataset_l"},
+            "l",
+        )
+        == '"unique_id_l" AS "join_key_l"'
+    )
 
     bad_pq = tmp_path / "bad.parquet"
     bad_pq.write_bytes(b"corrupt")
-    assert pred_mod._infer_pool_multi_source(con, [bad_pq], {"source_dataset_l": "sl", "source_dataset_r": "sr"}, None) is False
+    assert (
+        pred_mod._infer_pool_multi_source(con, [bad_pq], {"source_dataset_l": "sl", "source_dataset_r": "sr"}, None)
+        is False
+    )
 
     # Empty first file + non-empty second file kills sum(...) == -1; default threshold_weight=0.0 filters [-6, 6]
     emp_pq = tmp_path / "emp.parquet"
     dat_pq = tmp_path / "dat.parquet"
-    pq.write_table(pa.table({"unique_id_l": pa.array([], type=pa.int64()), "unique_id_r": pa.array([], type=pa.int64()), "match_weight": pa.array([], type=pa.float64())}), emp_pq)
-    pq.write_table(pa.table({"unique_id_l": [1, 2, 3], "unique_id_r": [4, 5, 6], "match_weight": [-6.5, 0.0, 6.5]}), dat_pq)
+    pq.write_table(
+        pa.table(
+            {
+                "unique_id_l": pa.array([], type=pa.int64()),
+                "unique_id_r": pa.array([], type=pa.int64()),
+                "match_weight": pa.array([], type=pa.float64()),
+            }
+        ),
+        emp_pq,
+    )
+    pq.write_table(
+        pa.table({"unique_id_l": [1, 2, 3], "unique_id_r": [4, 5, 6], "match_weight": [-6.5, 0.0, 6.5]}), dat_pq
+    )
     out_def = tmp_path / "out_def.parquet"
     pred_mod.generate_review_pool(con, [emp_pq, dat_pq], out_def)
     assert pq.read_table(out_def).column("unique_id_l").to_pylist() == [2]
@@ -913,7 +1394,9 @@ def test_pool_helpers_exact_tuples_and_defaults(ephemeral_duckdb_con: duckdb.Duc
     assert pq.read_table(out_neg).num_rows == 0
 
 
-def test_score_pairs_chunked_mtime_and_retention_defaults(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_score_pairs_chunked_mtime_and_retention_defaults(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _is_score_chunk_cached equal-mtime hit and score_pairs_chunked retention flags/overwrite/progress."""
     con = ephemeral_duckdb_con
     dat_pq = tmp_path / "dat_s.parquet"
@@ -955,14 +1438,23 @@ def test_score_pairs_chunked_mtime_and_retention_defaults(ephemeral_duckdb_con: 
         monkeypatch.setattr(ctx2, "report_progress", lambda u, t, **_kw: prog_s.append((u, t)))
         b2 = tmp_path / "blocked_slice_2_part_1.parquet"
         pq.write_table(pa.table({"unique_id_l": [3], "unique_id_r": [4], "match_weight": [1.0]}), b2)
-        pred_mod.score_pairs_chunked(con, tmp_path, tmp_path / "out_sp2", linker=fake_lnk, ctx=ctx2, blocked_files=[dat_pq, b2])
+        pred_mod.score_pairs_chunked(
+            con, tmp_path, tmp_path / "out_sp2", linker=fake_lnk, ctx=ctx2, blocked_files=[dat_pq, b2]
+        )
     assert sobj._retain_matching_columns is True
     assert sobj._retain_intermediate_calculation_columns is True
-    assert all(k["retain_matching_columns"] is False and k["retain_intermediate_calculation_columns"] is False and k["overwrite"] is True for k in seen_kw)
+    assert all(
+        k["retain_matching_columns"] is False
+        and k["retain_intermediate_calculation_columns"] is False
+        and k["overwrite"] is True
+        for k in seen_kw
+    )
     assert prog_s == [(700, 1000), (900, 1000)]
 
 
-def test_model_resolution_link_type_seed_and_prior_pool_ordering(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_model_resolution_link_type_seed_and_prior_pool_ordering(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify _resolve_predict_model empty-ver detail, _pool_link_type_matches seed bounds, and _find_prior_pool ordering."""
     # Arrange
     with ProjectStore(tmp_path / "proj_m_empty") as st:
@@ -972,7 +1464,15 @@ def test_model_resolution_link_type_seed_and_prior_pool_ordering(ephemeral_duckd
             pred_mod._resolve_predict_model(ctx, {})
 
         with st.get_sqlite_session() as s:
-            s.add(ModelVersion(version="", kind="em", applied=True, threshold_weight=0.0, settings_json={"comparisons": [_sn_cmp()]}))
+            s.add(
+                ModelVersion(
+                    version="",
+                    kind="em",
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json={"comparisons": [_sn_cmp()]},
+                )
+            )
             s.commit()
         with pytest.raises(FuseProblemError) as req_missing:
             pred_mod._resolve_predict_model(ctx, {"model_version": "2"})
@@ -996,7 +1496,16 @@ def test_model_resolution_link_type_seed_and_prior_pool_ordering(ephemeral_duckd
     pv1 = p_dir / "review_pool_v1.parquet"
     pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [0.0]}), pv1)
     pred_mod.write_pool_link_type(pv1, "dedupe_only", seed=10_000)
-    assert pred_mod._find_prior_pool(p_dir, ModelVersion(version="v3", parent_version="v1", kind="labels"), p_dir / "review_pool_v3.parquet", link_type="dedupe_only", seed=10_000) == pv1
+    assert (
+        pred_mod._find_prior_pool(
+            p_dir,
+            ModelVersion(version="v3", parent_version="v1", kind="labels"),
+            p_dir / "review_pool_v3.parquet",
+            link_type="dedupe_only",
+            seed=10_000,
+        )
+        == pv1
+    )
 
     solo_dir = tmp_path / "p_solo"
     solo_dir.mkdir()
@@ -1007,19 +1516,33 @@ def test_model_resolution_link_type_seed_and_prior_pool_ordering(ephemeral_duckd
 
     con = ephemeral_duckdb_con
     con.execute("CREATE TABLE s_t3 (unique_id BIGINT, surname VARCHAR)")
-    s3 = pred_mod._build_predict_settings(con, ModelVersion(version="v1", kind="em", settings_json={"comparisons": [_sn_cmp()], "link_type": "link_only"}), {}, "s_t3", "link_only", ["l.surname = r.surname"], num_tables=3)
+    s3 = pred_mod._build_predict_settings(
+        con,
+        ModelVersion(version="v1", kind="em", settings_json={"comparisons": [_sn_cmp()], "link_type": "link_only"}),
+        {},
+        "s_t3",
+        "link_only",
+        ["l.surname = r.surname"],
+        num_tables=3,
+    )
     assert s3["link_type"] == "link_only"
 
 
 _FINITE_MW_STRAT = st.floats(min_value=-20.0, max_value=20.0, allow_nan=False, allow_infinity=False, width=64)
 
 
-@given(weights=st.lists(st.tuples(_FINITE_MW_STRAT, _FINITE_MW_STRAT), min_size=1, max_size=40), tau_old=_FINITE_MW_STRAT, tau_new=_FINITE_MW_STRAT)
+@given(
+    weights=st.lists(st.tuples(_FINITE_MW_STRAT, _FINITE_MW_STRAT), min_size=1, max_size=40),
+    tau_old=_FINITE_MW_STRAT,
+    tau_new=_FINITE_MW_STRAT,
+)
 @example(weights=[(0.0, 0.0), (-1.5, -1.5), (2.5, 2.5)], tau_old=0.0, tau_new=0.0)
 @example(weights=[(1.0, 0.999999), (-2.0, -2.0)], tau_old=1.0, tau_new=1.0)
 @example(weights=[(0.0, 0.047346412799210924)], tau_old=0.0, tau_new=0.047346412799210924)
 @settings(deadline=None)
-def test_prop_compute_pool_flip_rate_invariants(weights: list[tuple[float, float]], tau_old: float, tau_new: float) -> None:
+def test_prop_compute_pool_flip_rate_invariants(
+    weights: list[tuple[float, float]], tau_old: float, tau_new: float
+) -> None:
     """Property: dual-threshold compute_pool_flip_rate satisfies [0, 1] bounds, identity, swap symmetry, and naive count."""
     n = len(weights)
     pair_ids = list(range(1, n + 1))
@@ -1033,18 +1556,44 @@ def test_prop_compute_pool_flip_rate_invariants(weights: list[tuple[float, float
     with tempfile.TemporaryDirectory() as td, duckdb.connect(":memory:") as con:
         old_pq = Path(td) / "pool_old.parquet"
         new_pq = Path(td) / "pool_new.parquet"
-        pq.write_table(pa.table({"pair_id": pa.array(pair_ids, type=pa.uint64()), "unique_id_l": uid_l, "unique_id_r": uid_r, "match_weight": old_mw}), old_pq)
-        pq.write_table(pa.table({"pair_id": pa.array(pair_ids, type=pa.uint64()), "unique_id_l": uid_l, "unique_id_r": uid_r, "match_weight": new_mw}), new_pq)
+        pq.write_table(
+            pa.table(
+                {
+                    "pair_id": pa.array(pair_ids, type=pa.uint64()),
+                    "unique_id_l": uid_l,
+                    "unique_id_r": uid_r,
+                    "match_weight": old_mw,
+                }
+            ),
+            old_pq,
+        )
+        pq.write_table(
+            pa.table(
+                {
+                    "pair_id": pa.array(pair_ids, type=pa.uint64()),
+                    "unique_id_l": uid_l,
+                    "unique_id_r": uid_r,
+                    "match_weight": new_mw,
+                }
+            ),
+            new_pq,
+        )
 
-        flips, rate = compute_pool_flip_rate(con, old_pq, new_pq, threshold_weight=tau_new, prev_threshold_weight=tau_old)
+        flips, rate = compute_pool_flip_rate(
+            con, old_pq, new_pq, threshold_weight=tau_new, prev_threshold_weight=tau_old
+        )
         assert 0.0 <= rate <= 1.0
         assert flips == expected_flips
         assert rate == pytest.approx(expected_rate, abs=1e-12)
 
-        id_flips, id_rate = compute_pool_flip_rate(con, old_pq, old_pq, threshold_weight=tau_old, prev_threshold_weight=tau_old)
+        id_flips, id_rate = compute_pool_flip_rate(
+            con, old_pq, old_pq, threshold_weight=tau_old, prev_threshold_weight=tau_old
+        )
         assert (id_flips, id_rate) == (0, 0.0)
 
-        swap_flips, swap_rate = compute_pool_flip_rate(con, new_pq, old_pq, threshold_weight=tau_old, prev_threshold_weight=tau_new)
+        swap_flips, swap_rate = compute_pool_flip_rate(
+            con, new_pq, old_pq, threshold_weight=tau_old, prev_threshold_weight=tau_new
+        )
         assert swap_flips == flips
         assert swap_rate == pytest.approx(rate, abs=1e-12)
 
@@ -1085,7 +1634,9 @@ def _reference_mutual_best_peel(edges: list[tuple[Any, Any, float, float, int]],
     return matched
 
 
-def test_f100_single_source_sbl_monotonic_chain_o1_sql_and_all_ties_parity(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_f100_single_source_sbl_monotonic_chain_o1_sql_and_all_ties_parity(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify F-100: single-source SBL solves long monotonic chains in O(1) SQL queries with exact parity across all ties_methods."""
     from fused_engine.splink_layer import cluster as sbl_mod
 
@@ -1122,13 +1673,28 @@ def test_f100_single_source_sbl_monotonic_chain_o1_sql_and_all_ties_parity(ephem
         assert cmap[i + 1] == str(i)
 
     # Exact parity against reference mutual-best peeling across all 4 ties_methods on a complex int graph
-    raw_edges = [(1, 2, 10.0, 0.99), (2, 3, 8.0, 0.95), (3, 4, 8.0, 0.95), (4, 5, 6.0, 0.90), (5, 6, 6.0, 0.92), (5, 10, 6.0, 0.92), (7, 8, 5.0, 0.85), (7, 9, 5.0, 0.85), (8, 9, 5.0, 0.85), (11, 12, 4.0, 0.80)]
+    raw_edges = [
+        (1, 2, 10.0, 0.99),
+        (2, 3, 8.0, 0.95),
+        (3, 4, 8.0, 0.95),
+        (4, 5, 6.0, 0.90),
+        (5, 6, 6.0, 0.92),
+        (5, 10, 6.0, 0.92),
+        (7, 8, 5.0, 0.85),
+        (7, 9, 5.0, 0.85),
+        (8, 9, 5.0, 0.85),
+        (11, 12, 4.0, 0.80),
+    ]
     con.execute("CREATE TABLE par_nodes AS SELECT range::INT AS unique_id FROM range(1, 14)")
-    con.execute("CREATE TABLE par_edges (unique_id_l INT, unique_id_r INT, match_weight DOUBLE, match_probability DOUBLE)")
+    con.execute(
+        "CREATE TABLE par_edges (unique_id_l INT, unique_id_r INT, match_weight DOUBLE, match_probability DOUBLE)"
+    )
     con.executemany("INSERT INTO par_edges VALUES (?, ?, ?, ?)", raw_edges)
     hashed = {
         (int(u), int(v)): int(tb)
-        for u, v, tb in con.execute("SELECT LEAST(unique_id_l, unique_id_r), GREATEST(unique_id_l, unique_id_r), hash(LEAST(unique_id_l, unique_id_r), GREATEST(unique_id_l, unique_id_r), 77) FROM par_edges").fetchall()
+        for u, v, tb in con.execute(
+            "SELECT LEAST(unique_id_l, unique_id_r), GREATEST(unique_id_l, unique_id_r), hash(LEAST(unique_id_l, unique_id_r), GREATEST(unique_id_l, unique_id_r), 77) FROM par_edges"
+        ).fetchall()
     }
     ref_in = [(min(u, v), max(u, v), w, p, hashed[(min(u, v), max(u, v))]) for u, v, w, p in raw_edges]
 
@@ -1142,7 +1708,9 @@ def test_f100_single_source_sbl_monotonic_chain_o1_sql_and_all_ties_parity(ephem
         assert got == expected, f"Parity mismatch for ties_method={ties!r}"
 
 
-def test_f119_sbl_single_source_colon_ids_not_misclassified_as_multisource(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+def test_f119_sbl_single_source_colon_ids_not_misclassified_as_multisource(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
     """Verify F-119: cluster_single_best_links_standalone(is_multisource=False) preserves same-prefix colon UIDs as single-source matches."""
     from fused_engine.splink_layer import cluster as sbl_mod
 
@@ -1184,7 +1752,15 @@ def test_f001_resolve_predict_model_rejects_nonexistent_and_blank_explicit_versi
     with ProjectStore(tmp_path / "proj_f001_pred") as st:
         st.initialize_layout("F001Pred")
         with st.get_sqlite_session() as s:
-            s.add(ModelVersion(version="v1", kind="em", applied=True, threshold_weight=1.5, settings_json={"comparisons": [_sn_cmp()]}))
+            s.add(
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    applied=True,
+                    threshold_weight=1.5,
+                    settings_json={"comparisons": [_sn_cmp()]},
+                )
+            )
             s.commit()
         ctx = JobContext("j_f001", "score_full", {}, st, threading.Event())
 

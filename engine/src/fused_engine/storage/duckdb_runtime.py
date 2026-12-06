@@ -19,7 +19,18 @@ import duckdb
 
 from fused_engine.errors import FuseProblemError
 from fused_engine.governor import MIN_DUCKDB_MEMORY_BYTES
-from fused_engine.sqlutil import copy_parquet_atomic, drop_rel, escape_identifier, format_mapped_select_cols, is_valid_parquet, project_select_sql, resolve_resources_dir, resolve_source_column_mapping, sql_str, table_exists
+from fused_engine.sqlutil import (
+    copy_parquet_atomic,
+    drop_rel,
+    escape_identifier,
+    format_mapped_select_cols,
+    is_valid_parquet,
+    project_select_sql,
+    resolve_resources_dir,
+    resolve_source_column_mapping,
+    sql_str,
+    table_exists,
+)
 from fused_engine.storage.models import canonical_model_version_id, version_variants
 
 logger = logging.getLogger(__name__)
@@ -58,7 +69,10 @@ def _protected_temp_paths(store: Any) -> set[Path]:
     placeholders = ", ".join("?" for _ in _RESUMABLE_JOB_STATUSES)
     try:
         with closing(sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as con:
-            for (jid,) in con.execute(f"SELECT id FROM jobs WHERE status IN ({placeholders})", _RESUMABLE_JOB_STATUSES).fetchall():  # noqa: S608
+            for (jid,) in con.execute(
+                f"SELECT id FROM jobs WHERE status IN ({placeholders})",  # noqa: S608
+                _RESUMABLE_JOB_STATUSES,
+            ).fetchall():
                 protected.add((temp_dir / f"train_ckpt_{jid}.json").resolve())
                 protected.add((temp_dir / f"retrain_ckpt_{jid}.json").resolve())
             rows = con.execute(
@@ -171,13 +185,19 @@ def load_bundled_extensions(con: duckdb.DuckDBPyConnection) -> None:
                 con.execute(f"LOAD {sql_str(ef)};")
             except Exception as exc:
                 msg = f"Failed to load bundled DuckDB extension '{name}' from '{ef}' for DuckDB v{ver}: {exc}"
-                raise _ext_err("DUCKDB_EXTENSION_ABI_MISMATCH", msg, f"Bundle '{name}.duckdb_extension' compiled for DuckDB v{ver}.") from exc
+                raise _ext_err(
+                    "DUCKDB_EXTENSION_ABI_MISMATCH",
+                    msg,
+                    f"Bundle '{name}.duckdb_extension' compiled for DuckDB v{ver}.",
+                ) from exc
         elif app_dir is not None:
             msg = f"Bundled DuckDB extension '{name}.duckdb_extension' is missing under '{app_dir}' for DuckDB v{ver}."
             raise _ext_err("DUCKDB_EXTENSION_MISSING", msg, reinstall)
 
 
-def apply_governor_limits(store: Any, con: duckdb.DuckDBPyConnection | None = None, estimated_spill_bytes: int = 0) -> None:
+def apply_governor_limits(
+    store: Any, con: duckdb.DuckDBPyConnection | None = None, estimated_spill_bytes: int = 0
+) -> None:
     if con is None and store._duckdb_con is None:
         return
     with nullcontext(con) if con is not None else closing(store.get_duckdb_cursor()) as tc:
@@ -209,7 +229,11 @@ def apply_governor_limits(store: Any, con: duckdb.DuckDBPyConnection | None = No
 
 def _ver_key(path: Path) -> tuple[int, int, str]:
     s = path.stem if path.suffix == ".parquet" else path.name
-    v = s[1:] if s.startswith("v") and s[1:].isascii() and s[1:].isdigit() else (r if "_v" in s and (r := s.rsplit("_v", 1)[1]).isascii() and r.isdigit() else "")
+    v = (
+        s[1:]
+        if s.startswith("v") and s[1:].isascii() and s[1:].isdigit()
+        else (r if "_v" in s and (r := s.rsplit("_v", 1)[1]).isascii() and r.isdigit() else "")
+    )
     return (1, int(v), s) if v else (0, 0, s)
 
 
@@ -225,18 +249,28 @@ def _mount_view(con: duckdb.DuckDBPyConnection, name: str, select_sql: str, moun
         mounted.append(name)
 
 
-def _try_mount_view(con: duckdb.DuckDBPyConnection, name: str, select_sql: str, artifact: Path, mounted: list[str]) -> bool:
+def _try_mount_view(
+    con: duckdb.DuckDBPyConnection, name: str, select_sql: str, artifact: Path, mounted: list[str]
+) -> bool:
     try:
         _mount_view(con, name, select_sql, mounted)
         return True
     except duckdb.ConnectionException:
         raise
     except Exception as exc:
-        logger.warning("Failed to hydrate view %s from %s: %s", name, artifact, exc, extra={"structured_data": {"view": name, "artifact": str(artifact)}})
+        logger.warning(
+            "Failed to hydrate view %s from %s: %s",
+            name,
+            artifact,
+            exc,
+            extra={"structured_data": {"view": name, "artifact": str(artifact)}},
+        )
         return False
 
 
-def _sync_active_view(con: duckdb.DuckDBPyConnection, name: str, chosen_sql: str | None, artifact: Path, mounted: list[str]) -> None:
+def _sync_active_view(
+    con: duckdb.DuckDBPyConnection, name: str, chosen_sql: str | None, artifact: Path, mounted: list[str]
+) -> None:
     if chosen_sql:
         _try_mount_view(con, name, chosen_sql, artifact, mounted)
         return
@@ -245,7 +279,13 @@ def _sync_active_view(con: duckdb.DuckDBPyConnection, name: str, chosen_sql: str
     except duckdb.ConnectionException:
         raise
     except Exception as exc:
-        logger.warning("Failed to drop stale %s view in %s: %s", name, artifact, exc, extra={"structured_data": {"view": name, "artifact": str(artifact)}})
+        logger.warning(
+            "Failed to drop stale %s view in %s: %s",
+            name,
+            artifact,
+            exc,
+            extra={"structured_data": {"view": name, "artifact": str(artifact)}},
+        )
 
 
 def _record_hydrated_view(store: Any, view_name: str) -> None:
@@ -264,7 +304,12 @@ def _hydrate_sources(tc: duckdb.DuckDBPyConnection, sdir: Path, cfg: dict[str, A
             cmap = resolve_source_column_mapping(cfg_srcs, pq_f.stem, cols)
             if "__row" not in cols and cols and "file_row_number" not in {c.lower() for c in cols}:
                 sel = ", ".join(format_mapped_select_cols(cols, cmap))
-                _mount_view(tc, vn, f"SELECT file_row_number + 1 AS __row, {sel} FROM read_parquet({sql_str(rpq)}, file_row_number=true)", mounted)  # noqa: S608
+                _mount_view(
+                    tc,
+                    vn,
+                    f"SELECT file_row_number + 1 AS __row, {sel} FROM read_parquet({sql_str(rpq)}, file_row_number=true)",  # noqa: S608
+                    mounted,
+                )
             else:
                 # shortcut: uningested raw Parquets with a user file_row_number column lack persisted __row, re-ingest via IngestPipeline to persist __row.
                 sel = ", ".join(format_mapped_select_cols(cols, cmap)) if cols else "*"
@@ -274,7 +319,13 @@ def _hydrate_sources(tc: duckdb.DuckDBPyConnection, sdir: Path, cfg: dict[str, A
         except duckdb.ConnectionException:
             raise
         except Exception as exc:
-            logger.warning("Failed to hydrate source view %s from %s: %s", vn, rpq, exc, extra={"structured_data": {"view": vn, "artifact": str(rpq)}})
+            logger.warning(
+                "Failed to hydrate source view %s from %s: %s",
+                vn,
+                rpq,
+                exc,
+                extra={"structured_data": {"view": vn, "artifact": str(rpq)}},
+            )
 
 
 def _active_ver(cfg: dict[str, Any]) -> str:
@@ -288,7 +339,9 @@ def _bind_ver(by_ver: dict[str, str], prefix: str, d: str, sql: str) -> None:
         by_ver.setdefault(f"{prefix}v{int(d):04d}", sql)
 
 
-def _hydrate_cache(tc: duckdb.DuckDBPyConnection, cdir: Path, cfg: dict[str, Any], mounted: list[str], store: Any) -> None:
+def _hydrate_cache(
+    tc: duckdb.DuckDBPyConnection, cdir: Path, cfg: dict[str, Any], mounted: list[str], store: Any
+) -> None:
     by_ver: dict[str, str] = {}
     last_cs = ""
     av = _active_ver(cfg)
@@ -314,14 +367,22 @@ def _scored_bases(pdir: Path, ah: Any) -> list[Path]:
     if isinstance(ah, str) and (clean := ah.strip()):
         asc = pdir / clean / "scored"
         return [asc] if asc.is_dir() else []
-    return [b for b in (pdir / "scored", *(s / "scored" for s in pdir.iterdir() if s.is_dir() and s.name != "scored")) if b.is_dir()]
+    return [
+        b
+        for b in (pdir / "scored", *(s / "scored" for s in pdir.iterdir() if s.is_dir() and s.name != "scored"))
+        if b.is_dir()
+    ]
 
 
 def _pool_bases(pdir: Path, ah: Any) -> list[Path]:
     if isinstance(ah, str) and (clean := ah.strip()):
         ap = pdir / clean / "pool"
         return [ap] if ap.is_dir() else []
-    return [b for b in (pdir / "pool", *(s / "pool" for s in sorted(pdir.iterdir()) if s.is_dir() and s.name != "pool")) if b.is_dir()]
+    return [
+        b
+        for b in (pdir / "pool", *(s / "pool" for s in sorted(pdir.iterdir()) if s.is_dir() and s.name != "pool"))
+        if b.is_dir()
+    ]
 
 
 def _latest_scored_dir_files(files_with_base: list[tuple[Path, Path]]) -> list[Path]:
@@ -340,25 +401,46 @@ def scored_version_tags(model_version: str) -> list[str]:
 
 
 def find_scored_parquets(store: Any, model_version: str | None = None, *, fallback_any: bool = True) -> list[Path]:
-    if getattr(store, "in_memory", True) or not hasattr(store, "project_dir") or not (pdir := store.project_dir / "pairs").is_dir():
+    if (
+        getattr(store, "in_memory", True)
+        or not hasattr(store, "project_dir")
+        or not (pdir := store.project_dir / "pairs").is_dir()
+    ):
         return []
     ah = store.read_config().get("active_blocking_hash")
-    found_pairs = [(b, f) for b in _scored_bases(pdir, ah) for f in sorted(b.glob("**/*.parquet")) if f.is_file() and is_valid_parquet(f)]
+    found_pairs = [
+        (b, f)
+        for b in _scored_bases(pdir, ah)
+        for f in sorted(b.glob("**/*.parquet"))
+        if f.is_file() and is_valid_parquet(f)
+    ]
     if not found_pairs:
         return []
     if not model_version:
         return _latest_scored_dir_files(found_pairs)
     forms = scored_version_tags(model_version)
     tags = set(forms) | {f"scored_{f}" for f in forms}
-    scoped = [(b, f) for b, f in found_pairs if any(t in f.relative_to(b).parts or f.stem == t or f.stem.endswith(f"_{t}") for t in tags)]
-    return _latest_scored_dir_files(scoped) if scoped else (_latest_scored_dir_files(found_pairs) if fallback_any else [])
+    scoped = [
+        (b, f)
+        for b, f in found_pairs
+        if any(t in f.relative_to(b).parts or f.stem == t or f.stem.endswith(f"_{t}") for t in tags)
+    ]
+    return (
+        _latest_scored_dir_files(scoped) if scoped else (_latest_scored_dir_files(found_pairs) if fallback_any else [])
+    )
 
 
 def find_pool_parquets(store: Any, model_version: str | None = None, *, fallback_any: bool = True) -> list[Path]:
-    if getattr(store, "in_memory", True) or not hasattr(store, "project_dir") or not (pdir := store.project_dir / "pairs").is_dir():
+    if (
+        getattr(store, "in_memory", True)
+        or not hasattr(store, "project_dir")
+        or not (pdir := store.project_dir / "pairs").is_dir()
+    ):
         return []
     ah = store.read_config().get("active_blocking_hash")
-    found = [f for b in _pool_bases(pdir, ah) for f in sorted(b.glob("**/*.parquet")) if f.is_file() and is_valid_parquet(f)]
+    found = [
+        f for b in _pool_bases(pdir, ah) for f in sorted(b.glob("**/*.parquet")) if f.is_file() and is_valid_parquet(f)
+    ]
     if not found:
         return []
     if not model_version:
@@ -370,7 +452,9 @@ def find_pool_parquets(store: Any, model_version: str | None = None, *, fallback
 
 
 def _is_duckdb_view(con: Any, name: str) -> bool:
-    row = con.execute("SELECT 1 FROM duckdb_views() WHERE schema_name = 'main' AND view_name = ? LIMIT 1", [name]).fetchone()
+    row = con.execute(
+        "SELECT 1 FROM duckdb_views() WHERE schema_name = 'main' AND view_name = ? LIMIT 1", [name]
+    ).fetchone()
     return row is not None
 
 
@@ -388,23 +472,40 @@ def _parquet_list_sql(paths: list[Path]) -> str:
     return f"read_parquet([{', '.join(sql_str(p.resolve()) for p in paths)}], union_by_name=true)"
 
 
-def _find_model_scoped_source_for_con(con: Any, store: Any, model_version: str, *, fallback_any: bool, include_pool: bool) -> tuple[bool, str | None]:
+def _find_model_scoped_source_for_con(
+    con: Any, store: Any, model_version: str, *, fallback_any: bool, include_pool: bool
+) -> tuple[bool, str | None]:
     forms = scored_version_tags(model_version)
-    if hit := next((c for c in dict.fromkeys([*(f"scored_{f}" for f in forms), *forms]) if table_exists(con, c) and _allow_duckdb_scored_fallback(con, store, c)), None):
+    if hit := next(
+        (
+            c
+            for c in dict.fromkeys([*(f"scored_{f}" for f in forms), *forms])
+            if table_exists(con, c) and _allow_duckdb_scored_fallback(con, store, c)
+        ),
+        None,
+    ):
         return True, escape_identifier(hit)
     if include_pool and (pool_files := find_pool_parquets(store, model_version, fallback_any=fallback_any)):
         return True, _parquet_list_sql(pool_files)
-    has_other = bool(find_scored_parquets(store, None, fallback_any=True)) or bool(con.execute("SELECT 1 FROM information_schema.tables WHERE table_schema = 'main' AND regexp_matches(table_name, '^scored_v[0-9]+$') LIMIT 1").fetchone())
+    has_other = bool(find_scored_parquets(store, None, fallback_any=True)) or bool(
+        con.execute(
+            "SELECT 1 FROM information_schema.tables WHERE table_schema = 'main' AND regexp_matches(table_name, '^scored_v[0-9]+$') LIMIT 1"
+        ).fetchone()
+    )
     if not fallback_any and has_other:
         return True, None
     return False, None
 
 
-def find_scored_source_for_con(con: Any, store: Any, model_version: str | None = None, *, fallback_any: bool = True, include_pool: bool = False) -> str | None:
+def find_scored_source_for_con(
+    con: Any, store: Any, model_version: str | None = None, *, fallback_any: bool = True, include_pool: bool = False
+) -> str | None:
     if target_files := find_scored_parquets(store, model_version, fallback_any=fallback_any):
         return _parquet_list_sql(target_files)
     if model_version:
-        handled, scoped = _find_model_scoped_source_for_con(con, store, model_version, fallback_any=fallback_any, include_pool=include_pool)
+        handled, scoped = _find_model_scoped_source_for_con(
+            con, store, model_version, fallback_any=fallback_any, include_pool=include_pool
+        )
         if handled:
             return scoped
     if table_exists(con, "scored_pairs") and _allow_duckdb_scored_fallback(con, store, "scored_pairs"):
@@ -412,13 +513,19 @@ def find_scored_source_for_con(con: Any, store: Any, model_version: str | None =
     if include_pool:
         if pool_files := find_pool_parquets(store, model_version, fallback_any=fallback_any):
             return _parquet_list_sql(pool_files)
-        if fallback_any and table_exists(con, "review_pool") and _allow_duckdb_scored_fallback(con, store, "review_pool"):
+        if (
+            fallback_any
+            and table_exists(con, "review_pool")
+            and _allow_duckdb_scored_fallback(con, store, "review_pool")
+        ):
             return '"review_pool"'
     return None
 
 
 def _drop_stale_scored_views(tc: duckdb.DuckDBPyConnection, keep_views: set[str], pdir: Path) -> set[str]:
-    rows = tc.execute("SELECT view_name FROM duckdb_views() WHERE schema_name = 'main' AND regexp_matches(view_name, '^scored_v[0-9]+$')").fetchall()
+    rows = tc.execute(
+        "SELECT view_name FROM duckdb_views() WHERE schema_name = 'main' AND regexp_matches(view_name, '^scored_v[0-9]+$')"
+    ).fetchall()
     dropped: set[str] = set()
     for (vname,) in rows:
         vn = str(vname)
@@ -428,14 +535,26 @@ def _drop_stale_scored_views(tc: duckdb.DuckDBPyConnection, keep_views: set[str]
     return dropped
 
 
-def _mount_scored_version_dirs(tc: duckdb.DuckDBPyConnection, pdir: Path, cfg: dict[str, Any], mounted: list[str]) -> tuple[str | None, set[str]]:
-    sdirs = [p for b in _scored_bases(pdir, cfg.get("active_blocking_hash")) for p in b.iterdir() if p.is_dir()] if pdir.is_dir() else []
+def _mount_scored_version_dirs(
+    tc: duckdb.DuckDBPyConnection, pdir: Path, cfg: dict[str, Any], mounted: list[str]
+) -> tuple[str | None, set[str]]:
+    sdirs = (
+        [p for b in _scored_bases(pdir, cfg.get("active_blocking_hash")) for p in b.iterdir() if p.is_dir()]
+        if pdir.is_dir()
+        else []
+    )
     by_ver: dict[str, str] = {}
     mounted_vers: set[str] = set()
     last_ss, has_v, av = "", False, _active_ver(cfg)
     for vd in sorted(sdirs, key=_ver_key):
         vname = f"scored_{vd.name}"
-        if (vf := sorted(_valid_pqs(vd))) and _try_mount_view(tc, vname, sql := f"SELECT * FROM read_parquet([{', '.join(sql_str(p.resolve()) for p in vf)}], union_by_name=true)", vd, mounted):  # noqa: S608
+        if (vf := sorted(_valid_pqs(vd))) and _try_mount_view(
+            tc,
+            vname,
+            sql := f"SELECT * FROM read_parquet([{', '.join(sql_str(p.resolve()) for p in vf)}], union_by_name=true)",  # noqa: S608
+            vd,
+            mounted,
+        ):
             mounted_vers.add(vname)
             by_ver[vd.name] = by_ver[canonical_model_version_id(vd.name)] = last_ss = sql
             if (d := vd.name.removeprefix("v")).isascii() and d.isdigit():
@@ -447,7 +566,9 @@ def _mount_scored_version_dirs(tc: duckdb.DuckDBPyConnection, pdir: Path, cfg: d
     return chosen or None, mounted_vers
 
 
-def _hydrate_pairs(tc: duckdb.DuckDBPyConnection, pdir: Path, cfg: dict[str, Any], mounted: list[str], store: Any) -> None:
+def _hydrate_pairs(
+    tc: duckdb.DuckDBPyConnection, pdir: Path, cfg: dict[str, Any], mounted: list[str], store: Any
+) -> None:
     chosen, mounted_vers = _mount_scored_version_dirs(tc, pdir, cfg, mounted)
     _drop_stale_scored_views(tc, mounted_vers, pdir)
     store.clear_table_counts("scored_pairs")
@@ -474,12 +595,21 @@ def sync_scored_views_for_blocking_hash(store: Any) -> None:
 
 
 def _read_hydration_config(store: Any) -> dict[str, Any]:
-    if getattr(store, "_config_cache", None) is None and not getattr(store, "in_memory", False) and not store.sqlite_path.is_file():
+    if (
+        getattr(store, "_config_cache", None) is None
+        and not getattr(store, "in_memory", False)
+        and not store.sqlite_path.is_file()
+    ):
         return {}
     try:
         return dict(store.read_config() or {})
     except Exception as exc:
-        logger.warning("Failed to read project config from %s during view hydration: %s", store.sqlite_path, exc, extra={"structured_data": {"artifact": str(store.sqlite_path)}})
+        logger.warning(
+            "Failed to read project config from %s during view hydration: %s",
+            store.sqlite_path,
+            exc,
+            extra={"structured_data": {"artifact": str(store.sqlite_path)}},
+        )
         return {}
 
 
@@ -504,7 +634,14 @@ def hydrate_views(store: Any, con: duckdb.DuckDBPyConnection | None = None) -> l
     return mounted
 
 
-def write_parquet_atomic(store: Any, query_sql: str, target_path: Path | str, *, con: duckdb.DuckDBPyConnection | None = None, mount_view_as: str | None = None) -> int:
+def write_parquet_atomic(
+    store: Any,
+    query_sql: str,
+    target_path: Path | str,
+    *,
+    con: duckdb.DuckDBPyConnection | None = None,
+    mount_view_as: str | None = None,
+) -> int:
     if store.in_memory:
         with nullcontext(con) if con is not None else closing(store.get_duckdb_cursor()) as tc:
             if not mount_view_as:

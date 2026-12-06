@@ -65,7 +65,7 @@ fused-engine = "fused_engine.__main__:main"
 packages = ["src/fused_engine"]
 
 [tool.ruff]
-line-length = 240
+line-length = 120
 target-version = "py312"
 
 [tool.ruff.lint]

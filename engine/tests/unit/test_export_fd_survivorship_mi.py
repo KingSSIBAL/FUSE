@@ -19,7 +19,11 @@ from fused_engine.export import pool_rubin_rules, resolve_golden_record_fd_mpd
 def test_resolve_golden_record_preserves_clean_fd_valid_medoid() -> None:
     # Arrange
     columns = ("postcode", "city", "region")
-    records: list[dict[str, str | None]] = [{"postcode": "10001", "city": "New York", "region": "NY"}, {"postcode": "10001", "city": "New York", "region": None}, {"postcode": "90210", "city": "Beverly Hills", "region": "CA"}]
+    records: list[dict[str, str | None]] = [
+        {"postcode": "10001", "city": "New York", "region": "NY"},
+        {"postcode": "10001", "city": "New York", "region": None},
+        {"postcode": "90210", "city": "Beverly Hills", "region": "CA"},
+    ]
     valid_fd_tuples = [("10001", "New York", "NY"), ("90210", "Beverly Hills", "CA")]
 
     # Act
@@ -32,7 +36,11 @@ def test_resolve_golden_record_preserves_clean_fd_valid_medoid() -> None:
 def test_resolve_golden_record_prevents_franken_record_on_postcode_city_region() -> None:
     # Arrange: column-wise majority voting would emit invalid ("10001", "New York", "CA").
     columns = ("postcode", "city", "region")
-    records: list[dict[str, str | None]] = [{"postcode": "10001", "city": "New York", "region": "CA"}, {"postcode": "10001", "city": "Brooklyn", "region": "NY"}, {"postcode": "90210", "city": "New York", "region": "CA"}]
+    records: list[dict[str, str | None]] = [
+        {"postcode": "10001", "city": "New York", "region": "CA"},
+        {"postcode": "10001", "city": "Brooklyn", "region": "NY"},
+        {"postcode": "90210", "city": "New York", "region": "CA"},
+    ]
     valid_fd_tuples = [("10001", "New York", "NY"), ("90210", "Beverly Hills", "CA")]
 
     # Act
@@ -46,7 +54,11 @@ def test_resolve_golden_record_prevents_franken_record_on_postcode_city_region()
 def test_resolve_golden_record_repairs_medoid_with_null_using_fd_mpd() -> None:
     # Arrange
     columns = ("postcode", "city", "region")
-    records: list[dict[str, str | None]] = [{"postcode": "90210", "city": "Beverly Hills", "region": None}, {"postcode": "90210", "city": "Beverly Hills", "region": None}, {"postcode": "10001", "city": "New York", "region": "NY"}]
+    records: list[dict[str, str | None]] = [
+        {"postcode": "90210", "city": "Beverly Hills", "region": None},
+        {"postcode": "90210", "city": "Beverly Hills", "region": None},
+        {"postcode": "10001", "city": "New York", "region": "NY"},
+    ]
     valid_fd_tuples = [("10001", "New York", "NY"), ("90210", "Beverly Hills", "CA")]
 
     # Act
@@ -98,7 +110,12 @@ def test_resolve_golden_record_breaks_medoid_agree_tie_by_non_null_count() -> No
     # Arrange: rec 0 (agree=1, non_null=1) ties rec 1 (agree=1, non_null=2) on agree;
     # if non_null tie-break were ignored, rec 0 would win and null-fill b="w" instead of keeping b="y".
     columns = ("a", "b")
-    records: list[dict[str, str | None]] = [{"a": "x", "b": None}, {"a": "x", "b": "y"}, {"a": "z", "b": "w"}, {"a": "q", "b": "w"}]
+    records: list[dict[str, str | None]] = [
+        {"a": "x", "b": None},
+        {"a": "x", "b": "y"},
+        {"a": "z", "b": "w"},
+        {"a": "q", "b": "w"},
+    ]
 
     # Act
     golden = resolve_golden_record_fd_mpd(records, columns, valid_fd_tuples=None)
@@ -172,14 +189,26 @@ def test_resolve_golden_record_validation_and_empty_columns() -> None:
         resolve_golden_record_fd_mpd([{"postcode": None}], ("postcode",), valid_fd_tuples=[])
 
     with pytest.raises(ValueError, match="FD tuple length"):
-        resolve_golden_record_fd_mpd([{"postcode": "10001", "city": None}], ("postcode", "city"), valid_fd_tuples=[("10001",)])
+        resolve_golden_record_fd_mpd(
+            [{"postcode": "10001", "city": None}], ("postcode", "city"), valid_fd_tuples=[("10001",)]
+        )
 
 
 def test_resolve_golden_record_nested_list_struct_and_canonical_tie_break() -> None:
     """Verify W3-S2-09 LIST/STRUCT/set/bytearray hashability and W3-S3-05 order-independent canonical tie-breaking."""
     cols = ("tags", "meta", "raw_set", "buf")
-    r_a: dict[str, Any] = {"tags": ["b", "c"], "meta": {"z": 2, "a": [1]}, "raw_set": {"y", "x"}, "buf": bytearray(b"zz")}
-    r_b: dict[str, Any] = {"tags": ["a", "b"], "meta": {"a": [1], "z": 1}, "raw_set": {"x", "y"}, "buf": bytearray(b"aa")}
+    r_a: dict[str, Any] = {
+        "tags": ["b", "c"],
+        "meta": {"z": 2, "a": [1]},
+        "raw_set": {"y", "x"},
+        "buf": bytearray(b"zz"),
+    }
+    r_b: dict[str, Any] = {
+        "tags": ["a", "b"],
+        "meta": {"a": [1], "z": 1},
+        "raw_set": {"x", "y"},
+        "buf": bytearray(b"aa"),
+    }
     r_null: dict[str, Any] = {"tags": ["a", "b"], "meta": None, "raw_set": {"x", "y"}, "buf": None}
 
     # Exact symmetric tie between r_a and r_b -> canonical serialized representation picks r_b regardless of input order.
@@ -191,8 +220,12 @@ def test_resolve_golden_record_nested_list_struct_and_canonical_tie_break() -> N
     assert g_fill == {"tags": ["a", "b"], "meta": {"a": [1], "z": 1}}
 
     fds = [(["a", "b"], {"k": "zeta"}), (["a", "b"], {"k": "alpha"})]
-    assert resolve_golden_record_fd_mpd([{"tags": ["a", "b"], "meta": None}], ("tags", "meta"), valid_fd_tuples=fds) == {"tags": ["a", "b"], "meta": {"k": "alpha"}}
-    assert resolve_golden_record_fd_mpd([{"tags": ["a", "b"], "meta": None}], ("tags", "meta"), valid_fd_tuples=list(reversed(fds))) == {"tags": ["a", "b"], "meta": {"k": "alpha"}}
+    assert resolve_golden_record_fd_mpd(
+        [{"tags": ["a", "b"], "meta": None}], ("tags", "meta"), valid_fd_tuples=fds
+    ) == {"tags": ["a", "b"], "meta": {"k": "alpha"}}
+    assert resolve_golden_record_fd_mpd(
+        [{"tags": ["a", "b"], "meta": None}], ("tags", "meta"), valid_fd_tuples=list(reversed(fds))
+    ) == {"tags": ["a", "b"], "meta": {"k": "alpha"}}
 
 
 def test_pool_rubin_rules_exact_arithmetic() -> None:
@@ -250,7 +283,12 @@ def test_pool_rubin_rules_validation_guards(estimates: list[float], within_varia
         pool_rubin_rules(estimates, within_variances)
 
 
-_CELL_STRAT: st.SearchStrategy[Any] = st.one_of(st.none(), st.sampled_from(["a", "b", "c"]), st.lists(st.sampled_from(["x", "y"]), max_size=2), st.dictionaries(st.sampled_from(["k1", "k2"]), st.integers(0, 3), max_size=2))
+_CELL_STRAT: st.SearchStrategy[Any] = st.one_of(
+    st.none(),
+    st.sampled_from(["a", "b", "c"]),
+    st.lists(st.sampled_from(["x", "y"]), max_size=2),
+    st.dictionaries(st.sampled_from(["k1", "k2"]), st.integers(0, 3), max_size=2),
+)
 
 
 @given(
@@ -259,7 +297,9 @@ _CELL_STRAT: st.SearchStrategy[Any] = st.one_of(st.none(), st.sampled_from(["a",
     perm_seed=st.integers(0, 1000),
 )
 @settings(max_examples=40, deadline=None)
-def test_prop_resolve_golden_record_permutation_invariance_and_fd_validity(records: list[dict[str, Any]], fd_tuples: list[tuple[Any, Any]] | None, perm_seed: int) -> None:
+def test_prop_resolve_golden_record_permutation_invariance_and_fd_validity(
+    records: list[dict[str, Any]], fd_tuples: list[tuple[Any, Any]] | None, perm_seed: int
+) -> None:
     """Property (W3-S3-06): survivorship is permutation-invariant across records & valid_fd_tuples, supports LIST/STRUCT, and emits FD-valid tuples."""
     import random
 
@@ -279,7 +319,16 @@ def test_prop_resolve_golden_record_permutation_invariance_and_fd_validity(recor
         assert (g1["c1"], g1["c2"]) in fd_tuples
 
 
-@given(pairs=st.lists(st.tuples(st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False), st.floats(min_value=0.0, max_value=1e4, allow_nan=False, allow_infinity=False)), min_size=2, max_size=10))
+@given(
+    pairs=st.lists(
+        st.tuples(
+            st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False),
+            st.floats(min_value=0.0, max_value=1e4, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=2,
+        max_size=10,
+    )
+)
 @settings(max_examples=40, deadline=None)
 def test_prop_pool_rubin_rules_variance_bounds_and_strict_json(pairs: list[tuple[float, float]]) -> None:
     """Property (W3-S3-06): Rubin's Rules satisfies T >= U_bar >= 0, df >= M - 1 when finite, df is None when B == 0 or overflow, and strict JSON safety."""
@@ -314,7 +363,9 @@ def test_parse_survivorship_config_and_all_column_strategies() -> None:
     default_cfg = parse_survivorship_config(None)
     assert default_cfg.default_strategy == "medoid"
     assert parse_survivorship_config({"survivorship": default_cfg}) is default_cfg
-    parsed = parse_survivorship_config({"survivorship": {"enabled": True, "default_strategy": "most_frequent", "source_priority": ["a", "b"]}})
+    parsed = parse_survivorship_config(
+        {"survivorship": {"enabled": True, "default_strategy": "most_frequent", "source_priority": ["a", "b"]}}
+    )
     assert parsed.enabled is True
     assert parsed.source_priority == ["a", "b"]
 
@@ -326,7 +377,16 @@ def test_parse_survivorship_config_and_all_column_strategies() -> None:
         {"source_dataset": "c", "name": "Alice", "city": "Boston", "tag": "v3", "empty": None},
     ]
     surv = SurvivorshipConfig(
-        enabled=True, default_strategy="medoid", source_priority=["a", "b", "c"], column_strategies={"name": "most_complete", "city": "most_frequent", "tag": "most_recent", "empty": "most_complete"}, fd_groups=[["single_col"]]
+        enabled=True,
+        default_strategy="medoid",
+        source_priority=["a", "b", "c"],
+        column_strategies={
+            "name": "most_complete",
+            "city": "most_frequent",
+            "tag": "most_recent",
+            "empty": "most_complete",
+        },
+        fd_groups=[["single_col"]],
     )
     golden, conflicts = resolve_cluster_golden_record(recs, ("name", "city", "tag", "empty"), surv)
     assert golden == {"name": "Alice Smith", "city": "Boston", "tag": "v3", "empty": None}
@@ -355,20 +415,80 @@ def test_preview_and_export_edge_cases_for_golden_and_mi(temp_project_store: Any
     assert empty_prev["preview"] == []
 
     with pytest.raises(ValueError, match="No clusters table available for golden-record export"):
-        run_export_job(JobContext("j_g_miss", "export", {"export_type": "golden_records", "format": "parquet", "destination_path": "g.parquet"}, temp_project_store, threading.Event()))
+        run_export_job(
+            JobContext(
+                "j_g_miss",
+                "export",
+                {"export_type": "golden_records", "format": "parquet", "destination_path": "g.parquet"},
+                temp_project_store,
+                threading.Event(),
+            )
+        )
 
     with pytest.raises(ValueError, match="mi_imputations must be at least 2"):
-        run_export_job(JobContext("j_mi_1", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "m.parquet", "mi_imputations": 1}, temp_project_store, threading.Event()))
+        run_export_job(
+            JobContext(
+                "j_mi_1",
+                "export",
+                {
+                    "export_type": "posterior_mi",
+                    "format": "parquet",
+                    "destination_path": "m.parquet",
+                    "mi_imputations": 1,
+                },
+                temp_project_store,
+                threading.Event(),
+            )
+        )
 
     with pytest.raises(ValueError, match="mi_imputations must be at least 2"):
-        run_export_job(JobContext("j_mi_0", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "m0.parquet", "mi_imputations": 0}, temp_project_store, threading.Event()))
+        run_export_job(
+            JobContext(
+                "j_mi_0",
+                "export",
+                {
+                    "export_type": "posterior_mi",
+                    "format": "parquet",
+                    "destination_path": "m0.parquet",
+                    "mi_imputations": 0,
+                },
+                temp_project_store,
+                threading.Event(),
+            )
+        )
 
     with pytest.raises(ValueError, match="No clusters table available for posterior MI export"):
-        run_export_job(JobContext("j_mi_miss", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "m.parquet", "mi_imputations": 5}, temp_project_store, threading.Event()))
+        run_export_job(
+            JobContext(
+                "j_mi_miss",
+                "export",
+                {
+                    "export_type": "posterior_mi",
+                    "format": "parquet",
+                    "destination_path": "m.parquet",
+                    "mi_imputations": 5,
+                },
+                temp_project_store,
+                threading.Event(),
+            )
+        )
 
     # Empty clusters table -> golden export succeeds cleanly with 0 rows
     con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, name VARCHAR)")
-    out_empty = run_export_job(JobContext("j_g_empty", "export", {"export_type": "golden_records", "format": "csv", "destination_path": "g_empty.csv", "include_conflict_audit": False}, temp_project_store, threading.Event()))
+    out_empty = run_export_job(
+        JobContext(
+            "j_g_empty",
+            "export",
+            {
+                "export_type": "golden_records",
+                "format": "csv",
+                "destination_path": "g_empty.csv",
+                "include_conflict_audit": False,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
     assert out_empty.is_file()
 
     # Single-record cluster + match_weight-only scored_pairs (no match_probability) + columns subset
@@ -378,19 +498,61 @@ def test_preview_and_export_edge_cases_for_golden_and_mi(temp_project_store: Any
 
     # Disabled survivorship config must fall back to default medoid resolution (ignoring custom overrides)
     cfg = temp_project_store.read_config()
-    cfg["survivorship"] = {"enabled": False, "default_strategy": "most_complete", "column_strategies": {"name": "most_complete"}, "source_priority": [], "fd_groups": [], "conflict_audit": False}
+    cfg["survivorship"] = {
+        "enabled": False,
+        "default_strategy": "most_complete",
+        "column_strategies": {"name": "most_complete"},
+        "source_priority": [],
+        "fd_groups": [],
+        "conflict_audit": False,
+    }
     temp_project_store.write_config(cfg)
-    out_sub = run_export_job(JobContext("j_g_sub", "export", {"export_type": "golden_records", "format": "csv", "destination_path": "g_sub.csv", "columns": ["name"], "include_conflict_audit": False}, temp_project_store, threading.Event()))
+    out_sub = run_export_job(
+        JobContext(
+            "j_g_sub",
+            "export",
+            {
+                "export_type": "golden_records",
+                "format": "csv",
+                "destination_path": "g_sub.csv",
+                "columns": ["name"],
+                "include_conflict_audit": False,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
     assert out_sub.is_file()
     assert "Alice" in out_sub.read_text(encoding="utf-8")
 
-    out_mi = run_export_job(JobContext("j_mi_w", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "mi_w.parquet", "mi_imputations": 4}, temp_project_store, threading.Event()))
+    out_mi = run_export_job(
+        JobContext(
+            "j_mi_w",
+            "export",
+            {
+                "export_type": "posterior_mi",
+                "format": "parquet",
+                "destination_path": "mi_w.parquet",
+                "mi_imputations": 4,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
     assert out_mi.is_file()
     assert out_mi.with_name(f"{out_mi.name}.rubin_pooled.json").is_file()
 
     # Scored pairs without probability or weight columns -> gracefully returns 0 edges
     con.execute("DROP TABLE scored_pairs; CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR)")
-    out_mi_no_score = run_export_job(JobContext("j_mi_ns", "export", {"export_type": "posterior_mi", "format": "csv", "destination_path": "mi_ns.csv", "mi_imputations": 3}, temp_project_store, threading.Event()))
+    out_mi_no_score = run_export_job(
+        JobContext(
+            "j_mi_ns",
+            "export",
+            {"export_type": "posterior_mi", "format": "csv", "destination_path": "mi_ns.csv", "mi_imputations": 3},
+            temp_project_store,
+            threading.Event(),
+        )
+    )
     assert out_mi_no_score.is_file()
 
 
@@ -401,7 +563,14 @@ async def test_outputs_survivorship_get_and_put_unit(client: Any, temp_project_s
     assert r0.json()["config"]["enabled"] is False
     assert r0.json()["preview"] == []
 
-    payload = {"enabled": True, "default_strategy": "fd_mpd", "source_priority": ["s1", "s2"], "column_strategies": {"email": "most_recent"}, "fd_groups": [["zip", "city"]], "conflict_audit": True}
+    payload = {
+        "enabled": True,
+        "default_strategy": "fd_mpd",
+        "source_priority": ["s1", "s2"],
+        "column_strategies": {"email": "most_recent"},
+        "fd_groups": [["zip", "city"]],
+        "conflict_audit": True,
+    }
     r1 = await client.put("/api/v1/outputs/survivorship", json=payload)
     assert r1.status_code == 200
     assert r1.json()["config"] == payload
@@ -431,17 +600,29 @@ def test_golden_records_chunked_streaming_and_bounded_memory(temp_project_store:
         """
     )
     cfg = temp_project_store.read_config()
-    cfg["survivorship"] = SurvivorshipConfig(enabled=True, default_strategy="source_priority", source_priority=["a", "b"], conflict_audit=True).model_dump(mode="json")
+    cfg["survivorship"] = SurvivorshipConfig(
+        enabled=True, default_strategy="source_priority", source_priority=["a", "b"], conflict_audit=True
+    ).model_dump(mode="json")
     temp_project_store.write_config(cfg)
 
     tracemalloc.start()
     try:
-        out = run_export_job(JobContext("j_f075", "export", {"export_type": "golden_records", "format": "parquet", "destination_path": "f075.parquet"}, temp_project_store, threading.Event()))
+        out = run_export_job(
+            JobContext(
+                "j_f075",
+                "export",
+                {"export_type": "golden_records", "format": "parquet", "destination_path": "f075.parquet"},
+                temp_project_store,
+                threading.Event(),
+            )
+        )
         _, peak_bytes = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
 
-    cnt, sg_cnt, conf_cnt = con.execute(f"SELECT COUNT(*), SUM(CASE WHEN cluster_size = 1 THEN 1 ELSE 0 END), SUM(CASE WHEN conflict_count > 0 THEN 1 ELSE 0 END) FROM read_parquet('{out.as_posix()}')").fetchone() or (0, 0, 0)
+    cnt, sg_cnt, conf_cnt = con.execute(
+        f"SELECT COUNT(*), SUM(CASE WHEN cluster_size = 1 THEN 1 ELSE 0 END), SUM(CASE WHEN conflict_count > 0 THEN 1 ELSE 0 END) FROM read_parquet('{out.as_posix()}')"
+    ).fetchone() or (0, 0, 0)
     assert (cnt, sg_cnt, conf_cnt) == (1750, 500, 625)
     lineage = json.loads(out.with_name(f"{out.name}.lineage.json").read_text(encoding="utf-8"))
     assert lineage["golden_clusters_count"] == 1750
@@ -462,21 +643,73 @@ def test_posterior_mi_duckdb_components_and_bounded_memory(temp_project_store: A
     con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, name VARCHAR)")
     con.executemany("INSERT INTO clusters VALUES (?, ?, ?)", [(f"c{i}", f"u{i}", f"N{i}") for i in range(1, 8)])
     con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)")
-    con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", [("u1", "u2", 1.0), ("u2", "u3", 1.0), ("u3", "u4", 1.0), ("u5", "u6", 1.0), ("u1", "u999", 1.0), ("u4", "u7", 0.0)])
+    con.executemany(
+        "INSERT INTO scored_pairs VALUES (?, ?, ?)",
+        [
+            ("u1", "u2", 1.0),
+            ("u2", "u3", 1.0),
+            ("u3", "u4", 1.0),
+            ("u5", "u6", 1.0),
+            ("u1", "u999", 1.0),
+            ("u4", "u7", 0.0),
+        ],
+    )
 
-    out = run_export_job(JobContext("j_f076_det", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "f076_det.parquet", "mi_imputations": 4}, temp_project_store, threading.Event()))
-    imp1 = dict(con.execute(f"SELECT unique_id, cluster_id FROM read_parquet('{out.as_posix()}') WHERE imputation_id = 1").fetchall())
-    assert imp1 == {"u1": "mi_01_u1", "u2": "mi_01_u1", "u3": "mi_01_u1", "u4": "mi_01_u1", "u5": "mi_01_u5", "u6": "mi_01_u5", "u7": "mi_01_u7"}
+    out = run_export_job(
+        JobContext(
+            "j_f076_det",
+            "export",
+            {
+                "export_type": "posterior_mi",
+                "format": "parquet",
+                "destination_path": "f076_det.parquet",
+                "mi_imputations": 4,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
+    imp1 = dict(
+        con.execute(
+            f"SELECT unique_id, cluster_id FROM read_parquet('{out.as_posix()}') WHERE imputation_id = 1"
+        ).fetchall()
+    )
+    assert imp1 == {
+        "u1": "mi_01_u1",
+        "u2": "mi_01_u1",
+        "u3": "mi_01_u1",
+        "u4": "mi_01_u1",
+        "u5": "mi_01_u5",
+        "u6": "mi_01_u5",
+        "u7": "mi_01_u7",
+    }
     pooled = json.loads(out.with_name(f"{out.name}.rubin_pooled.json").read_text(encoding="utf-8"))
     assert pooled["duplicate_rate"]["q_bar"] == pytest.approx(4.0 / 7.0)
     assert pooled["mean_cluster_size"]["q_bar"] == pytest.approx(7.0 / 3.0)
 
     # Bounded Python memory check on N=4,000 rows, M=10 imputations (40,000 output rows, 2,000 edges)
-    con.execute("CREATE OR REPLACE TABLE clusters AS SELECT 'c_' || (i // 2)::VARCHAR AS cluster_id, 'u_' || i::VARCHAR AS unique_id, 'Name_' || i::VARCHAR AS name FROM range(4000) t(i)")
-    con.execute("CREATE OR REPLACE TABLE scored_pairs AS SELECT 'u_' || (2 * i)::VARCHAR AS unique_id_l, 'u_' || (2 * i + 1)::VARCHAR AS unique_id_r, 0.75::DOUBLE AS match_probability FROM range(2000) t(i)")
+    con.execute(
+        "CREATE OR REPLACE TABLE clusters AS SELECT 'c_' || (i // 2)::VARCHAR AS cluster_id, 'u_' || i::VARCHAR AS unique_id, 'Name_' || i::VARCHAR AS name FROM range(4000) t(i)"
+    )
+    con.execute(
+        "CREATE OR REPLACE TABLE scored_pairs AS SELECT 'u_' || (2 * i)::VARCHAR AS unique_id_l, 'u_' || (2 * i + 1)::VARCHAR AS unique_id_r, 0.75::DOUBLE AS match_probability FROM range(2000) t(i)"
+    )
     tracemalloc.start()
     try:
-        out_big = run_export_job(JobContext("j_f076_big", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "f076_big.parquet", "mi_imputations": 10}, temp_project_store, threading.Event()))
+        out_big = run_export_job(
+            JobContext(
+                "j_f076_big",
+                "export",
+                {
+                    "export_type": "posterior_mi",
+                    "format": "parquet",
+                    "destination_path": "f076_big.parquet",
+                    "mi_imputations": 10,
+                },
+                temp_project_store,
+                threading.Event(),
+            )
+        )
         _, peak_bytes = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -550,8 +783,12 @@ def test_enriched_clusters_view_has_no_select_star(temp_project_store: Any) -> N
     from fused_engine.schemas import SurvivorshipConfig
 
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_a (unique_id VARCHAR, name VARCHAR, city VARCHAR); INSERT INTO src_a VALUES ('1', 'Alice', 'Manila')")
-    con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', '1')")
+    con.execute(
+        "CREATE TABLE src_a (unique_id VARCHAR, name VARCHAR, city VARCHAR); INSERT INTO src_a VALUES ('1', 'Alice', 'Manila')"
+    )
+    con.execute(
+        "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', '1')"
+    )
     cfg = temp_project_store.read_config()
     cfg["sources"] = [{"name": "a"}]
     temp_project_store.write_config(cfg)
@@ -577,8 +814,12 @@ def test_enriched_clusters_view_has_no_select_star(temp_project_store: Any) -> N
     assert list(parsed.find_all(sg_exp.Star)) == []
 
     # Empty-cfg fallback with 2 source tables and prefixed UIDs detects composite keys cleanly
-    con.execute("CREATE TABLE src_b (unique_id VARCHAR, name VARCHAR, city VARCHAR); INSERT INTO src_b VALUES ('2', 'Bob', 'Cebu')")
-    con.execute("CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'a:1'), ('c1', 'b:2')")
+    con.execute(
+        "CREATE TABLE src_b (unique_id VARCHAR, name VARCHAR, city VARCHAR); INSERT INTO src_b VALUES ('2', 'Bob', 'Cebu')"
+    )
+    con.execute(
+        "CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'a:1'), ('c1', 'b:2')"
+    )
     temp_project_store.write_config({})
     res_pref = preview_golden_records(con, temp_project_store, SurvivorshipConfig(enabled=True))
     assert res_pref["preview"][0]["cluster_size"] == 2
@@ -595,18 +836,60 @@ def test_posterior_mi_seed_reproducibility_invariant_to_scored_pairs_row_order(t
     con = temp_project_store.get_duckdb_connection()
     con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, name VARCHAR)")
     con.executemany("INSERT INTO clusters VALUES (?, ?, ?)", [(f"c{i}", f"u{i}", f"N{i}") for i in range(1, 9)])
-    edge_rows = [("u1", "u2", 0.5), ("u1", "u2", 0.35), ("u2", "u3", 0.6), ("u3", "u4", 0.45), ("u5", "u6", 0.55), ("u6", "u7", 0.4), ("u7", "u8", 0.5)]
+    edge_rows = [
+        ("u1", "u2", 0.5),
+        ("u1", "u2", 0.35),
+        ("u2", "u3", 0.6),
+        ("u3", "u4", 0.45),
+        ("u5", "u6", 0.55),
+        ("u6", "u7", 0.4),
+        ("u7", "u8", 0.5),
+    ]
 
-    con.execute("CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)")
+    con.execute(
+        "CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)"
+    )
     con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", edge_rows)
-    out_fwd = run_export_job(JobContext("j_mi_fwd", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "mi_fwd.parquet", "mi_imputations": 8}, temp_project_store, threading.Event()))
+    out_fwd = run_export_job(
+        JobContext(
+            "j_mi_fwd",
+            "export",
+            {
+                "export_type": "posterior_mi",
+                "format": "parquet",
+                "destination_path": "mi_fwd.parquet",
+                "mi_imputations": 8,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
 
-    con.execute("CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)")
+    con.execute(
+        "CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)"
+    )
     con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", list(reversed(edge_rows)))
-    out_rev = run_export_job(JobContext("j_mi_rev", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "mi_rev.parquet", "mi_imputations": 8}, temp_project_store, threading.Event()))
+    out_rev = run_export_job(
+        JobContext(
+            "j_mi_rev",
+            "export",
+            {
+                "export_type": "posterior_mi",
+                "format": "parquet",
+                "destination_path": "mi_rev.parquet",
+                "mi_imputations": 8,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
 
-    rows_fwd = con.execute(f"SELECT imputation_id, cluster_id, unique_id FROM read_parquet('{out_fwd.as_posix()}') ORDER BY 1, 3").fetchall()
-    rows_rev = con.execute(f"SELECT imputation_id, cluster_id, unique_id FROM read_parquet('{out_rev.as_posix()}') ORDER BY 1, 3").fetchall()
+    rows_fwd = con.execute(
+        f"SELECT imputation_id, cluster_id, unique_id FROM read_parquet('{out_fwd.as_posix()}') ORDER BY 1, 3"
+    ).fetchall()
+    rows_rev = con.execute(
+        f"SELECT imputation_id, cluster_id, unique_id FROM read_parquet('{out_rev.as_posix()}') ORDER BY 1, 3"
+    ).fetchall()
     assert rows_fwd == rows_rev
 
 
@@ -632,8 +915,16 @@ def test_fd_mpd_five_column_group_matches_exact_optimum(temp_project_store: Any)
     res = preview_golden_records(con, temp_project_store, surv, limit=5)
     c0_golden = next(item["golden_record"] for item in res["preview"] if item["cluster_id"] == "c0")
     exact = resolve_golden_record_fd_mpd(
-        [{"a": None, "b": "B1", "c": "C1", "d": None, "e": None}, {"a": None, "b": "B1", "c": "C1", "d": None, "e": None}],
+        [
+            {"a": None, "b": "B1", "c": "C1", "d": None, "e": None},
+            {"a": None, "b": "B1", "c": "C1", "d": None, "e": None},
+        ],
         ("a", "b", "c", "d", "e"),
-        valid_fd_tuples=[("a1", "B1", "C0", "D0", "E0"), ("a2", "B0", "C1", "D0", "E0"), ("a3", "B1", "C1", "D0", "E0"), ("a4", "B1", "C1", "D9", "E9")],
+        valid_fd_tuples=[
+            ("a1", "B1", "C0", "D0", "E0"),
+            ("a2", "B0", "C1", "D0", "E0"),
+            ("a3", "B1", "C1", "D0", "E0"),
+            ("a4", "B1", "C1", "D9", "E9"),
+        ],
     )
     assert c0_golden == exact == {"a": "a3", "b": "B1", "c": "C1", "d": "D0", "e": "E0"}

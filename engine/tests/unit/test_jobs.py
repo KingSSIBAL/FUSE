@@ -22,7 +22,14 @@ from hypothesis import strategies as st
 import fused_engine.jobs.manager as manager_mod
 from fused_engine.errors import FuseProblemError
 from fused_engine.governor import LOW_MEMORY_THRESHOLD_BYTES, MemoryInfo
-from fused_engine.jobs.context import SSE_PROGRESS_MIN_INTERVAL_S, CancellableCursor, JobCancelledException, JobContext, _set_thread_sleep_prevention, get_recent_sql_traces
+from fused_engine.jobs.context import (
+    SSE_PROGRESS_MIN_INTERVAL_S,
+    CancellableCursor,
+    JobCancelledException,
+    JobContext,
+    _set_thread_sleep_prevention,
+    get_recent_sql_traces,
+)
 from fused_engine.jobs.events import EngineEvent, EventBus, event_bus
 from fused_engine.jobs.manager import JobManager
 from fused_engine.storage.models import Job, JobCheckpoint
@@ -35,12 +42,18 @@ if TYPE_CHECKING:
 _PROP_SETTINGS = settings(max_examples=50, deadline=None)
 
 
-@given(total_events=st.integers(min_value=0, max_value=600), last_event_id=st.integers(min_value=0, max_value=650), filter_job=st.sampled_from([None, "job_a", "job_b"]))
+@given(
+    total_events=st.integers(min_value=0, max_value=600),
+    last_event_id=st.integers(min_value=0, max_value=650),
+    filter_job=st.sampled_from([None, "job_a", "job_b"]),
+)
 @example(total_events=300, last_event_id=43, filter_job=None)
 @example(total_events=300, last_event_id=44, filter_job="job_a")
 @example(total_events=256, last_event_id=0, filter_job=None)
 @_PROP_SETTINGS
-def test_event_bus_256_ring_buffer_wraparound_resume_and_stale_gap_properties(total_events: int, last_event_id: int, filter_job: str | None) -> None:
+def test_event_bus_256_ring_buffer_wraparound_resume_and_stale_gap_properties(
+    total_events: int, last_event_id: int, filter_job: str | None
+) -> None:
     """Property test: 256-event SSE ring buffer enforces cap, exact Last-Event-ID resume, and stale-ID gap detection."""
     bus = EventBus(replay_buffer_size=256)
     assert bus._ring_buffer.maxlen == 256
@@ -58,18 +71,32 @@ def test_event_bus_256_ring_buffer_wraparound_resume_and_stale_gap_properties(to
     assert gap_flag is expected_gap
 
     start_seq = max(oldest_retained, last_event_id + 1)
-    expected_seqs = [seq_idx for seq_idx in range(start_seq, total_events + 1) if filter_job is None or seq_idx % 5 == 0 or (("job_a" if seq_idx % 2 == 0 else "job_b") == filter_job)]
+    expected_seqs = [
+        seq_idx
+        for seq_idx in range(start_seq, total_events + 1)
+        if filter_job is None or seq_idx % 5 == 0 or (("job_a" if seq_idx % 2 == 0 else "job_b") == filter_job)
+    ]
     assert [ev.seq for ev in replayed] == expected_seqs
 
 
-@given(deltas=st.lists(st.floats(min_value=0.01, max_value=3.0, allow_nan=False, allow_infinity=False), min_size=1, max_size=25), avail_mibs=st.lists(st.integers(min_value=128, max_value=2048), min_size=1, max_size=25))
+@given(
+    deltas=st.lists(
+        st.floats(min_value=0.01, max_value=3.0, allow_nan=False, allow_infinity=False), min_size=1, max_size=25
+    ),
+    avail_mibs=st.lists(st.integers(min_value=128, max_value=2048), min_size=1, max_size=25),
+)
 @example(deltas=[0.05, 0.10, 0.15, 2.5, 2.6], avail_mibs=[400, 400, 400, 400, 400])
 @_PROP_SETTINGS
-def test_job_context_low_memory_cooldown_hysteresis_and_4hz_throttling_properties(deltas: list[float], avail_mibs: list[int]) -> None:
+def test_job_context_low_memory_cooldown_hysteresis_and_4hz_throttling_properties(
+    deltas: list[float], avail_mibs: list[int]
+) -> None:
     """Property test: JobContext coalesces SSE progress to <= 4 Hz and rate-limits governor.low_memory with 5s hysteresis."""
     clock = 100.0
     avail_bytes = 2048 * 1024**2
-    fake_gov = SimpleNamespace(is_low_memory=lambda: avail_bytes < LOW_MEMORY_THRESHOLD_BYTES, get_memory_info=lambda: MemoryInfo(16 * 1024**3, avail_bytes))
+    fake_gov = SimpleNamespace(
+        is_low_memory=lambda: avail_bytes < LOW_MEMORY_THRESHOLD_BYTES,
+        get_memory_info=lambda: MemoryInfo(16 * 1024**3, avail_bytes),
+    )
     fake_store: Any = SimpleNamespace(governor=fake_gov)
     prog_times: list[float] = []
     low_mem_times: list[float] = []
@@ -83,7 +110,10 @@ def test_job_context_low_memory_cooldown_hysteresis_and_4hz_throttling_propertie
 
     steps = min(len(deltas), len(avail_mibs))
     total_units = steps + 10
-    with patch("fused_engine.jobs.context.time.monotonic", side_effect=lambda: clock), patch.object(event_bus, "publish_job_event", side_effect=_spy_pub):
+    with (
+        patch("fused_engine.jobs.context.time.monotonic", side_effect=lambda: clock),
+        patch.object(event_bus, "publish_job_event", side_effect=_spy_pub),
+    ):
         ctx = JobContext("j_prop", "predict", {}, fake_store, threading.Event())
         for idx in range(steps):
             clock += deltas[idx]
@@ -96,7 +126,9 @@ def test_job_context_low_memory_cooldown_hysteresis_and_4hz_throttling_propertie
         assert (next_lm - prev_lm) >= 5.0 - 1e-9
 
 
-def test_p18_4hz_progress_throttling_and_f02_sleep_prevention(temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_p18_4hz_progress_throttling_and_f02_sleep_prevention(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify P-18 4 Hz (250 ms) SSE progress coalescing and F-02 SetThreadExecutionState sleep prevention."""
     assert pytest.approx(0.25) == SSE_PROGRESS_MIN_INTERVAL_S
 
@@ -180,7 +212,10 @@ def test_fifo_queue_serial_execution_and_low_memory_progress(temp_project_store:
         return orig_pub(et, d)
 
     try:
-        with patch.object(st.governor, "is_low_memory", return_value=False), patch.object(event_bus, "publish_sync", side_effect=_spy):
+        with (
+            patch.object(st.governor, "is_low_memory", return_value=False),
+            patch.object(event_bus, "publish_sync", side_effect=_spy),
+        ):
             j1 = jm.submit_job(st, "t", {}, _mk_runner("j1"), job_id="fifo_1")
             j2 = jm.submit_job(st, "t", {}, _mk_runner("j2"), job_id="fifo_2")
             j3 = jm.submit_job(st, "t", {}, _mk_runner("j3"), job_id="fifo_3")
@@ -219,7 +254,9 @@ def test_cancellable_cursor_duckdb_interrupt_and_temp_cleanup(temp_project_store
             yield pa.record_batch([[0]], names=["g"])
 
         cur.register("test_gate", pa.RecordBatchReader.from_batches(pa.schema([("g", pa.int64())]), _gate_batches()))
-        cur.execute("WITH gate AS MATERIALIZED (SELECT g FROM test_gate) SELECT count(*) FROM gate, range(500000000) a, range(100) b WHERE a.range >= gate.g")
+        cur.execute(
+            "WITH gate AS MATERIALIZED (SELECT g FROM test_gate) SELECT count(*) FROM gate, range(500000000) a, range(100) b WHERE a.range >= gate.g"
+        )
 
     try:
         with patch.object(event_bus, "publish_sync", side_effect=_spy_canc):
@@ -232,7 +269,9 @@ def test_cancellable_cursor_duckdb_interrupt_and_temp_cleanup(temp_project_store
             assert cancelled_ev.wait(timeout=2.0)
             assert (time.perf_counter() - t0) < 1.5
             assert not tmp_f.exists()
-            assert any(tr.get("job_id") == "j_long" and tr.get("status") == "cancelled" for tr in get_recent_sql_traces())
+            assert any(
+                tr.get("job_id") == "j_long" and tr.get("status") == "cancelled" for tr in get_recent_sql_traces()
+            )
     finally:
         jm.shutdown()
 
@@ -259,7 +298,14 @@ async def test_s11_live_sse_replay_dedup_and_backpressure_eviction() -> None:
     await asyncio.wait_for(consumer, timeout=2.0)
     assert received == [ev1.seq, ev2.seq]
     assert len(b_live._subscribers) == 0
-    for dead_helper in ("replay_buffer_size", "buffered_event_count", "subscriber_count", "has_replay_gap", "register_subscriber_queue", "_safe_put_nowait"):
+    for dead_helper in (
+        "replay_buffer_size",
+        "buffered_event_count",
+        "subscriber_count",
+        "has_replay_gap",
+        "register_subscriber_queue",
+        "_safe_put_nowait",
+    ):
         assert not hasattr(b_live, dead_helper)
 
     b2 = EventBus(queue_maxsize=2)
@@ -279,7 +325,12 @@ async def test_s11_live_sse_replay_dedup_and_backpressure_eviction() -> None:
 
     sub_task = asyncio.create_task(_slow_sub())
     await asyncio.wait_for(ready_ev.wait(), timeout=2.0)
-    for et, payload in (("job.progress", {"s": 1}), ("job.progress", {"s": 2}), ("job.done", {"job_id": "jt"}), ("job.failed", {"job_id": "jt"})):
+    for et, payload in (
+        ("job.progress", {"s": 1}),
+        ("job.progress", {"s": 2}),
+        ("job.done", {"job_id": "jt"}),
+        ("job.failed", {"job_id": "jt"}),
+    ):
         b2.publish_sync(et, payload)
         await asyncio.sleep(0)
     drain_ev.set()
@@ -290,7 +341,9 @@ async def test_s11_live_sse_replay_dedup_and_backpressure_eviction() -> None:
 
 
 @pytest.mark.asyncio
-async def test_boot_recover_checkpoints_and_409_unsupported_resume(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_boot_recover_checkpoints_and_409_unsupported_resume(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify boot_recover orphan cleanup, checkpoint deduplication, and HTTP resume status codes (200/400/409)."""
     st = temp_project_store
     orphan = st.temp_dir / "orphan.tmp"
@@ -312,7 +365,12 @@ async def test_boot_recover_checkpoints_and_409_unsupported_resume(client: Async
         assert not orphan.exists()
         with st.get_sqlite_session() as s:
             boot_jobs = [s.get(Job, jid) for jid in ("jr", "jq", "jp", "jd")]
-            assert [(r.status, r.eta_s) for r in boot_jobs if r is not None] == [("interrupted", None), ("failed", None), ("failed", None), ("done", None)]
+            assert [(r.status, r.eta_s) for r in boot_jobs if r is not None] == [
+                ("interrupted", None),
+                ("failed", None),
+                ("failed", None),
+                ("done", None),
+            ]
 
         pq_out = st.project_dir / "s1.parquet"
         pq.write_table(pa.table({"id": [1, 2, 3]}), pq_out)
@@ -409,7 +467,10 @@ def test_temp_file_cleanup_on_job_success(temp_project_store: ProjectStore) -> N
         return orig_pub(et, d)
 
     try:
-        with patch.object(manager_mod, "_mark_done", side_effect=_spy_mark_done), patch.object(event_bus, "publish_sync", side_effect=_spy):
+        with (
+            patch.object(manager_mod, "_mark_done", side_effect=_spy_mark_done),
+            patch.object(event_bus, "publish_sync", side_effect=_spy),
+        ):
             jm.submit_job(st, "predict", {}, _success_runner, job_id="j_succ")
             assert done_ev.wait(timeout=5.0)
             assert jm.wait_for_job_idle("j_succ", timeout=5.0)
@@ -468,7 +529,9 @@ def test_zero_row_parquet_validation_in_checkpoint(temp_project_store: ProjectSt
     assert not ctx.is_checkpoint_done("step_mismatch", "c_mismatch")
 
 
-def test_checkpoint_norm_prefix_parquet_and_cursor_cancel_close(temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_checkpoint_norm_prefix_parquet_and_cursor_cancel_close(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify norm_people.parquet checks disk/row count and get_duckdb_cursor closes without _pulse on cancel race."""
     st = temp_project_store
     with st.get_sqlite_session() as s:
@@ -501,15 +564,43 @@ def test_checkpoint_norm_prefix_parquet_and_cursor_cancel_close(temp_project_sto
 
 
 @pytest.mark.asyncio
-async def test_list_jobs_filtering_pagination_and_job_progress(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_list_jobs_filtering_pagination_and_job_progress(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify GET /api/v1/jobs status/kind filtering + pagination and GET /api/v1/jobs/{job_id}/progress 200/404."""
     with temp_project_store.get_sqlite_session() as s:
         s.add_all(
             [
-                Job(id="j1", kind="predict", status="done", progress=1.0, created_at=datetime(2026, 1, 1, 0, 0, 1, tzinfo=UTC)),
-                Job(id="j2", kind="predict", status="running", progress=0.4, eta_s=12, created_at=datetime(2026, 1, 1, 0, 0, 2, tzinfo=UTC)),
-                Job(id="j3", kind="import", status="done", progress=1.0, created_at=datetime(2026, 1, 1, 0, 0, 3, tzinfo=UTC)),
-                Job(id="j4", kind="predict", status="done", progress=1.0, error="warn", created_at=datetime(2026, 1, 1, 0, 0, 4, tzinfo=UTC)),
+                Job(
+                    id="j1",
+                    kind="predict",
+                    status="done",
+                    progress=1.0,
+                    created_at=datetime(2026, 1, 1, 0, 0, 1, tzinfo=UTC),
+                ),
+                Job(
+                    id="j2",
+                    kind="predict",
+                    status="running",
+                    progress=0.4,
+                    eta_s=12,
+                    created_at=datetime(2026, 1, 1, 0, 0, 2, tzinfo=UTC),
+                ),
+                Job(
+                    id="j3",
+                    kind="import",
+                    status="done",
+                    progress=1.0,
+                    created_at=datetime(2026, 1, 1, 0, 0, 3, tzinfo=UTC),
+                ),
+                Job(
+                    id="j4",
+                    kind="predict",
+                    status="done",
+                    progress=1.0,
+                    error="warn",
+                    created_at=datetime(2026, 1, 1, 0, 0, 4, tzinfo=UTC),
+                ),
             ]
         )
         s.commit()
@@ -557,7 +648,13 @@ async def test_event_bus_live_seq_dedup() -> None:
     task = asyncio.create_task(_reader())
     await asyncio.wait_for(sub_ready.wait(), timeout=2.0)
     sub_obj = next(iter(bus._subscribers))
-    for seq, et in ((2, "job.progress"), (5, "job.progress"), (4, "job.progress"), (5, "job.progress"), (6, "job.done")):
+    for seq, et in (
+        (2, "job.progress"),
+        (5, "job.progress"),
+        (4, "job.progress"),
+        (5, "job.progress"),
+        (6, "job.done"),
+    ):
         EventBus.put_subscriber_event(sub_obj.queue, EngineEvent(et, {"job_id": "jx"}, seq=seq))
     await asyncio.sleep(0.01)
     bus.shutdown()

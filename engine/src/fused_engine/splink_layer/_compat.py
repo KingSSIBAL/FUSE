@@ -64,7 +64,9 @@ def get_settings_obj(linker: Any) -> Any:
 
 def linker_settings_dict(linker: Any) -> dict[str, Any]:
     """Export `linker` settings as a dictionary via public `linker.misc.save_model_to_json()` with stub fallback."""
-    if callable(fn := getattr(getattr(linker, "misc", None), "save_model_to_json", None)) and isinstance(d := fn(), Mapping):
+    if callable(fn := getattr(getattr(linker, "misc", None), "save_model_to_json", None)) and isinstance(
+        d := fn(), Mapping
+    ):
         return dict(d)
     so = get_settings_obj(linker)
     return dict(so.as_dict()) if callable(getattr(so, "as_dict", None)) else {}
@@ -94,7 +96,9 @@ def linker_prior_mw_mp(linker: Any) -> tuple[float, float]:
     cms = getattr(so, "core_model_settings", None)
     raw = linker_settings_dict(linker).get("probability_two_random_records_match")
     if raw is None:
-        raw = getattr(cms, "probability_two_random_records_match", getattr(so, "_probability_two_random_records_match", None))
+        raw = getattr(
+            cms, "probability_two_random_records_match", getattr(so, "_probability_two_random_records_match", None)
+        )
     f = _finite_float(raw)
     p = max(1e-9, min(1.0 - 1e-9, f)) if f is not None else 0.0001
     return math.log2(p / (1.0 - p)), p
@@ -135,7 +139,9 @@ def clone_linker_with_settings(linker: Any, **overrides: Any) -> Any:
     if not sdfs:
         return linker
     sc = splink.SettingsCreator.from_path_or_dict({**clean, **overrides})
-    cloned = splink.Linker(sdfs[0] if len(sdfs) == 1 else sdfs, settings=sc, log_level=logging.WARNING, validate_settings=False)
+    cloned = splink.Linker(
+        sdfs[0] if len(sdfs) == 1 else sdfs, settings=sc, log_level=logging.WARNING, validate_settings=False
+    )
     _copy_tf_cache_entries(linker, cloned)
     return cloned
 
@@ -190,8 +196,16 @@ def linker_uid_and_src_cols(linker: Any, *, default_src: str | None = "source_da
     """Extract `(unique_id_column_name, source_dataset_column_name)` from `linker`'s settings object."""
     so = get_settings_obj(linker)
     cis = getattr(so, "column_info_settings", None)
-    uc_cands = (getattr(cis, "unique_id_column_name", None), getattr(so, "unique_id_column_name", None), getattr(so, "_unique_id_column_name", None))
-    sc_cands = (getattr(cis, "source_dataset_column_name", None), getattr(cis, "_source_dataset_column_name", None), getattr(so, "source_dataset_column_name", None))
+    uc_cands = (
+        getattr(cis, "unique_id_column_name", None),
+        getattr(so, "unique_id_column_name", None),
+        getattr(so, "_unique_id_column_name", None),
+    )
+    sc_cands = (
+        getattr(cis, "source_dataset_column_name", None),
+        getattr(cis, "_source_dataset_column_name", None),
+        getattr(so, "source_dataset_column_name", None),
+    )
     uc = next((c for c in uc_cands if isinstance(c, str) and c), "unique_id")
     sc = next((c for c in sc_cands if isinstance(c, str) and c), default_src)
     return uc, sc
@@ -240,7 +254,11 @@ def verify_splink_compat() -> dict[str, Any]:
         ("splink.blocking_rule_library", brl, "CustomRule block_on"),
         ("splink.comparison_library", cl, "CustomComparison"),
         ("splink.comparison_level_library", cll, "CustomLevel"),
-        ("splink.blocking_analysis", ba, "count_comparisons_from_blocking_rules chart_comparisons_from_blocking_rules n_largest_blocks"),
+        (
+            "splink.blocking_analysis",
+            ba,
+            "count_comparisons_from_blocking_rules chart_comparisons_from_blocking_rules n_largest_blocks",
+        ),
         ("splink.clustering", splink_clustering, "cluster_pairwise_predictions_at_threshold"),
         ("splink.exploratory", splink_exploratory, "completeness_chart profile_columns"),
     )
@@ -251,7 +269,9 @@ def verify_splink_compat() -> dict[str, Any]:
     return {"compatible": True, "splink_version": splink_version(), "checked_symbols": sorted(req)}
 
 
-def labelling_template_fragments(*, view_in_jupyter: bool = False, show_splink_predictions_in_interface: bool = False) -> dict[str, str]:
+def labelling_template_fragments(
+    *, view_in_jupyter: bool = False, show_splink_predictions_in_interface: bool = False
+) -> dict[str, str]:
     p, lid = "show_splink_predictions_in_interface", "labels_in_textarea"
     pc = f'<div id="observablehq-{p}"></div>' if show_splink_predictions_in_interface else ""
     lt = f'<div id="observablehq-{lid}"></div>' if view_in_jupyter else ""
@@ -263,7 +283,12 @@ def labelling_template_fragments(*, view_in_jupyter: bool = False, show_splink_p
 
 def read_splink_labelling_resource(asset_name: str) -> str:
     lt_p, js_p = "internals/files/labelling_tool", "internals/files/external_js"
-    am = {"slt.js": f"{lt_p}/slt.js", "template.html": f"{lt_p}/template.html", "d3.js": f"{js_p}/d3@7.8.5", "stdlib.js": f"{js_p}/stdlib.js@5.8.3"}
+    am = {
+        "slt.js": f"{lt_p}/slt.js",
+        "template.html": f"{lt_p}/template.html",
+        "d3.js": f"{js_p}/d3@7.8.5",
+        "stdlib.js": f"{js_p}/stdlib.js@5.8.3",
+    }
     rel, pfx = am.get(asset_name, asset_name), ("d3@" if asset_name == "d3.js" else "stdlib.js@")
     try:
         if not callable(fn := getattr(_slt, "read_resource", None)):
@@ -315,7 +340,9 @@ def drop_sdfs(*sdfs: Any, force: bool = False, evict_linker: Any = None) -> None
 def splink_table_names(owner: Any) -> set[str]:
     """Tables a Splink db_api (or linker) made: tracked creations plus its auto-registered `__splink__*` inputs."""
     api = getattr(owner, "_db_api", owner)
-    return set(getattr(api, "_created_tables", ())) | {n for n in getattr(api, "_registered_table_names", ()) if str(n).startswith("__splink__")}
+    return set(getattr(api, "_created_tables", ())) | {
+        n for n in getattr(api, "_registered_table_names", ()) if str(n).startswith("__splink__")
+    }
 
 
 def drop_created_tables(con: Any, owner: Any, keep: set[str] | frozenset[str] = frozenset()) -> None:
@@ -328,7 +355,13 @@ def drop_created_tables(con: Any, owner: Any, keep: set[str] | frozenset[str] = 
     made = splink_table_names(api) - keep
     sfx = {n.rsplit("_", 1)[-1] for n in set(getattr(api, "_created_tables", ())) - keep}
     with contextlib.suppress(Exception):
-        made |= {t for (t,) in raw.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '\\_\\_splink\\_\\_%' ESCAPE '\\'").fetchall() if t.rsplit("_", 1)[-1] in sfx}
+        made |= {
+            t
+            for (t,) in raw.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '\\_\\_splink\\_\\_%' ESCAPE '\\'"
+            ).fetchall()
+            if t.rsplit("_", 1)[-1] in sfx
+        }
     for n in made:
         for kind in ("TABLE", "VIEW"):
             with contextlib.suppress(Exception):

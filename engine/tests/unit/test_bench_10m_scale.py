@@ -39,7 +39,16 @@ def test_synthesize_benchmark_parquet_deterministic_and_validated(tmp_path: Path
 
     # Assert
     assert pq.read_metadata(pq_a).num_rows == 200
-    assert set(pq.read_schema(pq_a).names) == {"unique_id", "first_name", "surname", "dob", "dob_year", "zip_code", "email", "cluster"}
+    assert set(pq.read_schema(pq_a).names) == {
+        "unique_id",
+        "first_name",
+        "surname",
+        "dob",
+        "dob_year",
+        "zip_code",
+        "email",
+        "cluster",
+    }
     con = duckdb.connect(":memory:")
     try:
         rows_a = con.execute("SELECT * FROM read_parquet(?) ORDER BY unique_id", [str(pq_a)]).fetchall()
@@ -63,7 +72,20 @@ def test_bench_10m_scale_cli_mini_pipeline_and_json_report(tmp_path: Path, capsy
     report_path = tmp_path / "out" / "report.json"
 
     # Act
-    rc = bench.main(["--rows", "300", "--ram-limit-mb", "512", "--work-dir", str(work_dir), "--output-json", str(report_path), "--seed", "42"])
+    rc = bench.main(
+        [
+            "--rows",
+            "300",
+            "--ram-limit-mb",
+            "512",
+            "--work-dir",
+            str(work_dir),
+            "--output-json",
+            str(report_path),
+            "--seed",
+            "42",
+        ]
+    )
     stdout = capsys.readouterr().out
 
     # Assert

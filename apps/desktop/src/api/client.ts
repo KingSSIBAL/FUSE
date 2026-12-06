@@ -58,16 +58,33 @@ export function setActiveApiClient(client: ApiClient | null): void {
   activeClient = client;
 }
 
-type JobStateSnap = { status?: string | undefined; error?: string | null | undefined; data?: Record<string, unknown> | undefined; cleared?: boolean | undefined };
+type JobStateSnap = {
+  status?: string |
+  undefined;
+  error?: string |
+  null |
+  undefined;
+  data?: Record<string, unknown> |
+  undefined;
+  cleared?: boolean |
+  undefined
+};
 let watchJobStores: ((jobId: string, onUpdate: (snap: JobStateSnap) => void) => () => void) | null = null;
-export function registerJobWatcher(fn: ((jobId: string, onUpdate: (snap: JobStateSnap) => void) => () => void) | null): void {
+export function registerJobWatcher(fn: ((jobId: string, onUpdate: (snap: JobStateSnap) => void) => () => void) |
+  null): void {
   watchJobStores = fn;
 }
 
 const DISCONNECTED_POLL_FALLBACK_MS = 1500;
 const CANCEL_CHECK_INTERVAL_MS = 100;
 
-export function waitForJob(client: ApiClient, jobId: string, isCancelled: () => boolean = () => false, pollMs?: number): Promise<Record<string, unknown> | undefined> {
+export function waitForJob(
+  client: ApiClient,
+  jobId: string,
+  isCancelled: () => boolean = () => false,
+  pollMs?: number
+): Promise<Record<string, unknown> |
+  undefined> {
   const TERM = new Set(['done', 'completed', 'failed', 'cancelled', 'interrupted']);
   const intervalMs = pollMs ?? DISCONNECTED_POLL_FALLBACK_MS;
   return new Promise((resolve, reject) => {
@@ -115,12 +132,36 @@ export function waitForJob(client: ApiClient, jobId: string, isCancelled: () => 
       }
       inFlight = true;
       void client.requestRaw<Record<string, unknown>>(`/api/v1/jobs/${encodeURIComponent(jobId)}`, { method: 'GET' })
-        .then(({ data: r }) => { errors = 0; check(typeof r?.status === 'string' ? r.status : undefined, typeof (r?.error ?? r?.detail) === 'string' ? String(r?.error ?? r?.detail) : null, r); })
+        .then(({ data: r }) => {
+          errors = 0;
+          check(
+            typeof r?.status === 'string'
+              ? r.status
+              : undefined,
+            typeof (r?.error ??
+              r?.detail) === 'string'
+              ? String(r?.error ??
+                r?.detail)
+              : null,
+            r
+          );
+        })
         .catch((err: unknown) => {
           if (settled) return;
           if (isCancelled()) { done(() => resolve(undefined)); return; }
-          if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 404) { done(() => reject(new Error(err.problem?.detail || err.message))); return; }
-          if (++errors >= 10) done(() => reject(new Error(err instanceof ApiError ? (err.problem?.detail || err.message) : `Engine unreachable after ${errors} polling attempts for job ${jobId}`)));
+          if (err instanceof ApiError &&
+            err.status >= 400 &&
+            err.status < 500 &&
+            err.status !== 404) {
+            done(() => reject(new Error(err.problem?.detail ||
+              err.message)));
+            return;
+          }
+          if (++errors >= 10)
+            done(() => reject(new Error(err instanceof ApiError
+              ? (err.problem?.detail ||
+                err.message)
+              : `Engine unreachable after ${errors} polling attempts for job ${jobId}`)));
         })
         .finally(() => {
           inFlight = false;
@@ -173,8 +214,8 @@ export async function orvalFetch<T>(url: string, options?: RequestOptions): Prom
 
 type UnwrappedData<R extends { status: number; data: unknown }> =
   Extract<R, { status: 200 | 201 | 202 | 204 }> extends never
-    ? R['data']
-    : Extract<R, { status: 200 | 201 | 202 | 204 }>['data'];
+  ? R['data']
+  : Extract<R, { status: 200 | 201 | 202 | 204 }>['data'];
 
 export function unwrap<R extends { status: number; data: unknown }>(resp: R): UnwrappedData<R> {
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
@@ -184,9 +225,18 @@ export function unwrap<R extends { status: number; data: unknown }>(resp: R): Un
 async function parseErrorResponse(response: Response): Promise<never> {
   let problem: ProblemDetails | null = null;
   try {
-    if ((response.headers.get('content-type') || '').includes('json')) problem = (await response.json()) as ProblemDetails;
+    if ((response.headers.get('content-type') ||
+      '').includes('json'))
+      problem = (await response.json()) as ProblemDetails;
   } catch { /* non-JSON error body */ }
-  throw new ApiError(response.status, problem, problem ? undefined : response.statusText || `HTTP Error ${response.status}`);
+  throw new ApiError(
+    response.status,
+    problem,
+    problem
+      ? undefined
+      : response.statusText ||
+      `HTTP Error ${response.status}`
+  );
 }
 
 export class ApiClient {
@@ -200,10 +250,21 @@ export class ApiClient {
 
   public buildUrl(path: string, params?: Record<string, string | number | boolean | undefined | null>): string {
     const clean = path.startsWith('/') ? path : `/${path}`;
-    let target = this.baseUrl.endsWith('/api/v1') && clean.startsWith('/api/v1') ? clean.slice('/api/v1'.length) || '/' : clean;
+    let target = this.baseUrl.endsWith('/api/v1') &&
+      clean.startsWith('/api/v1')
+      ? clean.slice('/api/v1'.length) ||
+      '/'
+      : clean;
     if (!target.startsWith('/')) target = `/${target}`;
     const url = new URL(`${this.baseUrl}${target}`);
-    for (const [k, v] of Object.entries(params ?? {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+    for (const [k, v] of Object.entries(params ??
+      {}))
+      if (v !== undefined &&
+        v !== null)
+        url.searchParams.set(
+          k,
+          String(v)
+        );
     return url.toString();
   }
 
@@ -218,7 +279,13 @@ export class ApiClient {
     const headers = new Headers(customHeaders);
     if (!headers.has('Accept')) headers.set('Accept', 'application/json');
     if (!skipAuth && this.token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${this.token}`);
-    if (fetchInit.body && typeof fetchInit.body === 'string' && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+    if (fetchInit.body &&
+      typeof fetchInit.body === 'string' &&
+      !headers.has('Content-Type'))
+      headers.set(
+        'Content-Type',
+        'application/json'
+      );
     const response = await globalThis.fetch(this.buildUrl(path, params), { ...fetchInit, headers });
     if (!response.ok) return parseErrorResponse(response);
     const { status, headers: resHeaders } = response;

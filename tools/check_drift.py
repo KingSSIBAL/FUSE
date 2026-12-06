@@ -46,7 +46,9 @@ def _extract_supervisor_version(path: Path, cargo_ver: str, repo_root: Path = RE
     txt = path.read_text(encoding="utf-8")
     if re.search(r'fn\s+default_version\(\)\s*->\s*String\s*\{\s*env!\("CARGO_PKG_VERSION"\)\.to_string\(\)\s*\}', txt):
         return cargo_ver
-    return _extract_regex_version(path, r'fn\s+default_version\(\)\s*->\s*String\s*\{\s*"([^"]+)"\.to_string\(\)\s*\}', repo_root)
+    return _extract_regex_version(
+        path, r'fn\s+default_version\(\)\s*->\s*String\s*\{\s*"([^"]+)"\.to_string\(\)\s*\}', repo_root
+    )
 
 
 def _check_engine_context_version(repo_root: Path, desktop_pkg_ver: str) -> str:
@@ -120,17 +122,29 @@ def _check_docs_version_parity(repo_root: Path, canon: str) -> None:
 
 def check_version_parity(repo_root: Path = REPO_ROOT) -> str:
     cff_ver, cff_date = _load_cff_metadata(repo_root)
-    cargo_ver = str(tomllib.loads((repo_root / "apps/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])
+    cargo_ver = str(
+        tomllib.loads((repo_root / "apps/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))["package"][
+            "version"
+        ]
+    )
     desktop_ver = str(json.loads((repo_root / "apps/desktop/package.json").read_text(encoding="utf-8"))["version"])
     versions: dict[str, str] = {
         "package.json": str(json.loads((repo_root / "package.json").read_text(encoding="utf-8"))["version"]),
         "apps/desktop/package.json": desktop_ver,
         "apps/desktop/src/context/EngineContext.tsx": _check_engine_context_version(repo_root, desktop_ver),
         "apps/desktop/src-tauri/Cargo.toml": cargo_ver,
-        "apps/desktop/src-tauri/tauri.conf.json": str(json.loads((repo_root / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]),
-        "engine/pyproject.toml": str(tomllib.loads((repo_root / "engine/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]),
-        "engine/src/fused_engine/__init__.py": _extract_regex_version(repo_root / "engine/src/fused_engine/__init__.py", r'^__version__\s*=\s*"([^"]+)"', repo_root),
-        "apps/desktop/src-tauri/src/supervisor.rs": _extract_supervisor_version(repo_root / "apps/desktop/src-tauri/src/supervisor.rs", cargo_ver, repo_root),
+        "apps/desktop/src-tauri/tauri.conf.json": str(
+            json.loads((repo_root / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+        ),
+        "engine/pyproject.toml": str(
+            tomllib.loads((repo_root / "engine/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+        ),
+        "engine/src/fused_engine/__init__.py": _extract_regex_version(
+            repo_root / "engine/src/fused_engine/__init__.py", r'^__version__\s*=\s*"([^"]+)"', repo_root
+        ),
+        "apps/desktop/src-tauri/src/supervisor.rs": _extract_supervisor_version(
+            repo_root / "apps/desktop/src-tauri/src/supervisor.rs", cargo_ver, repo_root
+        ),
         "CITATION.cff": cff_ver,
     }
     canon = versions["package.json"]
@@ -175,7 +189,9 @@ def check_contracts_and_sbom() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         tmp_openapi = tmp / "openapi.json"
-        subprocess.run([sys.executable, "-m", "fused_engine.api.export_openapi", "--output", str(tmp_openapi)], check=True)  # noqa: S603
+        subprocess.run(  # noqa: S603
+            [sys.executable, "-m", "fused_engine.api.export_openapi", "--output", str(tmp_openapi)], check=True
+        )
         if _norm_text(tmp_openapi) != _norm_text(repo_openapi):
             raise RuntimeError("Contract drift: openapi.json out of sync with FastAPI models.")
         shutil.copy2(desktop_dir / "src/api/client.ts", tmp / "client.ts")

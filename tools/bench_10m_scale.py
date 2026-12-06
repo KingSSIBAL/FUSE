@@ -207,7 +207,9 @@ def _build_synth_query(rows: int, seed: int, duplicate_rate: float) -> str:
     """  # noqa: S608
 
 
-def synthesize_benchmark_parquet(output_path: Path, rows: int, *, seed: int = 42, duplicate_rate: float = 0.30, memory_limit_mb: int = 4096) -> Path:
+def synthesize_benchmark_parquet(
+    output_path: Path, rows: int, *, seed: int = 42, duplicate_rate: float = 0.30, memory_limit_mb: int = 4096
+) -> Path:
     """Synthesize a deterministic entity-resolution Parquet dataset purely in DuckDB SQL."""
     if rows < 1:
         raise ValueError(f"rows must be >= 1, got {rows}")
@@ -220,29 +222,50 @@ def synthesize_benchmark_parquet(output_path: Path, rows: int, *, seed: int = 42
         con.execute("PRAGMA autoinstall_known_extensions=false; PRAGMA autoload_known_extensions=false;")
         con.execute(f"SET memory_limit = {su.sql_str(mem_str)}; SET preserve_insertion_order = false;")
         query = _build_synth_query(rows, seed, duplicate_rate)
-        con.execute(f"COPY ({query}) TO {su.sql_str(output_path.resolve())} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);")
+        con.execute(
+            f"COPY ({query}) TO {su.sql_str(output_path.resolve())} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);"
+        )
     finally:
         con.close()
     return output_path
 
 
 def _clean_text_macro(col: str) -> dict[str, Any]:
-    steps = [{"type": "trim", "params": {}}, {"type": "lowercase", "params": {}}, {"type": "null_if", "params": {"values": [""]}}]
+    steps = [
+        {"type": "trim", "params": {}},
+        {"type": "lowercase", "params": {}},
+        {"type": "null_if", "params": {"values": [""]}},
+    ]
     return {"id": f"macro_{col}", "name": f"Clean {col}", "input_column": col, "output_column": col, "steps": steps}
 
 
 def _benchmark_comparisons() -> list[dict[str, Any]]:
     jw_cols = ("first_name", "surname", "email")
     exact_cols = ("dob", "zip_code")
-    jw_cmps = [hoist_sentinel_null_level(cl.JaroWinklerAtThresholds(c, [0.92, 0.80]).create_comparison_dict("duckdb")).model_dump() for c in jw_cols]
-    exact_cmps = [hoist_sentinel_null_level(cl.ExactMatch(c).create_comparison_dict("duckdb")).model_dump() for c in exact_cols]
+    jw_cmps = [
+        hoist_sentinel_null_level(
+            cl.JaroWinklerAtThresholds(c, [0.92, 0.80]).create_comparison_dict("duckdb")
+        ).model_dump()
+        for c in jw_cols
+    ]
+    exact_cmps = [
+        hoist_sentinel_null_level(cl.ExactMatch(c).create_comparison_dict("duckdb")).model_dump() for c in exact_cols
+    ]
     return [*jw_cmps, *exact_cmps]
 
 
 def _configure_project(store: ProjectStore, ram_limit_mb: int) -> None:
     blocking = [
-        {"id": "br_zip_dob_year", "rule_sql": 'l."zip_code" = r."zip_code" AND l."dob_year" = r."dob_year"', "description": "Zip code and birth year"},
-        {"id": "br_surname_zip", "rule_sql": 'l."surname" = r."surname" AND l."zip_code" = r."zip_code"', "description": "Surname and zip code"},
+        {
+            "id": "br_zip_dob_year",
+            "rule_sql": 'l."zip_code" = r."zip_code" AND l."dob_year" = r."dob_year"',
+            "description": "Zip code and birth year",
+        },
+        {
+            "id": "br_surname_zip",
+            "rule_sql": 'l."surname" = r."surname" AND l."zip_code" = r."zip_code"',
+            "description": "Surname and zip code",
+        },
     ]
     cfg = {
         **store.read_config(),
@@ -286,24 +309,85 @@ def _collect_counts(store: ProjectStore, *, skip_cluster: bool) -> tuple[int, in
         return scored_pairs, (int(crow[0]) if crow else 0)
 
 
-def _execute_pipeline(project_dir: Path, input_pq: Path, *, rows: int, ram_limit_mb: int, seed: int, duplicate_rate: float, skip_cluster: bool) -> BenchmarkReport:
+def _execute_pipeline(
+    project_dir: Path,
+    input_pq: Path,
+    *,
+    rows: int,
+    ram_limit_mb: int,
+    seed: int,
+    duplicate_rate: float,
+    skip_cluster: bool,
+) -> BenchmarkReport:
     stages: list[StageMetric] = []
     gov = MemoryGovernor(override_mem_limit=ram_limit_mb * _MIB)
     with _ResourceMonitor(project_dir / "temp") as monitor:
-        _timed_stage(monitor, stages, "generate", lambda: synthesize_benchmark_parquet(input_pq, rows, seed=seed, duplicate_rate=duplicate_rate, memory_limit_mb=ram_limit_mb))
+        _timed_stage(
+            monitor,
+            stages,
+            "generate",
+            lambda: synthesize_benchmark_parquet(
+                input_pq, rows, seed=seed, duplicate_rate=duplicate_rate, memory_limit_mb=ram_limit_mb
+            ),
+        )
         with ProjectStore(project_dir, governor=gov) as store:
             store.initialize_layout("bench_10m_scale")
             t_pipe = time.perf_counter()
-            _timed_stage(monitor, stages, "ingest", lambda: IngestPipeline(store).ingest_source("bench", input_pq, unique_id_col="unique_id", truth_col="cluster"))
+            _timed_stage(
+                monitor,
+                stages,
+                "ingest",
+                lambda: IngestPipeline(store).ingest_source(
+                    "bench", input_pq, unique_id_col="unique_id", truth_col="cluster"
+                ),
+            )
             _configure_project(store, ram_limit_mb)
-            _timed_stage(monitor, stages, "profile", lambda: run_profile_job(_make_job_context(store, "bench_profile", "profile", {"source_name": "bench"})))
-            _timed_stage(monitor, stages, "normalize", lambda: run_normalize_job(_make_job_context(store, "bench_normalize", "normalize", {"source_name": "bench"})))
-            _timed_stage(monitor, stages, "train", lambda: run_training_job(_make_job_context(store, "bench_train", "train", {"kind": "em", "seed": seed, "applied": True})))
-            predict_s = _timed_stage(monitor, stages, "predict", lambda: run_predict_job(_make_job_context(store, "bench_predict", "predict", {"mode": "full", "seed": seed})))
+            _timed_stage(
+                monitor,
+                stages,
+                "profile",
+                lambda: run_profile_job(_make_job_context(store, "bench_profile", "profile", {"source_name": "bench"})),
+            )
+            _timed_stage(
+                monitor,
+                stages,
+                "normalize",
+                lambda: run_normalize_job(
+                    _make_job_context(store, "bench_normalize", "normalize", {"source_name": "bench"})
+                ),
+            )
+            _timed_stage(
+                monitor,
+                stages,
+                "train",
+                lambda: run_training_job(
+                    _make_job_context(store, "bench_train", "train", {"kind": "em", "seed": seed, "applied": True})
+                ),
+            )
+            predict_s = _timed_stage(
+                monitor,
+                stages,
+                "predict",
+                lambda: run_predict_job(
+                    _make_job_context(store, "bench_predict", "predict", {"mode": "full", "seed": seed})
+                ),
+            )
             if not skip_cluster:
                 mv = store.get_active_or_latest_model()
                 thr = float(mv.threshold_weight) if mv is not None else 2.0
-                _timed_stage(monitor, stages, "cluster", lambda: run_cluster_job(_make_job_context(store, "bench_cluster", "cluster", {"auto_threshold": False, "threshold": thr, "truth_col": "cluster"})))
+                _timed_stage(
+                    monitor,
+                    stages,
+                    "cluster",
+                    lambda: run_cluster_job(
+                        _make_job_context(
+                            store,
+                            "bench_cluster",
+                            "cluster",
+                            {"auto_threshold": False, "threshold": thr, "truth_col": "cluster"},
+                        )
+                    ),
+                )
             pipeline_s = round(time.perf_counter() - t_pipe, 4)
             scored_pairs, clusters = _collect_counts(store, skip_cluster=skip_cluster)
         peak_rss_mb, peak_spill = monitor.run_peaks()
@@ -330,13 +414,30 @@ def _execute_pipeline(project_dir: Path, input_pq: Path, *, rows: int, ram_limit
     )
 
 
-def run_benchmark(*, rows: int = 10_000_000, ram_limit_mb: int = 4096, work_dir: Path | None = None, keep_work_dir: bool = False, seed: int = 42, duplicate_rate: float = 0.30, skip_cluster: bool = False) -> BenchmarkReport:
+def run_benchmark(
+    *,
+    rows: int = 10_000_000,
+    ram_limit_mb: int = 4096,
+    work_dir: Path | None = None,
+    keep_work_dir: bool = False,
+    seed: int = 42,
+    duplicate_rate: float = 0.30,
+    skip_cluster: bool = False,
+) -> BenchmarkReport:
     """Execute the end-to-end FUSE scale benchmark and return structured metrics."""
     auto_tmp = work_dir is None
     root = Path(tempfile.mkdtemp(prefix="fuse_bench_10m_")) if work_dir is None else work_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
     try:
-        return _execute_pipeline(root / "project", root / "synth_input.parquet", rows=rows, ram_limit_mb=ram_limit_mb, seed=seed, duplicate_rate=duplicate_rate, skip_cluster=skip_cluster)
+        return _execute_pipeline(
+            root / "project",
+            root / "synth_input.parquet",
+            rows=rows,
+            ram_limit_mb=ram_limit_mb,
+            seed=seed,
+            duplicate_rate=duplicate_rate,
+            skip_cluster=skip_cluster,
+        )
     finally:
         if auto_tmp and not keep_work_dir:
             shutil.rmtree(root, ignore_errors=True)
@@ -349,7 +450,9 @@ def _format_table(report: BenchmarkReport) -> str:
         "-" * 60,
     ]
     for st in report.stages:
-        lines.append(f"{st.stage:<12} {st.duration_s:>10.3f} {st.peak_rss_mb:>16.2f} {st.peak_temp_spill_bytes / _MIB:>18.2f}")
+        lines.append(
+            f"{st.stage:<12} {st.duration_s:>10.3f} {st.peak_rss_mb:>16.2f} {st.peak_temp_spill_bytes / _MIB:>18.2f}"
+        )
     lines.extend(
         [
             "-" * 60,
@@ -363,12 +466,16 @@ def _format_table(report: BenchmarkReport) -> str:
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="10M-row constrained-RAM scale benchmark for FUSE.")
     parser.add_argument("--rows", type=int, default=10_000_000, help="Number of synthetic rows (default: 10000000)")
-    parser.add_argument("--ram-limit-mb", type=int, default=4096, help="DuckDB/governor memory limit in MiB (default: 4096)")
+    parser.add_argument(
+        "--ram-limit-mb", type=int, default=4096, help="DuckDB/governor memory limit in MiB (default: 4096)"
+    )
     parser.add_argument("--work-dir", type=Path, default=None, help="Working directory (defaults to temp dir)")
     parser.add_argument("--keep-work-dir", action="store_true", help="Keep auto-created temp work directory")
     parser.add_argument("--output-json", type=Path, default=None, help="Optional path to write JSON benchmark report")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default: 42)")
-    parser.add_argument("--duplicate-rate", type=float, default=0.30, help="Fraction of duplicate records in [0, 1) (default: 0.30)")
+    parser.add_argument(
+        "--duplicate-rate", type=float, default=0.30, help="Fraction of duplicate records in [0, 1) (default: 0.30)"
+    )
     parser.add_argument("--skip-cluster", action="store_true", help="Skip the clustering stage")
     return parser.parse_args(list(argv) if argv is not None else None)
 
@@ -376,7 +483,15 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for the FUSE constrained-RAM scale benchmark."""
     args = _parse_args(argv)
-    report = run_benchmark(rows=args.rows, ram_limit_mb=args.ram_limit_mb, work_dir=args.work_dir, keep_work_dir=args.keep_work_dir, seed=args.seed, duplicate_rate=args.duplicate_rate, skip_cluster=args.skip_cluster)
+    report = run_benchmark(
+        rows=args.rows,
+        ram_limit_mb=args.ram_limit_mb,
+        work_dir=args.work_dir,
+        keep_work_dir=args.keep_work_dir,
+        seed=args.seed,
+        duplicate_rate=args.duplicate_rate,
+        skip_cluster=args.skip_cluster,
+    )
     print(_format_table(report))
     if args.output_json is not None:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)

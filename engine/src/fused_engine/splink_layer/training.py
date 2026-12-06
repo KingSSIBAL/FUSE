@@ -31,7 +31,9 @@ from .em import probe_em_rule_pair_count as probe_em_rule_pair_count
 from .evaluation import _build_holdout_band_join_sql as _build_holdout_band_join_sql
 from .evaluation import _compute_pr_auc as _compute_pr_auc
 from .evaluation import _holdout_band_select_expr as _holdout_band_select_expr
-from .evaluation import compute_horvitz_thompson_truth_space_from_scored as compute_horvitz_thompson_truth_space_from_scored
+from .evaluation import (
+    compute_horvitz_thompson_truth_space_from_scored as compute_horvitz_thompson_truth_space_from_scored,
+)
 from .evaluation import compute_pr_auc as compute_pr_auc
 from .evaluation import compute_splink_pairwise_truth_space as compute_splink_pairwise_truth_space
 from .evaluation import compute_splink_truth_space_from_scored as compute_splink_truth_space_from_scored

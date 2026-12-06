@@ -95,9 +95,22 @@ def _update_store_active_model(store: ProjectStore, version: str, tbh: str, *, h
 
 
 def _target_blocking_dir_info(store: ProjectStore, target: ModelVersion) -> tuple[Path | None, str, bool]:
-    pdir = Path(raw_pdir) if not getattr(store, "in_memory", True) and (raw_pdir := getattr(store, "pairs_dir", None)) and Path(raw_pdir).is_dir() else None
+    pdir = (
+        Path(raw_pdir)
+        if not getattr(store, "in_memory", True)
+        and (raw_pdir := getattr(store, "pairs_dir", None))
+        and Path(raw_pdir).is_dir()
+        else None
+    )
     tbh = str(target.blocking_hash or "").strip()
-    has_target_pdir = bool(pdir is not None and tbh and tbh not in ("initial", "0000000000000000") and "/" not in tbh and "\\" not in tbh and (pdir / tbh).is_dir())
+    has_target_pdir = bool(
+        pdir is not None
+        and tbh
+        and tbh not in ("initial", "0000000000000000")
+        and "/" not in tbh
+        and "\\" not in tbh
+        and (pdir / tbh).is_dir()
+    )
     return pdir, tbh, has_target_pdir
 
 
@@ -124,17 +137,32 @@ def _refresh_store_config_cache(store: ProjectStore, cfg: dict[str, Any]) -> Non
         store._config_cache = copy.deepcopy(cfg)
 
 
-def _sync_activated_store(store: ProjectStore, target: ModelVersion, *, synced_cfg: dict[str, Any] | None = None) -> None:
+def _sync_activated_store(
+    store: ProjectStore, target: ModelVersion, *, synced_cfg: dict[str, Any] | None = None
+) -> None:
     pdir, tbh, has_target_pdir = _target_blocking_dir_info(store, target)
-    cfg = synced_cfg if synced_cfg is not None else _update_store_active_model(store, target.version, tbh, has_target_pdir=has_target_pdir)
+    cfg = (
+        synced_cfg
+        if synced_cfg is not None
+        else _update_store_active_model(store, target.version, tbh, has_target_pdir=has_target_pdir)
+    )
     if callable(hv := getattr(store, "hydrate_views", None)):
         with contextlib.suppress(Exception):
             hv()
     if pdir is not None:
         vers = _version_dir_candidates(target.version)
         bh = tbh if has_target_pdir else str(cfg.get("active_blocking_hash") or "")
-        sdirs = [pdir / bh / "scored" / v for v in vers] if bh else [d for v in vers for d in pdir.glob(f"*/scored/{v}")]
-        sfiles = next((vf for d in dict.fromkeys(sdirs) if d.is_dir() and (vf := [f for f in sorted(d.glob("*.parquet")) if su.is_valid_parquet(f)])), [])
+        sdirs = (
+            [pdir / bh / "scored" / v for v in vers] if bh else [d for v in vers for d in pdir.glob(f"*/scored/{v}")]
+        )
+        sfiles = next(
+            (
+                vf
+                for d in dict.fromkeys(sdirs)
+                if d.is_dir() and (vf := [f for f in sorted(d.glob("*.parquet")) if su.is_valid_parquet(f)])
+            ),
+            [],
+        )
         if sfiles:
             store.set_table_count("scored_pairs", sum(pq.read_metadata(f).num_rows for f in sfiles))
 
@@ -213,7 +241,14 @@ def _insert_model_version(session: Session, stamped: dict[str, Any], meta: dict[
     return row
 
 
-def _write_model_artifacts(project_store: ProjectStore, row: ModelVersion, stamped: dict[str, Any], s_ver: str, *, session_charts: dict[str, Any] | None = None) -> None:
+def _write_model_artifacts(
+    project_store: ProjectStore,
+    row: ModelVersion,
+    stamped: dict[str, Any],
+    s_ver: str,
+    *,
+    session_charts: dict[str, Any] | None = None,
+) -> None:
     pdir = getattr(project_store, "project_dir", None)
     if pdir is None or getattr(project_store, "in_memory", False) or not Path(pdir).exists():
         return
@@ -238,7 +273,9 @@ def _write_model_artifacts(project_store: ProjectStore, row: ModelVersion, stamp
             write_json_atomic(mdir / "session_charts.json", session_charts)
 
 
-def _commit_model_version_tx(session: Session | None, project_store: ProjectStore, stamped: dict[str, Any], meta: dict[str, Any]) -> tuple[ModelVersion, dict[str, Any] | None]:
+def _commit_model_version_tx(
+    session: Session | None, project_store: ProjectStore, stamped: dict[str, Any], meta: dict[str, Any]
+) -> tuple[ModelVersion, dict[str, Any] | None]:
     if session is not None:
 
         @retriable_uow()
@@ -265,11 +302,22 @@ def _commit_model_version_tx(session: Session | None, project_store: ProjectStor
     return _tx_uow()
 
 
-def save_model_version(session: Session | None, project_store: ProjectStore, settings_dict: dict[str, Any], metadata: dict[str, Any] | None = None, *, session_charts: dict[str, Any] | None = None) -> ModelVersion:
+def save_model_version(
+    session: Session | None,
+    project_store: ProjectStore,
+    settings_dict: dict[str, Any],
+    metadata: dict[str, Any] | None = None,
+    *,
+    session_charts: dict[str, Any] | None = None,
+) -> ModelVersion:
     meta, s_ver = metadata or {}, splink_version()
     stamped = {**settings_dict, "__fuse_splink_version": s_ver}
     raw_tw = meta.get("threshold_weight")
-    if raw_tw is not None and int(meta.get("label_count") or 0) == 0 and abs(float(raw_tw) - DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT) <= 1e-9:
+    if (
+        raw_tw is not None
+        and int(meta.get("label_count") or 0) == 0
+        and abs(float(raw_tw) - DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT) <= 1e-9
+    ):
         stamped["__fuse_threshold_calibrated"] = True
     with _store_tx_locks(project_store):
         row, synced_cfg = _commit_model_version_tx(session, project_store, stamped, meta)
@@ -281,7 +329,9 @@ def save_model_version(session: Session | None, project_store: ProjectStore, set
     return row
 
 
-def rollback_model_version(session: Session, project_store: ProjectStore, target_version: str | None = None) -> ModelVersion:
+def rollback_model_version(
+    session: Session, project_store: ProjectStore, target_version: str | None = None
+) -> ModelVersion:
     if target_version is not None:
         if (target := resolve_model_version(session, target_version)) is None:
             raise ModelVersionNotFoundError(f"Model version '{target_version}' not found.")
@@ -317,7 +367,9 @@ def _clamp_settings_probabilities(settings: dict[str, Any]) -> dict[str, Any]:
             settings.pop("probability_two_random_records_match", None)
     if isinstance(comps := settings.get("comparisons"), list):
         for comp in (c for c in comps if isinstance(c, dict)):
-            for lvl in (lv for lv in comp.get("comparison_levels", []) if isinstance(lv, dict) and not lv.get("is_null_level")):
+            for lvl in (
+                lv for lv in comp.get("comparison_levels", []) if isinstance(lv, dict) and not lv.get("is_null_level")
+            ):
                 _clamp_level_probs(lvl)
     return settings
 
@@ -330,7 +382,9 @@ def _done(ctx: JobContext, step: str, rows: int = 0, ckpt: tuple[Path, dict[str,
     ctx.record_checkpoint(step=step, chunk_key="0", output_path=out_path, row_count=rows, duration_ms=0, status="done")
 
 
-def _begin(ctx: JobContext, step: str, pct: int, saved: Mapping[str, Any] | None = None, required_key: str | None = None) -> bool:
+def _begin(
+    ctx: JobContext, step: str, pct: int, saved: Mapping[str, Any] | None = None, required_key: str | None = None
+) -> bool:
     if ctx.is_checkpoint_done(step, "0") and (required_key is None or (saved is not None and required_key in saved)):
         return False
     ctx.check_cancelled()
@@ -365,7 +419,9 @@ def cleanup_linker_tables(con: Any, linker: Any) -> None:
         _tr_pkg().drop_created_tables(raw_con, linker)
 
 
-def _cleanup_linker_cursor(con: Any, linker: Any = None, extra_rel: str | None = None, temp_views: Sequence[str] = ()) -> None:
+def _cleanup_linker_cursor(
+    con: Any, linker: Any = None, extra_rel: str | None = None, temp_views: Sequence[str] = ()
+) -> None:
     if con is None:
         return
     raw_con = getattr(con, "_raw", con)
@@ -387,7 +443,14 @@ def _finish_job(ctx: JobContext, store: ProjectStore, *, backup: bool = False, a
     ctx.report_progress(100, 100)
 
 
-def _model_blocking_hash(con: Any, input_tables: Mapping[str, str], rules: Sequence[Any], *, link_type: str | None = None, metablocking: Mapping[str, Any] | None = None) -> str:
+def _model_blocking_hash(
+    con: Any,
+    input_tables: Mapping[str, str],
+    rules: Sequence[Any],
+    *,
+    link_type: str | None = None,
+    metablocking: Mapping[str, Any] | None = None,
+) -> str:
     if any(bc.is_rule_enabled(r) and bc.extract_rule_sql(r) for r in rules):
         return compute_blocking_hash(con, input_tables, rules, link_type=link_type, metablocking=metablocking)
     return "initial"
@@ -429,7 +492,13 @@ def _level_key_and_label(lvl: Mapping[str, Any], idx: int) -> tuple[str, str]:
 def _diff_level_pair(l_lvl: Mapping[str, Any], r_lvl: Mapping[str, Any], fallback_label: str) -> dict[str, Any] | None:
     m_l_raw, m_r_raw = _raw_finite_prob(l_lvl.get("m_probability")), _raw_finite_prob(r_lvl.get("m_probability"))
     u_l_raw, u_r_raw = _raw_finite_prob(l_lvl.get("u_probability")), _raw_finite_prob(r_lvl.get("u_probability"))
-    if (l_lvl.get("is_null_level") or r_lvl.get("is_null_level")) and m_l_raw is None and m_r_raw is None and u_l_raw is None and u_r_raw is None:
+    if (
+        (l_lvl.get("is_null_level") or r_lvl.get("is_null_level"))
+        and m_l_raw is None
+        and m_r_raw is None
+        and u_l_raw is None
+        and u_r_raw is None
+    ):
         return None
     w_l_raw, w_r_raw = _raw_bayes_weight(m_l_raw, u_l_raw), _raw_bayes_weight(m_r_raw, u_r_raw)
     return {
@@ -456,7 +525,13 @@ def _index_comparisons(settings: Mapping[str, Any] | None) -> dict[str, list[dic
     for idx, comp in enumerate(raw_comps):
         if not isinstance(comp, Mapping):
             continue
-        col = str(comp.get("output_column_name") or comp.get("column_name") or comp.get("col_name") or comp.get("column") or f"comparison_{idx}").strip()
+        col = str(
+            comp.get("output_column_name")
+            or comp.get("column_name")
+            or comp.get("col_name")
+            or comp.get("column")
+            or f"comparison_{idx}"
+        ).strip()
         lvls = comp.get("comparison_levels")
         out[col] = [dict(lv) for lv in lvls if isinstance(lv, Mapping)] if isinstance(lvls, list) else []
     return out
@@ -483,7 +558,9 @@ def _effective_prior_raw(settings: Mapping[str, Any] | None) -> float | None:
     return _raw_finite_prob(raw)
 
 
-def compute_model_parameter_diffs(left_settings: Mapping[str, Any] | None, right_settings: Mapping[str, Any] | None) -> dict[str, Any]:
+def compute_model_parameter_diffs(
+    left_settings: Mapping[str, Any] | None, right_settings: Mapping[str, Any] | None
+) -> dict[str, Any]:
     """Compare prior and per-comparison m/u probabilities between two model settings payloads."""
     out: dict[str, Any] = {}
     l_p_raw = _effective_prior_raw(left_settings)
@@ -495,7 +572,11 @@ def compute_model_parameter_diffs(left_settings: Mapping[str, Any] | None, right
             "delta": round(r_p_raw - l_p_raw, 9) if l_p_raw is not None and r_p_raw is not None else None,
         }
     l_comps, r_comps = _index_comparisons(left_settings), _index_comparisons(right_settings)
-    comp_diffs = [{"column": col, "levels": lv_diffs} for col in dict.fromkeys([*l_comps, *r_comps]) if (lv_diffs := _diff_comparison_levels(l_comps.get(col, []), r_comps.get(col, [])))]
+    comp_diffs = [
+        {"column": col, "levels": lv_diffs}
+        for col in dict.fromkeys([*l_comps, *r_comps])
+        if (lv_diffs := _diff_comparison_levels(l_comps.get(col, []), r_comps.get(col, [])))
+    ]
     if comp_diffs:
         out["comparisons"] = comp_diffs
     return out

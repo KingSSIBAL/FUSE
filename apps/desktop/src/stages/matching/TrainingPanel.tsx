@@ -19,9 +19,19 @@ import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { markDownstreamStale } from '@/lib/columnUtils';
 import { roundThreshold } from '@/lib/format';
 import { showToast } from '@/lib/toast';
-import { DEFAULT_TRAINING_OPTIONS, TrainingOptionsPanel, type TrainingOptions } from '@/features/matching/TrainingOptionsPanel';
+import {
+  DEFAULT_TRAINING_OPTIONS,
+  TrainingOptionsPanel,
+  type TrainingOptions
+} from '@/features/matching/TrainingOptionsPanel';
 
-interface ModelVersionSummary { version: number; trainingMode: string; f1Estimate?: number | undefined; isApplied: boolean; }
+interface ModelVersionSummary {
+  version: number;
+  trainingMode: string;
+  f1Estimate?: number |
+  undefined;
+  isApplied: boolean;
+}
 
 function buildTrainingRequestPayload(seed: number, options: TrainingOptions): Record<string, unknown> {
   const trainingRule = options.trainingRule.trim();
@@ -86,8 +96,18 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     setTrainingOptions(DEFAULT_TRAINING_OPTIONS);
   });
 
-  const [fallbackSeedState, setFallbackSeedState] = useState<{ proj: string | null; seed: number }>({ proj: selectedProject, seed: 42 });
-  const effectiveSeed = clampSeed(storeSeed ?? (fallbackSeedState.proj === selectedProject ? fallbackSeedState.seed : 42));
+  const [fallbackSeedState, setFallbackSeedState] = useState<{
+    proj: string |
+    null;
+    seed: number
+  }>({
+    proj: selectedProject,
+    seed: 42
+  });
+  const effectiveSeed = clampSeed(storeSeed ??
+    (fallbackSeedState.proj === selectedProject
+      ? fallbackSeedState.seed
+      : 42));
 
   useEffect(() => () => {
     runningRef.current = false;
@@ -103,7 +123,8 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     if (!client || existing !== undefined || seedHydratedRef.current) return clampSeed(existing ?? effectiveSeed);
     const reqProject = projectRef.current;
     const isProjectStale = captureGuard();
-    const req = seedPromiseRef.current ?? getProjectConfigApiV1ProjectsConfigGet({ client }).then(unwrap).catch(() => null);
+    const req = seedPromiseRef.current ??
+      getProjectConfigApiV1ProjectsConfigGet({ client }).then(unwrap).catch(() => null);
     seedPromiseRef.current = req;
     const cfg = await req;
     if (seedPromiseRef.current === req) seedPromiseRef.current = null;
@@ -118,7 +139,19 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     return hydrated;
   }, [captureGuard, client, effectiveSeed, projectRef]);
 
-  useEffect(() => { if (isActive && storeSeed === undefined) void hydrateSeed(); }, [hydrateSeed, isActive, selectedProject, storeSeed]);
+  useEffect(
+    () => {
+      if (isActive &&
+        storeSeed === undefined)
+        void hydrateSeed();
+    },
+    [
+      hydrateSeed,
+      isActive,
+      selectedProject,
+      storeSeed
+    ]
+  );
 
   const loadModels = useCallback((syncThreshold = false) => {
     if (!client || !mountedRef.current) return;
@@ -131,16 +164,48 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
         if (isStale() || !Array.isArray(res?.rows)) return;
         let activeTw: number | undefined;
         const mapped: ModelVersionSummary[] = res.rows.map((m, idx) => {
-          const ver = typeof m.version === 'number' ? m.version : typeof m.version === 'string' ? parseInt(m.version.replace(/^v/i, ''), 10) || idx + 1 : idx + 1;
+          const ver = typeof m.version === 'number'
+            ? m.version
+            : typeof m.version === 'string'
+              ? parseInt(
+                m.version.replace(
+                  /^v/i,
+                  ''
+                ),
+                10
+              ) ||
+              idx + 1
+              : idx + 1;
           const f1 = m.metrics?.f1;
-          if (m.applied && typeof m.threshold_weight === 'number' && Number.isFinite(m.threshold_weight)) activeTw = roundThreshold(m.threshold_weight);
-          return { version: ver, trainingMode: typeof m.kind === 'string' && m.kind ? m.kind : 'EM Training', ...(typeof f1 === 'number' && Number(m.label_count) > 0 ? { f1Estimate: f1 } : {}), isApplied: Boolean(m.applied) };
+          if (m.applied &&
+            typeof m.threshold_weight === 'number' &&
+            Number.isFinite(m.threshold_weight))
+            activeTw = roundThreshold(m.threshold_weight);
+          return {
+            version: ver,
+            trainingMode: typeof m.kind === 'string' &&
+              m.kind
+              ? m.kind
+              : 'EM Training',
+            ...(typeof f1 === 'number' &&
+              Number(m.label_count) > 0
+              ? { f1Estimate: f1 }
+              : {}),
+            isApplied: Boolean(m.applied)
+          };
         });
         setModels(mapped);
         const active = mapped.find((m) => m.isApplied);
         const curMetaTw = useUIStore.getState().projectMetadata?.decisionThreshold;
-        if (active && (syncThreshold || (useUIStore.getState().manualThresholdProject === null && curMetaTw === undefined))) {
-          const resolvedTw = activeTw ?? (typeof curMetaTw === 'number' && Number.isFinite(curMetaTw) ? roundThreshold(curMetaTw) : 2.4);
+        if (active &&
+          (syncThreshold ||
+            (useUIStore.getState().manualThresholdProject === null &&
+              curMetaTw === undefined))) {
+          const resolvedTw = activeTw ??
+            (typeof curMetaTw === 'number' &&
+              Number.isFinite(curMetaTw)
+              ? roundThreshold(curMetaTw)
+              : 2.4);
           useUIStore.getState().updateProjectMetadata({ decisionThreshold: resolvedTw });
           if (syncThreshold) useUIStore.getState().setManualThresholdProject(null);
         }
@@ -154,7 +219,13 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
   useEffect(() => { if (isActive) loadModels(); }, [isActive, loadModels, selectedProject]);
 
   const runTrainingPipeline = useCallback(async () => {
-    if (!client || runningRef.current || applyingRef.current || rollingBackRef.current || deletingRef.current || jobIdRef.current) return;
+    if (!client ||
+      runningRef.current ||
+      applyingRef.current ||
+      rollingBackRef.current ||
+      deletingRef.current ||
+      jobIdRef.current)
+      return;
     const isProjectStale = captureGuard();
     const runSeq = ++runSeqRef.current;
     const trainedKind = trainingOptions.kind;
@@ -164,19 +235,32 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     try {
       const cleanSeed = await hydrateSeed();
       if (isStale()) return;
-      const res = unwrap(await submitTrainingApiV1TrainingRunPost(buildTrainingRequestPayload(cleanSeed, trainingOptions), { client }));
+      const res = unwrap(await submitTrainingApiV1TrainingRunPost(
+        buildTrainingRequestPayload(
+          cleanSeed,
+          trainingOptions
+        ),
+        { client }
+      ));
       if (isStale()) return;
       jobIdRef.current = res.job_id;
       useJobProgressStore.getState().updateProgress({ jobId: res.job_id, progress: 0, status: 'queued' });
       await waitForJob(client, res.job_id, () => isStale() || jobIdRef.current !== res.job_id);
       if (isStale() || jobIdRef.current !== res.job_id) return;
-      jobIdRef.current = null; runningRef.current = false; setIsTraining(false);
+      jobIdRef.current = null;
+      runningRef.current = false;
+      setIsTraining(false);
       useUIStore.getState().setManualThresholdProject(null);
       markDownstreamStale('train', 'Model retrained');
       useUIStore.getState().updateProjectMetadata({ hasModel: true });
       invalidateMatchingCaches(queryClient);
-      const doneToast = trainedKind === 'u' ? 'U-probability estimation complete.' : trainedKind === 'prior' ? 'Prior match probability estimation complete.' : 'EM parameter training complete.';
-      showToast.success(doneToast); loadModels(true);
+      const doneToast = trainedKind === 'u'
+        ? 'U-probability estimation complete.'
+        : trainedKind === 'prior'
+          ? 'Prior match probability estimation complete.'
+          : 'EM parameter training complete.';
+      showToast.success(doneToast);
+      loadModels(true);
     } catch (err: unknown) {
       if (isStale()) return;
       jobIdRef.current = null; runningRef.current = false; setIsTraining(false);
@@ -186,8 +270,17 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
 
   const pendingAction = useUIStore((s) => s.pendingAction);
   useEffect(() => {
-    if (!isActive || !client || pendingAction !== 'training' || isTraining || runningRef.current || applyingRef.current || rollingBackRef.current || deletingRef.current) return;
-    useUIStore.getState().setPendingAction(null); void runTrainingPipeline();
+    if (!isActive ||
+      !client ||
+      pendingAction !== 'training' ||
+      isTraining ||
+      runningRef.current ||
+      applyingRef.current ||
+      rollingBackRef.current ||
+      deletingRef.current)
+      return;
+    useUIStore.getState().setPendingAction(null);
+    void runTrainingPipeline();
   }, [applyingVer, client, deletingVer, isActive, isTraining, pendingAction, rollingBackVer, runTrainingPipeline]);
 
   const handleApply = async (ver: number) => {
@@ -201,15 +294,28 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
       const res = unwrap(await activateModelApiV1TrainingModelsVersionApplyPost(`v${ver}`, { client }));
       if (isStale()) return;
       modelsSeqRef.current += 1;
-      applyingRef.current = false; setApplyingVer(null);
+      applyingRef.current = false;
+      setApplyingVer(null);
       const curTw = useUIStore.getState().projectMetadata?.decisionThreshold;
-      const nextTw = typeof res?.threshold_weight === 'number' && Number.isFinite(res.threshold_weight) ? roundThreshold(res.threshold_weight) : (typeof curTw === 'number' && Number.isFinite(curTw) ? roundThreshold(curTw) : 2.4);
-      useUIStore.getState().updateProjectMetadata({ hasModel: true, activeModelVersion: ver, isModelApplied: true, decisionThreshold: nextTw });
+      const nextTw = typeof res?.threshold_weight === 'number' &&
+        Number.isFinite(res.threshold_weight)
+        ? roundThreshold(res.threshold_weight)
+        : (typeof curTw === 'number' &&
+          Number.isFinite(curTw)
+          ? roundThreshold(curTw)
+          : 2.4);
+      useUIStore.getState().updateProjectMetadata({
+        hasModel: true,
+        activeModelVersion: ver,
+        isModelApplied: true,
+        decisionThreshold: nextTw
+      });
       useUIStore.getState().setManualThresholdProject(null);
       setModels((prev) => prev.map((m) => ({ ...m, isApplied: m.version === ver })));
       markDownstreamStale('train', `Model version v${ver} applied`);
       invalidateMatchingCaches(queryClient);
-      showToast.success(`Applied model version v${ver}.`); onAppliedRef.current?.(ver);
+      showToast.success(`Applied model version v${ver}.`);
+      onAppliedRef.current?.(ver);
     } catch (err: unknown) {
       if (isStale()) return;
       applyingRef.current = false; setApplyingVer(null);
@@ -274,39 +380,139 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
     <Card withBorder radius="md" padding="md">
       <Stack gap="sm">
         <Group justify="space-between" align="flex-start">
-          <div><Group gap="xs"><Cpu size={16} className="text-primary" aria-hidden="true" /><Title order={2} fz={18} lh="28px" fw={600}>Splink 5 Training Supervisor</Title></Group><Text size="xs" c="dimmed">Guided Fellegi-Sunter parameter training</Text></div>
+          <div>
+            <Group gap="xs">
+              <Cpu
+                size={16}
+                className="text-primary"
+                aria-hidden="true"
+              />
+              <Title
+                order={2}
+                fz={18}
+                lh="28px"
+                fw={600}
+              >Splink 5 Training Supervisor</Title>
+            </Group>
+            <Text
+              size="xs"
+              c="dimmed"
+            >Guided Fellegi-Sunter parameter training</Text>
+          </div>
           <Badge variant="light" ff="monospace" className="tabular-nums">UK RAP · Seed #{String(effectiveSeed)}</Badge>
         </Group>
         <TrainingOptionsPanel value={trainingOptions} onChange={setTrainingOptions} disabled={actionBusy} />
         {isTraining ? (
           <Stack gap={4}>
-            <Group justify="space-between"><Text size="xs" fw={600}>Training progress</Text><Text size="xs" ff="monospace" className="tabular-nums">{jobPercentage}%</Text></Group>
+            <Group justify="space-between">
+              <Text
+                size="xs"
+                fw={600}
+              >Training progress</Text>
+              <Text
+                size="xs"
+                ff="monospace"
+                className="tabular-nums"
+              >{jobPercentage}%</Text>
+            </Group>
             <Progress value={jobPercentage} size="sm" aria-label="Training progress" />
             <Text size="xs" ff="monospace" c="dimmed">{jobStep || 'Running parameter estimation...'}</Text>
           </Stack>
         ) : (
           <Group justify="space-between">
             <Text size="xs" c="dimmed">Estimates m and u comparison probabilities from blocking passes</Text>
-            <Button size="xs" data-testid="start-training-btn" disabled={applyingVer !== null || rollingBackVer !== null || deletingVer !== null} leftSection={<Play size={14} />} onClick={() => { void runTrainingPipeline(); }}>Train New Version</Button>
+            <Button
+              size="xs"
+              data-testid="start-training-btn"
+              disabled={applyingVer !== null ||
+                rollingBackVer !== null ||
+                deletingVer !== null}
+              leftSection={<Play size={14} />}
+              onClick={() => {
+                void runTrainingPipeline();
+              }}
+            >Train New Version</Button>
           </Group>
         )}
-        <Group gap="xs"><History size={14} aria-hidden="true" /><Text size="xs" fw={600} c="dimmed">Model version history &amp; rollback</Text></Group>
+        <Group gap="xs">
+          <History
+            size={14}
+            aria-hidden="true"
+          />
+          <Text
+            size="xs"
+            fw={600}
+            c="dimmed"
+          >Model version history &amp; rollback</Text>
+        </Group>
         {models.length > 0 ? (
           <Stack gap={4}>
             {models.map((m) => (
               <Card key={m.version} withBorder padding="xs" radius="sm">
                 <Group justify="space-between">
-                  <Group gap="xs"><Text size="xs" ff="monospace" fw={700} className="tabular-nums">v{m.version}</Text>{m.isApplied ? <Badge size="xs" color="teal">Active</Badge> : null}<Text size="xs" c="dimmed">{m.trainingMode}</Text></Group>
                   <Group gap="xs">
-                    {m.f1Estimate !== undefined ? <Text size="xs" ff="monospace" c="dimmed" className="tabular-nums">F1: {m.f1Estimate.toFixed(3)}</Text> : null}
+                    <Text
+                      size="xs"
+                      ff="monospace"
+                      fw={700}
+                      className="tabular-nums"
+                    >v{m.version}</Text>
+                    {m.isApplied
+                      ? <Badge
+                        size="xs"
+                        color="teal"
+                      >Active</Badge>
+                      : null}
+                    <Text
+                      size="xs"
+                      c="dimmed"
+                    >
+                      {m.trainingMode}
+                    </Text>
+                  </Group>
+                  <Group gap="xs">
+                    {m.f1Estimate !== undefined
+                      ? <Text
+                        size="xs"
+                        ff="monospace"
+                        c="dimmed"
+                        className="tabular-nums"
+                      >F1: {m.f1Estimate.toFixed(3)}</Text>
+                      : null}
                     {!m.isApplied ? (
                       <>
                         {m.version > activeAppliedVer ? (
-                          <Button size="compact-xs" variant="light" data-testid={`apply-stage2-model-v${m.version}-btn`} disabled={actionBusy} leftSection={<Check size={12} />} onClick={() => { void handleApply(m.version); }}>Apply</Button>
+                          <Button
+                            size="compact-xs"
+                            variant="light"
+                            data-testid={`apply-stage2-model-v${m.version}-btn`}
+                            disabled={actionBusy}
+                            leftSection={<Check size={12} />}
+                            onClick={() => {
+                              void handleApply(m.version);
+                            }}
+                          >Apply</Button>
                         ) : (
-                          <Button size="compact-xs" variant="subtle" disabled={actionBusy} leftSection={<RotateCcw size={12} />} onClick={() => { void handleRollback(m.version); }}>Rollback</Button>
+                          <Button
+                            size="compact-xs"
+                            variant="subtle"
+                            disabled={actionBusy}
+                            leftSection={<RotateCcw size={12} />}
+                            onClick={() => {
+                              void handleRollback(m.version);
+                            }}
+                          >Rollback</Button>
                         )}
-                        <Button size="compact-xs" variant="subtle" color="red" disabled={actionBusy} leftSection={<Trash2 size={12} />} onClick={() => { void handleDelete(m.version); }}>Delete</Button>
+                        <Button
+                          size="compact-xs"
+                          variant="subtle"
+                          color="red"
+                          disabled={actionBusy}
+                          leftSection={<Trash2 size={12} />}
+                          onClick={() => {
+                            void handleDelete(m.version);
+                          }}
+                        >Delete</Button>
                       </>
                     ) : null}
                   </Group>
@@ -314,7 +520,12 @@ export function TrainingPanel({ isActive = true, onModelApplied }: TrainingPanel
               </Card>
             ))}
           </Stack>
-        ) : <Text size="xs" c="dimmed" ta="center" py="sm">No model versions recorded yet. Train a new version to establish linkage parameters.</Text>}
+        ) : <Text
+          size="xs"
+          c="dimmed"
+          ta="center"
+          py="sm"
+        >No model versions recorded yet. Train a new version to establish linkage parameters.</Text>}
       </Stack>
     </Card>
   );

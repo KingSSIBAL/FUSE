@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from fused_engine.api.routers.outputs_bridges import _apply_bridge_resolution_to_clusters as _apply_bridge_resolution_to_clusters
+from fused_engine.api.routers.outputs_bridges import (
+    _apply_bridge_resolution_to_clusters as _apply_bridge_resolution_to_clusters,
+)
 from fused_engine.api.routers.outputs_bridges import list_bridge_items as list_bridge_items
 from fused_engine.api.routers.outputs_bridges import resolve_bridge as resolve_bridge
 from fused_engine.api.routers.outputs_bridges import router as _bridges_router

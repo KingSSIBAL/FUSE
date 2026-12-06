@@ -14,7 +14,16 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from fused_engine.logging import _format_utc_z
 from fused_engine.schemas.review_outputs import ReviewRoundDetailResponse
-from fused_engine.sqlutil import canonical_source_name, describe_cols, escape_identifier, is_valid_parquet, resolve_link_type, resolve_pair_id_col, resolve_source_column_mapping, resolve_unique_id_col
+from fused_engine.sqlutil import (
+    canonical_source_name,
+    describe_cols,
+    escape_identifier,
+    is_valid_parquet,
+    resolve_link_type,
+    resolve_pair_id_col,
+    resolve_source_column_mapping,
+    resolve_unique_id_col,
+)
 from fused_engine.storage.models import Label, Meta, ReviewRound
 
 if TYPE_CHECKING:
@@ -41,22 +50,40 @@ def round_labeled_counts(session: Any, round_ids: Iterable[str], store: ProjectS
     single_src = len(srcs) <= 1 and resolve_link_type(dict(cfg), max(1, len(srcs))) == "dedupe_only"
     def_src = canonical_source_name(str(srcs[0].get("name") or "default")).lower() if single_src and srcs else "default"
     by_round: dict[str, set[tuple[tuple[str, str], tuple[str, str]]]] = {}
-    for rid, sl, ul, sr, ur in session.execute(select(Label.round_id, Label.src_l, Label.uid_l, Label.src_r, Label.uid_r).where(Label.round_id.in_(rids))).all():
-        s_a = def_src if single_src and (not sl or str(sl).strip().lower() == "default") else (canonical_source_name(str(sl or "default")).lower() or "default")
-        s_b = def_src if single_src and (not sr or str(sr).strip().lower() == "default") else (canonical_source_name(str(sr or "default")).lower() or "default")
+    for rid, sl, ul, sr, ur in session.execute(
+        select(Label.round_id, Label.src_l, Label.uid_l, Label.src_r, Label.uid_r).where(Label.round_id.in_(rids))
+    ).all():
+        s_a = (
+            def_src
+            if single_src and (not sl or str(sl).strip().lower() == "default")
+            else (canonical_source_name(str(sl or "default")).lower() or "default")
+        )
+        s_b = (
+            def_src
+            if single_src and (not sr or str(sr).strip().lower() == "default")
+            else (canonical_source_name(str(sr or "default")).lower() or "default")
+        )
         u_a, u_b = str(ul), str(ur)
         ka, kb = (s_a, u_a), (s_b, u_b)
-        by_round.setdefault(str(rid), set()).add((ka, kb) if (s_a, uid_sort_key(u_a)) <= (s_b, uid_sort_key(u_b)) else (kb, ka))
+        by_round.setdefault(str(rid), set()).add(
+            (ka, kb) if (s_a, uid_sort_key(u_a)) <= (s_b, uid_sort_key(u_b)) else (kb, ka)
+        )
     return {rid: len(pairs) for rid, pairs in by_round.items()}
 
 
 def is_holdout_round(rr: ReviewRound | None, label_set_kind: str | None = None) -> bool:
     if label_set_kind == "holdout":
         return True
-    return bool(rr is not None and isinstance(rr.metrics_delta_json, dict) and rr.metrics_delta_json.get("kind") == "holdout_4band")
+    return bool(
+        rr is not None
+        and isinstance(rr.metrics_delta_json, dict)
+        and rr.metrics_delta_json.get("kind") == "holdout_4band"
+    )
 
 
-def round_to_response(r: ReviewRound, *, labeled_count: int | None = None, label_set_kind: str | None = None) -> ReviewRoundDetailResponse:
+def round_to_response(
+    r: ReviewRound, *, labeled_count: int | None = None, label_set_kind: str | None = None
+) -> ReviewRoundDetailResponse:
     is_ho = is_holdout_round(r, label_set_kind)
     eff_kind = label_set_kind or ("holdout" if is_ho else None)
     return ReviewRoundDetailResponse(
@@ -78,10 +105,20 @@ def round_to_response(r: ReviewRound, *, labeled_count: int | None = None, label
     )
 
 
-def known_sources_from_cfg(cfg: Mapping[str, Any] | None = None, input_tables: Mapping[str, str] | None = None, extra_sources: Iterable[Any] = ()) -> set[str]:
+def known_sources_from_cfg(
+    cfg: Mapping[str, Any] | None = None,
+    input_tables: Mapping[str, str] | None = None,
+    extra_sources: Iterable[Any] = (),
+) -> set[str]:
     names: set[str] = {"default"}
     for raw in (
-        *(s[k] for s in ((cfg or {}).get("sources") or ()) if isinstance(s, Mapping) for k in ("name", "alias") if s.get(k)),
+        *(
+            s[k]
+            for s in ((cfg or {}).get("sources") or ())
+            if isinstance(s, Mapping)
+            for k in ("name", "alias")
+            if s.get(k)
+        ),
         *(input_tables.keys() if input_tables else ()),
         *(input_tables.values() if input_tables else ()),
         *extra_sources,
@@ -115,7 +152,9 @@ def strip_redundant_src_prefix(src: str | None, uid: str, known_uids: set[str] |
 
 def source_variants(src: str) -> list[str]:
     cs_low = canonical_source_name(src.lower())
-    return sorted({src.lower(), canonical_source_name(src).lower(), cs_low, f"src_{cs_low}", f"norm_{cs_low}", "default"})
+    return sorted(
+        {src.lower(), canonical_source_name(src).lower(), cs_low, f"src_{cs_low}", f"norm_{cs_low}", "default"}
+    )
 
 
 def _extract_root_colon_fragments(root: str, srcs: list[str]) -> list[str]:
@@ -152,7 +191,9 @@ def candidate_uid_fragments(rec_id: str, known_sources: Iterable[str] = ()) -> l
     return list(dict.fromkeys(f for f in frags if f))
 
 
-def load_round_candidate_pairs(con: Any, store: ProjectStore, round_id: str | None = None, *, preferred_uid: str | None = None) -> set[tuple[str | None, str, str | None, str]]:
+def load_round_candidate_pairs(
+    con: Any, store: ProjectStore, round_id: str | None = None, *, preferred_uid: str | None = None
+) -> set[tuple[str | None, str, str | None, str]]:
     pairs: set[tuple[str | None, str, str | None, str]] = set()
     if con is None or store.in_memory or not round_id:
         return pairs
@@ -169,7 +210,10 @@ def load_round_candidate_pairs(con: Any, store: ProjectStore, round_id: str | No
         sr_col = lmap.get("source_dataset_r") or lmap.get("src_r")
         sl_sql = f"COALESCE(CAST({escape_identifier(sl_col)} AS VARCHAR), 'default')" if sl_col else "'default'"
         sr_sql = f"COALESCE(CAST({escape_identifier(sr_col)} AS VARCHAR), 'default')" if sr_col else "'default'"
-        rows = con.execute(f"SELECT {sl_sql}, CAST({escape_identifier(id_l)} AS VARCHAR), {sr_sql}, CAST({escape_identifier(id_r)} AS VARCHAR) FROM read_parquet(?)", [cf_posix]).fetchall()  # noqa: S608
+        rows = con.execute(
+            f"SELECT {sl_sql}, CAST({escape_identifier(id_l)} AS VARCHAR), {sr_sql}, CAST({escape_identifier(id_r)} AS VARCHAR) FROM read_parquet(?)",  # noqa: S608
+            [cf_posix],
+        ).fetchall()
         for sl, ul, sr, ur in rows:
             sl_s, ul_s, sr_s, ur_s = str(sl or "default"), str(ul), str(sr or "default"), str(ur)
             pairs.add((sl_s, ul_s, sr_s, ur_s))
@@ -180,14 +224,19 @@ def load_round_candidate_pairs(con: Any, store: ProjectStore, round_id: str | No
     return pairs
 
 
-def query_matching_uids(con: Any, input_tables: Mapping[str, str], fragments: list[str], *, cfg: Mapping[str, Any] | None = None) -> set[str]:
+def query_matching_uids(
+    con: Any, input_tables: Mapping[str, str], fragments: list[str], *, cfg: Mapping[str, Any] | None = None
+) -> set[str]:
     found: set[str] = set()
     if not input_tables or not fragments:
         return found
     for src_name, tbl_name in input_tables.items():
         with contextlib.suppress(Exception):
             uid_col = resolve_unique_id_col(con, tbl_name, cfg=cfg, source_name=src_name)
-            rows = con.execute(f"SELECT DISTINCT CAST({escape_identifier(uid_col)} AS VARCHAR) FROM {escape_identifier(tbl_name)} WHERE CAST({escape_identifier(uid_col)} AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[]))", [fragments]).fetchall()  # noqa: S608
+            rows = con.execute(
+                f"SELECT DISTINCT CAST({escape_identifier(uid_col)} AS VARCHAR) FROM {escape_identifier(tbl_name)} WHERE CAST({escape_identifier(uid_col)} AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[]))",  # noqa: S608
+                [fragments],
+            ).fetchall()
             found.update(str(r[0]) for r in rows if r[0] is not None)
     return found
 
@@ -227,25 +276,43 @@ def _split_source_prefixed(s: str, src_list: list[str]) -> list[tuple[str, str, 
     return list(dict.fromkeys(cands))
 
 
-def _match_known_pair(s: str, known_pairs: set[tuple[str | None, str, str | None, str]]) -> tuple[str | None, str, str | None, str] | None:
+def _match_known_pair(
+    s: str, known_pairs: set[tuple[str | None, str, str | None, str]]
+) -> tuple[str | None, str, str | None, str] | None:
     for ps_l, pu_l, ps_r, pu_r in known_pairs:
         if ps_l and ps_r and f"{ps_l}:{pu_l}:{ps_r}:{pu_r}" == s:
             return (ps_l, pu_l, ps_r, pu_r)
     for ps_l, pu_l, ps_r, pu_r in known_pairs:
         if ps_l and ps_r and len(s) == len(ps_l) + len(pu_l) + len(ps_r) + len(pu_r) + 3:
             i1, i2, i3 = len(ps_l), len(ps_l) + 1 + len(pu_l), len(ps_l) + 2 + len(pu_l) + len(ps_r)
-            if s[:i1].lower() == ps_l.lower() and s[i1 : i2 + 1] == f":{pu_l}:" and s[i2 + 1 : i3].lower() == ps_r.lower() and s[i3:] == f":{pu_r}":
+            if (
+                s[:i1].lower() == ps_l.lower()
+                and s[i1 : i2 + 1] == f":{pu_l}:"
+                and s[i2 + 1 : i3].lower() == ps_r.lower()
+                and s[i3:] == f":{pu_r}"
+            ):
                 return (ps_l, pu_l, ps_r, pu_r)
     for ps_l, pu_l, ps_r, pu_r in known_pairs:
         if f"{pu_l}:{pu_r}" == s:
-            return (None if ps_l and ps_l.lower() == "default" else ps_l, pu_l, None if ps_r and ps_r.lower() == "default" else ps_r, pu_r)
+            return (
+                None if ps_l and ps_l.lower() == "default" else ps_l,
+                pu_l,
+                None if ps_r and ps_r.lower() == "default" else ps_r,
+                pu_r,
+            )
     return None
 
 
-def _fallback_colon_pair_split(s: str, known_sources: Iterable[str] | None, known_uids: set[str] | None, single_source: bool) -> tuple[str | None, str, str | None, str] | None:
+def _fallback_colon_pair_split(
+    s: str, known_sources: Iterable[str] | None, known_uids: set[str] | None, single_source: bool
+) -> tuple[str | None, str, str | None, str] | None:
     parts = s.split(":")
     prefix, _, rest = s.partition(":")
-    if is_known_source_prefix(prefix, known_sources) and prefix not in (known_uids or ()) and (len(parts) == 2 or (known_uids is not None and rest in known_uids)):
+    if (
+        is_known_source_prefix(prefix, known_sources)
+        and prefix not in (known_uids or ())
+        and (len(parts) == 2 or (known_uids is not None and rest in known_uids))
+    ):
         return None
     if len(parts) == 2:
         return (None, parts[0], None, parts[1])
@@ -269,13 +336,23 @@ def _split_triple_colon_pair(s: str, known_uids: set[str] | None) -> tuple[str |
 
 
 def _strip_pair_prefixes(cand: tuple[str, str, str, str], known_uids: set[str] | None) -> tuple[str, str, str, str]:
-    return (cand[0], strip_redundant_src_prefix(cand[0], cand[1], known_uids), cand[2], strip_redundant_src_prefix(cand[2], cand[3], known_uids))
+    return (
+        cand[0],
+        strip_redundant_src_prefix(cand[0], cand[1], known_uids),
+        cand[2],
+        strip_redundant_src_prefix(cand[2], cand[3], known_uids),
+    )
 
 
-def _match_src_cand_uids(src_cands: list[tuple[str, str, str, str]], known_uids: set[str]) -> tuple[str, str, str, str] | None:
+def _match_src_cand_uids(
+    src_cands: list[tuple[str, str, str, str]], known_uids: set[str]
+) -> tuple[str, str, str, str] | None:
     if exact := next((c for c in src_cands if c[1] in known_uids and c[3] in known_uids), None):
         return exact
-    return next((sc for c in src_cands if (sc := _strip_pair_prefixes(c, known_uids))[1] in known_uids and sc[3] in known_uids), None)
+    return next(
+        (sc for c in src_cands if (sc := _strip_pair_prefixes(c, known_uids))[1] in known_uids and sc[3] in known_uids),
+        None,
+    )
 
 
 def _match_bare_colon_uids(s: str, known_uids: set[str]) -> tuple[None, str, None, str] | None:
@@ -286,7 +363,12 @@ def _match_bare_colon_uids(s: str, known_uids: set[str]) -> tuple[None, str, Non
 
 
 def split_pair_id(
-    rec_id: str, *, known_sources: Iterable[str] | None = None, known_uids: set[str] | None = None, known_pairs: set[tuple[str | None, str, str | None, str]] | None = None, single_source: bool = False
+    rec_id: str,
+    *,
+    known_sources: Iterable[str] | None = None,
+    known_uids: set[str] | None = None,
+    known_pairs: set[tuple[str | None, str, str | None, str]] | None = None,
+    single_source: bool = False,
 ) -> tuple[str | None, str, str | None, str] | None:
     s = str(rec_id) if rec_id else ""
     if ":" not in s:
@@ -303,7 +385,11 @@ def split_pair_id(
             return hit
         if s in known_uids:
             return None
-    return _strip_pair_prefixes(src_cands[0], known_uids) if src_cands else _fallback_colon_pair_split(s, known_sources, known_uids, single_source)
+    return (
+        _strip_pair_prefixes(src_cands[0], known_uids)
+        if src_cands
+        else _fallback_colon_pair_split(s, known_sources, known_uids, single_source)
+    )
 
 
 def invalidate_label_stages(session: Any, reason: str) -> None:
@@ -324,26 +410,58 @@ def _build_source_entry_map(srcs: list[Mapping[str, Any]]) -> dict[str, Mapping[
     for s in srcs:
         for k in (s.get("name"), s.get("alias")):
             if isinstance(k, str) and (ks := k.strip()):
-                for sk in (ks, canonical_source_name(ks), ks.lower(), canonical_source_name(ks).lower(), canonical_source_name(ks.lower())):
+                for sk in (
+                    ks,
+                    canonical_source_name(ks),
+                    ks.lower(),
+                    canonical_source_name(ks).lower(),
+                    canonical_source_name(ks.lower()),
+                ):
                     entries.setdefault(sk, s)
     return entries
 
 
-def _find_source_entry(entries: Mapping[str, Mapping[str, Any]], alias: str, tbl_name: str, canon: str, canon_low: str) -> Mapping[str, Any]:
-    for cand in (alias, canon, tbl_name, canonical_source_name(tbl_name), alias.lower(), canon_low, tbl_name.lower(), canonical_source_name(tbl_name.lower())):
+def _find_source_entry(
+    entries: Mapping[str, Mapping[str, Any]], alias: str, tbl_name: str, canon: str, canon_low: str
+) -> Mapping[str, Any]:
+    for cand in (
+        alias,
+        canon,
+        tbl_name,
+        canonical_source_name(tbl_name),
+        alias.lower(),
+        canon_low,
+        tbl_name.lower(),
+        canonical_source_name(tbl_name.lower()),
+    ):
         if (hit := entries.get(cand)) is not None:
             return hit
     return {}
 
 
-def _resolve_mapped_table_pk(con: Any, tbl_name: str, alias: str, canon: str, s_entry: Mapping[str, Any], srcs: list[Mapping[str, Any]], top_ucol: str | None) -> str | None:
+def _resolve_mapped_table_pk(
+    con: Any,
+    tbl_name: str,
+    alias: str,
+    canon: str,
+    s_entry: Mapping[str, Any],
+    srcs: list[Mapping[str, Any]],
+    top_ucol: str | None,
+) -> str | None:
     with contextlib.suppress(Exception):
         raw_cols = describe_cols(con, tbl_name)
         col_map = {c.lower(): c for c in raw_cols}
         if raw_u := str(s_entry.get("unique_id_col") or top_ucol or "").strip() or None:
             s_name = str(s_entry.get("name") or canon)
             mapped_u = resolve_source_column_mapping(srcs, s_name, s_entry.get("columns") or [raw_u]).get(raw_u, raw_u)
-            return next((hit for cand in dict.fromkeys((mapped_u, raw_u)) if (hit := cand if cand in raw_cols else col_map.get(cand.lower())) is not None), None)
+            return next(
+                (
+                    hit
+                    for cand in dict.fromkeys((mapped_u, raw_u))
+                    if (hit := cand if cand in raw_cols else col_map.get(cand.lower())) is not None
+                ),
+                None,
+            )
     return None
 
 
@@ -356,14 +474,34 @@ def resolve_source_pk_map(con: Any, input_tables: dict[str, str], cfg: Mapping[s
         canon = canonical_source_name(alias)
         canon_low = canonical_source_name(alias.lower())
         s_entry = _find_source_entry(entries, alias, tbl_name, canon, canon_low)
-        pk = _resolve_mapped_table_pk(con, tbl_name, alias, canon, s_entry, srcs, top_ucol) or resolve_unique_id_col(con, tbl_name, cfg=cfg, source_name=alias)
-        for k in (alias, tbl_name, canon, f"norm_{canon}", f"src_{canon}", alias.lower(), tbl_name.lower(), canon_low, f"norm_{canon_low}", f"src_{canon_low}"):
+        pk = _resolve_mapped_table_pk(con, tbl_name, alias, canon, s_entry, srcs, top_ucol) or resolve_unique_id_col(
+            con, tbl_name, cfg=cfg, source_name=alias
+        )
+        for k in (
+            alias,
+            tbl_name,
+            canon,
+            f"norm_{canon}",
+            f"src_{canon}",
+            alias.lower(),
+            tbl_name.lower(),
+            canon_low,
+            f"norm_{canon_low}",
+            f"src_{canon_low}",
+        ):
             if k:
                 out.setdefault(k, pk)
     return out
 
 
-def _find_record_by_source(uid: str, src: str, canon_s: str, canon_s_low: str, recs_by_key: Mapping[tuple[str, str], dict[str, Any]], recs_by_key_ci: Mapping[tuple[str, str], dict[str, Any]]) -> dict[str, Any] | None:
+def _find_record_by_source(
+    uid: str,
+    src: str,
+    canon_s: str,
+    canon_s_low: str,
+    recs_by_key: Mapping[tuple[str, str], dict[str, Any]],
+    recs_by_key_ci: Mapping[tuple[str, str], dict[str, Any]],
+) -> dict[str, Any] | None:
     for k in (src, canon_s, f"norm_{canon_s}", f"src_{canon_s}", f"norm_{src}", f"src_{src}"):
         if (hit := recs_by_key.get((k, uid))) is not None:
             return hit
@@ -388,8 +526,18 @@ def lookup_hydrated_record(
     is_explicit = bool(src and src.lower() != "default")
     canon_s = canonical_source_name(src) if is_explicit and src else ""
     canon_s_low = canonical_source_name(src.lower()) if is_explicit and src else ""
-    rec = (_find_record_by_source(uid, src, canon_s, canon_s_low, recs_by_key, recs_by_key_ci) if is_explicit and src else None) or recs_by_uid.get(uid, {fallback_ucol: uid})
-    rec_pk = src_pks.get(src) or src_pks.get(canon_s) or src_pks.get(src.lower()) or src_pks.get(canon_s_low) if is_explicit and src else next(iter(src_pks.values()), None) if num_tables == 1 else None
+    rec = (
+        _find_record_by_source(uid, src, canon_s, canon_s_low, recs_by_key, recs_by_key_ci)
+        if is_explicit and src
+        else None
+    ) or recs_by_uid.get(uid, {fallback_ucol: uid})
+    rec_pk = (
+        src_pks.get(src) or src_pks.get(canon_s) or src_pks.get(src.lower()) or src_pks.get(canon_s_low)
+        if is_explicit and src
+        else next(iter(src_pks.values()), None)
+        if num_tables == 1
+        else None
+    )
     cur_val = rec.get(uc)
     if uc not in rec or cur_val is None or (rec_pk is not None and uc.lower() != rec_pk.lower()) or str(cur_val) != uid:
         return {**{k: v for k, v in rec.items() if k.lower() != uc.lower()}, uc: uid}

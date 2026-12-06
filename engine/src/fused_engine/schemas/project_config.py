@@ -6,7 +6,14 @@ from typing import Literal
 
 from pydantic import Field, JsonValue
 
-from fused_engine.schemas import BlockingRule, CoercedJsonValue, ComparisonConfig, FuseBaseModel, MacroDefinition, SynonymEntry
+from fused_engine.schemas import (
+    BlockingRule,
+    CoercedJsonValue,
+    ComparisonConfig,
+    FuseBaseModel,
+    MacroDefinition,
+    SynonymEntry,
+)
 from fused_engine.schemas.ingest_projects import SourceCatalogEntry
 
 CURRENT_CONFIG_SCHEMA_VERSION: Literal["0.5.0"] = "0.5.0"
@@ -88,7 +95,13 @@ def upcast_project_config(raw: dict[str, JsonValue]) -> ProjectConfigV1:
     raw_ver = raw.get("schema_version")
     ver_str = "" if raw_ver is None else str(raw_ver).strip()
     if ver_str not in _SUPPORTED_UPCAST_VERSIONS:
-        raise ValueError(f"Unsupported project config schema_version '{ver_str}' (expected <= {CURRENT_CONFIG_SCHEMA_VERSION}).")
-    normalized: dict[str, JsonValue] = {k: (_NONE_DEFAULTS[k] if v is None and k in _NONE_DEFAULTS else v) for k, v in raw.items() if k in _KNOWN_CONFIG_FIELDS}
+        raise ValueError(
+            f"Unsupported project config schema_version '{ver_str}' (expected <= {CURRENT_CONFIG_SCHEMA_VERSION})."
+        )
+    normalized: dict[str, JsonValue] = {
+        k: (_NONE_DEFAULTS[k] if v is None and k in _NONE_DEFAULTS else v)
+        for k, v in raw.items()
+        if k in _KNOWN_CONFIG_FIELDS
+    }
     normalized["schema_version"] = CURRENT_CONFIG_SCHEMA_VERSION
     return ProjectConfigV1.model_validate(normalized)

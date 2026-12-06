@@ -72,7 +72,11 @@ class MemoryGovernor:
 
     def calculate_duckdb_memory_limit(self) -> int:
         t, a, m = *self.get_memory_info(), self.override_mem_limit
-        return max(MIN_DUCKDB_MEMORY_BYTES, int(m)) if m is not None else max(MIN_DUCKDB_MEMORY_BYTES, min(int(0.45 * a), t - (1536 << 20)))
+        return (
+            max(MIN_DUCKDB_MEMORY_BYTES, int(m))
+            if m is not None
+            else max(MIN_DUCKDB_MEMORY_BYTES, min(int(0.45 * a), t - (1536 << 20)))
+        )
 
     def calculate_threads(self) -> int:
         if self.override_threads is not None:

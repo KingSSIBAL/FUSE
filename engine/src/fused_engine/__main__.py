@@ -92,7 +92,9 @@ class SidecarServer(uvicorn.Server):
         await super().startup(sockets=sockets)
         if self.started:
             socks = (sk for s in (self.servers or ()) for sk in s.sockets)
-            self.bound_port = next((int(a[1]) for sk in socks if isinstance(a := sk.getsockname(), tuple) and len(a) >= 2), None)
+            self.bound_port = next(
+                (int(a[1]) for sk in socks if isinstance(a := sk.getsockname(), tuple) and len(a) >= 2), None
+            )
             if self.bound_port is None:
                 raise RuntimeError("Failed to determine bound port from active server sockets")
             info = json.dumps({"port": self.bound_port, "pid": os.getpid(), "version": __version__})
@@ -127,7 +129,9 @@ def main(argv: list[str] | None = None) -> int:
         av = gov.format_bytes_for_duckdb(gov.get_memory_info().available_bytes)
         lm = gov.format_bytes_for_duckdb(gov.calculate_duckdb_memory_limit())
         logger.info("Governor initialized: RAM %s avail, DuckDB %s, %d threads", av, lm, gov.calculate_threads())
-    cfg = uvicorn.Config(app, host=args.host, port=args.port, log_config=None, log_level=args.log_level, access_log=False)
+    cfg = uvicorn.Config(
+        app, host=args.host, port=args.port, log_config=None, log_level=args.log_level, access_log=False
+    )
     app.state.server = server = SidecarServer(cfg)
     try:
         server.run()

@@ -46,14 +46,30 @@ def test_sqlite_labels_predictions_sql_null_source_with_named_labels(temp_projec
     from fused_engine.storage.models import Label
 
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (NULL, '1', NULL, '2', 3.5)")
+    con.execute(
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (NULL, '1', NULL, '2', 3.5)"
+    )
     with temp_project_store.get_sqlite_session() as s:
         s.add(LabelSet(id="ls_null_src", name="NullSrc", kind="human"))
         s.flush()
-        s.add(Label(label_set_id="ls_null_src", uid_l="1", src_l="src_a", uid_r="2", src_r="src_b", clerical_match_score=1.0, reviewer="human", queue_source="uncertain"))
+        s.add(
+            Label(
+                label_set_id="ls_null_src",
+                uid_l="1",
+                src_l="src_a",
+                uid_r="2",
+                src_r="src_b",
+                clerical_match_score=1.0,
+                reviewer="human",
+                queue_source="uncertain",
+            )
+        )
         s.commit()
 
-    with temp_project_store.get_sqlite_session() as s, sqlite_labels_predictions_sql(con, s, label_set_id="ls_null_src") as sql:
+    with (
+        temp_project_store.get_sqlite_session() as s,
+        sqlite_labels_predictions_sql(con, s, label_set_id="ls_null_src") as sql,
+    ):
         assert sql is not None
         rows = con.execute(sql).fetchall()
     assert rows == [(1.0, True, 3.5)]
@@ -64,20 +80,56 @@ def test_auto_label_no_cross_source_uid_fallback_and_ci_source(temp_project_stor
     from fused_engine.storage.models import Label
 
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_a (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); INSERT INTO src_a VALUES ('10', 'AdaA', 'c1'), ('20', 'BobA', 'c1'), ('30', 'NullA', NULL), ('40', 'PhA', 'unknown')")
+    con.execute(
+        "CREATE TABLE src_a (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); INSERT INTO src_a VALUES ('10', 'AdaA', 'c1'), ('20', 'BobA', 'c1'), ('30', 'NullA', NULL), ('40', 'PhA', 'unknown')"
+    )
     con.execute("CREATE TABLE src_b (unique_id VARCHAR, first_name VARCHAR); INSERT INTO src_b VALUES ('10', 'WrongB')")
-    con.execute("CREATE TABLE src_c (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); INSERT INTO src_c VALUES ('10', 'DiffC', 'c2')")
-    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "a", "truth_col": "cluster"}, {"name": "b"}, {"name": "c", "truth_col": "cluster"}]})
+    con.execute(
+        "CREATE TABLE src_c (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); INSERT INTO src_c VALUES ('10', 'DiffC', 'c2')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "link_and_dedupe",
+            "sources": [{"name": "a", "truth_col": "cluster"}, {"name": "b"}, {"name": "c", "truth_col": "cluster"}],
+        }
+    )
     with temp_project_store.get_sqlite_session() as s:
         s.add(LabelSet(id="ls_nofb", name="NoFallback", kind="simulation"))
-        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="h_nofb", applied=True, threshold_weight=0.0, settings_json={"link_type": "link_and_dedupe"}))
-        s.add(ReviewRound(id="rr_nofb", label_set_id="ls_nofb", model_in_version="v0001", status="in_progress", record_ids_json=["SRC_A:10:SRC_B:10", "SRC_A:10:SRC_C:10", "SRC_A:10:a:20", "SRC_A:10:a:30", "SRC_A:10:a:40"]))
+        s.add(
+            ModelVersion(
+                version="v0001",
+                kind="em",
+                blocking_hash="h_nofb",
+                applied=True,
+                threshold_weight=0.0,
+                settings_json={"link_type": "link_and_dedupe"},
+            )
+        )
+        s.add(
+            ReviewRound(
+                id="rr_nofb",
+                label_set_id="ls_nofb",
+                model_in_version="v0001",
+                status="in_progress",
+                record_ids_json=[
+                    "SRC_A:10:SRC_B:10",
+                    "SRC_A:10:SRC_C:10",
+                    "SRC_A:10:a:20",
+                    "SRC_A:10:a:30",
+                    "SRC_A:10:a:40",
+                ],
+            )
+        )
         s.commit()
 
     resp = auto_label_round("rr_nofb", store=temp_project_store)
     assert resp.status == "ready_to_retrain"
     with temp_project_store.get_sqlite_session() as s:
-        scores = {(lbl.src_l, lbl.uid_l, lbl.src_r, lbl.uid_r): lbl.clerical_match_score for lbl in s.query(Label).filter(Label.round_id == "rr_nofb").all()}
+        scores = {
+            (lbl.src_l, lbl.uid_l, lbl.src_r, lbl.uid_r): lbl.clerical_match_score
+            for lbl in s.query(Label).filter(Label.round_id == "rr_nofb").all()
+        }
     assert ("SRC_A", "10", "SRC_B", "10") not in scores
     assert ("SRC_A", "10", "a", "30") not in scores
     assert ("SRC_A", "10", "a", "40") not in scores
@@ -86,7 +138,9 @@ def test_auto_label_no_cross_source_uid_fallback_and_ci_source(temp_project_stor
 
 
 @pytest.mark.asyncio
-async def test_settings_chart_invalidation_and_review_self_pairs_cursor_retrain(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_settings_chart_invalidation_and_review_self_pairs_cursor_retrain(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify settings chart cache invalidation, canonical self-pair guards in submit/import, cursor @with_db_retry, and retrain backup + job."""
 
     with patch("fused_engine.api.routers.projects_crud.invalidate_cache_sync") as mock_inv:
@@ -96,23 +150,62 @@ async def test_settings_chart_invalidation_and_review_self_pairs_cursor_retrain(
     with temp_project_store.get_sqlite_session() as s:
         s.add(LabelSet(id="ls_sp", name="SP", kind="human"))
         s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True))
-        s.add(ReviewRound(id="rr_cur", label_set_id="ls_sp", model_in_version="v0001", status="in_progress", record_ids_json=["1:2"]))
+        s.add(
+            ReviewRound(
+                id="rr_cur",
+                label_set_id="ls_sp",
+                model_in_version="v0001",
+                status="in_progress",
+                record_ids_json=["1:2"],
+            )
+        )
         s.commit()
 
-    r_self = await client.post("/api/v1/review/labels", json={"label_set_id": "ls_sp", "uid_l": "7", "src_l": "src_x", "uid_r": "7", "src_r": "NORM_X", "clerical_match_score": 1.0})
+    r_self = await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": "ls_sp",
+            "uid_l": "7",
+            "src_l": "src_x",
+            "uid_r": "7",
+            "src_r": "NORM_X",
+            "clerical_match_score": 1.0,
+        },
+    )
     assert r_self.status_code == 400
-    r_cross = await client.post("/api/v1/review/labels", json={"label_set_id": "ls_sp", "uid_l": "7", "src_l": "src_a", "uid_r": "7", "src_r": "src_b", "clerical_match_score": 1.0})
+    r_cross = await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": "ls_sp",
+            "uid_l": "7",
+            "src_l": "src_a",
+            "uid_r": "7",
+            "src_r": "src_b",
+            "clerical_match_score": 1.0,
+        },
+    )
     assert r_cross.status_code == 200
 
     imp_csv = tmp_path / "self_and_blank.csv"
-    imp_csv.write_text("unique_id_l,src_l,unique_id_r,src_r,clerical_match_score\n   ,src_a,2,src_a,1.0\n5,src_a,5,NORM_A,1.0\n5,src_a,5,src_b,1.0\n1,src_a,2,src_a,0.0\n1,src_a,2,NORM_B,1.0\n2,B,1,a,1.0\n", encoding="utf-8")
-    r_imp = await client.post("/api/v1/review/labels/import", json={"file_path": str(imp_csv), "src_l_col": "src_l", "src_r_col": "src_r"})
+    imp_csv.write_text(
+        "unique_id_l,src_l,unique_id_r,src_r,clerical_match_score\n   ,src_a,2,src_a,1.0\n5,src_a,5,NORM_A,1.0\n5,src_a,5,src_b,1.0\n1,src_a,2,src_a,0.0\n1,src_a,2,NORM_B,1.0\n2,B,1,a,1.0\n",
+        encoding="utf-8",
+    )
+    r_imp = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(imp_csv), "src_l_col": "src_l", "src_r_col": "src_r"}
+    )
     assert r_imp.status_code == 200
     assert (r_imp.json()["imported_count"], r_imp.json()["skipped_count"]) == (3, 3)
 
     conflict_src_csv = tmp_path / "conflict_canon_src.csv"
-    conflict_src_csv.write_text("unique_id_l,src_l,unique_id_r,src_r,clerical_match_score\n1,src_a,2,b,1.0\n1,a,2,NORM_B,0.0\n", encoding="utf-8")
-    r_conf_src = await client.post("/api/v1/review/labels/import", json={"file_path": str(conflict_src_csv), "src_l_col": "src_l", "src_r_col": "src_r"})
+    conflict_src_csv.write_text(
+        "unique_id_l,src_l,unique_id_r,src_r,clerical_match_score\n1,src_a,2,b,1.0\n1,a,2,NORM_B,0.0\n",
+        encoding="utf-8",
+    )
+    r_conf_src = await client.post(
+        "/api/v1/review/labels/import",
+        json={"file_path": str(conflict_src_csv), "src_l_col": "src_l", "src_r_col": "src_r"},
+    )
     assert r_conf_src.status_code == 422
 
     assert (await client.put("/api/v1/review/rounds/missing_rr/cursor", json={"current_index": 1})).status_code == 404
@@ -126,8 +219,13 @@ async def test_settings_chart_invalidation_and_review_self_pairs_cursor_retrain(
             raise OperationalError("UPDATE review_rounds", {}, Exception("database is locked"))
         return orig_get_session()
 
-    with patch.object(temp_project_store, "get_sqlite_session", side_effect=_flaky_session), patch("fused_engine.storage.database.time.sleep", lambda _s: None):
-        r_cur = await client.put("/api/v1/review/rounds/rr_cur/cursor", json={"current_index": 1, "status": "completed"})
+    with (
+        patch.object(temp_project_store, "get_sqlite_session", side_effect=_flaky_session),
+        patch("fused_engine.storage.database.time.sleep", lambda _s: None),
+    ):
+        r_cur = await client.put(
+            "/api/v1/review/rounds/rr_cur/cursor", json={"current_index": 1, "status": "completed"}
+        )
     assert r_cur.status_code == 200
     assert r_cur.json()["current_index"] == 1
     assert r_cur.json()["status"] == "completed"
@@ -151,27 +249,52 @@ async def test_settings_chart_invalidation_and_review_self_pairs_cursor_retrain(
 
 
 @pytest.mark.asyncio
-async def test_fractional_label_import_null_sources_and_unknown_dashboard_model(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_fractional_label_import_null_sources_and_unknown_dashboard_model(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify fractional label scores stay intact, null cfg['sources'] never 500s, and unknown dashboard model_version returns 404."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     frac_pq = tmp_path / "frac_labels.parquet"
-    pq.write_table(pa.table({"unique_id_l": ["1", "3", "5", "7"], "unique_id_r": ["2", "4", "6", "8"], "clerical_match_score": [0.2, 0.5, 0.0, 1.0]}), frac_pq)
+    pq.write_table(
+        pa.table(
+            {
+                "unique_id_l": ["1", "3", "5", "7"],
+                "unique_id_r": ["2", "4", "6", "8"],
+                "clerical_match_score": [0.2, 0.5, 0.0, 1.0],
+            }
+        ),
+        frac_pq,
+    )
     bool_pq = tmp_path / "bool_labels.parquet"
-    pq.write_table(pa.table({"unique_id_l": ["10", "30"], "unique_id_r": ["20", "40"], "clerical_match_score": [True, False]}), bool_pq)
+    pq.write_table(
+        pa.table({"unique_id_l": ["10", "30"], "unique_id_r": ["20", "40"], "clerical_match_score": [True, False]}),
+        bool_pq,
+    )
 
-    r_frac = await client.post("/api/v1/review/labels/import", json={"file_path": str(frac_pq), "label_set_name": "frac_set"})
+    r_frac = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(frac_pq), "label_set_name": "frac_set"}
+    )
     assert r_frac.status_code == 200
-    assert (r_frac.json()["imported_count"], r_frac.json()["positive_count"], r_frac.json()["negative_count"]) == (4, 2, 2)
+    assert (r_frac.json()["imported_count"], r_frac.json()["positive_count"], r_frac.json()["negative_count"]) == (
+        4,
+        2,
+        2,
+    )
     with temp_project_store.get_sqlite_session() as sess:
-        by_pair = {(lbl.uid_l, lbl.uid_r): lbl.clerical_match_score for lbl in sess.query(Label).filter(Label.label_set_id == r_frac.json()["label_set_id"]).all()}
+        by_pair = {
+            (lbl.uid_l, lbl.uid_r): lbl.clerical_match_score
+            for lbl in sess.query(Label).filter(Label.label_set_id == r_frac.json()["label_set_id"]).all()
+        }
     assert by_pair[("1", "2")] == pytest.approx(0.2)
     assert by_pair[("3", "4")] == pytest.approx(0.5)
     assert by_pair[("5", "6")] == pytest.approx(0.0)
     assert by_pair[("7", "8")] == pytest.approx(1.0)
 
-    r_bool = await client.post("/api/v1/review/labels/import", json={"file_path": str(bool_pq), "label_set_name": "bool_set"})
+    r_bool = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(bool_pq), "label_set_name": "bool_set"}
+    )
     assert r_bool.status_code == 200
     assert (r_bool.json()["positive_count"], r_bool.json()["negative_count"]) == (1, 1)
 
@@ -179,20 +302,34 @@ async def test_fractional_label_import_null_sources_and_unknown_dashboard_model(
     con.execute("CREATE OR REPLACE VIEW src_default AS SELECT 1 AS __row, 'u1' AS unique_id")
     temp_project_store.write_config({**temp_project_store.read_config(), "sources": None})
     assert (await client.get("/api/v1/sources/default/preview")).status_code == 200
-    assert (await client.put("/api/v1/sources/mapping", json={"source_name": "missing", "mapping": {"a": "b"}})).status_code == 404
-    assert (await client.put("/api/v1/sources/unique-id", json={"source_name": "missing", "unique_id_col": "id"})).status_code == 404
-    assert (await client.put("/api/v1/sources/truth-column", json={"source_name": "missing", "truth_col": "cluster"})).status_code == 404
+    assert (
+        await client.put("/api/v1/sources/mapping", json={"source_name": "missing", "mapping": {"a": "b"}})
+    ).status_code == 404
+    assert (
+        await client.put("/api/v1/sources/unique-id", json={"source_name": "missing", "unique_id_col": "id"})
+    ).status_code == 404
+    assert (
+        await client.put("/api/v1/sources/truth-column", json={"source_name": "missing", "truth_col": "cluster"})
+    ).status_code == 404
 
-    con.execute("CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'u1'), ('c1', 'u2')")
+    con.execute(
+        "CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'u1'), ('c1', 'u2')"
+    )
     with temp_project_store.get_sqlite_session() as sess:
-        sess.add(ModelVersion(version="v0002", kind="em", blocking_hash="0" * 16, applied=True, threshold_weight=0.0, settings_json={}))
+        sess.add(
+            ModelVersion(
+                version="v0002", kind="em", blocking_hash="0" * 16, applied=True, threshold_weight=0.0, settings_json={}
+            )
+        )
         sess.commit()
     assert (await client.get("/api/v1/dashboard/cluster-metrics?model_version=v0002")).json()["total_clusters"] == 0
     for ep in ("/api/v1/dashboard/kpis", "/api/v1/dashboard/cluster-metrics", "/api/v1/dashboard/errors"):
         assert (await client.get(f"{ep}?model_version=v9999")).status_code == 404
 
 
-def test_round_creation_and_incremental_stats_retry_and_corrupt_parquet(temp_project_store: ProjectStore, tmp_path: Path) -> None:
+def test_round_creation_and_incremental_stats_retry_and_corrupt_parquet(
+    temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify create_review_round and _execute_incremental_job retry SQLite locks and surface corrupt Parquet errors."""
 
     from sqlalchemy.exc import OperationalError
@@ -201,15 +338,30 @@ def test_round_creation_and_incremental_stats_retry_and_corrupt_parquet(temp_pro
     from fused_engine.storage.models import LabelSet, ReviewRound
 
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_inc (unique_id VARCHAR, name VARCHAR); INSERT INTO src_inc VALUES ('1', 'Ada'), ('2', 'Bob')")
-    con.execute("CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v0001 VALUES ('c1', '1')")
-    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); INSERT INTO scored_pairs VALUES ('1', '2', 0.4, 0.57)")
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "inc", "unique_id_col": "unique_id"}]})
+    con.execute(
+        "CREATE TABLE src_inc (unique_id VARCHAR, name VARCHAR); INSERT INTO src_inc VALUES ('1', 'Ada'), ('2', 'Bob')"
+    )
+    con.execute(
+        "CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v0001 VALUES ('c1', '1')"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); INSERT INTO scored_pairs VALUES ('1', '2', 0.4, 0.57)"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "inc", "unique_id_col": "unique_id"}]}
+    )
     with temp_project_store.get_sqlite_session() as sess:
         sess.add_all(
             [
                 LabelSet(id="ls_rt", name="RetrySet", kind="human"),
-                ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True, threshold_weight=0.0, settings_json={}),
+                ModelVersion(
+                    version="v0001",
+                    kind="em",
+                    blocking_hash="0" * 16,
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json={},
+                ),
                 Job(id="j_inc_rt", kind="incremental_match", status="running", params_json={"source_name": "inc"}),
             ]
         )
@@ -224,7 +376,10 @@ def test_round_creation_and_incremental_stats_retry_and_corrupt_parquet(temp_pro
             rr_commits += 1
             if rr_commits == 1:
                 raise OperationalError("INSERT review_rounds", {}, Exception("database is locked"))
-        if any(isinstance(obj, Job) and obj.id == "j_inc_rt" and get_history(obj, "params_json").has_changes() for obj in session_self.dirty):
+        if any(
+            isinstance(obj, Job) and obj.id == "j_inc_rt" and get_history(obj, "params_json").has_changes()
+            for obj in session_self.dirty
+        ):
             job_commits += 1
             if job_commits == 1:
                 raise OperationalError("UPDATE jobs", {}, Exception("database is locked"))
@@ -232,10 +387,19 @@ def test_round_creation_and_incremental_stats_retry_and_corrupt_parquet(temp_pro
 
     delta_csv = tmp_path / "delta_inc.csv"
     delta_csv.write_text("unique_id,name\n3,Clara\n", encoding="utf-8")
-    with patch.object(Session, "commit", _flaky_commit), patch("fused_engine.storage.database.time.sleep", lambda _s: None):
-        rr = create_review_round(ReviewRoundCreateRequest(label_set_id="ls_rt", sample_size=1), store=temp_project_store)
+    with (
+        patch.object(Session, "commit", _flaky_commit),
+        patch("fused_engine.storage.database.time.sleep", lambda _s: None),
+    ):
+        rr = create_review_round(
+            ReviewRoundCreateRequest(label_set_id="ls_rt", sample_size=1), store=temp_project_store
+        )
         ctx = JobContext("j_inc_rt", "incremental_match", {}, temp_project_store, threading.Event())
-        _exec_inc_job(ctx, temp_project_store, IncrementalMatchRequest(source_name="inc", file_path=str(delta_csv), model_version="v0001"))
+        _exec_inc_job(
+            ctx,
+            temp_project_store,
+            IncrementalMatchRequest(source_name="inc", file_path=str(delta_csv), model_version="v0001"),
+        )
 
     assert rr.record_ids in (["1:2"], ["2:1"])
     assert rr_commits == 2
@@ -258,15 +422,25 @@ async def test_import_labels_jsonl_json_and_format_errors(client: AsyncClient, t
 
     jsonl_p = tmp_path / "labels.jsonl"
     jsonl_p.write_text(
-        '{"unique_id_l":"1","unique_id_r":"2","clerical_match_score":1.0}\n{"unique_id_l":"2","unique_id_r":"1","clerical_match_score":1.0}\n{"unique_id_l":"3","unique_id_r":"4","clerical_match_score":0.0}\n', encoding="utf-8"
+        '{"unique_id_l":"1","unique_id_r":"2","clerical_match_score":1.0}\n{"unique_id_l":"2","unique_id_r":"1","clerical_match_score":1.0}\n{"unique_id_l":"3","unique_id_r":"4","clerical_match_score":0.0}\n',
+        encoding="utf-8",
     )
-    r_jsonl = await client.post("/api/v1/review/labels/import", json={"file_path": str(jsonl_p), "label_set_name": "jsonl_set"})
+    r_jsonl = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(jsonl_p), "label_set_name": "jsonl_set"}
+    )
     assert r_jsonl.status_code == 200
-    assert (r_jsonl.json()["imported_count"], r_jsonl.json()["skipped_count"], r_jsonl.json()["positive_count"], r_jsonl.json()["negative_count"]) == (2, 1, 1, 1)
+    assert (
+        r_jsonl.json()["imported_count"],
+        r_jsonl.json()["skipped_count"],
+        r_jsonl.json()["positive_count"],
+        r_jsonl.json()["negative_count"],
+    ) == (2, 1, 1, 1)
 
     json_p = tmp_path / "labels.json"
     json_p.write_text('[{"unique_id_l":"5","unique_id_r":"6","clerical_match_score":1.0}]', encoding="utf-8")
-    r_json = await client.post("/api/v1/review/labels/import", json={"file_path": str(json_p), "label_set_name": "json_set"})
+    r_json = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(json_p), "label_set_name": "json_set"}
+    )
     assert r_json.status_code == 200
     assert r_json.json()["imported_count"] == 1
 
@@ -293,10 +467,18 @@ async def test_import_labels_jsonl_json_and_format_errors(client: AsyncClient, t
 async def test_clusters_context_sqlite_retry(client: AsyncClient, temp_project_store: ProjectStore) -> None:
     """Verify _resolve_clusters_context retries SQLite locks instead of falling back to 0.0, and surfaces 500 when locks persist."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE OR REPLACE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0001 VALUES ('c1', 1), ('c1', 2)")
-    con.execute("CREATE OR REPLACE TABLE scored_v0001 (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_v0001 VALUES (1, 2, 1.0)")
+    con.execute(
+        "CREATE OR REPLACE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0001 VALUES ('c1', 1), ('c1', 2)"
+    )
+    con.execute(
+        "CREATE OR REPLACE TABLE scored_v0001 (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_v0001 VALUES (1, 2, 1.0)"
+    )
     with temp_project_store.get_sqlite_session() as sess:
-        sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, settings_json={}, threshold_weight=2.5, applied=True))
+        sess.add(
+            ModelVersion(
+                version="v0001", kind="em", blocking_hash="0" * 16, settings_json={}, threshold_weight=2.5, applied=True
+            )
+        )
         sess.commit()
 
     orig_get_session = temp_project_store.get_sqlite_session
@@ -309,7 +491,10 @@ async def test_clusters_context_sqlite_retry(client: AsyncClient, temp_project_s
             raise OperationalError("SELECT model_versions", {}, Exception("database is locked"))
         return orig_get_session()
 
-    with patch.object(temp_project_store, "get_sqlite_session", side_effect=_flaky_once), patch("fused_engine.storage.database.time.sleep", lambda _s: None):
+    with (
+        patch.object(temp_project_store, "get_sqlite_session", side_effect=_flaky_once),
+        patch("fused_engine.storage.database.time.sleep", lambda _s: None),
+    ):
         r_list = await client.get("/api/v1/outputs/clusters", params={"model_version": "v1"})
         assert r_list.status_code == 200
         assert calls == 2
@@ -320,14 +505,23 @@ async def test_clusters_context_sqlite_retry(client: AsyncClient, temp_project_s
         assert calls == 4
         assert r_det.json()["edges"] == []
 
-    with patch.object(temp_project_store, "get_sqlite_session", side_effect=OperationalError("SELECT model_versions", {}, Exception("database is locked"))), patch("fused_engine.storage.database.time.sleep", lambda _s: None):
+    with (
+        patch.object(
+            temp_project_store,
+            "get_sqlite_session",
+            side_effect=OperationalError("SELECT model_versions", {}, Exception("database is locked")),
+        ),
+        patch("fused_engine.storage.database.time.sleep", lambda _s: None),
+    ):
         r_fail = await client.get("/api/v1/outputs/clusters", params={"model_version": "v1"})
         assert r_fail.status_code == 500
         assert r_fail.json()["code"] == "CLUSTER_QUERY_FAILED"
 
 
 @pytest.mark.asyncio
-async def test_submit_label_blind_lock_no_phantom_model_and_bridge_ticket(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_submit_label_blind_lock_no_phantom_model_and_bridge_ticket(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify submit_label avoids phantom ModelVersion, enforces scores_visible=False under blind holdout, and supports bridge queue_source."""
     from fused_engine.storage.models import BridgeResolution, Job
 
@@ -348,20 +542,71 @@ async def test_submit_label_blind_lock_no_phantom_model_and_bridge_ticket(client
             {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
         ],
     }
-    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "main", "truth_col": "cluster"}, {"name": "delta", "incremental_delta": True}]})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "main", "truth_col": "cluster"}, {"name": "delta", "incremental_delta": True}],
+        }
+    )
     with temp_project_store.get_sqlite_session() as s:
-        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, settings_json={"link_type": "dedupe_only", "comparisons": [comp]}, applied=True))
+        s.add(
+            ModelVersion(
+                version="v0001",
+                kind="em",
+                blocking_hash="0" * 16,
+                settings_json={"link_type": "dedupe_only", "comparisons": [comp]},
+                applied=True,
+            )
+        )
         s.add(Job(id="j_br_rev", kind="incremental_match", status="done"))
         s.add(LabelSet(id="ls_hum", name="HumanSet", kind="human"))
         s.add(LabelSet(id="ls_ho", name="Measuring Dataset (Holdout)", kind="holdout"))
         s.flush()
-        s.add(ReviewRound(id="rr_hum", label_set_id="ls_hum", model_in_version="v0001", status="in_progress", record_ids_json=["main:1:main:2"]))
-        s.add(ReviewRound(id="rr_ho", label_set_id="ls_ho", model_in_version="v0001", status="in_progress", record_ids_json=["main:::1:::main:::2"], metrics_delta_json={"kind": "holdout_4band", "pair_band": {"main:::1:::main:::2": 1}}))
-        s.add(BridgeResolution(id="br_rev_1", incremental_job_id="j_br_rev", uid="d9", src="delta", candidate_cluster_ids_json=["cl_1", "cl_2"], status="pending"))
+        s.add(
+            ReviewRound(
+                id="rr_hum",
+                label_set_id="ls_hum",
+                model_in_version="v0001",
+                status="in_progress",
+                record_ids_json=["main:1:main:2"],
+            )
+        )
+        s.add(
+            ReviewRound(
+                id="rr_ho",
+                label_set_id="ls_ho",
+                model_in_version="v0001",
+                status="in_progress",
+                record_ids_json=["main:::1:::main:::2"],
+                metrics_delta_json={"kind": "holdout_4band", "pair_band": {"main:::1:::main:::2": 1}},
+            )
+        )
+        s.add(
+            BridgeResolution(
+                id="br_rev_1",
+                incremental_job_id="j_br_rev",
+                uid="d9",
+                src="delta",
+                candidate_cluster_ids_json=["cl_1", "cl_2"],
+                status="pending",
+            )
+        )
         s.commit()
 
     r_sub = await client.post(
-        "/api/v1/review/labels", json={"label_set_id": "ls_hum", "round_id": "rr_hum", "uid_l": "1", "src_l": "main", "uid_r": "2", "src_r": "main", "clerical_match_score": 1.0, "model_version": "v99", "scores_visible": True}
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": "ls_hum",
+            "round_id": "rr_hum",
+            "uid_l": "1",
+            "src_l": "main",
+            "uid_r": "2",
+            "src_r": "main",
+            "clerical_match_score": 1.0,
+            "model_version": "v99",
+            "scores_visible": True,
+        },
     )
     assert r_sub.status_code == 200
     active_mv = temp_project_store.get_active_or_latest_model()
@@ -370,14 +615,32 @@ async def test_submit_label_blind_lock_no_phantom_model_and_bridge_ticket(client
 
     assert (await client.post("/api/v1/review/tool-ticket", params={"record_id": "1:2"})).status_code in (404, 405)
     assert (await client.post("/api/v1/rounds/rr_hum/auto-label")).status_code in (404, 405)
-    assert (await client.post("/api/v1/labels", json={"label_set_id": "ls_hum", "uid_l": "1", "src_l": "main", "uid_r": "2", "src_r": "main"})).status_code in (404, 405)
+    assert (
+        await client.post(
+            "/api/v1/labels",
+            json={"label_set_id": "ls_hum", "uid_l": "1", "src_l": "main", "uid_r": "2", "src_r": "main"},
+        )
+    ).status_code in (404, 405)
 
-    tk_br = (await client.get("/api/v1/review/tool-ticket", params={"bridge_id": "br_rev_1", "queue_source": "bridge"})).json()
+    tk_br = (
+        await client.get("/api/v1/review/tool-ticket", params={"bridge_id": "br_rev_1", "queue_source": "bridge"})
+    ).json()
     pg_br = await client.get(tk_br["url"])
     assert pg_br.status_code == 200
     assert "AdaDelta" in pg_br.text
     assert "AdaMain" in pg_br.text
-    r_br_lbl = await client.post("/api/v1/review/labels", json={"label_set_id": "ls_hum", "uid_l": "d9", "src_l": "delta", "uid_r": "1", "src_r": "main", "clerical_match_score": 1.0, "queue_source": "bridge"})
+    r_br_lbl = await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": "ls_hum",
+            "uid_l": "d9",
+            "src_l": "delta",
+            "uid_r": "1",
+            "src_r": "main",
+            "clerical_match_score": 1.0,
+            "queue_source": "bridge",
+        },
+    )
     assert r_br_lbl.status_code == 200
 
     with temp_project_store.get_sqlite_session() as s:
@@ -390,19 +653,54 @@ async def test_submit_label_blind_lock_no_phantom_model_and_bridge_ticket(client
 
 
 @pytest.mark.asyncio
-async def test_import_kind_conflict_is_holdout_and_round_completion_backups(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_import_kind_conflict_is_holdout_and_round_completion_backups(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify ReviewRoundDetailResponse exposes is_holdout, import rejects kind conflicts with 409, and round completion triggers backup_sqlite."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_main (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); INSERT INTO src_main VALUES ('1', 'AdaMain', 'c1'), ('2', 'BobMain', 'c2')")
-    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "main", "truth_col": "cluster"}]})
+    con.execute(
+        "CREATE TABLE src_main (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); INSERT INTO src_main VALUES ('1', 'AdaMain', 'c1'), ('2', 'BobMain', 'c2')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "main", "truth_col": "cluster"}],
+        }
+    )
     with temp_project_store.get_sqlite_session() as s:
         s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True))
         s.add(LabelSet(id="ls_hum", name="HumanSet", kind="human"))
         s.add(LabelSet(id="ls_ho", name="Measuring Dataset (Holdout)", kind="holdout"))
         s.flush()
-        s.add(ReviewRound(id="rr_hum", label_set_id="ls_hum", model_in_version="v0001", status="in_progress", record_ids_json=["main:1:main:2"]))
-        s.add(ReviewRound(id="rr_auto", label_set_id="ls_hum", model_in_version="v0001", status="in_progress", record_ids_json=["main:1:main:2"]))
-        s.add(ReviewRound(id="rr_ho", label_set_id="ls_ho", model_in_version="v0001", status="in_progress", record_ids_json=["main:::1:::main:::2"], metrics_delta_json={"kind": "holdout_4band", "pair_band": {"main:::1:::main:::2": 1}}))
+        s.add(
+            ReviewRound(
+                id="rr_hum",
+                label_set_id="ls_hum",
+                model_in_version="v0001",
+                status="in_progress",
+                record_ids_json=["main:1:main:2"],
+            )
+        )
+        s.add(
+            ReviewRound(
+                id="rr_auto",
+                label_set_id="ls_hum",
+                model_in_version="v0001",
+                status="in_progress",
+                record_ids_json=["main:1:main:2"],
+            )
+        )
+        s.add(
+            ReviewRound(
+                id="rr_ho",
+                label_set_id="ls_ho",
+                model_in_version="v0001",
+                status="in_progress",
+                record_ids_json=["main:::1:::main:::2"],
+                metrics_delta_json={"kind": "holdout_4band", "pair_band": {"main:::1:::main:::2": 1}},
+            )
+        )
         s.commit()
 
     rounds_json = {r["id"]: r for r in (await client.get("/api/v1/review/rounds")).json()}
@@ -411,45 +709,75 @@ async def test_import_kind_conflict_is_holdout_and_round_completion_backups(clie
 
     imp_csv = tmp_path / "imp_collision.csv"
     imp_csv.write_text("unique_id_l,unique_id_r,clerical_match_score\n1,2,1.0\n", encoding="utf-8")
-    r_conflict = await client.post("/api/v1/review/labels/import", json={"file_path": str(imp_csv), "kind": "imported", "label_set_name": "Measuring Dataset (Holdout)"})
+    r_conflict = await client.post(
+        "/api/v1/review/labels/import",
+        json={"file_path": str(imp_csv), "kind": "imported", "label_set_name": "Measuring Dataset (Holdout)"},
+    )
     assert r_conflict.status_code == 409
     assert r_conflict.json()["code"] == "LABEL_SET_KIND_CONFLICT"
 
     with patch.object(temp_project_store, "backup_sqlite", wraps=temp_project_store.backup_sqlite) as spy_bak:
-        assert (await client.put("/api/v1/review/rounds/rr_hum/cursor", json={"current_index": 1, "status": "completed"})).status_code == 200
+        assert (
+            await client.put("/api/v1/review/rounds/rr_hum/cursor", json={"current_index": 1, "status": "completed"})
+        ).status_code == 200
         assert (await client.post("/api/v1/review/rounds/rr_auto/auto-label")).status_code == 200
         ho_csv = tmp_path / "ho_done.csv"
-        ho_csv.write_text("source_dataset_l,unique_id_l,source_dataset_r,unique_id_r,clerical_match_score\nmain,1,main,2,1.0\n", encoding="utf-8")
-        assert (await client.post("/api/v1/review/labels/import", json={"file_path": str(ho_csv), "kind": "holdout", "round_id": "rr_ho"})).status_code == 200
+        ho_csv.write_text(
+            "source_dataset_l,unique_id_l,source_dataset_r,unique_id_r,clerical_match_score\nmain,1,main,2,1.0\n",
+            encoding="utf-8",
+        )
+        assert (
+            await client.post(
+                "/api/v1/review/labels/import", json={"file_path": str(ho_csv), "kind": "holdout", "round_id": "rr_ho"}
+            )
+        ).status_code == 200
         assert spy_bak.call_count == 3
 
 
 @pytest.mark.asyncio
-async def test_import_labels_src_aliases_and_two_source_link_only_default(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_import_labels_src_aliases_and_two_source_link_only_default(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify label import recognizes src_l/src_r column aliases and defaults omitted right source to sources[1] in 2-source link_only."""
-    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "link_only", "sources": [{"name": "crm"}, {"name": "erp"}]})
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "link_mode": "link_only", "sources": [{"name": "crm"}, {"name": "erp"}]}
+    )
 
     alias_csv = tmp_path / "src_alias_labels.csv"
-    alias_csv.write_text("src_l,unique_id_l,src_r,unique_id_r,clerical_match_score\nsrc_crm,10,norm_erp,200,1.0\n", encoding="utf-8")
-    r_alias = await client.post("/api/v1/review/labels/import", json={"file_path": str(alias_csv), "label_set_name": "alias_set"})
+    alias_csv.write_text(
+        "src_l,unique_id_l,src_r,unique_id_r,clerical_match_score\nsrc_crm,10,norm_erp,200,1.0\n", encoding="utf-8"
+    )
+    r_alias = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(alias_csv), "label_set_name": "alias_set"}
+    )
     assert r_alias.status_code == 200
     assert r_alias.json()["imported_count"] == 1
 
     omitted_csv = tmp_path / "omitted_src_labels.csv"
     omitted_csv.write_text("unique_id_l,unique_id_r,clerical_match_score\n11,201,0.0\n", encoding="utf-8")
-    r_omitted = await client.post("/api/v1/review/labels/import", json={"file_path": str(omitted_csv), "label_set_name": "omitted_link_only_set"})
+    r_omitted = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(omitted_csv), "label_set_name": "omitted_link_only_set"}
+    )
     assert r_omitted.status_code == 200
     assert r_omitted.json()["imported_count"] == 1
 
     with temp_project_store.get_sqlite_session() as sess:
-        alias_rows = [(lbl.src_l, lbl.uid_l, lbl.src_r, lbl.uid_r, lbl.clerical_match_score) for lbl in sess.query(Label).filter(Label.label_set_id == r_alias.json()["label_set_id"]).all()]
-        omitted_rows = [(lbl.src_l, lbl.uid_l, lbl.src_r, lbl.uid_r, lbl.clerical_match_score) for lbl in sess.query(Label).filter(Label.label_set_id == r_omitted.json()["label_set_id"]).all()]
+        alias_rows = [
+            (lbl.src_l, lbl.uid_l, lbl.src_r, lbl.uid_r, lbl.clerical_match_score)
+            for lbl in sess.query(Label).filter(Label.label_set_id == r_alias.json()["label_set_id"]).all()
+        ]
+        omitted_rows = [
+            (lbl.src_l, lbl.uid_l, lbl.src_r, lbl.uid_r, lbl.clerical_match_score)
+            for lbl in sess.query(Label).filter(Label.label_set_id == r_omitted.json()["label_set_id"]).all()
+        ]
     assert alias_rows == [("crm", "10", "erp", "200", 1.0)]
     assert omitted_rows == [("crm", "11", "erp", "201", 0.0)]
 
 
 @pytest.mark.asyncio
-async def test_f084_and_f114_stack_c_null_scored_src_holdout_quarantine_and_cross_set_dedup(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_f084_and_f114_stack_c_null_scored_src_holdout_quarantine_and_cross_set_dedup(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify F-084 (NULL source_dataset in scored_pairs matches labeled source) and F-114 (holdout quarantine 409 + cross-set dedup)."""
     from datetime import UTC, datetime, timedelta
 
@@ -465,27 +793,125 @@ async def test_f084_and_f114_stack_c_null_scored_src_holdout_quarantine_and_cros
         "('9', NULL, '10', NULL, 0.75, 1.5), "
         "('99', 'customers', '100', 'customers', 0.99, 6.0)"
     )
-    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "customers", "unique_id_col": "unique_id"}]})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "customers", "unique_id_col": "unique_id"}],
+        }
+    )
     t0 = datetime.now(UTC)
     with temp_project_store.get_sqlite_session() as sess:
         sess.add_all(
-            [LabelSet(id="ls_hum_f114", name="human", kind="human", created_at=t0), LabelSet(id="ls_imp_f114", name="imported", kind="imported", created_at=t0), LabelSet(id="ls_ho_f114", name="holdout", kind="holdout", created_at=t0)]
+            [
+                LabelSet(id="ls_hum_f114", name="human", kind="human", created_at=t0),
+                LabelSet(id="ls_imp_f114", name="imported", kind="imported", created_at=t0),
+                LabelSet(id="ls_ho_f114", name="holdout", kind="holdout", created_at=t0),
+            ]
         )
         sess.flush()
         sess.add_all(
             [
                 # 4 decided pairs in human set (using 'customers' while scored_pairs has NULL source_dataset -> tests F-084)
-                Label(id="l_f1", label_set_id="ls_hum_f114", uid_l="1", src_l="customers", uid_r="2", src_r="customers", clerical_match_score=1.0, reviewer="human", queue_source="manual", created_at=t0),
-                Label(id="l_f2", label_set_id="ls_hum_f114", uid_l="3", src_l="customers", uid_r="4", src_r="customers", clerical_match_score=0.0, reviewer="human", queue_source="manual", created_at=t0 + timedelta(seconds=1)),
-                Label(id="l_f3", label_set_id="ls_hum_f114", uid_l="5", src_l="customers", uid_r="6", src_r="customers", clerical_match_score=1.0, reviewer="human", queue_source="manual", created_at=t0 + timedelta(seconds=2)),
-                Label(id="l_f4", label_set_id="ls_hum_f114", uid_l="7", src_l="customers", uid_r="8", src_r="customers", clerical_match_score=0.0, reviewer="human", queue_source="manual", created_at=t0 + timedelta(seconds=3)),
+                Label(
+                    id="l_f1",
+                    label_set_id="ls_hum_f114",
+                    uid_l="1",
+                    src_l="customers",
+                    uid_r="2",
+                    src_r="customers",
+                    clerical_match_score=1.0,
+                    reviewer="human",
+                    queue_source="manual",
+                    created_at=t0,
+                ),
+                Label(
+                    id="l_f2",
+                    label_set_id="ls_hum_f114",
+                    uid_l="3",
+                    src_l="customers",
+                    uid_r="4",
+                    src_r="customers",
+                    clerical_match_score=0.0,
+                    reviewer="human",
+                    queue_source="manual",
+                    created_at=t0 + timedelta(seconds=1),
+                ),
+                Label(
+                    id="l_f3",
+                    label_set_id="ls_hum_f114",
+                    uid_l="5",
+                    src_l="customers",
+                    uid_r="6",
+                    src_r="customers",
+                    clerical_match_score=1.0,
+                    reviewer="human",
+                    queue_source="manual",
+                    created_at=t0 + timedelta(seconds=2),
+                ),
+                Label(
+                    id="l_f4",
+                    label_set_id="ls_hum_f114",
+                    uid_l="7",
+                    src_l="customers",
+                    uid_r="8",
+                    src_r="customers",
+                    clerical_match_score=0.0,
+                    reviewer="human",
+                    queue_source="manual",
+                    created_at=t0 + timedelta(seconds=3),
+                ),
                 # Duplicate of (1,2) in imported set (swapped + src_ prefix) -> MUST NOT double count
-                Label(id="l_dup", label_set_id="ls_imp_f114", uid_l="2", src_l="src_customers", uid_r="1", src_r="norm_customers", clerical_match_score=0.0, reviewer="import", queue_source="imported", created_at=t0 + timedelta(seconds=4)),
+                Label(
+                    id="l_dup",
+                    label_set_id="ls_imp_f114",
+                    uid_l="2",
+                    src_l="src_customers",
+                    uid_r="1",
+                    src_r="norm_customers",
+                    clerical_match_score=0.0,
+                    reviewer="import",
+                    queue_source="imported",
+                    created_at=t0 + timedelta(seconds=4),
+                ),
                 # Pair (9,10) decided in imported, superseded by NULL (unsure) in human -> MUST be excluded
-                Label(id="l_imp_9", label_set_id="ls_imp_f114", uid_l="9", src_l="customers", uid_r="10", src_r="customers", clerical_match_score=1.0, reviewer="import", queue_source="imported", created_at=t0),
-                Label(id="l_uns_9", label_set_id="ls_hum_f114", uid_l="9", src_l="customers", uid_r="10", src_r="customers", clerical_match_score=None, reviewer="human", queue_source="manual", created_at=t0 + timedelta(seconds=5)),
+                Label(
+                    id="l_imp_9",
+                    label_set_id="ls_imp_f114",
+                    uid_l="9",
+                    src_l="customers",
+                    uid_r="10",
+                    src_r="customers",
+                    clerical_match_score=1.0,
+                    reviewer="import",
+                    queue_source="imported",
+                    created_at=t0,
+                ),
+                Label(
+                    id="l_uns_9",
+                    label_set_id="ls_hum_f114",
+                    uid_l="9",
+                    src_l="customers",
+                    uid_r="10",
+                    src_r="customers",
+                    clerical_match_score=None,
+                    reviewer="human",
+                    queue_source="manual",
+                    created_at=t0 + timedelta(seconds=5),
+                ),
                 # Holdout pair (99,100) -> MUST NEVER leak into label-noise/calibrate-beta/ltt-thresholds
-                Label(id="l_ho_99", label_set_id="ls_ho_f114", uid_l="99", src_l="customers", uid_r="100", src_r="customers", clerical_match_score=1.0, reviewer="human", queue_source="holdout", created_at=t0),
+                Label(
+                    id="l_ho_99",
+                    label_set_id="ls_ho_f114",
+                    uid_l="99",
+                    src_l="customers",
+                    uid_r="100",
+                    src_r="customers",
+                    clerical_match_score=1.0,
+                    reviewer="human",
+                    queue_source="holdout",
+                    created_at=t0,
+                ),
             ]
         )
         sess.commit()
@@ -518,7 +944,9 @@ async def test_f084_and_f114_stack_c_null_scored_src_holdout_quarantine_and_cros
 
 
 @pytest.mark.asyncio
-async def test_f004_submit_label_and_labels_current_canonicalize_sources(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_f004_submit_label_and_labels_current_canonicalize_sources(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify F-004: POST /review/labels persists canonical sources and labels_current collapses prefixed/mixed-case duplicates."""
     from datetime import UTC, datetime, timedelta
 
@@ -527,47 +955,120 @@ async def test_f004_submit_label_and_labels_current_canonicalize_sources(client:
     # Arrange
     t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     with temp_project_store.get_sqlite_session() as sess:
-        sess.add_all([LabelSet(id="ls_f004_api", name="API", kind="human"), LabelSet(id="ls_f004_orm", name="ORM", kind="human")])
+        sess.add_all(
+            [LabelSet(id="ls_f004_api", name="API", kind="human"), LabelSet(id="ls_f004_orm", name="ORM", kind="human")]
+        )
         sess.flush()
         sess.add_all(
             [
-                Label(id="l_raw_1", label_set_id="ls_f004_orm", uid_l="1", src_l="SRC_A", uid_r="2", src_r="NORM_B", clerical_match_score=1.0, reviewer="h", queue_source="manual", created_at=t0),
-                Label(id="l_raw_2", label_set_id="ls_f004_orm", uid_l="2", src_l="src_b", uid_r="1", src_r="norm_src_A", clerical_match_score=0.0, reviewer="h", queue_source="manual", created_at=t0 + timedelta(seconds=1)),
+                Label(
+                    id="l_raw_1",
+                    label_set_id="ls_f004_orm",
+                    uid_l="1",
+                    src_l="SRC_A",
+                    uid_r="2",
+                    src_r="NORM_B",
+                    clerical_match_score=1.0,
+                    reviewer="h",
+                    queue_source="manual",
+                    created_at=t0,
+                ),
+                Label(
+                    id="l_raw_2",
+                    label_set_id="ls_f004_orm",
+                    uid_l="2",
+                    src_l="src_b",
+                    uid_r="1",
+                    src_r="norm_src_A",
+                    clerical_match_score=0.0,
+                    reviewer="h",
+                    queue_source="manual",
+                    created_at=t0 + timedelta(seconds=1),
+                ),
             ]
         )
         sess.commit()
 
     # Act
-    r1 = await client.post("/api/v1/review/labels", json={"label_set_id": "ls_f004_api", "uid_l": "10", "src_l": "SRC_Alpha", "uid_r": "20", "src_r": "norm_Beta", "clerical_match_score": 1.0})
-    r2 = await client.post("/api/v1/review/labels", json={"label_set_id": "ls_f004_api", "uid_l": "20", "src_l": "BETA", "uid_r": "10", "src_r": "alpha", "clerical_match_score": 0.0})
+    r1 = await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": "ls_f004_api",
+            "uid_l": "10",
+            "src_l": "SRC_Alpha",
+            "uid_r": "20",
+            "src_r": "norm_Beta",
+            "clerical_match_score": 1.0,
+        },
+    )
+    r2 = await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": "ls_f004_api",
+            "uid_l": "20",
+            "src_l": "BETA",
+            "uid_r": "10",
+            "src_r": "alpha",
+            "clerical_match_score": 0.0,
+        },
+    )
 
     # Assert
     assert (r1.status_code, r2.status_code) == (200, 200)
     with temp_project_store.get_sqlite_session() as sess:
         stored_srcs = [(r.src_l, r.src_r) for r in sess.query(Label).filter(Label.label_set_id == "ls_f004_api").all()]
-        api_cur = sess.execute(text("SELECT src_l, uid_l, src_r, uid_r, clerical_match_score FROM labels_current WHERE label_set_id = 'ls_f004_api'")).all()
-        orm_cur = sess.execute(text("SELECT src_l, uid_l, src_r, uid_r, clerical_match_score FROM labels_current WHERE label_set_id = 'ls_f004_orm'")).all()
+        api_cur = sess.execute(
+            text(
+                "SELECT src_l, uid_l, src_r, uid_r, clerical_match_score FROM labels_current WHERE label_set_id = 'ls_f004_api'"
+            )
+        ).all()
+        orm_cur = sess.execute(
+            text(
+                "SELECT src_l, uid_l, src_r, uid_r, clerical_match_score FROM labels_current WHERE label_set_id = 'ls_f004_orm'"
+            )
+        ).all()
     assert stored_srcs == [("alpha", "beta"), ("alpha", "beta")]
     assert api_cur == [("alpha", "10", "beta", "20", 0.0)]
     assert orm_cur == [("a", "1", "b", "2", 0.0)]
 
 
 @pytest.mark.asyncio
-async def test_f090_certify_ltt_uses_store_update_config_without_clobber(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_f090_certify_ltt_uses_store_update_config_without_clobber(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify F-090: POST /review/ltt-thresholds persists ltt via store.update_config and preserves concurrent config keys."""
     import concurrent.futures
 
     # Arrange
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)")
+    con.execute(
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)"
+    )
     rows = [(f"{i * 2}", f"{i * 2 + 1}", 8.0 if i < 25 else -8.0, 0.99 if i < 25 else 0.01) for i in range(50)]
     con.executemany("INSERT INTO scored_pairs VALUES ('c', ?, 'c', ?, ?, ?)", rows)
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "c"}], "link_mode": "dedupe_only"})
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "c"}], "link_mode": "dedupe_only"}
+    )
     with temp_project_store.get_sqlite_session() as sess:
         sess.add(LabelSet(id="ls_ltt_f090", name="LttF090", kind="human"))
         sess.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, applied=True))
         sess.flush()
-        sess.add_all([Label(id=f"l_f090_{i}", label_set_id="ls_ltt_f090", uid_l=f"{i * 2}", src_l="c", uid_r=f"{i * 2 + 1}", src_r="c", clerical_match_score=1.0 if i < 25 else 0.0, reviewer="h", queue_source="manual") for i in range(50)])
+        sess.add_all(
+            [
+                Label(
+                    id=f"l_f090_{i}",
+                    label_set_id="ls_ltt_f090",
+                    uid_l=f"{i * 2}",
+                    src_l="c",
+                    uid_r=f"{i * 2 + 1}",
+                    src_r="c",
+                    clerical_match_score=1.0 if i < 25 else 0.0,
+                    reviewer="h",
+                    queue_source="manual",
+                )
+                for i in range(50)
+            ]
+        )
         sess.commit()
 
     orig_update = temp_project_store.update_config
@@ -579,9 +1080,21 @@ async def test_f090_certify_ltt_uses_store_update_config_without_clobber(client:
         return orig_update(mutator)
 
     # Act
-    with patch.object(temp_project_store, "update_config", side_effect=_spy_update), concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+    with (
+        patch.object(temp_project_store, "update_config", side_effect=_spy_update),
+        concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool,
+    ):
         fut = pool.submit(orig_update, lambda cfg: cfg.update({"concurrent_marker": "kept"}))
-        resp = await client.post("/api/v1/review/ltt-thresholds", json={"label_set_id": "ls_ltt_f090", "use_beta_calibration": False, "alpha_fdr": 0.25, "alpha_fnr": 0.25, "delta": 0.25})
+        resp = await client.post(
+            "/api/v1/review/ltt-thresholds",
+            json={
+                "label_set_id": "ls_ltt_f090",
+                "use_beta_calibration": False,
+                "alpha_fdr": 0.25,
+                "alpha_fnr": 0.25,
+                "delta": 0.25,
+            },
+        )
         fut.result(timeout=5.0)
 
     # Assert

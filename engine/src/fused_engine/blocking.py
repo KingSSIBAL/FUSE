@@ -20,9 +20,19 @@ from sqlglot import exp as e
 
 from fused_engine import sqlutil as su
 from fused_engine.splink_layer._compat import drop_created_tables, drop_sdfs, splink_table_names
-from fused_engine.splink_layer.settings import _filter_branch_arrays, _infer_explode_arrays, _pos_single_afn, create_custom_blocking_rule
+from fused_engine.splink_layer.settings import (
+    _filter_branch_arrays,
+    _infer_explode_arrays,
+    _pos_single_afn,
+    create_custom_blocking_rule,
+)
 from fused_engine.splink_layer.slt_scoring import union_proj_exprs, widened_union_cols
-from fused_engine.splink_layer.training import SPLINK_BLOCKING_ANALYSIS_LOCK, chart_comparisons_from_records, compute_splink_n_largest_blocks, count_splink_comparisons_from_blocking_rules
+from fused_engine.splink_layer.training import (
+    SPLINK_BLOCKING_ANALYSIS_LOCK,
+    chart_comparisons_from_records,
+    compute_splink_n_largest_blocks,
+    count_splink_comparisons_from_blocking_rules,
+)
 from fused_engine.storage.models import Base, BlockingCache
 
 logger = logging.getLogger(__name__)
@@ -62,7 +72,9 @@ def _sides(n: Any) -> frozenset[str]:
 
 
 def _is_list_intersect_fn(n: Any) -> bool:
-    return isinstance(n, e.Func) and (n.name.lower() in ("array_intersect", "list_intersect") or n.sql_name().lower() == "array_intersect")
+    return isinstance(n, e.Func) and (
+        n.name.lower() in ("array_intersect", "list_intersect") or n.sql_name().lower() == "array_intersect"
+    )
 
 
 def _has_bare_list_intersect(ast: Any) -> bool:
@@ -80,7 +92,11 @@ def _fmt_side_expr(node: Any, qual: str | None = None) -> str:
     def _tr(c: Any) -> Any:
         if not isinstance(c, e.Column):
             return c
-        return e.Column(this=e.to_identifier(c.name, quoted=True), table=e.to_identifier(qual)) if qual else e.column(c.name, quoted=True)
+        return (
+            e.Column(this=e.to_identifier(c.name, quoted=True), table=e.to_identifier(qual))
+            if qual
+            else e.column(c.name, quoted=True)
+        )
 
     return str(node.copy().transform(_tr).sql("duckdb", identify=True))
 
@@ -132,7 +148,9 @@ def validate_blocking_sql(sql_str: str, dialect: str = "duckdb", known_columns: 
         raise ValueError(f"Invalid SQL syntax in blocking rule: {pe}") from pe
     if len(stmts) != 1 or stmts[0].find(e.AggFunc, e.Window, e.ByteString) or any(stmts[0].find(t) for t in _BAD):
         raise ValueError("DDL, DML, SELECT, aggregates, and window functions are forbidden in blocking rules")
-    ast = su.normalize_lr_suffix_ast(stmts[0], {c.lower() for c in known_columns} if known_columns else None, dialect=dialect)
+    ast = su.normalize_lr_suffix_ast(
+        stmts[0], {c.lower() for c in known_columns} if known_columns else None, dialect=dialect
+    )
     if ast is None:
         raise ValueError("Invalid SQL in blocking rule")
     if not _equi_keys(ast):
@@ -169,10 +187,17 @@ def extract_rule_arrays(r: Any) -> list[str]:
     return _raw_rule_arrays(r) or []
 
 
-def filter_branch_arrays(branch_sql: str, arrays_to_explode: list[str] | None, dialect: str = "duckdb") -> list[str] | None:
+def filter_branch_arrays(
+    branch_sql: str, arrays_to_explode: list[str] | None, dialect: str = "duckdb"
+) -> list[str] | None:
     if (validated := validate_arrays_to_explode(arrays_to_explode)) is None:
         return None
-    return [str(c) for c in _filter_branch_arrays(su.normalize_lr_suffix_ast(branch_sql, dialect=dialect), branch_sql, dialect, validated)]
+    return [
+        str(c)
+        for c in _filter_branch_arrays(
+            su.normalize_lr_suffix_ast(branch_sql, dialect=dialect), branch_sql, dialect, validated
+        )
+    ]
 
 
 def expand_blocking_rule(r: Any) -> list[Any]:
@@ -185,7 +210,9 @@ def expand_blocking_rule(r: Any) -> list[Any]:
     for b in kept:
         ast = su.normalize_lr_suffix_ast(b)
         b_arr = _filter_branch_arrays(ast, b, "duckdb", arr) if (multi and arr is not None) else arr
-        if b_arr is None or (multi and bool(arr) and b_arr == [] and _infer_explode_arrays(ast if ast is not None else b) is None):
+        if b_arr is None or (
+            multi and bool(arr) and b_arr == [] and _infer_explode_arrays(ast if ast is not None else b) is None
+        ):
             out.append(b)
         else:
             out.append({"blocking_rule": b, "arrays_to_explode": b_arr})
@@ -199,7 +226,12 @@ def filter_rules_for_tables(con: Any, tables: Any, rules: list[Any]) -> list[Any
             avail |= {c.lower() for c in su.describe_cols(con, t) if c}
     if not avail or not rules:
         return rules
-    ok = [r for r in rules if not (a := su.normalize_lr_suffix_ast(extract_rule_sql(r), avail)) or {c.name.lower() for c in a.find_all(e.Column) if len(_sides(c)) == 1} <= avail]
+    ok = [
+        r
+        for r in rules
+        if not (a := su.normalize_lr_suffix_ast(extract_rule_sql(r), avail))
+        or {c.name.lower() for c in a.find_all(e.Column) if len(_sides(c)) == 1} <= avail
+    ]
     return ok or rules
 
 
@@ -223,10 +255,16 @@ def _resolve_count_uid(con: Any, targets: list[str], lt: Any, raw_uid: Any, cfg_
     if raw_uid:
         return uid_col if all(uid_col.lower() in cs for cs in t_cols) else "__fuse_uid"
     t_uids = [su.resolve_unique_id_col(con, t, cfg_map) for t in targets]
-    src_uids = [s.get("unique_id_col") for s in (cfg_map.get("sources") or ()) if isinstance(s, Mapping)] if cfg_map else []
+    src_uids = (
+        [s.get("unique_id_col") for s in (cfg_map.get("sources") or ()) if isinstance(s, Mapping)] if cfg_map else []
+    )
     top_uids = [cfg_map.get("unique_id_column_name")] if cfg_map else []
     cfg_uids = {u.strip().lower() for u in (*top_uids, *src_uids) if isinstance(u, str) and u.strip()}
-    if len({u.lower() for u in t_uids}) == 1 and (uid_col.lower() in cfg_uids or is_id_like_column(uid_col)) and all(uid_col.lower() in cs for cs in t_cols):
+    if (
+        len({u.lower() for u in t_uids}) == 1
+        and (uid_col.lower() in cfg_uids or is_id_like_column(uid_col))
+        and all(uid_col.lower() in cs for cs in t_cols)
+    ):
         return uid_col
     return "__fuse_uid"
 
@@ -275,20 +313,37 @@ def _memory_token_for_target(con: Any, target: str, tot: int) -> str:
     with contextlib.suppress(Exception):
         if cols := su.describe_cols(con, target):
             h_expr = f"hash({', '.join(su.escape_identifier(c) for c in cols)})"
-            row = con.execute(f"SELECT COALESCE(SUM(CAST(({h_expr}) >> 12 AS UBIGINT)), 0), COALESCE(BIT_XOR(CAST({h_expr} AS UBIGINT)), 0) FROM {su.escape_identifier(target)}").fetchone()  # noqa: S608
+            row = con.execute(
+                f"SELECT COALESCE(SUM(CAST(({h_expr}) >> 12 AS UBIGINT)), 0), COALESCE(BIT_XOR(CAST({h_expr} AS UBIGINT)), 0) FROM {su.escape_identifier(target)}"  # noqa: S608
+            ).fetchone()
             if row is not None:
                 return f"mem:{row[0]}:{row[1]}"
     return ""
 
 
-def blocking_cache_prefix(targets: Sequence[str], link_type: str, prop: float | None, seed: int, tot: int, *, con: Any = None, store: Any = None) -> str:
+def blocking_cache_prefix(
+    targets: Sequence[str],
+    link_type: str,
+    prop: float | None,
+    seed: int,
+    tot: int,
+    *,
+    con: Any = None,
+    store: Any = None,
+) -> str:
     eff_prop = prop if (prop is not None and prop < 1.0) else None
     base = f"{','.join(targets)}|{su.normalize_link_mode(link_type)}|{eff_prop}|{seed}|{tot}"
     tokens = [_parquet_token_for_target(store, t) or _memory_token_for_target(con, t, tot) for t in targets]
-    if store is not None and any(t.startswith("norm_") for t in targets) and callable(rc := getattr(store, "read_config", None)):
+    if (
+        store is not None
+        and any(t.startswith("norm_") for t in targets)
+        and callable(rc := getattr(store, "read_config", None))
+    ):
         with contextlib.suppress(Exception):
             if macros := (rc() or {}).get("macros"):
-                tokens.append(f"mac:{hashlib.sha256(json.dumps(macros, sort_keys=True, default=str).encode()).hexdigest()[:12]}")
+                tokens.append(
+                    f"mac:{hashlib.sha256(json.dumps(macros, sort_keys=True, default=str).encode()).hexdigest()[:12]}"
+                )
     active_tokens = [tok for tok in tokens if tok]
     if not active_tokens:
         return base
@@ -296,7 +351,9 @@ def blocking_cache_prefix(targets: Sequence[str], link_type: str, prop: float | 
     return f"{base}|v={ver}"
 
 
-def blocking_rule_cache_key(prefix: str, rule_sql: str, arrays_to_explode: Sequence[str] | None = None) -> tuple[str, str]:
+def blocking_rule_cache_key(
+    prefix: str, rule_sql: str, arrays_to_explode: Sequence[str] | None = None
+) -> tuple[str, str]:
     if arrays_to_explode is not None:
         arr = [str(c) for c in arrays_to_explode if c]
         fp = f"{prefix}|{rule_sql}|arr={','.join(arr)}"
@@ -333,7 +390,9 @@ def _merge_cache_batch(rows: Sequence[BlockingCache]) -> list[BlockingCache]:
                 rule_hash=r.rule_hash,
                 input_fingerprint=r.input_fingerprint,
                 est_pairs=r.est_pairs if r.est_pairs is not None else prev.est_pairs,
-                largest_block_json=r.largest_block_json if r.largest_block_json is not None else prev.largest_block_json,
+                largest_block_json=r.largest_block_json
+                if r.largest_block_json is not None
+                else prev.largest_block_json,
             )
         else:
             dedup[r.rule_hash] = r
@@ -349,7 +408,14 @@ def _apply_blocking_cache_rows(u: Any, rows: Sequence[BlockingCache]) -> None:
             if row.largest_block_json is not None:
                 existing.largest_block_json = row.largest_block_json
         else:
-            u.add(BlockingCache(rule_hash=row.rule_hash, input_fingerprint=row.input_fingerprint, est_pairs=row.est_pairs, largest_block_json=row.largest_block_json))
+            u.add(
+                BlockingCache(
+                    rule_hash=row.rule_hash,
+                    input_fingerprint=row.input_fingerprint,
+                    est_pairs=row.est_pairs,
+                    largest_block_json=row.largest_block_json,
+                )
+            )
     u.flush()
 
 
@@ -416,7 +482,18 @@ def _prepare_count_ctx(con: Any, input_tables: Any, rules: Any, kw: Mapping[str,
     targets = non_empty or all_targets
     if len(norm) > 1 and (kp := set(filter_rules_for_tables(con, targets, [x[2] for x in norm]))):
         norm = [x for x in norm if x[2] in kp] or norm
-    return {"norm": norm, "all_targets": all_targets, "targets": targets, "tot": tot, "max_pairs": max_pairs, "non_empty": non_empty, "lt": lt, "prop": prop, "seed": seed, "store": store}
+    return {
+        "norm": norm,
+        "all_targets": all_targets,
+        "targets": targets,
+        "tot": tot,
+        "max_pairs": max_pairs,
+        "non_empty": non_empty,
+        "lt": lt,
+        "prop": prop,
+        "seed": seed,
+        "store": store,
+    }
 
 
 def _count_kwargs(ctx: Mapping[str, Any], con: Any, raw_cfg: Any, raw_uid: Any) -> dict[str, Any]:
@@ -427,7 +504,9 @@ def _count_kwargs(ctx: Mapping[str, Any], con: Any, raw_cfg: Any, raw_uid: Any) 
     return {"link_type": ctx["lt"], "unique_id_col": uid_col, "cfg": cfg_map, "record_sample_proportion": eff_prop}
 
 
-def _prepare_sampled_count_tables(raw: Any, use_t: list[str], eff_prop: float, seed: int, lt_splink: str, store: Any) -> tuple[list[str], float, list[str]]:
+def _prepare_sampled_count_tables(
+    raw: Any, use_t: list[str], eff_prop: float, seed: int, lt_splink: str, store: Any
+) -> tuple[list[str], float, list[str]]:
     if eff_prop >= 1.0:
         return use_t, 1.0, []
     tok = uuid.uuid4().hex[:8]
@@ -439,7 +518,9 @@ def _prepare_sampled_count_tables(raw: Any, use_t: list[str], eff_prop: float, s
         if t_rows > ns:
             tmp = f"_fuse_bcnt_{idx}_{tok}"
             t_seed = su.derive_table_sample_seed(seed, idx)
-            raw.execute(f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(tmp)} AS {su.project_select_sql(raw, t)} USING SAMPLE reservoir({ns} ROWS) REPEATABLE ({t_seed})")
+            raw.execute(
+                f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(tmp)} AS {su.project_select_sql(raw, t)} USING SAMPLE reservoir({ns} ROWS) REPEATABLE ({t_seed})"
+            )
             temps.append(tmp)
             sampled.append(tmp)
             smp_cnts.append(ns)
@@ -460,29 +541,49 @@ def _synth_fuse_uid_expr(cols_types: Sequence[tuple[str, str]]) -> str:
     return f"row_number() OVER (ORDER BY {order_cols}) AS __fuse_uid" if order_cols else "1::BIGINT AS __fuse_uid"
 
 
-def _register_shared_count_sdfs(raw: Any, api: DuckDBAPI, use_t: list[str], ckw: Mapping[str, Any]) -> tuple[list[Any], str]:
+def _register_shared_count_sdfs(
+    raw: Any, api: DuckDBAPI, use_t: list[str], ckw: Mapping[str, Any]
+) -> tuple[list[Any], str]:
     tok = uuid.uuid4().hex[:8]
-    t_desc = {t: [(str(r[0]), str(r[1])) for r in raw.execute(f"DESCRIBE {su.escape_identifier(t)}").fetchall()] for t in use_t}
+    t_desc = {
+        t: [(str(r[0]), str(r[1])) for r in raw.execute(f"DESCRIBE {su.escape_identifier(t)}").fetchall()]
+        for t in use_t
+    }
     cfg = ckw.get("cfg") if isinstance(ckw.get("cfg"), Mapping) else None
-    uid_col = str(ckw.get("unique_id_col") or (su.resolve_unique_id_col(raw, use_t[0], cfg) if cfg is not None else "unique_id"))
+    uid_col = str(
+        ckw.get("unique_id_col") or (su.resolve_unique_id_col(raw, use_t[0], cfg) if cfg is not None else "unique_id")
+    )
     t_col_sets = [{c.lower() for c, _ in t_desc[t]} for t in use_t]
     synth_uid = uid_col.lower() == "__fuse_uid" or not all(uid_col.lower() in cs for cs in t_col_sets)
     eff_in = "__fuse_uid" if synth_uid else uid_col
     if len(use_t) > 1 or synth_uid:
         base_skip: frozenset[str] = frozenset({"__fuse_uid"}) if synth_uid else frozenset()
-        union_cols = widened_union_cols(raw, use_t, t_desc, skip_col_low=frozenset({"source_dataset"}) | base_skip) or widened_union_cols(raw, use_t, t_desc, skip_col_low=base_skip or None)
+        union_cols = widened_union_cols(
+            raw, use_t, t_desc, skip_col_low=frozenset({"source_dataset"}) | base_skip
+        ) or widened_union_cols(raw, use_t, t_desc, skip_col_low=base_skip or None)
         sdfs: list[Any] = []
         for i, t in enumerate(use_t):
             exprs = union_proj_exprs(union_cols, t_desc[t])
             if synth_uid:
                 exprs.insert(0, _synth_fuse_uid_expr(t_desc[t]))
-            sdfs.append(api.register(raw.sql(f"SELECT {', '.join(exprs)} FROM {su.escape_identifier(t)}"), dataset_display_name=t, table_name=f"_fuse_ba_{i}_{tok}"))  # noqa: S608
+            sdfs.append(
+                api.register(
+                    raw.sql(f"SELECT {', '.join(exprs)} FROM {su.escape_identifier(t)}"),  # noqa: S608
+                    dataset_display_name=t,
+                    table_name=f"_fuse_ba_{i}_{tok}",
+                )
+            )
         return sdfs, ("__fuse_uid" if synth_uid else union_cols[eff_in.lower()][0])
     eff_uid = next((c for c, _ in t_desc[use_t[0]] if c.lower() == eff_in.lower()), eff_in)
-    return [api.register(raw.table(t), dataset_display_name=t, table_name=f"_fuse_ba_{i}_{tok}") for i, t in enumerate(use_t)], eff_uid
+    return [
+        api.register(raw.table(t), dataset_display_name=t, table_name=f"_fuse_ba_{i}_{tok}")
+        for i, t in enumerate(use_t)
+    ], eff_uid
 
 
-def _scale_count_records(recs: list[dict[str, Any]], scale: float, eff_prop: float, max_pairs: int) -> list[dict[str, Any]]:
+def _scale_count_records(
+    recs: list[dict[str, Any]], scale: float, eff_prop: float, max_pairs: int
+) -> list[dict[str, Any]]:
     if eff_prop >= 1.0:
         return recs
     out: list[dict[str, Any]] = []
@@ -490,15 +591,49 @@ def _scale_count_records(recs: list[dict[str, Any]], scale: float, eff_prop: flo
     for r in recs:
         marg = round(int(r.get("marginal_comparison_count") or 0) * scale)
         cum += marg
-        out.append({**r, "marginal_comparison_count": marg, "cumulative_comparison_count": cum, "total_possible_comparison_count": max_pairs, "record_sample_proportion": eff_prop, "is_estimate": True})
+        out.append(
+            {
+                **r,
+                "marginal_comparison_count": marg,
+                "cumulative_comparison_count": cum,
+                "total_possible_comparison_count": max_pairs,
+                "record_sample_proportion": eff_prop,
+                "is_estimate": True,
+            }
+        )
     return out
 
 
-def _eval_rules_on_shared_sdfs(raw: Any, api: DuckDBAPI, sdfs: list[Any], keep: set[str], srules: Sequence[Any], lt_splink: Any, eff_uid: str, scale: float, eff_prop: float, max_pairs: int) -> list[dict[str, Any]]:
-    brs = [create_custom_blocking_rule(r["blocking_rule"], arrays_to_explode=r.get("arrays_to_explode")) if isinstance(r, dict) else create_custom_blocking_rule(str(r)) for r in srules]
+def _eval_rules_on_shared_sdfs(
+    raw: Any,
+    api: DuckDBAPI,
+    sdfs: list[Any],
+    keep: set[str],
+    srules: Sequence[Any],
+    lt_splink: Any,
+    eff_uid: str,
+    scale: float,
+    eff_prop: float,
+    max_pairs: int,
+) -> list[dict[str, Any]]:
+    brs = [
+        create_custom_blocking_rule(r["blocking_rule"], arrays_to_explode=r.get("arrays_to_explode"))
+        if isinstance(r, dict)
+        else create_custom_blocking_rule(str(r))
+        for r in srules
+    ]
     try:
         with SPLINK_BLOCKING_ANALYSIS_LOCK:
-            raw_recs = cast("list[dict[str, Any]]", ba.count_comparisons_from_blocking_rules(sdfs if len(sdfs) > 1 else sdfs[0], blocking_rules=brs, link_type=lt_splink, unique_id_column_name=eff_uid, record_sample_proportion=1.0))
+            raw_recs = cast(
+                "list[dict[str, Any]]",
+                ba.count_comparisons_from_blocking_rules(
+                    sdfs if len(sdfs) > 1 else sdfs[0],
+                    blocking_rules=brs,
+                    link_type=lt_splink,
+                    unique_id_column_name=eff_uid,
+                    record_sample_proportion=1.0,
+                ),
+            )
         return _scale_count_records(raw_recs, scale, eff_prop, max_pairs)
     finally:
         with contextlib.suppress(Exception):
@@ -507,7 +642,13 @@ def _eval_rules_on_shared_sdfs(raw: Any, api: DuckDBAPI, sdfs: list[Any], keep: 
         drop_created_tables(raw, api, keep=keep)
 
 
-def _count_with_shared_sdfs(con: Any, ctx: Mapping[str, Any], norm: list[tuple[str, str, str, Any, str]], misses: list[int], ckw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
+def _count_with_shared_sdfs(
+    con: Any,
+    ctx: Mapping[str, Any],
+    norm: list[tuple[str, str, str, Any, str]],
+    misses: list[int],
+    ckw: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
     raw: Any = getattr(con, "_raw", con)
     api = DuckDBAPI(connection=raw)
     lt_in = su.normalize_link_mode(ckw.get("link_type"))
@@ -516,13 +657,28 @@ def _count_with_shared_sdfs(con: Any, ctx: Mapping[str, Any], norm: list[tuple[s
     lt_splink: Any = ("link_only" if lt_in == "link" else lt_in) if multi else "dedupe_only"
     eff_prop = float(ckw["record_sample_proportion"])
     max_pairs = int(ctx["max_pairs"])
-    sampled_t, scale, temp_tbls = _prepare_sampled_count_tables(raw, targets if multi else targets[:1], eff_prop, int(ctx["seed"]), lt_splink, ctx["store"])
+    sampled_t, scale, temp_tbls = _prepare_sampled_count_tables(
+        raw, targets if multi else targets[:1], eff_prop, int(ctx["seed"]), lt_splink, ctx["store"]
+    )
     sdfs: list[Any] = []
     try:
         sdfs, eff_uid = _register_shared_count_sdfs(raw, api, sampled_t, ckw)
         keep = splink_table_names(api) | {str(getattr(s, "physical_name", "")) for s in sdfs}
-        crecs = _eval_rules_on_shared_sdfs(raw, api, sdfs, keep, [sr for _, _, _, sr, _ in norm], lt_splink, eff_uid, scale, eff_prop, max_pairs)
-        miss_recs = {i: (single[0] if (single := _eval_rules_on_shared_sdfs(raw, api, sdfs, keep, [norm[i][3]], lt_splink, eff_uid, scale, eff_prop, max_pairs)) else {}) for i in misses}
+        crecs = _eval_rules_on_shared_sdfs(
+            raw, api, sdfs, keep, [sr for _, _, _, sr, _ in norm], lt_splink, eff_uid, scale, eff_prop, max_pairs
+        )
+        miss_recs = {
+            i: (
+                single[0]
+                if (
+                    single := _eval_rules_on_shared_sdfs(
+                        raw, api, sdfs, keep, [norm[i][3]], lt_splink, eff_uid, scale, eff_prop, max_pairs
+                    )
+                )
+                else {}
+            )
+            for i in misses
+        }
         return crecs, miss_recs
     finally:
         drop_sdfs(*sdfs, force=True)
@@ -535,7 +691,15 @@ def _is_replaced_count_fn(fn: Any) -> bool:
     return fn is not _DEFAULT_SPLINK_COUNT_FN and getattr(fn, "_mock_wraps", None) is None
 
 
-def _run_count_queries(con: Any, ctx: Mapping[str, Any], norm: list[tuple[str, str, str, Any, str]], hs: list[str], hit: dict[int, int], pfx: str, ckw: Mapping[str, Any]) -> tuple[list[ComparisonCountResult], list[dict[str, Any]]]:
+def _run_count_queries(
+    con: Any,
+    ctx: Mapping[str, Any],
+    norm: list[tuple[str, str, str, Any, str]],
+    hs: list[str],
+    hit: dict[int, int],
+    pfx: str,
+    ckw: Mapping[str, Any],
+) -> tuple[list[ComparisonCountResult], list[dict[str, Any]]]:
     fn = count_splink_comparisons_from_blocking_rules
     cap = int(ctx["max_pairs"]) if float(ckw["record_sample_proportion"]) < 1.0 else None
     misses = [i for i in range(1, len(norm)) if i not in hit]
@@ -566,7 +730,9 @@ def count_or_rule_union(con: Any, input_tables: Any, branches: Sequence[Any], **
         return 0
     ckw = _count_kwargs(ctx, con, kw.get("cfg"), kw.get("unique_id_col"))
     cap = int(ctx["max_pairs"]) if float(ckw["record_sample_proportion"]) < 1.0 else None
-    pfx = blocking_cache_prefix(ctx["all_targets"], ctx["lt"], ctx["prop"], ctx["seed"], ctx["tot"], con=con, store=ctx["store"])
+    pfx = blocking_cache_prefix(
+        ctx["all_targets"], ctx["lt"], ctx["prop"], ctx["seed"], ctx["tot"], con=con, store=ctx["store"]
+    )
     fp = "||OR||".join(x[4] for x in norm)
     h = hashlib.sha256(f"{pfx}|{fp}".encode()).hexdigest()
     if 0 in (hit := _lookup_blocking_cache(ctx["store"], [h])):
@@ -577,7 +743,9 @@ def count_or_rule_union(con: Any, input_tables: Any, branches: Sequence[Any], **
     return est
 
 
-def count_comparisons_with_records(con: Any, input_tables: Any, rules: Any, **kw: Any) -> tuple[list[ComparisonCountResult], list[dict[str, Any]] | None, int, float]:
+def count_comparisons_with_records(
+    con: Any, input_tables: Any, rules: Any, **kw: Any
+) -> tuple[list[ComparisonCountResult], list[dict[str, Any]] | None, int, float]:
     ctx = _prepare_count_ctx(con, input_tables, rules, kw)
     norm, lt, tot, non_empty = ctx["norm"], ctx["lt"], ctx["tot"], ctx["non_empty"]
     if not norm:
@@ -602,7 +770,13 @@ def count_comparisons(con: Any, input_tables: Any, rules: Any, **kw: Any) -> lis
     return res
 
 
-def build_blocking_chart_spec_from_counts(counts: Sequence[ComparisonCountResult], *, total_possible_pairs: int, record_sample_proportion: float = 1.0, raw_records: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any] | None:
+def build_blocking_chart_spec_from_counts(
+    counts: Sequence[ComparisonCountResult],
+    *,
+    total_possible_pairs: int,
+    record_sample_proportion: float = 1.0,
+    raw_records: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     if not counts or total_possible_pairs <= 0:
         return None
     if raw_records and len(raw_records) == len(counts):
@@ -634,7 +808,9 @@ def _expr_valid_sql(node: Any, qual: str | None, avail: set[str] | None) -> str:
     return f"({k} IS NOT NULL AND CAST({k} AS VARCHAR) NOT IN ('NULL','null','None',''))"
 
 
-def _tree_skew_where(b: Any, explode: set[str] | None, side: str | None, qual: str | None, avail: set[str] | None) -> str:
+def _tree_skew_where(
+    b: Any, explode: set[str] | None, side: str | None, qual: str | None, avail: set[str] | None
+) -> str:
     n = b.unnest() if hasattr(b, "unnest") else b
     if isinstance(n, e.And):
         ps = list(dict.fromkeys(p for x in (n.left, n.right) if (p := _tree_skew_where(x, explode, side, qual, avail))))
@@ -651,7 +827,9 @@ def _tree_skew_where(b: Any, explode: set[str] | None, side: str | None, qual: s
     return ps[0] if len(ps) == 1 else (f"({' OR '.join(ps)})" if ps else "")
 
 
-def _build_skew_where(tree: Any, exp_set: set[str], targets: str | list[str], lt: str, t_cols: list[set[str]]) -> str | list[str]:
+def _build_skew_where(
+    tree: Any, exp_set: set[str], targets: str | list[str], lt: str, t_cols: list[set[str]]
+) -> str | list[str]:
     if isinstance(targets, list) and len(targets) >= 3:
         return [_tree_skew_where(tree, exp_set, None, None, tc) for tc in t_cols]
     if isinstance(targets, list) and len(targets) == 2:
@@ -662,7 +840,9 @@ def _build_skew_where(tree: Any, exp_set: set[str], targets: str | list[str], lt
     return _tree_skew_where(tree, exp_set, None, None, t_cols[0])
 
 
-def _run_skew_blocks(con: Any, targets: str | list[str], wv: str | list[str], norm_sql: str, n_keys: int, **kw: Any) -> list[tuple[str, int]]:
+def _run_skew_blocks(
+    con: Any, targets: str | list[str], wv: str | list[str], norm_sql: str, n_keys: int, **kw: Any
+) -> list[tuple[str, int]]:
     if isinstance(wv, str):
         return compute_splink_n_largest_blocks(con, targets, norm_sql, wv, n_keys, **kw)
     tbl_list = [targets] if isinstance(targets, str) else targets
@@ -671,7 +851,9 @@ def _run_skew_blocks(con: Any, targets: str | list[str], wv: str | list[str], no
         for i, (t, w) in enumerate(zip(tbl_list, wv, strict=True)):
             if w:
                 v = f"_fuse_skw_{i}_{tok}"
-                raw.execute(f"CREATE OR REPLACE TEMP VIEW {su.escape_identifier(v)} AS {su.project_select_sql(raw, t)} WHERE {w}")
+                raw.execute(
+                    f"CREATE OR REPLACE TEMP VIEW {su.escape_identifier(v)} AS {su.project_select_sql(raw, t)} WHERE {w}"
+                )
                 views.append(v)
                 run_tbls.append(v)
             else:
@@ -682,7 +864,9 @@ def _run_skew_blocks(con: Any, targets: str | list[str], wv: str | list[str], no
             su.drop_rel(raw, v)
 
 
-def detect_block_skew(con: Any, input_tables: Any, rule: Any, limit: int = 10, link_type: str = "link_and_dedupe") -> list[BlockSkewResult]:
+def detect_block_skew(
+    con: Any, input_tables: Any, rule: Any, limit: int = 10, link_type: str = "link_and_dedupe"
+) -> list[BlockSkewResult]:
     if limit <= 0 or not is_rule_enabled(rule):
         return []
     tbls, lt = _tables(con, input_tables), su.normalize_link_mode(link_type)
@@ -691,7 +875,9 @@ def detect_block_skew(con: Any, input_tables: Any, rule: Any, limit: int = 10, l
     targets: str | list[str] = tbls if (len(tbls) > 1 and lt not in ("dedupe", "dedupe_only")) else tbls[0]
     if not (branches := expand_blocking_rule(rule)):
         raise ValueError(f"Blocking rule '{extract_rule_sql(rule)}' is invalid or lacks an equi-join predicate")
-    t_cols = [{c.lower() for c in su.describe_cols(con, t)} for t in ([targets] if isinstance(targets, str) else targets)]
+    t_cols = [
+        {c.lower() for c in su.describe_cols(con, t)} for t in ([targets] if isinstance(targets, str) else targets)
+    ]
     out: list[BlockSkewResult] = []
     seen: set[tuple[str, tuple[str, ...]]] = set()
     for branch in branches:
@@ -709,7 +895,9 @@ def detect_block_skew(con: Any, input_tables: Any, rule: Any, limit: int = 10, l
             continue
         seen.add(sig)
         wv = _build_skew_where(tree, exp_set, targets, lt, t_cols)
-        rows = _run_skew_blocks(con, targets, wv, norm_sql, len(keys), n_largest=limit, arrays_to_explode=arr, link_type=lt)
+        rows = _run_skew_blocks(
+            con, targets, wv, norm_sql, len(keys), n_largest=limit, arrays_to_explode=arr, link_type=lt
+        )
         out.extend(BlockSkewResult(k, sz) for k, sz in rows)
     return sorted(out, key=lambda r: (-r.block_size, r.block_key))[:limit]
 
@@ -737,7 +925,9 @@ def _validate_metablocking_mode_and_sizes(mode: str, k: object, max_block_size: 
     raise ValueError(f"Unsupported meta-blocking mode {mode!r}; expected 'arcs_rcnp' or 'cbs_cnp'")
 
 
-def _validate_metablocking_link_type(link_type: str, source_dataset_col: str | None) -> tuple[MetaBlockingLinkType, str | None]:
+def _validate_metablocking_link_type(
+    link_type: str, source_dataset_col: str | None
+) -> tuple[MetaBlockingLinkType, str | None]:
     q_src = su.escape_identifier(source_dataset_col) if source_dataset_col is not None else None
     if link_type == "dedupe_only":
         return "dedupe_only", q_src
@@ -758,7 +948,9 @@ def _mb_pair_order_pred(lt: MetaBlockingLinkType, l_alias: str, r_alias: str, sr
     return f"({l_alias}.{src_col} < {r_alias}.{src_col} OR ({l_alias}.{src_col} = {r_alias}.{src_col} AND {l_alias}.{uid_col} < {r_alias}.{uid_col}))"
 
 
-def _build_exact_rule_selects(q_tbl: str, q_uid: str, q_src: str | None, lt: MetaBlockingLinkType, exact_key_rules: Sequence[str] | None) -> list[str]:
+def _build_exact_rule_selects(
+    q_tbl: str, q_uid: str, q_src: str | None, lt: MetaBlockingLinkType, exact_key_rules: Sequence[str] | None
+) -> list[str]:
     if not exact_key_rules:
         return []
     selects: list[str] = []
@@ -766,7 +958,9 @@ def _build_exact_rule_selects(q_tbl: str, q_uid: str, q_src: str | None, lt: Met
         for branch in split_top_level_or_rules(raw_rule):
             validated = validate_blocking_sql(branch, dialect="duckdb")
             if q_src is None:
-                selects.append(f"SELECT l.{q_uid} AS unique_id_l, r.{q_uid} AS unique_id_r FROM {q_tbl} AS l INNER JOIN {q_tbl} AS r ON ({validated}) AND l.{q_uid} IS NOT NULL AND r.{q_uid} IS NOT NULL AND l.{q_uid} < r.{q_uid}")  # noqa: S608
+                selects.append(
+                    f"SELECT l.{q_uid} AS unique_id_l, r.{q_uid} AS unique_id_r FROM {q_tbl} AS l INNER JOIN {q_tbl} AS r ON ({validated}) AND l.{q_uid} IS NOT NULL AND r.{q_uid} IS NOT NULL AND l.{q_uid} < r.{q_uid}"  # noqa: S608
+                )
             else:
                 ord_sql = _mb_pair_order_pred(lt, "l", "r", q_src, q_uid)
                 selects.append(
@@ -776,13 +970,23 @@ def _build_exact_rule_selects(q_tbl: str, q_uid: str, q_src: str | None, lt: Met
     return selects
 
 
-def _build_single_source_mb_cte(q_tbl: str, q_uid: str, q_cols: Sequence[str], *, valid_mode: MetaBlockingMode, k: int, max_block_size: int) -> str:
+def _build_single_source_mb_cte(
+    q_tbl: str, q_uid: str, q_cols: Sequence[str], *, valid_mode: MetaBlockingMode, k: int, max_block_size: int
+) -> str:
     block_unions = "\n    UNION ALL\n    ".join(
         f"SELECT DISTINCT {idx} AS _b_rule, CAST({q_col} AS VARCHAR) AS _b_key, {q_uid} AS _uid FROM {q_tbl} WHERE {q_uid} IS NOT NULL AND {q_col} IS NOT NULL AND TRIM(CAST({q_col} AS VARCHAR)) <> ''"  # noqa: S608
         for idx, q_col in enumerate(q_cols)
     )
-    weight_expr = "SUM(1.0 / (CAST(l.sz AS DOUBLE) * (l.sz - 1) / 2.0)) AS arcs" if valid_mode == "arcs_rcnp" else "COUNT(*) AS arcs"
-    pruned_select = "SELECT unique_id_l, unique_id_r FROM _mb_topk GROUP BY unique_id_l, unique_id_r HAVING COUNT(*) = 2" if valid_mode == "arcs_rcnp" else "SELECT DISTINCT unique_id_l, unique_id_r FROM _mb_topk"
+    weight_expr = (
+        "SUM(1.0 / (CAST(l.sz AS DOUBLE) * (l.sz - 1) / 2.0)) AS arcs"
+        if valid_mode == "arcs_rcnp"
+        else "COUNT(*) AS arcs"
+    )
+    pruned_select = (
+        "SELECT unique_id_l, unique_id_r FROM _mb_topk GROUP BY unique_id_l, unique_id_r HAVING COUNT(*) = 2"
+        if valid_mode == "arcs_rcnp"
+        else "SELECT DISTINCT unique_id_l, unique_id_r FROM _mb_topk"
+    )
     return (
         "WITH _mb_blocks AS (\n"  # noqa: S608
         f"    {block_unions}\n"
@@ -821,19 +1025,37 @@ def _build_single_source_mb_cte(q_tbl: str, q_uid: str, q_cols: Sequence[str], *
     )
 
 
-def _build_multisource_mb_cte(q_tbl: str, q_uid: str, q_src: str, q_cols: Sequence[str], *, valid_mode: MetaBlockingMode, valid_lt: MetaBlockingLinkType, k: int, max_block_size: int) -> str:
+def _build_multisource_mb_cte(
+    q_tbl: str,
+    q_uid: str,
+    q_src: str,
+    q_cols: Sequence[str],
+    *,
+    valid_mode: MetaBlockingMode,
+    valid_lt: MetaBlockingLinkType,
+    k: int,
+    max_block_size: int,
+) -> str:
     block_unions = "\n    UNION ALL\n    ".join(
         f"SELECT DISTINCT {idx} AS _b_rule, CAST({q_col} AS VARCHAR) AS _b_key, {q_src} AS _src, {q_uid} AS _uid FROM {q_tbl} "  # noqa: S608
         f"WHERE {q_src} IS NOT NULL AND {q_uid} IS NOT NULL AND {q_col} IS NOT NULL AND TRIM(CAST({q_col} AS VARCHAR)) <> ''"
         for idx, q_col in enumerate(q_cols)
     )
     grp_cols = "_b_rule, _b_key, _src" if valid_lt == "dedupe_only" else "_b_rule, _b_key"
-    join_valid = "b._b_rule = v._b_rule AND b._b_key = v._b_key AND b._src = v._src" if valid_lt == "dedupe_only" else "b._b_rule = v._b_rule AND b._b_key = v._b_key"
+    join_valid = (
+        "b._b_rule = v._b_rule AND b._b_key = v._b_key AND b._src = v._src"
+        if valid_lt == "dedupe_only"
+        else "b._b_rule = v._b_rule AND b._b_key = v._b_key"
+    )
     ord_sql = _mb_pair_order_pred(valid_lt, "l", "r", "_src", "_uid")
     weight_expr = "SUM(1.0 / l.pair_card) AS arcs" if valid_mode == "arcs_rcnp" else "COUNT(*) AS arcs"
     u_lt_v = "u_src < v_src OR (u_src = v_src AND u_uid < v_uid)"
     out_cols = "source_dataset_l, unique_id_l, source_dataset_r, unique_id_r"
-    pruned_select = f"SELECT {out_cols} FROM _mb_topk GROUP BY {out_cols} HAVING COUNT(*) = 2" if valid_mode == "arcs_rcnp" else f"SELECT DISTINCT {out_cols} FROM _mb_topk"  # noqa: S608
+    pruned_select = (
+        f"SELECT {out_cols} FROM _mb_topk GROUP BY {out_cols} HAVING COUNT(*) = 2"  # noqa: S608
+        if valid_mode == "arcs_rcnp"
+        else f"SELECT DISTINCT {out_cols} FROM _mb_topk"  # noqa: S608
+    )
     if valid_lt == "link_only":
         valid_blocks_cte = (
             "_mb_src_cnts AS (\n"  # noqa: S608
@@ -920,7 +1142,9 @@ def build_arcs_metablocking_sql(
     cte_sql = (
         _build_single_source_mb_cte(q_tbl, q_uid, q_cols, valid_mode=valid_mode, k=k, max_block_size=max_block_size)
         if q_src is None
-        else _build_multisource_mb_cte(q_tbl, q_uid, q_src, q_cols, valid_mode=valid_mode, valid_lt=valid_lt, k=k, max_block_size=max_block_size)
+        else _build_multisource_mb_cte(
+            q_tbl, q_uid, q_src, q_cols, valid_mode=valid_mode, valid_lt=valid_lt, k=k, max_block_size=max_block_size
+        )
     )
     return "\nUNION\n".join([cte_sql, *exact_selects]) if exact_selects else cte_sql
 
@@ -941,7 +1165,17 @@ def prune_candidate_pairs_metablocking(
 ) -> MetaBlockingResult:
     """Execute pre-Splink meta-blocking in DuckDB and materialize pruned pairs to a temp table."""
     _tables(con, input_table)
-    sql = build_arcs_metablocking_sql(input_table, block_columns, unique_id_col=unique_id_col, source_dataset_col=source_dataset_col, link_type=link_type, mode=mode, k=k, max_block_size=max_block_size, exact_key_rules=exact_key_rules)
+    sql = build_arcs_metablocking_sql(
+        input_table,
+        block_columns,
+        unique_id_col=unique_id_col,
+        source_dataset_col=source_dataset_col,
+        link_type=link_type,
+        mode=mode,
+        k=k,
+        max_block_size=max_block_size,
+        exact_key_rules=exact_key_rules,
+    )
     target = output_table or f"_fuse_mb_{uuid.uuid4().hex[:8]}"
     q_out = su.escape_identifier(target)
     con.execute(f"CREATE OR REPLACE TEMP TABLE {q_out} AS {sql}")

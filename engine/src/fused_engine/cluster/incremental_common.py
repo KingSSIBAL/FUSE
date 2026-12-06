@@ -18,7 +18,21 @@ if TYPE_CHECKING:
 
     from fused_engine.storage.store import ProjectStore
 
-_META_RECORD_COLS: frozenset[str] = frozenset({"unique_id", "id", "__row", "source_dataset", "candidate_links", "cluster", "cluster_id", "__fuse_truth_cluster", "ground_truth", "rec_id", "__raw_rec_id"})
+_META_RECORD_COLS: frozenset[str] = frozenset(
+    {
+        "unique_id",
+        "id",
+        "__row",
+        "source_dataset",
+        "candidate_links",
+        "cluster",
+        "cluster_id",
+        "__fuse_truth_cluster",
+        "ground_truth",
+        "rec_id",
+        "__raw_rec_id",
+    }
+)
 
 
 def _strip_src_pfx(name: str) -> str:
@@ -41,14 +55,18 @@ def _lower_pfx(uid: str, *, is_ms: bool = True, source_canon_map: Mapping[str, s
     canon_val: str | None = None
     in_map = False
     if source_canon_map:
-        canon_val = source_canon_map.get(s_low) or next((v for k, v in source_canon_map.items() if k.lower() == s_low), None)
+        canon_val = source_canon_map.get(s_low) or next(
+            (v for k, v in source_canon_map.items() if k.lower() == s_low), None
+        )
         in_map = canon_val is not None or any(v.lower() == s_low for v in source_canon_map.values())
     if not is_ms and not (has_tbl_pfx or in_map):
         return uid
     return f"{(canon_val or stripped).lower()}:{rest}"
 
 
-def _normalize_uid_col_sql(col_expr: str, source_canon_map: Mapping[str, str] | None = None, *, lower_pfx: bool = False, is_ms: bool = False) -> str:
+def _normalize_uid_col_sql(
+    col_expr: str, source_canon_map: Mapping[str, str] | None = None, *, lower_pfx: bool = False, is_ms: bool = False
+) -> str:
     u_str = f"CAST({col_expr} AS VARCHAR)"
     pfx, rest = f"split_part({u_str}, ':', 1)", f"substr({u_str}, strpos({u_str}, ':') + 1)"
     c_pfx = su.canon_src_sql(pfx, source_canon_map, lower=lower_pfx, default_empty=None)
@@ -63,7 +81,15 @@ def _normalize_uid_col_sql(col_expr: str, source_canon_map: Mapping[str, str] | 
     return f"CASE WHEN strpos({u_str}, ':') > 0 AND ({has_tbl_pfx} OR {in_map}) THEN ({c_pfx} || ':' || {rest}) ELSE {u_str} END"
 
 
-def _qualify_uid_sql(col_expr: str, src_expr: str, source_canon_map: Mapping[str, str] | None = None, *, lower_pfx: bool = False, is_ms: bool = True, strip_same_src_pfx: bool = True) -> str:
+def _qualify_uid_sql(
+    col_expr: str,
+    src_expr: str,
+    source_canon_map: Mapping[str, str] | None = None,
+    *,
+    lower_pfx: bool = False,
+    is_ms: bool = True,
+    strip_same_src_pfx: bool = True,
+) -> str:
     u_str = f"CAST({col_expr} AS VARCHAR)"
     c_src = su.canon_src_sql(src_expr, source_canon_map, lower=lower_pfx, default_empty=None)
     null_case = _normalize_uid_col_sql(col_expr, source_canon_map, lower_pfx=lower_pfx, is_ms=is_ms)
@@ -105,7 +131,11 @@ def _configured_source_canon_map(cfg: Mapping[str, Any] | None) -> dict[str, str
     out: dict[str, str] = {}
     for s in cfg.get("sources") or ():
         if isinstance(s, Mapping):
-            names = [_strip_src_pfx(sn.strip()) for k in ("name", "alias", "table") if isinstance(sn := s.get(k), str) and sn.strip()]
+            names = [
+                _strip_src_pfx(sn.strip())
+                for k in ("name", "alias", "table")
+                if isinstance(sn := s.get(k), str) and sn.strip()
+            ]
             if names:
                 for n in names:
                     out.setdefault(n.lower(), names[0])
@@ -127,12 +157,20 @@ def _lookup_src_uid_ci(source_uid_map: Mapping[str, str] | None, src_canon: str,
     if not source_uid_map or not src_canon:
         return None
     for cand in (src_canon.lower(), src_stripped.lower()):
-        if (hit := source_uid_map.get(cand) or next((v for k, v in source_uid_map.items() if str(k).lower() == cand), None)) is not None:
+        if (
+            hit := source_uid_map.get(cand)
+            or next((v for k, v in source_uid_map.items() if str(k).lower() == cand), None)
+        ) is not None:
             return hit
     return None
 
 
-def _record_uid_order(rec: Mapping[str, Any], uid_cols: Sequence[str] | str | None = None, source_uid_map: Mapping[str, str] | None = None, source_canon_map: Mapping[str, str] | None = None) -> tuple[tuple[str, ...], str | None]:
+def _record_uid_order(
+    rec: Mapping[str, Any],
+    uid_cols: Sequence[str] | str | None = None,
+    source_uid_map: Mapping[str, str] | None = None,
+    source_canon_map: Mapping[str, str] | None = None,
+) -> tuple[tuple[str, ...], str | None]:
     extra = (uid_cols,) if isinstance(uid_cols, str) else tuple(uid_cols or ())
     src_raw = _ci_get(rec, "source_dataset")
     src_stripped = _strip_src_pfx(str(src_raw).strip()) if src_raw is not None and str(src_raw).strip() else ""
@@ -140,7 +178,9 @@ def _record_uid_order(rec: Mapping[str, Any], uid_cols: Sequence[str] | str | No
     src_uid = _lookup_src_uid_ci(source_uid_map, src_canon, src_stripped)
     all_src_pks = {v.lower() for v in source_uid_map.values()} if source_uid_map else set()
     foreign_pks = (all_src_pks - {src_uid.lower()}) if src_uid else (all_src_pks if src_canon else set())
-    non_foreign = tuple(k for k in extra if k.lower() not in foreign_pks and (not src_uid or k.lower() != src_uid.lower()))
+    non_foreign = tuple(
+        k for k in extra if k.lower() not in foreign_pks and (not src_uid or k.lower() != src_uid.lower())
+    )
     foreign = tuple(k for k in extra if k.lower() in foreign_pks)
     if src_uid:
         keys: tuple[str, ...] = (src_uid, "unique_id", *non_foreign, "id", *foreign)
@@ -153,7 +193,13 @@ def _record_uid_order(rec: Mapping[str, Any], uid_cols: Sequence[str] | str | No
     return tuple(dict.fromkeys(k for k in keys if k)), src_uid
 
 
-def _extract_uid(rec: dict[str, Any], uid_cols: Sequence[str] | str | None = None, *, source_uid_map: Mapping[str, str] | None = None, source_canon_map: Mapping[str, str] | None = None) -> str | None:
+def _extract_uid(
+    rec: dict[str, Any],
+    uid_cols: Sequence[str] | str | None = None,
+    *,
+    source_uid_map: Mapping[str, str] | None = None,
+    source_canon_map: Mapping[str, str] | None = None,
+) -> str | None:
     cand_keys, _ = _record_uid_order(rec, uid_cols, source_uid_map, source_canon_map)
     lmap: dict[str, Any] | None = None
     for k in cand_keys:
@@ -168,12 +214,16 @@ def _extract_uid(rec: dict[str, Any], uid_cols: Sequence[str] | str | None = Non
     return None
 
 
-def _register_arrow_temp_table(con: duckdb.DuckDBPyConnection, table_name: str, data: dict[str, list[Any]], schema: pa.Schema) -> None:
+def _register_arrow_temp_table(
+    con: duckdb.DuckDBPyConnection, table_name: str, data: dict[str, list[Any]], schema: pa.Schema
+) -> None:
     v_name = f"{table_name}_arrow_{uuid.uuid4().hex[:8]}"
     con.register(v_name, pa.Table.from_pydict(data, schema=schema))
     try:
         cols = ", ".join(su.escape_identifier(f.name) for f in schema)
-        con.execute(f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(table_name)} AS SELECT {cols} FROM {su.escape_identifier(v_name)}")  # noqa: S608
+        con.execute(
+            f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(table_name)} AS SELECT {cols} FROM {su.escape_identifier(v_name)}"  # noqa: S608
+        )
     finally:
         with contextlib.suppress(Exception):
             con.unregister(v_name)
@@ -189,7 +239,15 @@ def _table_exists(con: duckdb.DuckDBPyConnection, name: str) -> bool:
     return su.table_exists(con, name)
 
 
-def _clusters_uid_sql(cl_cols: set[str], alias: str = "", *, is_ms: bool = False, source_canon_map: Mapping[str, str] | None = None, lower_pfx: bool = False, uid_col: str = "unique_id") -> str:
+def _clusters_uid_sql(
+    cl_cols: set[str],
+    alias: str = "",
+    *,
+    is_ms: bool = False,
+    source_canon_map: Mapping[str, str] | None = None,
+    lower_pfx: bool = False,
+    uid_col: str = "unique_id",
+) -> str:
     pfx = f"{alias}." if alias else ""
     q_uid = f"{pfx}{su.escape_identifier(uid_col)}"
     if "source_dataset" in cl_cols:
@@ -199,7 +257,9 @@ def _clusters_uid_sql(cl_cols: set[str], alias: str = "", *, is_ms: bool = False
     return f"CAST({q_uid} AS VARCHAR)"
 
 
-def _qualify_uid(raw_uid: str, source_dataset: Any, is_ms: bool, source_canon_map: Mapping[str, str] | None = None) -> str:
+def _qualify_uid(
+    raw_uid: str, source_dataset: Any, is_ms: bool, source_canon_map: Mapping[str, str] | None = None
+) -> str:
     if not is_ms:
         return raw_uid
     if source_dataset is not None and (s := str(source_dataset).strip()) != "":
@@ -249,7 +309,9 @@ def _bare_from_qualified(qual_u: str, canon_src: str, raw_u: str, *, is_ms: bool
     return raw_u
 
 
-def _bridge_src_and_bare_uid(uid: str, rec: Mapping[str, Any], src_canon_map: Mapping[str, str], *, is_ms: bool) -> tuple[str, str]:
+def _bridge_src_and_bare_uid(
+    uid: str, rec: Mapping[str, Any], src_canon_map: Mapping[str, str], *, is_ms: bool
+) -> tuple[str, str]:
     rec_src = _ci_get(rec, "source_dataset")
     fallback = uid.split(":", 1)[0] if (is_ms and ":" in uid) else "delta"
     raw_src = _strip_src_pfx(str(rec_src if rec_src is not None else fallback).strip() or "delta")
@@ -257,31 +319,58 @@ def _bridge_src_and_bare_uid(uid: str, rec: Mapping[str, Any], src_canon_map: Ma
     return canon_src, _bare_from_qualified(uid, canon_src, uid, is_ms=is_ms)
 
 
-def _discover_existing_entity_tables(con: duckdb.DuckDBPyConnection, store: ProjectStore | None, cfg: Mapping[str, Any] | None = None) -> list[str]:
+def _discover_existing_entity_tables(
+    con: duckdb.DuckDBPyConnection, store: ProjectStore | None, cfg: Mapping[str, Any] | None = None
+) -> list[str]:
     _check_con_cancelled(con)
     tables: list[str] = []
-    eff_cfg = cfg if cfg is not None else (store.read_config() if (store is not None and hasattr(store, "read_config")) else None)
+    eff_cfg = (
+        cfg
+        if cfg is not None
+        else (store.read_config() if (store is not None and hasattr(store, "read_config")) else None)
+    )
     if eff_cfg is not None:
-        tables.extend(t for t in su.resolve_input_tables(con, {**eff_cfg, "_skip_delta_union": True}).values() if t not in tables)
+        tables.extend(
+            t for t in su.resolve_input_tables(con, {**eff_cfg, "_skip_delta_union": True}).values() if t not in tables
+        )
         for s in eff_cfg.get("sources") or ():
             if not isinstance(s, Mapping):
                 continue
             sn = str(s.get("name") or "").strip()
             raw_t = str(s.get("table") or "").strip()
             cands = [c for c in (f"norm_{sn}" if sn else "", f"src_{sn}" if sn else "", raw_t, sn) if c]
-            if not any(c in tables for c in cands) and (hit := next((c for c in cands if su.table_exists(con, c)), None)):
+            if not any(c in tables for c in cands) and (
+                hit := next((c for c in cands if su.table_exists(con, c)), None)
+            ):
                 tables.append(hit)
-    names = [str(r[0]) for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND (LOWER(table_name) LIKE 'norm_%' OR LOWER(table_name) LIKE 'src_%')").fetchall()]
+    names = [
+        str(r[0])
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND (LOWER(table_name) LIKE 'norm_%' OR LOWER(table_name) LIKE 'src_%')"
+        ).fetchall()
+    ]
     norm_bases = {_strip_src_pfx(t).lower() for t in names if t.lower().startswith("norm_")}
     tables.extend(t for t in names if t.lower().startswith("norm_") and t not in tables)
-    tables.extend(t for t in names if t.lower().startswith("src_") and _strip_src_pfx(t).lower() not in norm_bases and t not in tables)
+    tables.extend(
+        t
+        for t in names
+        if t.lower().startswith("src_") and _strip_src_pfx(t).lower() not in norm_bases and t not in tables
+    )
     return tables
 
 
-def _effective_source_canon_map(con: duckdb.DuckDBPyConnection, store: ProjectStore | None, cfg: Mapping[str, Any] | None = None) -> dict[str, str]:
-    eff_cfg = cfg if cfg is not None else (store.read_config() if (store is not None and hasattr(store, "read_config")) else None)
+def _effective_source_canon_map(
+    con: duckdb.DuckDBPyConnection, store: ProjectStore | None, cfg: Mapping[str, Any] | None = None
+) -> dict[str, str]:
+    eff_cfg = (
+        cfg
+        if cfg is not None
+        else (store.read_config() if (store is not None and hasattr(store, "read_config")) else None)
+    )
     eff_canon: dict[str, str] = {}
-    tbl_src_map = {tbl.lower(): src for src, tbl in su.resolve_input_tables(con, eff_cfg).items() if tbl} if eff_cfg else {}
+    tbl_src_map = (
+        {tbl.lower(): src for src, tbl in su.resolve_input_tables(con, eff_cfg).items() if tbl} if eff_cfg else {}
+    )
     for tbl in _discover_existing_entity_tables(con, store, eff_cfg):
         raw_src = _strip_src_pfx(tbl_src_map.get(tbl.lower()) or tbl)
         eff_canon.setdefault(raw_src.lower(), raw_src)
@@ -290,7 +379,14 @@ def _effective_source_canon_map(con: duckdb.DuckDBPyConnection, store: ProjectSt
     return eff_canon
 
 
-def _has_multisource_edges(con: duckdb.DuckDBPyConnection, store: ProjectStore | None, cfg: Mapping[str, Any], existing_edges_table: str, *, explicit_single_dedupe: bool) -> bool:
+def _has_multisource_edges(
+    con: duckdb.DuckDBPyConnection,
+    store: ProjectStore | None,
+    cfg: Mapping[str, Any],
+    existing_edges_table: str,
+    *,
+    explicit_single_dedupe: bool,
+) -> bool:
     if not _table_exists(con, existing_edges_table):
         return False
     edge_cols = {c.lower() for c in su.describe_cols(con, existing_edges_table)}
@@ -304,7 +400,12 @@ def _has_multisource_edges(con: duckdb.DuckDBPyConnection, store: ProjectStore |
         return True
     if explicit_single_dedupe:
         return False
-    return con.execute(f"SELECT 1 FROM {q_ed} WHERE {cl_expr} != (SELECT {cl_expr} FROM {q_ed} LIMIT 1) LIMIT 1").fetchone() is not None  # noqa: S608
+    return (
+        con.execute(
+            f"SELECT 1 FROM {q_ed} WHERE {cl_expr} != (SELECT {cl_expr} FROM {q_ed} LIMIT 1) LIMIT 1"  # noqa: S608
+        ).fetchone()
+        is not None
+    )
 
 
 def _read_store_cfg(store: ProjectStore | None) -> dict[str, Any]:
@@ -313,7 +414,9 @@ def _read_store_cfg(store: ProjectStore | None) -> dict[str, Any]:
     return {}
 
 
-def _detect_multisource(con: duckdb.DuckDBPyConnection, store: ProjectStore | None, clusters_table: str, existing_edges_table: str) -> bool:
+def _detect_multisource(
+    con: duckdb.DuckDBPyConnection, store: ProjectStore | None, clusters_table: str, existing_edges_table: str
+) -> bool:
     cfg = _read_store_cfg(store)
     sources = cfg.get("sources") or []
     eff_lt = su.resolve_link_type(cfg, len(sources)) if (cfg and sources) else None
@@ -322,7 +425,13 @@ def _detect_multisource(con: duckdb.DuckDBPyConnection, store: ProjectStore | No
         cl_cols = {c.lower() for c in su.describe_cols(con, clusters_table)}
         if "source_dataset" in cl_cols:
             return True
-        if not explicit_single_dedupe and con.execute(f"SELECT 1 FROM {su.escape_identifier(clusters_table)} WHERE strpos(CAST(unique_id AS VARCHAR), ':') > 0 LIMIT 1").fetchone() is not None:  # noqa: S608
+        if (
+            not explicit_single_dedupe
+            and con.execute(
+                f"SELECT 1 FROM {su.escape_identifier(clusters_table)} WHERE strpos(CAST(unique_id AS VARCHAR), ':') > 0 LIMIT 1"  # noqa: S608
+            ).fetchone()
+            is not None
+        ):
             return True
     if eff_lt is not None and eff_lt != "dedupe_only" and len(sources) > 1:
         return True
@@ -341,7 +450,9 @@ def _resolve_active_model_version(store: ProjectStore | None) -> str | None:
     return None
 
 
-def _should_mount_active_clusters(store: ProjectStore | None, clusters_table: str, model_version: str | None = None) -> bool:
+def _should_mount_active_clusters(
+    store: ProjectStore | None, clusters_table: str, model_version: str | None = None
+) -> bool:
     if clusters_table == "clusters":
         return True
     if (active_ver := _resolve_active_model_version(store)) is None:

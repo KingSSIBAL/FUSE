@@ -60,16 +60,24 @@ async def test_jobs_endpoints_unknown_job_404(client: AsyncClient, temp_project_
 
 
 @pytest.mark.asyncio
-async def test_diagnostics_snapshot_small_job_log_and_cached_system_info(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_diagnostics_snapshot_small_job_log_and_cached_system_info(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify T1-01 (<=32 KiB job logs returned), PA4-A1-02 (cached read_config on /system/info), and PA1-A1-06 scrubbing."""
     from fused_engine.storage.models import Job
 
-    temp_project_store.update_config(lambda c: c.update({"link_mode": "link", "calibration": {"recommended_threads": 4}}))
+    temp_project_store.update_config(
+        lambda c: c.update({"link_mode": "link", "calibration": {"recommended_threads": 4}})
+    )
     r_info = await client.get("/api/v1/system/info")
     assert r_info.status_code == 200
     assert r_info.json()["calibration"]["recommended_threads"] == 4
 
-    monkeypatch.setattr(temp_project_store, "get_sqlite_session", lambda: (_ for _ in ()).throw(AssertionError("should use cached read_config")))
+    monkeypatch.setattr(
+        temp_project_store,
+        "get_sqlite_session",
+        lambda: (_ for _ in ()).throw(AssertionError("should use cached read_config")),
+    )
     assert (await client.get("/api/v1/system/info")).status_code == 200
     monkeypatch.undo()
 
@@ -88,7 +96,9 @@ async def test_diagnostics_snapshot_small_job_log_and_cached_system_info(client:
 
 
 @pytest.mark.asyncio
-async def test_f064_sse_endpoint_emits_engine_resync_on_ring_buffer_overflow(client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_f064_sse_endpoint_emits_engine_resync_on_ring_buffer_overflow(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify F-064: GET /api/v1/jobs/events emits event: engine.resync when Last-Event-ID predates evicted ring buffer entries."""
     from fused_engine.api.routers import system as sys_router
     from fused_engine.jobs.events import EventBus
@@ -106,7 +116,9 @@ async def test_f064_sse_endpoint_emits_engine_resync_on_ring_buffer_overflow(cli
 
 
 @pytest.mark.asyncio
-async def test_f108_cancel_job_endpoint_reports_cancelled_true_under_worker_race(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_f108_cancel_job_endpoint_reports_cancelled_true_under_worker_race(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify F-108: POST /api/v1/jobs/{id}/cancel returns cancelled=True when worker commits cancel before _cancel_in_db runs."""
     import threading
 

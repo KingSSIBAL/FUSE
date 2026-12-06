@@ -23,7 +23,9 @@ if TYPE_CHECKING:
 
 _DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 _DEFAULT_BACKUP_COUNT = 5
-_CONTEXT_VARS: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("_fused_log_context", default=None)
+_CONTEXT_VARS: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "_fused_log_context", default=None
+)
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/=]+")
 _TOKEN_ASSIGN_RE = re.compile(r'(?i)\bFUSED_TOKEN\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|[^\s,;"\']+)')
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -35,7 +37,9 @@ _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _PATH_BOUND = r"""(?=[\\/"'\s,:;)\]}>]|$)"""
 _LOG_ALLOWLIST = ("timestamp", "level", "logger", "job_id", "request_id", "step", "message", "event", "exception")
 _WIN_USERS_RE = re.compile(r'(?i)[a-z]:(?:\\\\|[\\/])users(?:\\\\|[\\/])[^\\/"\'\t\r\n,;)\]}>: ]+')
-_SQL_LIT_RE = re.compile(r"(?i)\be'(?:\\[\s\S]|''|[^'\\])*'\B|(?:\b[nbx]|\B)'(?:''|\\'(?!\B)|[^'])*'\B|\$([A-Za-z_][A-Za-z0-9_]*|)\$[\s\S]*?\$\1\$")
+_SQL_LIT_RE = re.compile(
+    r"(?i)\be'(?:\\[\s\S]|''|[^'\\])*'\B|(?:\b[nbx]|\B)'(?:''|\\'(?!\B)|[^'])*'\B|\$([A-Za-z_][A-Za-z0-9_]*|)\$[\s\S]*?\$\1\$"
+)
 _DEFAULT_HOME = ""
 with suppress(Exception):
     _DEFAULT_HOME = str(Path.home())
@@ -124,14 +128,18 @@ class ConsoleStderrFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         raw_ctx = getattr(record, "context_vars", None) or get_context_vars()
         raw_sd = getattr(record, "structured_data", None) or {}
-        merged: dict[str, Any] = scrub_value({**(raw_ctx if isinstance(raw_ctx, dict) else {}), **(raw_sd if isinstance(raw_sd, dict) else {})})
+        merged: dict[str, Any] = scrub_value(
+            {**(raw_ctx if isinstance(raw_ctx, dict) else {}), **(raw_sd if isinstance(raw_sd, dict) else {})}
+        )
         ts = getattr(record, "utc_timestamp", None) or _format_utc_z(record.created)
         jid = merged.get("job_id") or "-"
         extra = " ".join(f"{k}={v!r}" for k, v in merged.items() if k != "job_id")
         sfx = f" {extra}" if extra else ""
         msg = scrub_pii_paths_and_tokens(record.getMessage())
         base = f"{ts} [{record.levelname.lower()}] [job_id={jid}] {record.name}: {msg}{sfx}"
-        return f"{base}\n{scrub_pii_paths_and_tokens(self.formatException(record.exc_info))}" if record.exc_info else base
+        return (
+            f"{base}\n{scrub_pii_paths_and_tokens(self.formatException(record.exc_info))}" if record.exc_info else base
+        )
 
 
 class _DynamicStderrHandler(logging.StreamHandler):  # type: ignore[type-arg]
@@ -142,7 +150,13 @@ class _DynamicStderrHandler(logging.StreamHandler):  # type: ignore[type-arg]
                 super().emit(record)
 
 
-def _attach(root: logging.Logger, h: logging.Handler, lvl: int, fmt: logging.Formatter, *flts: logging.Filter | Callable[[logging.LogRecord], bool]) -> None:
+def _attach(
+    root: logging.Logger,
+    h: logging.Handler,
+    lvl: int,
+    fmt: logging.Formatter,
+    *flts: logging.Filter | Callable[[logging.LogRecord], bool],
+) -> None:
     h.setLevel(lvl)
     h.setFormatter(fmt)
     for flt in flts:
@@ -150,7 +164,12 @@ def _attach(root: logging.Logger, h: logging.Handler, lvl: int, fmt: logging.For
     root.addHandler(h)
 
 
-def configure_logging(log_path: Path | str | None = "", log_level: str = "info", max_bytes: int = _DEFAULT_MAX_BYTES, backup_count: int = _DEFAULT_BACKUP_COUNT) -> None:
+def configure_logging(
+    log_path: Path | str | None = "",
+    log_level: str = "info",
+    max_bytes: int = _DEFAULT_MAX_BYTES,
+    backup_count: int = _DEFAULT_BACKUP_COUNT,
+) -> None:
     lvl = 5 if log_level.lower() == "trace" else getattr(logging, log_level.upper(), logging.INFO)
     cf = JobContextFilter()
     root = logging.getLogger()
@@ -199,11 +218,29 @@ class LogContextMiddleware:
 
 
 @lru_cache(maxsize=8)
-def _compiled_env_scrubbers(userprofile: str | None, home: str | None, username: str | None, user: str | None) -> tuple[re.Pattern[str] | None, re.Pattern[str] | None]:
-    variants = sorted({v for hr in filter(None, (userprofile, home, _DEFAULT_HOME)) for b in (hr.strip().rstrip("\\/"),) for v in (b, b.replace("\\", "/"), b.replace("\\", "\\\\")) if len(v) > 3}, key=len, reverse=True)
-    home_re = re.compile(rf"(?:{'|'.join(re.escape(v) for v in variants)}){_PATH_BOUND}", re.IGNORECASE) if variants else None
+def _compiled_env_scrubbers(
+    userprofile: str | None, home: str | None, username: str | None, user: str | None
+) -> tuple[re.Pattern[str] | None, re.Pattern[str] | None]:
+    variants = sorted(
+        {
+            v
+            for hr in filter(None, (userprofile, home, _DEFAULT_HOME))
+            for b in (hr.strip().rstrip("\\/"),)
+            for v in (b, b.replace("\\", "/"), b.replace("\\", "\\\\"))
+            if len(v) > 3
+        },
+        key=len,
+        reverse=True,
+    )
+    home_re = (
+        re.compile(rf"(?:{'|'.join(re.escape(v) for v in variants)}){_PATH_BOUND}", re.IGNORECASE) if variants else None
+    )
     users = sorted({u for raw in (username, user) if raw and len(u := raw.strip()) >= 2}, key=len, reverse=True)
-    user_re = re.compile(rf"(?i)(Users|home)([\\/]+)(?:{'|'.join(re.escape(u) for u in users)}){_PATH_BOUND}") if users else None
+    user_re = (
+        re.compile(rf"(?i)(Users|home)([\\/]+)(?:{'|'.join(re.escape(u) for u in users)}){_PATH_BOUND}")
+        if users
+        else None
+    )
     return home_re, user_re
 
 
@@ -213,7 +250,9 @@ def scrub_pii_paths_and_tokens(text: str) -> str:
     tok = os.environ.get("FUSED_TOKEN", "")
     s = text.replace(tok, "[REDACTED_TOKEN]") if tok else text
     out = _TOKEN_ASSIGN_RE.sub("FUSED_TOKEN=[REDACTED_TOKEN]", _BEARER_RE.sub("Bearer [REDACTED_TOKEN]", s))
-    home_re, user_re = _compiled_env_scrubbers(os.environ.get("USERPROFILE"), os.environ.get("HOME"), os.environ.get("USERNAME"), os.environ.get("USER"))
+    home_re, user_re = _compiled_env_scrubbers(
+        os.environ.get("USERPROFILE"), os.environ.get("HOME"), os.environ.get("USERNAME"), os.environ.get("USER")
+    )
     if home_re is not None:
         out = home_re.sub("<REDACTED_USER_HOME>", out)
     if user_re is not None:
@@ -251,7 +290,9 @@ def _jl(ln: str, tok: str | None = None) -> str:
 
 
 @contextmanager
-def job_file_log_context(logs_dir: Path | None, job_id: str, *, max_retained: int = 50) -> Generator[Path | None, None, None]:
+def job_file_log_context(
+    logs_dir: Path | None, job_id: str, *, max_retained: int = 50
+) -> Generator[Path | None, None, None]:
     if logs_dir is None or str(logs_dir) == ":memory:" or not job_id:
         yield None
         return
@@ -262,7 +303,14 @@ def job_file_log_context(logs_dir: Path | None, job_id: str, *, max_retained: in
     with suppress(OSError):
         logs_dir.mkdir(parents=True, exist_ok=True)
         handler = logging.FileHandler(lf, mode="a", encoding="utf-8")
-        _attach(root, handler, logging.DEBUG, JSONLogFormatter(), JobContextFilter(), lambda r: getattr(r, "job_id", None) == job_id or get_context_vars().get("job_id") == job_id)
+        _attach(
+            root,
+            handler,
+            logging.DEBUG,
+            JSONLogFormatter(),
+            JobContextFilter(),
+            lambda r: getattr(r, "job_id", None) == job_id or get_context_vars().get("job_id") == job_id,
+        )
     try:
         yield lf if handler is not None else None
     finally:

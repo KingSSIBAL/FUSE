@@ -37,17 +37,31 @@ def _resolve_review_src_sql(src: Any) -> str:
     return su.escape_identifier(s)
 
 
-def _source_meta(con: Any, src: Any, *, preferred_uid: str | None = None) -> tuple[str, dict[str, str], str, str, str, str, str, str]:
+def _source_meta(
+    con: Any, src: Any, *, preferred_uid: str | None = None
+) -> tuple[str, dict[str, str], str, str, str, str, str, str]:
     src_sql = _resolve_review_src_sql(src)
     cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE (FROM {src_sql})").fetchall()}
     col_names = list(cols.values())
     uid_l = su.resolve_pair_id_col(col_names, "l", preferred_uid=preferred_uid, default="unique_id_l") or "unique_id_l"
     uid_r = su.resolve_pair_id_col(col_names, "r", preferred_uid=preferred_uid, default="unique_id_r") or "unique_id_r"
-    src_l = f"COALESCE(CAST({su.escape_identifier(cols['source_dataset_l'])} AS VARCHAR), 'default')" if "source_dataset_l" in cols else "'default'"
-    src_r = f"COALESCE(CAST({su.escape_identifier(cols['source_dataset_r'])} AS VARCHAR), 'default')" if "source_dataset_r" in cols else "'default'"
+    src_l = (
+        f"COALESCE(CAST({su.escape_identifier(cols['source_dataset_l'])} AS VARCHAR), 'default')"
+        if "source_dataset_l" in cols
+        else "'default'"
+    )
+    src_r = (
+        f"COALESCE(CAST({su.escape_identifier(cols['source_dataset_r'])} AS VARCHAR), 'default')"
+        if "source_dataset_r" in cols
+        else "'default'"
+    )
     mw = cols.get("match_weight", "match_weight")
     q_mw = su.escape_identifier(mw)
-    mp = f"COALESCE({su.escape_identifier(cols['match_probability'])}, 1.0 / (1.0 + pow(2.0, -{q_mw})))" if "match_probability" in cols else f"1.0 / (1.0 + pow(2.0, -{q_mw}))"
+    mp = (
+        f"COALESCE({su.escape_identifier(cols['match_probability'])}, 1.0 / (1.0 + pow(2.0, -{q_mw})))"
+        if "match_probability" in cols
+        else f"1.0 / (1.0 + pow(2.0, -{q_mw}))"
+    )
     return src_sql, cols, uid_l, uid_r, src_l, src_r, mw, mp
 
 
@@ -82,7 +96,16 @@ def _register_uid_table(con: Any, uids: Any) -> Iterator[tuple[str | None, bool,
         return
     toks, raw_toks, is_comp = [e[0] for e in entries], [e[1] for e in entries], [e[2] for e in entries]
     tbl_name = f"_fuse_uids_{uuid.uuid4().hex[:12]}"
-    con.register(tbl_name, pa.table({"tok": pa.array(toks, type=pa.string()), "raw_tok": pa.array(raw_toks, type=pa.string()), "is_comp": pa.array(is_comp, type=pa.bool_())}))
+    con.register(
+        tbl_name,
+        pa.table(
+            {
+                "tok": pa.array(toks, type=pa.string()),
+                "raw_tok": pa.array(raw_toks, type=pa.string()),
+                "is_comp": pa.array(is_comp, type=pa.bool_()),
+            }
+        ),
+    )
     try:
         yield tbl_name, not all(is_comp), any(is_comp)
     finally:
@@ -90,18 +113,30 @@ def _register_uid_table(con: Any, uids: Any) -> Iterator[tuple[str | None, bool,
             con.unregister(tbl_name)
 
 
-def _uid_cond(uid_meta: tuple[str | None, bool, bool], uid_expr: str, src_expr: str, *, negate: bool = False) -> tuple[str, bool]:
+def _uid_cond(
+    uid_meta: tuple[str | None, bool, bool], uid_expr: str, src_expr: str, *, negate: bool = False
+) -> tuple[str, bool]:
     tbl_name, has_plain, has_comp = uid_meta
     if tbl_name is None:
         return ("" if negate else "FALSE"), False
     q_tbl = su.escape_identifier(tbl_name)
-    plain_sub, comp_sub, raw_comp_sub = f"SELECT tok FROM {q_tbl} WHERE NOT is_comp", f"SELECT tok FROM {q_tbl} WHERE is_comp", f"SELECT raw_tok FROM {q_tbl} WHERE is_comp"  # noqa: S608
+    plain_sub, comp_sub, raw_comp_sub = (
+        f"SELECT tok FROM {q_tbl} WHERE NOT is_comp",  # noqa: S608
+        f"SELECT tok FROM {q_tbl} WHERE is_comp",  # noqa: S608
+        f"SELECT raw_tok FROM {q_tbl} WHERE is_comp",  # noqa: S608
+    )
     src_is_default = src_expr.strip() == "'default'"
-    src_norm = "'default'" if src_is_default else f"regexp_replace(LOWER(COALESCE(CAST({src_expr} AS VARCHAR), 'default')), '^(norm_|src_)', '')"
+    src_norm = (
+        "'default'"
+        if src_is_default
+        else f"regexp_replace(LOWER(COALESCE(CAST({src_expr} AS VARCHAR), 'default')), '^(norm_|src_)', '')"
+    )
     op = "NOT IN" if negate else "IN"
     cs: list[str] = [f"{uid_expr} {op} ({plain_sub})"] if has_plain else []
     if has_comp:
-        cs.append(f"({uid_expr} {op} ({raw_comp_sub}) {'AND' if negate else 'OR'} ({src_norm} || ':' || {uid_expr}) {op} ({comp_sub}))")
+        cs.append(
+            f"({uid_expr} {op} ({raw_comp_sub}) {'AND' if negate else 'OR'} ({src_norm} || ':' || {uid_expr}) {op} ({comp_sub}))"
+        )
     if negate:
         return ("WHERE " + " AND ".join(cs) if cs else ""), has_comp
     return ("(" + " OR ".join(cs) + ")" if cs else "FALSE"), has_comp
@@ -116,7 +151,12 @@ def _register_pair_table(con: Any, seen_pairs: Any) -> Iterator[str | None]:
     seen: set[tuple[str, str, str, str]] = set()
     for p in seen_pairs:
         if isinstance(p, (tuple, list)) and len(p) == 4:
-            s1, u1, s2, u2 = _norm_src_prefix(str(p[0] or "default")) or "default", str(p[1]), _norm_src_prefix(str(p[2] or "default")) or "default", str(p[3])
+            s1, u1, s2, u2 = (
+                _norm_src_prefix(str(p[0] or "default")) or "default",
+                str(p[1]),
+                _norm_src_prefix(str(p[2] or "default")) or "default",
+                str(p[3]),
+            )
             key = (s1, u1, s2, u2) if (s1, u1) <= (s2, u2) else (s2, u2, s1, u1)
             if key not in seen:
                 seen.add(key)
@@ -125,7 +165,10 @@ def _register_pair_table(con: Any, seen_pairs: Any) -> Iterator[str | None]:
         yield None
         return
     tbl = f"_fuse_pairs_{uuid.uuid4().hex[:12]}"
-    con.register(tbl, pa.table({k: pa.array([r[i] for r in rows], type=pa.string()) for i, k in enumerate(("s1", "u1", "s2", "u2"))}))
+    con.register(
+        tbl,
+        pa.table({k: pa.array([r[i] for r in rows], type=pa.string()) for i, k in enumerate(("s1", "u1", "s2", "u2"))}),
+    )
     try:
         yield tbl
     finally:
@@ -137,14 +180,24 @@ def _pair_excl_sql(pair_tbl: str | None, uid_l_expr: str, src_l_expr: str, uid_r
     if pair_tbl is None:
         return ""
     q_tbl = su.escape_identifier(pair_tbl)
-    ns_l = "'default'" if src_l_expr.strip() == "'default'" else f"regexp_replace(LOWER({src_l_expr}), '^(norm_|src_)', '')"
-    ns_r = "'default'" if src_r_expr.strip() == "'default'" else f"regexp_replace(LOWER({src_r_expr}), '^(norm_|src_)', '')"
+    ns_l = (
+        "'default'"
+        if src_l_expr.strip() == "'default'"
+        else f"regexp_replace(LOWER({src_l_expr}), '^(norm_|src_)', '')"
+    )
+    ns_r = (
+        "'default'"
+        if src_r_expr.strip() == "'default'"
+        else f"regexp_replace(LOWER({src_r_expr}), '^(norm_|src_)', '')"
+    )
     m1 = f"({uid_l_expr} = p.u1 AND {uid_r_expr} = p.u2 AND (p.s1 = 'default' OR {ns_l} = 'default' OR {ns_l} = p.s1) AND (p.s2 = 'default' OR {ns_r} = 'default' OR {ns_r} = p.s2))"
     m2 = f"({uid_l_expr} = p.u2 AND {uid_r_expr} = p.u1 AND (p.s2 = 'default' OR {ns_l} = 'default' OR {ns_l} = p.s2) AND (p.s1 = 'default' OR {ns_r} = 'default' OR {ns_r} = p.s1))"
     return f" AND NOT EXISTS (SELECT 1 FROM {q_tbl} p WHERE {m1} OR {m2})"  # noqa: S608
 
 
-def apportion_batch_quotas(batch_size: int, mix_uncertain: float, mix_random: float, mix_suspicious: float) -> tuple[tuple[int, int, int], tuple[float, float, float]]:
+def apportion_batch_quotas(
+    batch_size: int, mix_uncertain: float, mix_random: float, mix_suspicious: float
+) -> tuple[tuple[int, int, int], tuple[float, float, float]]:
     w0 = max(0.0, float(mix_uncertain))
     w1 = max(0.0, float(mix_random))
     w2 = max(0.0, float(mix_suspicious))
@@ -194,7 +247,11 @@ def _build_review_batch_sql(
     c_list = "unique_id, source_dataset, best_candidate_id, best_candidate_src, match_weight, match_probability, dist_to_thresh, stratum, priority_metric"
     q_pred = f"(stratum = 'uncertain' AND srn <= {n_unc}) OR (stratum = 'stratified' AND srn <= {n_str}) OR (stratum = 'suspicious' AND srn <= {n_sus})"
     sq_expr = f"CASE stratum WHEN 'uncertain' THEN {max(1e-6, batch_size * w_unc)} WHEN 'stratified' THEN {max(1e-6, batch_size * w_str)} ELSE {max(1e-6, batch_size * w_sus)} END"
-    pos_clauses = [f"stratum = {su.sql_str(nm)}" for nm, w in (("uncertain", w_unc), ("stratified", w_str), ("suspicious", w_sus)) if w > 0.0]
+    pos_clauses = [
+        f"stratum = {su.sql_str(nm)}"
+        for nm, w in (("uncertain", w_unc), ("stratified", w_str), ("suspicious", w_sus))
+        if w > 0.0
+    ]
     pos_pred = " OR ".join(pos_clauses) if pos_clauses else "TRUE"
     ord_cond = "(ns_a < ns_b OR (ns_a = ns_b AND unique_id <= best_candidate_id))"
     mirror_sql = (
@@ -326,11 +383,32 @@ def sample_review_batch_cte(
     q_uid_l = su.escape_identifier(uid_l)
     q_uid_r = su.escape_identifier(uid_r)
     q_mw = su.escape_identifier(mw)
-    with _register_uid_table(con, seen_uids) as seen_meta, _register_uid_table(con, suspicious_uids) as susp_meta, _register_pair_table(con, seen_pairs) as pair_tbl:
+    with (
+        _register_uid_table(con, seen_uids) as seen_meta,
+        _register_uid_table(con, suspicious_uids) as susp_meta,
+        _register_pair_table(con, seen_pairs) as pair_tbl,
+    ):
         seen_sql, _ = _uid_cond(seen_meta, "unique_id", "source_dataset", negate=True)
         susp_sql, _ = _uid_cond(susp_meta, "unique_id", "source_dataset")
         pair_sql = _pair_excl_sql(pair_tbl, f"CAST({q_uid_l} AS VARCHAR)", src_l, f"CAST({q_uid_r} AS VARCHAR)", src_r)
-        sql = _build_review_batch_sql(src_sql, q_uid_l, q_uid_r, src_l, src_r, q_mw, mp, seen_sql, susp_sql, pair_sql, quotas, weights, batch_size=batch_size, th=float(threshold_weight), sd=int(seed), dedup_pairs=dedup_pairs)
+        sql = _build_review_batch_sql(
+            src_sql,
+            q_uid_l,
+            q_uid_r,
+            src_l,
+            src_r,
+            q_mw,
+            mp,
+            seen_sql,
+            susp_sql,
+            pair_sql,
+            quotas,
+            weights,
+            batch_size=batch_size,
+            th=float(threshold_weight),
+            sd=int(seed),
+            dedup_pairs=dedup_pairs,
+        )
         return cast("list[dict[str, Any]]", con.sql(sql).to_arrow_table().to_pylist())
 
 
@@ -341,19 +419,34 @@ def _min_weight_filter_sql(q_mw: str, min_weight: float | None) -> str:
     return f" AND CAST({q_mw} AS DOUBLE) >= {mw_val}"
 
 
-def materialize_round_candidates(con: Any, scored_dir_or_table: Any, sampled_uids: Any, output_path: Path | str, *, min_weight: float | None = -4.0, top_k: int = 50, preferred_uid: str | None = None) -> Path:
+def materialize_round_candidates(
+    con: Any,
+    scored_dir_or_table: Any,
+    sampled_uids: Any,
+    output_path: Path | str,
+    *,
+    min_weight: float | None = -4.0,
+    top_k: int = 50,
+    preferred_uid: str | None = None,
+) -> Path:
     target = Path(output_path).resolve()
     if not sampled_uids:
         q_empty = "SELECT CAST('' AS VARCHAR) AS anchor_uid, CAST('' AS VARCHAR) AS unique_id_l, CAST('' AS VARCHAR) AS unique_id_r, CAST(0.0 AS DOUBLE) AS match_weight, CAST(0.0 AS DOUBLE) AS match_probability WHERE 1=0"
         su.copy_parquet_atomic(con, q_empty, target)
         return target
-    src_sql, cols, uid_l, uid_r, src_l, src_r, mw, _ = _source_meta(con, scored_dir_or_table, preferred_uid=preferred_uid)
+    src_sql, cols, uid_l, uid_r, src_l, src_r, mw, _ = _source_meta(
+        con, scored_dir_or_table, preferred_uid=preferred_uid
+    )
     q_uid_l, q_uid_r, q_mw = su.escape_identifier(uid_l), su.escape_identifier(uid_r), su.escape_identifier(mw)
     ul, ur = f"CAST({q_uid_l} AS VARCHAR)", f"CAST({q_uid_r} AS VARCHAR)"
     skip = {"anchor_uid", "anchor_src", "__fuse_cand_src", "__fuse_cand_uid"}
     kept = [su.escape_identifier(c) for c in cols.values() if c.lower() not in skip]
-    ext_u = ([f'{ul} AS "unique_id_l"'] if "unique_id_l" not in cols else []) + ([f'{ur} AS "unique_id_r"'] if "unique_id_r" not in cols else [])
-    ext_f = (['"unique_id_l"'] if "unique_id_l" not in cols else []) + (['"unique_id_r"'] if "unique_id_r" not in cols else [])
+    ext_u = ([f'{ul} AS "unique_id_l"'] if "unique_id_l" not in cols else []) + (
+        [f'{ur} AS "unique_id_r"'] if "unique_id_r" not in cols else []
+    )
+    ext_f = (['"unique_id_l"'] if "unique_id_l" not in cols else []) + (
+        ['"unique_id_r"'] if "unique_id_r" not in cols else []
+    )
     u_proj = ", ".join(kept + ext_u)
     f_proj = ", ".join(["anchor_uid", *kept, *ext_f])
     mw_pred = _min_weight_filter_sql(q_mw, min_weight)
@@ -363,8 +456,24 @@ def materialize_round_candidates(con: Any, scored_dir_or_table: Any, sampled_uid
         r_cond, _ = _uid_cond(samp_meta, ur, src_r)
         sl_c = f"regexp_replace({src_l}, '^(?:norm_|src_)', '', 'i')"
         sr_c = f"regexp_replace({src_r}, '^(?:norm_|src_)', '', 'i')"
-        al = (ul if src_l == "'default'" else f"CASE WHEN {src_l} = 'default' THEN {ul} ELSE ({sl_c} || ':' || {ul}) END") if comp else ul
-        ar = (ur if src_r == "'default'" else f"CASE WHEN {src_r} = 'default' THEN {ur} ELSE ({sr_c} || ':' || {ur}) END") if comp else ur
+        al = (
+            (
+                ul
+                if src_l == "'default'"
+                else f"CASE WHEN {src_l} = 'default' THEN {ul} ELSE ({sl_c} || ':' || {ul}) END"
+            )
+            if comp
+            else ul
+        )
+        ar = (
+            (
+                ur
+                if src_r == "'default'"
+                else f"CASE WHEN {src_r} = 'default' THEN {ur} ELSE ({sr_c} || ':' || {ur}) END"
+            )
+            if comp
+            else ur
+        )
         q = f"""
             WITH union_sides AS (
                 SELECT {al} AS anchor_uid, {src_r} AS __fuse_cand_src, {ur} AS __fuse_cand_uid, {u_proj}

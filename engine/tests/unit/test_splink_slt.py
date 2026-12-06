@@ -36,7 +36,9 @@ def _cmp(col: str = "name", *, m: float | None = None, u: float | None = None) -
     return {"output_column_name": col, "comparison_levels": [nl, ex, el]}
 
 
-def test_slt_rendering_nonce_vendored_assets_and_waterfall(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_slt_rendering_nonce_vendored_assets_and_waterfall(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify slt.js renders from vendored assets without slt.read_resource, escapes nonces, and normalizes Okabe-Ito colors."""
     # Arrange
     monkeypatch.setenv("FUSE_RESOURCES_DIR", str(_REPO_ROOT / "resources"))
@@ -45,34 +47,86 @@ def test_slt_rendering_nonce_vendored_assets_and_waterfall(ephemeral_duckdb_con:
         raise FileNotFoundError("splink.internals.labelling_tool.read_resource must not be called")
 
     monkeypatch.setattr(_slt, "read_resource", _forbidden_read_resource)
-    settings_dict = SettingsCreator(link_type="dedupe_only", comparisons=[cl.ExactMatch("fn")]).create_settings_dict("duckdb")
-    rec = {"unique_id_l": "1", "unique_id_r": "2", "fn_l": "Alice", "fn_r": "Alicia", "cluster_l": "120", "cluster_r": "107", "secret_truth_l": "T1", "secret_truth_r": "T2", "match_weight": 3.5, "match_probability": 0.91}
-    upper_rec = {"unique_id_l": "1", "unique_id_r": "2", "FN_l": "Alice", "FN_r": "Alicia", "match_weight": 3.5, "match_probability": 0.91}
+    settings_dict = SettingsCreator(link_type="dedupe_only", comparisons=[cl.ExactMatch("fn")]).create_settings_dict(
+        "duckdb"
+    )
+    rec = {
+        "unique_id_l": "1",
+        "unique_id_r": "2",
+        "fn_l": "Alice",
+        "fn_r": "Alicia",
+        "cluster_l": "120",
+        "cluster_r": "107",
+        "secret_truth_l": "T1",
+        "secret_truth_r": "T2",
+        "match_weight": 3.5,
+        "match_probability": 0.91,
+    }
+    upper_rec = {
+        "unique_id_l": "1",
+        "unique_id_r": "2",
+        "FN_l": "Alice",
+        "FN_r": "Alicia",
+        "match_weight": 3.5,
+        "match_probability": 0.91,
+    }
 
     ml: Any = MagicMock()
     ml._settings_obj._retain_matching_columns = False
     ml._settings_obj._retain_intermediate_calculation_columns = False
     ml.inference.score_pair.return_value = MagicMock(as_record_list=lambda: [{"unique_id_l": "1", "unique_id_r": "2"}])
-    wf_layer = [{"mark": {"type": "bar"}, "encoding": {"color": {"condition": {"value": "red", "test": "x<0"}, "value": "green"}}}]
-    ml.visualisations.waterfall_chart.return_value = MagicMock(chart_dict={"params": [{"name": "record_number", "value": 0, "bind": {"input": "range"}}], "layer": wf_layer})
+    wf_layer = [
+        {
+            "mark": {"type": "bar"},
+            "encoding": {"color": {"condition": {"value": "red", "test": "x<0"}, "value": "green"}},
+        }
+    ]
+    ml.visualisations.waterfall_chart.return_value = MagicMock(
+        chart_dict={"params": [{"name": "record_number", "value": 0, "bind": {"input": "range"}}], "layer": wf_layer}
+    )
 
     # Act
-    html = slt_scoring.render_labelling_tool_html([rec], settings_dict, nonce='nonce"test<1>', show_predictions=False, hidden_columns=["secret_truth"])
+    html = slt_scoring.render_labelling_tool_html(
+        [rec], settings_dict, nonce='nonce"test<1>', show_predictions=False, hidden_columns=["secret_truth"]
+    )
     empty_html = slt_scoring.render_labelling_tool_html([], settings_dict, nonce="empty_nonce", show_predictions=False)
-    upper_html = slt_scoring.render_labelling_tool_html([upper_rec], settings_dict, nonce="upper_nonce", show_predictions=False)
+    upper_html = slt_scoring.render_labelling_tool_html(
+        [upper_rec], settings_dict, nonce="upper_nonce", show_predictions=False
+    )
     wf = slt_scoring.score_pair_waterfall(ml, {"unique_id": "1"}, {"unique_id": "2"})
-    nm = training.normalize_splink_chart_spec({"mark": {"type": "bar", "color": "green"}, "encoding": {"color": {"scale": {"range": ["red", "green"]}}}})
-    sw = slt_scoring.score_pairs_wide(ephemeral_duckdb_con, {"link_type": "dedupe_only", "unique_id_column_name": "id", "comparisons": [_cmp("fn")]}, tmp_path / "sw", [({"id": "1", "fn": "A"}, {"id": "2", "fn": "B"})])
+    nm = training.normalize_splink_chart_spec(
+        {"mark": {"type": "bar", "color": "green"}, "encoding": {"color": {"scale": {"range": ["red", "green"]}}}}
+    )
+    sw = slt_scoring.score_pairs_wide(
+        ephemeral_duckdb_con,
+        {"link_type": "dedupe_only", "unique_id_column_name": "id", "comparisons": [_cmp("fn")]},
+        tmp_path / "sw",
+        [({"id": "1", "fn": "A"}, {"id": "2", "fn": "B"})],
+    )
 
     # Assert
     assert "<!doctype html>" in html.lower()
-    assert all(tok in html for tok in ("slt-blind-banner", "scores-hidden", "FUSE.decision", "event.source !== window.parent", "data.nonce !== window.FUSE_NONCE"))
+    assert all(
+        tok in html
+        for tok in (
+            "slt-blind-banner",
+            "scores-hidden",
+            "FUSE.decision",
+            "event.source !== window.parent",
+            "data.nonce !== window.FUSE_NONCE",
+        )
+    )
     assert 'nonce\\"test<1>' in html or "nonce&quot;test&lt;1&gt;" in html
     assert not re.search(r"<script[^>]*>>", html, flags=re.I)
     assert all(leak not in html for leak in ("cluster_l", "cluster_r", "secret_truth_l", "secret_truth_r"))
     assert '"unique_id_r": "1"' in empty_html or '"unique_id_r":"1"' in empty_html
     assert 'FUSE_VISIBLE_COLUMNS = ["FN"]' in upper_html
-    assert _compat.labelling_template_fragments(view_in_jupyter=False, show_splink_predictions_in_interface=False) == {"prediction_control": "", "labels_textarea": "", "prediction_inspector": "", "labels_inspector": ""}
+    assert _compat.labelling_template_fragments(view_in_jupyter=False, show_splink_predictions_in_interface=False) == {
+        "prediction_control": "",
+        "labels_textarea": "",
+        "prediction_inspector": "",
+        "labels_inspector": "",
+    }
     assert "bind" not in wf["params"][0]
     assert wf["layer"][0]["encoding"]["color"]["condition"]["value"] == "#D55E00"
     assert wf["layer"][0]["encoding"]["color"]["value"] == "#0072B2"
@@ -81,23 +135,34 @@ def test_slt_rendering_nonce_vendored_assets_and_waterfall(ephemeral_duckdb_con:
     assert [(r["id_l"], r["id_r"]) for r in sw] == [("1", "2")]
 
 
-def test_score_pair_waterfall_cleans_up_compare_two_records_tables(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+def test_score_pair_waterfall_cleans_up_compare_two_records_tables(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
     """Verify SLT-SCORE-PAIR-COMPARE-TABLE-LEAK: score_pair_waterfall cleans up __splink__compare_two_records_% tables."""
     # Arrange
     con = ephemeral_duckdb_con
     con.execute("CREATE TABLE df_wf_leak (unique_id INT, fn VARCHAR); INSERT INTO df_wf_leak VALUES (1, 'Alice');")
-    linker = predict.create_splink_linker(con, "df_wf_leak", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False)
+    linker = predict.create_splink_linker(
+        con, "df_wf_leak", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False
+    )
 
     # Act
     wf = slt_scoring.score_pair_waterfall(linker, {"unique_id": 1, "fn": "Alice"}, {"unique_id": 2, "fn": "Bob"})
-    leaked = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__compare_two_records_%'").fetchall()]
+    leaked = [
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__compare_two_records_%'"
+        ).fetchall()
+    ]
 
     # Assert
     assert isinstance(wf, dict)
     assert leaked == []
 
 
-def test_wide_linker_dummy_path_drops_input_table_views(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_wide_linker_dummy_path_drops_input_table_views(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify SLT-WIDE-LINKER-DANGLING-INPUT-VIEW-LEAK: no __splink__input_table_% or compare tables remain."""
     # Arrange
     con = ephemeral_duckdb_con
@@ -107,7 +172,10 @@ def test_wide_linker_dummy_path_drops_input_table_views(ephemeral_duckdb_con: du
     with slt_scoring._wide_linker(con, cfg, tmp_path / "wl", ["unique_id", "fn"]):
         pass
     leaked = [
-        r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__input_table_%' OR table_name LIKE '__splink__compare_two_records_%' OR table_name LIKE '_fuse_dummy_wide_%'").fetchall()
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__input_table_%' OR table_name LIKE '__splink__compare_two_records_%' OR table_name LIKE '_fuse_dummy_wide_%'"
+        ).fetchall()
     ]
 
     # Assert
@@ -115,7 +183,9 @@ def test_wide_linker_dummy_path_drops_input_table_views(ephemeral_duckdb_con: du
     con.execute("DESCRIBE")
 
 
-def test_score_pairs_wide_input_tables_cleans_up_compare_two_records_tables(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_score_pairs_wide_input_tables_cleans_up_compare_two_records_tables(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify SLT-SCORE-PAIR-WIDE-TABLE-LEAK-ON-INPUT-TABLES: _wide_linker cleans up __splink__compare_two_records_% tables when custom input_tables are supplied."""
     # Arrange
     con = ephemeral_duckdb_con
@@ -123,10 +193,33 @@ def test_score_pairs_wide_input_tables_cleans_up_compare_two_records_tables(ephe
     cfg: dict[str, Any] = {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}
 
     # Act
-    res = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "sw_leak", [({"unique_id": 1, "fn": "Alice"}, {"unique_id": 2, "fn": "Alicia"})], input_tables={"tbl_custom_l": "tbl_custom_l"})
-    leaked = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__compare_two_records_%' OR table_name LIKE '__splink__input_table_%'").fetchall()]
-    wf = slt_scoring.score_pair_waterfall_from_settings(con, cfg, tmp_path / "wf_leak", {"unique_id": 1, "fn": "Alice"}, {"unique_id": 2, "fn": "Alicia"}, input_tables={"tbl_custom_l": "tbl_custom_l"})
-    leaked_wf = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__compare_two_records_%' OR table_name LIKE '__splink__input_table_%'").fetchall()]
+    res = slt_scoring.score_pairs_wide(
+        con,
+        cfg,
+        tmp_path / "sw_leak",
+        [({"unique_id": 1, "fn": "Alice"}, {"unique_id": 2, "fn": "Alicia"})],
+        input_tables={"tbl_custom_l": "tbl_custom_l"},
+    )
+    leaked = [
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__compare_two_records_%' OR table_name LIKE '__splink__input_table_%'"
+        ).fetchall()
+    ]
+    wf = slt_scoring.score_pair_waterfall_from_settings(
+        con,
+        cfg,
+        tmp_path / "wf_leak",
+        {"unique_id": 1, "fn": "Alice"},
+        {"unique_id": 2, "fn": "Alicia"},
+        input_tables={"tbl_custom_l": "tbl_custom_l"},
+    )
+    leaked_wf = [
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__compare_two_records_%' OR table_name LIKE '__splink__input_table_%'"
+        ).fetchall()
+    ]
 
     # Assert
     assert len(res) == 1
@@ -140,28 +233,71 @@ def test_slt_bridge_custom_unique_id_and_source_dataset(monkeypatch: pytest.Monk
     """Verify _slt_bridge_js resolves custom uc/sc columns and attaches canonical unique_id/source_dataset keys on emitted labels."""
     # Arrange
     monkeypatch.setenv("FUSE_RESOURCES_DIR", str(_REPO_ROOT / "resources"))
-    cfg = SettingsCreator(link_type="dedupe_only", unique_id_column_name="person_id", source_dataset_column_name="src_col", comparisons=[cl.ExactMatch("fn")]).create_settings_dict("duckdb")
-    recs = [{"person_id_l": "10", "person_id_r": "20", "src_col_l": "s1", "src_col_r": "s2", "fn_l": "Alice", "fn_r": "Alicia", "match_weight": 2.0, "match_probability": 0.8}]
+    cfg = SettingsCreator(
+        link_type="dedupe_only",
+        unique_id_column_name="person_id",
+        source_dataset_column_name="src_col",
+        comparisons=[cl.ExactMatch("fn")],
+    ).create_settings_dict("duckdb")
+    recs = [
+        {
+            "person_id_l": "10",
+            "person_id_r": "20",
+            "src_col_l": "s1",
+            "src_col_r": "s2",
+            "fn_l": "Alice",
+            "fn_r": "Alicia",
+            "match_weight": 2.0,
+            "match_probability": 0.8,
+        }
+    ]
 
     # Act
-    rendered = slt_scoring.render_labelling_tool_html(recs, cfg, nonce="nonce_custom_id_1234567890", show_predictions=False)
+    rendered = slt_scoring.render_labelling_tool_html(
+        recs, cfg, nonce="nonce_custom_id_1234567890", show_predictions=False
+    )
 
     # Assert
-    for tok in ('FUSE_UID_COL = "person_id"', 'FUSE_SRC_COL = "src_col"', 'row[FUSE_UID_COL + "_" + side]', "unique_id_l: rowUid(r", "d[FUSE_UID_COL]"):
+    for tok in (
+        'FUSE_UID_COL = "person_id"',
+        'FUSE_SRC_COL = "src_col"',
+        'row[FUSE_UID_COL + "_" + side]',
+        "unique_id_l: rowUid(r",
+        "d[FUSE_UID_COL]",
+    ):
         assert tok in rendered
 
 
-def test_score_pairs_wide_link_only_clears_new_record_source_dataset(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_score_pairs_wide_link_only_clears_new_record_source_dataset(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify score_pairs_wide overrides Splink's 'new_record' placeholder with provided source_dataset or None."""
     # Arrange
     con = ephemeral_duckdb_con
-    con.execute("CREATE TABLE sw_left (unique_id INT, fn VARCHAR); INSERT INTO sw_left VALUES (1, 'Alice'); CREATE TABLE sw_right (unique_id INT, fn VARCHAR); INSERT INTO sw_right VALUES (2, 'Alice');")
+    con.execute(
+        "CREATE TABLE sw_left (unique_id INT, fn VARCHAR); INSERT INTO sw_left VALUES (1, 'Alice'); CREATE TABLE sw_right (unique_id INT, fn VARCHAR); INSERT INTO sw_right VALUES (2, 'Alice');"
+    )
     cfg: dict[str, Any] = {"link_type": "link_only", "comparisons": [cl.ExactMatch("fn")]}
 
     # Act
-    no_src = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "sw_no_src", [({"unique_id": 1, "fn": "Alice"}, {"unique_id": 2, "fn": "Alice"})], input_tables={"sw_left": "sw_left", "sw_right": "sw_right"})
+    no_src = slt_scoring.score_pairs_wide(
+        con,
+        cfg,
+        tmp_path / "sw_no_src",
+        [({"unique_id": 1, "fn": "Alice"}, {"unique_id": 2, "fn": "Alice"})],
+        input_tables={"sw_left": "sw_left", "sw_right": "sw_right"},
+    )
     with_src = slt_scoring.score_pairs_wide(
-        con, cfg, tmp_path / "sw_with_src", [({"unique_id": 1, "fn": "Alice", "source_dataset": "sw_left"}, {"unique_id": 2, "fn": "Alice", "source_dataset": "sw_right"})], input_tables={"sw_left": "sw_left", "sw_right": "sw_right"}
+        con,
+        cfg,
+        tmp_path / "sw_with_src",
+        [
+            (
+                {"unique_id": 1, "fn": "Alice", "source_dataset": "sw_left"},
+                {"unique_id": 2, "fn": "Alice", "source_dataset": "sw_right"},
+            )
+        ],
+        input_tables={"sw_left": "sw_left", "sw_right": "sw_right"},
     )
 
     # Assert
@@ -171,7 +307,9 @@ def test_score_pairs_wide_link_only_clears_new_record_source_dataset(ephemeral_d
     assert with_src[0]["source_dataset_r"] == "sw_right"
 
 
-def test_asymmetric_date_timestamp_and_fixed_array_wide_and_waterfall(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_asymmetric_date_timestamp_and_fixed_array_wide_and_waterfall(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify typed DATE/TIMESTAMP/FLOAT[N] comparisons work across asymmetric, all-None, and dummy-linker pairs without SQLNULL crashes."""
     # Arrange
     con = ephemeral_duckdb_con
@@ -190,31 +328,75 @@ def test_asymmetric_date_timestamp_and_fixed_array_wide_and_waterfall(ephemeral_
             cl.CosineSimilarityAtThresholds("vec", [0.8]),
         ],
     }
-    rec_l = {"unique_id": 1, "fn": "Alice", "dob": datetime.date(1990, 1, 1), "vec": [1.0, 0.0, 0.0], "source_dataset": "asym_dt_l"}
-    rec_r = {"unique_id": 2, "fn": "Alice", "ts": datetime.datetime.fromisoformat("2020-01-01T12:00:00"), "source_dataset": "asym_dt_r"}
+    rec_l = {
+        "unique_id": 1,
+        "fn": "Alice",
+        "dob": datetime.date(1990, 1, 1),
+        "vec": [1.0, 0.0, 0.0],
+        "source_dataset": "asym_dt_l",
+    }
+    rec_r = {
+        "unique_id": 2,
+        "fn": "Alice",
+        "ts": datetime.datetime.fromisoformat("2020-01-01T12:00:00"),
+        "source_dataset": "asym_dt_r",
+    }
     rec_none_l = {"unique_id": 3, "fn": "Alice", "dob": None, "ts": None, "vec": None, "source_dataset": "asym_dt_l"}
     rec_none_r = {"unique_id": 4, "fn": "Alice", "dob": None, "ts": None, "vec": None, "source_dataset": "asym_dt_r"}
     it = {"asym_dt_l": "asym_dt_l", "asym_dt_r": "asym_dt_r"}
     cfg_no_vec: dict[str, Any] = {
         "link_type": "dedupe_only",
-        "comparisons": [cl.ExactMatch("fn"), cl.DateOfBirthComparison("dob", input_is_string=False), cl.AbsoluteTimeDifferenceAtThresholds("ts", input_is_string=False, thresholds=[1], metrics=["day"])],
+        "comparisons": [
+            cl.ExactMatch("fn"),
+            cl.DateOfBirthComparison("dob", input_is_string=False),
+            cl.AbsoluteTimeDifferenceAtThresholds("ts", input_is_string=False, thresholds=[1], metrics=["day"]),
+        ],
     }
 
     # Act
-    wide = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "dt_sw", [(rec_l, rec_r), (rec_none_l, rec_none_r)], input_tables=it)
+    wide = slt_scoring.score_pairs_wide(
+        con, cfg, tmp_path / "dt_sw", [(rec_l, rec_r), (rec_none_l, rec_none_r)], input_tables=it
+    )
     wf = slt_scoring.score_pair_waterfall_from_settings(con, cfg, tmp_path / "dt_wf", rec_l, rec_r, input_tables=it)
     wide_opp = slt_scoring.score_pairs_wide(
-        con, cfg_no_vec, tmp_path / "dt_opp", [({"unique_id": 1, "fn": "Alice", "dob": datetime.date(1990, 1, 1)}, {"unique_id": 2, "fn": "Alice", "ts": datetime.datetime.fromisoformat("2020-01-01T12:00:00")})]
+        con,
+        cfg_no_vec,
+        tmp_path / "dt_opp",
+        [
+            (
+                {"unique_id": 1, "fn": "Alice", "dob": datetime.date(1990, 1, 1)},
+                {"unique_id": 2, "fn": "Alice", "ts": datetime.datetime.fromisoformat("2020-01-01T12:00:00")},
+            )
+        ],
     )
     lnk = predict.create_splink_linker(
-        con, "asym_dt_l", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn"), cl.DateOfBirthComparison("dob", input_is_string=False), cl.CosineSimilarityAtThresholds("vec", [0.8])]}, validate_settings=False
+        con,
+        "asym_dt_l",
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [
+                cl.ExactMatch("fn"),
+                cl.DateOfBirthComparison("dob", input_is_string=False),
+                cl.CosineSimilarityAtThresholds("vec", [0.8]),
+            ],
+        },
+        validate_settings=False,
     )
     try:
-        wf_direct = slt_scoring.score_pair_waterfall(lnk, {"unique_id": 1, "fn": "Alice", "dob": datetime.date(1990, 1, 1), "vec": [1.0, 0.0, 0.0]}, {"unique_id": 2, "fn": "Alice"})
+        wf_direct = slt_scoring.score_pair_waterfall(
+            lnk,
+            {"unique_id": 1, "fn": "Alice", "dob": datetime.date(1990, 1, 1), "vec": [1.0, 0.0, 0.0]},
+            {"unique_id": 2, "fn": "Alice"},
+        )
     finally:
         _compat.drop_sdfs(*(getattr(lnk, "_input_tables_dict", None) or {}).values(), force=True)
         _compat.drop_created_tables(con, lnk)
-    leaked = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%' OR table_name LIKE '_fuse_dummy_wide_%'").fetchall()]
+    leaked = [
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%' OR table_name LIKE '_fuse_dummy_wide_%'"
+        ).fetchall()
+    ]
 
     # Assert
     assert len(wide) == 2
@@ -234,7 +416,9 @@ def test_asymmetric_date_timestamp_and_fixed_array_wide_and_waterfall(ephemeral_
     assert leaked == []
 
 
-def test_multisource_column_type_mismatch_dob_wide_and_waterfall(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_multisource_column_type_mismatch_dob_wide_and_waterfall(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify _prepare_wide_multisource_views and _typed_rel widen DATE vs VARCHAR columns for DateOfBirthComparison."""
     # Arrange
     con = ephemeral_duckdb_con
@@ -244,7 +428,10 @@ def test_multisource_column_type_mismatch_dob_wide_and_waterfall(ephemeral_duckd
         "CREATE TABLE ms_dob_b (unique_id INT, fn VARCHAR, dob VARCHAR); "
         "INSERT INTO ms_dob_b VALUES (2, 'Alice', '1990-01-01');"
     )
-    cfg: dict[str, Any] = {"link_type": "link_only", "comparisons": [cl.ExactMatch("fn"), cl.DateOfBirthComparison("dob", input_is_string=True)]}
+    cfg: dict[str, Any] = {
+        "link_type": "link_only",
+        "comparisons": [cl.ExactMatch("fn"), cl.DateOfBirthComparison("dob", input_is_string=True)],
+    }
     rec_l = {"unique_id": 1, "fn": "Alice", "dob": datetime.date(1990, 1, 1), "source_dataset": "ms_dob_a"}
     rec_r = {"unique_id": 2, "fn": "Alice", "dob": "1990-01-01", "source_dataset": "ms_dob_b"}
     it = {"ms_dob_a": "ms_dob_a", "ms_dob_b": "ms_dob_b"}
@@ -252,7 +439,12 @@ def test_multisource_column_type_mismatch_dob_wide_and_waterfall(ephemeral_duckd
     # Act
     wide = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "dob_sw", [(rec_l, rec_r)], input_tables=it)
     wf = slt_scoring.score_pair_waterfall_from_settings(con, cfg, tmp_path / "dob_wf", rec_l, rec_r, input_tables=it)
-    leaked = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%' OR table_name LIKE '_fuse_dummy_wide_%'").fetchall()]
+    leaked = [
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%' OR table_name LIKE '_fuse_dummy_wide_%'"
+        ).fetchall()
+    ]
 
     # Assert
     assert len(wide) == 1
@@ -263,11 +455,16 @@ def test_multisource_column_type_mismatch_dob_wide_and_waterfall(ephemeral_duckd
     assert leaked == []
 
 
-def test_dummy_linker_fixed_array_cosine_similarity(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_dummy_linker_fixed_array_cosine_similarity(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify CosineSimilarityAtThresholds works with omitted input_tables (dummy linker) including one-side all-null rows."""
     # Arrange
     con = ephemeral_duckdb_con
-    cfg: dict[str, Any] = {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn"), cl.CosineSimilarityAtThresholds("vec", [0.8])]}
+    cfg: dict[str, Any] = {
+        "link_type": "dedupe_only",
+        "comparisons": [cl.ExactMatch("fn"), cl.CosineSimilarityAtThresholds("vec", [0.8])],
+    }
     rec_l = {"unique_id": 1, "fn": "Alice", "vec": [1.0, 0.0, 0.0]}
     rec_r = {"unique_id": 2, "fn": "Alice", "vec": [1.0, 0.0, 0.0]}
     rec_null = {"unique_id": 3, "fn": "Alice", "vec": None}
@@ -276,7 +473,12 @@ def test_dummy_linker_fixed_array_cosine_similarity(ephemeral_duckdb_con: duckdb
     wide_match = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "cos_sw", [(rec_l, rec_r)])
     wide_one_null = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "cos_null", [(rec_l, rec_null)])
     wf = slt_scoring.score_pair_waterfall_from_settings(con, cfg, tmp_path / "cos_wf", rec_l, rec_r)
-    leaked = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%' OR table_name LIKE '_fuse_dummy_wide_%'").fetchall()]
+    leaked = [
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%' OR table_name LIKE '_fuse_dummy_wide_%'"
+        ).fetchall()
+    ]
 
     # Assert
     assert len(wide_match) == 1
@@ -290,17 +492,23 @@ def test_dummy_linker_fixed_array_cosine_similarity(ephemeral_duckdb_con: duckdb
     assert leaked == []
 
 
-def test_array_intersect_bigint_not_rounded_to_float(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_array_intersect_bigint_not_rounded_to_float(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify ArrayIntersectAtSizes on BIGINT[] preserves 64-bit integer precision without 32-bit float rounding."""
     # Arrange
     con = ephemeral_duckdb_con
-    con.execute("CREATE TABLE arr_big (unique_id INT, ids BIGINT[]); INSERT INTO arr_big VALUES (1, [100000001, 100000002]), (2, [100000003, 100000004]);")
+    con.execute(
+        "CREATE TABLE arr_big (unique_id INT, ids BIGINT[]); INSERT INTO arr_big VALUES (1, [100000001, 100000002]), (2, [100000003, 100000004]);"
+    )
     cfg: dict[str, Any] = {"link_type": "dedupe_only", "comparisons": [cl.ArrayIntersectAtSizes("ids", [1])]}
     rec_l = {"unique_id": 1, "ids": [100000001, 100000002]}
     rec_r = {"unique_id": 2, "ids": [100000003, 100000004]}
 
     # Act
-    wide_tbl = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "arr_tbl", [(rec_l, rec_r)], input_tables={"arr_big": "arr_big"})
+    wide_tbl = slt_scoring.score_pairs_wide(
+        con, cfg, tmp_path / "arr_tbl", [(rec_l, rec_r)], input_tables={"arr_big": "arr_big"}
+    )
     wide_dummy = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "arr_dummy", [(rec_l, rec_r)])
 
     # Assert
@@ -312,7 +520,9 @@ def test_array_intersect_bigint_not_rounded_to_float(ephemeral_duckdb_con: duckd
         assert list(res[0]["ids_r"]) == [100000003, 100000004]
 
 
-def test_score_pairs_wide_cfg_without_uid_and_case_variant_uc(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_score_pairs_wide_cfg_without_uid_and_case_variant_uc(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify cfg omitting unique_id_col does not overwrite non-first uc with rows[0], and case-variant uc avoids dummy/batch failures."""
     # Arrange
     con = ephemeral_duckdb_con
@@ -327,24 +537,48 @@ def test_score_pairs_wide_cfg_without_uid_and_case_variant_uc(ephemeral_duckdb_c
             {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
         ],
     }
-    cust_settings: dict[str, Any] = {"link_type": "dedupe_only", "unique_id_column_name": "cust_code", "comparisons": [fn_comp]}
-    case_settings: dict[str, Any] = {"link_type": "dedupe_only", "unique_id_column_name": "left_pk", "comparisons": [fn_comp]}
-    case_pairs = [({"LEFT_PK": 1, "fn": "Alice", "source_dataset": "sw_case"}, {"LEFT_PK": 2, "fn": "Alice", "source_dataset": "sw_case"})]
+    cust_settings: dict[str, Any] = {
+        "link_type": "dedupe_only",
+        "unique_id_column_name": "cust_code",
+        "comparisons": [fn_comp],
+    }
+    case_settings: dict[str, Any] = {
+        "link_type": "dedupe_only",
+        "unique_id_column_name": "left_pk",
+        "comparisons": [fn_comp],
+    }
+    case_pairs = [
+        (
+            {"LEFT_PK": 1, "fn": "Alice", "source_dataset": "sw_case"},
+            {"LEFT_PK": 2, "fn": "Alice", "source_dataset": "sw_case"},
+        )
+    ]
 
     # Act
     cust_res = slt_scoring.score_pairs_wide(
         con,
         cust_settings,
         tmp_path / "cust_sw",
-        [({"fn": "Alice", "cust_code": "C1", "source_dataset": "left"}, {"fn": "Bob", "cust_code": "C2", "source_dataset": "left"})],
+        [
+            (
+                {"fn": "Alice", "cust_code": "C1", "source_dataset": "left"},
+                {"fn": "Bob", "cust_code": "C2", "source_dataset": "left"},
+            )
+        ],
         input_tables={"left": "sw_nonfirst"},
         cfg={"sources": [{"name": "left"}]},
     )
     with patch.object(slt_scoring, "_score_typed_batch", wraps=slt_scoring._score_typed_batch) as spy_batch:
-        case_with_tbl = slt_scoring.score_pairs_wide(con, case_settings, tmp_path / "case_tbl", case_pairs, input_tables={"sw_case": "sw_case"})
+        case_with_tbl = slt_scoring.score_pairs_wide(
+            con, case_settings, tmp_path / "case_tbl", case_pairs, input_tables={"sw_case": "sw_case"}
+        )
         case_no_tbl = slt_scoring.score_pairs_wide(con, case_settings, tmp_path / "case_notbl", case_pairs)
-    wf_with_tbl = slt_scoring.score_pair_waterfall_from_settings(con, case_settings, tmp_path / "wf_tbl", case_pairs[0][0], case_pairs[0][1], input_tables={"sw_case": "sw_case"})
-    wf_no_tbl = slt_scoring.score_pair_waterfall_from_settings(con, case_settings, tmp_path / "wf_notbl", case_pairs[0][0], case_pairs[0][1])
+    wf_with_tbl = slt_scoring.score_pair_waterfall_from_settings(
+        con, case_settings, tmp_path / "wf_tbl", case_pairs[0][0], case_pairs[0][1], input_tables={"sw_case": "sw_case"}
+    )
+    wf_no_tbl = slt_scoring.score_pair_waterfall_from_settings(
+        con, case_settings, tmp_path / "wf_notbl", case_pairs[0][0], case_pairs[0][1]
+    )
 
     # Assert
     assert [(r["cust_code_l"], r["cust_code_r"]) for r in cust_res] == [("C1", "C2")]
@@ -358,20 +592,46 @@ def test_score_pairs_wide_cfg_without_uid_and_case_variant_uc(ephemeral_duckdb_c
     assert "layer" in wf_no_tbl
 
 
-def test_wide_linker_normalizes_link_type_and_reconciles_stale_dedupe(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_wide_linker_normalizes_link_type_and_reconciles_stale_dedupe(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify _wide_linker normalizes link/link_dedupe and reconciles stale dedupe_only with project_cfg."""
     # Arrange
     con = ephemeral_duckdb_con
-    con.execute("CREATE TABLE wl_a (unique_id INT, age INT); INSERT INTO wl_a VALUES (1, 30); CREATE TABLE wl_b (unique_id INT, age VARCHAR); INSERT INTO wl_b VALUES (2, '30-ish');")
+    con.execute(
+        "CREATE TABLE wl_a (unique_id INT, age INT); INSERT INTO wl_a VALUES (1, 30); CREATE TABLE wl_b (unique_id INT, age VARCHAR); INSERT INTO wl_b VALUES (2, '30-ish');"
+    )
     age_cmp = _cmp("age", m=0.9, u=0.1)
-    pair = ({"unique_id": 1, "age": 30, "source_dataset": "wl_a"}, {"unique_id": 2, "age": "30-ish", "source_dataset": "wl_b"})
+    pair = (
+        {"unique_id": 1, "age": 30, "source_dataset": "wl_a"},
+        {"unique_id": 2, "age": "30-ish", "source_dataset": "wl_b"},
+    )
     tbls = {"wl_a": "wl_a", "wl_b": "wl_b"}
 
     # Act
-    stale_wide = slt_scoring.score_pairs_wide(con, {"link_type": "dedupe_only", "comparisons": [age_cmp]}, tmp_path / "stale", [pair], input_tables=tbls, cfg={"link_mode": "link_only"})
-    stale_wf = slt_scoring.score_pair_waterfall_from_settings(con, {"link_type": "dedupe", "comparisons": [age_cmp]}, tmp_path / "stale_wf", pair[0], pair[1], input_tables=tbls, cfg={"link_mode": "link_dedupe"})
-    link_wide = slt_scoring.score_pairs_wide(con, {"link_type": "link", "comparisons": [age_cmp]}, tmp_path / "link_alias", [pair], input_tables=tbls)
-    ld_wide = slt_scoring.score_pairs_wide(con, {"link_type": "link_dedupe", "comparisons": [age_cmp]}, tmp_path / "ld_alias", [pair], input_tables=tbls)
+    stale_wide = slt_scoring.score_pairs_wide(
+        con,
+        {"link_type": "dedupe_only", "comparisons": [age_cmp]},
+        tmp_path / "stale",
+        [pair],
+        input_tables=tbls,
+        cfg={"link_mode": "link_only"},
+    )
+    stale_wf = slt_scoring.score_pair_waterfall_from_settings(
+        con,
+        {"link_type": "dedupe", "comparisons": [age_cmp]},
+        tmp_path / "stale_wf",
+        pair[0],
+        pair[1],
+        input_tables=tbls,
+        cfg={"link_mode": "link_dedupe"},
+    )
+    link_wide = slt_scoring.score_pairs_wide(
+        con, {"link_type": "link", "comparisons": [age_cmp]}, tmp_path / "link_alias", [pair], input_tables=tbls
+    )
+    ld_wide = slt_scoring.score_pairs_wide(
+        con, {"link_type": "link_dedupe", "comparisons": [age_cmp]}, tmp_path / "ld_alias", [pair], input_tables=tbls
+    )
 
     # Assert
     for res in (stale_wide, link_wide, ld_wide):
@@ -382,21 +642,60 @@ def test_wide_linker_normalizes_link_type_and_reconciles_stale_dedupe(ephemeral_
     assert "layer" in stale_wf
 
 
-def test_score_pairs_wide_case_variant_source_dataset(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_score_pairs_wide_case_variant_source_dataset(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify _resolve_wide_uid and score_pairs_wide handle case-variant SOURCE_DATASET keys and source_dataset values."""
     # Arrange
     con = ephemeral_duckdb_con
-    con.execute("CREATE TABLE cs_l (left_pk INT, fn VARCHAR); INSERT INTO cs_l VALUES (1, 'Alice'); CREATE TABLE cs_r (right_pk VARCHAR, left_pk VARCHAR, fn VARCHAR); INSERT INTO cs_r VALUES ('r1', 'NON_PK', 'Alice');")
-    project_cfg: dict[str, Any] = {"link_mode": "link_only", "sources": [{"name": "left_alias", "unique_id_col": "left_pk"}, {"name": "right_alias", "unique_id_col": "right_pk"}]}
+    con.execute(
+        "CREATE TABLE cs_l (left_pk INT, fn VARCHAR); INSERT INTO cs_l VALUES (1, 'Alice'); CREATE TABLE cs_r (right_pk VARCHAR, left_pk VARCHAR, fn VARCHAR); INSERT INTO cs_r VALUES ('r1', 'NON_PK', 'Alice');"
+    )
+    project_cfg: dict[str, Any] = {
+        "link_mode": "link_only",
+        "sources": [
+            {"name": "left_alias", "unique_id_col": "left_pk"},
+            {"name": "right_alias", "unique_id_col": "right_pk"},
+        ],
+    }
     cfg = {"link_type": "link_only", "unique_id_column_name": "left_pk", "comparisons": [_cmp("fn", m=0.9, u=0.1)]}
-    pair = ({"left_pk": 1, "fn": "Alice", "source_dataset": "left_alias"}, {"right_pk": "r1", "left_pk": "NON_PK", "fn": "Alice", "SOURCE_DATASET": "right_alias"})
-    pair_val_case = ({"left_pk": 1, "fn": "Alice", "source_dataset": "Left_Alias"}, {"right_pk": "r1", "left_pk": "NON_PK", "fn": "Alice", "SOURCE_DATASET": "Right_Alias"})
-    pair_tbl_case = ({"left_pk": 1, "fn": "Alice", "source_dataset": "Left_Alias"}, {"right_pk": "r1", "fn": "Alice", "SOURCE_DATASET": "Right_Alias"})
+    pair = (
+        {"left_pk": 1, "fn": "Alice", "source_dataset": "left_alias"},
+        {"right_pk": "r1", "left_pk": "NON_PK", "fn": "Alice", "SOURCE_DATASET": "right_alias"},
+    )
+    pair_val_case = (
+        {"left_pk": 1, "fn": "Alice", "source_dataset": "Left_Alias"},
+        {"right_pk": "r1", "left_pk": "NON_PK", "fn": "Alice", "SOURCE_DATASET": "Right_Alias"},
+    )
+    pair_tbl_case = (
+        {"left_pk": 1, "fn": "Alice", "source_dataset": "Left_Alias"},
+        {"right_pk": "r1", "fn": "Alice", "SOURCE_DATASET": "Right_Alias"},
+    )
 
     # Act
-    wide = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "case_src", [pair], input_tables={"left_alias": "cs_l", "right_alias": "cs_r"}, cfg=project_cfg)
-    wide_val = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "case_val", [pair_val_case], input_tables={"left_alias": "cs_l", "right_alias": "cs_r"}, cfg=project_cfg)
-    wide_tbl = slt_scoring.score_pairs_wide(con, {**cfg, "unique_id_column_name": "unique_id"}, tmp_path / "case_tbl", [pair_tbl_case], input_tables={"left_alias": "cs_l", "right_alias": "cs_r"})
+    wide = slt_scoring.score_pairs_wide(
+        con,
+        cfg,
+        tmp_path / "case_src",
+        [pair],
+        input_tables={"left_alias": "cs_l", "right_alias": "cs_r"},
+        cfg=project_cfg,
+    )
+    wide_val = slt_scoring.score_pairs_wide(
+        con,
+        cfg,
+        tmp_path / "case_val",
+        [pair_val_case],
+        input_tables={"left_alias": "cs_l", "right_alias": "cs_r"},
+        cfg=project_cfg,
+    )
+    wide_tbl = slt_scoring.score_pairs_wide(
+        con,
+        {**cfg, "unique_id_column_name": "unique_id"},
+        tmp_path / "case_tbl",
+        [pair_tbl_case],
+        input_tables={"left_alias": "cs_l", "right_alias": "cs_r"},
+    )
 
     # Assert
     assert wide[0]["left_pk_l"] == 1
@@ -409,19 +708,41 @@ def test_score_pairs_wide_case_variant_source_dataset(ephemeral_duckdb_con: duck
     assert wide_tbl[0]["unique_id_r"] == "r1"
 
 
-def test_wide_uid_hints_and_resolve_mixed_case_src_norm_prefixes(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_wide_uid_hints_and_resolve_mixed_case_src_norm_prefixes(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify _wide_uid_hints, _resolve_wide_uid, and score_pairs_wide strip mixed-case SRC_/NORM_ prefixes."""
     # Arrange
     con = ephemeral_duckdb_con
-    con.execute("CREATE TABLE mc_l (left_pk INT, fn VARCHAR); INSERT INTO mc_l VALUES (1, 'Alice'); CREATE TABLE mc_r (right_pk VARCHAR, left_pk VARCHAR, fn VARCHAR); INSERT INTO mc_r VALUES ('r1', 'WRONG', 'Alice');")
-    project_cfg: dict[str, Any] = {"link_mode": "link_only", "sources": [{"name": "SRC_Left_A", "unique_id_col": "left_pk"}, {"name": "NORM_Right_B", "unique_id_col": "right_pk"}]}
+    con.execute(
+        "CREATE TABLE mc_l (left_pk INT, fn VARCHAR); INSERT INTO mc_l VALUES (1, 'Alice'); CREATE TABLE mc_r (right_pk VARCHAR, left_pk VARCHAR, fn VARCHAR); INSERT INTO mc_r VALUES ('r1', 'WRONG', 'Alice');"
+    )
+    project_cfg: dict[str, Any] = {
+        "link_mode": "link_only",
+        "sources": [
+            {"name": "SRC_Left_A", "unique_id_col": "left_pk"},
+            {"name": "NORM_Right_B", "unique_id_col": "right_pk"},
+        ],
+    }
     cfg = {"link_type": "link_only", "unique_id_column_name": "left_pk", "comparisons": [_cmp("fn", m=0.9, u=0.1)]}
-    pair = ({"left_pk": 1, "fn": "Alice", "source_dataset": "norm_left_a"}, {"right_pk": "r1", "left_pk": "WRONG", "fn": "Alice", "source_dataset": "SRC_Right_B"})
+    pair = (
+        {"left_pk": 1, "fn": "Alice", "source_dataset": "norm_left_a"},
+        {"right_pk": "r1", "left_pk": "WRONG", "fn": "Alice", "source_dataset": "SRC_Right_B"},
+    )
 
     # Act
-    cfg_by_src, tbl_by_src, _ = slt_scoring._wide_uid_hints(con, project_cfg, {"SRC_Left_A": "mc_l", "NORM_Right_B": "mc_r"})
+    cfg_by_src, tbl_by_src, _ = slt_scoring._wide_uid_hints(
+        con, project_cfg, {"SRC_Left_A": "mc_l", "NORM_Right_B": "mc_r"}
+    )
     uid_r = slt_scoring._resolve_wide_uid(pair[1], 0, "left_pk", "source_dataset", cfg_by_src, tbl_by_src, [])
-    wide = slt_scoring.score_pairs_wide(con, cfg, tmp_path / "mc_sw", [pair], input_tables={"SRC_Left_A": "mc_l", "NORM_Right_B": "mc_r"}, cfg=project_cfg)
+    wide = slt_scoring.score_pairs_wide(
+        con,
+        cfg,
+        tmp_path / "mc_sw",
+        [pair],
+        input_tables={"SRC_Left_A": "mc_l", "NORM_Right_B": "mc_r"},
+        cfg=project_cfg,
+    )
 
     # Assert
     assert cfg_by_src == {"left_a": "left_pk", "right_b": "right_pk"}
@@ -430,14 +751,25 @@ def test_wide_uid_hints_and_resolve_mixed_case_src_norm_prefixes(ephemeral_duckd
     assert [(r["left_pk_l"], r["left_pk_r"]) for r in wide] == [(1, "r1")]
 
 
-def test_slt_empty_resources_fallback_and_score_pairs_wide_batch_recovery(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_slt_empty_resources_fallback_and_score_pairs_wide_batch_recovery(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify render_labelling_tool_html falls back to Splink assets when FUSE_RESOURCES_DIR is empty and score_pairs_wide recovers per-pair on batch failure."""
     # Arrange
     empty_res = tmp_path / "empty_resources"
     empty_res.mkdir()
     monkeypatch.setenv("FUSE_RESOURCES_DIR", str(empty_res))
-    settings_dict = SettingsCreator(link_type="dedupe_only", comparisons=[cl.ExactMatch("fn")]).create_settings_dict("duckdb")
-    rec = {"unique_id_l": "1", "unique_id_r": "2", "fn_l": "Alice", "fn_r": "Alicia", "match_weight": 3.5, "match_probability": 0.91}
+    settings_dict = SettingsCreator(link_type="dedupe_only", comparisons=[cl.ExactMatch("fn")]).create_settings_dict(
+        "duckdb"
+    )
+    rec = {
+        "unique_id_l": "1",
+        "unique_id_r": "2",
+        "fn_l": "Alice",
+        "fn_r": "Alicia",
+        "match_weight": 3.5,
+        "match_probability": 0.91,
+    }
     orig_batch = slt_scoring._score_typed_batch
 
     def _flaky_batch(lnk: Any, l_in: list[dict[str, Any]], r_in: list[dict[str, Any]], *, single: bool = False) -> Any:
@@ -454,7 +786,10 @@ def test_slt_empty_resources_fallback_and_score_pairs_wide_batch_recovery(epheme
             ephemeral_duckdb_con,
             {"link_type": "dedupe_only", "unique_id_column_name": "id", "comparisons": [_cmp("fn", m=0.9, u=0.1)]},
             tmp_path / "sw_recover",
-            [({"id": "1", "fn": "Alice"}, {"id": "2", "fn": "Alice"}), ({"id": "3", "fn": "Alice"}, {"id": "4", "fn": "Bob"})],
+            [
+                ({"id": "1", "fn": "Alice"}, {"id": "2", "fn": "Alice"}),
+                ({"id": "3", "fn": "Alice"}, {"id": "4", "fn": "Bob"}),
+            ],
         )
 
     # Assert
@@ -468,23 +803,69 @@ def test_slt_empty_resources_fallback_and_score_pairs_wide_batch_recovery(epheme
     assert recovered[0]["match_weight"] > recovered[1]["match_weight"]
 
 
-def test_slt_bridge_multisource_uid_collision_and_no_compare_sweep(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_slt_bridge_multisource_uid_collision_and_no_compare_sweep(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _slt_bridge_js disambiguates multi-source focal/candidate UIDs and slt_scoring does not sweep __splink__compare_two_records_%."""
     # Arrange
     con = ephemeral_duckdb_con
-    con.execute("CREATE TABLE \"__splink__compare_two_records_otherjob\" AS SELECT 1 AS x; CREATE TABLE sw_iso (unique_id INT, fn VARCHAR); INSERT INTO sw_iso VALUES (1, 'Alice');")
+    con.execute(
+        "CREATE TABLE \"__splink__compare_two_records_otherjob\" AS SELECT 1 AS x; CREATE TABLE sw_iso (unique_id INT, fn VARCHAR); INSERT INTO sw_iso VALUES (1, 'Alice');"
+    )
     cfg = SettingsCreator(link_type="link_only", comparisons=[cl.ExactMatch("fn")]).create_settings_dict("duckdb")
     monkeypatch.setenv("FUSE_RESOURCES_DIR", str(_REPO_ROOT / "resources"))
     recs = [
-        {"unique_id_l": "1", "source_dataset_l": "src_a", "unique_id_r": "1", "source_dataset_r": "src_b", "fn_l": "Alice", "fn_r": "Alicia", "match_weight": 2.0, "match_probability": 0.8},
-        {"unique_id_l": "1", "source_dataset_l": "src_a", "unique_id_r": "2", "source_dataset_r": "src_b", "fn_l": "Alice", "fn_r": "Alison", "match_weight": 1.5, "match_probability": 0.7},
-        {"unique_id_l": "1", "source_dataset_l": "src_a", "unique_id_r": "2", "source_dataset_r": "src_c", "fn_l": "Alice", "fn_r": "Alyssa", "match_weight": 1.0, "match_probability": 0.6},
+        {
+            "unique_id_l": "1",
+            "source_dataset_l": "src_a",
+            "unique_id_r": "1",
+            "source_dataset_r": "src_b",
+            "fn_l": "Alice",
+            "fn_r": "Alicia",
+            "match_weight": 2.0,
+            "match_probability": 0.8,
+        },
+        {
+            "unique_id_l": "1",
+            "source_dataset_l": "src_a",
+            "unique_id_r": "2",
+            "source_dataset_r": "src_b",
+            "fn_l": "Alice",
+            "fn_r": "Alison",
+            "match_weight": 1.5,
+            "match_probability": 0.7,
+        },
+        {
+            "unique_id_l": "1",
+            "source_dataset_l": "src_a",
+            "unique_id_r": "2",
+            "source_dataset_r": "src_c",
+            "fn_l": "Alice",
+            "fn_r": "Alyssa",
+            "match_weight": 1.0,
+            "match_probability": 0.6,
+        },
     ]
 
     # Act
-    slt_scoring.score_pairs_wide(con, cfg, tmp_path / "iso_sw", [({"unique_id": 1, "fn": "Alice"}, {"unique_id": 2, "fn": "Alicia"})], input_tables={"sw_iso": "sw_iso"})
-    slt_scoring.score_pair_waterfall_from_settings(con, cfg, tmp_path / "iso_wf", {"unique_id": 1, "fn": "Alice"}, {"unique_id": 2, "fn": "Alicia"}, input_tables={"sw_iso": "sw_iso"})
-    kept = con.execute("SELECT table_name FROM information_schema.tables WHERE table_name = '__splink__compare_two_records_otherjob'").fetchall()
+    slt_scoring.score_pairs_wide(
+        con,
+        cfg,
+        tmp_path / "iso_sw",
+        [({"unique_id": 1, "fn": "Alice"}, {"unique_id": 2, "fn": "Alicia"})],
+        input_tables={"sw_iso": "sw_iso"},
+    )
+    slt_scoring.score_pair_waterfall_from_settings(
+        con,
+        cfg,
+        tmp_path / "iso_wf",
+        {"unique_id": 1, "fn": "Alice"},
+        {"unique_id": 2, "fn": "Alicia"},
+        input_tables={"sw_iso": "sw_iso"},
+    )
+    kept = con.execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_name = '__splink__compare_two_records_otherjob'"
+    ).fetchall()
     rendered = slt_scoring.render_labelling_tool_html(recs, cfg, nonce="ms_nonce_99", show_predictions=False)
     bridge_js = extract_script_bodies(rendered)[-1]
 
@@ -521,7 +902,9 @@ def test_slt_bridge_multisource_uid_collision_and_no_compare_sweep(ephemeral_duc
     assert out["scores"] == [0.5, 1.0, 0.0]
 
 
-def test_prepare_widened_multisource_views_strips_shadowing_source_dataset(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+def test_prepare_widened_multisource_views_strips_shadowing_source_dataset(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
     """Verify prepare_widened_multisource_views strips source_dataset (and custom source_dataset_column_name) across asymmetric and schema-equal tables."""
     # Arrange
     con = ephemeral_duckdb_con
@@ -544,9 +927,20 @@ def test_prepare_widened_multisource_views_strips_shadowing_source_dataset(ephem
 
     # Act
     try:
-        v1 = slt_scoring.prepare_widened_multisource_views(con, {"Sales_A": "ms_sales_a", "Sales_B": "ms_sales_b", "delta": "ms_delta"}, tv1)
+        v1 = slt_scoring.prepare_widened_multisource_views(
+            con, {"Sales_A": "ms_sales_a", "Sales_B": "ms_sales_b", "delta": "ms_delta"}, tv1
+        )
         cols_v1 = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {v1['Sales_A']}").fetchall()}
-        lnk1 = predict.create_splink_linker(con, v1, {"link_type": "link_and_dedupe", "comparisons": [cl.ExactMatch("fn")], "blocking_rules_to_generate_predictions": ["l.fn = r.fn"]}, validate_settings=False)
+        lnk1 = predict.create_splink_linker(
+            con,
+            v1,
+            {
+                "link_type": "link_and_dedupe",
+                "comparisons": [cl.ExactMatch("fn")],
+                "blocking_rules_to_generate_predictions": ["l.fn = r.fn"],
+            },
+            validate_settings=False,
+        )
         fn_exact = lnk1._settings_obj.comparisons[0].comparison_levels[1]
         fn_exact.m_probability = 0.6
         pred1 = lnk1.inference.predict().as_record_list()
@@ -555,10 +949,21 @@ def test_prepare_widened_multisource_views_strips_shadowing_source_dataset(ephem
 
         v2 = slt_scoring.prepare_widened_multisource_views(con, {"Eq_A": "ms_eq_a", "Eq_B": "ms_eq_b"}, tv2)
         cols_v2 = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {v2['Eq_B']}").fetchall()}
-        lnk2 = predict.create_splink_linker(con, v2, {"link_type": "link_only", "comparisons": [cl.ExactMatch("fn")], "blocking_rules_to_generate_predictions": ["l.fn = r.fn"]}, validate_settings=False)
+        lnk2 = predict.create_splink_linker(
+            con,
+            v2,
+            {
+                "link_type": "link_only",
+                "comparisons": [cl.ExactMatch("fn")],
+                "blocking_rules_to_generate_predictions": ["l.fn = r.fn"],
+            },
+            validate_settings=False,
+        )
         pred2 = lnk2.inference.predict().as_record_list()
 
-        v3 = slt_scoring.prepare_widened_multisource_views(con, {"Cust_A": "ms_cust_a", "Cust_B": "ms_cust_b"}, tv3, cfg={"source_dataset_column_name": "src_origin"})
+        v3 = slt_scoring.prepare_widened_multisource_views(
+            con, {"Cust_A": "ms_cust_a", "Cust_B": "ms_cust_b"}, tv3, cfg={"source_dataset_column_name": "src_origin"}
+        )
         cols_v3 = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {v3['Cust_B']}").fetchall()}
     finally:
         for lnk in (lnk1, lnk2):
@@ -598,7 +1003,20 @@ def test_p3_a5_01_integer_zero_id_and_pa2_a5_02_cached_slt_template(monkeypatch:
     """Verify P3-A5-01 preserves integer primary key 0 in _slt_row and PA2-A5-02 caches static SLT template parts across pair renders."""
     # P3-A5-01: integer ID 0 on custom primary key column must not fall through to secondary unique_id_l/uid_l
     zero_row = slt_scoring._slt_row(
-        {"person_id_l": 0, "unique_id_l": 999, "uid_l": 888, "person_id_r": 0, "unique_id_r": 777, "src_col_l": 0, "source_dataset_l": "wrong", "match_weight": 2.5, "match_probability": 0.85}, "person_id", "src_col", {"person_id"}
+        {
+            "person_id_l": 0,
+            "unique_id_l": 999,
+            "uid_l": 888,
+            "person_id_r": 0,
+            "unique_id_r": 777,
+            "src_col_l": 0,
+            "source_dataset_l": "wrong",
+            "match_weight": 2.5,
+            "match_probability": 0.85,
+        },
+        "person_id",
+        "src_col",
+        {"person_id"},
     )
     assert zero_row["person_id_l"] == "0"
     assert zero_row["person_id_r"] == "0"
@@ -616,9 +1034,37 @@ def test_p3_a5_01_integer_zero_id_and_pa2_a5_02_cached_slt_template(monkeypatch:
         return orig_read_text(self_path, *args, **kwargs)
 
     with patch.object(Path, "read_text", _counting_read_text):
-        h1 = slt_scoring.render_labelling_tool_html([{"unique_id_l": 0, "unique_id_r": 1, "fn_l": "Ada", "fn_r": "Ada", "match_weight": 3.0, "match_probability": 0.9}], cfg, nonce="n_first_1", show_predictions=False)
+        h1 = slt_scoring.render_labelling_tool_html(
+            [
+                {
+                    "unique_id_l": 0,
+                    "unique_id_r": 1,
+                    "fn_l": "Ada",
+                    "fn_r": "Ada",
+                    "match_weight": 3.0,
+                    "match_probability": 0.9,
+                }
+            ],
+            cfg,
+            nonce="n_first_1",
+            show_predictions=False,
+        )
         first_reads = len(reads)
-        h2 = slt_scoring.render_labelling_tool_html([{"unique_id_l": 2, "unique_id_r": 3, "fn_l": "Grace", "fn_r": "Hopper", "match_weight": -2.0, "match_probability": 0.2}], cfg, nonce="n_second_2", show_predictions=False)
+        h2 = slt_scoring.render_labelling_tool_html(
+            [
+                {
+                    "unique_id_l": 2,
+                    "unique_id_r": 3,
+                    "fn_l": "Grace",
+                    "fn_r": "Hopper",
+                    "match_weight": -2.0,
+                    "match_probability": 0.2,
+                }
+            ],
+            cfg,
+            nonce="n_second_2",
+            show_predictions=False,
+        )
         second_reads = len(reads)
 
     assert first_reads >= 4
@@ -634,9 +1080,18 @@ def test_m04_slt_postmessage_target_origin_binding_no_wildcard(monkeypatch: pyte
     """Verify M-04: render_labelling_tool_html binds all 4 child-to-parent postMessage calls to parent_origin with zero '*' wildcards."""
     monkeypatch.setenv("FUSE_RESOURCES_DIR", str(_REPO_ROOT / "resources"))
     cfg = SettingsCreator(link_type="dedupe_only", comparisons=[cl.ExactMatch("fn")]).create_settings_dict("duckdb")
-    rec = {"unique_id_l": "1", "unique_id_r": "2", "fn_l": "Ada", "fn_r": "Ada", "match_weight": 3.0, "match_probability": 0.9}
+    rec = {
+        "unique_id_l": "1",
+        "unique_id_r": "2",
+        "fn_l": "Ada",
+        "fn_r": "Ada",
+        "match_weight": 3.0,
+        "match_probability": 0.9,
+    }
 
-    html_tauri = slt_scoring.render_labelling_tool_html([rec], cfg, nonce="n_m04", parent_origin="https://tauri.localhost")
+    html_tauri = slt_scoring.render_labelling_tool_html(
+        [rec], cfg, nonce="n_m04", parent_origin="https://tauri.localhost"
+    )
     html_star = slt_scoring.render_labelling_tool_html([rec], cfg, nonce="n_m04_star", parent_origin="*")
     assert 'const FUSE_PARENT_ORIGIN = "https://tauri.localhost"' in html_tauri
     assert 'const FUSE_PARENT_ORIGIN = "http://tauri.localhost"' in html_star

@@ -16,12 +16,39 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import insert, select, text
 from sqlalchemy.orm.attributes import flag_modified
 
-from fused_engine.api.deps import count_decided_labels, find_scored_source, get_current_store, get_model_version, preferred_uid_from_cfg, prob, verify_token
+from fused_engine.api.deps import (
+    count_decided_labels,
+    find_scored_source,
+    get_current_store,
+    get_model_version,
+    preferred_uid_from_cfg,
+    prob,
+    verify_token,
+)
 from fused_engine.api.routers.dashboard import has_blind_locked_holdout_round
-from fused_engine.api.routers.review_common import invalidate_label_stages, is_holdout_round, known_sources_from_cfg, split_pair_id, strip_src_norm_ci, uid_sort_key
+from fused_engine.api.routers.review_common import (
+    invalidate_label_stages,
+    is_holdout_round,
+    known_sources_from_cfg,
+    split_pair_id,
+    strip_src_norm_ci,
+    uid_sort_key,
+)
 from fused_engine.cache import invalidate_cache_sync
-from fused_engine.ingest import CorruptedFileError, EmptyFileError, _validate_source_file, open_source_sql, validate_local_file_path
-from fused_engine.review import apply_beta_calibration, canonical_holdout_pair_key, certify_ltt_3zone_thresholds, detect_noisy_labels_confident_learning, fit_noise_aware_beta_calibration
+from fused_engine.ingest import (
+    CorruptedFileError,
+    EmptyFileError,
+    _validate_source_file,
+    open_source_sql,
+    validate_local_file_path,
+)
+from fused_engine.review import (
+    apply_beta_calibration,
+    canonical_holdout_pair_key,
+    certify_ltt_3zone_thresholds,
+    detect_noisy_labels_confident_learning,
+    fit_noise_aware_beta_calibration,
+)
 from fused_engine.schemas import (
     BetaCalibrationRequest,
     BetaCalibrationResponse,
@@ -36,7 +63,13 @@ from fused_engine.schemas import (
     LttThresholdsResponse,
 )
 from fused_engine.schemas.review_outputs import ReviewLabelSubmitRequest
-from fused_engine.sqlutil import canonical_source_name, escape_identifier, resolve_link_type, resolve_pair_id_col, sql_str
+from fused_engine.sqlutil import (
+    canonical_source_name,
+    escape_identifier,
+    resolve_link_type,
+    resolve_pair_id_col,
+    sql_str,
+)
 from fused_engine.storage.database import with_db_retry
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound, _uuid7_str, resolve_model_version
 from fused_engine.storage.store import ProjectStore
@@ -50,7 +83,9 @@ router = APIRouter(tags=["Review"])
 
 
 @router.post("/review/labels", response_model=LabelSubmitResponse, dependencies=[Depends(verify_token)])
-def submit_label(req: ReviewLabelSubmitRequest, store: ProjectStore = Depends(get_current_store)) -> LabelSubmitResponse:
+def submit_label(
+    req: ReviewLabelSubmitRequest, store: ProjectStore = Depends(get_current_store)
+) -> LabelSubmitResponse:
     canon_l = strip_src_norm_ci(canonical_source_name(req.src_l, lower=True)) or "default"
     canon_r = strip_src_norm_ci(canonical_source_name(req.src_r, lower=True)) or "default"
     if str(req.uid_l) == str(req.uid_r) and canon_l == canon_r:
@@ -61,14 +96,28 @@ def submit_label(req: ReviewLabelSubmitRequest, store: ProjectStore = Depends(ge
         with store.get_sqlite_session() as session:
             ls = session.get(LabelSet, req.label_set_id) if req.label_set_id else None
             if req.label_set_id and ls is None:
-                raise prob(status.HTTP_404_NOT_FOUND, "LABEL_SET_NOT_FOUND", f"Label set '{req.label_set_id}' not found", "Create or select an existing label set before submitting labels.")
+                raise prob(
+                    status.HTTP_404_NOT_FOUND,
+                    "LABEL_SET_NOT_FOUND",
+                    f"Label set '{req.label_set_id}' not found",
+                    "Create or select an existing label set before submitting labels.",
+                )
             rr = session.get(ReviewRound, req.round_id) if req.round_id is not None else None
             if req.round_id is not None and rr is None:
-                raise prob(status.HTTP_404_NOT_FOUND, "ROUND_NOT_FOUND", f"Review round '{req.round_id}' not found", "Start or select an existing review round before submitting labels.")
+                raise prob(
+                    status.HTTP_404_NOT_FOUND,
+                    "ROUND_NOT_FOUND",
+                    f"Review round '{req.round_id}' not found",
+                    "Start or select an existing review round before submitting labels.",
+                )
             canon_mv: str | None = None
             if req.model_version and (mv_raw := req.model_version.strip()):
                 canon_mv = mv.version if (mv := resolve_model_version(session, mv_raw)) is not None else None
-            blind_locked = (ls is not None and ls.kind == "holdout") or is_holdout_round(rr, ls.kind if ls is not None else None) or has_blind_locked_holdout_round(session)
+            blind_locked = (
+                (ls is not None and ls.kind == "holdout")
+                or is_holdout_round(rr, ls.kind if ls is not None else None)
+                or has_blind_locked_holdout_round(session)
+            )
             eff_scores_visible = False if blind_locked else bool(req.scores_visible)
             uid_l, src_l, uid_r, src_r = req.uid_l, canon_l, req.uid_r, canon_r
             if (src_l, uid_sort_key(uid_l)) > (src_r, uid_sort_key(uid_r)):
@@ -119,12 +168,22 @@ def _pick_import_src_col(col_map: Mapping[str, str], explicit_col: str | None, s
     return col_map.get(f"source_dataset_{side}") or col_map.get(f"src_{side}")
 
 
-def _resolve_import_source_and_note_exprs(col_map: dict[str, str], req: LabelImportRequest, store: ProjectStore) -> tuple[str, str, str]:
+def _resolve_import_source_and_note_exprs(
+    col_map: dict[str, str], req: LabelImportRequest, store: ProjectStore
+) -> tuple[str, str, str]:
     def_sl_sql, def_sr_sql = _default_import_source_sqls(store.read_config())
     sl_col = _pick_import_src_col(col_map, req.src_l_col, "l")
     sr_col = _pick_import_src_col(col_map, req.src_r_col, "r")
-    sl_expr = f"COALESCE(NULLIF(TRIM(CAST({escape_identifier(sl_col)} AS VARCHAR)), ''), {def_sl_sql})" if sl_col else def_sl_sql
-    sr_expr = f"COALESCE(NULLIF(TRIM(CAST({escape_identifier(sr_col)} AS VARCHAR)), ''), {def_sr_sql})" if sr_col else def_sr_sql
+    sl_expr = (
+        f"COALESCE(NULLIF(TRIM(CAST({escape_identifier(sl_col)} AS VARCHAR)), ''), {def_sl_sql})"
+        if sl_col
+        else def_sl_sql
+    )
+    sr_expr = (
+        f"COALESCE(NULLIF(TRIM(CAST({escape_identifier(sr_col)} AS VARCHAR)), ''), {def_sr_sql})"
+        if sr_col
+        else def_sr_sql
+    )
     norm_sl = f"COALESCE(NULLIF(regexp_replace(regexp_replace(LOWER(TRIM({sl_expr})), '^norm_', ''), '^src_', ''), ''), {def_sl_sql})"
     norm_sr = f"COALESCE(NULLIF(regexp_replace(regexp_replace(LOWER(TRIM({sr_expr})), '^norm_', ''), '^src_', ''), ''), {def_sr_sql})"
     note_col = col_map.get("note")
@@ -147,7 +206,12 @@ def _resolve_import_score_expr(con: Any, reader_sql: str, col_map: dict[str, str
     if bad := con.execute(
         f"SELECT {q_sc} FROM {reader_sql} WHERE {q_sc} IS NOT NULL AND TRY_CAST({q_sc} AS DOUBLE) IS NOT NULL AND (TRY_CAST({q_sc} AS DOUBLE) < 0.0 OR TRY_CAST({q_sc} AS DOUBLE) > 1.0 OR NOT isfinite(TRY_CAST({q_sc} AS DOUBLE))) LIMIT 1"  # noqa: S608
     ).fetchone():
-        raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "INVALID_LABEL_SCORE", f"Invalid clerical_match_score '{bad[0]}': values must be between 0.0 and 1.0.", "Ensure all clerical_match_score values are within [0.0, 1.0].")
+        raise prob(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "INVALID_LABEL_SCORE",
+            f"Invalid clerical_match_score '{bad[0]}': values must be between 0.0 and 1.0.",
+            "Ensure all clerical_match_score values are within [0.0, 1.0].",
+        )
     return (
         f"CASE WHEN {q_sc} IS NULL THEN NULL "
         f"WHEN isfinite(TRY_CAST({q_sc} AS DOUBLE)) THEN GREATEST(0.0::DOUBLE, LEAST(1.0::DOUBLE, TRY_CAST({q_sc} AS DOUBLE))) "
@@ -160,7 +224,11 @@ def _resolve_import_score_expr(con: Any, reader_sql: str, col_map: dict[str, str
 
 def _prepare_deduped_import(con: Any, req: LabelImportRequest, path: Path, store: ProjectStore) -> int:
     is_json = path.suffix.lower() in {".json", ".jsonl", ".ndjson"}
-    src_ctx = contextlib.nullcontext((None, f"read_json_auto({sql_str(path.as_posix())})")) if is_json else open_source_sql(con, path, store)
+    src_ctx = (
+        contextlib.nullcontext((None, f"read_json_auto({sql_str(path.as_posix())})"))
+        if is_json
+        else open_source_sql(con, path, store)
+    )
     with src_ctx as (_, reader_sql):
         col_map = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE FROM {reader_sql}").fetchall()}
         uid_l_col, uid_r_col = col_map.get(req.uid_l_col.lower()), col_map.get(req.uid_r_col.lower())
@@ -194,9 +262,16 @@ def _prepare_deduped_import(con: Any, req: LabelImportRequest, path: Path, store
             f"ELSE raw_uid_l > raw_uid_r END AS sw "
             f"FROM _fused_raw_labels WHERE raw_uid_l != '' AND raw_uid_r != '' AND NOT (raw_uid_l = raw_uid_r AND raw_src_l = raw_src_r))"
         )
-        if conflict := con.execute("SELECT src_l, uid_l, src_r, uid_r, MIN(score), MAX(score) FROM _fused_canon_labels GROUP BY 1,2,3,4 HAVING MIN(score) != MAX(score) LIMIT 1").fetchone():
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=f"Conflicting clerical_match_score for pair {conflict[0]}:{conflict[1]} - {conflict[2]}:{conflict[3]}: {conflict[4]} vs {conflict[5]}")
-        con.execute("CREATE OR REPLACE TEMP TABLE _fused_deduped_labels AS SELECT src_l, uid_l, src_r, uid_r, score, MAX(raw_note) AS note FROM _fused_canon_labels GROUP BY 1,2,3,4,5")
+        if conflict := con.execute(
+            "SELECT src_l, uid_l, src_r, uid_r, MIN(score), MAX(score) FROM _fused_canon_labels GROUP BY 1,2,3,4 HAVING MIN(score) != MAX(score) LIMIT 1"
+        ).fetchone():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Conflicting clerical_match_score for pair {conflict[0]}:{conflict[1]} - {conflict[2]}:{conflict[3]}: {conflict[4]} vs {conflict[5]}",
+            )
+        con.execute(
+            "CREATE OR REPLACE TEMP TABLE _fused_deduped_labels AS SELECT src_l, uid_l, src_r, uid_r, score, MAX(raw_note) AS note FROM _fused_canon_labels GROUP BY 1,2,3,4,5"
+        )
         return total_raw - int((con.execute("SELECT COUNT(*) FROM _fused_deduped_labels").fetchone() or (0,))[0])
 
 
@@ -209,19 +284,27 @@ def _validate_import_file(file_path: str) -> Path:
     return _validate_source_file(file_path)
 
 
-def _find_latest_holdout_set_and_round(session: Session, label_set_name: str | None = None) -> tuple[LabelSet | None, ReviewRound | None]:
+def _find_latest_holdout_set_and_round(
+    session: Session, label_set_name: str | None = None
+) -> tuple[LabelSet | None, ReviewRound | None]:
     ho_q = select(LabelSet).where(LabelSet.kind == "holdout")
     if label_set_name:
         ho_q = ho_q.where(LabelSet.name == label_set_name)
     ho_sets = list(session.scalars(ho_q.order_by(LabelSet.created_at.desc())))
     for cand in ho_sets:
-        rr = session.scalar(select(ReviewRound).where(ReviewRound.label_set_id == cand.id, ReviewRound.status != "aborted").order_by(ReviewRound.started_at.desc()))
+        rr = session.scalar(
+            select(ReviewRound)
+            .where(ReviewRound.label_set_id == cand.id, ReviewRound.status != "aborted")
+            .order_by(ReviewRound.started_at.desc())
+        )
         if rr is not None:
             return cand, rr
     return (ho_sets[0], None) if ho_sets else (None, None)
 
 
-def _find_or_create_holdout_import_target(session: Session, req: LabelImportRequest) -> tuple[LabelSet, ReviewRound | None]:
+def _find_or_create_holdout_import_target(
+    session: Session, req: LabelImportRequest
+) -> tuple[LabelSet, ReviewRound | None]:
     ls, rr = _find_latest_holdout_set_and_round(session, req.label_set_name)
     if ls is None:
         ls, rr = _find_latest_holdout_set_and_round(session)
@@ -235,28 +318,52 @@ def _find_or_create_holdout_import_target(session: Session, req: LabelImportRequ
 def _resolve_import_round_target(session: Session, req: LabelImportRequest) -> tuple[LabelSet, ReviewRound]:
     rr = session.get(ReviewRound, req.round_id)
     if rr is None:
-        raise prob(status.HTTP_404_NOT_FOUND, "ROUND_NOT_FOUND", f"Review round '{req.round_id}' not found.", "Specify an existing review round ID or omit round_id.")
+        raise prob(
+            status.HTTP_404_NOT_FOUND,
+            "ROUND_NOT_FOUND",
+            f"Review round '{req.round_id}' not found.",
+            "Specify an existing review round ID or omit round_id.",
+        )
     ls = session.get(LabelSet, rr.label_set_id)
     if ls is None:
-        raise prob(status.HTTP_404_NOT_FOUND, "LABEL_SET_NOT_FOUND", f"Label set '{rr.label_set_id}' not found.", "Ensure the round's label set exists.")
+        raise prob(
+            status.HTTP_404_NOT_FOUND,
+            "LABEL_SET_NOT_FOUND",
+            f"Label set '{rr.label_set_id}' not found.",
+            "Ensure the round's label set exists.",
+        )
     if ls.kind != req.kind:
-        raise prob(status.HTTP_409_CONFLICT, "LABEL_SET_KIND_CONFLICT", f"Label set '{ls.name}' already exists with kind '{ls.kind}'.", "Choose a different target round or matching import kind.")
+        raise prob(
+            status.HTTP_409_CONFLICT,
+            "LABEL_SET_KIND_CONFLICT",
+            f"Label set '{ls.name}' already exists with kind '{ls.kind}'.",
+            "Choose a different target round or matching import kind.",
+        )
     return ls, rr
 
 
-def _resolve_import_target_set_and_round(session: Session, req: LabelImportRequest) -> tuple[LabelSet, ReviewRound | None]:
+def _resolve_import_target_set_and_round(
+    session: Session, req: LabelImportRequest
+) -> tuple[LabelSet, ReviewRound | None]:
     if req.round_id:
         return _resolve_import_round_target(session, req)
     if req.kind == "holdout":
         return _find_or_create_holdout_import_target(session, req)
-    ls = session.scalar(select(LabelSet).where(LabelSet.name == req.label_set_name).order_by(LabelSet.created_at.desc()))
+    ls = session.scalar(
+        select(LabelSet).where(LabelSet.name == req.label_set_name).order_by(LabelSet.created_at.desc())
+    )
     if ls is None:
         ls = LabelSet(id=_uuid7_str(), name=req.label_set_name, kind="imported", created_at=datetime.now(UTC))
         session.add(ls)
         session.flush()
         return ls, None
     if ls.kind != req.kind:
-        raise prob(status.HTTP_409_CONFLICT, "LABEL_SET_KIND_CONFLICT", f"Label set '{req.label_set_name}' already exists with kind '{ls.kind}'.", "Choose a different label_set_name for imported labels.")
+        raise prob(
+            status.HTTP_409_CONFLICT,
+            "LABEL_SET_KIND_CONFLICT",
+            f"Label set '{req.label_set_name}' already exists with kind '{ls.kind}'.",
+            "Choose a different label_set_name for imported labels.",
+        )
     return ls, None
 
 
@@ -273,7 +380,9 @@ def _source_align_variants(raw_src: str, norm_src: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys((norm_src, f"'{norm_src}", low, f"'{low}", f"'src_{norm_src}", f"'norm_{norm_src}")))
 
 
-def _register_pair_align_variants(out: dict[tuple[str, str, str, str], tuple[str, str, str, str]], sl: str, ul: str, sr: str, ur: str) -> None:
+def _register_pair_align_variants(
+    out: dict[tuple[str, str, str, str], tuple[str, str, str, str]], sl: str, ul: str, sr: str, ur: str
+) -> None:
     nsl = canonical_source_name(sl.lower()) or "default"
     nsr = canonical_source_name(sr.lower()) or "default"
     canon = canonical_holdout_pair_key(sl, ul, sr, ur)[:4]
@@ -298,7 +407,9 @@ def _build_holdout_pair_align_map(rr: ReviewRound | None) -> dict[tuple[str, str
     return out
 
 
-def _bulk_insert_imported_labels(con: Any, session: Session, ls: LabelSet, rr: ReviewRound | None, mv_ver: str | None, file_name: str) -> tuple[int, int, int]:
+def _bulk_insert_imported_labels(
+    con: Any, session: Session, ls: LabelSet, rr: ReviewRound | None, mv_ver: str | None, file_name: str
+) -> tuple[int, int, int]:
     ls_id = str(ls.id)
     is_holdout = ls.kind == "holdout"
     target_rid = str(rr.id) if (is_holdout and rr is not None) else None
@@ -344,18 +455,32 @@ def _bulk_insert_imported_labels(con: Any, session: Session, ls: LabelSet, rr: R
     return total_imported, pos_cnt, neg_cnt
 
 
-def _canon_round_pair_key(sl: str, ul: str, sr: str, ur: str, def_src: str, *, single_src: bool) -> tuple[tuple[str, str], tuple[str, str]]:
-    s_a = def_src if single_src and (not sl or sl.strip().lower() == "default") else (canonical_source_name(sl.strip().lower()) or "default")
-    s_b = def_src if single_src and (not sr or sr.strip().lower() == "default") else (canonical_source_name(sr.strip().lower()) or "default")
+def _canon_round_pair_key(
+    sl: str, ul: str, sr: str, ur: str, def_src: str, *, single_src: bool
+) -> tuple[tuple[str, str], tuple[str, str]]:
+    s_a = (
+        def_src
+        if single_src and (not sl or sl.strip().lower() == "default")
+        else (canonical_source_name(sl.strip().lower()) or "default")
+    )
+    s_b = (
+        def_src
+        if single_src and (not sr or sr.strip().lower() == "default")
+        else (canonical_source_name(sr.strip().lower()) or "default")
+    )
     ka, kb = (s_a, ul), (s_b, ur)
     return (ka, kb) if ka <= kb else (kb, ka)
 
 
-def _parse_record_id_to_canon_key(rec_id: str, def_src: str, known_sources: set[str], *, single_src: bool) -> tuple[tuple[str, str], tuple[str, str]] | None:
+def _parse_record_id_to_canon_key(
+    rec_id: str, def_src: str, known_sources: set[str], *, single_src: bool
+) -> tuple[tuple[str, str], tuple[str, str]] | None:
     if parsed := _parse_pair_band_key(rec_id):
         return _canon_round_pair_key(*parsed, def_src, single_src=single_src)
     if pair := split_pair_id(rec_id, known_sources=known_sources, single_source=single_src):
-        return _canon_round_pair_key(str(pair[0] or def_src), str(pair[1]), str(pair[2] or def_src), str(pair[3]), def_src, single_src=single_src)
+        return _canon_round_pair_key(
+            str(pair[0] or def_src), str(pair[1]), str(pair[2] or def_src), str(pair[3]), def_src, single_src=single_src
+        )
     return None
 
 
@@ -368,8 +493,16 @@ def _sync_imported_holdout_round(session: Session, rr: ReviewRound | None, store
     single_src = len(srcs) <= 1 and resolve_link_type(dict(cfg), max(1, len(srcs))) == "dedupe_only"
     def_src = canonical_source_name(str(srcs[0].get("name") or "default")).lower() if single_src and srcs else "default"
     known_sources = known_sources_from_cfg(cfg)
-    rows = session.execute(text("SELECT src_l, uid_l, src_r, uid_r FROM labels_current WHERE label_set_id = :lsid AND round_id = :rid AND clerical_match_score IS NOT NULL"), {"lsid": rr.label_set_id, "rid": rr.id}).all()
-    decided_keys = {_canon_round_pair_key(str(sl or ""), str(ul), str(sr or ""), str(ur), def_src, single_src=single_src) for sl, ul, sr, ur in rows}
+    rows = session.execute(
+        text(
+            "SELECT src_l, uid_l, src_r, uid_r FROM labels_current WHERE label_set_id = :lsid AND round_id = :rid AND clerical_match_score IS NOT NULL"
+        ),
+        {"lsid": rr.label_set_id, "rid": rr.id},
+    ).all()
+    decided_keys = {
+        _canon_round_pair_key(str(sl or ""), str(ul), str(sr or ""), str(ur), def_src, single_src=single_src)
+        for sl, ul, sr, ur in rows
+    }
     record_ids = [str(x) for x in (rr.record_ids_json or [])]
     first_unlabeled, decided_indices = len(record_ids), list[int]()
     for idx, rec_id in enumerate(record_ids):
@@ -379,7 +512,10 @@ def _sync_imported_holdout_round(session: Session, rr: ReviewRound | None, store
         elif first_unlabeled == len(record_ids):
             first_unlabeled = idx
     rr.current_index = first_unlabeled
-    rr.metrics_delta_json = {**(dict(rr.metrics_delta_json) if isinstance(rr.metrics_delta_json, Mapping) else {}), "decided_indices": decided_indices}
+    rr.metrics_delta_json = {
+        **(dict(rr.metrics_delta_json) if isinstance(rr.metrics_delta_json, Mapping) else {}),
+        "decided_indices": decided_indices,
+    }
     flag_modified(rr, "metrics_delta_json")
     completed_now = False
     if record_ids and len(decided_indices) >= len(record_ids):
@@ -414,7 +550,14 @@ def import_labels(req: LabelImportRequest, store: ProjectStore = Depends(get_cur
                 session.commit()
                 store.set_table_count("labels", count_decided_labels(session))
                 invalidate_cache_sync("charts")
-                return LabelImportResponse(status="imported", label_set_id=str(ls.id), imported_count=total_imported, skipped_count=skipped_count, positive_count=pos_cnt, negative_count=neg_cnt), ho_completed
+                return LabelImportResponse(
+                    status="imported",
+                    label_set_id=str(ls.id),
+                    imported_count=total_imported,
+                    skipped_count=skipped_count,
+                    positive_count=pos_cnt,
+                    negative_count=neg_cnt,
+                ), ho_completed
 
         resp, should_backup = _save()
         if should_backup:
@@ -422,11 +565,28 @@ def import_labels(req: LabelImportRequest, store: ProjectStore = Depends(get_cur
         return resp
     finally:
         with contextlib.suppress(Exception):
-            con.execute("DROP TABLE IF EXISTS _fused_raw_labels; DROP TABLE IF EXISTS _fused_canon_labels; DROP TABLE IF EXISTS _fused_deduped_labels")
+            con.execute(
+                "DROP TABLE IF EXISTS _fused_raw_labels; DROP TABLE IF EXISTS _fused_canon_labels; DROP TABLE IF EXISTS _fused_deduped_labels"
+            )
         con.close()
 
 
-_INT_SQL_TYPES = frozenset({"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "INT", "INT4", "INT8"})
+_INT_SQL_TYPES = frozenset(
+    {
+        "TINYINT",
+        "SMALLINT",
+        "INTEGER",
+        "BIGINT",
+        "HUGEINT",
+        "UTINYINT",
+        "USMALLINT",
+        "UINTEGER",
+        "UBIGINT",
+        "INT",
+        "INT4",
+        "INT8",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,11 +633,15 @@ def _infer_single_label_src(cfg: Mapping[str, Any] | None, raw_rows: Sequence[An
         srcs = known_sources_from_cfg(dict(cfg))
         if len(srcs) == 1 and resolve_link_type(dict(cfg), 1) == "dedupe_only":
             return strip_src_norm_ci(next(iter(srcs))) or None
-    non_def = {s for r in raw_rows for raw_s in (r[1], r[3]) if (s := strip_src_norm_ci(str(raw_s or ""))) and s != "default"}
+    non_def = {
+        s for r in raw_rows for raw_s in (r[1], r[3]) if (s := strip_src_norm_ci(str(raw_s or ""))) and s != "default"
+    }
     return next(iter(non_def)) if len(non_def) == 1 else None
 
 
-def _canon_label_dedup_key(uid_l: str, src_l: str, uid_r: str, src_r: str, single_src: str | None) -> tuple[str, str, str, str]:
+def _canon_label_dedup_key(
+    uid_l: str, src_l: str, uid_r: str, src_r: str, single_src: str | None
+) -> tuple[str, str, str, str]:
     sl = strip_src_norm_ci(src_l)
     sr = strip_src_norm_ci(src_r)
     fb = single_src or "default"
@@ -512,7 +676,9 @@ def _query_non_holdout_label_rows(session: Session, label_set_id: str | None) ->
     return list(session.execute(text(sql)).all())
 
 
-def _fetch_decided_labels(session: Session, label_set_id: str | None, *, cfg: Mapping[str, Any] | None = None) -> list[tuple[str, str, str, str, float, str | None, str | None]]:
+def _fetch_decided_labels(
+    session: Session, label_set_id: str | None, *, cfg: Mapping[str, Any] | None = None
+) -> list[tuple[str, str, str, str, float, str | None, str | None]]:
     raw_rows = _query_non_holdout_label_rows(session, label_set_id)
     if not raw_rows:
         return []
@@ -533,9 +699,16 @@ def _fetch_decided_labels(session: Session, label_set_id: str | None, *, cfg: Ma
     return [item[2] for item in kept]
 
 
-def _query_scored_features(con: Any, scored_src: str, lbl_rows: list[tuple[str, str, str, str, float, str | None, str | None]], preferred_uid: str | None) -> dict[int, tuple[float, tuple[float, ...]]]:
+def _query_scored_features(
+    con: Any,
+    scored_src: str,
+    lbl_rows: list[tuple[str, str, str, str, float, str | None, str | None]],
+    preferred_uid: str | None,
+) -> dict[int, tuple[float, tuple[float, ...]]]:
     is_tbl = not scored_src.lstrip().lower().startswith("read_parquet")
-    desc_rows = con.execute(f"DESCRIBE {escape_identifier(scored_src.strip(chr(34)))}" if is_tbl else f"DESCRIBE FROM {scored_src}").fetchall()
+    desc_rows = con.execute(
+        f"DESCRIBE {escape_identifier(scored_src.strip(chr(34)))}" if is_tbl else f"DESCRIBE FROM {scored_src}"
+    ).fetchall()
     cols = [str(r[0]) for r in desc_rows]
     col_types = {str(r[0]).lower(): str(r[1]).strip().upper() for r in desc_rows}
     ul_col = resolve_pair_id_col(cols, "l", preferred_uid=preferred_uid, default="unique_id_l") or "unique_id_l"
@@ -544,7 +717,18 @@ def _query_scored_features(con: Any, scored_src: str, lbl_rows: list[tuple[str, 
     mw_col = next((c for c in cols if c.lower() == "match_weight"), None)
     gamma_cols = sorted(c for c in cols if c.lower().startswith("gamma_"))
     alias = f"_fuse_stack_c_{uuid.uuid4().hex[:8]}"
-    con.register(alias, pa.table({"_idx": list(range(len(lbl_rows))), "uid_l": [r[0] for r in lbl_rows], "src_l": [r[1] for r in lbl_rows], "uid_r": [r[2] for r in lbl_rows], "src_r": [r[3] for r in lbl_rows]}))
+    con.register(
+        alias,
+        pa.table(
+            {
+                "_idx": list(range(len(lbl_rows))),
+                "uid_l": [r[0] for r in lbl_rows],
+                "src_l": [r[1] for r in lbl_rows],
+                "uid_r": [r[2] for r in lbl_rows],
+                "src_r": [r[3] for r in lbl_rows],
+            }
+        ),
+    )
     try:
         q_a = escape_identifier(alias)
         t_l, t_r = col_types.get(ul_col.lower(), ""), col_types.get(ur_col.lower(), "")
@@ -562,7 +746,9 @@ def _query_scored_features(con: Any, scored_src: str, lbl_rows: list[tuple[str, 
         out: dict[int, tuple[float, tuple[float, ...]]] = {}
         for row in con.execute(sql).fetchall():
             p_clean, w_clean = _to_prob_and_weight(row[1], row[2])
-            gammas = tuple(float(v) if isinstance(v, (int, float)) and math.isfinite(float(v)) else 0.0 for v in row[3:])
+            gammas = tuple(
+                float(v) if isinstance(v, (int, float)) and math.isfinite(float(v)) else 0.0 for v in row[3:]
+            )
             out[int(row[0])] = (p_clean, (w_clean, *gammas))
         return out
     finally:
@@ -570,7 +756,9 @@ def _query_scored_features(con: Any, scored_src: str, lbl_rows: list[tuple[str, 
             con.unregister(alias)
 
 
-def _load_labeled_scored_pairs(store: ProjectStore, session: Session, *, label_set_id: str | None, model_version: str | None) -> tuple[ModelVersion | None, list[_LabeledScoredPair]]:
+def _load_labeled_scored_pairs(
+    store: ProjectStore, session: Session, *, label_set_id: str | None, model_version: str | None
+) -> tuple[ModelVersion | None, list[_LabeledScoredPair]]:
     mv = get_model_version(session, model_version)
     mv_ver = mv.version if mv is not None else None
     cfg = store.read_config()
@@ -587,14 +775,27 @@ def _load_labeled_scored_pairs(store: ProjectStore, session: Session, *, label_s
     finally:
         con.close()
     pairs = [
-        _LabeledScoredPair(uid_l=r[0], src_l=r[1], uid_r=r[2], src_r=r[3], clerical_match_score=r[4], binary_label=1 if r[4] >= 0.5 else 0, predicted_probability=matched[i][0], features=matched[i][1], label_set_id=r[5], round_id=r[6])
+        _LabeledScoredPair(
+            uid_l=r[0],
+            src_l=r[1],
+            uid_r=r[2],
+            src_r=r[3],
+            clerical_match_score=r[4],
+            binary_label=1 if r[4] >= 0.5 else 0,
+            predicted_probability=matched[i][0],
+            features=matched[i][1],
+            label_set_id=r[5],
+            round_id=r[6],
+        )
         for i, r in enumerate(lbl_rows)
         if i in matched
     ]
     return mv, pairs
 
 
-def _calibration_reliability(probs: Sequence[float], ys: Sequence[int], bins: int) -> tuple[float, float, list[CalibrationReliabilityBin]]:
+def _calibration_reliability(
+    probs: Sequence[float], ys: Sequence[int], bins: int
+) -> tuple[float, float, list[CalibrationReliabilityBin]]:
     n = len(probs)
     brier = sum((p - float(y)) ** 2 for p, y in zip(probs, ys, strict=True)) / n
     buckets: list[list[tuple[float, int]]] = [[] for _ in range(bins)]
@@ -610,11 +811,21 @@ def _calibration_reliability(probs: Sequence[float], ys: Sequence[int], bins: in
         mean_p = sum(p for p, _ in bkt) / cnt
         emp_r = sum(y for _, y in bkt) / cnt
         ece += (cnt / n) * abs(mean_p - emp_r)
-        rel_bins.append(CalibrationReliabilityBin(bin_lower=round(i / bins, 6), bin_upper=round((i + 1) / bins, 6), count=cnt, mean_predicted=round(mean_p, 6), empirical_positive_rate=round(emp_r, 6)))
+        rel_bins.append(
+            CalibrationReliabilityBin(
+                bin_lower=round(i / bins, 6),
+                bin_upper=round((i + 1) / bins, 6),
+                count=cnt,
+                mean_predicted=round(mean_p, 6),
+                empirical_positive_rate=round(emp_r, 6),
+            )
+        )
     return round(min(1.0, ece), 6), round(min(1.0, brier), 6), rel_bins
 
 
-def _zone_empirical_stats(probs: Sequence[float], ys: Sequence[int], weights: Sequence[float] | None, tau_lo: float, tau_hi: float) -> tuple[int, int, int, float | None, float | None]:
+def _zone_empirical_stats(
+    probs: Sequence[float], ys: Sequence[int], weights: Sequence[float] | None, tau_lo: float, tau_hi: float
+) -> tuple[int, int, int, float | None, float | None]:
     ws = [1.0] * len(probs) if weights is None else list(weights)
     n_rej = n_clr = n_acc = 0
     w_acc = w_fp = w_rej = w_fn = 0.0
@@ -645,14 +856,20 @@ def _apply_saved_beta(mv: ModelVersion | None, raw_probs: Sequence[float]) -> li
 
 @router.get("/review/label-noise", response_model=LabelNoiseResponse, dependencies=[Depends(verify_token)])
 def get_label_noise(
-    label_set_id: str | None = None, model_version: str | None = None, folds: int = Query(default=5, ge=2, le=20), l2: float = Query(default=2.0, ge=0.0, le=1000.0), store: ProjectStore = Depends(get_current_store)
+    label_set_id: str | None = None,
+    model_version: str | None = None,
+    folds: int = Query(default=5, ge=2, le=20),
+    l2: float = Query(default=2.0, ge=0.0, le=1000.0),
+    store: ProjectStore = Depends(get_current_store),
 ) -> LabelNoiseResponse:
     with store.get_sqlite_session() as session:
         mv, rows = _load_labeled_scored_pairs(store, session, label_set_id=label_set_id, model_version=model_version)
         mv_ver = mv.version if mv is not None else model_version
         if not rows:
             return LabelNoiseResponse(model_version=mv_ver, total_labeled=0, suspected_count=0, items=[])
-        keep_mask, self_conf = detect_noisy_labels_confident_learning([r.features for r in rows], [r.binary_label for r in rows], folds=folds, l2=l2)
+        keep_mask, self_conf = detect_noisy_labels_confident_learning(
+            [r.features for r in rows], [r.binary_label for r in rows], folds=folds, l2=l2
+        )
         items = [
             LabelNoiseItem(
                 uid_l=r.uid_l,
@@ -669,20 +886,36 @@ def get_label_noise(
             for r, keep, conf in zip(rows, keep_mask, self_conf, strict=True)
         ]
         items.sort(key=lambda it: (not it.suspected_mislabel, it.self_confidence))
-        return LabelNoiseResponse(model_version=mv_ver, total_labeled=len(items), suspected_count=sum(1 for it in items if it.suspected_mislabel), items=items)
+        return LabelNoiseResponse(
+            model_version=mv_ver,
+            total_labeled=len(items),
+            suspected_count=sum(1 for it in items if it.suspected_mislabel),
+            items=items,
+        )
 
 
 @router.post("/review/calibrate-beta", response_model=BetaCalibrationResponse, dependencies=[Depends(verify_token)])
-def calibrate_beta(req: BetaCalibrationRequest, store: ProjectStore = Depends(get_current_store)) -> BetaCalibrationResponse:
+def calibrate_beta(
+    req: BetaCalibrationRequest, store: ProjectStore = Depends(get_current_store)
+) -> BetaCalibrationResponse:
     @with_db_retry()
     def _run() -> BetaCalibrationResponse:
         with store.get_sqlite_session() as session:
-            mv, rows = _load_labeled_scored_pairs(store, session, label_set_id=req.label_set_id, model_version=req.model_version)
+            mv, rows = _load_labeled_scored_pairs(
+                store, session, label_set_id=req.label_set_id, model_version=req.model_version
+            )
             if req.exclude_suspected_mislabels and rows:
-                keep_mask, _ = detect_noisy_labels_confident_learning([r.features for r in rows], [r.binary_label for r in rows])
+                keep_mask, _ = detect_noisy_labels_confident_learning(
+                    [r.features for r in rows], [r.binary_label for r in rows]
+                )
                 rows = [r for r, keep in zip(rows, keep_mask, strict=True) if keep]
             if not rows:
-                raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "INSUFFICIENT_LABELS", "No scored clerical labels available for Beta calibration.", "Label candidate pairs and run predictions before calibrating.")
+                raise prob(
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    "INSUFFICIENT_LABELS",
+                    "No scored clerical labels available for Beta calibration.",
+                    "Label candidate pairs and run predictions before calibrating.",
+                )
             raw_probs = [r.predicted_probability for r in rows]
             ys = [r.binary_label for r in rows]
             a, b, c, eta = fit_noise_aware_beta_calibration(raw_probs, ys, max_eta=req.max_eta)
@@ -729,24 +962,58 @@ def calibrate_beta(req: BetaCalibrationRequest, store: ProjectStore = Depends(ge
 
 
 @router.post("/review/ltt-thresholds", response_model=LttThresholdsResponse, dependencies=[Depends(verify_token)])
-def certify_ltt_thresholds_endpoint(req: LttThresholdsRequest, store: ProjectStore = Depends(get_current_store)) -> LttThresholdsResponse:
+def certify_ltt_thresholds_endpoint(
+    req: LttThresholdsRequest, store: ProjectStore = Depends(get_current_store)
+) -> LttThresholdsResponse:
     @with_db_retry()
     def _run() -> LttThresholdsResponse:
         with store.get_sqlite_session() as session:
-            mv, rows = _load_labeled_scored_pairs(store, session, label_set_id=req.label_set_id, model_version=req.model_version)
+            mv, rows = _load_labeled_scored_pairs(
+                store, session, label_set_id=req.label_set_id, model_version=req.model_version
+            )
             if not rows:
-                raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "INSUFFICIENT_LABELS", "No scored clerical labels available for LTT certification.", "Label candidate pairs and run predictions before certifying LTT thresholds.")
+                raise prob(
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    "INSUFFICIENT_LABELS",
+                    "No scored clerical labels available for LTT certification.",
+                    "Label candidate pairs and run predictions before certifying LTT thresholds.",
+                )
             raw_probs = [r.predicted_probability for r in rows]
             ys = [r.binary_label for r in rows]
             cal_probs = _apply_saved_beta(mv, raw_probs) if req.use_beta_calibration else raw_probs
             try:
-                certified = certify_ltt_3zone_thresholds(cal_probs, ys, alpha_fdr=req.alpha_fdr, alpha_fnr=req.alpha_fnr, delta=req.delta, grid_steps=req.grid_steps, upper_grid=req.upper_grid, lower_grid=req.lower_grid, weights=req.weights)
+                certified = certify_ltt_3zone_thresholds(
+                    cal_probs,
+                    ys,
+                    alpha_fdr=req.alpha_fdr,
+                    alpha_fnr=req.alpha_fnr,
+                    delta=req.delta,
+                    grid_steps=req.grid_steps,
+                    upper_grid=req.upper_grid,
+                    lower_grid=req.lower_grid,
+                    weights=req.weights,
+                )
             except ValueError as exc:
-                raise prob(status.HTTP_422_UNPROCESSABLE_CONTENT, "INVALID_LTT_PARAMS", str(exc), "Verify LTT grid, alpha/delta, and weights parameters.") from exc
+                raise prob(
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    "INVALID_LTT_PARAMS",
+                    str(exc),
+                    "Verify LTT grid, alpha/delta, and weights parameters.",
+                ) from exc
             alpha = max(req.alpha_fdr, req.alpha_fnr)
             mv_ver = mv.version if mv is not None else req.model_version
             if certified is None:
-                return LttThresholdsResponse(model_version=mv_ver, certified=False, sample_count=len(rows), alpha=alpha, alpha_fdr=req.alpha_fdr, alpha_fnr=req.alpha_fnr, delta=req.delta, clerical_count=len(rows), persisted=False)
+                return LttThresholdsResponse(
+                    model_version=mv_ver,
+                    certified=False,
+                    sample_count=len(rows),
+                    alpha=alpha,
+                    alpha_fdr=req.alpha_fdr,
+                    alpha_fnr=req.alpha_fnr,
+                    delta=req.delta,
+                    clerical_count=len(rows),
+                    persisted=False,
+                )
             tau_lo, tau_hi = certified
             n_rej, n_clr, n_acc, emp_fdr, emp_fnr = _zone_empirical_stats(cal_probs, ys, req.weights, tau_lo, tau_hi)
             now = datetime.now(UTC)

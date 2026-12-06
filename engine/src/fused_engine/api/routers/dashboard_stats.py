@@ -69,9 +69,17 @@ def _tally_ht_band_outcomes(scored_rows: Sequence[Mapping[str, Any]], threshold_
 
 
 def _has_valid_ht_strata(pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> bool:
-    if not pops or not counts or not any(v > 0.0 for v in pops.values()) or any(pops.get(b, 0.0) <= 0.0 for b in counts):
+    if (
+        not pops
+        or not counts
+        or not any(v > 0.0 for v in pops.values())
+        or any(pops.get(b, 0.0) <= 0.0 for b in counts)
+    ):
         return False
-    return not any(n_pop > 0.0 and (counts.get(b, [0])[0] == 0 or (n_pop > counts[b][0] and counts[b][0] < 2)) for b, n_pop in pops.items())
+    return not any(
+        n_pop > 0.0 and (counts.get(b, [0])[0] == 0 or (n_pop > counts[b][0] and counts[b][0] < 2))
+        for b, n_pop in pops.items()
+    )
 
 
 def _ht_weighted_totals(pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> tuple[float, float, bool]:
@@ -88,7 +96,9 @@ def _ht_weighted_totals(pops: Mapping[int, float], counts: Mapping[int, list[int
     return tp_hat, err_hat, incomplete
 
 
-def _ht_confusion_totals(pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> tuple[float, float, float, bool]:
+def _ht_confusion_totals(
+    pops: Mapping[int, float], counts: Mapping[int, list[int]]
+) -> tuple[float, float, float, bool]:
     tp_hat, fp_hat, fn_hat, incomplete = 0.0, 0.0, 0.0, False
     for b, (n_h, tp_h, fp_h, fn_h) in counts.items():
         n_pop = pops.get(b, 0.0)
@@ -101,7 +111,9 @@ def _ht_confusion_totals(pops: Mapping[int, float], counts: Mapping[int, list[in
     return tp_hat, fp_hat, fn_hat, incomplete
 
 
-def _ht_two_group_variance(pops: Mapping[int, float], counts_2g: Mapping[int, tuple[int, int, int]], g1: float, g2: float) -> float:
+def _ht_two_group_variance(
+    pops: Mapping[int, float], counts_2g: Mapping[int, tuple[int, int, int]], g1: float, g2: float
+) -> float:
     var = 0.0
     for b, (n_h, c1, c2) in counts_2g.items():
         n_pop = max(pops[b], float(n_h))
@@ -113,27 +125,39 @@ def _ht_two_group_variance(pops: Mapping[int, float], counts_2g: Mapping[int, tu
     return var
 
 
-def ht_linearized_f1_variance(pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, err_hat: float, denom: float) -> float:
+def ht_linearized_f1_variance(
+    pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, err_hat: float, denom: float
+) -> float:
     denom_sq = denom * denom
-    return _ht_two_group_variance(pops, {b: (c[0], c[1], c[2]) for b, c in counts.items()}, (2.0 * err_hat) / denom_sq, (-2.0 * tp_hat) / denom_sq)
+    return _ht_two_group_variance(
+        pops, {b: (c[0], c[1], c[2]) for b, c in counts.items()}, (2.0 * err_hat) / denom_sq, (-2.0 * tp_hat) / denom_sq
+    )
 
 
-def ht_linearized_precision_variance(pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, fp_hat: float) -> float:
+def ht_linearized_precision_variance(
+    pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, fp_hat: float
+) -> float:
     """Woodruff linearized stratified SRS variance for Precision over (n_h, tp_h, fp_h[, fn_h]) stratum tallies."""
     denom = tp_hat + fp_hat
     if denom <= 0.0:
         return 0.0
     denom_sq = denom * denom
-    return _ht_two_group_variance(pops, {b: (c[0], c[1], c[2]) for b, c in counts.items()}, fp_hat / denom_sq, -tp_hat / denom_sq)
+    return _ht_two_group_variance(
+        pops, {b: (c[0], c[1], c[2]) for b, c in counts.items()}, fp_hat / denom_sq, -tp_hat / denom_sq
+    )
 
 
-def ht_linearized_recall_variance(pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, fn_hat: float) -> float:
+def ht_linearized_recall_variance(
+    pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, fn_hat: float
+) -> float:
     """Woodruff linearized stratified SRS variance for Recall over (n_h, tp_h, fp_h, fn_h) stratum tallies."""
     denom = tp_hat + fn_hat
     if denom <= 0.0:
         return 0.0
     denom_sq = denom * denom
-    return _ht_two_group_variance(pops, {b: (c[0], c[1], c[3]) for b, c in counts.items()}, fn_hat / denom_sq, -tp_hat / denom_sq)
+    return _ht_two_group_variance(
+        pops, {b: (c[0], c[1], c[3]) for b, c in counts.items()}, fn_hat / denom_sq, -tp_hat / denom_sq
+    )
 
 
 def _cf_clamp(val: float) -> float:
@@ -282,7 +306,16 @@ def _has_incomplete_count(pops: Mapping[int, float], counts: Mapping[int, list[i
     return any(pops.get(b, 0.0) > c[0] and c[col_idx] > 0 for b, c in counts.items())
 
 
-def _combine_kg_and_ws_bounds(est: float, tp_hat: float, denom: float, kg_bounds: tuple[float, float] | None, e_zero: float, has_inc_err: bool, *, is_f1: bool) -> tuple[float | None, tuple[float, float, float] | None]:
+def _combine_kg_and_ws_bounds(
+    est: float,
+    tp_hat: float,
+    denom: float,
+    kg_bounds: tuple[float, float] | None,
+    e_zero: float,
+    has_inc_err: bool,
+    *,
+    is_f1: bool,
+) -> tuple[float | None, tuple[float, float, float] | None]:
     if e_zero <= 0.0:
         if kg_bounds is None:
             return None, None
@@ -297,11 +330,15 @@ def _combine_kg_and_ws_bounds(est: float, tp_hat: float, denom: float, kg_bounds
         hw = round(max(0.0, hi - lo) / 2.0, 4)
         return hw, (lo, hi, hw)
     lo = round(max(0.0, ws_lo), 4)
-    hi = round(min(1.0, kg_bounds[1]), 4) if kg_bounds is not None else (1.0 if has_inc_err else round(min(1.0, est), 4))
+    hi = (
+        round(min(1.0, kg_bounds[1]), 4) if kg_bounds is not None else (1.0 if has_inc_err else round(min(1.0, est), 4))
+    )
     return None, (lo, hi, round(max(0.0, hi - lo) / 2.0, 4))
 
 
-def compute_ht_f1_ci95_bounds(scored_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float) -> tuple[float | None, tuple[float, float, float] | None]:
+def compute_ht_f1_ci95_bounds(
+    scored_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float
+) -> tuple[float | None, tuple[float, float, float] | None]:
     pops = {i: float(v) for i, v in enumerate(band_populations)}
     counts = _tally_ht_band_outcomes(scored_rows, threshold_w)
     if not _has_valid_ht_strata(pops, counts):
@@ -315,14 +352,18 @@ def compute_ht_f1_ci95_bounds(scored_rows: Sequence[Mapping[str, Any]], band_pop
         v = round(max(0.0, min(1.0, f1_hat)), 4)
         return 0.0, (v, v, 0.0)
     n_tot = sum(c[0] for c in counts.values())
-    var_f1 = ht_linearized_f1_variance(pops, counts, tp_hat, err_hat, denom) if (tp_hat > 0.0 and err_hat > 0.0) else 0.0
+    var_f1 = (
+        ht_linearized_f1_variance(pops, counts, tp_hat, err_hat, denom) if (tp_hat > 0.0 and err_hat > 0.0) else 0.0
+    )
     kg_bounds = _korn_graubard_ci95(f1_hat, var_f1, n_tot, len(counts))
     e_zero = _ht_zero_hit_fn_upper_95(pops, counts)
     has_inc_err = _has_incomplete_count(pops, counts, 2)
     return _combine_kg_and_ws_bounds(f1_hat, tp_hat, denom, kg_bounds, e_zero, has_inc_err, is_f1=True)
 
 
-def _compute_precision_ci95(pops: Mapping[int, float], counts: Mapping[int, list[int]], tp_hat: float, fp_hat: float, incomplete: bool) -> tuple[float, float, float] | None:
+def _compute_precision_ci95(
+    pops: Mapping[int, float], counts: Mapping[int, list[int]], tp_hat: float, fp_hat: float, incomplete: bool
+) -> tuple[float, float, float] | None:
     denom_p = tp_hat + fp_hat
     if denom_p <= 0.0:
         return None if incomplete else (0.0, 0.0, 0.0)
@@ -338,7 +379,9 @@ def _compute_precision_ci95(pops: Mapping[int, float], counts: Mapping[int, list
     return _combine_kg_and_ws_bounds(p_hat, tp_hat, denom_p, kg_bounds, e_zero_fp, has_inc_fp, is_f1=False)[1]
 
 
-def _compute_recall_ci95(pops: Mapping[int, float], counts: Mapping[int, list[int]], tp_hat: float, fn_hat: float, incomplete: bool) -> tuple[float, float, float] | None:
+def _compute_recall_ci95(
+    pops: Mapping[int, float], counts: Mapping[int, list[int]], tp_hat: float, fn_hat: float, incomplete: bool
+) -> tuple[float, float, float] | None:
     denom_r = tp_hat + fn_hat
     if denom_r <= 0.0:
         return None if incomplete else (0.0, 0.0, 0.0)
@@ -349,12 +392,16 @@ def _compute_recall_ci95(pops: Mapping[int, float], counts: Mapping[int, list[in
     n_tot = sum(c[0] for c in counts.values())
     var_r = ht_linearized_recall_variance(pops, counts, tp_hat, fn_hat) if (tp_hat > 0.0 and fn_hat > 0.0) else 0.0
     kg_bounds = _korn_graubard_ci95(r_hat, var_r, n_tot, len(counts))
-    e_zero = _ht_zero_hit_fn_upper_95(pops, {b: [c[0], c[1], c[3]] for b, c in counts.items() if (c[0] - c[1] - c[2] - c[3]) > 0})
+    e_zero = _ht_zero_hit_fn_upper_95(
+        pops, {b: [c[0], c[1], c[3]] for b, c in counts.items() if (c[0] - c[1] - c[2] - c[3]) > 0}
+    )
     has_inc_fn = _has_incomplete_count(pops, counts, 3)
     return _combine_kg_and_ws_bounds(r_hat, tp_hat, denom_r, kg_bounds, e_zero, has_inc_fn, is_f1=False)[1]
 
 
-def compute_ht_precision_recall_ci95(scored_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None]:
+def compute_ht_precision_recall_ci95(
+    scored_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float
+) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None]:
     pops = {i: float(v) for i, v in enumerate(band_populations)}
     counts = _tally_ht_band_confusion(scored_rows, threshold_w)
     if not _has_valid_ht_strata(pops, counts):
@@ -365,7 +412,11 @@ def compute_ht_precision_recall_ci95(scored_rows: Sequence[Mapping[str, Any]], b
     return prec_ci, rec_ci
 
 
-def _tally_unsure_by_band(unsure_rows: Sequence[Mapping[str, Any]], threshold_w: float, missing_unsure_by_band: Mapping[int, int] | None = None) -> dict[int, list[int]]:
+def _tally_unsure_by_band(
+    unsure_rows: Sequence[Mapping[str, Any]],
+    threshold_w: float,
+    missing_unsure_by_band: Mapping[int, int] | None = None,
+) -> dict[int, list[int]]:
     uns: dict[int, list[int]] = {}
     for r in unsure_rows:
         cell = uns.setdefault(int(r.get("band_id", 0)), [0, 0])
@@ -380,14 +431,20 @@ def _tally_unsure_by_band(unsure_rows: Sequence[Mapping[str, Any]], threshold_w:
     return uns
 
 
-def _has_valid_manski_strata(pops: Mapping[int, float], dec_counts: Mapping[int, list[int]], uns_counts: Mapping[int, list[int]]) -> bool:
+def _has_valid_manski_strata(
+    pops: Mapping[int, float], dec_counts: Mapping[int, list[int]], uns_counts: Mapping[int, list[int]]
+) -> bool:
     all_bands = set(dec_counts) | set(uns_counts)
     if any(pops.get(b, 0.0) <= 0.0 for b in all_bands):
         return False
-    return not any(n_pop > 0.0 and (dec_counts.get(b, [0])[0] + sum(uns_counts.get(b, [0, 0]))) == 0 for b, n_pop in pops.items())
+    return not any(
+        n_pop > 0.0 and (dec_counts.get(b, [0])[0] + sum(uns_counts.get(b, [0, 0]))) == 0 for b, n_pop in pops.items()
+    )
 
 
-def _manski_weighted_totals(pops: Mapping[int, float], is_strat: bool, dec_counts: Mapping[int, list[int]], uns_counts: Mapping[int, list[int]]) -> tuple[float, float, float, float]:
+def _manski_weighted_totals(
+    pops: Mapping[int, float], is_strat: bool, dec_counts: Mapping[int, list[int]], uns_counts: Mapping[int, list[int]]
+) -> tuple[float, float, float, float]:
     tp_d, err_d, w_u1, w_u0 = 0.0, 0.0, 0.0, 0.0
     for b in set(dec_counts) | set(uns_counts):
         n_dec, tp_h, fp_h, fn_h = dec_counts.get(b, [0, 0, 0, 0])
@@ -404,7 +461,12 @@ def _manski_weighted_totals(pops: Mapping[int, float], is_strat: bool, dec_count
 
 
 def compute_ht_manski_f1_bounds(
-    decided_rows: Sequence[Mapping[str, Any]], unsure_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float, *, missing_unsure_by_band: Mapping[int, int] | None = None
+    decided_rows: Sequence[Mapping[str, Any]],
+    unsure_rows: Sequence[Mapping[str, Any]],
+    band_populations: Sequence[float],
+    threshold_w: float,
+    *,
+    missing_unsure_by_band: Mapping[int, int] | None = None,
 ) -> tuple[float | None, float | None]:
     uns_counts = _tally_unsure_by_band(unsure_rows, threshold_w, missing_unsure_by_band)
     if sum(u1 + u0 for u1, u0 in uns_counts.values()) <= 0:
@@ -423,7 +485,9 @@ def compute_ht_manski_f1_bounds(
     return f1_lo, f1_hi
 
 
-def _missing_unsure_counts(expected: Mapping[int, int] | None, scored_unsure: Sequence[Mapping[str, Any]], *, stratified_bands: bool = True) -> dict[int, int]:
+def _missing_unsure_counts(
+    expected: Mapping[int, int] | None, scored_unsure: Sequence[Mapping[str, Any]], *, stratified_bands: bool = True
+) -> dict[int, int]:
     if not expected:
         return {}
     if not stratified_bands:
@@ -456,12 +520,18 @@ def attach_holdout_intervals(
             metrics["ci_95_lower"], metrics["ci_95_upper"], metrics["ci_95_half_width"] = ci_bounds
         p_ci, r_ci = compute_ht_precision_recall_ci95(decided_rows, band_populations, threshold_w)
         if p_ci is not None:
-            metrics["precision_ci_95_lower"], metrics["precision_ci_95_upper"], metrics["precision_ci_95_half_width"] = p_ci
+            (
+                metrics["precision_ci_95_lower"],
+                metrics["precision_ci_95_upper"],
+                metrics["precision_ci_95_half_width"],
+            ) = p_ci
         if r_ci is not None:
             metrics["recall_ci_95_lower"], metrics["recall_ci_95_upper"], metrics["recall_ci_95_half_width"] = r_ci
     if n_unsure > 0:
         missing = _missing_unsure_counts(expected_unsure_by_band, unsure_rows, stratified_bands=stratified_bands)
-        m_lo, m_hi = compute_ht_manski_f1_bounds(decided_rows, unsure_rows, band_populations, threshold_w, missing_unsure_by_band=missing)
+        m_lo, m_hi = compute_ht_manski_f1_bounds(
+            decided_rows, unsure_rows, band_populations, threshold_w, missing_unsure_by_band=missing
+        )
         if m_lo is not None and m_hi is not None:
             metrics["f1_manski_lower"], metrics["f1_manski_upper"] = m_lo, m_hi
 
@@ -479,25 +549,38 @@ def build_ci95_from_prefix(metrics: Mapping[str, Any] | None, prefix: str) -> Co
     return None
 
 
-def build_ci95(f1_val: float, f1_ci: float | None, metrics: Mapping[str, Any] | None = None) -> ConfidenceInterval95 | None:
+def build_ci95(
+    f1_val: float, f1_ci: float | None, metrics: Mapping[str, Any] | None = None
+) -> ConfidenceInterval95 | None:
     if (ci := build_ci95_from_prefix(metrics, "ci_95")) is not None:
         return ci
     if f1_ci is None:
         return None
-    return ConfidenceInterval95(lower=round(max(0.0, f1_val - f1_ci), 4), upper=round(min(1.0, f1_val + f1_ci), 4), half_width=round(f1_ci, 4))
+    return ConfidenceInterval95(
+        lower=round(max(0.0, f1_val - f1_ci), 4), upper=round(min(1.0, f1_val + f1_ci), 4), half_width=round(f1_ci, 4)
+    )
 
 
-def extract_holdout_bounds_and_cis(metrics: Mapping[str, Any], is_holdout: bool, n_unsure: int) -> tuple[float | None, float | None, ConfidenceInterval95 | None, ConfidenceInterval95 | None]:
+def extract_holdout_bounds_and_cis(
+    metrics: Mapping[str, Any], is_holdout: bool, n_unsure: int
+) -> tuple[float | None, float | None, ConfidenceInterval95 | None, ConfidenceInterval95 | None]:
     if not is_holdout:
         return None, None, None, None
     m_lo = finite_metric(metrics.get("f1_manski_lower")) if n_unsure > 0 else None
     m_hi = finite_metric(metrics.get("f1_manski_upper")) if n_unsure > 0 else None
     if m_lo is None or m_hi is None:
         m_lo, m_hi = None, None
-    return m_lo, m_hi, build_ci95_from_prefix(metrics, "precision_ci_95"), build_ci95_from_prefix(metrics, "recall_ci_95")
+    return (
+        m_lo,
+        m_hi,
+        build_ci95_from_prefix(metrics, "precision_ci_95"),
+        build_ci95_from_prefix(metrics, "recall_ci_95"),
+    )
 
 
-def resolve_opt_threshold(metrics: Mapping[str, Any], threshold_w: float, has_saved_tw: bool) -> tuple[float | None, float | None]:
+def resolve_opt_threshold(
+    metrics: Mapping[str, Any], threshold_w: float, has_saved_tw: bool
+) -> tuple[float | None, float | None]:
     raw_opt = metrics.get("optimal_threshold_weight")
     opt_tw = float(raw_opt) if _is_finite_real(raw_opt) else (threshold_w if has_saved_tw else None)
     if opt_tw is None:
@@ -534,7 +617,9 @@ def evaluated_metric(mv: ModelVersion | None, key: str) -> float | None:
     return finite_metric(m.get(key), min_val=-1.0 if key == "mcc" else 0.0)
 
 
-def round_f1_and_delta(in_mv: ModelVersion | None, out_mv: ModelVersion | None, has_out_ver: bool) -> tuple[float | None, float | None]:
+def round_f1_and_delta(
+    in_mv: ModelVersion | None, out_mv: ModelVersion | None, has_out_ver: bool
+) -> tuple[float | None, float | None]:
     in_f1 = evaluated_metric(in_mv, "f1")
     if not has_out_ver:
         return in_f1, None
@@ -561,7 +646,9 @@ def _paired_f1_override(left: ModelVersion, right: ModelVersion) -> tuple[float 
 def compute_model_metric_deltas(left: ModelVersion, right: ModelVersion) -> dict[str, float]:
     deltas: dict[str, float] = {}
     for k in COMPARE_METRIC_KEYS:
-        l_val, r_val = _paired_f1_override(left, right) if k == "f1" else (evaluated_metric(left, k), evaluated_metric(right, k))
+        l_val, r_val = (
+            _paired_f1_override(left, right) if k == "f1" else (evaluated_metric(left, k), evaluated_metric(right, k))
+        )
         if l_val is not None and r_val is not None:
             deltas[k] = round(r_val - l_val, 4)
     return deltas

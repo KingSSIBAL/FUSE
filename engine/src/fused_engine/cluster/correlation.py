@@ -43,7 +43,17 @@ _MIN_CONSTRAINT_WEIGHT = 10_000.0
 _CORR_FETCH_CHUNK = 10_000
 _CORR_BATCH_BUDGET = 250_000
 _CORR_FLUSH_SIZE = 50_000
-_CORR_TMPS = ("_fused_corr_edges", "_fused_corr_pos_edges", "_fused_corr_cc", "_fused_corr_cc_nxt", "_fused_corr_cc_meta", "_fused_corr_elig_nodes", "_fused_corr_elig_edges", "_fused_corr_active", "_fused_corr_nodes")
+_CORR_TMPS = (
+    "_fused_corr_edges",
+    "_fused_corr_pos_edges",
+    "_fused_corr_cc",
+    "_fused_corr_cc_nxt",
+    "_fused_corr_cc_meta",
+    "_fused_corr_elig_nodes",
+    "_fused_corr_elig_edges",
+    "_fused_corr_active",
+    "_fused_corr_nodes",
+)
 
 
 def _iter_rows(con: duckdb.DuckDBPyConnection, sql: str) -> Iterator[tuple[Any, ...]]:
@@ -63,7 +73,13 @@ def _valid_constraint_nodes(con: duckdb.DuckDBPyConnection, *pair_lists: Sequenc
     raw_con = getattr(con, "_raw", con)
     raw_con.register("_fused_corr_cands", pa.table({"node_key": pa.array(cands, type=pa.string())}))
     try:
-        return {str(r[0]) for r in _iter_rows(con, "SELECT c.node_key FROM _fused_corr_cands c SEMI JOIN _fused_corr_nodes n ON c.node_key = n.node_key")}
+        return {
+            str(r[0])
+            for r in _iter_rows(
+                con,
+                "SELECT c.node_key FROM _fused_corr_cands c SEMI JOIN _fused_corr_nodes n ON c.node_key = n.node_key",
+            )
+        }
     finally:
         with contextlib.suppress(Exception):
             raw_con.unregister("_fused_corr_cands")
@@ -107,10 +123,20 @@ def _build_dedup_edges(con: duckdb.DuckDBPyConnection, et_q: str, *, has_src: bo
 
 def _pair_arrow_table(pairs: set[tuple[str, str]]) -> pa.Table:
     ordered = sorted(pairs)
-    return pa.table({"u": pa.array([p[0] for p in ordered], type=pa.string()), "v": pa.array([p[1] for p in ordered], type=pa.string())})
+    return pa.table(
+        {
+            "u": pa.array([p[0] for p in ordered], type=pa.string()),
+            "v": pa.array([p[1] for p in ordered], type=pa.string()),
+        }
+    )
 
 
-def _build_positive_edges_sql(con: duckdb.DuckDBPyConnection, threshold_match_weight: float, ml_pairs: set[tuple[str, str]], cl_pairs: set[tuple[str, str]]) -> bool:
+def _build_positive_edges_sql(
+    con: duckdb.DuckDBPyConnection,
+    threshold_match_weight: float,
+    ml_pairs: set[tuple[str, str]],
+    cl_pairs: set[tuple[str, str]],
+) -> bool:
     raw_con = getattr(con, "_raw", con)
     sql = f"SELECT u, v FROM _fused_corr_edges WHERE w >= {float(threshold_match_weight)}"  # noqa: S608
     if ml_pairs:
@@ -159,7 +185,16 @@ def _propagate_positive_cc_sql(con: duckdb.DuckDBPyConnection) -> None:
             break
 
 
-def _leiden_partition(nodes: list[str], edges: list[tuple[str, str, float]], ml_in: set[tuple[str, str]], cl_in: set[tuple[str, str]], *, resolution: float, n_iterations: int, seed: int) -> list[list[str]]:
+def _leiden_partition(
+    nodes: list[str],
+    edges: list[tuple[str, str, float]],
+    ml_in: set[tuple[str, str]],
+    cl_in: set[tuple[str, str]],
+    *,
+    resolution: float,
+    n_iterations: int,
+    seed: int,
+) -> list[list[str]]:
     idx = {u: i for i, u in enumerate(nodes)}
     edge_map = {(idx[u], idx[v]): w for u, v, w in edges}
     c_weight = _MIN_CONSTRAINT_WEIGHT + sum(abs(w) for _, _, w in edges)
@@ -183,7 +218,9 @@ def _clusters_conflict(a: set[str], b: set[str], cl_adj: dict[str, set[str]]) ->
     return any(cl_adj.get(u, set()) & b for u in a)
 
 
-def _enforce_must_links(clusters: list[list[str]], ml_in: set[tuple[str, str]], cl_adj: dict[str, set[str]]) -> list[list[str]]:
+def _enforce_must_links(
+    clusters: list[list[str]], ml_in: set[tuple[str, str]], cl_adj: dict[str, set[str]]
+) -> list[list[str]]:
     if not ml_in:
         return clusters
     groups = [set(c) for c in clusters]
@@ -215,7 +252,9 @@ def _prefer_side_u(node: str, u: str, v: str, w_adj: dict[str, dict[str, float]]
     return su_w > sv_w or (su_w == sv_w and node < v)
 
 
-def _split_conflicting_cluster(members: list[str], u: str, v: str, w_adj: dict[str, dict[str, float]], ml_comp: dict[str, int]) -> tuple[list[str], list[str]]:
+def _split_conflicting_cluster(
+    members: list[str], u: str, v: str, w_adj: dict[str, dict[str, float]], ml_comp: dict[str, int]
+) -> tuple[list[str], list[str]]:
     side_u = [u]
     side_v = [v]
     for node in members:
@@ -228,7 +267,9 @@ def _split_conflicting_cluster(members: list[str], u: str, v: str, w_adj: dict[s
     return sorted(side_u), sorted(side_v)
 
 
-def _enforce_cannot_links(clusters: list[list[str]], cl_in: set[tuple[str, str]], edges: list[tuple[str, str, float]], ml_comp: dict[str, int]) -> list[list[str]]:
+def _enforce_cannot_links(
+    clusters: list[list[str]], cl_in: set[tuple[str, str]], edges: list[tuple[str, str, float]], ml_comp: dict[str, int]
+) -> list[list[str]]:
     if not cl_in:
         return clusters
     w_adj: dict[str, dict[str, float]] = defaultdict(dict)
@@ -252,7 +293,12 @@ def _enforce_cannot_links(clusters: list[list[str]], cl_in: set[tuple[str, str]]
     return result
 
 
-def _apply_constraints(clusters: list[list[str]], ml_in: set[tuple[str, str]], cl_in: set[tuple[str, str]], edges: list[tuple[str, str, float]]) -> list[list[str]]:
+def _apply_constraints(
+    clusters: list[list[str]],
+    ml_in: set[tuple[str, str]],
+    cl_in: set[tuple[str, str]],
+    edges: list[tuple[str, str, float]],
+) -> list[list[str]]:
     cl_adj: dict[str, set[str]] = defaultdict(set)
     for u, v in cl_in:
         cl_adj[u].add(v)
@@ -262,7 +308,13 @@ def _apply_constraints(clusters: list[list[str]], ml_in: set[tuple[str, str]], c
     return _enforce_must_links(separated, ml_in, cl_adj)
 
 
-def _prepare_component_tables(con: duckdb.DuckDBPyConnection, cl_pairs: set[tuple[str, str]], *, threshold_match_weight: float, max_component_nodes: int) -> tuple[int, int]:
+def _prepare_component_tables(
+    con: duckdb.DuckDBPyConnection,
+    cl_pairs: set[tuple[str, str]],
+    *,
+    threshold_match_weight: float,
+    max_component_nodes: int,
+) -> tuple[int, int]:
     raw_con = getattr(con, "_raw", con)
     cl_nodes = sorted({x for pair in cl_pairs for x in pair})
     if cl_nodes:
@@ -288,9 +340,15 @@ def _prepare_component_tables(con: duckdb.DuckDBPyConnection, cl_pairs: set[tupl
     sql_fallbacks = 0
     for _, n_nodes in _iter_rows(con, "SELECT cc_id, n_nodes FROM _fused_corr_cc_meta WHERE sql_over ORDER BY cc_id"):
         sql_fallbacks += 1
-        logger.warning("Correlation clustering component (%d nodes) exceeds max_component_nodes=%d; falling back to CC", int(n_nodes), max_component_nodes)
+        logger.warning(
+            "Correlation clustering component (%d nodes) exceeds max_component_nodes=%d; falling back to CC",
+            int(n_nodes),
+            max_component_nodes,
+        )
 
-    con.execute("CREATE OR REPLACE TEMP TABLE _fused_corr_active AS SELECT c.node_key, c.cc_id AS cluster_id FROM _fused_corr_cc c JOIN _fused_corr_cc_meta m ON c.cc_id = m.cc_id WHERE m.fast_2node OR m.sql_over")
+    con.execute(
+        "CREATE OR REPLACE TEMP TABLE _fused_corr_active AS SELECT c.node_key, c.cc_id AS cluster_id FROM _fused_corr_cc c JOIN _fused_corr_cc_meta m ON c.cc_id = m.cc_id WHERE m.fast_2node OR m.sql_over"
+    )
     con.execute(
         "CREATE OR REPLACE TEMP TABLE _fused_corr_elig_nodes AS "
         "SELECT DENSE_RANK() OVER (ORDER BY c.cc_id)::BIGINT AS cc_rn, c.cc_id, c.node_key, m.n_nodes "
@@ -308,7 +366,9 @@ def _prepare_component_tables(con: duckdb.DuckDBPyConnection, cl_pairs: set[tupl
     return max_rn, sql_fallbacks
 
 
-def _elig_constraint_buckets(con: duckdb.DuckDBPyConnection, pairs: set[tuple[str, str]]) -> dict[int, set[tuple[str, str]]]:
+def _elig_constraint_buckets(
+    con: duckdb.DuckDBPyConnection, pairs: set[tuple[str, str]]
+) -> dict[int, set[tuple[str, str]]]:
     if not pairs:
         return {}
     raw_con = getattr(con, "_raw", con)
@@ -353,7 +413,10 @@ def _flush_active_buffer(con: duckdb.DuckDBPyConnection, uids: list[str], cids: 
     if not uids:
         return
     raw_con = getattr(con, "_raw", con)
-    raw_con.register("_fused_corr_chunk", pa.table({"node_key": pa.array(uids, type=pa.string()), "cluster_id": pa.array(cids, type=pa.string())}))
+    raw_con.register(
+        "_fused_corr_chunk",
+        pa.table({"node_key": pa.array(uids, type=pa.string()), "cluster_id": pa.array(cids, type=pa.string())}),
+    )
     try:
         con.execute("INSERT INTO _fused_corr_active SELECT node_key, cluster_id FROM _fused_corr_chunk")
     finally:
@@ -364,30 +427,64 @@ def _flush_active_buffer(con: duckdb.DuckDBPyConnection, uids: list[str], cids: 
 
 
 def _partition_single_component(
-    members: list[str], cc_edges: list[tuple[str, str, float]], ml_in: set[tuple[str, str]], cl_in: set[tuple[str, str]], *, resolution: float, n_iterations: int, max_component_nodes: int, max_component_edges: int, seed: int
+    members: list[str],
+    cc_edges: list[tuple[str, str, float]],
+    ml_in: set[tuple[str, str]],
+    cl_in: set[tuple[str, str]],
+    *,
+    resolution: float,
+    n_iterations: int,
+    max_component_nodes: int,
+    max_component_edges: int,
+    seed: int,
 ) -> tuple[list[list[str]], int]:
     if len(members) > max_component_nodes:
-        logger.warning("Correlation clustering component (%d nodes) exceeds max_component_nodes=%d; falling back to CC", len(members), max_component_nodes)
+        logger.warning(
+            "Correlation clustering component (%d nodes) exceeds max_component_nodes=%d; falling back to CC",
+            len(members),
+            max_component_nodes,
+        )
         return _apply_constraints([members], ml_in, cl_in, []), 1
     if len(cc_edges) > max_component_edges:
-        logger.warning("Correlation clustering component (%d nodes, %d edges) exceeds max_component_edges=%d; falling back to CC", len(members), len(cc_edges), max_component_edges)
+        logger.warning(
+            "Correlation clustering component (%d nodes, %d edges) exceeds max_component_edges=%d; falling back to CC",
+            len(members),
+            len(cc_edges),
+            max_component_edges,
+        )
         return _apply_constraints([members], ml_in, cl_in, cc_edges), 1
-    sub_clusters = _leiden_partition(members, cc_edges, ml_in, cl_in, resolution=resolution, n_iterations=n_iterations, seed=seed)
+    sub_clusters = _leiden_partition(
+        members, cc_edges, ml_in, cl_in, resolution=resolution, n_iterations=n_iterations, seed=seed
+    )
     return _apply_constraints(sub_clusters, ml_in, cl_in, cc_edges), 0
 
 
 def _stream_eligible_components(
-    con: duckdb.DuckDBPyConnection, ml_by_rn: dict[int, set[tuple[str, str]]], cl_by_rn: dict[int, set[tuple[str, str]]], *, resolution: float, n_iterations: int, max_component_nodes: int, max_component_edges: int, seed: int
+    con: duckdb.DuckDBPyConnection,
+    ml_by_rn: dict[int, set[tuple[str, str]]],
+    cl_by_rn: dict[int, set[tuple[str, str]]],
+    *,
+    resolution: float,
+    n_iterations: int,
+    max_component_nodes: int,
+    max_component_edges: int,
+    seed: int,
 ) -> int:
     fallbacks = 0
     buf_uids: list[str] = []
     buf_cids: list[str] = []
     for lo_rn, hi_rn in _plan_component_windows(con):
         nodes_by_rn: dict[int, list[str]] = defaultdict(list)
-        for rn, nk in _iter_rows(con, f"SELECT cc_rn, node_key FROM _fused_corr_elig_nodes WHERE cc_rn BETWEEN {lo_rn} AND {hi_rn} ORDER BY cc_rn, node_key"):  # noqa: S608
+        for rn, nk in _iter_rows(
+            con,
+            f"SELECT cc_rn, node_key FROM _fused_corr_elig_nodes WHERE cc_rn BETWEEN {lo_rn} AND {hi_rn} ORDER BY cc_rn, node_key",  # noqa: S608
+        ):
             nodes_by_rn[int(rn)].append(str(nk))
         edges_by_rn: dict[int, list[tuple[str, str, float]]] = defaultdict(list)
-        for rn, u, v, w in _iter_rows(con, f"SELECT cc_rn, u, v, w FROM _fused_corr_elig_edges WHERE cc_rn BETWEEN {lo_rn} AND {hi_rn} ORDER BY cc_rn, u, v"):  # noqa: S608
+        for rn, u, v, w in _iter_rows(
+            con,
+            f"SELECT cc_rn, u, v, w FROM _fused_corr_elig_edges WHERE cc_rn BETWEEN {lo_rn} AND {hi_rn} ORDER BY cc_rn, u, v",  # noqa: S608
+        ):
             edges_by_rn[int(rn)].append((str(u), str(v), float(w)))
         for rn, members in nodes_by_rn.items():
             _check_con_cancelled(con)
@@ -412,25 +509,42 @@ def _stream_eligible_components(
     return fallbacks
 
 
-def _materialize_output(con: duckdb.DuckDBPyConnection, *, nt_q: str, output_table: str, has_src: bool, has_active: bool) -> None:
+def _materialize_output(
+    con: duckdb.DuckDBPyConnection, *, nt_q: str, output_table: str, has_src: bool, has_active: bool
+) -> None:
     out_q = su.escape_identifier(output_table)
     node_key = _node_key_sql("n.unique_id", "n.source_dataset" if has_src else None)
     src_col = ", n.source_dataset" if has_src else ""
     su.drop_rel(con, output_table)
     if not has_active:
-        con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({node_key} AS VARCHAR) AS cluster_id, n.unique_id{src_col} FROM {nt_q} n")  # noqa: S608
+        con.execute(
+            f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({node_key} AS VARCHAR) AS cluster_id, n.unique_id{src_col} FROM {nt_q} n"  # noqa: S608
+        )
         return
-    con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT COALESCE(a.cluster_id, CAST({node_key} AS VARCHAR)) AS cluster_id, n.unique_id{src_col} FROM {nt_q} n LEFT JOIN _fused_corr_active a ON {node_key} = a.node_key")  # noqa: S608
+    con.execute(
+        f"CREATE OR REPLACE TABLE {out_q} AS SELECT COALESCE(a.cluster_id, CAST({node_key} AS VARCHAR)) AS cluster_id, n.unique_id{src_col} FROM {nt_q} n LEFT JOIN _fused_corr_active a ON {node_key} = a.node_key"  # noqa: S608
+    )
 
 
-def _validate_params(threshold_match_weight: float, resolution: float, n_iterations: int, max_component_nodes: int, max_component_edges: int) -> None:
+def _validate_params(
+    threshold_match_weight: float,
+    resolution: float,
+    n_iterations: int,
+    max_component_nodes: int,
+    max_component_edges: int,
+) -> None:
     if isinstance(threshold_match_weight, bool) or not math.isfinite(threshold_match_weight):
         raise ValueError(f"threshold_match_weight must be finite, got {threshold_match_weight!r}")
     if isinstance(resolution, bool) or not math.isfinite(resolution) or resolution < 0.0:
         raise ValueError(f"resolution must be finite and >= 0.0, got {resolution!r}")
     if isinstance(n_iterations, bool) or n_iterations < 1:
         raise ValueError(f"n_iterations must be >= 1, got {n_iterations!r}")
-    if isinstance(max_component_nodes, bool) or isinstance(max_component_edges, bool) or max_component_nodes < 1 or max_component_edges < 1:
+    if (
+        isinstance(max_component_nodes, bool)
+        or isinstance(max_component_edges, bool)
+        or max_component_nodes < 1
+        or max_component_edges < 1
+    ):
         raise ValueError("max_component_nodes and max_component_edges must be >= 1")
 
 
@@ -456,7 +570,9 @@ def cluster_correlation_leiden(
     node_key = _node_key_sql("unique_id", "source_dataset" if has_src else None)
 
     try:
-        con.execute(f"CREATE OR REPLACE TEMP VIEW _fused_corr_nodes AS SELECT DISTINCT {node_key} AS node_key FROM {nt_q} WHERE unique_id IS NOT NULL")  # noqa: S608
+        con.execute(
+            f"CREATE OR REPLACE TEMP VIEW _fused_corr_nodes AS SELECT DISTINCT {node_key} AS node_key FROM {nt_q} WHERE unique_id IS NOT NULL"  # noqa: S608
+        )
         valid_c_nodes = _valid_constraint_nodes(con, cannot_link_pairs, must_link_pairs)
         cl_pairs = _normalize_constraints(cannot_link_pairs, valid_c_nodes)
         ml_pairs = _normalize_constraints(must_link_pairs, valid_c_nodes) - cl_pairs
@@ -465,11 +581,22 @@ def cluster_correlation_leiden(
             _materialize_output(con, nt_q=nt_q, output_table=output_table, has_src=has_src, has_active=False)
             return 0
         _propagate_positive_cc_sql(con)
-        max_rn, fallbacks = _prepare_component_tables(con, cl_pairs, threshold_match_weight=threshold_match_weight, max_component_nodes=max_component_nodes)
+        max_rn, fallbacks = _prepare_component_tables(
+            con, cl_pairs, threshold_match_weight=threshold_match_weight, max_component_nodes=max_component_nodes
+        )
         if max_rn > 0:
             ml_by_rn = _elig_constraint_buckets(con, ml_pairs)
             cl_by_rn = _elig_constraint_buckets(con, cl_pairs)
-            fallbacks += _stream_eligible_components(con, ml_by_rn, cl_by_rn, resolution=resolution, n_iterations=n_iterations, max_component_nodes=max_component_nodes, max_component_edges=max_component_edges, seed=seed)
+            fallbacks += _stream_eligible_components(
+                con,
+                ml_by_rn,
+                cl_by_rn,
+                resolution=resolution,
+                n_iterations=n_iterations,
+                max_component_nodes=max_component_nodes,
+                max_component_edges=max_component_edges,
+                seed=seed,
+            )
         _materialize_output(con, nt_q=nt_q, output_table=output_table, has_src=has_src, has_active=True)
         if fallbacks > 0:
             logger.warning("Correlation clustering completed with %d oversized CC fallback component(s)", fallbacks)
@@ -513,7 +640,9 @@ def _edge_triangle_support(adj: dict[int, set[int]], u: int, v: int) -> int:
     return sum(1 for w in small if w in large)
 
 
-def _build_truss_state(edges: Sequence[tuple[int, int]], n_vertices: int) -> tuple[dict[int, set[int]], dict[tuple[int, int], int]]:
+def _build_truss_state(
+    edges: Sequence[tuple[int, int]], n_vertices: int
+) -> tuple[dict[int, set[int]], dict[tuple[int, int], int]]:
     adj: dict[int, set[int]] = defaultdict(set)
     for u, v in edges:
         if isinstance(u, bool) or isinstance(v, bool):
@@ -525,7 +654,14 @@ def _build_truss_state(edges: Sequence[tuple[int, int]], n_vertices: int) -> tup
     return adj, sup
 
 
-def _peel_edge_triangles(u: int, v: int, b: int, adj: dict[int, set[int]], sup: dict[tuple[int, int], int], buckets: list[set[tuple[int, int]]]) -> None:
+def _peel_edge_triangles(
+    u: int,
+    v: int,
+    b: int,
+    adj: dict[int, set[int]],
+    sup: dict[tuple[int, int], int],
+    buckets: list[set[tuple[int, int]]],
+) -> None:
     adj[u].discard(v)
     adj[v].discard(u)
     small, large = (adj[u], adj[v]) if len(adj[u]) <= len(adj[v]) else (adj[v], adj[u])
@@ -540,13 +676,21 @@ def _peel_edge_triangles(u: int, v: int, b: int, adj: dict[int, set[int]], sup: 
                 buckets[cur - 1].add(e_adj)
 
 
-def compute_edge_trussness(edges: Sequence[tuple[int, int]], n_vertices: int, *, max_vertices: int = _DEFAULT_MAX_NODES, max_edges: int = _DEFAULT_MAX_EDGES) -> dict[tuple[int, int], int]:
+def compute_edge_trussness(
+    edges: Sequence[tuple[int, int]],
+    n_vertices: int,
+    *,
+    max_vertices: int = _DEFAULT_MAX_NODES,
+    max_edges: int = _DEFAULT_MAX_EDGES,
+) -> dict[tuple[int, int], int]:
     """Compute exact edge trussness via Wang-Cheng O(|E|^1.5) triangle-support bucket peeling."""
     _validate_graph_caps(max_vertices, max_edges)
     if isinstance(n_vertices, bool):
         raise ValueError("n_vertices must be an integer")
     if n_vertices > max_vertices or len(edges) > max_edges:
-        raise ValueError(f"Graph ({n_vertices} vertices, {len(edges)} edges) exceeds trussness cap ({max_vertices}, {max_edges})")
+        raise ValueError(
+            f"Graph ({n_vertices} vertices, {len(edges)} edges) exceeds trussness cap ({max_vertices}, {max_edges})"
+        )
     if n_vertices < 2 or not edges:
         return {}
     adj, sup = _build_truss_state(edges, n_vertices)
@@ -603,7 +747,9 @@ def _bipartite_density(g: ig.Graph) -> float | None:
     return (float(g.ecount()) / float(n0 * n1)) if (n0 > 0 and n1 > 0) else 0.0
 
 
-def detect_hairball_ktruss_cascade(g: ig.Graph, *, max_vertices: int = _MAX_KTRUSS_NODES, max_edges: int = _MAX_KTRUSS_EDGES) -> bool:
+def detect_hairball_ktruss_cascade(
+    g: ig.Graph, *, max_vertices: int = _MAX_KTRUSS_NODES, max_edges: int = _MAX_KTRUSS_EDGES
+) -> bool:
     """Detect hairball clusters via gated k-truss bridge peeling with Fiedler fallback."""
     _validate_graph_caps(max_vertices, max_edges)
     _validate_simple_undirected_graph(g)
@@ -615,7 +761,11 @@ def detect_hairball_ktruss_cascade(g: ig.Graph, *, max_vertices: int = _MAX_KTRU
     bridges: list[int] = list(g.bridges())
     if bridges:
         return True
-    if bool(g.is_connected()) and (bip_dens := _bipartite_density(g)) is not None and bip_dens >= _BIPARTITE_MIN_DENSITY:
+    if (
+        bool(g.is_connected())
+        and (bip_dens := _bipartite_density(g)) is not None
+        and bip_dens >= _BIPARTITE_MIN_DENSITY
+    ):
         return False
     truss = compute_edge_trussness(g.get_edgelist(), n, max_vertices=max_vertices, max_edges=max_edges)
     surviving = [e for e, k in truss.items() if k > 2]
@@ -664,7 +814,13 @@ def _dedup_prob_edges(weighted_edges: Sequence[tuple[str, str, float]]) -> dict[
     return best
 
 
-def compute_cluster_topology_diagnostics(n_nodes: int, weighted_edges: Sequence[tuple[str, str, float]], *, max_vertices: int = _MAX_KTRUSS_NODES, max_edges: int = _MAX_KTRUSS_EDGES) -> tuple[bool, float]:
+def compute_cluster_topology_diagnostics(
+    n_nodes: int,
+    weighted_edges: Sequence[tuple[str, str, float]],
+    *,
+    max_vertices: int = _MAX_KTRUSS_NODES,
+    max_edges: int = _MAX_KTRUSS_EDGES,
+) -> tuple[bool, float]:
     """Compute (is_ktruss_hairball, maxst_bottleneck_confidence) for one cluster with safe vertex/edge caps."""
     _validate_graph_caps(max_vertices, max_edges)
     if n_nodes <= 1:

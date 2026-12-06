@@ -17,7 +17,16 @@ import { DiagnosticsChartsCard } from '@/features/matching/TrainingOptionsPanel'
 import { TrainingPanel } from './matching/TrainingPanel';
 import { PredictClusterSlider } from './matching/PredictClusterSlider';
 
-const MATCHING_LOCK_TOKENS = ['import', 'normalize', 'train', 'retrain', 'predict', 'score_full', 'score_pool', 'cluster'] as const;
+const MATCHING_LOCK_TOKENS = [
+  'import',
+  'normalize',
+  'train',
+  'retrain',
+  'predict',
+  'score_full',
+  'score_pool',
+  'cluster'
+] as const;
 
 function isMatchingLockingJobKind(kind: string): boolean {
   const low = kind.trim().toLowerCase();
@@ -53,12 +62,20 @@ export function MatchingView(): React.JSX.Element {
 
   const { data: predictStatus } = useQuery({
     queryKey: [...queryKeys.predict.status(), selectedProject],
-    queryFn: async ({ signal }) => unwrap(await getPredictStatusApiV1PredictStatusGet({ client: client ?? undefined, signal })),
+    queryFn: async ({ signal }) => unwrap(await getPredictStatusApiV1PredictStatusGet({
+      client: client ??
+        undefined,
+      signal
+    })),
     enabled: Boolean(client),
     retry: false,
   });
   const statusHasPreds = Boolean(
-    predictStatus && ((predictStatus.scored_pairs_count ?? 0) > 0 || predictStatus.full_ready || predictStatus.pool_ready),
+    predictStatus &&
+    ((predictStatus.scored_pairs_count ??
+      0) > 0 ||
+      predictStatus.full_ready ||
+      predictStatus.pool_ready),
   );
   const canDiagnostics = hasModel || metaHasPreds || statusHasPreds;
   const rawSub = matchingSubStep || 'blocking';
@@ -81,7 +98,10 @@ export function MatchingView(): React.JSX.Element {
     const prev = prevStatusRef.current;
     prevStatusRef.current = jobStatus;
     const tag = activeJobKind || activeJobStep;
-    if (prev !== 'done' && jobStatus === 'done' && tag && !/score_pool|incremental_match|match_incremental/i.test(tag)) {
+    if (prev !== 'done' &&
+      jobStatus === 'done' &&
+      tag &&
+      !/score_pool|incremental_match|match_incremental/i.test(tag)) {
       if (/cluster|predict_full/i.test(tag)) {
         updateProjectMetadata({ hasPredictions: true, hasClusters: true });
         useUIStore.getState().setStageStatus('matching', 'done');
@@ -96,7 +116,13 @@ export function MatchingView(): React.JSX.Element {
       <div className="pb-2 border-b border-border">
         <Group gap="xs">
           <GitMerge className="w-5 h-5 text-primary shrink-0" aria-hidden="true" />
-          <Title order={1} fz={24} lh="32px" fw={600} className="text-foreground">Matching Rules &amp; Model Training</Title>
+          <Title
+            order={1}
+            fz={24}
+            lh="32px"
+            fw={600}
+            className="text-foreground"
+          >Matching Rules &amp; Model Training</Title>
         </Group>
         <Text size="xs" c="dimmed" mt={2}>
           Construct <GlossaryTerm term="blocking_rule">blocking rules</GlossaryTerm>, comparison levels, train Splink 5 models, and score clusters
@@ -105,29 +131,73 @@ export function MatchingView(): React.JSX.Element {
       <Tabs keepMounted={false} value={currentTab} onChange={(val) => { if (val) setActiveSubStep('matching', val); }}>
         <Tabs.List>
           <Tabs.Tab value="blocking" leftSection={<Filter size={14} aria-hidden="true" />}>Blocking Rules</Tabs.Tab>
-          <Tabs.Tab value="comparisons" leftSection={<Sliders size={14} aria-hidden="true" />}>Comparison Levels</Tabs.Tab>
+          <Tabs.Tab
+            value="comparisons"
+            leftSection={<Sliders
+              size={14}
+              aria-hidden="true"
+            />}
+          >Comparison Levels</Tabs.Tab>
           <Tabs.Tab value="training" leftSection={<Cpu size={14} aria-hidden="true" />}>Training</Tabs.Tab>
-          <Tabs.Tab value="predict" leftSection={<Network size={14} aria-hidden="true" />}>Predict &amp; Cluster</Tabs.Tab>
-          <Tabs.Tab value="diagnostics" disabled={!canDiagnostics} leftSection={<Activity size={14} aria-hidden="true" />}>
+          <Tabs.Tab
+            value="predict"
+            leftSection={<Network
+              size={14}
+              aria-hidden="true"
+            />}
+          >Predict &amp; Cluster</Tabs.Tab>
+          <Tabs.Tab
+            value="diagnostics"
+            disabled={!canDiagnostics}
+            leftSection={<Activity
+              size={14}
+              aria-hidden="true"
+            />}
+          >
             {canDiagnostics ? 'Diagnostics' : 'Diagnostics (Train or Predict first)'}
           </Tabs.Tab>
         </Tabs.List>
         {isMatchingLocked && lockingJob && currentTab !== 'diagnostics' && (
-          <Alert color="blue" icon={<Lock size={16} aria-hidden="true" />} role="status" data-testid="config-soft-lock-banner" mt="sm">
+          <Alert
+            color="blue"
+            icon={<Lock
+              size={16}
+              aria-hidden="true"
+            />}
+            role="status"
+            data-testid="config-soft-lock-banner"
+            mt="sm"
+          >
             <Text size="xs">Configuration is read-only while &apos;{lockingJob.kind}&apos; job is in progress. Editing resumes automatically when the job finishes.</Text>
           </Alert>
         )}
         <Tabs.Panel value="blocking" pt="sm">
-          <fieldset disabled={isMatchingLocked} className="min-w-0 border-0 p-0 m-0"><BlockingEditor disabled={isMatchingLocked} /></fieldset>
+          <fieldset
+            disabled={isMatchingLocked}
+            className="min-w-0 border-0 p-0 m-0"
+          >
+            <BlockingEditor disabled={isMatchingLocked} />
+          </fieldset>
         </Tabs.Panel>
         <Tabs.Panel value="comparisons" pt="sm">
-          <fieldset disabled={isMatchingLocked} className="min-w-0 border-0 p-0 m-0"><ComparisonBuilder disabled={isMatchingLocked} /></fieldset>
+          <fieldset
+            disabled={isMatchingLocked}
+            className="min-w-0 border-0 p-0 m-0"
+          >
+            <ComparisonBuilder disabled={isMatchingLocked} />
+          </fieldset>
         </Tabs.Panel>
         <Tabs.Panel value="training" pt="sm" keepMounted>
           <fieldset disabled={isMatchingLocked} className="min-w-0 border-0 p-0 m-0">
             <TrainingPanel
               isActive={currentTab === 'training'}
-              onModelApplied={(ver) => { updateProjectMetadata({ hasModel: true, activeModelVersion: ver, isModelApplied: true }); }}
+              onModelApplied={(ver) => {
+                updateProjectMetadata({
+                  hasModel: true,
+                  activeModelVersion: ver,
+                  isModelApplied: true
+                });
+              }}
             />
           </fieldset>
         </Tabs.Panel>

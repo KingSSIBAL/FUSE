@@ -42,7 +42,12 @@ const pickNonEmpty = (...values: Array<unknown>): string | undefined => {
 export function parseProblemError(err: unknown): ParsedProblemError {
   if (isApiError(err)) {
     const inline = splitInlineRemediation(err.message);
-    const summary = pickNonEmpty(err.problem?.detail, err.problem?.title, inline.title) || `HTTP Error ${String(err.status)}`;
+    const summary = pickNonEmpty(
+      err.problem?.detail,
+      err.problem?.title,
+      inline.title
+    ) ||
+      `HTTP Error ${String(err.status)}`;
     const rem = cleanRemediation(pickNonEmpty(err.remediation, err.problem?.remediation, inline.body) ?? '');
     return rem ? { summary, remediation: rem } : { summary };
   }
@@ -51,15 +56,43 @@ export function parseProblemError(err: unknown): ParsedProblemError {
     const rem = cleanRemediation(pickNonEmpty(err.remediation) ?? '');
     return rem ? { summary, remediation: rem } : { summary };
   }
-  const raw = err instanceof Error ? (err.message || err.name) : typeof err === 'string' ? err : typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint' ? String(err) : '';
+  const raw = err instanceof Error
+    ? (err.message ||
+      err.name)
+    : typeof err === 'string'
+      ? err
+      : typeof err === 'number' ||
+        typeof err === 'boolean' ||
+        typeof err === 'bigint'
+        ? String(err)
+        : '';
   const { title, body } = splitInlineRemediation(raw);
   const summary = title.trim() || 'Unexpected error';
   const rem = body ? cleanRemediation(body) : undefined;
   return rem ? { summary, remediation: rem } : { summary };
 }
 
-const emit = (color: string, title: string, description?: string, duration = 4000, id?: string, onClick?: () => void): string =>
-  notifications.show({ ...(id ? { id } : {}), ...(onClick ? { onClick } : {}), color, title, message: description ?? '', autoClose: duration });
+const emit = (
+  color: string,
+  title: string,
+  description?: string,
+  duration = 4000,
+  id?: string,
+  onClick?: () => void
+): string =>
+  notifications.show({
+    ...(id
+      ? { id }
+      : {}),
+    ...(onClick
+      ? { onClick }
+      : {}),
+    color,
+    title,
+    message: description ??
+      '',
+    autoClose: duration
+  });
 
 const emitWithRemediation = (color: string, defaultDuration: number, message: string, description?: string): string => {
   if (description === undefined) {
@@ -84,11 +117,37 @@ export const showToast = {
     const title = cleanPrefix ? `${cleanPrefix}: ${summary}` : summary;
     return remediation ? showToast.error(title, `Remediation: ${remediation}`) : showToast.error(title);
   },
-  job: (jobId: string, status: 'done' | 'completed' | 'failed' | 'cancelled' | 'interrupted', message: string, onClick?: () => void) => {
+  job: (
+    jobId: string,
+    status: 'done' |
+      'completed' |
+      'failed' |
+      'cancelled' |
+      'interrupted',
+    message: string,
+    onClick?: () => void
+  ) => {
     const toastId = jobId.startsWith('job-') ? jobId : `job-${jobId}`, clean = stripJobPrefix(message);
-    if (status === 'done' || status === 'completed') return emit('teal', `Task completed: ${clean}`, undefined, 3000, toastId, onClick);
+    if (status === 'done' ||
+      status === 'completed')
+      return emit(
+        'teal',
+        `Task completed: ${clean}`,
+        undefined,
+        3000,
+        toastId,
+        onClick
+      );
     if (status === 'failed') return emit('red', `Task failed: ${clean}`, undefined, 6500, toastId, onClick);
-    if (status === 'interrupted') return emit('orange', `Task interrupted: ${clean}`, undefined, 4000, toastId, onClick);
+    if (status === 'interrupted')
+      return emit(
+        'orange',
+        `Task interrupted: ${clean}`,
+        undefined,
+        4000,
+        toastId,
+        onClick
+      );
     return emit('orange', `Task cancelled: ${clean}`, undefined, 3500, toastId, onClick);
   },
 };

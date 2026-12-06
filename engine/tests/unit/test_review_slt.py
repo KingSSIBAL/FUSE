@@ -46,7 +46,9 @@ def _exact(col: str) -> dict[str, Any]:
     return cast("dict[str, Any]", cast("Any", cl.ExactMatch(col).get_comparison("duckdb")).as_dict())
 
 
-def _run_job(st: ProjectStore, jid: str, kind: str, p: dict[str, Any], fn: Callable[[JobContext], None] = tr_mod.run_training_job) -> JobContext:
+def _run_job(
+    st: ProjectStore, jid: str, kind: str, p: dict[str, Any], fn: Callable[[JobContext], None] = tr_mod.run_training_job
+) -> JobContext:
     with st.get_sqlite_session() as s:
         s.add(Job(id=jid, kind=kind, status="running", params_json=p))
         s.commit()
@@ -89,13 +91,27 @@ def _eval_slt_bridge(html_text: str, nonce: str, msg_type: str) -> dict[str, Any
         "} "
         "console.log(JSON.stringify({ initVis, afterVis: window.FUSE_SCORES_VISIBLE, hidden, banner: banner.style.display, nonSelf, hotkeys: posted.filter(x => x.type === 'FUSE.hotkey').map(x => x.key) }));"
     ).replace("documentBodyInit", json.dumps('class="scores-hidden"' in html_text))
-    return cast("dict[str, Any]", json.loads(subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, check=True).stdout.strip()))
+    return cast(
+        "dict[str, Any]",
+        json.loads(
+            subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, check=True).stdout.strip()
+        ),
+    )
 
 
 def test_slt_blind_mode_toggle_and_holdout_lock_enforcement() -> None:
     """Verify blind review mounts prediction DOM columns for postMessage reveal while holdout_locked strips scores and blocks reveal."""
     settings = {"link_type": "dedupe_only", "comparisons": [_exact("fn")]}
-    rec = {"unique_id_l": "1", "unique_id_r": "2", "fn_l": "Alice", "fn_r": "Alicia", "match_weight": 4.2, "match_probability": 0.94, "tf_fn_l": 0.1, "bf_fn": 12.0}
+    rec = {
+        "unique_id_l": "1",
+        "unique_id_r": "2",
+        "fn_l": "Alice",
+        "fn_r": "Alicia",
+        "match_weight": 4.2,
+        "match_probability": 0.94,
+        "tf_fn_l": 0.1,
+        "bf_fn": 12.0,
+    }
 
     blind_html = render_labelling_tool_html([rec], settings, nonce="blind_ok_1234567890", show_predictions=False)
     assert '<div id="observablehq-show_splink_predictions_in_interface"></div>' in blind_html
@@ -104,9 +120,17 @@ def test_slt_blind_mode_toggle_and_holdout_lock_enforcement() -> None:
     assert '<body class="scores-hidden">' in blind_html
     assert "const FUSE_HOLDOUT_LOCKED = false;" in blind_html
     blind_res = _eval_slt_bridge(blind_html, "blind_ok_1234567890", "slt:set-scores-visible")
-    assert {k: blind_res[k] for k in ("initVis", "afterVis", "hidden", "banner", "hotkeys")} == {"initVis": False, "afterVis": True, "hidden": False, "banner": "none", "hotkeys": ["m", "Escape", "mod+z"]}
+    assert {k: blind_res[k] for k in ("initVis", "afterVis", "hidden", "banner", "hotkeys")} == {
+        "initVis": False,
+        "afterVis": True,
+        "hidden": False,
+        "banner": "none",
+        "hotkeys": ["m", "Escape", "mod+z"],
+    }
 
-    ho_html = render_labelling_tool_html([rec], settings, nonce="ho_lock_1234567890", show_predictions=True, holdout_locked=True)
+    ho_html = render_labelling_tool_html(
+        [rec], settings, nonce="ho_lock_1234567890", show_predictions=True, holdout_locked=True
+    )
     assert '<div id="observablehq-show_splink_predictions_in_interface"></div>' not in ho_html
     assert "Blind Holdout Mode Locked — Model predictions hidden to prevent annotator bias" in ho_html
     assert "press B or toggle Blind Mode" not in ho_html
@@ -120,33 +144,64 @@ def test_slt_blind_mode_toggle_and_holdout_lock_enforcement() -> None:
     assert all(k not in non_self[0] for k in ("match_weight", "match_probability", "tf_fn_l", "bf_fn"))
     for mtype in ("slt:set-scores-visible", "toggle_scores"):
         ho_res = _eval_slt_bridge(ho_html, "ho_lock_1234567890", mtype)
-        assert {k: ho_res[k] for k in ("initVis", "afterVis", "hidden", "banner")} == {"initVis": False, "afterVis": False, "hidden": True, "banner": "block"}
+        assert {k: ho_res[k] for k in ("initVis", "afterVis", "hidden", "banner")} == {
+            "initVis": False,
+            "afterVis": False,
+            "hidden": True,
+            "banner": "block",
+        }
         assert ho_res["nonSelf"][0]["match_weight"] == 0
         assert ho_res["nonSelf"][0]["match_probability"] == 0.5
 
 
 @pytest.mark.asyncio
-async def test_get_tool_page_enforces_project_wide_holdout_lock(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_get_tool_page_enforces_project_wide_holdout_lock(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify get_tool_page enforces holdout_locked across all rounds (and omitted round_id) while an active blind-locked holdout round exists."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_hl (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_hl VALUES ('1','A'),('2','A'),('3','B'),('4','B');")
+    con.execute(
+        "CREATE TABLE src_hl (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_hl VALUES ('1','A'),('2','A'),('3','B'),('4','B');"
+    )
     con.execute(
         "CREATE TABLE scored_pairs (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); INSERT INTO scored_pairs VALUES ('3','hl','4','hl',5.5,0.97);"
     )
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "hl"}], "link_mode": "dedupe_only", "comparisons": [_exact("fn")]})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "hl"}],
+            "link_mode": "dedupe_only",
+            "comparisons": [_exact("fn")],
+        }
+    )
     with temp_project_store.get_sqlite_session() as s:
         s.add_all(
             [
                 ModelVersion(version="v1", kind="em", applied=True),
                 LabelSet(id="ls_ho", name="HO", kind="holdout"),
                 LabelSet(id="ls_hu", name="HU", kind="human"),
-                ReviewRound(id="rr_ho", label_set_id="ls_ho", model_in_version="v1", status="in_progress", record_ids_json=["hl:1:hl:2"]),
-                ReviewRound(id="rr_hu", label_set_id="ls_hu", model_in_version="v1", status="in_progress", record_ids_json=["hl:3:hl:4"]),
+                ReviewRound(
+                    id="rr_ho",
+                    label_set_id="ls_ho",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["hl:1:hl:2"],
+                ),
+                ReviewRound(
+                    id="rr_hu",
+                    label_set_id="ls_hu",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["hl:3:hl:4"],
+                ),
             ]
         )
         s.commit()
 
-    params_list: tuple[dict[str, str | bool], ...] = ({"record_id": "hl:3:hl:4", "round_id": "rr_hu", "scores_visible": True}, {"record_id": "hl:3:hl:4", "scores_visible": True})
+    params_list: tuple[dict[str, str | bool], ...] = (
+        {"record_id": "hl:3:hl:4", "round_id": "rr_hu", "scores_visible": True},
+        {"record_id": "hl:3:hl:4", "scores_visible": True},
+    )
     for params in params_list:
         t_locked = (await client.get("/api/v1/review/tool-ticket", params=params)).json()
         pg_locked = await client.get(t_locked["url"], params={"scores_visible": True})
@@ -164,7 +219,11 @@ async def test_get_tool_page_enforces_project_wide_holdout_lock(client: AsyncCli
             rr.status = "completed"
             s.commit()
 
-    t_open = (await client.get("/api/v1/review/tool-ticket", params={"record_id": "hl:3:hl:4", "round_id": "rr_hu", "scores_visible": True})).json()
+    t_open = (
+        await client.get(
+            "/api/v1/review/tool-ticket", params={"record_id": "hl:3:hl:4", "round_id": "rr_hu", "scores_visible": True}
+        )
+    ).json()
     pg_open = await client.get(t_open["url"], params={"scores_visible": True})
     assert pg_open.status_code == 200
     assert "const FUSE_HOLDOUT_LOCKED = false;" in pg_open.text
@@ -175,7 +234,14 @@ def test_slt_template_substitution_single_pass_blocks_nonce_leak_and_dead_event(
     """Verify single-pass @@{...} substitution keeps @@{fuse_nonce}/@@{splink_settings_data} in record data literal and removes dead event."""
     secret_nonce = "secret_nonce_9876543210"
     settings = {"link_type": "dedupe_only", "comparisons": [_exact("fn")]}
-    rec = {"unique_id_l": "1", "unique_id_r": "2", "fn_l": "@@{fuse_nonce}", "fn_r": "@@{splink_settings_data}", "match_weight": 2.5, "match_probability": 0.85}
+    rec = {
+        "unique_id_l": "1",
+        "unique_id_r": "2",
+        "fn_l": "@@{fuse_nonce}",
+        "fn_r": "@@{splink_settings_data}",
+        "match_weight": 2.5,
+        "match_probability": 0.85,
+    }
 
     rendered = render_labelling_tool_html([rec], settings, nonce=secret_nonce, show_predictions=True)
     assert "slt:labels-exported" not in rendered
@@ -198,9 +264,23 @@ def test_multisource_unaligned_training_retrain_and_linker_charts(t_store: Proje
         "CREATE TABLE src_right (sn VARCHAR, unique_id VARCHAR, fn VARCHAR, vec DOUBLE[4], only_r INT); "
         "INSERT INTO src_right VALUES ('Smith', 'r1', 'Alice', [1.0, 2.0, 3.0, 4.0], 7), ('Smith', 'r2', 'Alicia', [1.0, 2.0, 3.0, 4.0], 8), ('Jones', 'r3', 'Bob', [5.0, 6.0, 7.0, 8.0], 9);"
     )
-    fn_tf = cast("dict[str, Any]", cast("Any", cl.ExactMatch("fn").configure(term_frequency_adjustments=True).get_comparison("duckdb")).as_dict())
-    vec_cmp = cast("dict[str, Any]", cast("Any", cl.ArrayIntersectAtSizes("vec", [2]).get_comparison("duckdb")).as_dict())
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "left"}, {"name": "right"}], "link_mode": "link_only", "blocking": ["l.sn = r.sn", "l.fn = r.fn"], "comparisons": [fn_tf, _exact("sn"), vec_cmp], "seed": 42})
+    fn_tf = cast(
+        "dict[str, Any]",
+        cast("Any", cl.ExactMatch("fn").configure(term_frequency_adjustments=True).get_comparison("duckdb")).as_dict(),
+    )
+    vec_cmp = cast(
+        "dict[str, Any]", cast("Any", cl.ArrayIntersectAtSizes("vec", [2]).get_comparison("duckdb")).as_dict()
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "left"}, {"name": "right"}],
+            "link_mode": "link_only",
+            "blocking": ["l.sn = r.sn", "l.fn = r.fn"],
+            "comparisons": [fn_tf, _exact("sn"), vec_cmp],
+            "seed": 42,
+        }
+    )
 
     _run_job(t_store, "j_ms_tr", "train_em", {"kind": "em"})
     with t_store.get_sqlite_session() as s:
@@ -211,13 +291,39 @@ def test_multisource_unaligned_training_retrain_and_linker_charts(t_store: Proje
         s.flush()
         s.add_all(
             [
-                Label(id="lm1", label_set_id="ls_ms", uid_l="1", uid_r="r1", src_l="left", src_r="right", clerical_match_score=1.0, reviewer="e", queue_source="al"),
-                Label(id="lm2", label_set_id="ls_ms", uid_l="3", uid_r="r1", src_l="left", src_r="right", clerical_match_score=0.0, reviewer="e", queue_source="al"),
+                Label(
+                    id="lm1",
+                    label_set_id="ls_ms",
+                    uid_l="1",
+                    uid_r="r1",
+                    src_l="left",
+                    src_r="right",
+                    clerical_match_score=1.0,
+                    reviewer="e",
+                    queue_source="al",
+                ),
+                Label(
+                    id="lm2",
+                    label_set_id="ls_ms",
+                    uid_l="3",
+                    uid_r="r1",
+                    src_l="left",
+                    src_r="right",
+                    clerical_match_score=0.0,
+                    reviewer="e",
+                    queue_source="al",
+                ),
             ]
         )
         s.commit()
 
-    _run_job(t_store, "j_ms_rt", "train_retrain_round", {"kind": "retrain_round", "label_set_id": "ls_ms"}, tr_mod.run_retrain_round_job)
+    _run_job(
+        t_store,
+        "j_ms_rt",
+        "train_retrain_round",
+        {"kind": "retrain_round", "label_set_id": "ls_ms"},
+        tr_mod.run_retrain_round_job,
+    )
     with t_store.get_sqlite_session() as s:
         mv2 = s.get(ModelVersion, "v2")
         assert mv2 is not None
@@ -225,7 +331,12 @@ def test_multisource_unaligned_training_retrain_and_linker_charts(t_store: Proje
 
     unlink_spec = charts_router._build_linker_chart(t_store, mv2.settings_json, t_store.temp_dir, "unlinkables")
     tf_spec = charts_router._build_linker_chart(t_store, mv2.settings_json, t_store.temp_dir, "tf_adjustment")
-    leaked = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%' OR table_name LIKE '_labels_%'").fetchall()]
+    leaked = [
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%' OR table_name LIKE '_labels_%'"
+        ).fetchall()
+    ]
 
     assert isinstance(cast("Any", unlink_spec), dict)
     assert any(k in unlink_spec for k in ("layer", "mark", "vconcat", "data", "datasets"))
@@ -234,7 +345,9 @@ def test_multisource_unaligned_training_retrain_and_linker_charts(t_store: Proje
     assert leaked == []
 
 
-def test_unaligned_multisource_predict_full_and_pool_rescore(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unaligned_multisource_predict_full_and_pool_rescore(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify run_predict_job (mode='full' and fast-rescore mode='pool') aligns unaligned multi-source tables via widened views."""
     con = t_store.get_duckdb_connection()
     con.execute(
@@ -243,25 +356,72 @@ def test_unaligned_multisource_predict_full_and_pool_rescore(t_store: ProjectSto
         "CREATE TABLE src_right (sn VARCHAR, unique_id VARCHAR, fn VARCHAR, vec DOUBLE[4], only_r INT); "
         "INSERT INTO src_right VALUES ('Smith', 'r1', 'Alice', [1.0, 2.0, 3.0, 4.0], 7), ('Jones', 'r2', 'Bobby', [1.0, 2.0, 3.0, 4.0], 8);"
     )
-    vec_cmp = cast("dict[str, Any]", cast("Any", cl.ArrayIntersectAtSizes("vec", [2]).get_comparison("duckdb")).as_dict())
+    vec_cmp = cast(
+        "dict[str, Any]", cast("Any", cl.ArrayIntersectAtSizes("vec", [2]).get_comparison("duckdb")).as_dict()
+    )
     rules = ["l.sn = r.sn", "l.fn = r.fn"]
     cmps = [_exact("fn"), _exact("sn"), vec_cmp]
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "left"}, {"name": "right"}], "link_mode": "link_only", "blocking": rules, "comparisons": cmps, "seed": 42})
-    s_json = {"link_type": "link_only", "probability_two_random_records_match": 0.25, "blocking_rules_to_generate_predictions": rules, "comparisons": cmps}
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "left"}, {"name": "right"}],
+            "link_mode": "link_only",
+            "blocking": rules,
+            "comparisons": cmps,
+            "seed": 42,
+        }
+    )
+    s_json = {
+        "link_type": "link_only",
+        "probability_two_random_records_match": 0.25,
+        "blocking_rules_to_generate_predictions": rules,
+        "comparisons": cmps,
+    }
     with t_store.get_sqlite_session() as s:
-        s.add_all([ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json=s_json), ModelVersion(version="v2", parent_version="v1", kind="labels", applied=False, threshold_weight=0.0, settings_json=s_json)])
+        s.add_all(
+            [
+                ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json=s_json),
+                ModelVersion(
+                    version="v2",
+                    parent_version="v1",
+                    kind="labels",
+                    applied=False,
+                    threshold_weight=0.0,
+                    settings_json=s_json,
+                ),
+            ]
+        )
         s.commit()
 
-    _run_job(t_store, "j_pred_full", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": 0.0, "score_floor": -15.0}, pred_mod.run_predict_job)
-    full_cnt = con.execute("SELECT COUNT(*), COUNT(*) FILTER (WHERE source_dataset_l = source_dataset_r) FROM scored_pairs").fetchone()
+    _run_job(
+        t_store,
+        "j_pred_full",
+        "score_full",
+        {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": 0.0, "score_floor": -15.0},
+        pred_mod.run_predict_job,
+    )
+    full_cnt = con.execute(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE source_dataset_l = source_dataset_r) FROM scored_pairs"
+    ).fetchone()
 
     monkeypatch.setattr(pred_mod, "block_pairs_chunked", _raiser(AssertionError("block_pairs_chunked should not run")))
     monkeypatch.setattr(pred_mod, "score_pairs_chunked", _raiser(AssertionError("score_pairs_chunked should not run")))
-    _run_job(t_store, "j_pred_pool", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 100}, pred_mod.run_predict_job)
+    _run_job(
+        t_store,
+        "j_pred_pool",
+        "score_pool",
+        {"mode": "pool", "model_version": "v2", "pool_size": 100},
+        pred_mod.run_predict_job,
+    )
 
     bhash = pred_mod.compute_blocking_hash(con, {"left": "src_left", "right": "src_right"}, rules)
     pool_v2 = t_store.pairs_dir / bhash / "pool" / "review_pool_v2.parquet"
-    leaked = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%'").fetchall()]
+    leaked = [
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%'"
+        ).fetchall()
+    ]
 
     assert full_cnt == (2, 0)
     assert pool_v2.is_file()
@@ -269,7 +429,9 @@ def test_unaligned_multisource_predict_full_and_pool_rescore(t_store: ProjectSto
     assert leaked == []
 
 
-def test_distinct_source_uid_col_training_retrain_and_predict(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_distinct_source_uid_col_training_retrain_and_predict(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify run_training_job, run_retrain_round_job, and run_predict_job succeed when sources configure distinct unique_id_col names and mixed INT/VARCHAR PKs."""
     con = t_store.get_duckdb_connection()
     con.execute(
@@ -301,25 +463,72 @@ def test_distinct_source_uid_col_training_retrain_and_predict(t_store: ProjectSt
         s.flush()
         s.add_all(
             [
-                Label(id="ldu1", label_set_id="ls_du", uid_l="1", uid_r="r1", src_l="left", src_r="right", clerical_match_score=1.0, reviewer="e", queue_source="al"),
-                Label(id="ldu2", label_set_id="ls_du", uid_l="1", uid_r="r2", src_l="left", src_r="right", clerical_match_score=0.0, reviewer="e", queue_source="al"),
+                Label(
+                    id="ldu1",
+                    label_set_id="ls_du",
+                    uid_l="1",
+                    uid_r="r1",
+                    src_l="left",
+                    src_r="right",
+                    clerical_match_score=1.0,
+                    reviewer="e",
+                    queue_source="al",
+                ),
+                Label(
+                    id="ldu2",
+                    label_set_id="ls_du",
+                    uid_l="1",
+                    uid_r="r2",
+                    src_l="left",
+                    src_r="right",
+                    clerical_match_score=0.0,
+                    reviewer="e",
+                    queue_source="al",
+                ),
             ]
         )
         s.commit()
 
-    _run_job(t_store, "j_du_rt", "train_retrain_round", {"kind": "retrain_round", "label_set_id": "ls_du"}, tr_mod.run_retrain_round_job)
-    _run_job(t_store, "j_du_full", "score_full", {"mode": "full", "model_version": "v2", "num_chunks": 1, "threshold": -15.0, "score_floor": -15.0}, pred_mod.run_predict_job)
+    _run_job(
+        t_store,
+        "j_du_rt",
+        "train_retrain_round",
+        {"kind": "retrain_round", "label_set_id": "ls_du"},
+        tr_mod.run_retrain_round_job,
+    )
+    _run_job(
+        t_store,
+        "j_du_full",
+        "score_full",
+        {"mode": "full", "model_version": "v2", "num_chunks": 1, "threshold": -15.0, "score_floor": -15.0},
+        pred_mod.run_predict_job,
+    )
 
-    scored_rows = con.execute("SELECT left_pk_l, left_pk_r, source_dataset_l, source_dataset_r FROM scored_pairs ORDER BY left_pk_l, left_pk_r").fetchall()
+    scored_rows = con.execute(
+        "SELECT left_pk_l, left_pk_r, source_dataset_l, source_dataset_r FROM scored_pairs ORDER BY left_pk_l, left_pk_r"
+    ).fetchall()
     bhash = pred_mod.compute_blocking_hash(con, {"left": "src_left", "right": "src_right"}, rules)
     pool_v2 = t_store.pairs_dir / bhash / "pool" / "review_pool_v2.parquet"
 
     monkeypatch.setattr(pred_mod, "block_pairs_chunked", _raiser(AssertionError("block_pairs_chunked should not run")))
     monkeypatch.setattr(pred_mod, "score_pairs_chunked", _raiser(AssertionError("score_pairs_chunked should not run")))
-    _run_job(t_store, "j_du_pool", "score_pool", {"mode": "pool", "model_version": "v1", "pool_size": 100}, pred_mod.run_predict_job)
+    _run_job(
+        t_store,
+        "j_du_pool",
+        "score_pool",
+        {"mode": "pool", "model_version": "v1", "pool_size": 100},
+        pred_mod.run_predict_job,
+    )
     pool_v1 = t_store.pairs_dir / bhash / "pool" / "review_pool_v1.parquet"
-    pool_rows = con.execute("SELECT unique_id_l, unique_id_r FROM read_parquet(?) ORDER BY unique_id_l, unique_id_r", [pool_v1.as_posix()]).fetchall()
-    leaked = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%' OR table_name LIKE '_labels_%'").fetchall()]
+    pool_rows = con.execute(
+        "SELECT unique_id_l, unique_id_r FROM read_parquet(?) ORDER BY unique_id_l, unique_id_r", [pool_v1.as_posix()]
+    ).fetchall()
+    leaked = [
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%' OR table_name LIKE '_labels_%'"
+        ).fetchall()
+    ]
 
     assert pool_v2.is_file()
     assert pool_v1.is_file()
@@ -330,18 +539,51 @@ def test_distinct_source_uid_col_training_retrain_and_predict(t_store: ProjectSt
     assert leaked == []
 
 
-def test_retrain_round_cancel_cleanup_uses_raw_con_for_labels_and_temp_views(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_retrain_round_cancel_cleanup_uses_raw_con_for_labels_and_temp_views(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify cancelled run_retrain_round_job passes raw_con to su.drop_rel and drop_temp_views so _labels_* and temp views do not leak."""
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_ca (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_ca VALUES (1, 'Alice', 'Smith')")
-    con.execute("CREATE TABLE src_cb (unique_id INT, fn VARCHAR, sn VARCHAR, extra VARCHAR); INSERT INTO src_cb VALUES (2, 'Alice', 'Smith', 'x')")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "src_ca"}, {"name": "src_cb"}], "link_mode": "link_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+    con.execute(
+        "CREATE TABLE src_ca (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_ca VALUES (1, 'Alice', 'Smith')"
+    )
+    con.execute(
+        "CREATE TABLE src_cb (unique_id INT, fn VARCHAR, sn VARCHAR, extra VARCHAR); INSERT INTO src_cb VALUES (2, 'Alice', 'Smith', 'x')"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "src_ca"}, {"name": "src_cb"}],
+            "link_mode": "link_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+        }
+    )
 
     with t_store.get_sqlite_session() as s:
         s.add(LabelSet(id="ls_cancel_cln", name="CancelClean", kind="human"))
         s.flush()
-        s.add(Label(id="lc_1", label_set_id="ls_cancel_cln", uid_l="1", uid_r="2", clerical_match_score=1.0, src_l="src_ca", src_r="src_cb", reviewer="e", queue_source="al"))
-        s.add(Job(id="j_rt_cancel_cln", kind="retrain_round", status="running", params_json={"kind": "retrain_round", "label_set_id": "ls_cancel_cln"}))
+        s.add(
+            Label(
+                id="lc_1",
+                label_set_id="ls_cancel_cln",
+                uid_l="1",
+                uid_r="2",
+                clerical_match_score=1.0,
+                src_l="src_ca",
+                src_r="src_cb",
+                reviewer="e",
+                queue_source="al",
+            )
+        )
+        s.add(
+            Job(
+                id="j_rt_cancel_cln",
+                kind="retrain_round",
+                status="running",
+                params_json={"kind": "retrain_round", "label_set_id": "ls_cancel_cln"},
+            )
+        )
         s.commit()
 
     seen_cons: list[tuple[str, Any]] = []
@@ -360,7 +602,13 @@ def test_retrain_round_cancel_cleanup_uses_raw_con_for_labels_and_temp_views(t_s
     monkeypatch.setattr(tr_mod, "drop_temp_views", _spy_drop_views)
 
     cancel_flag = threading.Event()
-    ctx = JobContext(job_id="j_rt_cancel_cln", kind="retrain_round", params={"kind": "retrain_round", "label_set_id": "ls_cancel_cln"}, store=t_store, cancel_flag=cancel_flag)
+    ctx = JobContext(
+        job_id="j_rt_cancel_cln",
+        kind="retrain_round",
+        params={"kind": "retrain_round", "label_set_id": "ls_cancel_cln"},
+        store=t_store,
+        cancel_flag=cancel_flag,
+    )
     cursors: list[CancellableCursor] = []
     orig_get_cursor = ctx.get_duckdb_cursor
 
@@ -383,7 +631,12 @@ def test_retrain_round_cancel_cleanup_uses_raw_con_for_labels_and_temp_views(t_s
     assert len(cursors) == 1
     assert [op for op, _ in seen_cons] == ["drop_rel", "drop_temp_views"]
     assert all(not isinstance(c, CancellableCursor) and c is cursors[0]._raw for _, c in seen_cons)
-    leftover = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_labels_%' OR table_name LIKE '_fuse_wide_v_%'").fetchall()]
+    leftover = [
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_labels_%' OR table_name LIKE '_fuse_wide_v_%'"
+        ).fetchall()
+    ]
     assert leftover == []
     with pytest.raises(duckdb.ConnectionException):
         cursors[0]._raw.execute("SELECT 1")

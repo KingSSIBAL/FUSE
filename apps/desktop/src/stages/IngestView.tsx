@@ -21,9 +21,19 @@ export function IngestView(): React.JSX.Element {
       <div className="pb-2 border-b border-border">
         <Group gap="xs">
           <Database className="w-5 h-5 text-primary shrink-0" aria-hidden="true" />
-          <Title order={1} fz={24} lh="32px" fw={600} className="text-foreground">Data Ingestion &amp; Normalization</Title>
+          <Title
+            order={1}
+            fz={24}
+            lh="32px"
+            fw={600}
+            className="text-foreground"
+          >Data Ingestion &amp; Normalization</Title>
         </Group>
-        <Text size="xs" c="dimmed" mt={2}>Configure data sources, column profiling, cross-table column mapping, and cleaning pipelines</Text>
+        <Text
+          size="xs"
+          c="dimmed"
+          mt={2}
+        >Configure data sources, column profiling, cross-table column mapping, and cleaning pipelines</Text>
       </div>
       <Tabs value={currentTab} onChange={(val) => val && setActiveSubStep('ingest', val)} keepMounted={false}>
         <Tabs.List>
