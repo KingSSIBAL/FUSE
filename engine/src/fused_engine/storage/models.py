@@ -214,9 +214,17 @@ class Synonym(Base):
     updated_at: Mapped[datetime] = mapped_column(default=_utc_now, onupdate=_utc_now)
 
 
+def _lc_norm_src_sql(col: str) -> str:
+    low = f"LOWER(TRIM(COALESCE({col}, '')))"
+    stripped = f"CASE WHEN substr({low}, 1, 9) IN ('norm_src_', 'src_norm_') THEN substr({low}, 10) WHEN substr({low}, 1, 5) = 'norm_' THEN substr({low}, 6) WHEN substr({low}, 1, 4) = 'src_' THEN substr({low}, 5) ELSE {low} END"
+    return f"COALESCE(NULLIF({stripped}, ''), 'default')"
+
+
 _LC_COLS = "id, label_set_id, uid_l, src_l, uid_r, src_r, clerical_match_score, reviewer, model_version, queue_source, scores_visible, round_id, note, created_at"
+_LC_NORM_COLS = f"id, label_set_id, uid_l, {_lc_norm_src_sql('src_l')} AS src_l, uid_r, {_lc_norm_src_sql('src_r')} AS src_r, clerical_match_score, reviewer, model_version, queue_source, scores_visible, round_id, note, created_at"
 CREATE_LABELS_CURRENT_VIEW_SQL = f"""CREATE VIEW IF NOT EXISTS labels_current AS
 SELECT id, label_set_id, uid_l AS unique_id_l, src_l AS source_dataset_l, uid_r AS unique_id_r, src_r AS source_dataset_r, uid_l, src_l, uid_r, src_r, clerical_match_score, reviewer, model_version, queue_source, scores_visible, round_id, note, created_at
 FROM (SELECT {_LC_COLS}, ROW_NUMBER() OVER (PARTITION BY label_set_id, src_l, CAST(uid_l AS TEXT), src_r, CAST(uid_r AS TEXT) ORDER BY created_at DESC, id DESC) AS __rn
       FROM (SELECT id, label_set_id, CASE WHEN is_canon THEN uid_l ELSE uid_r END AS uid_l, CASE WHEN is_canon THEN src_l ELSE src_r END AS src_l, CASE WHEN is_canon THEN uid_r ELSE uid_l END AS uid_r, CASE WHEN is_canon THEN src_r ELSE src_l END AS src_r, clerical_match_score, reviewer, model_version, queue_source, scores_visible, round_id, note, created_at
-            FROM (SELECT {_LC_COLS}, (src_l < src_r OR (src_l = src_r AND CAST(uid_l AS TEXT) <= CAST(uid_r AS TEXT))) AS is_canon FROM labels))) WHERE __rn = 1;"""  # noqa: S608
+            FROM (SELECT {_LC_COLS}, (src_l < src_r OR (src_l = src_r AND CAST(uid_l AS TEXT) <= CAST(uid_r AS TEXT))) AS is_canon
+                  FROM (SELECT {_LC_NORM_COLS} FROM labels)))) WHERE __rn = 1;"""  # noqa: S608

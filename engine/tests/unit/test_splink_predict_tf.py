@@ -256,22 +256,26 @@ def test_score_pairs_wide_and_waterfall_distinct_uids_and_cfg(ephemeral_duckdb_c
     assert num_wide[0]["match_weight"] > num_wide[1]["match_weight"]
 
 
-def test_create_splink_linker_strips_fuse_keys_on_compile_fallback(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
-    """Verify create_splink_linker strips __fuse_* metadata keys before compile_settings and Linker fallback."""
+def test_create_splink_linker_strips_fuse_keys_and_propagates_compile_errors(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify F-120: create_splink_linker strips __fuse_* keys via compile_settings and propagates compile errors instead of swallowing."""
     # Arrange
     con = ephemeral_duckdb_con
     con.execute("CREATE TABLE fk_tbl (unique_id INT, fn VARCHAR); INSERT INTO fk_tbl VALUES (1, 'Alice');")
     raw_settings: dict[str, Any] = {"link_type": "dedupe_only", "comparisons": [], "__fuse_splink_version": "5.0.0", "__fuse_extra": True}
 
     # Act
-    with patch.object(predict, "compile_settings", side_effect=ValueError("uncompilable")):
-        lnk = predict.create_splink_linker(con, {"fk_tbl": "fk_tbl"}, raw_settings, tmp_path / "fk_dir", validate_settings=False)
+    lnk = predict.create_splink_linker(con, {"fk_tbl": "fk_tbl"}, raw_settings, tmp_path / "fk_dir", validate_settings=False)
 
     # Assert
     settings_obj: Any = lnk._settings_obj
     as_dict = settings_obj.as_dict()
     assert not any(str(k).startswith("__fuse_") for k in as_dict)
     assert "__fuse_splink_version" in raw_settings
+    with patch.object(predict, "compile_settings", side_effect=ValueError("uncompilable")), pytest.raises(ValueError, match="uncompilable"):
+        predict.create_splink_linker(con, {"fk_tbl": "fk_tbl"}, raw_settings, tmp_path / "fk_err", validate_settings=False)
+    for bad_uid in ("bad-id", "record id", "123id"):
+        with pytest.raises(ValueError, match="not a valid identifier"):
+            predict.create_splink_linker(con, {"fk_tbl": "fk_tbl"}, {"link_type": "dedupe_only", "unique_id_column_name": bad_uid, "comparisons": []}, tmp_path / "fk_uid", validate_settings=False)
 
 
 def test_compute_pairwise_truth_metrics_qualified_uids_and_link_only_filter(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:

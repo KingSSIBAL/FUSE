@@ -79,7 +79,13 @@ def test_retrain_label_uid_type_casting_and_checkpoints(t_store: ProjectStore, m
         s.commit()
 
     ctx1 = _run_job(t_store, "j_rt_v", "train_retrain_round", {"kind": "retrain_round", "label_set_id": "ls_v"}, tr_mod.run_retrain_round_job)
-    assert all(ctx1.is_checkpoint_done(k, "0") for k in ("estimate_m", "evaluate_thresholds", "save_model"))
+    with t_store.get_sqlite_session() as s:
+        from fused_engine.storage.models import JobCheckpoint
+
+        ckpts = {cp.step: (cp.status, cp.output_path) for cp in s.scalars(select(JobCheckpoint).where(JobCheckpoint.job_id == ctx1.job_id)).all()}
+    for step in ("estimate_m", "evaluate_thresholds", "save_model"):
+        assert ckpts[step][0] == "done"
+        assert ckpts[step][1].endswith("retrain_ckpt_j_rt_v.json")
 
     t_store.write_config({**t_store.read_config(), "sources": [{"name": "a"}], "comparisons": [_exact("sn")]})
     observed_types_and_rows: list[tuple[list[tuple[Any, Any, float]], dict[str, str]]] = []

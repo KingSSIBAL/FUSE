@@ -515,3 +515,79 @@ async def test_f084_and_f114_stack_c_null_scored_src_holdout_quarantine_and_cros
     r_ltt = await client.post("/api/v1/review/ltt-thresholds", json={"use_beta_calibration": False})
     assert r_ltt.status_code == 200
     assert r_ltt.json()["sample_count"] == 4
+
+
+@pytest.mark.asyncio
+async def test_f004_submit_label_and_labels_current_canonicalize_sources(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify F-004: POST /review/labels persists canonical sources and labels_current collapses prefixed/mixed-case duplicates."""
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import text
+
+    # Arrange
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add_all([LabelSet(id="ls_f004_api", name="API", kind="human"), LabelSet(id="ls_f004_orm", name="ORM", kind="human")])
+        sess.flush()
+        sess.add_all(
+            [
+                Label(id="l_raw_1", label_set_id="ls_f004_orm", uid_l="1", src_l="SRC_A", uid_r="2", src_r="NORM_B", clerical_match_score=1.0, reviewer="h", queue_source="manual", created_at=t0),
+                Label(id="l_raw_2", label_set_id="ls_f004_orm", uid_l="2", src_l="src_b", uid_r="1", src_r="norm_src_A", clerical_match_score=0.0, reviewer="h", queue_source="manual", created_at=t0 + timedelta(seconds=1)),
+            ]
+        )
+        sess.commit()
+
+    # Act
+    r1 = await client.post("/api/v1/review/labels", json={"label_set_id": "ls_f004_api", "uid_l": "10", "src_l": "SRC_Alpha", "uid_r": "20", "src_r": "norm_Beta", "clerical_match_score": 1.0})
+    r2 = await client.post("/api/v1/review/labels", json={"label_set_id": "ls_f004_api", "uid_l": "20", "src_l": "BETA", "uid_r": "10", "src_r": "alpha", "clerical_match_score": 0.0})
+
+    # Assert
+    assert (r1.status_code, r2.status_code) == (200, 200)
+    with temp_project_store.get_sqlite_session() as sess:
+        stored_srcs = [(r.src_l, r.src_r) for r in sess.query(Label).filter(Label.label_set_id == "ls_f004_api").all()]
+        api_cur = sess.execute(text("SELECT src_l, uid_l, src_r, uid_r, clerical_match_score FROM labels_current WHERE label_set_id = 'ls_f004_api'")).all()
+        orm_cur = sess.execute(text("SELECT src_l, uid_l, src_r, uid_r, clerical_match_score FROM labels_current WHERE label_set_id = 'ls_f004_orm'")).all()
+    assert stored_srcs == [("alpha", "beta"), ("alpha", "beta")]
+    assert api_cur == [("alpha", "10", "beta", "20", 0.0)]
+    assert orm_cur == [("a", "1", "b", "2", 0.0)]
+
+
+@pytest.mark.asyncio
+async def test_f090_certify_ltt_uses_store_update_config_without_clobber(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify F-090: POST /review/ltt-thresholds persists ltt via store.update_config and preserves concurrent config keys."""
+    import concurrent.futures
+
+    # Arrange
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)")
+    rows = [(f"{i * 2}", f"{i * 2 + 1}", 8.0 if i < 25 else -8.0, 0.99 if i < 25 else 0.01) for i in range(50)]
+    con.executemany("INSERT INTO scored_pairs VALUES ('c', ?, 'c', ?, ?, ?)", rows)
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "c"}], "link_mode": "dedupe_only"})
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(LabelSet(id="ls_ltt_f090", name="LttF090", kind="human"))
+        sess.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, applied=True))
+        sess.flush()
+        sess.add_all([Label(id=f"l_f090_{i}", label_set_id="ls_ltt_f090", uid_l=f"{i * 2}", src_l="c", uid_r=f"{i * 2 + 1}", src_r="c", clerical_match_score=1.0 if i < 25 else 0.0, reviewer="h", queue_source="manual") for i in range(50)])
+        sess.commit()
+
+    orig_update = temp_project_store.update_config
+    update_calls = 0
+
+    def _spy_update(mutator: Any) -> Any:
+        nonlocal update_calls
+        update_calls += 1
+        return orig_update(mutator)
+
+    # Act
+    with patch.object(temp_project_store, "update_config", side_effect=_spy_update), concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(orig_update, lambda cfg: cfg.update({"concurrent_marker": "kept"}))
+        resp = await client.post("/api/v1/review/ltt-thresholds", json={"label_set_id": "ls_ltt_f090", "use_beta_calibration": False, "alpha_fdr": 0.25, "alpha_fnr": 0.25, "delta": 0.25})
+        fut.result(timeout=5.0)
+
+    # Assert
+    assert resp.status_code == 200
+    assert resp.json()["certified"] is True
+    assert update_calls >= 1
+    cfg_after = temp_project_store.read_config()
+    assert cfg_after["concurrent_marker"] == "kept"
+    assert cfg_after["ltt"]["enabled"] is True

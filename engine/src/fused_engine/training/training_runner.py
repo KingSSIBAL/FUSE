@@ -20,7 +20,7 @@ from fused_engine.splink_layer._compat import linker_tf_column_names
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.storage.models import LabelSet, ReviewRound
 
-from .model_registry import _as_dict, _clamp_settings_probabilities, _cleanup_linker_cursor, _done, _finish_job, _is_cancelled_error, _model_blocking_hash, _resolve_temp_dir, is_finite_num
+from .model_registry import _as_dict, _clamp_settings_probabilities, _cleanup_linker_cursor, _done, _finish_job, _is_cancelled_error, _model_blocking_hash, _resolve_ckpt_dir, _resolve_temp_dir, is_finite_num
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -157,10 +157,19 @@ def _init_env(ctx: JobContext, params: dict[str, Any], prefix: str, label: str) 
         su.apply_deterministic_seed(con, seed)
         if not (input_tables := su.resolve_input_tables(con, cfg)):
             raise ValueError(f"Input tables are required for {label}.")
-        ckpt_file, saved = _resolve_temp_dir(ctx.store) / f"{prefix}_{ctx.job_id}.json", dict[str, Any]()
-        with contextlib.suppress(Exception):
-            if ckpt_file.exists():
-                saved = cast("dict[str, Any]", json.loads(ckpt_file.read_text(encoding="utf-8")))
+        ckpt_file, saved = _resolve_ckpt_dir(ctx.store) / f"{prefix}_{ctx.job_id}.json", dict[str, Any]()
+        if ckpt_file.exists():
+            try:
+                raw_saved = json.loads(ckpt_file.read_text(encoding="utf-8"))
+                if isinstance(raw_saved, dict):
+                    saved = cast("dict[str, Any]", raw_saved)
+                else:
+                    logger.warning("Ignoring non-object training checkpoint %s; unlinking for clean recompute", ckpt_file)
+                    ckpt_file.unlink(missing_ok=True)
+            except Exception as exc:
+                logger.warning("Corrupted training checkpoint %s (%s); unlinking for clean recompute", ckpt_file, exc)
+                with contextlib.suppress(OSError):
+                    ckpt_file.unlink(missing_ok=True)
         return con, cfg, seed, input_tables, ckpt_file, saved
     except Exception:
         with contextlib.suppress(Exception):
@@ -352,7 +361,7 @@ def _apply_tf_column_overrides(comparisons: Sequence[Any], tf_override_cols: Seq
 def _run_prior_stage(ctx: JobContext, con: Any, aligned_tables: dict[str, str], cfg: dict[str, Any], params: dict[str, Any], kind: str, link_type: str, uid_col: str, seed: int, saved: dict[str, Any], ckpt_file: Path) -> Any:
     prior_prob = saved.get("prior_prob")
     det_rules = _validate_deterministic_rules(params.get("deterministic_matching_rules")) if kind == "u" else _resolve_deterministic_rules(params, cfg)
-    if _tr_pkg()._begin(ctx, "prior", 30):
+    if _tr_pkg()._begin(ctx, "prior", 30, saved, "prior_prob" if (det_rules or kind == "prior") else None):
         if det_rules or kind == "prior":
             prior_prob = _st.estimate_probability_two_random_records_match(
                 con=con,
@@ -400,7 +409,7 @@ def _save_trained_model(
     ctx: JobContext, con: Any, store: ProjectStore, linker: Any, input_tables: dict[str, str], blocking_rules: list[Any], settings_dict: dict[str, Any], params: dict[str, Any], kind: str, seed: int, saved: dict[str, Any], ckpt_file: Path
 ) -> None:
     pkg = _tr_pkg()
-    if not pkg._begin(ctx, "save_model", 95):
+    if not pkg._begin(ctx, "save_model", 95, saved, "model_version"):
         return
     if not saved.get("model_version"):
         linker = cast("Any", _st.clamp_linker_probabilities(linker)) or linker
@@ -441,13 +450,13 @@ def run_training_job(ctx: JobContext) -> None:
         total_rows = sum(su.count_table_rows(con, t, store) for t in input_tables.values())
         if kind != "prior":
             pkg._materialize_tf_tables(con, store, linker, aligned_tables, settings_dict, params)
-        if kind != "prior" and pkg._begin(ctx, "u_estimation", 60):
+        if kind != "prior" and pkg._begin(ctx, "u_estimation", 60, saved, "settings_dict"):
             raw_u_mp = params.get("max_pairs") if kind == "u" else None
             mp, nc = min(max(1, int(raw_u_mp or 5_000_000)), 50_000_000), int(params.get("num_chunks") or (10 if total_rows > 500_000 else 1))
             linker = pkg.estimate_u_using_random_sampling(linker, max_pairs=mp, seed=seed, num_chunks=nc) or linker
             saved["settings_dict"] = _as_dict(linker)
             _done(ctx, "u_estimation", ckpt=(ckpt_file, saved))
-        if kind not in ("u", "prior") and pkg._begin(ctx, "em_training", 85):
+        if kind not in ("u", "prior") and pkg._begin(ctx, "em_training", 85, saved, "settings_dict"):
             em_out = pkg._run_em_sessions(ctx, linker, rules_to_train, init_cnt, total_rows, params)
             session_charts, linker = em_out if isinstance(em_out, tuple) and len(em_out) == 2 else (em_out, linker)
             if session_charts:

@@ -73,6 +73,13 @@ def require_ident(val: str | None, label: str) -> str:
 def require_col(val: str | None, label: str = "column") -> str:
     if val is None or not val.strip() or len(val) > 256 or "\x00" in val:
         raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_COLUMN_NAME", f"Invalid {label}: {val!r}", f"Provide a non-empty {label} name (<= 256 chars, no null bytes).")
+    if any(tok in label.lower() for tok in ("unique id", "unique_id")) and not _IDENT_RE.fullmatch(val):
+        raise prob(
+            status.HTTP_400_BAD_REQUEST,
+            "INVALID_COLUMN_NAME",
+            f"Invalid {label}: {val!r}. Unique ID column names must be valid SQL identifiers.",
+            "Use ASCII letters, digits, and underscores starting with a letter or underscore (<= 128 chars), or rename the column via source mapping.",
+        )
     return val
 
 

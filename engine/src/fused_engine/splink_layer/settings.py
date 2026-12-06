@@ -25,6 +25,7 @@ from . import _compat as _c
 LinkTypeLiteral = Literal["dedupe_only", "link_only", "link_and_dedupe"]
 _LT_MAP: dict[str, str] = {"dedupe": "dedupe_only", "dedupe_only": "dedupe_only", "link": "link_only", "link_only": "link_only", "link_and_dedupe": "link_and_dedupe", "link_dedupe": "link_and_dedupe"}
 _BR_K = "blocking_rules_to_generate_predictions"
+_SPLINK_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _DA, _SA = "distance_threshold_or_thresholds", "score_threshold_or_thresholds"
 _AFNS = ("array_intersect", "list_intersect", "list_has_any", "array_has_any")
 _DEFAULTS: dict[str, Any] = {
@@ -751,8 +752,9 @@ def _resolve_compile_kwargs(d: dict[str, Any]) -> dict[str, Any]:
     if "linker_uid" in d:
         kw["linker_uid"] = d["linker_uid"]
     for fn in ("unique_id_column_name", "source_dataset_column_name"):
-        if not (cid := str(kw[fn]).strip()) or not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", cid):
-            raise ValueError(f"'{kw[fn]}' is not a valid identifier")
+        raw_cid = kw[fn]
+        if not isinstance(raw_cid, str) or not (cid := raw_cid.strip()) or not _SPLINK_IDENT_RE.fullmatch(cid):
+            raise ValueError(f"'{raw_cid}' is not a valid identifier")
         kw[fn] = cid
     pr = _validate_open_unit_prob(kw["probability_two_random_records_match"], "probability_two_random_records_match")
     kw["probability_two_random_records_match"] = max(1e-9, min(1.0 - 1e-9, pr))
@@ -763,13 +765,14 @@ def _resolve_compile_kwargs(d: dict[str, Any]) -> dict[str, Any]:
     return kw
 
 
-def compile_settings(config: Any, sql_dialect: Any = "duckdb") -> SettingsCreator:
+def compile_settings(config: Any, sql_dialect: Any = "duckdb", *, allow_empty_comparisons: bool = False) -> SettingsCreator:
     ds = _nd(sql_dialect)
     d = _parse_raw_config(config)
     rlt = d.get("link_type") if "link_type" in d else d.get("link_mode", "dedupe_only")
     if not isinstance(rlt, str) or (lt := _LT_MAP.get(rlt.strip().lower())) is None:
         raise ValueError(f"Invalid link_type '{rlt}'")
-    if not (comps := list(d.get("comparisons") or ())):
+    comps = list(d.get("comparisons") or ())
+    if not comps and not allow_empty_comparisons:
         raise ValueError("At least one comparison is required")
     kw = _resolve_compile_kwargs(d)
     sc = SettingsCreator(link_type=cast("LinkTypeLiteral", lt), comparisons=[_build_cmp(c) for c in comps], **kw)
