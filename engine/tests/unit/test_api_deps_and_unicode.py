@@ -322,3 +322,35 @@ def test_f120_require_col_enforces_identifier_rule_for_unique_id_columns() -> No
     # Act / Assert: regular data/mapping columns still allow spaces and hyphens
     assert require_col("First Name", "column") == "First Name"
     assert require_col("Record-ID", "mapping column") == "Record-ID"
+
+
+def test_f083_deps_find_pool_scored_and_mount_strictly_scope_active_blocking_hash(temp_project_store: ProjectStore) -> None:
+    """Verify F-083: api.deps find_pool_parquets, find_scored_source, and mount_scored_table never leak artifacts from older blocking hashes."""
+    from fused_engine.api.deps import mount_scored_table
+
+    old_bh = "a" * 16
+    new_bh = "b" * 16
+    old_scored = temp_project_store.project_dir / "pairs" / old_bh / "scored" / "v0001"
+    old_pool = temp_project_store.project_dir / "pairs" / old_bh / "pool"
+    old_scored.mkdir(parents=True, exist_ok=True)
+    old_pool.mkdir(parents=True, exist_ok=True)
+    tbl = pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [4.0]})
+    pq.write_table(tbl, old_scored / "part_0.parquet")
+    pq.write_table(tbl, old_pool / "review_pool_v0001.parquet")
+
+    temp_project_store.write_config({**temp_project_store.read_config(), "active_blocking_hash": old_bh, "active_model_version": "v0001"})
+    assert len(find_pool_parquets(temp_project_store, "v0001", fallback_any=True)) == 1
+    assert find_scored_source(temp_project_store, "v0001", fallback_any=True, include_pool=True) is not None
+
+    # Switch active_blocking_hash to new_bh (no artifacts yet) + verify stale views cannot leak back
+    temp_project_store.write_config({**temp_project_store.read_config(), "active_blocking_hash": new_bh, "active_model_version": "v0001"})
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(f"CREATE OR REPLACE VIEW review_pool AS SELECT * FROM read_parquet('{(old_pool / 'review_pool_v0001.parquet').as_posix()}')")
+
+    assert find_pool_parquets(temp_project_store, "v0001", fallback_any=True) == []
+    assert find_pool_parquets(temp_project_store, None, fallback_any=True) == []
+    assert find_scored_parquets(temp_project_store, "v0001", fallback_any=True) == []
+    assert find_scored_source(temp_project_store, "v0001", fallback_any=True, include_pool=True) is None
+    assert find_scored_source(temp_project_store, None, fallback_any=True, include_pool=True) is None
+    with mount_scored_table(con, temp_project_store, "v0001", fallback_any=True, include_pool=True) as (tbl_name, src_sql):
+        assert (tbl_name, src_sql) == (None, None)

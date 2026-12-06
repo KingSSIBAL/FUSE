@@ -629,14 +629,17 @@ def score_pairs_chunked(
 
 
 def _resolve_predict_model(ctx: JobContext, params: dict[str, Any]) -> tuple[ModelVersion | None, str, float, float]:
-    req_ver = params.get("model_version")
+    raw_ver = params.get("model_version")
+    req_ver = str(raw_ver).strip() if raw_ver is not None else None
     mode = str(params.get("mode", "pool")).lower()
-    req_canon = canonical_model_version_id(str(req_ver)) if req_ver is not None else None
+    if req_ver == "":
+        raise FuseProblemError(status_code=400, detail="Invalid empty model_version parameter.", code="INVALID_MODEL_VERSION", remediation="Provide a non-empty model_version string or omit it to use the active model.")
+    req_canon = canonical_model_version_id(req_ver) if req_ver is not None else None
     mv: ModelVersion | None = ctx.store.get_active_or_latest_model(req_ver)
     if mv is None:
         raise FuseProblemError(
             status_code=404,
-            detail=f"Model version '{req_ver}' not found and no active model exists." if req_ver else "No trained model version exists in the project.",
+            detail=f"Model version '{req_ver}' not found." if req_ver else "No trained model version exists in the project.",
             code="MODEL_NOT_FOUND",
             remediation="Train a model first via POST /api/v1/train/em or ensure a model version is applied.",
         )
@@ -793,14 +796,20 @@ def _sync_model_blocking_hash(ctx: JobContext, mv: ModelVersion | None, bhash: s
 
 
 def _sync_active_blocking_hash(ctx: JobContext, bhash: str) -> dict[str, Any]:
-    cfg = {**ctx.store.read_config(), "active_blocking_hash": bhash}
-    ctx.store.write_config(cfg)
+    def _apply(cfg: dict[str, Any]) -> dict[str, Any]:
+        cfg["active_blocking_hash"] = bhash
+        return dict(cfg)
+
+    cfg: dict[str, Any] = dict(ctx.store.update_config(_apply))
     ctx.store.hydrate_views()
     return cfg
 
 
 def _restore_scored_pairs_count(ctx: JobContext, base_dir: Path, bhash: str, cfg: dict[str, Any]) -> None:
-    if ctx.store.in_memory or not (scored_base := base_dir / "pairs" / bhash / "scored").is_dir():
+    if ctx.store.in_memory:
+        return
+    if not (scored_base := base_dir / "pairs" / bhash / "scored").is_dir():
+        ctx.store.clear_table_counts("scored_pairs")
         return
     by_ver, last_files, has_v, av = dict[str, list[Path]](), list[Path](), False, _active_ver(cfg)
     for vd in sorted((p for p in scored_base.iterdir() if p.is_dir()), key=_ver_key):
@@ -815,6 +824,8 @@ def _restore_scored_pairs_count(ctx: JobContext, base_dir: Path, bhash: str, cfg
         chosen = last_files
     if chosen:
         ctx.store.set_table_count("scored_pairs", sum(pq.read_metadata(f).num_rows for f in chosen))
+    else:
+        ctx.store.clear_table_counts("scored_pairs")
 
 
 def _create_predict_linker(con: duckdb.DuckDBPyConnection, aligned_tables: Mapping[str, str], sdict: dict[str, Any], temp_dir: Path, store: Any) -> Linker:
@@ -895,7 +906,7 @@ def _run_pool_rescore_fast_path(
     _write_pool_link_type(pfile, eff_link_type, seed=seed)
     ctx.record_checkpoint("pool", "0_0", str(pfile), pq.read_metadata(pfile).num_rows, 0)
     _sync_model_blocking_hash(ctx, mv, bhash)
-    if cfg.get("active_blocking_hash") != bhash:
+    if str(cfg.get("active_blocking_hash") or "").strip() != bhash:
         _restore_scored_pairs_count(ctx, base_dir, bhash, _sync_active_blocking_hash(ctx, bhash))
     ctx.report_progress(_PROGRESS_TOTAL, _PROGRESS_TOTAL, eta_s=0)
 

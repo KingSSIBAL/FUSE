@@ -137,12 +137,6 @@ def paginate_stmt[T](session: Any, q: Any, cq: Any, offset: int, limit: int, map
     return PagedResponse[T](rows=rows, total=total, next_offset=offset + len(rows) if offset + len(rows) < total else None)
 
 
-def _version_tags(model_version: str) -> list[str]:
-    from fused_engine.storage.store import scored_version_tags
-
-    return scored_version_tags(model_version)
-
-
 def find_scored_parquets(store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True) -> list[Path]:
     from fused_engine.storage.store import find_scored_parquets as _find_scored_parquets
 
@@ -150,23 +144,9 @@ def find_scored_parquets(store: ProjectStore, model_version: str | None = None, 
 
 
 def find_pool_parquets(store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True) -> list[Path]:
-    pdir = store.project_dir / "pairs"
-    if store.in_memory or not pdir.is_dir():
-        return []
-    from fused_engine.sqlutil import is_valid_parquet
-    from fused_engine.storage.store import _ver_key
+    from fused_engine.storage.store import find_pool_parquets as _find_pool_parquets
 
-    ah = str(store.read_config().get("active_blocking_hash") or "")
-    bases = [pdir / ah / "pool"] if ah and (pdir / ah / "pool").is_dir() else [pdir / "pool", *(s / "pool" for s in sorted(pdir.iterdir()) if s.is_dir() and s.name != "pool")]
-    found = [f for b in bases if b.is_dir() for f in sorted(b.glob("**/*.parquet")) if f.is_file() and is_valid_parquet(f)]
-    if not found:
-        return []
-    if not model_version:
-        return [max(found, key=lambda f: (_ver_key(f), str(f)))]
-    forms = set(_version_tags(model_version))
-    stems = forms | {f"review_pool_{v}" for v in forms} | {f"pool_{v}" for v in forms}
-    scoped = [f for f in found if f.stem in stems or any(p in forms for p in f.parent.parts)]
-    return scoped if scoped else ([max(found, key=lambda f: (_ver_key(f), str(f)))] if fallback_any else [])
+    return _find_pool_parquets(store, model_version, fallback_any=fallback_any)
 
 
 def _parquet_relation_sql(files: Sequence[Path]) -> str:
@@ -175,50 +155,13 @@ def _parquet_relation_sql(files: Sequence[Path]) -> str:
     return f"read_parquet([{', '.join(sql_str(p.resolve()) for p in files)}], union_by_name=true)"
 
 
-def _find_versioned_scored_table(con: Any, model_version: str) -> str | None:
-    from fused_engine.sqlutil import escape_identifier, table_exists
-
-    forms = _version_tags(model_version)
-    for cand in dict.fromkeys([*(f"scored_{f}" for f in forms), *forms]):
-        if table_exists(con, cand):
-            return escape_identifier(cand)
-    return None
-
-
-def _has_other_scored_data(con: Any, store: ProjectStore) -> bool:
-    if find_scored_parquets(store, None, fallback_any=True):
-        return True
-    return bool(con.execute("SELECT 1 FROM information_schema.tables WHERE table_schema = 'main' AND regexp_matches(table_name, '^scored_v[0-9]+$') LIMIT 1").fetchone())
-
-
-def _find_model_scoped_source(con: Any, store: ProjectStore, model_version: str, *, fallback_any: bool, include_pool: bool) -> tuple[bool, str | None]:
-    if (tbl_sql := _find_versioned_scored_table(con, model_version)) is not None:
-        return True, tbl_sql
-    if include_pool and (pool_files := find_pool_parquets(store, model_version, fallback_any=fallback_any)):
-        return True, _parquet_relation_sql(pool_files)
-    if not fallback_any and _has_other_scored_data(con, store):
-        return True, None
-    return False, None
-
-
 def find_scored_source(store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True, include_pool: bool = False) -> str | None:
-    from fused_engine.sqlutil import table_exists
+    from fused_engine.storage.store import find_scored_source_for_con
 
     if target_files := find_scored_parquets(store, model_version, fallback_any=fallback_any):
         return _parquet_relation_sql(target_files)
     with contextlib.closing(store.get_duckdb_cursor()) as con:
-        if model_version:
-            handled, scoped_src = _find_model_scoped_source(con, store, model_version, fallback_any=fallback_any, include_pool=include_pool)
-            if handled:
-                return scoped_src
-        if table_exists(con, "scored_pairs"):
-            return '"scored_pairs"'
-        if include_pool:
-            if pool_files := find_pool_parquets(store, model_version, fallback_any=fallback_any):
-                return _parquet_relation_sql(pool_files)
-            if fallback_any and table_exists(con, "review_pool"):
-                return '"review_pool"'
-        return None
+        return find_scored_source_for_con(con, store, model_version, fallback_any=fallback_any, include_pool=include_pool)
 
 
 def lookup_model_version(session: Any, model_version: str) -> ModelVersion | None:
@@ -243,9 +186,10 @@ def get_model_version(session: Any, model_version: str | None) -> ModelVersion |
 @contextlib.contextmanager
 def mount_scored_table(con: Any, store: ProjectStore, mv_version: str | None, *, fallback_any: bool | None = None, include_pool: bool = False) -> Iterator[tuple[str | None, str | None]]:
     from fused_engine.sqlutil import drop_rel, escape_identifier, project_select_sql
+    from fused_engine.storage.store import find_scored_source_for_con
 
     fb = (mv_version is None) if fallback_any is None else fallback_any
-    if (scored_src := find_scored_source(store, mv_version, fallback_any=fb, include_pool=include_pool)) is None:
+    if (scored_src := find_scored_source_for_con(con, store, mv_version, fallback_any=fb, include_pool=include_pool)) is None:
         yield None, None
         return
     if scored_src.lstrip().lower().startswith("read_parquet"):

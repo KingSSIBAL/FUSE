@@ -48,7 +48,7 @@ def _drop_tbls(con: _Con, *names: str) -> None:
         drop_rel(con, n)
 
 
-_SBL_TMPS = ("_fused_sbl_raw", "_fused_sbl_valid", "_fused_sbl_rem", "_fused_sbl_rnd", "_fused_sbl_low", "_fused_sbl_nodes", "_fused_sbl_edges", "_fused_sbl_xe", "_fused_sbl_iso", "_fused_sbl_bmap", "_fused_sbl_comp", "_fused_sbl_comp_nxt")
+_SBL_TMPS = ("_fused_sbl_raw", "_fused_sbl_valid", "_fused_sbl_nodes", "_fused_sbl_edges", "_fused_sbl_xe", "_fused_sbl_iso", "_fused_sbl_bmap", "_fused_sbl_comp", "_fused_sbl_comp_nxt")
 _VALID_TIES = frozenset({"drop", "lowest_id", "highest_weight", "random"})
 
 
@@ -76,18 +76,18 @@ def _sbl_mode_clauses(ties: str, seed: int = 42) -> tuple[str, str, str]:
             "WHERE NOT EXISTS (SELECT 1 FROM bad x WHERE (x.a = r.u OR x.a = r.v) AND x.w = r.w)"
         )
         mp_sql = "0.5 + 0.5 * (1.0 - DENSE_RANK() OVER (ORDER BY e.w DESC)::DOUBLE / (COUNT(*) OVER () + 2.0)::DOUBLE)"
-        return valid_sql, "w DESC, b ASC", mp_sql
+        return valid_sql, "e.w DESC, e.u ASC, e.v ASC", mp_sql
     if ties == "random":
         valid_sql = f"CREATE OR REPLACE TEMP TABLE _fused_sbl_valid AS SELECT u, v, w, p, hash(u, v, {int(seed)}) AS tb FROM _fused_sbl_raw"  # noqa: S608
         mp_sql = "0.5 + 0.5 * (1.0 - ROW_NUMBER() OVER (ORDER BY e.w DESC, e.tb ASC, e.u ASC, e.v ASC)::DOUBLE / (COUNT(*) OVER () + 2.0)::DOUBLE)"
-        return valid_sql, "w DESC, tb ASC, b ASC", mp_sql
+        return valid_sql, "e.w DESC, e.tb ASC, e.u ASC, e.v ASC", mp_sql
     if ties == "highest_weight":
         valid_sql = "CREATE OR REPLACE TEMP TABLE _fused_sbl_valid AS SELECT u, v, w, p, 0::UBIGINT AS tb FROM _fused_sbl_raw"
         mp_sql = "0.5 + 0.5 * (1.0 - ROW_NUMBER() OVER (ORDER BY e.w DESC, e.p DESC, e.v DESC, e.u DESC)::DOUBLE / (COUNT(*) OVER () + 2.0)::DOUBLE)"
-        return valid_sql, "w DESC, p DESC, b DESC", mp_sql
+        return valid_sql, "e.w DESC, e.p DESC, e.v DESC, e.u DESC", mp_sql
     valid_sql = "CREATE OR REPLACE TEMP TABLE _fused_sbl_valid AS SELECT u, v, w, p, 0::UBIGINT AS tb FROM _fused_sbl_raw"
     mp_sql = "0.5 + 0.5 * (1.0 - DENSE_RANK() OVER (ORDER BY e.w DESC)::DOUBLE / (COUNT(*) OVER () + 2.0)::DOUBLE)"
-    return valid_sql, "w DESC, b ASC", mp_sql
+    return valid_sql, "e.w DESC, e.u ASC, e.v ASC", mp_sql
 
 
 _SBL_SAFE_SRC_RE = re.compile(r"^[A-Za-z0-9_]+$")
@@ -146,10 +146,10 @@ def _sanitize_sbl_sources(srcs: list[str], src_sql: str) -> tuple[list[str], str
     return safe, f"CASE {branches} ELSE NULL END"
 
 
-def _prepare_sbl_tables(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str, e_ur: str, ties: str, ec: set[str], seed: int = 42, *, src_sql: str = "", build_edges: bool = True) -> None:
+def _prepare_sbl_tables(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str, e_ur: str, ties: str, ec: set[str], seed: int = 42, *, src_sql: str = "", build_edges: bool = True) -> str:
     w_expr, p_expr = _sbl_score_exprs(ec)
     con.execute(f"CREATE OR REPLACE TEMP TABLE _fused_sbl_raw AS SELECT LEAST({e_ul}, {e_ur}) AS u, GREATEST({e_ul}, {e_ur}) AS v, {w_expr} AS w, {p_expr} AS p FROM {et_q} WHERE {e_ul} != {e_ur} GROUP BY 1, 2")  # noqa: S608
-    valid_sql, ord_sql, mp = _sbl_mode_clauses(ties, seed=seed)
+    valid_sql, edge_ord_sql, mp = _sbl_mode_clauses(ties, seed=seed)
     if src_sql:
         ms_valid = "CREATE OR REPLACE TEMP TABLE _fused_sbl_valid AS SELECT u, v, w, p, 0::UBIGINT AS tb FROM _fused_sbl_raw" if ties == "drop" else valid_sql
         con.execute(ms_valid)
@@ -162,31 +162,9 @@ def _prepare_sbl_tables(con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str, 
                 "FROM _fused_sbl_valid e JOIN _fused_sbl_nodes nl ON e.u = nl.unique_id JOIN _fused_sbl_nodes nr ON e.v = nr.unique_id "
                 "WHERE nl.source_dataset != nr.source_dataset"
             )
-        return
+        return edge_ord_sql
     con.execute(valid_sql)
-    con.execute("CREATE OR REPLACE TEMP TABLE _fused_sbl_rem AS SELECT u, v, w, p, tb FROM _fused_sbl_valid")
-    con.execute("CREATE OR REPLACE TEMP TABLE _fused_sbl_low AS SELECT u AS low_uid FROM _fused_sbl_rem WHERE 1=0")
-    while True:
-        con.execute(
-            "CREATE OR REPLACE TEMP TABLE _fused_sbl_rnd AS "  # noqa: S608
-            "WITH dr AS (SELECT u AS a, v AS b, w, p, tb FROM _fused_sbl_rem UNION ALL SELECT v AS a, u AS b, w, p, tb FROM _fused_sbl_rem), "
-            f"rk AS (SELECT a, b, ROW_NUMBER() OVER (PARTITION BY a ORDER BY {ord_sql}) AS rn FROM dr) "
-            "SELECT r1.a AS u, r1.b AS v FROM rk r1 JOIN rk r2 ON r1.a = r2.b AND r1.b = r2.a "
-            "WHERE r1.rn = 1 AND r2.rn = 1 AND r1.a < r1.b"
-        )
-        if not (rc := con.execute("SELECT COUNT(*) FROM _fused_sbl_rnd").fetchone()) or int(rc[0]) == 0:
-            break
-        con.execute("INSERT INTO _fused_sbl_low SELECT u FROM _fused_sbl_rnd")
-        con.execute("DELETE FROM _fused_sbl_rem WHERE u IN (SELECT u FROM _fused_sbl_rnd UNION ALL SELECT v FROM _fused_sbl_rnd) OR v IN (SELECT u FROM _fused_sbl_rnd UNION ALL SELECT v FROM _fused_sbl_rnd)")
-    con.execute(
-        "CREATE OR REPLACE TEMP TABLE _fused_sbl_nodes AS "  # noqa: S608
-        "SELECT n.unique_id, CASE WHEN m.low_uid IS NOT NULL THEN '0' ELSE '1' END AS source_dataset "
-        f"FROM (SELECT DISTINCT {n_uid} AS unique_id FROM {nt_q}) n LEFT JOIN _fused_sbl_low m ON n.unique_id = m.low_uid; "
-        "CREATE OR REPLACE TEMP TABLE _fused_sbl_edges AS "
-        "SELECT e.u AS unique_id_l, e.v AS unique_id_r, nl.source_dataset AS source_dataset_l, "
-        f"nr.source_dataset AS source_dataset_r, {mp} AS match_probability "
-        "FROM _fused_sbl_valid e JOIN _fused_sbl_nodes nl ON e.u = nl.unique_id JOIN _fused_sbl_nodes nr ON e.v = nr.unique_id;"
-    )
+    return edge_ord_sql
 
 
 def _order_bipartite_side(nodes: set[str], min_tb: dict[str, int], ties: str) -> list[str]:
@@ -258,7 +236,7 @@ def _propagate_bipartite_components_sql(con: _Con) -> int:
     return int(max_row[0]) if max_row else 0
 
 
-def _flush_bipartite_pairs(con: _Con, raw: Any, buf: list[tuple[str, str]]) -> None:
+def _flush_bipartite_pairs(con: _Con, raw: Any, buf: list[tuple[str, str]], *, first_is_cid: bool = False) -> None:
     if not buf:
         return
     import pyarrow as pa
@@ -266,7 +244,7 @@ def _flush_bipartite_pairs(con: _Con, raw: Any, buf: list[tuple[str, str]]) -> N
     uids: list[str] = []
     cids: list[str] = []
     for u, v in buf:
-        cid = u if u <= v else v
+        cid = u if (first_is_cid or u <= v) else v
         uids.extend((u, v))
         cids.extend((cid, cid))
     chunk_name = f"_fused_sbl_bchunk_{uuid.uuid4().hex[:8]}"
@@ -276,6 +254,38 @@ def _flush_bipartite_pairs(con: _Con, raw: Any, buf: list[tuple[str, str]]) -> N
     finally:
         raw.unregister(chunk_name)
     buf.clear()
+
+
+def _cluster_sbl_single_source(con: _Con, raw: Any, out_q: str, nt_q: str, uj: str, cs_u: str, edge_ord_sql: str) -> None:
+    # Global edge order induces the exact per-vertex mutual-best order for all ties_methods, avoiding O(L) SQL peeling rounds on monotonic chains.
+    con.execute(
+        "CREATE OR REPLACE TEMP TABLE _fused_sbl_iso AS "
+        "WITH deg AS ("
+        "SELECT a, COUNT(*) AS d FROM (SELECT u AS a FROM _fused_sbl_valid UNION ALL SELECT v AS a FROM _fused_sbl_valid) GROUP BY a"
+        ") SELECT e.u, e.v FROM _fused_sbl_valid e "
+        "JOIN deg du ON e.u = du.a AND du.d = 1 "
+        "JOIN deg dv ON e.v = dv.a AND dv.d = 1; "
+        "CREATE OR REPLACE TEMP TABLE _fused_sbl_bmap AS "
+        "SELECT CAST(u AS VARCHAR) AS unique_id, CAST(u AS VARCHAR) AS cluster_id FROM _fused_sbl_iso "
+        "UNION ALL SELECT CAST(v AS VARCHAR) AS unique_id, CAST(u AS VARCHAR) AS cluster_id FROM _fused_sbl_iso"
+    )
+    rem_sql = (
+        "SELECT CAST(e.u AS VARCHAR), CAST(e.v AS VARCHAR) FROM _fused_sbl_valid e "  # noqa: S608
+        "WHERE NOT EXISTS (SELECT 1 FROM _fused_sbl_iso m WHERE m.u = e.u) "
+        f"ORDER BY {edge_ord_sql}"
+    )
+    used: set[str] = set()
+    matched: list[tuple[str, str]] = []
+    for u_val, v_val in _iter_rows(con, rem_sql):
+        u_s, v_s = str(u_val), str(v_val)
+        if u_s not in used and v_s not in used:
+            used.add(u_s)
+            used.add(v_s)
+            matched.append((u_s, v_s))
+    step = max(1, int(_SBL_BMAP_FLUSH_SIZE))
+    for i in range(0, len(matched), step):
+        _flush_bipartite_pairs(con, raw, matched[i : i + step], first_is_cid=True)
+    con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT COALESCE(c.cluster_id, CAST({uj} AS VARCHAR)) AS cluster_id, {cs_u} FROM {nt_q} u LEFT JOIN _fused_sbl_bmap c ON CAST({uj} AS VARCHAR) = c.unique_id")  # noqa: S608
 
 
 def _stream_nontrivial_bipartite_components(con: _Con, raw: Any, ties: str, tau: float) -> None:
@@ -332,16 +342,42 @@ def _cluster_sbl_bipartite_exact(con: _Con, raw: Any, out_q: str, nt_q: str, n_u
     con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT COALESCE(c.cluster_id, CAST({uj} AS VARCHAR)) AS cluster_id, {cs_u} FROM {nt_q} u LEFT JOIN _fused_sbl_bmap c ON CAST({uj} AS VARCHAR) = c.unique_id")  # noqa: S608
 
 
-def cluster_single_best_links_standalone(con: _Con, nodes_table: str, edges_table: str, output_table_name: str, *, seed: int = 42, **kw: Any) -> None:
+def _is_single_source_dedupe(is_multisource: bool | None, link_type: Any) -> bool:
+    if is_multisource is not None:
+        return not is_multisource
+    return str(link_type or "").strip().lower() in ("dedupe", "dedupe_only")
+
+
+def _cluster_sbl_multisource_splink(con: _Con, raw: Any, out_q: str, nt_q: str, n_uid: str, uj: str, cs_u: str, sbl_srcs: list[str], ties: str) -> None:
+    ec_cnt = con.execute("SELECT COUNT(*) FROM _fused_sbl_edges").fetchone()
+    if not ec_cnt or int(ec_cnt[0]) == 0:
+        con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({n_uid} AS VARCHAR) AS cluster_id, {_cols_sql(con, nt_q)} FROM {nt_q}")  # noqa: S608
+        return
+    tok = uuid.uuid4().hex[:8]
+    api = DuckDBAPI(connection=raw)
+    ns: Any = None
+    es: Any = None
+    rt = ""
+    try:
+        ns = api.register(raw.table("_fused_sbl_nodes"), table_name=f"__splink__input_table_0_{tok}")
+        es = api.register(raw.table("_fused_sbl_edges"), table_name=f"__splink__input_table_1_{tok}")
+        a = ("unique_id", "source_dataset", "unique_id_l", "unique_id_r", sbl_srcs, ties, api, None)
+        rt = _c.one_to_one_clustering(ns, es, *a).physical_name
+        rq = escape_identifier(rt)
+        con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT COALESCE(CAST(c.cluster_id AS VARCHAR), CAST({uj} AS VARCHAR)) AS cluster_id, {cs_u} FROM {nt_q} u LEFT JOIN {rq} c ON CAST({uj} AS VARCHAR) = CAST(c.unique_id AS VARCHAR)")  # noqa: S608
+    finally:
+        _c.drop_sdfs(ns, es, force=True)
+        _drop_tbls(con, rt, getattr(ns, "physical_name", ""), getattr(es, "physical_name", ""))
+        _c.drop_created_tables(con, api)
+
+
+def cluster_single_best_links_standalone(con: _Con, nodes_table: str, edges_table: str, output_table_name: str, *, seed: int = 42, is_multisource: bool | None = None, **kw: Any) -> None:
     raw_ties = kw.get("ties_method")
     ties = "lowest_id" if raw_ties is None else str(raw_ties)
     if ties not in _VALID_TIES:
         raise ValueError(f"Unsupported ties_method {ties!r}; expected one of {sorted(_VALID_TIES)}")
     raw = getattr(con, "_raw", con)
-    api = DuckDBAPI(connection=raw)
-    out_q = escape_identifier(output_table_name)
-    nt_q = escape_identifier(nodes_table)
-    et_q = escape_identifier(edges_table)
+    out_q, nt_q, et_q = escape_identifier(output_table_name), escape_identifier(nodes_table), escape_identifier(edges_table)
     nc = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {nt_q}").fetchall()}
     ec = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {et_q}").fetchall()}
     hs = "source_dataset" in nc and "source_dataset_l" in ec and "source_dataset_r" in ec
@@ -352,36 +388,25 @@ def cluster_single_best_links_standalone(con: _Con, nodes_table: str, edges_tabl
     if not cnt or int(cnt[0]) == 0:
         con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({n_uid} AS VARCHAR) AS cluster_id, {_cols_sql(con, nt_q)} FROM {nt_q}")  # noqa: S608
         return
-    is_single_dedupe = kw.get("is_multisource") is False or str(kw.get("link_type") or "").strip().lower() in ("dedupe", "dedupe_only")
+    is_single_dedupe = _is_single_source_dedupe(is_multisource, kw.get("link_type"))
     raw_srcs, raw_src_sql = _resolve_sbl_sources(con, nt_q, et_q, n_uid, e_ul, e_ur, hs=hs, is_single_dedupe=is_single_dedupe, node_has_src=("source_dataset" in nc))
     sbl_srcs, src_sql = _sanitize_sbl_sources(raw_srcs, raw_src_sql) if raw_srcs else (["0", "1"], "")
     is_two_src = len(sbl_srcs) == 2 and bool(src_sql)
-    tok = uuid.uuid4().hex[:8]
-    ns: Any = None
-    es: Any = None
-    rt = ""
     try:
-        _prepare_sbl_tables(con, nt_q, et_q, n_uid, e_ul, e_ur, ties, ec, seed=int(seed), src_sql=src_sql, build_edges=not is_two_src)
+        edge_ord_sql = _prepare_sbl_tables(con, nt_q, et_q, n_uid, e_ul, e_ur, ties, ec, seed=int(seed), src_sql=src_sql, build_edges=bool(src_sql) and not is_two_src)
         uj = qualify_uid_sql("u.unique_id", "u.source_dataset") if hs else "u.unique_id"
         cs_u = _cols_sql(con, nt_q, "u")
+        if not src_sql:
+            _cluster_sbl_single_source(con, raw, out_q, nt_q, uj, cs_u, edge_ord_sql)
+            return
         if is_two_src:
             raw_thr = kw.get("threshold_match_weight")
             _cluster_sbl_bipartite_exact(con, raw, out_q, nt_q, n_uid, uj, cs_u, sbl_srcs[0], ties, None if raw_thr is None else float(raw_thr))
             return
-        ec_cnt = con.execute("SELECT COUNT(*) FROM _fused_sbl_edges").fetchone()
-        if not ec_cnt or int(ec_cnt[0]) == 0:
-            con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({n_uid} AS VARCHAR) AS cluster_id, {_cols_sql(con, nt_q)} FROM {nt_q}")  # noqa: S608
-            return
-        ns = api.register(raw.table("_fused_sbl_nodes"), table_name=f"__splink__input_table_0_{tok}")
-        es = api.register(raw.table("_fused_sbl_edges"), table_name=f"__splink__input_table_1_{tok}")
-        a = ("unique_id", "source_dataset", "unique_id_l", "unique_id_r", sbl_srcs, ties, api, None)
-        rt = _c.one_to_one_clustering(ns, es, *a).physical_name
-        rq = escape_identifier(rt)
-        con.execute(f"CREATE OR REPLACE TABLE {out_q} AS SELECT COALESCE(CAST(c.cluster_id AS VARCHAR), CAST({uj} AS VARCHAR)) AS cluster_id, {cs_u} FROM {nt_q} u LEFT JOIN {rq} c ON CAST({uj} AS VARCHAR) = CAST(c.unique_id AS VARCHAR)")  # noqa: S608
+        _cluster_sbl_multisource_splink(con, raw, out_q, nt_q, n_uid, uj, cs_u, sbl_srcs, ties)
     finally:
-        _c.drop_sdfs(ns, es, force=True)
-        _drop_tbls(con, rt, *_SBL_TMPS, getattr(ns, "physical_name", ""), getattr(es, "physical_name", ""))
-        _c.drop_created_tables(con, api)
+        _c.drop_sdfs(force=True)
+        _drop_tbls(con, *_SBL_TMPS)
 
 
 def _singletons(con: _Con, out_q: str, nid_q: str, all_nodes: str | None) -> None:
