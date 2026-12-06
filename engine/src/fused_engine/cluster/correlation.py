@@ -272,13 +272,12 @@ def _prepare_component_tables(con: duckdb.DuckDBPyConnection, cl_pairs: set[tupl
     else:
         has_cl_expr = "FALSE"
         cl_join = ""
-    fast2 = "TRUE" if threshold_match_weight >= 0.0 else "FALSE"
     try:
         con.execute(
             f"CREATE OR REPLACE TEMP TABLE _fused_corr_cc_meta AS "  # noqa: S608
             f"SELECT c.cc_id, COUNT(*)::BIGINT AS n_nodes, ({has_cl_expr}) AS has_cl, "
-            f"({fast2} AND COUNT(*) <= 2 AND NOT ({has_cl_expr})) AS fast_2node, "
-            f"(COUNT(*) > {int(max_component_nodes)} AND NOT ({fast2} AND COUNT(*) <= 2) AND NOT ({has_cl_expr})) AS sql_over "
+            f"(COUNT(*) <= 2 AND NOT ({has_cl_expr})) AS fast_2node, "
+            f"(COUNT(*) > {int(max_component_nodes)} AND COUNT(*) > 2 AND NOT ({has_cl_expr})) AS sql_over "
             f"FROM _fused_corr_cc c {cl_join} GROUP BY c.cc_id"
         )
     finally:
@@ -302,7 +301,7 @@ def _prepare_component_tables(con: duckdb.DuckDBPyConnection, cl_pairs: set[tupl
     if max_rn > 0:
         con.execute(
             f"CREATE OR REPLACE TEMP TABLE _fused_corr_elig_edges AS "  # noqa: S608
-            f"SELECT n1.cc_rn, e.u, e.v, e.w FROM _fused_corr_edges e "
+            f"SELECT n1.cc_rn, e.u, e.v, (e.w - {float(threshold_match_weight)}::DOUBLE)::DOUBLE AS w FROM _fused_corr_edges e "
             f"JOIN _fused_corr_elig_nodes n1 ON e.u = n1.node_key AND n1.n_nodes <= {int(max_component_nodes)} "
             f"JOIN _fused_corr_elig_nodes n2 ON e.v = n2.node_key AND n1.cc_rn = n2.cc_rn"
         )

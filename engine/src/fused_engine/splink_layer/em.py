@@ -122,21 +122,22 @@ def _format_table_where(where_sql: str, t_cols: set[str], t_idx: int, multi: boo
     return " AND ".join(kept) if kept else "1=1"
 
 
-def _exploded_query_sql(q: str, arr_cols: Sequence[str]) -> str:
+def _exploded_query_sql(q: str, arr_cols: Sequence[str], all_cols: Sequence[str]) -> str:
     if not arr_cols:
         return f"({q})"
-    repl = ", ".join(f"unnest({escape_identifier(c)}) AS {escape_identifier(c)}" for c in arr_cols)
-    return f"(SELECT * REPLACE ({repl}) FROM ({q}))"  # noqa: S608
+    arr_low = {c.lower() for c in arr_cols}
+    proj = ", ".join(f"unnest({escape_identifier(c)}) AS {escape_identifier(c)}" if c.lower() in arr_low else escape_identifier(c) for c in all_cols)
+    return f"(SELECT {proj} FROM ({q}))"  # noqa: S608
 
 
-def _multi_link_asymmetric_sql(ordered: Sequence[tuple[str, str]], ejc: Sequence[tuple[str, str]], arr_cols: Sequence[str], n_largest: int) -> str:
+def _multi_link_asymmetric_sql(ordered: Sequence[tuple[str, str]], ejc: Sequence[tuple[str, str]], arr_cols: Sequence[str], all_cols: Sequence[str], n_largest: int) -> str:
     n_k = len(ejc)
     key_names = ", ".join(f"key_{k}" for k in range(n_k))
     not_null = " AND ".join(f"key_{k} IS NOT NULL" for k in range(n_k))
     l_ctes: list[str] = []
     r_ctes: list[str] = []
     for idx, (_, q) in enumerate(ordered):
-        base_q = _exploded_query_sql(q, arr_cols)
+        base_q = _exploded_query_sql(q, arr_cols, all_cols)
         if idx < len(ordered) - 1:
             l_proj = ", ".join(f"({le}) AS key_{k}" for k, (le, _) in enumerate(ejc))
             l_ctes.append(f"SELECT {idx} AS src_idx, {key_names}, COUNT(*)::HUGEINT AS c_l FROM (SELECT {l_proj} FROM {base_q}) WHERE {not_null} GROUP BY {key_names}")  # noqa: S608
@@ -161,7 +162,7 @@ def _multi_link_asymmetric_sql(ordered: Sequence[tuple[str, str]], ejc: Sequence
     )
 
 
-def _n_largest_blocks_multi_link(raw: Any, tbls: Sequence[str], queries: Sequence[str], engine_sql: str, n_largest: int, arrays_to_explode: Any) -> list[tuple[str, int]]:
+def _n_largest_blocks_multi_link(raw: Any, tbls: Sequence[str], queries: Sequence[str], all_cols: Sequence[str], engine_sql: str, n_largest: int, arrays_to_explode: Any) -> list[tuple[str, int]]:
     brc = create_custom_blocking_rule(engine_sql, arrays_to_explode=arrays_to_explode)
     br = brc.get_blocking_rule("duckdb")
     ejc = [(str(le), str(re_)) for le, re_ in (getattr(br, "_equi_join_conditions", None) or ())]
@@ -171,13 +172,13 @@ def _n_largest_blocks_multi_link(raw: Any, tbls: Sequence[str], queries: Sequenc
     arr_cols = validate_arrays_to_explode(arrays_to_explode if arrays_to_explode is not None else inferred_arr) or []
     if any(le.strip() != re_.strip() for le, re_ in ejc):
         ordered = sorted(zip(tbls, queries, strict=True), key=lambda x: x[0])
-        agg_sql = _multi_link_asymmetric_sql(ordered, ejc, arr_cols, n_largest)
+        agg_sql = _multi_link_asymmetric_sql(ordered, ejc, arr_cols, all_cols, n_largest)
     else:
         key_names = ", ".join(f"key_{k}" for k in range(len(ejc)))
         not_null = " AND ".join(f"key_{k} IS NOT NULL" for k in range(len(ejc)))
         src_ctes: list[str] = []
         for idx, q in enumerate(queries):
-            base_q = _exploded_query_sql(q, arr_cols)
+            base_q = _exploded_query_sql(q, arr_cols, all_cols)
             key_exprs = ", ".join(f"({le}) AS key_{k}" for k, (le, _) in enumerate(ejc))
             src_ctes.append(f"SELECT {idx} AS __src_idx, {key_names}, COUNT(*)::HUGEINT AS c FROM (SELECT {key_exprs} FROM {base_q}) WHERE {not_null} GROUP BY {key_names}")  # noqa: S608
         agg_sql = (
@@ -206,7 +207,8 @@ def compute_splink_n_largest_blocks(con: object, table_name: str | Sequence[str]
         proj = union_proj_exprs(union_cols, t_desc[t])
         queries.append(f"SELECT {', '.join(proj)} FROM {escape_identifier(t)} WHERE {w_t}")  # noqa: S608
     if lt in ("link", "link_only") and len(tbls) >= 3:
-        return _n_largest_blocks_multi_link(raw, tbls, queries, engine_sql, n_largest, kw.get("arrays_to_explode"))
+        all_cols = [cname for cname, _ in union_cols.values()]
+        return _n_largest_blocks_multi_link(raw, tbls, queries, all_cols, engine_sql, n_largest, kw.get("arrays_to_explode"))
     two_link = lt in ("link", "link_only") and len(tbls) == 2
     tok = uuid.uuid4().hex[:8]
     sdfs = (
@@ -311,30 +313,64 @@ def _project_bounded_simplex(weights: Sequence[float], total_mass: float, floor:
     return _waterfill_simplex(w, float(total_mass), floor)
 
 
-def _clamp_level_dict_u(lv: Mapping[str, Any]) -> dict[str, Any]:
-    ld = dict(lv)
-    if not ld.get("is_null_level") and _is_finite_num(u := ld.get("u_probability")):
-        ld["u_probability"] = _clamp(float(u))
-    return ld
+def _any_prob_out_of_bounds(fvals: Sequence[float]) -> bool:
+    return any(f < PROB_EPSILON or f > 1.0 - PROB_EPSILON for f in fvals)
+
+
+def _needs_simplex_project(fvals: Sequence[float], total_mass: float, *, all_finite: bool, force_simplex: bool) -> bool:
+    if not all_finite or _any_prob_out_of_bounds(fvals):
+        return True
+    if abs(sum(fvals) - total_mass) <= 1e-12:
+        return False
+    return force_simplex or any(f <= PROB_EPSILON or f >= 1.0 - PROB_EPSILON for f in fvals)
+
+
+def _project_level_probs(targets: Sequence[dict[str, Any]], key: str, total_mass: float, *, force_simplex: bool = False) -> None:
+    if not targets:
+        return
+    raw = [lv.get(key) for lv in targets]
+    fvals = [float(v) for v in raw if _is_finite_num(v)]
+    if not fvals:
+        return
+    all_finite = len(fvals) == len(raw)
+    if not _needs_simplex_project(fvals, total_mass, all_finite=all_finite, force_simplex=force_simplex):
+        return
+    if not force_simplex and all_finite and abs(sum(fvals) - total_mass) > 1e-3:
+        for lv, f in zip(targets, fvals, strict=True):
+            lv[key] = _clamp(f)
+        return
+    vals = [float(v) if _is_finite_num(v) else 0.0 for v in raw]
+    for lv, prob in zip(targets, _project_bounded_simplex(vals, max(len(targets) * PROB_EPSILON, total_mass)), strict=True):
+        lv[key] = prob
+
+
+def _clamp_u_levels(nn: list[dict[str, Any]]) -> None:
+    fixed_u = [lv for lv in nn if bool(lv.get("fix_u_probability", False))]
+    if not fixed_u:
+        _project_level_probs(nn, "u_probability", 1.0)
+        return
+    fixed_mass = 0.0
+    for lv in fixed_u:
+        if _is_finite_num(u := lv.get("u_probability")):
+            clamped = _clamp(float(u))
+            lv["u_probability"] = clamped
+            fixed_mass += clamped
+    unfixed_u = [lv for lv in nn if not bool(lv.get("fix_u_probability", False))]
+    _project_level_probs(unfixed_u, "u_probability", max(len(unfixed_u) * PROB_EPSILON, 1.0 - fixed_mass), force_simplex=True)
 
 
 def _clamp_comparison_levels(comp: Mapping[str, Any]) -> dict[str, Any]:
     cd = dict(comp)
     if not isinstance(raw_levels := cd.get("comparison_levels"), list):
         return cd
-    levels = [_clamp_level_dict_u(lv) if isinstance(lv, Mapping) else lv for lv in raw_levels]
+    levels = [dict(lv) if isinstance(lv, Mapping) else lv for lv in raw_levels]
     nn = [lv for lv in levels if isinstance(lv, dict) and not lv.get("is_null_level")]
+    _clamp_u_levels(nn)
     if any(_is_fixed_m(lv) for lv in nn):
         _, unfixed, fixed_mass = _validate_fixed_levels(nn, str(cd.get("output_column_name") or ""))
-        if unfixed and any(_is_finite_num(lv.get("m_probability")) for lv in unfixed):
-            m_vals = [float(lv["m_probability"]) if _is_finite_num(lv.get("m_probability")) else 0.0 for lv in unfixed]
-            projected = _project_bounded_simplex(m_vals, max(len(unfixed) * PROB_EPSILON, 1.0 - fixed_mass))
-            for lv, prob in zip(unfixed, projected, strict=True):
-                lv["m_probability"] = prob
+        _project_level_probs(unfixed, "m_probability", max(len(unfixed) * PROB_EPSILON, 1.0 - fixed_mass), force_simplex=True)
     else:
-        for lv in nn:
-            if _is_finite_num(m := lv.get("m_probability")):
-                lv["m_probability"] = _clamp(float(m))
+        _project_level_probs(nn, "m_probability", 1.0)
     cd["comparison_levels"] = levels
     return cd
 
@@ -441,8 +477,7 @@ def estimate_parameters_using_expectation_maximisation(linker: Linker, blocking_
         for norm_rule in branches:
             if (branch_sess := _run_em_branch(work_linker, norm_rule, ek)) is not None:
                 sess = branch_sess
-        updated = cast("Linker", _c.sync_trained_linker_params(work_linker, linker))
-        return sess, clamp_linker_probabilities(updated)
+        return sess, work_linker
     finally:
         if con is not None:
             _c.drop_created_tables(con, linker, before)

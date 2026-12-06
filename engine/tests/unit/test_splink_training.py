@@ -1249,3 +1249,113 @@ def test_tf_lookup_survives_linker_reconstruction_via_public_api(ephemeral_duckd
         _compat.drop_sdfs(pred, force=True, evict_linker=clamped)
     finally:
         _compat.drop_sdfs(tf_sdf, force=True, evict_linker=lnk)
+
+
+def test_multisession_em_preserves_splink_median_history_and_chart_values(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify F-118: multi-session EM preserves _trained_m/u_probabilities, _em_training_sessions, cross-session median, and chart rows."""
+    import splink
+    import splink.blocking_rule_library as brl
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE f118_t (unique_id INT, fn VARCHAR, sn VARCHAR, city VARCHAR, zip VARCHAR)")
+    rows: list[tuple[int, str, str, str, str]] = []
+    for i in range(60):
+        g = i // 2
+        # Pairs sharing fn agree on city 80% of the time; pairs sharing sn agree on city 50% of the time
+        fn = f"fn_{g}" if i % 6 != 5 else f"fn_alt_{i}"
+        sn = f"sn_{g}" if i % 4 != 3 else f"sn_alt_{i}"
+        city = f"city_{g % 8}" if (i % 2 == 0 or g % 5 != 0) else f"city_x_{g}"
+        z = f"z_{g % 10}" if (i % 2 == 0 or g % 3 != 0) else f"z_x_{g}"
+        rows.append((i, fn, sn, city, z))
+    con.executemany("INSERT INTO f118_t VALUES (?, ?, ?, ?, ?)", rows)
+    comps: list[Any] = [cl.ExactMatch("fn"), cl.ExactMatch("sn"), cl.ExactMatch("city"), cl.ExactMatch("zip")]
+
+    api_nat = splink.DuckDBAPI(connection=con)
+    l_nat = splink.Linker(api_nat.register(con.table("f118_t"), table_name="f118_nat"), splink.SettingsCreator(link_type="dedupe_only", comparisons=comps))
+    l_nat.training.estimate_u_using_random_sampling(max_pairs=2000, seed=42)
+    l_nat.training.estimate_parameters_using_expectation_maximisation(brl.block_on("fn"), estimate_without_term_frequencies=True, fix_u_probabilities=True)
+    l_nat.training.estimate_parameters_using_expectation_maximisation(brl.block_on("sn"), estimate_without_term_frequencies=True, fix_u_probabilities=True)
+
+    l_fuse = predict.create_splink_linker(con, "f118_t", {"link_type": "dedupe_only", "comparisons": comps, "max_iterations": 25}, validate_settings=False)
+    l_fuse = training.estimate_u_using_random_sampling(l_fuse, max_pairs=2000, seed=42)
+    _, l_fuse = training.estimate_parameters_using_expectation_maximisation(l_fuse, "l.fn = r.fn", max_iterations=25, estimate_without_term_frequencies=True, fix_u_probabilities=True)
+    _, l_fuse = training.estimate_parameters_using_expectation_maximisation(l_fuse, "l.sn = r.sn", max_iterations=25, estimate_without_term_frequencies=True, fix_u_probabilities=True)
+
+    assert len(l_fuse._em_training_sessions) == 2
+    city_nat = l_nat._settings_obj.comparisons[2]._comparison_levels_excluding_null[0]
+    city_fuse = l_fuse._settings_obj.comparisons[2]._comparison_levels_excluding_null[0]
+    assert len(city_fuse._trained_m_probabilities) == 2
+    assert len(city_fuse._trained_u_probabilities) == 1
+    assert float(city_fuse.m_probability or 0.0) == pytest.approx(float(city_nat.m_probability or 0.0), abs=1e-4)
+
+    chart_nat = training.normalize_splink_chart_spec(l_nat.visualisations.parameter_estimate_comparisons_chart())
+    chart_fuse = training.normalize_splink_chart_spec(l_fuse.visualisations.parameter_estimate_comparisons_chart())
+    nat_vals = (chart_nat.get("data") or {}).get("values") or []
+    fuse_vals = (chart_fuse.get("data") or {}).get("values") or []
+    assert len(fuse_vals) == len(nat_vals)
+    assert len(fuse_vals) > 0
+
+
+def test_clamp_linker_probabilities_projects_nonfixed_m_and_u_onto_simplex(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify F-074: _clamp_comparison_levels projects non-fixed m and u vectors onto the bounded simplex summing to 1.0."""
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE f074_t (unique_id INT, fn VARCHAR); INSERT INTO f074_t VALUES (1, 'Ada'), (2, 'Bob');")
+    comp_4 = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 1.0 - 3e-9, "u_probability": 1.0 - 3e-9},
+            {"sql_condition": 'levenshtein("fn_l", "fn_r") <= 1', "m_probability": 1e-9, "u_probability": 1e-9},
+            {"sql_condition": 'levenshtein("fn_l", "fn_r") <= 2', "m_probability": 1e-9, "u_probability": 1e-9},
+            {"sql_condition": "ELSE", "m_probability": 1e-9, "u_probability": 1e-9},
+        ],
+    }
+    lnk = predict.create_splink_linker(con, "f074_t", {"link_type": "dedupe_only", "comparisons": [comp_4]}, validate_settings=False)
+    clamped = training.clamp_linker_probabilities(lnk)
+    nn = [lv for lv in clamped._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
+    ms = [float(lv.m_probability or 0.0) for lv in nn]
+    us = [float(lv.u_probability or 0.0) for lv in nn]
+    expected = [1.0 - 3e-6, 1e-6, 1e-6, 1e-6]
+    assert ms == pytest.approx(expected, abs=1e-12)
+    assert us == pytest.approx(expected, abs=1e-12)
+    assert sum(ms) == pytest.approx(1.0, abs=1e-12)
+    assert sum(us) == pytest.approx(1.0, abs=1e-12)
+
+    # Degenerate [1, 0, 0, 0] direct dict check
+    deg_comp = {
+        "output_column_name": "fn",
+        "comparison_levels": [{"m_probability": 1.0, "u_probability": 1.0}, {"m_probability": 0.0, "u_probability": 0.0}, {"m_probability": 0.0, "u_probability": 0.0}, {"m_probability": 0.0, "u_probability": 0.0}],
+    }
+    deg_res = training._clamp_comparison_levels(deg_comp)
+    assert [lv["m_probability"] for lv in deg_res["comparison_levels"]] == pytest.approx(expected, abs=1e-12)
+    assert [lv["u_probability"] for lv in deg_res["comparison_levels"]] == pytest.approx(expected, abs=1e-12)
+
+
+def test_no_select_star_in_em_exploded_blocks_and_evaluation_pipelines(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify F-078: em.py exploded multi-link blocks and evaluation.py prior-only / holdout pipelines avoid SELECT *."""
+    con = ephemeral_duckdb_con
+    for tbl, tag in (("ml_a", "['k1', 'k2']"), ("ml_b", "['k1']"), ("ml_c", "['k1', 'k3']")):
+        con.execute(f"CREATE TABLE {tbl} (unique_id INT, tags VARCHAR[]); INSERT INTO {tbl} VALUES (1, {tag}), (2, {tag});")
+    blocks = training.compute_splink_n_largest_blocks(con, ["ml_a", "ml_b", "ml_c"], "l.tags = r.tags", "1=1", 1, link_type="link_only", arrays_to_explode=["tags"])
+    assert blocks == [("k1", 6)]
+
+    con.execute(
+        "CREATE TABLE ev_t (unique_id INT, fn VARCHAR); INSERT INTO ev_t VALUES (1, 'Ada'), (2, 'Ada'), (3, 'Bob'); "
+        "CREATE TABLE ev_lbl (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE, band_id INT); "
+        "INSERT INTO ev_lbl VALUES (1, 2, 1.0, 0), (1, 3, 0.0, 0);"
+    )
+    lnk_empty = predict.create_splink_linker(con, "ev_t", {"link_type": "dedupe_only", "comparisons": [], "blocking_rules_to_generate_predictions": ["l.fn = r.fn"]}, validate_settings=False)
+    eval_recs = training.evaluate_thresholds_from_labels(lnk_empty, "ev_lbl")
+    assert len(eval_recs) >= 1
+    ho_recs, ho_metrics = training.evaluate_holdout_with_linker(lnk_empty, "ev_lbl", {0: 10})
+    assert len(ho_recs) >= 1
+    assert ho_metrics["pr_auc"] >= 0.0
+
+    con.execute(
+        "CREATE TABLE ev_a (unique_id INT, fn VARCHAR); INSERT INTO ev_a VALUES (1, 'Ada'), (2, 'Bob'); "
+        "CREATE TABLE ev_b (unique_id INT, fn VARCHAR); INSERT INTO ev_b VALUES (1, 'Ada'), (2, 'Cat'); "
+        "CREATE TABLE ev_ms_lbl (source_dataset_l VARCHAR, unique_id_l INT, source_dataset_r VARCHAR, unique_id_r INT, clerical_match_score DOUBLE); "
+        "INSERT INTO ev_ms_lbl VALUES ('ev_a', 1, 'ev_b', 1, 1.0), ('ev_a', 2, 'ev_b', 2, 0.0);"
+    )
+    lnk_ms_empty = predict.create_splink_linker(con, {"ev_a": "ev_a", "ev_b": "ev_b"}, {"link_type": "link_only", "comparisons": [], "blocking_rules_to_generate_predictions": ["l.fn = r.fn"]}, validate_settings=False)
+    assert len(training.evaluate_thresholds_from_labels(lnk_ms_empty, "ev_ms_lbl")) >= 1

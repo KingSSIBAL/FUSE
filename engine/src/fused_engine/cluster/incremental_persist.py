@@ -18,6 +18,7 @@ import pyarrow.parquet as pq
 from sqlalchemy import delete, select
 
 from fused_engine import sqlutil as su
+from fused_engine.splink_layer.predict import canonical_pair_id_sql
 from fused_engine.storage.database import retriable_uow
 from fused_engine.storage.models import BridgeResolution, ClusterTombstone, Job, ModelVersion, canonical_model_version_id
 from fused_engine.storage.store import _scored_bases, _ver_key
@@ -34,7 +35,7 @@ from .incremental_common import (
     _should_mount_active_clusters,
     _table_exists,
 )
-from .incremental_drift import SequentialEC2STMonitor, compute_prior_shift_bits, update_online_em_m_gated
+from .incremental_drift import DriftMonitorStep, SequentialEC2STMonitor, compute_prior_shift_bits, update_online_em_m_gated
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -67,7 +68,7 @@ _FIXED_EDGE_COL_SQL: dict[str, str] = {
     "match_probability": "o.match_probability",
     "probability": "o.match_probability",
     "match_key": "'0'::VARCHAR",
-    "pair_id": "hash(o.source_dataset_l, o.unique_id_l, o.source_dataset_r, o.unique_id_r)::UBIGINT",
+    "pair_id": canonical_pair_id_sql("o.source_dataset_l", "o.unique_id_l", "o.source_dataset_r", "o.unique_id_r"),
 }
 
 
@@ -704,31 +705,53 @@ def _load_prev_drift_state(store: ProjectStore, model_version: str) -> dict[str,
     return None
 
 
-def _compute_drift_telemetry(con: duckdb.DuckDBPyConnection, store: ProjectStore, existing_edges_table: str, model_version: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+def _count_relation_rows(con: duckdb.DuckDBPyConnection, table_name: str) -> int:
+    if not _table_exists(con, table_name):
+        return 0
+    row = con.execute(f"SELECT COUNT(*) FROM {su.escape_identifier(table_name)}").fetchone()  # noqa: S608
+    return int(row[0]) if row and row[0] is not None else 0
+
+
+def _posterior_weighted_match_prob(vecs: Sequence[Sequence[float]]) -> float | None:
+    sum_p = sum(v[1] for v in vecs)
+    if sum_p <= 0.0:
+        return None
+    return sum(v[1] * v[1] for v in vecs) / sum_p
+
+
+def _run_drift_ec2st(ref_vecs: list[list[float]], batch_vecs: list[list[float]]) -> tuple[SequentialEC2STMonitor, DriftMonitorStep]:
+    if not ref_vecs:
+        mon = SequentialEC2STMonitor(batch_vecs, feature_names=("match_weight", "match_probability"), alpha=0.05, seed=42)
+        return mon, DriftMonitorStep(step=0, e_value=1.0, wealth=1.0, accuracy=0.5, alarmed=False)
+    mon = SequentialEC2STMonitor(ref_vecs, feature_names=("match_weight", "match_probability"), alpha=0.05, seed=42)
+    if len(batch_vecs) >= 2:
+        mid = len(batch_vecs) // 2
+        mon.update(batch_vecs[:mid])
+        step_res = mon.update(batch_vecs[mid:])
+    else:
+        step_res = mon.update(batch_vecs)
+    return mon, step_res
+
+
+def _compute_drift_telemetry(con: duckdb.DuckDBPyConnection, store: ProjectStore, existing_edges_table: str, model_version: str, *, n_base_records: int = 0, n_curr_records: int = 0) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     batch_vecs = _fetch_edge_drift_vectors(con, "_fused_inc_edges_overlay")
     if not batch_vecs:
         return None, None
-    ref_vecs = _fetch_edge_drift_vectors(con, existing_edges_table) or batch_vecs
+    ref_vecs = _fetch_edge_drift_vectors(con, existing_edges_table)
     prev_raw = _load_prev_drift_state(store, model_version)
     prev = prev_raw or {}
     prev_steps = int(prev.get("steps") or 0)
     prev_log_w = float(prev.get("log_wealth") or 0.0)
     prev_alarmed = bool(prev.get("alarmed", False))
-    raw_m_hat = prev.get("online_em_m_hat")
-    prev_m_hat = float(raw_m_hat) if isinstance(raw_m_hat, (int, float)) else 0.85
-    mon = SequentialEC2STMonitor(ref_vecs, feature_names=("match_weight", "match_probability"), alpha=0.05, seed=42)
-    if len(batch_vecs) >= 4:
-        mid = len(batch_vecs) // 2
-        mon.update(batch_vecs[:mid])
-        step_res = mon.update(batch_vecs[mid:])
-    else:
-        mon.update(ref_vecs[: min(len(ref_vecs), max(2, len(batch_vecs)))])
-        step_res = mon.update(batch_vecs)
+    mon, step_res = _run_drift_ec2st(ref_vecs, batch_vecs)
     total_log_w = prev_log_w + mon.log_wealth
     total_wealth = math.exp(min(total_log_w, 700.0))
     alarmed = prev_alarmed or (total_log_w >= -math.log(0.05) - 1e-12)
-    obs_rate = sum(1 for _, p in batch_vecs if p >= 0.5) / float(len(batch_vecs))
-    m_new, em_accepted = update_online_em_m_gated(prev_m_hat, obs_rate, prev_steps)
+    obs_m = _posterior_weighted_match_prob(batch_vecs)
+    ref_m = _posterior_weighted_match_prob(ref_vecs) if ref_vecs else None
+    raw_m_hat = prev.get("online_em_m_hat")
+    prev_m_hat = float(raw_m_hat) if isinstance(raw_m_hat, (int, float)) else (ref_m if ref_m is not None else (obs_m if obs_m is not None else 0.0))
+    m_new, em_accepted = update_online_em_m_gated(prev_m_hat, obs_m if obs_m is not None else 0.0, prev_steps)
     telemetry: dict[str, Any] = {
         "steps": prev_steps + 1,
         "e_value": round(float(step_res.e_value), 6),
@@ -739,7 +762,7 @@ def _compute_drift_telemetry(con: duckdb.DuckDBPyConnection, store: ProjectStore
         "alarmed": alarmed,
         "online_em_m_hat": round(float(m_new), 6),
         "online_em_accepted": bool(em_accepted),
-        "prior_shift_bits": round(float(compute_prior_shift_bits(len(ref_vecs), len(batch_vecs))), 4),
+        "prior_shift_bits": round(float(compute_prior_shift_bits(n_base_records, n_curr_records)), 4),
         "top_drift_features": [{"feature": name, "weight": round(float(w), 4)} for name, w in mon.top_drift_features(k=2)],
         "updated_at": datetime.now(UTC).isoformat(),
     }
@@ -918,6 +941,7 @@ def persist_incremental_results(
     source_canon_map = _effective_source_canon_map(con, store, cfg)
     has_edge_changes = _table_exists(con, "_fused_inc_edges_overlay") or _table_exists(con, "_fused_inc_rescored_uids")
     should_persist_cl = force_clusters_persist or bool(assignments) or _table_exists(con, "_fused_inc_overlay")
+    n_base_records = _count_relation_rows(con, "_fused_inc_base" if _table_exists(con, "_fused_inc_base") else clusters_table)
     backup = _PersistBackupState()
     if should_persist_cl:
         _snapshot_inmem_clusters_before_persist(con, store, clusters_table, model_version, backup)
@@ -925,7 +949,8 @@ def persist_incremental_results(
         tombstones: list[tuple[str, str | None, str]] = []
         if should_persist_cl:
             tombstones = _persist_incremental_cluster_assignments(con, store, assignments, clusters_table, model_version, is_ms=is_ms, source_canon_map=source_canon_map, backup=backup)
-        drift_telemetry, prev_drift = _compute_drift_telemetry(con, store, existing_edges_table, model_version) if has_edge_changes else (None, None)
+        n_curr_records = _count_relation_rows(con, clusters_table) if _table_exists(con, clusters_table) else n_base_records
+        drift_telemetry, prev_drift = _compute_drift_telemetry(con, store, existing_edges_table, model_version, n_base_records=n_base_records, n_curr_records=n_curr_records) if has_edge_changes else (None, None)
         if has_edge_changes:
             _persist_incremental_scored_edges(con, store, existing_edges_table, model_version, cfg, source_canon_map, is_ms=is_ms, update_active=update_active, backup=backup)
         if bridges:

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from splink import DuckDBAPI
 
-from fused_engine.sqlutil import drop_rel, escape_identifier, normalize_link_mode
+from fused_engine.sqlutil import drop_rel, escape_identifier, normalize_link_mode, project_select_sql
 
 from . import _compat as _c
 from .em import _chk_lbls, _is_finite_num
@@ -410,7 +410,7 @@ def evaluate_thresholds_from_labels(linker: Linker, labels_table_name: str | Non
             con.execute(f"CREATE OR REPLACE TEMP TABLE {escape_identifier(tmp)} AS SELECT {ecols} FROM {te}{where_sql}")  # noqa: S608
         if not _c.linker_has_comparisons(linker):
             df = _run_unfloored_labels_pipeline(linker, et)
-            return compute_splink_truth_space_from_scored(con, f"SELECT * FROM {escape_identifier(df.physical_name)}", match_weight_round_to_nearest=kw.get("match_weight_round_to_nearest", 0.1))  # noqa: S608
+            return compute_splink_truth_space_from_scored(con, project_select_sql(con, df.physical_name), match_weight_round_to_nearest=kw.get("match_weight_round_to_nearest", 0.1))
         ak: _Rec = {
             "threshold_match_probability": float(kw.get("threshold_match_probability", 0.5)),
             "match_weight_round_to_nearest": kw.get("match_weight_round_to_nearest", 0.1),
@@ -500,7 +500,8 @@ def _run_unfloored_labels_pipeline(linker: Linker, eval_table: str) -> _c.Splink
             mw, mp = _c.linker_prior_mw_mp(eff_lnk)
             pipe.enqueue_list_of_sqls(_c.block_from_labels(eff_lnk, eval_table, include_clerical_match_score=True))
             br_col = _c.select_found_by_blocking_rules(_c.get_settings_obj(eff_lnk))
-            pipe.enqueue_sql(f"SELECT CAST({mw} AS DOUBLE) AS match_weight, CAST({mp} AS DOUBLE) AS match_probability, *, {br_col} FROM __splink__df_blocked", "__splink__labels_with_predictions")  # noqa: S608
+            base_cols = ", ".join(escape_identifier(c) for c in _c.blocked_label_projection_cols(eff_lnk))
+            pipe.enqueue_sql(f"SELECT CAST({mw} AS DOUBLE) AS match_weight, CAST({mp} AS DOUBLE) AS match_probability, {base_cols}, {br_col} FROM __splink__df_blocked", "__splink__labels_with_predictions")  # noqa: S608
         return cast("_c.SplinkDataFrame", cast("Any", eff_lnk)._db_api.sql_pipeline_to_splink_dataframe(pipe))
 
 
@@ -605,9 +606,11 @@ def evaluate_holdout_with_linker(
         return [], extract_truth_space_metrics_at_threshold([], threshold_weight=threshold_weight)
     raw = getattr(con, "_raw", con)
     tmp_ho = f"_fuse_ho_scored_{uuid.uuid4().hex[:8]}"
-    raw.register(tmp_ho, pa.Table.from_pylist(rows))
+    ho_tbl = pa.Table.from_pylist(rows)
+    raw.register(tmp_ho, ho_tbl)
     try:
-        recs = compute_horvitz_thompson_truth_space_from_scored(con, f"SELECT * FROM {escape_identifier(tmp_ho)}", pops, match_weight_round_to_nearest=match_weight_round_to_nearest)  # noqa: S608
+        ho_cols = ", ".join(escape_identifier(c) for c in ho_tbl.column_names)
+        recs = compute_horvitz_thompson_truth_space_from_scored(con, f"SELECT {ho_cols} FROM {escape_identifier(tmp_ho)}", pops, match_weight_round_to_nearest=match_weight_round_to_nearest)  # noqa: S608
         return recs, extract_truth_space_metrics_at_threshold(recs, threshold_weight=threshold_weight)
     finally:
         with contextlib.suppress(Exception):
