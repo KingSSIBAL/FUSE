@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 import stat
 import sys
@@ -265,34 +266,44 @@ class JobContext:
 
             _upd()
         due = self._last_sse_emit_time == 0.0 or (now - self._last_sse_emit_time) >= SSE_PROGRESS_MIN_INTERVAL_S
+        pid = str(self.store.project_dir) if getattr(self.store, "project_dir", None) is not None else None
         if commit_db or done or due:
             self._last_sse_emit_time = now
-            event_bus.publish_job_event("job.progress", self.job_id, self.kind, eff, f"Step progress: {units_done}/{units_total}", units_done=units_done, units_total=units_total, eta_s=eta_s, rows_out=rows_out)
+            event_bus.publish_job_event("job.progress", self.job_id, self.kind, eff, f"Step progress: {units_done}/{units_total}", project_id=pid, units_done=units_done, units_total=units_total, eta_s=eta_s, rows_out=rows_out)
         if (now - self._last_low_memory_time) >= 5.0 and self.store.governor.is_low_memory():
             self._last_low_memory_time = now
             event_bus.publish_job_event(
-                "governor.low_memory", self.job_id, self.kind, eff, "Available system memory below threshold", available_bytes=self.store.governor.get_memory_info().available_bytes, threshold_bytes=LOW_MEMORY_THRESHOLD_BYTES
+                "governor.low_memory", self.job_id, self.kind, eff, "Available system memory below threshold", project_id=pid, available_bytes=self.store.governor.get_memory_info().available_bytes, threshold_bytes=LOW_MEMORY_THRESHOLD_BYTES
             )
+
+    def _validate_checkpoint_artifact(self, out_s: str, row_count: int) -> bool:
+        virt = out_s == ":memory:" or ("/" not in out_s and "\\" not in out_s and not Path(out_s).suffix)
+        if self.store.in_memory or not out_s or virt:
+            return True
+        out = Path(out_s) if Path(out_s).is_absolute() else self.store.project_dir / out_s
+        if not out.exists():
+            return False
+        suffix = out.suffix.lower()
+        if suffix == ".parquet" and row_count >= 0:
+            try:
+                import pyarrow.parquet as pq
+
+                return int(pq.read_metadata(out).num_rows) == row_count
+            except Exception:
+                return False
+        if suffix == ".json":
+            try:
+                json.loads(out.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return False
+        return True
 
     def is_checkpoint_done(self, step: str, chunk_key: str) -> bool:
         with self.store.get_sqlite_session() as s:
             q = select(JobCheckpoint).where(JobCheckpoint.job_id == self.job_id, JobCheckpoint.step == step, JobCheckpoint.chunk_key == chunk_key, JobCheckpoint.status == "done")
             if (cp := s.execute(q).scalar_one_or_none()) is None:
                 return False
-            out_s = (cp.output_path or "").strip()
-            virt = out_s == ":memory:" or ("/" not in out_s and "\\" not in out_s and not Path(out_s).suffix)
-            if not self.store.in_memory and out_s and not virt:
-                out = Path(out_s) if Path(out_s).is_absolute() else self.store.project_dir / out_s
-                if not out.exists():
-                    return False
-                if out.suffix.lower() == ".parquet" and cp.row_count >= 0:
-                    try:
-                        import pyarrow.parquet as pq
-
-                        return int(pq.read_metadata(out).num_rows) == cp.row_count
-                    except Exception:
-                        return False
-            return True
+            return self._validate_checkpoint_artifact((cp.output_path or "").strip(), cp.row_count)
 
     def _relativize_output_path(self, output_path: str) -> str:
         raw = (output_path or "").strip()
@@ -330,6 +341,7 @@ class JobContext:
                     s.add(job)
 
         _save()
+        pid = str(self.store.project_dir) if getattr(self.store, "project_dir", None) is not None else None
         event_bus.publish_job_event(
             "job.step",
             self.job_id,
@@ -338,6 +350,7 @@ class JobContext:
             f"Checkpoint {step}:{chunk_key} ({status})",
             step=step,
             error=None if status == "done" else f"Checkpoint error: {status}",
+            project_id=pid,
             chunk_key=chunk_key,
             status=status,
             row_count=row_count,

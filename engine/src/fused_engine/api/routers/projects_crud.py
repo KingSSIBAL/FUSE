@@ -19,27 +19,16 @@ from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 
-from fused_engine.api.deps import (
-    count_decided_labels,
-    find_pool_parquets,
-    find_scored_parquets,
-    get_current_store,
-    get_optional_store,
-    mark_seed_dependents_stale,
-    parse_blocking_rules,
-    parse_config_models,
-    prob,
-    set_active_store,
-    verify_token,
-)
+from fused_engine.api.deps import count_decided_labels, find_scored_parquets, get_current_store, get_optional_store, mark_seed_dependents_stale, parse_blocking_rules, parse_config_models, prob, set_active_store, verify_token
 from fused_engine.cache import invalidate_cache_sync
 from fused_engine.errors import FuseProblemError
+from fused_engine.jobs.events import event_bus
 from fused_engine.jobs.manager import job_manager
 from fused_engine.schemas import ComparisonConfig, MacroDefinition, ProjectCloseResponse, ProjectCreateRequest, ProjectOpenRequest, ProjectSettings, ProjectStagesResponse, StageStatusEntry, SynonymEntry
 from fused_engine.schemas.ingest_projects import ProjectConfigDetailResponse, ProjectDetailSummary, ProjectStatusDetailResponse, SourceCatalogEntry
 from fused_engine.sqlutil import is_valid_parquet, normalize_link_mode, replace_atomic, resolve_local_abs_path, resolve_project_seed
 from fused_engine.storage.models import Job, Meta, ModelVersion
-from fused_engine.storage.store import ProjectLockError, ProjectStore, StalenessGraph, _read_yaml_dict, hash16
+from fused_engine.storage.store import ProjectLockError, ProjectStore, StalenessGraph, _read_yaml_dict, find_pool_parquets, hash16
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, MutableMapping
@@ -72,11 +61,17 @@ def _is_parquet_file(p: Path) -> bool:
     return p.is_file() and is_valid_parquet(p)
 
 
+def _is_unc_or_device_path(raw: str) -> bool:
+    if len(raw) >= 2 and raw[0] in ("\\", "/") and raw[1] in ("\\", "/"):
+        return True
+    return len(raw) >= 4 and raw[0] in ("\\", "/") and raw[1:3] == "??" and raw[3] in ("\\", "/")
+
+
 def _resolve_project_path(raw_path: str) -> Path:
     if "\0" in raw_path or len(raw_path) > 4096:
         raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_PROJECT_PATH", "Project path contains invalid characters or exceeds maximum length.", "Provide a valid filesystem path without null bytes.")
     stripped = raw_path.strip()
-    if stripped.startswith("\\\\"):
+    if _is_unc_or_device_path(stripped):
         raise ValueError("UNC and Windows device paths are not permitted for project directories.")
     p = Path(stripped)
     if p.is_absolute() or (os.name == "nt" and ntpath.isabs(stripped)):
@@ -186,8 +181,11 @@ def _sum_source_rows(cfg_sources: list[dict[str, Any]], table_counts: Mapping[st
 
 
 def _disk_has_predictions(proj_dir: Path, store: ProjectStore | None, active_ver: str | None) -> bool:
-    if store is not None and ("scored_pairs" in store.hydrated_views or find_scored_parquets(store, active_ver, fallback_any=True) or find_pool_parquets(store, active_ver, fallback_any=True)):
-        return True
+    if store is not None:
+        if "scored_pairs" in store.hydrated_views or find_scored_parquets(store, active_ver, fallback_any=True) or find_pool_parquets(store, active_ver, fallback_any=True):
+            return True
+        if str((store.read_config() or {}).get("active_blocking_hash") or "").strip():
+            return False
     pdir = proj_dir / "pairs"
     return pdir.is_dir() and any(_is_parquet_file(f) for f in pdir.rglob("*.parquet") if "scored" in f.parts or "pool" in f.parts)
 
@@ -333,11 +331,15 @@ def _check_no_active_jobs(force: bool = False, store: ProjectStore | None = None
 
 def _switch_store(new_store: ProjectStore | None, *, force: bool = False) -> None:
     with _PROJECT_LIFECYCLE_LOCK:
-        prev_store = _check_no_active_jobs(force=force)
-        set_active_store(new_store)
-        if prev_store is not None and prev_store is not new_store:
-            with contextlib.suppress(Exception):
-                prev_store.close()
+        prev_cur = get_optional_store()
+        closing_target = prev_cur if prev_cur is not None and prev_cur is not new_store else None
+        with job_manager.closing_store(closing_target):
+            prev_store = _check_no_active_jobs(force=force, store=prev_cur)
+            set_active_store(new_store)
+            event_bus.set_active_project(str(new_store.project_dir) if new_store is not None else None)
+            if prev_store is not None and prev_store is not new_store:
+                with contextlib.suppress(Exception):
+                    prev_store.close()
         if new_store is not None:
             job_manager.boot_recover(new_store)
             with contextlib.suppress(Exception):

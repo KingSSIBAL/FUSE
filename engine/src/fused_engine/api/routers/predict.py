@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy import func, select
 
-from fused_engine.api.deps import find_scored_parquets, find_scored_source, get_current_store, lookup_model_version, preferred_uid_from_cfg, prob, verify_token
+from fused_engine.api.deps import find_scored_parquets, get_current_store, lookup_model_version, preferred_uid_from_cfg, prob, verify_token
 from fused_engine.api.responses import CustomORJSONResponse
 from fused_engine.api.routers.dashboard import ClusterModelSnapshot, resolve_cached_cluster_metrics, snapshot_model_for_cluster_cache
 from fused_engine.blocking import extract_rule_sql, is_rule_enabled
@@ -25,7 +25,7 @@ from fused_engine.predict import estimate_predict_resources, run_predict_job
 from fused_engine.schemas import ClusterRequest, JobSubmitResponse, PairsPreviewResponse, PredictRequest, PredictStatusResponse, PreflightRequest, PreflightResponse, ScoredPairPreviewItem
 from fused_engine.sqlutil import count_table_rows, describe_cols, escape_identifier, is_valid_parquet, resolve_active_clusters_table, resolve_input_tables, resolve_link_type, resolve_pair_id_col, table_exists
 from fused_engine.storage.models import Job, JobCheckpoint, canonical_model_version_id
-from fused_engine.storage.store import ProjectStore
+from fused_engine.storage.store import ProjectStore, find_scored_source_for_con
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -259,9 +259,12 @@ def _is_pool_ready(store: ProjectStore, active_ver: str | None) -> bool:
         return False
     if not store.project_dir.exists():
         return False
-    ah = (store.read_config() or {}).get("active_blocking_hash")
-    pairs_ah = store.project_dir / "pairs" / ah if isinstance(ah, str) and ah else None
-    raw_pools = pairs_ah.glob("pool/*.parquet") if pairs_ah is not None and pairs_ah.is_dir() else store.project_dir.glob("pairs/**/pool/*.parquet")
+    ah = str((store.read_config() or {}).get("active_blocking_hash") or "").strip()
+    if ah:
+        pairs_ah = store.project_dir / "pairs" / ah
+        raw_pools = pairs_ah.glob("pool/*.parquet") if pairs_ah.is_dir() else iter(())
+    else:
+        raw_pools = store.project_dir.glob("pairs/**/pool/*.parquet")
     pool_files = [f for f in raw_pools if f.is_file() and is_valid_parquet(f)]
     if not pool_files or active_ver is None:
         return bool(pool_files)
@@ -288,10 +291,11 @@ def _resolve_scored_status(store: ProjectStore, active_ver: str | None) -> tuple
     if target := find_scored_parquets(store, active_ver, fallback_any=active_ver is None):
         return _scan_scored_parquet_rows(store, active_ver, target)
     count = store.get_table_counts().get("scored_pairs", 0) if active_ver is None else 0
-    if count == 0 and (src := find_scored_source(store, active_ver, fallback_any=active_ver is None)) is not None:
+    if count == 0:
         with contextlib.suppress(Exception), contextlib.closing(store.get_duckdb_cursor()) as con:
-            row = con.execute(f"SELECT COUNT(*) FROM {src}").fetchone()  # noqa: S608
-            count = int(row[0]) if row and row[0] else 0
+            if (src := find_scored_source_for_con(con, store, active_ver, fallback_any=active_ver is None)) is not None:
+                row = con.execute(f"SELECT COUNT(*) FROM {src}").fetchone()  # noqa: S608
+                count = int(row[0]) if row and row[0] else 0
     if count > 0:
         return count, active_ver
     return _resolve_checkpoint_scored_count(store, active_ver)
@@ -360,7 +364,9 @@ def preview_scored_pairs(
     paths = [p.as_posix() for p in target_files]
     scored_tbl: str | None = None
     if not target_files:
-        if (src := find_scored_source(store, effective_ver, fallback_any=fallback_any)) is None or src.startswith("read_parquet"):
+        with contextlib.closing(store.get_duckdb_cursor()) as con:
+            src = find_scored_source_for_con(con, store, effective_ver, fallback_any=fallback_any)
+        if src is None or src.startswith("read_parquet"):
             return PairsPreviewResponse(model_version=effective_ver, rows=[], total=0, offset=offset, limit=limit)
         scored_tbl = src.strip('"')
     with contextlib.closing(store.get_duckdb_cursor()) as con:

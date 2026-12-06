@@ -19,6 +19,7 @@ import duckdb
 import portalocker
 import yaml
 from sqlalchemy import delete, select, text
+from sqlalchemy.exc import OperationalError
 
 from fused_engine import __version__
 from fused_engine.governor import MemoryGovernor
@@ -47,12 +48,14 @@ from fused_engine.storage.duckdb_runtime import _ver_key as _ver_key
 from fused_engine.storage.duckdb_runtime import apply_governor_limits as apply_governor_limits
 from fused_engine.storage.duckdb_runtime import clean_orphan_spills as clean_orphan_spills
 from fused_engine.storage.duckdb_runtime import duckdb_platform_dir as duckdb_platform_dir
+from fused_engine.storage.duckdb_runtime import find_pool_parquets as find_pool_parquets
 from fused_engine.storage.duckdb_runtime import find_scored_parquets as find_scored_parquets
 from fused_engine.storage.duckdb_runtime import find_scored_source_for_con as find_scored_source_for_con
 from fused_engine.storage.duckdb_runtime import hash16 as hash16
 from fused_engine.storage.duckdb_runtime import hydrate_views as hydrate_views
 from fused_engine.storage.duckdb_runtime import load_bundled_extensions as load_bundled_extensions
 from fused_engine.storage.duckdb_runtime import scored_version_tags as scored_version_tags
+from fused_engine.storage.duckdb_runtime import sync_scored_views_for_blocking_hash as sync_scored_views_for_blocking_hash
 from fused_engine.storage.duckdb_runtime import write_parquet_atomic as write_parquet_atomic
 from fused_engine.storage.manifest import validate_existing_manifest, validate_or_create_manifest
 from fused_engine.storage.models import AuditLog, BlockingCache, Meta, ModelVersion, _utc_now, canonical_model_version_id
@@ -111,6 +114,14 @@ _PROCESS_LOCKS: dict[Path, portalocker.Lock] = {}
 
 class ProjectLockError(RuntimeError):
     """Raised when <project>/.fuse.lock is already held by another process or handle (F-01)."""
+
+
+class ProjectStoreClosedError(RuntimeError):
+    """Raised when an operation is attempted on a closed ProjectStore."""
+
+
+def _is_missing_sqlite_table(exc: BaseException) -> bool:
+    return isinstance(exc, OperationalError) and "no such table" in str(exc).lower()
 
 
 def default_stage_state() -> dict[str, dict[str, Any]]:
@@ -217,12 +228,15 @@ def _read_yaml_dict(yaml_path: Path) -> dict[str, Any] | None:
 def _read_sqlite_config_ro(sqlite_path: Path) -> dict[str, Any] | None:
     if not sqlite_path.is_file():
         return None
-    with suppress(Exception), closing(sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as con:
-        if row := con.execute("SELECT draft_config_json FROM meta WHERE id = 1").fetchone():
-            raw = row[0]
-            parsed = raw if isinstance(raw, dict) else (json.loads(raw) if isinstance(raw, str) and raw.strip() else None)
-            if isinstance(parsed, dict) and parsed:
-                return parsed
+    try:
+        with closing(sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as con:
+            if row := con.execute("SELECT draft_config_json FROM meta WHERE id = 1").fetchone():
+                raw = row[0]
+                parsed = raw if isinstance(raw, dict) else (json.loads(raw) if isinstance(raw, str) and raw.strip() else None)
+                if isinstance(parsed, dict) and parsed:
+                    return parsed
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        logger.debug("Read-only SQLite config probe skipped for %s: %s", sqlite_path, exc)
     return None
 
 
@@ -231,20 +245,24 @@ def _load_initial_governor(sqlite_path: Path, yaml_path: Path, *, in_memory: boo
     threads: int | None = None
     if not in_memory:
         cfg = _read_sqlite_config_ro(sqlite_path) or _read_yaml_dict(yaml_path) or {}
-        with suppress(Exception):
+        try:
             if cfg.get("governor_memory_limit_mb") is not None:
                 mem_lim = int(cfg["governor_memory_limit_mb"]) * 1024**2
             threads = cfg.get("governor_threads")
+        except (ValueError, TypeError) as exc:
+            logger.warning("Ignoring invalid governor overrides in project config: %s", exc)
     return MemoryGovernor(override_mem_limit=mem_lim, override_threads=threads)
 
 
 def _ensure_calibration(store: Any, cfg: dict[str, Any]) -> bool:
     if "calibration" in cfg:
         return False
-    with suppress(Exception):
+    try:
         cfg["calibration"] = asdict(store.governor.calibrate_hardware())
         return True
-    return False
+    except Exception as exc:
+        logger.warning("Hardware calibration skipped during project open: %s", exc)
+        return False
 
 
 def _load_existing_meta(store: Any, meta: Meta) -> tuple[dict[str, Any], bool]:
@@ -336,9 +354,11 @@ class ProjectStore:
 
     def __init__(self, project_dir: Path | str, governor: MemoryGovernor | None = None, in_memory: bool = False) -> None:
         self.in_memory = in_memory or str(project_dir) == ":memory:"
+        # Lock hierarchy (strict acquisition order): _sqlite_lock -> _lock -> _duckdb_lock
         self._lock = threading.RLock()
         self._sqlite_lock = self._lock if self.in_memory else threading.RLock()
         self._duckdb_lock = threading.RLock()
+        self._closed = False
         self._holds_lock = False
         self._spills_cleaned = False
         self._hydrated_views: set[str] = set()
@@ -388,15 +408,22 @@ class ProjectStore:
 
     @property
     def is_closed(self) -> bool:
-        return self._duckdb_con is None and self._sqlite_engine is None
+        return self._closed or (self._duckdb_con is None and self._sqlite_engine is None)
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise ProjectStoreClosedError(f"ProjectStore is closed: {self.project_dir}")
 
     def acquire_lock(self, *, allow_reentrant: bool = True) -> None:
-        acquire_project_lock(self, allow_reentrant=allow_reentrant)
+        with self._lock:
+            self._ensure_open()
+            acquire_project_lock(self, allow_reentrant=allow_reentrant)
 
     def clean_orphan_spills(self) -> None:
         clean_orphan_spills(self)
 
     def initialize_layout(self, project_name: str = "Untitled Project") -> None:
+        self._ensure_open()
         had_lock = self._holds_lock
         if not self.in_memory:
             self.acquire_lock(allow_reentrant=True)
@@ -433,22 +460,24 @@ class ProjectStore:
 
     def get_sqlite_engine(self) -> Engine:
         with self._lock:
+            self._ensure_open()
             if self._sqlite_engine is None:
                 self._sqlite_engine = create_sqlite_engine(self.sqlite_path)
                 self._session_factory = create_session_factory(self._sqlite_engine)
             return self._sqlite_engine
 
     def _ensure_session_factory(self) -> sessionmaker[Session]:
-        eng = self.get_sqlite_engine()
         with self._lock:
+            self._ensure_open()
+            eng = self.get_sqlite_engine()
             if self._session_factory is None:
                 self._session_factory = create_session_factory(eng)
             return self._session_factory
 
     @contextmanager
     def get_sqlite_session(self) -> Generator[Session, None, None]:
-        factory = self._ensure_session_factory()
         with self._sqlite_lock if self.in_memory else nullcontext():
+            factory = self._ensure_session_factory()
             s = factory()
             try:
                 yield s
@@ -461,8 +490,8 @@ class ProjectStore:
 
     @contextmanager
     def uow(self) -> Generator[Session, None, None]:
-        factory = self._ensure_session_factory()
         with self._sqlite_lock:
+            factory = self._ensure_session_factory()
             s = factory()
             try:
                 _begin_immediate_uow(s)
@@ -493,6 +522,7 @@ class ProjectStore:
 
     def get_duckdb_connection(self) -> duckdb.DuckDBPyConnection:
         with self._lock:
+            self._ensure_open()
             if self._duckdb_con is not None:
                 return self._duckdb_con
             with self._duckdb_lock:
@@ -503,12 +533,16 @@ class ProjectStore:
                     self.apply_governor_limits(con)
                     load_bundled_extensions(con)
                     con.execute("SET allow_community_extensions = false;")
-                    with suppress(Exception):
+                    try:
                         register_sql_macros(con)
+                    except Exception as exc:
+                        logger.warning("Failed to register DuckDB SQL macros: %s", exc)
                     mounted = self.hydrate_views(con) if not self.in_memory else []
                 except Exception:
-                    with suppress(Exception):
+                    try:
                         con.close()
+                    except Exception as close_exc:
+                        logger.debug("DuckDB close cleanup failed after init error: %s", close_exc)
                     raise
                 self._duckdb_con = con
                 if not self.in_memory:
@@ -516,9 +550,10 @@ class ProjectStore:
                 return con
 
     def get_duckdb_cursor(self) -> duckdb.DuckDBPyConnection:
-        con = self.get_duckdb_connection()
-        with self._duckdb_lock:
-            return con.cursor()
+        with self._lock:
+            con = self.get_duckdb_connection()
+            with self._duckdb_lock:
+                return con.cursor()
 
     def hydrate_views(self, con: duckdb.DuckDBPyConnection | None = None) -> list[str]:
         return hydrate_views(self, con)
@@ -527,18 +562,25 @@ class ProjectStore:
         return write_parquet_atomic(self, query_sql, target_path, con=con, mount_view_as=mount_view_as)
 
     def get_active_or_latest_model(self, version: str | int | None = None) -> ModelVersion | None:
-        with suppress(Exception), self.get_sqlite_session() as s:
-            vs = str(version).strip() if version is not None else ""
-            if vs and (mv := _find_model_by_version(s, vs)) is not None:
-                return mv
-            if (applied := s.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True)))) is not None:
-                return applied
-            if not vs and (meta := s.get(Meta, 1)) is not None and isinstance(meta.draft_config_json, dict):
-                cfg_av = str(meta.draft_config_json.get("active_model_version") or "").strip()
-                if cfg_av and (mv_cfg := _find_model_by_version(s, cfg_av)) is not None:
-                    return mv_cfg
-            return s.scalar(select(ModelVersion).order_by(ModelVersion.created_at.desc()))
-        return None
+        self._ensure_open()
+        if not self.in_memory and not self.sqlite_path.is_file():
+            return None
+        try:
+            with self.get_sqlite_session() as s:
+                vs = str(version).strip() if version is not None else ""
+                if vs:
+                    return _find_model_by_version(s, vs)
+                if (applied := s.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True)))) is not None:
+                    return applied
+                if (meta := s.get(Meta, 1)) is not None and isinstance(meta.draft_config_json, dict):
+                    cfg_av = str(meta.draft_config_json.get("active_model_version") or "").strip()
+                    if cfg_av and (mv_cfg := _find_model_by_version(s, cfg_av)) is not None:
+                        return mv_cfg
+                return s.scalar(select(ModelVersion).order_by(ModelVersion.created_at.desc()))
+        except OperationalError as exc:
+            if _is_missing_sqlite_table(exc):
+                return None
+            raise
 
     def update_table_count(self, table_name: str, row_count: int) -> None:
         rc = int(row_count)
@@ -555,51 +597,68 @@ class ProjectStore:
                         s.add(meta)
 
         with self._lock:
+            self._ensure_open()
             if self._table_counts_cache.get(table_name) == rc:
                 return
-            with suppress(Exception):
-                _save()
+            if not self.in_memory and not self.sqlite_path.is_file():
                 self._table_counts_cache[table_name] = rc
+                return
+            try:
+                _save()
+            except OperationalError as exc:
+                if not _is_missing_sqlite_table(exc):
+                    raise
+                logger.debug("Skipping SQLite table_counts persist for uninitialized store (%s): %s", table_name, exc)
+            self._table_counts_cache[table_name] = rc
 
     # ponytail: keep set_table_count alias until Wave 2 callers standardize on update_table_count
     set_table_count = update_table_count
 
+    @retriable_uow()
+    def _clear_table_counts_in_db(self, table_names: tuple[str, ...]) -> None:
+        with self.get_sqlite_session() as s:
+            if (meta := s.get(Meta, 1)) is not None and isinstance(meta.table_counts_json, dict):
+                counts = dict(meta.table_counts_json)
+                if any(k in counts for k in table_names):
+                    for k in table_names:
+                        counts.pop(k, None)
+                    meta.table_counts_json = counts
+                    meta.updated_at = _utc_now()
+                    s.add(meta)
+
     def clear_table_counts(self, *table_names: str) -> None:
         if not table_names:
             return
-
-        @retriable_uow()
-        def _clear() -> None:
-            with self.get_sqlite_session() as s:
-                if (meta := s.get(Meta, 1)) is not None and isinstance(meta.table_counts_json, dict):
-                    counts = dict(meta.table_counts_json)
-                    if any(k in counts for k in table_names):
-                        for k in table_names:
-                            counts.pop(k, None)
-                        meta.table_counts_json = counts
-                        meta.updated_at = _utc_now()
-                        s.add(meta)
-
         with self._lock:
+            self._ensure_open()
             had_cached = any(k in self._table_counts_cache for k in table_names)
-            was_loaded = self._table_counts_loaded
+            if (had_cached or not self._table_counts_loaded) and (self.in_memory or self.sqlite_path.is_file()):
+                try:
+                    self._clear_table_counts_in_db(table_names)
+                except OperationalError as exc:
+                    if not _is_missing_sqlite_table(exc):
+                        raise
+                    logger.debug("Skipping SQLite table_counts clear for uninitialized store: %s", exc)
             for k in table_names:
                 self._table_counts_cache.pop(k, None)
-            if had_cached or not was_loaded:
-                with suppress(Exception):
-                    _clear()
 
     def get_table_counts(self) -> dict[str, int]:
         with self._lock:
+            self._ensure_open()
             if self._table_counts_loaded:
                 return dict(self._table_counts_cache)
-            loaded: dict[str, int] | None = None
-            with suppress(Exception), self.get_sqlite_session() as s:
-                m = s.get(Meta, 1)
-                loaded = {k: int(v) for k, v in m.table_counts_json.items()} if m and isinstance(m.table_counts_json, dict) else {}
-            if loaded is not None:
-                self._table_counts_cache = {**loaded, **self._table_counts_cache}
-                self._table_counts_loaded = True
+            if not self.in_memory and not self.sqlite_path.is_file():
+                return dict(self._table_counts_cache)
+            try:
+                with self.get_sqlite_session() as s:
+                    m = s.get(Meta, 1)
+                    loaded = {k: int(v) for k, v in m.table_counts_json.items()} if m and isinstance(m.table_counts_json, dict) else {}
+            except OperationalError as exc:
+                if not _is_missing_sqlite_table(exc):
+                    raise
+                return dict(self._table_counts_cache)
+            self._table_counts_cache = {**loaded, **self._table_counts_cache}
+            self._table_counts_loaded = True
             return dict(self._table_counts_cache)
 
     def get_table_count(self, table_name: str) -> int | None:
@@ -629,30 +688,46 @@ class ProjectStore:
     def invalidate_downstream_stages(self, edited_stage: StageName, *, reason: str | None = None) -> dict[str, dict[str, Any]]:
         return self._mutate_stages(lambda c: StalenessGraph.invalidate_downstream(c, edited_stage, reason=reason))
 
-    def invalidate_normalization_artifacts(self, *, reason: str | None = None) -> dict[str, dict[str, Any]]:
-        norm_names = {f"norm_{s['name']}" for s in (self.read_config().get("sources") or []) if isinstance(s, dict) and s.get("name")}
+    def _unlink_cache_glob(self, pattern: str) -> set[str]:
+        stems: set[str] = set()
         if not self.in_memory and self.cache_dir.is_dir():
-            for pq_f in self.cache_dir.glob("norm_*.parquet"):
-                norm_names.add(pq_f.stem)
-                with suppress(OSError):
+            for pq_f in self.cache_dir.glob(pattern):
+                stems.add(pq_f.stem)
+                try:
                     pq_f.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("Failed to remove cached parquet %s: %s", pq_f, exc)
+        return stems
+
+    def _clear_blocking_cache_rows(self) -> None:
+        if not self.in_memory and not self.sqlite_path.is_file():
+            return
+        try:
+            with self.uow() as u:
+                u.execute(delete(BlockingCache))
+        except OperationalError as exc:
+            if not _is_missing_sqlite_table(exc):
+                raise
+            logger.debug("Skipping BlockingCache clear on uninitialized store: %s", exc)
+
+    def invalidate_normalization_artifacts(self, *, reason: str | None = None) -> dict[str, dict[str, Any]]:
+        self._ensure_open()
+        norm_names = {f"norm_{s['name']}" for s in (self.read_config().get("sources") or []) if isinstance(s, dict) and s.get("name")}
+        norm_names.update(self._unlink_cache_glob("norm_*.parquet"))
         if self._duckdb_con is not None:
-            with suppress(Exception), closing(self.get_duckdb_cursor()) as cur:
+            with closing(self.get_duckdb_cursor()) as cur:
                 rows = cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND starts_with(table_name, 'norm_')").fetchall()
                 norm_names.update(str(r[0]) for r in rows)
                 for nt in norm_names:
                     drop_rel(cur, nt)
                 invalidate_tf_cache(cur, None if self.in_memory else self.cache_dir)
-        elif not self.in_memory and self.cache_dir.is_dir():
-            for tf_f in self.cache_dir.glob("tf_*.parquet"):
-                with suppress(OSError):
-                    tf_f.unlink(missing_ok=True)
+        else:
+            self._unlink_cache_glob("tf_*.parquet")
         with self._lock:
             self._hydrated_views.difference_update(norm_names)
         if norm_names:
             self.clear_table_counts(*sorted(norm_names))
-        with suppress(Exception), self.uow() as u:
-            u.execute(delete(BlockingCache))
+        self._clear_blocking_cache_rows()
         return self.invalidate_downstream_stages("ingest", reason=reason or DEFAULT_STALE_REASONS["normalize"])
 
     def read_config(self) -> dict[str, Any]:
@@ -662,6 +737,7 @@ class ProjectStore:
                 return dict(m.draft_config_json) if (m := s.get(Meta, 1)) and isinstance(m.draft_config_json, dict) else {}
 
         with self._lock:
+            self._ensure_open()
             if self._config_cache is not None:
                 return copy.deepcopy(self._config_cache)
             loaded = _load()
@@ -682,38 +758,59 @@ class ProjectStore:
                     s.add(_new_meta(payload))
 
         with self._lock:
+            self._ensure_open()
+            prev_ah = str((self._config_cache or {}).get("active_blocking_hash") or "").strip() if self._config_cache is not None else None
             self._config_cache = None
             _save()
             self._config_cache = copy.deepcopy(payload)
+            new_ah = str(payload.get("active_blocking_hash") or "").strip()
+            sync_pairs = not self.in_memory and self._duckdb_con is not None and (prev_ah is None or prev_ah != new_ah) and bool(new_ah or prev_ah)
+        if sync_pairs:
+            sync_scored_views_for_blocking_hash(self)
 
     def update_config[T](self, mutator: Callable[[dict[str, Any]], T]) -> T:
         with self._lock:
+            self._ensure_open()
             cfg = self.read_config()
             result = mutator(cfg)
             self.write_config(cfg)
             return result
 
+    def _dispose_connections(self) -> None:
+        if self._duckdb_con is not None:
+            try:
+                self._duckdb_con.close()
+            except Exception as exc:
+                logger.warning("Failed to close DuckDB connection during ProjectStore.close(): %s", exc)
+            self._duckdb_con = None
+        if self._sqlite_engine is not None:
+            if not self.in_memory:
+                try:
+                    with self._sqlite_engine.connect() as conn:
+                        conn.execution_options(isolation_level="AUTOCOMMIT").execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
+                except Exception as exc:
+                    logger.warning("SQLite WAL checkpoint failed during ProjectStore.close(): %s", exc)
+            try:
+                self._sqlite_engine.dispose()
+            except Exception as exc:
+                logger.warning("SQLite engine dispose failed during ProjectStore.close(): %s", exc)
+            self._sqlite_engine = None
+            self._session_factory = None
+
     def close(self) -> None:
-        with self._lock, self._duckdb_lock, self._sqlite_lock:
+        # Lock hierarchy: _sqlite_lock -> _lock -> _duckdb_lock (matches uow() -> read_config()/get_duckdb_cursor()).
+        with self._sqlite_lock, self._lock, self._duckdb_lock:
+            self._closed = True
             self._config_cache = None
             self._table_counts_cache.clear()
             self._table_counts_loaded = False
             self._hydrated_views.clear()
-            if self._duckdb_con is not None:
-                with suppress(Exception):
-                    self._duckdb_con.close()
-                self._duckdb_con = None
-            if self._sqlite_engine is not None:
-                if not self.in_memory:
-                    with suppress(Exception), self._sqlite_engine.connect() as conn:
-                        conn.execution_options(isolation_level="AUTOCOMMIT").execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
-                with suppress(Exception):
-                    self._sqlite_engine.dispose()
-                self._sqlite_engine = None
-                self._session_factory = None
-            in_mem_dir = getattr(self, "_in_memory_base_dir", None)
-            if hasattr(self, "_in_memory_base_dir"):
-                delattr(self, "_in_memory_base_dir")
-            if isinstance(in_mem_dir, Path):
-                shutil.rmtree(in_mem_dir, ignore_errors=True)
-            release_project_lock(self)
+            try:
+                self._dispose_connections()
+                in_mem_dir = getattr(self, "_in_memory_base_dir", None)
+                if hasattr(self, "_in_memory_base_dir"):
+                    delattr(self, "_in_memory_base_dir")
+                if isinstance(in_mem_dir, Path):
+                    shutil.rmtree(in_mem_dir, ignore_errors=True)
+            finally:
+                release_project_lock(self)

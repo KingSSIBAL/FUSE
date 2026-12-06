@@ -106,8 +106,10 @@ def _rollback_sessions(objs: tuple[Any, ...]) -> None:
     for obj in objs:
         for cand in (obj, getattr(obj, "session", None)):
             if cand is not None and (isinstance(cand, Session) or hasattr(cand, "rollback")):
-                with suppress(Exception):
+                try:
                     cand.rollback()
+                except Exception as exc:
+                    logger.debug("Session rollback failed before retry: %s", exc)
 
 
 def retriable_uow(max_retries: int = 5, base_delay: float = 0.05, max_delay: float = 1.0, backoff_factor: float = 2.0, jitter: bool = True, rollback_on_retry: bool = True) -> Callable[[Callable[P, R]], Callable[P, R]]:

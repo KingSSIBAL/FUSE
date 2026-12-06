@@ -111,7 +111,7 @@ def test_fetch_records_by_uids_with_uid_column_and_empty_active_scored_dir(temp_
     assert find_scored_parquets(temp_project_store) == []
 
     temp_project_store.write_config({**cfg, "active_blocking_hash": "hash_absent"})
-    assert len(find_scored_parquets(temp_project_store)) == 1
+    assert find_scored_parquets(temp_project_store) == []
 
 
 def test_review_custom_uid_round_truth_candidates_and_slt(temp_project_store: ProjectStore) -> None:
@@ -1034,3 +1034,26 @@ async def test_m04_tool_ticket_origin_binding_and_csp_dev_mode_gate(client: Asyn
         assert dev_anc in csp_dev
     assert 'const FUSE_PARENT_ORIGIN = "http://127.0.0.1:4173"' in pg_dev.text
     assert (await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2"}, headers={"Origin": "https://evil.example"})).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_f001_review_holdout_and_tickets_reject_nonexistent_model_version(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify F-001: holdout-sample, tool-ticket, and tool page return 404 MODEL_NOT_FOUND for nonexistent explicit model_version."""
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, settings_json={}, applied=True))
+        s.commit()
+
+    r_ho = await client.post("/api/v1/review/holdout-sample", json={"model_version": "v999"})
+    assert r_ho.status_code == 404
+    assert r_ho.json()["code"] == "MODEL_NOT_FOUND"
+
+    r_tk = await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2", "model_version": "v999"})
+    assert r_tk.status_code == 404
+    assert r_tk.json()["code"] == "MODEL_NOT_FOUND"
+
+    from fused_engine.api.routers.review_tickets import store_identity
+
+    forged_tid, _ = ticket_store.issue_ticket_with_nonce("1:2", model_version="v999", project_key=store_identity(temp_project_store))
+    r_pg = await client.get(f"/api/v1/review/tool/{forged_tid}")
+    assert r_pg.status_code == 404
+    assert r_pg.json()["code"] == "MODEL_NOT_FOUND"

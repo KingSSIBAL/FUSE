@@ -90,22 +90,32 @@ async def test_preset_load_preserves_open_store_on_error_invalidates_cache_and_c
     r_act = await client.post("/api/v1/projects/create", json={"path": str(new_dir), "name": "Activated Proj"})
     assert r_act.status_code == 200
     assert (await client.post("/api/v1/projects", json={"path": str(tmp_path / "dead_alias"), "name": "Dead"})).status_code in (404, 405)
+    reopened_store: ProjectStore | None = None
     try:
         active_store = get_optional_store()
         assert active_store is not None
         assert active_store.read_config()["name"] == "Activated Proj"
+        assert temp_project_store.is_closed is True
     finally:
-        set_active_store(temp_project_store)
+        if (cur := get_optional_store()) is not None and cur is not temp_project_store:
+            cur.close()
+        reopened_store = ProjectStore.open_project(temp_project_store.project_dir)
+        set_active_store(reopened_store)
 
-    with patch("fused_engine.api.routers.projects_query.invalidate_cache_sync") as mock_inv, patch("fused_engine.profile.submit_profile_job", return_value="job_prof_preset") as mock_prof:
-        r_load = await client.post("/api/v1/projects/datasets/fake_1000/load")
-        assert r_load.status_code == 200
-        mock_inv.assert_called()
-        mock_prof.assert_called_once()
+    try:
+        with patch("fused_engine.api.routers.projects_query.invalidate_cache_sync") as mock_inv, patch("fused_engine.profile.submit_profile_job", return_value="job_prof_preset") as mock_prof:
+            r_load = await client.post("/api/v1/projects/datasets/fake_1000/load")
+            assert r_load.status_code == 200
+            mock_inv.assert_called()
+            mock_prof.assert_called_once()
 
-    for sql_stmt in ("-- leading comment\nEXPLAIN SELECT 1 AS x", "/* block */ EXPLAIN SELECT 1 AS x"):
-        r_q = await client.post("/api/v1/queries/execute", json={"sql": sql_stmt})
-        assert r_q.status_code == 200
+        for sql_stmt in ("-- leading comment\nEXPLAIN SELECT 1 AS x", "/* block */ EXPLAIN SELECT 1 AS x"):
+            r_q = await client.post("/api/v1/queries/execute", json={"sql": sql_stmt})
+            assert r_q.status_code == 200
+    finally:
+        if reopened_store is not None:
+            reopened_store.close()
+        set_active_store(None)
 
 
 def test_update_project_settings_normalizes_and_maps_link_mode(temp_project_store: ProjectStore) -> None:
@@ -754,3 +764,49 @@ async def test_m05_explain_analyze_pagination_and_non_select_rejection(client: A
         assert r_bad.json()["code"] == "SQL_READ_ONLY_VIOLATION"
 
     assert (await client.post("/api/v1/queries/execute", json={"sql": "SUMMARIZE big_scan", "limit": 5})).status_code == 200
+
+
+@pytest.mark.parametrize("raw_unc", [r"\\server\share\proj", "//server/share/proj", r"\/server/share/proj", r"/\server/share/proj", r"\\?\C:\proj", "//?/C:/proj", r"\\.\pipe\fuse", "//./pipe/fuse", r"\??\C:\proj", "/??/C:/proj"])
+@pytest.mark.asyncio
+async def test_f053_resolve_project_path_rejects_unc_and_device_before_realpath(client: AsyncClient, raw_unc: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-053: UNC, mixed-slash UNC, NT namespace, and Win32 device paths are rejected before os.path.realpath is ever called."""
+    import os
+
+    realpath_calls: list[str] = []
+    orig_realpath = os.path.realpath
+
+    def _spy_realpath(p: Any) -> str:
+        realpath_calls.append(str(p))
+        return str(orig_realpath(p))
+
+    monkeypatch.setattr(os.path, "realpath", _spy_realpath)
+    r_open = await client.post("/api/v1/projects/open", json={"path": raw_unc})
+    assert r_open.status_code == 400
+    assert r_open.json()["code"] == "INVALID_PROJECT_PATH"
+    r_create = await client.post("/api/v1/projects/create", json={"name": "BadUNC", "path": raw_unc})
+    assert r_create.status_code == 400
+    assert r_create.json()["code"] == "INVALID_PROJECT_PATH"
+    assert realpath_calls == []
+
+
+@pytest.mark.asyncio
+async def test_f061_project_switch_clears_event_bus_buffer_and_updates_scope(client: AsyncClient, tmp_path: Path) -> None:
+    """Verify F-061: switching projects clears Project A SSE replay events and scopes EventBus to Project B."""
+    from fused_engine.jobs.events import event_bus
+
+    proj_a = tmp_path / "proj_a_sse"
+    proj_b = tmp_path / "proj_b_sse"
+    with ProjectStore.open_project(proj_a, project_name="ProjA"):
+        pass
+    with ProjectStore.open_project(proj_b, project_name="ProjB"):
+        pass
+
+    assert (await client.post("/api/v1/projects/open", json={"path": str(proj_a)})).status_code == 200
+    ev_a = event_bus.publish_job_event("job.done", "j_from_a", "predict", 1.0, "A finished", project_id=str(proj_a.resolve()))
+    assert len(event_bus.get_replay_events(ev_a.seq - 1)) == 1
+
+    assert (await client.post("/api/v1/projects/open", json={"path": str(proj_b)})).status_code == 200
+    assert event_bus.active_project_id == str(proj_b.resolve())
+    assert event_bus.get_replay_events(0) == []
+    event_bus.publish_job_event("job.done", "j_late_a", "train", 1.0, "Late A", project_id=str(proj_a.resolve()))
+    assert event_bus.get_replay_events(0) == []

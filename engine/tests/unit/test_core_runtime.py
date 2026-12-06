@@ -782,3 +782,31 @@ def test_check_vc_redistributable_win32_and_non_win32(monkeypatch: pytest.Monkey
     err = capsys.readouterr().err
     assert "WARNING: Missing msvcp140.dll" in err
     assert "vcruntime140.dll" not in err
+
+
+def test_f058_f113_lifespan_permanent_job_shutdown_and_closed_store_409(tmp_path: Path) -> None:
+    """Verify F-113 (lifespan shuts down job_manager permanently until next startup reset) and F-058 (ProjectStoreClosedError -> 409)."""
+    from fused_engine.errors import FuseProblemError
+    from fused_engine.jobs.manager import job_manager
+    from fused_engine.storage.store import ProjectStoreClosedError
+
+    app = create_app(defer_warmup=False)
+
+    @app.get("/closed-store-probe")
+    async def _closed_probe() -> None:
+        raise ProjectStoreClosedError("ProjectStore is closed")
+
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        r_409 = client.get("/closed-store-probe")
+        assert r_409.status_code == 409
+        assert r_409.json()["code"] == "PROJECT_CLOSED"
+
+    with ProjectStore.open_project(tmp_path / "f113_post_life") as st:
+        with pytest.raises(FuseProblemError) as post_exc:
+            job_manager.submit_job(st, "predict", {}, lambda _c: None, job_id="j_after_lifespan")
+        assert post_exc.value.code == "JOB_WORKER_SHUTTING_DOWN"
+
+        with TestClient(create_app(defer_warmup=False), base_url="http://127.0.0.1"):
+            jid = job_manager.submit_job(st, "predict", {}, lambda _c: None, job_id="j_restarted_lifespan")
+            assert job_manager.wait_for_job_idle(jid, timeout=5.0)
+        job_manager.reset()

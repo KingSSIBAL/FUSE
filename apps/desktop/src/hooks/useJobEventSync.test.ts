@@ -1406,3 +1406,111 @@ describe('syncActiveModelMetadata rollback vs review-retrain applied status', ()
     expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(true);
   });
 });
+
+describe('useJobEventSync project-id scoping (F-061) and engine.resync gap handling (F-064)', () => {
+  beforeEach(resetAll);
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    resetAll();
+  });
+
+  it('drops SSE events from other projects or when closed, accepts matching normalized project_id, and hydrates on engine.resync', async () => {
+    useUIStore.getState().setSelectedProject('C:/work/proj_b', {
+      id: 'C:/work/proj_b',
+      name: 'ProjB',
+      path: 'C:/work/proj_b',
+      linkMode: 'dedupe_only',
+      activeModelVersion: 1,
+      isModelApplied: true,
+      hasSources: true,
+      isProfiled: false,
+      isNormalized: false,
+      hasModel: true,
+      hasPredictions: false,
+      hasClusters: false,
+      labelCount: 0,
+    });
+
+    let streamCtrl!: ReadableStreamDefaultController<Uint8Array>;
+    let jobsFetchCount = 0;
+    const enc = new TextEncoder();
+    const push = (event: string, data: Record<string, unknown>): void => {
+      streamCtrl.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+    };
+
+    server.use(
+      getHealthCheckApiV1HealthGetMockHandler(() => buildHealthResponse()),
+      getListJobsApiV1JobsGetMockHandler(() => {
+        jobsFetchCount += 1;
+        return buildPagedJobsResponse(
+          jobsFetchCount >= 2
+            ? [buildJobResponse({ id: 'j_resynced', kind: 'normalize', status: 'done', progress: 1 })]
+            : [],
+        );
+      }),
+      http.get(
+        'http://127.0.0.1:8001/api/v1/jobs/events',
+        () =>
+          new HttpResponse(
+            new ReadableStream<Uint8Array>({
+              start(c) {
+                streamCtrl = c;
+                c.enqueue(enc.encode(': open\n\n'));
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+          ),
+      ),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invSpy = vi.spyOn(qc, 'invalidateQueries');
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+    const { unmount } = renderHook(() => useJobEventSync(ENDPOINT), { wrapper });
+
+    await waitFor(() => expect(jobsFetchCount).toBe(1));
+    invSpy.mockClear();
+
+    // Cross-project event from Project A must be ignored completely
+    await act(async () => {
+      push('job.done', { job_id: 'j_from_a', kind: 'profile', project_id: 'C:\\work\\proj_a' });
+      await Promise.resolve();
+    });
+    expect(useJobStore.getState().jobs['j_from_a']).toBeUndefined();
+    expect(useUIStore.getState().projectMetadata?.isProfiled).toBe(false);
+    expect(invSpy).not.toHaveBeenCalled();
+
+    // Matching project_id (Windows backslashes + uppercase drive) must be accepted
+    await act(async () => {
+      push('job.done', { job_id: 'j_from_b', kind: 'profile', project_id: 'c:\\work\\proj_b\\' });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(useUIStore.getState().projectMetadata?.isProfiled).toBe(true));
+    expect(useJobStore.getState().jobs['j_from_b']?.status).toBe('completed');
+
+    // engine.resync on 256-event gap must trigger re-hydration via GET /api/v1/jobs and reconcile missed completion
+    useJobStore.getState().handleJobEvent({ event_type: 'job.started', job_id: 'j_resynced', kind: 'normalize', progress: 0.3 });
+    await act(async () => {
+      push('engine.resync', { reason: 'replay_gap', project_id: 'C:/work/proj_b' });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(jobsFetchCount).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(useJobStore.getState().jobs['j_resynced']?.status).toBe('done'));
+    expect(useUIStore.getState().projectMetadata?.isNormalized).toBe(true);
+
+    // When project is closed (selectedProject === null), project-scoped events are dropped
+    act(() => {
+      useUIStore.getState().setSelectedProject(null);
+    });
+    await act(async () => {
+      push('job.done', { job_id: 'j_after_close', kind: 'cluster', project_id: 'C:/work/proj_b' });
+      await Promise.resolve();
+    });
+    expect(useJobStore.getState().jobs['j_after_close']).toBeUndefined();
+
+    streamCtrl.close();
+    unmount();
+  });
+});

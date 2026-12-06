@@ -96,4 +96,4 @@ async def test_predict_pool_ready_scopes_to_active_blocking_hash(client: AsyncCl
     temp_project_store.write_config({**cfg, "active_blocking_hash": "hash_missing", "active_model_version": "v0002"})
     r_missing = await client.get("/api/v1/predict/status")
     assert r_missing.status_code == 200
-    assert r_missing.json()["pool_ready"] is True
+    assert r_missing.json()["pool_ready"] is False
