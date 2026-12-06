@@ -1112,3 +1112,137 @@ def test_h05_persist_clusters_rejects_duplicate_membership_rows(tmp_path: Path) 
         mcur.execute("CREATE TABLE raw_mem_ok (cluster_id VARCHAR, id VARCHAR); INSERT INTO raw_mem_ok VALUES ('c1', 'x'), ('c2', 'y')")
         runner.persist_clusters(mem_st, "v1", clusters_table="raw_mem_ok", con=mcur)
         assert mcur.execute("SELECT COUNT(*) FROM clusters_v1").fetchone() == (2,)
+
+
+def test_f119_runner_sbl_passes_is_multisource_false_for_single_source_colon_uids(tmp_path: Path) -> None:
+    """Verify F-119: cluster_predictions(method='single_best_links') preserves same-prefix colon UIDs in single-source dedupe_only."""
+    with ProjectStore(tmp_path / "f119_sbl") as st:
+        st.initialize_layout("F119Sbl")
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "entities", "unique_id_col": "unique_id"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE src_entities (unique_id VARCHAR); INSERT INTO src_entities VALUES ('org:1'), ('org:2'), ('org:3'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('org:1', 'org:2', 8.0), ('org:2', 'org:3', 4.0);"
+            )
+            runner.cluster_predictions(con, scored_table="scored_pairs", threshold_match_weight=0.0, output_table="clusters_out", method="single_best_links", input_tables=["src_entities"], cfg=st.read_config())
+            cmap = {str(u): str(c) for c, u in con.execute("SELECT cluster_id, unique_id FROM clusters_out").fetchall()}
+        finally:
+            con.close()
+    assert cmap["org:1"] == cmap["org:2"]
+    assert cmap["org:3"] != cmap["org:1"]
+
+
+def test_f126_bridge_resolution_widens_bigint_clusters_without_null_uids(tmp_path: Path) -> None:
+    """Verify F-126: resolving a non-integer bridge UID widens BIGINT clusters (disk Parquet and in-memory) to VARCHAR without NULL unique_id."""
+    # 1) Disk Parquet BIGINT clusters
+    with ProjectStore(tmp_path / "f126_disk") as st:
+        st.initialize_layout("F126Disk")
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "active_model_version": "v0001", "sources": [{"name": "s"}]})
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            st.write_parquet_atomic("SELECT 'c1'::VARCHAR AS cluster_id, 1::BIGINT AS unique_id UNION ALL SELECT 'c2'::VARCHAR, 2::BIGINT", st.cache_dir / "clusters_v0001.parquet", con=con, mount_view_as="clusters_v0001")
+            con.execute('CREATE OR REPLACE VIEW "clusters" AS SELECT cluster_id, unique_id FROM clusters_v0001')
+        fin = runner.apply_bridge_resolution_to_clusters(st, "inc_s_1", ["c1", "c2"], "attach", "c1", model_version="v0001")
+        fin(True)
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            rows = con.execute("SELECT cluster_id, unique_id FROM clusters_v0001").fetchall()
+            nulls = con.execute("SELECT COUNT(*) FROM clusters_v0001 WHERE unique_id IS NULL").fetchone()
+    assert nulls == (0,)
+    assert ("c1", "inc_s_1") in rows
+    assert ("c1", "1") in rows
+
+    # 2) In-memory BIGINT clusters
+    with ProjectStore(":memory:", in_memory=True) as mem:
+        mem.initialize_layout("F126Mem")
+        mem.write_config({**mem.read_config(), "link_mode": "dedupe_only", "active_model_version": "v0001", "sources": [{"name": "s"}]})
+        mcon = mem.get_duckdb_connection()
+        mcon.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id BIGINT); INSERT INTO clusters VALUES ('c1', 10), ('c2', 20);")
+        fin_m = runner.apply_bridge_resolution_to_clusters(mem, "inc_mem_9", ["c1", "c2"], "attach", "c2", model_version="v0001")
+        fin_m(True)
+        mrows = mcon.execute("SELECT cluster_id, unique_id FROM clusters").fetchall()
+        mnulls = mcon.execute("SELECT COUNT(*) FROM clusters WHERE unique_id IS NULL").fetchone()
+    assert mnulls == (0,)
+    assert ("c2", "inc_mem_9") in mrows
+
+
+def test_f059_atomic_view_replace_zero_catalog_exception(tmp_path: Path) -> None:
+    """Verify F-059: concurrent read_cursor reads hit zero CatalogExceptions while persist_clusters swaps the 'clusters' view."""
+    with ProjectStore(tmp_path / "f059_atomic") as st:
+        st.initialize_layout("F059Atomic")
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            st.write_parquet_atomic("SELECT 'orig'::VARCHAR AS cluster_id, '1'::VARCHAR AS unique_id UNION ALL SELECT 'orig', '2'", st.cache_dir / "clusters_v0001.parquet", con=con, mount_view_as="clusters_v0001")
+            con.execute('CREATE OR REPLACE VIEW "clusters" AS SELECT cluster_id, unique_id FROM clusters_v0001')
+
+        stop_ev = threading.Event()
+        read_errors: list[Exception] = []
+
+        def _reader() -> None:
+            while not stop_ev.is_set():
+                try:
+                    with contextlib.closing(st.get_duckdb_cursor()) as rcon:
+                        rcon.execute('SELECT COUNT(*) FROM "clusters"').fetchone()
+                except Exception as exc:
+                    read_errors.append(exc)
+
+        t_read = threading.Thread(target=_reader, daemon=True)
+        t_read.start()
+        try:
+            with contextlib.closing(st.get_duckdb_cursor()) as wcon:
+                wcon.execute("CREATE TEMP TABLE _tmp_sw (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO _tmp_sw VALUES ('c1', '1'), ('c1', '2');")
+                for _ in range(8):
+                    runner.persist_clusters(st, "v0001", clusters_table="_tmp_sw", con=wcon)
+        finally:
+            stop_ev.set()
+            t_read.join(timeout=5.0)
+        assert read_errors == []
+
+
+def test_f060_f083_cancel_cleanup_and_blocking_hash_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-060 cancel temp cleanup + no view hijack, and F-083 active_blocking_hash isolation."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.jobs.context import JobCancelledException, JobContext
+    from fused_engine.storage.models import Job, ModelVersion
+
+    with ProjectStore(tmp_path / "f060_f083") as st:
+        st.initialize_layout("F060F083")
+        with st.uow() as s:
+            s.add_all(
+                [Job(id="j_cancel", kind="cluster", status="running"), Job(id="j_bh", kind="cluster", status="running"), ModelVersion(version="v0001", kind="em", blocking_hash="bh_old", applied=True, threshold_weight=0.0, settings_json={})]
+            )
+        st.write_config({**st.read_config(), "active_blocking_hash": "bh_old", "active_model_version": "v0001", "sources": [{"name": "a"}]})
+        old_dir = st.pairs_dir / "bh_old" / "scored" / "v0001"
+        old_dir.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [8.0]}), old_dir / "part_0.parquet")
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            st.write_parquet_atomic("SELECT '1'::VARCHAR AS unique_id UNION ALL SELECT '2'::VARCHAR", st.sources_dir / "src_a.parquet", con=con, mount_view_as="src_a")
+            st.write_parquet_atomic("SELECT 'orig'::VARCHAR AS cluster_id, '1'::VARCHAR AS unique_id UNION ALL SELECT 'orig', '2'", st.cache_dir / "clusters_v0001.parquet", con=con, mount_view_as="clusters_v0001")
+            con.execute('CREATE OR REPLACE VIEW "clusters" AS SELECT cluster_id, unique_id FROM clusters_v0001')
+
+        cancel_ev = threading.Event()
+        ctx_cancel = JobContext("j_cancel", "cluster", {"threshold_match_weight": 0.0, "model_version": "v0001"}, st, cancel_ev)
+
+        def _cancel_in_metrics(*_a: Any, **_kw: Any) -> Any:
+            cancel_ev.set()
+            ctx_cancel.check_cancelled()
+
+        monkeypatch.setattr(runner, "compute_cluster_graph_metrics", _cancel_in_metrics)
+        with pytest.raises(JobCancelledException):
+            runner.run_cluster_job(ctx_cancel)
+        ctx_cancel.cleanup()
+        assert list(st.temp_dir.glob("_fused_clusters_*.parquet")) == []
+        with contextlib.closing(st.get_duckdb_cursor()) as chk:
+            v_sql = str((chk.execute("SELECT sql FROM duckdb_views() WHERE schema_name = 'main' AND view_name = 'clusters'").fetchone() or ("",))[0])
+            assert "_fused_clusters_" not in v_sql
+            assert chk.execute('SELECT COUNT(*) FROM "clusters"').fetchone() == (2,)
+        monkeypatch.undo()
+
+        st.write_config({**st.read_config(), "active_blocking_hash": "bh_new"})
+        ctx_bh = JobContext("j_bh", "cluster", {"threshold_match_weight": 0.0, "model_version": "v0001"}, st, threading.Event())
+        runner.run_cluster_job(ctx_bh)
+        ctx_bh.cleanup()
+        with contextlib.closing(st.get_duckdb_cursor()) as chk:
+            cmap = {str(u): str(c) for u, c in chk.execute('SELECT unique_id, cluster_id FROM "clusters"').fetchall()}
+        assert cmap["1"] != cmap["2"]

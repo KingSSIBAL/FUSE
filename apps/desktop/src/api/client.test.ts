@@ -360,6 +360,30 @@ describe('ApiClient.requestRaw & orvalFetch response envelopes (W3-S5-05a)', () 
     expect(err409).toBeInstanceOf(ApiError);
     expect((err409 as ApiError).status).toBe(409);
     expect((err409 as ApiError).remediation).toBe('Close other FUSE window.');
+    expect((err409 as ApiError).message).toContain('Workspace locked');
+
+    server.use(
+      http.post('http://127.0.0.1:8001/api/v1/outputs/bridges/br_busy/resolve', () =>
+        typedProblemResponse({
+          status: 409,
+          title: 'Conflict',
+          code: 'CLUSTER_JOB_ACTIVE',
+          detail: "Cannot resolve bridge while cluster job 'j_1' is running.",
+          remediation: 'Wait for the active clustering or incremental matching job to finish before resolving bridge items.',
+        }),
+      ),
+    );
+    let busyErr: unknown;
+    try {
+      await orvalFetch('/api/v1/outputs/bridges/br_busy/resolve', { method: 'POST', body: JSON.stringify({ action: 'attach' }) });
+    } catch (e) {
+      busyErr = e;
+    }
+    expect(busyErr).toBeInstanceOf(ApiError);
+    expect((busyErr as ApiError).status).toBe(409);
+    expect((busyErr as ApiError).code).toBe('CLUSTER_JOB_ACTIVE');
+    expect((busyErr as ApiError).message).toContain("Cannot resolve bridge while cluster job 'j_1' is running.");
+    expect((busyErr as ApiError).message).toContain('Wait for the active clustering or incremental matching job to finish');
   });
 });
 

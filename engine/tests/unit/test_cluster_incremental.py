@@ -1648,3 +1648,236 @@ def test_incremental_persist_inmem_edges_existing_inc_merge_and_bridge_weights(t
             assert pq.read_metadata(inc_pq).num_rows == 2
         finally:
             con_d.close()
+
+
+def test_f123_incremental_cc_loads_real_intra_cluster_edges_for_cannot_link(tmp_path: Path) -> None:
+    """Verify F-123: non-rescored touched CC clusters load real intra-cluster edges so cannot_link(B,C) splits chain A-B-C."""
+    from fused_engine.storage.models import Label, LabelSet
+
+    with ProjectStore(tmp_path / "inc_f123") as st:
+        st.initialize_layout("IncF123")
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "s"}]})
+        with st.get_sqlite_session() as sess:
+            ls = LabelSet(name="al", kind="active_learning")
+            sess.add(ls)
+            sess.flush()
+            sess.add(Label(label_set_id=ls.id, src_l="s", uid_l="B", src_r="s", uid_r="C", clerical_match_score=0.0, reviewer="tester", queue_source="active_learning"))
+            sess.commit()
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c1', 'A'), ('c1', 'B'), ('c1', 'C'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('A', 'B', 6.0), ('B', 'C', 6.0);"
+            )
+            incremental.match_incremental_subgraph(con, st, [_lnk("D", ("A", 7.0))], clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, model_version="v1", persist=True)
+            parts = _partition_sets({str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()})
+        finally:
+            con.close()
+
+    assert parts == {frozenset({"A", "B", "D"}), frozenset({"C"})}
+
+
+def test_f121_incremental_correlation_retains_subthreshold_negative_edges(tmp_path: Path) -> None:
+    """Verify F-121: incremental correlation clustering retains sub-threshold negative edges (explicit and Splink-scored)."""
+    from fused_engine.storage.models import ModelVersion
+
+    with ProjectStore(tmp_path / "inc_f121_explicit") as st:
+        st.initialize_layout("IncF121Explicit")
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "clustering_method": "correlation_clustering", "sources": [{"name": "s"}]})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c1', 'A'), ('c1', 'B'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('A', 'B', 3.0);"
+            )
+            incremental.match_incremental_subgraph(
+                con, st, [_lnk("X", ("A", 4.0), ("B", -12.0))], clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, model_version="v1", persist=True, method="correlation_clustering"
+            )
+            cmap = {str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()}
+        finally:
+            con.close()
+    assert cmap["X"] != cmap["B"]
+
+    # Splink-scored path: predict_between must not drop sub-threshold negative edges when correlation_clustering is active
+    with ProjectStore(tmp_path / "inc_f121_splink") as st_s:
+        st_s.initialize_layout("IncF121Splink")
+        st_s.write_config({**st_s.read_config(), "link_mode": "dedupe_only", "clustering_method": "correlation_clustering", "sources": [{"name": "s", "unique_id_col": "unique_id"}]})
+        settings = {
+            "link_type": "dedupe_only",
+            "unique_id_column_name": "unique_id",
+            "probability_two_random_records_match": 0.1,
+            "blocking_rules_to_generate_predictions": ["l.grp = r.grp"],
+            "comparisons": [
+                {
+                    "output_column_name": "name",
+                    "comparison_levels": [
+                        {"sql_condition": '"name_l" IS NULL OR "name_r" IS NULL', "label_for_charts": "Null", "is_null_level": True},
+                        {"sql_condition": '"name_l" = "name_r"', "label_for_charts": "Exact", "m_probability": 0.95, "u_probability": 0.05},
+                        {"sql_condition": "ELSE", "label_for_charts": "Else", "m_probability": 0.01, "u_probability": 0.99},
+                    ],
+                }
+            ],
+        }
+        with st_s.get_sqlite_session() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True, threshold_weight=0.0, settings_json=settings, metrics_json={"cluster_metrics": {"method": "correlation_clustering"}}))
+            sess.commit()
+        con_s = st_s.get_duckdb_cursor()
+        try:
+            con_s.execute(
+                "CREATE TABLE src_s (unique_id VARCHAR, grp VARCHAR, name VARCHAR); "
+                "INSERT INTO src_s VALUES ('1', 'g1', 'alice'), ('2', 'g1', 'bob'); "
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c1', '1'), ('c1', '2'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('1', '2', 2.0, 0.8);"
+            )
+            incremental.match_incremental_subgraph(con_s, st_s, [{"unique_id": "3", "grp": "g1", "name": "alice"}], clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, model_version="v0001", persist=True)
+            weights = {(str(u), str(v)): float(w) for u, v, w in con_s.execute("SELECT LEAST(unique_id_l, unique_id_r), GREATEST(unique_id_l, unique_id_r), match_weight FROM scored_pairs").fetchall()}
+            cmap_s = {str(u): str(c) for u, c in con_s.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()}
+        finally:
+            con_s.close()
+    assert ("2", "3") in weights
+    assert weights[("2", "3")] < 0.0
+    assert cmap_s["3"] != cmap_s["2"]
+
+
+def test_f122_incremental_method_dispatch_decoupled_from_link_only(tmp_path: Path) -> None:
+    """Verify F-122: incremental clustering dispatches by resolved method (SBL/CC/Correlation) independently of link_type."""
+    from fused_engine.storage.models import ModelVersion
+
+    # 1) Single-source dedupe_only with colon UIDs + ModelVersion method=single_best_links (method=None): SBL must match org:1 <-> org:2
+    with ProjectStore(tmp_path / "inc_f122_dedupe_sbl") as st_ds:
+        st_ds.initialize_layout("IncF122DedupeSbl")
+        st_ds.write_config({**st_ds.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "org_src"}]})
+        with st_ds.get_sqlite_session() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True, threshold_weight=0.0, settings_json={}, metrics_json={"cluster_metrics": {"method": "single_best_links"}}))
+            sess.commit()
+        con = st_ds.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('org:1', 'org:1'), ('org:1', 'org:2'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('org:1', 'org:2', 5.0);"
+            )
+            incremental.match_incremental_subgraph(con, st_ds, [_lnk("org:3", ("org:2", 9.0))], clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, model_version="v0001", persist=True)
+            parts_ds = _partition_sets({str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()})
+        finally:
+            con.close()
+    assert parts_ds == {frozenset({"org:2", "org:3"}), frozenset({"org:1"})}
+
+    # 2) Multi-source link_and_dedupe + method=single_best_links must NOT drop intra-source edges (A:1 <-> A:2)
+    with ProjectStore(tmp_path / "inc_f122_lad_sbl") as st_ls:
+        st_ls.initialize_layout("IncF122LadSbl")
+        st_ls.write_config({**st_ls.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "A"}, {"name": "B"}]})
+        with st_ls.get_sqlite_session() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True, threshold_weight=0.0, settings_json={}, metrics_json={"cluster_metrics": {"method": "single_best_links"}}))
+            sess.commit()
+        con = st_ls.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('A:1', 'A:1'); "
+                "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);"
+            )
+            incremental.match_incremental_subgraph(
+                con,
+                st_ls,
+                [{"unique_id": "2", "source_dataset": "A", "candidate_links": [{"target_uid": "1", "target_source_dataset": "A", "match_weight": 8.0}]}],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v0001",
+                persist=True,
+            )
+            parts_ls = _partition_sets({str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()})
+        finally:
+            con.close()
+    assert parts_ls == {frozenset({"A:1", "A:2"})}
+
+    # 3) link_only + ModelVersion method=connected_components (method=None): transitive A:1-B:1-A:2 must merge via CC instead of SBL
+    with ProjectStore(tmp_path / "inc_f122_lo_cc") as st_lc:
+        st_lc.initialize_layout("IncF122LoCc")
+        st_lc.write_config({**st_lc.read_config(), "link_mode": "link_only", "sources": [{"name": "A"}, {"name": "B"}]})
+        with st_lc.get_sqlite_session() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True, threshold_weight=0.0, settings_json={"link_type": "link_only"}, metrics_json={"cluster_metrics": {"method": "connected_components"}}))
+            sess.commit()
+        con = st_lc.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c1', 'A:1'), ('c1', 'B:1'); "
+                "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('A', '1', 'B', '1', 6.0);"
+            )
+            incremental.match_incremental_subgraph(
+                con,
+                st_lc,
+                [{"unique_id": "2", "source_dataset": "A", "candidate_links": [{"target_uid": "1", "target_source_dataset": "B", "match_weight": 8.0}]}],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v0001",
+                persist=True,
+            )
+            parts_lc = _partition_sets({str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()})
+        finally:
+            con.close()
+    assert parts_lc == {frozenset({"A:1", "B:1", "A:2"})}
+
+
+def test_f005_f125_f083_incremental_model_version_bigint_widen_and_blocking_hash(tmp_path: Path) -> None:
+    """Verify F-005 nonexistent model_version rejection, F-125 BIGINT physical edge widening, and F-083 blocking-hash isolation."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.storage.models import ModelVersion
+
+    # F-005 + F-125: nonexistent explicit model_version never falls back; physical BIGINT scored_pairs widens cleanly to VARCHAR
+    with ProjectStore(tmp_path / "inc_f005_f125") as st:
+        st.initialize_layout("IncF005F125")
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "active_blocking_hash": "bh_new", "sources": [{"name": "s"}]})
+        with st.get_sqlite_session() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="bh_new", applied=True, threshold_weight=0.0, settings_json={"comparisons": [{"output_column_name": "name"}]}))
+            sess.commit()
+        assert incremental._load_incremental_model_settings(st, st.read_config(), "v9999") is None
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id BIGINT); INSERT INTO clusters VALUES ('c1', 1); "
+                "CREATE TABLE scored_pairs (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE, match_probability DOUBLE); "
+                "INSERT INTO scored_pairs VALUES (1, 2, 5.0, 0.96);"
+            )
+            with pytest.raises(ValueError, match="v9999"):
+                incremental.match_incremental_subgraph(con, st, [_lnk("inc_s_1", ("1", 6.0))], clusters_table="clusters", existing_edges_table="scored_pairs", model_version="v9999")
+
+            # F-125: persist non-integer string ID 'inc_s_1' into physical BIGINT scored_pairs without ConversionException
+            incremental._stage_incremental_edges_overlay(con, [("s", "inc_s_1", "inc_s_1", "s", "1", "1", 6.5, 0.98)], is_ms=False, src_canon_map={})
+            incremental.persist_incremental_results(con, st, [{"unique_id": "inc_s_1", "cluster_id": "c1"}], [], clusters_table="clusters", existing_edges_table="scored_pairs", model_version="v0001")
+            edge_ids = {(str(a), str(b)) for a, b in con.execute("SELECT unique_id_l, unique_id_r FROM scored_pairs").fetchall()}
+            assert ("inc_s_1", "1") in edge_ids
+            assert ("1", "2") in edge_ids
+        finally:
+            con.close()
+
+    # F-083: incremental edge persistence writes strictly under active_blocking_hash and never touches older blocking hashes
+    with ProjectStore(tmp_path / "inc_f083") as st_h:
+        st_h.initialize_layout("IncF083")
+        old_dir = st_h.pairs_dir / "bh_old" / "scored" / "v0001"
+        old_dir.mkdir(parents=True, exist_ok=True)
+        old_pq = old_dir / "part_0.parquet"
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [5.0]}), old_pq)
+        st_h.write_config({**st_h.read_config(), "active_blocking_hash": "bh_new", "active_model_version": "v0001", "sources": [{"name": "s"}]})
+        con_h = st_h.get_duckdb_cursor()
+        try:
+            con_h.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', '1');")
+            incremental._stage_incremental_edges_overlay(con_h, [("s", "3", "3", "s", "1", "1", 7.0, 0.99)], is_ms=False, src_canon_map={})
+            incremental.persist_incremental_results(con_h, st_h, [], [], clusters_table="clusters", existing_edges_table="scored_pairs", model_version="v0001")
+        finally:
+            con_h.close()
+        assert not (old_dir / "incremental_edges.parquet").exists()
+        assert (st_h.pairs_dir / "bh_new" / "scored" / "v0001" / "incremental_edges.parquet").is_file()

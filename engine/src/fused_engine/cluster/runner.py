@@ -153,21 +153,35 @@ def _build_all_nodes_sql(con: duckdb.DuckDBPyConnection, cand_tbls: list[str], e
     return (" UNION ".join(parts) if parts else None), has_ms, edge_has_src
 
 
+def _replace_view_atomic(con: duckdb.DuckDBPyConnection, name: str, select_sql: str) -> None:
+    clean = su.unquote_identifier(name)
+    q_name = su.escape_identifier(clean)
+    if con.execute("SELECT 1 FROM duckdb_tables() WHERE schema_name = 'main' AND table_name = ? LIMIT 1", [clean]).fetchone() is not None:
+        con.execute(f"DROP TABLE IF EXISTS {q_name}")
+    con.execute(f"CREATE OR REPLACE VIEW {q_name} AS {select_sql}")
+
+
 def _materialize_cluster_output(con: duckdb.DuckDBPyConnection, output_table: str, select_sql: str, ctx: JobContext | None) -> None:
     q_out = su.escape_identifier(output_table)
-    if ctx is not None and not getattr(ctx.store, "in_memory", True) and not output_table.startswith("_fused_"):
+    is_job_stage = output_table.startswith("_fused_job_clusters_")
+    if ctx is not None and not getattr(ctx.store, "in_memory", True) and (is_job_stage or not output_table.startswith("_fused_")):
         old_pq = _stage_parquet_path(con, ctx.store, output_table)
         stage_dir = Path(getattr(ctx.store, "temp_dir", ctx.store.project_dir / "temp"))
         stage_pq = stage_dir / f"_fused_clusters_{su.unquote_identifier(output_table)}_{uuid.uuid4().hex[:8]}.parquet"
+        if hasattr(ctx, "register_temp_file"):
+            ctx.register_temp_file(stage_pq)
         su.copy_parquet_atomic(con, select_sql, stage_pq)
-        su.drop_rel(con, output_table)
-        con.execute(f"CREATE OR REPLACE VIEW {q_out} AS SELECT cluster_id, unique_id FROM read_parquet({su.sql_str(stage_pq.resolve())})")  # noqa: S608
+        view_sql = f"SELECT cluster_id, unique_id FROM read_parquet({su.sql_str(stage_pq.resolve())})"  # noqa: S608
+        if is_job_stage:
+            con.execute(f"CREATE OR REPLACE TEMP VIEW {q_out} AS {view_sql}")
+        else:
+            _replace_view_atomic(con, output_table, view_sql)
         if old_pq is not None and old_pq != stage_pq.resolve():
             with contextlib.suppress(OSError):
                 old_pq.unlink(missing_ok=True)
         return
     su.drop_rel(con, output_table)
-    con.execute(f"CREATE OR REPLACE TABLE {q_out} AS {select_sql}")
+    con.execute(f"CREATE OR REPLACE {'TEMP TABLE' if is_job_stage else 'TABLE'} {q_out} AS {select_sql}")
 
 
 def _parse_holdout_pair_token(raw_tok: str, known_srcs: set[str]) -> tuple[str, str, str, str] | None:
@@ -318,7 +332,7 @@ def _apply_human_mlcl_constraints(
 def _execute_correlation_clustering(
     con: duckdb.DuckDBPyConnection, output_table: str, all_nodes_sql: str | None, ctx: JobContext | None, *, threshold_match_weight: float, cl_pairs: Sequence[tuple[str, str]], ml_pairs: Sequence[tuple[str, str]], seed: int
 ) -> None:
-    stream_corr = ctx is not None and not getattr(ctx.store, "in_memory", True) and not output_table.startswith("_fused_")
+    stream_corr = ctx is not None and not getattr(ctx.store, "in_memory", True) and (output_table.startswith("_fused_job_clusters_") or not output_table.startswith("_fused_"))
     corr_target = "_fused_corr_out" if stream_corr else output_table
     su.drop_rel(con, corr_target)
     nodes_sql = all_nodes_sql or "SELECT unique_id_l AS unique_id FROM _fused_clustering_edges UNION SELECT unique_id_r AS unique_id FROM _fused_clustering_edges"
@@ -336,16 +350,16 @@ def _execute_correlation_clustering(
 
 
 def _execute_clustering_mode(
-    con: duckdb.DuckDBPyConnection, output_table: str, all_nodes_sql: str | None, use_single_best: bool, ties_method: str, ctx: JobContext | None, seed: int = 42, *, threshold_match_weight: float | None = None
+    con: duckdb.DuckDBPyConnection, output_table: str, all_nodes_sql: str | None, use_single_best: bool, ties_method: str, ctx: JobContext | None, seed: int = 42, *, threshold_match_weight: float | None = None, has_ms: bool | None = None
 ) -> None:
     if use_single_best:
-        stream_sbl = ctx is not None and not getattr(ctx.store, "in_memory", True) and not output_table.startswith("_fused_")
+        stream_sbl = ctx is not None and not getattr(ctx.store, "in_memory", True) and (output_table.startswith("_fused_job_clusters_") or not output_table.startswith("_fused_"))
         sbl_target = "_fused_sbl_out" if stream_sbl else output_table
         su.drop_rel(con, sbl_target)
         con.execute(f"CREATE OR REPLACE TEMP TABLE _fused_sbl_all_nodes AS {all_nodes_sql or 'SELECT unique_id_l AS unique_id FROM _fused_clustering_edges UNION SELECT unique_id_r AS unique_id FROM _fused_clustering_edges'}")  # noqa: S608
         try:
             sc.cluster_single_best_links_standalone(
-                con=con, nodes_table="_fused_sbl_all_nodes", edges_table="_fused_clustering_edges", output_table_name=sbl_target, ties_method=ties_method, seed=seed, threshold_match_weight=threshold_match_weight
+                con=con, nodes_table="_fused_sbl_all_nodes", edges_table="_fused_clustering_edges", output_table_name=sbl_target, ties_method=ties_method, seed=seed, threshold_match_weight=threshold_match_weight, is_multisource=has_ms
             )
             if stream_sbl:
                 _materialize_cluster_output(con, output_table, 'SELECT cluster_id, unique_id FROM "_fused_sbl_out"', ctx)
@@ -395,7 +409,17 @@ def _dispatch_clustering_method(
     _apply_human_mlcl_constraints(con, ctx, all_nodes_sql, eff_canon, threshold_match_weight, has_ms=has_ms, use_sbl=use_sbl, eff_cfg=eff_cfg)
     if ctx is not None:
         ctx.check_cancelled()
-    _execute_clustering_mode(con, output_table, all_nodes_sql, use_sbl, ties_method, ctx, seed=seed, threshold_match_weight=threshold_match_weight)
+    _execute_clustering_mode(con, output_table, all_nodes_sql, use_sbl, ties_method, ctx, seed=seed, threshold_match_weight=threshold_match_weight, has_ms=has_ms)
+
+
+def _is_stale_scored_pairs_view(con: duckdb.DuckDBPyConnection, active_hash: str) -> bool:
+    if not active_hash:
+        return False
+    row = con.execute("SELECT sql FROM duckdb_views() WHERE schema_name = 'main' AND view_name = 'scored_pairs' LIMIT 1").fetchone()
+    if not row or not row[0]:
+        return False
+    v_sql = str(row[0]).replace("\\", "/")
+    return "/pairs/" in v_sql and f"/pairs/{active_hash}/" not in v_sql
 
 
 def cluster_predictions(
@@ -417,7 +441,13 @@ def cluster_predictions(
     use_sbl = single_best_links or method.lower() == "single_best_links"
     use_corr = not use_sbl and method.lower() == "correlation_clustering"
     method_label = "single_best_links" if use_sbl else ("correlation_clustering" if use_corr else "connected_components")
-    edge_sql, p_paths = _resolve_edge_source(con, scored_dir, scored_table)
+    act_h = str((eff_cfg or {}).get("active_blocking_hash") or "").strip()
+    edge_sql: str | None
+    p_paths: list[Path]
+    if scored_dir is None and scored_table is None and ctx is not None and not getattr(ctx.store, "in_memory", True) and _is_stale_scored_pairs_view(con, act_h):
+        edge_sql, p_paths = None, []
+    else:
+        edge_sql, p_paths = _resolve_edge_source(con, scored_dir, scored_table)
     if edge_sql is not None and p_paths and not use_corr:
         edge_sql = _maybe_cache_edges_above_min(con, edge_sql, p_paths, threshold_match_weight, ctx)
     cand_tbls = _discover_entity_input_tables(con, input_tables, ctx, cfg=eff_cfg)
@@ -508,10 +538,16 @@ def _discover_custom_scored_dir(custom_dir: Any, v_tags: set[str], req_ver: Any,
 
 
 def _discover_pairs_root_scored(pairs_root: Path, cfg: Mapping[str, Any], v_tags: set[str], params: dict[str, Any], model_version: str) -> tuple[list[Path] | None, str]:
-    act_h = cfg.get("active_blocking_hash")
-    act_dir = (pairs_root / str(act_h) / "scored") if act_h else None
-    sc_root = act_dir if (act_dir and act_dir.is_dir()) else pairs_root
-    raw_glob = sc_root.glob("**/*.parquet") if sc_root == act_dir else pairs_root.glob("**/scored/**/*.parquet")
+    act_h = str(cfg.get("active_blocking_hash") or "").strip()
+    if act_h:
+        act_dir = pairs_root / act_h / "scored"
+        if not act_dir.is_dir():
+            return None, model_version
+        sc_root = act_dir
+        raw_glob = act_dir.glob("**/*.parquet")
+    else:
+        sc_root = pairs_root
+        raw_glob = pairs_root.glob("**/scored/**/*.parquet")
     if not (all_sc := _filter_valid_parquet_iter(raw_glob)):
         return None, model_version
     return _latest_scored_version_files(all_sc, sc_root, v_tags, params, model_version)
@@ -533,7 +569,7 @@ def _discover_job_scored_input(ctx: JobContext, cfg: dict[str, Any], params: dic
 
 
 def _auto_tune_cluster_threshold(  # noqa: C901  # ponytail: split when next touched
-    con: duckdb.DuckDBPyConnection, ctx: JobContext, scored_input: list[Path] | None, threshold: float, method: str, ties_method: str, input_tables_list: list[str] | None, is_link_only: bool
+    con: duckdb.DuckDBPyConnection, ctx: JobContext, scored_input: list[Path] | None, threshold: float, method: str, ties_method: str, input_tables_list: list[str] | None, is_link_only: bool, *, output_table: str = "clusters"
 ) -> tuple[float, ClusterSummary | None]:
     summary: ClusterSummary | None = None
     try:
@@ -561,8 +597,7 @@ def _auto_tune_cluster_threshold(  # noqa: C901  # ponytail: split when next tou
                     pr = cluster_predictions(con=con, scored_dir=scored_input, threshold_match_weight=c_tw, output_table="_fused_cluster_probe", method=method, ties_method=ties_method, input_tables=input_tables_list, ctx=ctx, cfg=cfg)
                     if (b3_f1 := compute_bcubed_metrics(con, "_fused_cluster_probe", t_tbl, t_col, cfg=cfg)["b3_f1"]) > best_b3:
                         best_b3, best_cut, summary = b3_f1, c_tw, pr
-                        su.drop_rel(con, "clusters")
-                        con.execute('CREATE OR REPLACE TABLE "clusters" AS SELECT cluster_id, unique_id FROM "_fused_cluster_probe"')
+                        _materialize_cluster_output(con, output_table, 'SELECT cluster_id, unique_id FROM "_fused_cluster_probe"', ctx)
                 threshold = best_cut
     except Exception as exc:
         if type(exc).__name__ in ("JobCancelledException", "InterruptException") or ctx.is_cancelled():
@@ -583,6 +618,7 @@ def run_cluster_job(ctx: JobContext) -> None:
     ctx.report_progress(0, 100, eta_s=10)
     ctx.check_cancelled()
     con = ctx.get_duckdb_cursor()
+    work_tbl = f"_fused_job_clusters_{uuid.uuid4().hex[:8]}"
     try:
         cfg = ctx.store.read_config() if hasattr(ctx.store, "read_config") else {}
         req_mv = params.get("model_version")
@@ -592,9 +628,9 @@ def run_cluster_job(ctx: JobContext) -> None:
         is_link_only = su.resolve_link_type(cfg or {}, len(in_list or ())) == "link_only"
         method = str(params["method"]) if params.get("method") else ("single_best_links" if is_link_only else "connected_components")
         should_auto = bool(af) if (af := params.get("auto_threshold")) is not None else params.get("threshold") is None and params.get("threshold_match_weight") is None
-        threshold, summary = _auto_tune_cluster_threshold(con, ctx, scored_input, threshold, method, ties_method, in_list, is_link_only) if should_auto else (threshold, None)
-        if summary is None or not su.table_exists(con, "clusters"):
-            summary = cluster_predictions(con=con, scored_dir=scored_input, threshold_match_weight=threshold, output_table="clusters", method=method, ties_method=ties_method, input_tables=in_list, ctx=ctx, cfg=cfg)
+        threshold, summary = _auto_tune_cluster_threshold(con, ctx, scored_input, threshold, method, ties_method, in_list, is_link_only, output_table=work_tbl) if should_auto else (threshold, None)
+        if summary is None or not su.table_exists(con, work_tbl):
+            summary = cluster_predictions(con=con, scored_dir=scored_input, threshold_match_weight=threshold, output_table=work_tbl, method=method, ties_method=ties_method, input_tables=in_list, ctx=ctx, cfg=cfg)
         ctx.record_checkpoint("cluster", "0", "clusters", summary.total_clusters, int((time.perf_counter() - t0) * 1000))
         ctx.report_progress(50, 100, eta_s=5)
         ctx.check_cancelled()
@@ -602,13 +638,15 @@ def run_cluster_job(ctx: JobContext) -> None:
         root_tc = params.get("truth_col") or params.get("truth_column") or cfg.get("truth_col") or cfg.get("truth_column")
         hb_raw = params.get("hairball_node_cutoff")
         hb_cutoff = int(hb_raw) if hb_raw is not None else HAIRBALL_NODE_LIMIT
-        metrics = compute_cluster_graph_metrics(con=con, clusters_table="clusters", scored_dir=scored_input, threshold_match_weight=threshold, truth_col=root_tc, hairball_node_cutoff=hb_cutoff, cfg=cfg)
+        metrics = compute_cluster_graph_metrics(con=con, clusters_table=work_tbl, scored_dir=scored_input, threshold_match_weight=threshold, truth_col=root_tc, hairball_node_cutoff=hb_cutoff, cfg=cfg)
         ctx.record_checkpoint("graph_metrics", "0", "metrics", metrics.total_clusters, int((time.perf_counter() - t1) * 1000))
         ctx.report_progress(80, 100, eta_s=2)
         ctx.check_cancelled()
         t2 = time.perf_counter()
-        persist_clusters(store=ctx.store, model_version=model_version, clusters_table="clusters", metrics=metrics, con=con, threshold_weight=threshold, hairball_node_cutoff=hb_cutoff, method=summary.method)
+        persist_clusters(store=ctx.store, model_version=model_version, clusters_table=work_tbl, metrics=metrics, con=con, threshold_weight=threshold, hairball_node_cutoff=hb_cutoff, method=summary.method)
         ctx.record_checkpoint("persist", "0", f"clusters_{model_version}", summary.total_clusters, int((time.perf_counter() - t2) * 1000))
         ctx.report_progress(100, 100, eta_s=0)
     finally:
+        with contextlib.suppress(Exception):
+            su.drop_rel(con, work_tbl)
         con.close()

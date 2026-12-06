@@ -242,11 +242,9 @@ def _enrich_cluster_records(con: Any, store: ProjectStore, records: list[dict[st
     return out
 
 
-def _query_cluster_edges_and_stats(
-    con: Any, tbl: str, cluster_id: str, c_uid_col: str, *, use_comp: bool, src_canon_map: Mapping[str, str], sp_info: tuple[list[str], str, str, str] | None, threshold: float
-) -> tuple[list[dict[str, Any]], int, bool, float | None, float | None, float | None]:
-    if sp_info is None:
-        return [], 0, False, None, None, None
+def _build_cluster_edges_cte(
+    con: Any, tbl: str, cluster_id: str, c_uid_col: str, *, use_comp: bool, src_canon_map: Mapping[str, str], sp_info: tuple[list[str], str, str, str], threshold: float
+) -> tuple[str, list[Any], str | None, str, str, str]:
     p_cols, sp_ref, sp_l, sp_r = sp_info
     q_tbl = escape_identifier(tbl)
     m_uid = _clusters_uid_sql({c.lower() for c in describe_cols(con, tbl)}, alias="c", is_ms=use_comp, source_canon_map=src_canon_map, lower_pfx=True, uid_col=c_uid_col)
@@ -263,9 +261,7 @@ def _query_cluster_edges_and_stats(
         )
         ord_sql = f" ORDER BY COALESCE(CAST({q_mw} AS DOUBLE), 0.0) ASC"
     else:
-        mw_ord = ""
-        mw_where = ""
-        params = [cluster_id]
+        mw_ord, mw_where, params = "", "", [cluster_id]
         win_sql = "COUNT(*) OVER ()::INT AS __fuse_cnt, NULL::DOUBLE AS __fuse_min_w, NULL::DOUBLE AS __fuse_max_w, NULL::DOUBLE AS __fuse_mean_w"
         ord_sql = ""
     cte_sql = (
@@ -274,6 +270,16 @@ def _query_cluster_edges_and_stats(
         f"WHERE {mw_where}{sp_l} != {sp_r} "
         f"QUALIFY ROW_NUMBER() OVER (PARTITION BY LEAST({sp_l}, {sp_r}), GREATEST({sp_l}, {sp_r}) ORDER BY {mw_ord}{sp_l} ASC, {sp_r} ASC) = 1) "
     )
+    return cte_sql, params, mw_col, e_proj, win_sql, ord_sql
+
+
+def _query_cluster_edges_and_stats(
+    con: Any, tbl: str, cluster_id: str, c_uid_col: str, *, use_comp: bool, src_canon_map: Mapping[str, str], sp_info: tuple[list[str], str, str, str] | None, threshold: float
+) -> tuple[list[dict[str, Any]], int, bool, float | None, float | None, float | None]:
+    if sp_info is None:
+        return [], 0, False, None, None, None
+    p_cols = sp_info[0]
+    cte_sql, params, _, e_proj, win_sql, ord_sql = _build_cluster_edges_cte(con, tbl, cluster_id, c_uid_col, use_comp=use_comp, src_canon_map=src_canon_map, sp_info=sp_info, threshold=threshold)
     arrow_tbl = con.execute(f"{cte_sql}SELECT {e_proj}, {win_sql} FROM cluster_edges{ord_sql} LIMIT 1000", params).to_arrow_table()  # noqa: S608
     if arrow_tbl.num_rows == 0:
         return [], 0, False, None, None, None
@@ -285,6 +291,24 @@ def _query_cluster_edges_and_stats(
     mean_w = float(mean_raw) if mean_raw is not None else None
     edges = pa.Table.from_arrays(arrow_tbl.columns[:n_p], schema=pa.schema(list(arrow_tbl.schema)[:n_p])).to_pylist()
     return edges, total_edges, total_edges > 1000, min_w, max_w, mean_w
+
+
+def _query_cluster_topology_edges(con: Any, tbl: str, cluster_id: str, c_uid_col: str, *, use_comp: bool, src_canon_map: Mapping[str, str], sp_info: tuple[list[str], str, str, str], threshold: float) -> list[tuple[str, str, float]]:
+    p_cols, sp_ref, sp_l, sp_r = sp_info
+    q_tbl = escape_identifier(tbl)
+    m_uid = _clusters_uid_sql({c.lower() for c in describe_cols(con, tbl)}, alias="c", is_ms=use_comp, source_canon_map=src_canon_map, lower_pfx=True, uid_col=c_uid_col)
+    mw_col, mp_sql = _page_edge_prob_sql(p_cols)
+    mw_ord = f"COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0) DESC, " if mw_col else ""
+    mw_where = f"COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0) >= ? AND " if mw_col else ""
+    params: list[Any] = [cluster_id, threshold] if mw_col else [cluster_id]
+    q = (
+        f"WITH uid_set AS (SELECT DISTINCT {m_uid} AS uid FROM {q_tbl} c WHERE CAST(c.cluster_id AS VARCHAR) = ?) "  # noqa: S608
+        f"SELECT CAST({sp_l} AS VARCHAR), CAST({sp_r} AS VARCHAR), {mp_sql}::DOUBLE "
+        f"FROM {sp_ref} s JOIN uid_set u1 ON {sp_l} = u1.uid JOIN uid_set u2 ON {sp_r} = u2.uid "
+        f"WHERE {mw_where}{sp_l} != {sp_r} "
+        f"QUALIFY ROW_NUMBER() OVER (PARTITION BY LEAST({sp_l}, {sp_r}), GREATEST({sp_l}, {sp_r}) ORDER BY {mw_ord}{sp_l} ASC, {sp_r} ASC) = 1"
+    )
+    return [(str(ul), str(ur), float(mp) if mp is not None else 0.0) for ul, ur, mp in con.execute(q, params).fetchall()]
 
 
 def _detail_edge_prob(edge: Mapping[str, Any]) -> float:
@@ -324,12 +348,21 @@ def _qualify_detail_endpoint(edge: Mapping[str, Any], side: str, *, uid_col: str
 
 
 def _compute_detail_topology(
-    total_records: int, total_edges: int, edges: Sequence[Mapping[str, Any]], *, truncated: bool, uid_l_col: str | None = None, uid_r_col: str | None = None, src_canon_map: Mapping[str, str] | None = None
+    total_records: int,
+    total_edges: int,
+    edges: Sequence[Mapping[str, Any]],
+    *,
+    topo_edges: Sequence[tuple[str, str, float]] | None = None,
+    uid_l_col: str | None = None,
+    uid_r_col: str | None = None,
+    src_canon_map: Mapping[str, str] | None = None,
 ) -> tuple[bool, float | None]:
     if total_records <= 1:
         return False, 1.0
-    if truncated or total_records > MAX_KTRUSS_NODES or total_edges > MAX_KTRUSS_EDGES:
+    if total_records > MAX_KTRUSS_NODES or total_edges > MAX_KTRUSS_EDGES:
         return True, 0.0
+    if topo_edges is not None:
+        return (False, None) if not topo_edges else compute_cluster_topology_diagnostics(total_records, topo_edges)
     if not edges:
         return False, None
     w_edges: list[tuple[str, str, float]] = []
@@ -363,7 +396,12 @@ def get_cluster_detail(cluster_id: str, model_version: Annotated[str | None, Que
             edges, total_edges, edges_trunc, min_w, max_w, mean_w = _query_cluster_edges_and_stats(con, tbl, cluster_id, c_uid_col, use_comp=use_comp, src_canon_map=src_canon_map, sp_info=sp_info, threshold=threshold)
             uid_l_col = resolve_pair_id_col(sp_info[0], "l", preferred_uid=pref_uid) if sp_info is not None else None
             uid_r_col = resolve_pair_id_col(sp_info[0], "r", preferred_uid=pref_uid) if sp_info is not None else None
-            is_khb, maxst_conf = _compute_detail_topology(total_records, total_edges, edges, truncated=(total_records > hb_cutoff or edges_trunc), uid_l_col=uid_l_col, uid_r_col=uid_r_col, src_canon_map=src_canon_map)
+            topo_edges = (
+                _query_cluster_topology_edges(con, tbl, cluster_id, c_uid_col, use_comp=use_comp, src_canon_map=src_canon_map, sp_info=sp_info, threshold=threshold)
+                if (edges_trunc and sp_info is not None and 1 < total_records <= MAX_KTRUSS_NODES and total_edges <= MAX_KTRUSS_EDGES)
+                else None
+            )
+            is_khb, maxst_conf = _compute_detail_topology(total_records, total_edges, edges, topo_edges=topo_edges, uid_l_col=uid_l_col, uid_r_col=uid_r_col, src_canon_map=src_canon_map)
             return ClusterDetailResponse(
                 cluster_id=cluster_id,
                 records=records,

@@ -80,6 +80,35 @@ def _rebuild_rescored_cluster_edges(
     return [(u, v) for u, v, _ in real_edges]
 
 
+def _load_non_rescored_cluster_edges(
+    con: duckdb.DuckDBPyConnection,
+    non_rescored_by_cid: Mapping[str, list[str]],
+    node_to_cid: Mapping[str, str],
+    existing_edges_table: str,
+    eff_uid_cols: Sequence[str],
+    src_canon_map: Mapping[str, str],
+    *,
+    is_ms: bool,
+    threshold_weight: float,
+) -> list[tuple[str, str]]:
+    multi = {cid: ms for cid, ms in non_rescored_by_cid.items() if len(ms) >= 2}
+    if not multi:
+        return []
+    if not (_table_exists(con, existing_edges_table) or _table_exists(con, "_fused_inc_edges_overlay")):
+        return [(m, ms[0]) for ms in multi.values() for m in ms[1:]]
+    all_nodes = [m for ms in multi.values() for m in ms]
+    cmp_to_node = {_uid_cmp_key(n, is_ms=is_ms, src_canon_map=src_canon_map): n for n in all_nodes}
+    ex_by_uid: dict[str, list[dict[str, Any]]] = {}
+    _lookup_existing_scored_edges(con, existing_edges_table, list(cmp_to_node), cmp_to_node, eff_uid_cols, src_canon_map, is_ms=is_ms, edges_by_uid=ex_by_uid)
+    any_intra = _collect_real_intra_cluster_edges(ex_by_uid, cmp_to_node, node_to_cid, src_canon_map, is_ms=is_ms, threshold_weight=threshold_weight, same_cluster_only=True, min_weight=float("-inf"))
+    cids_with_edges = {node_to_cid[u] for u, _, _ in any_intra if u in node_to_cid}
+    out = [(u, v) for u, v, w in any_intra if w >= float(threshold_weight)]
+    for cid, ms in multi.items():
+        if cid not in cids_with_edges:
+            out.extend((m, ms[0]) for m in ms[1:])
+    return out
+
+
 def _fetch_touched_cluster_nodes_and_edges(
     con: duckdb.DuckDBPyConnection,
     clusters_table: str,
@@ -97,18 +126,17 @@ def _fetch_touched_cluster_nodes_and_edges(
     if touched_cids and _table_exists(con, clusters_table):
         cl_cols = {c.lower() for c in su.describe_cols(con, clusters_table)}
         uid_sql = _clusters_uid_sql(cl_cols, is_ms=is_ms, source_canon_map=source_canon_map)
-        q = f"SELECT {uid_sql}, CAST(cluster_id AS VARCHAR) FROM {su.escape_identifier(clusters_table)} WHERE CAST(cluster_id AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[]))"  # noqa: S608
+        q = f"SELECT {uid_sql}, CAST(cluster_id AS VARCHAR) FROM {su.escape_identifier(clusters_table)} WHERE CAST(cluster_id AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[])) ORDER BY 2, 1"  # noqa: S608
         for r0, r1 in con.execute(q, [list(touched_cids)]).fetchall():
             node_to_cid[u := str(r0)] = (c := str(r1))
             by_cid.setdefault(c, []).append(u)
-        rescored_by_cid: dict[str, list[str]] = {}
-        for cid, members in by_cid.items():
-            if cid in rescored_prior_cids:
-                rescored_by_cid[cid] = members
-            else:
-                intra_edges.extend((m, members[0]) for m in members[1:])
+        rescored_by_cid = {cid: ms for cid, ms in by_cid.items() if cid in rescored_prior_cids}
+        non_rescored_by_cid = {cid: ms for cid, ms in by_cid.items() if cid not in rescored_prior_cids}
+        eff_canon = dict(source_canon_map or {})
+        if non_rescored_by_cid:
+            intra_edges.extend(_load_non_rescored_cluster_edges(con, non_rescored_by_cid, node_to_cid, existing_edges_table, eff_uid_cols, eff_canon, is_ms=is_ms, threshold_weight=threshold_weight))
         if rescored_by_cid:
-            intra_edges.extend(_rebuild_rescored_cluster_edges(con, rescored_by_cid, node_to_cid, rescored_cmp_uids, existing_edges_table, eff_uid_cols, dict(source_canon_map or {}), is_ms=is_ms, threshold_weight=threshold_weight))
+            intra_edges.extend(_rebuild_rescored_cluster_edges(con, rescored_by_cid, node_to_cid, rescored_cmp_uids, existing_edges_table, eff_uid_cols, eff_canon, is_ms=is_ms, threshold_weight=threshold_weight))
     return node_to_cid, intra_edges
 
 
@@ -266,24 +294,26 @@ def _assign_subgraph_sbl(
     seed: int = 42,
     ties_method: str = "lowest_id",
     is_ms: bool = True,
+    is_link_only: bool = True,
     threshold_weight: float | None = None,
     reserved_cids: AbstractSet[str] = frozenset(),
     in_job_new_cids: AbstractSet[str] = frozenset(),
     check_exists: Callable[[str], bool] | None = None,
 ) -> list[dict[str, Any]]:
-    cross_edges = [(u, v, w) for u, v, w in weighted_edges if _is_cross_source_pair(u, v)]
-    if not cross_edges:
+    require_cross = is_ms and is_link_only
+    eff_edges = [(u, v, w) for u, v, w in weighted_edges if _is_cross_source_pair(u, v)] if require_cross else list(weighted_edges)
+    if not eff_edges:
         return _finalize_subgraph_assignments([(str(n), str(n)) for n in all_nodes], subgraph_records, node_to_orig_cid, new_node_ids, reserved_cids=reserved_cids, in_job_new_cids=in_job_new_cids, check_exists=check_exists)
     _register_arrow_temp_table(con, "_fused_inc_sg_nodes", {"unique_id": [str(n) for n in all_nodes]}, pa.schema([("unique_id", pa.string())]))
     _register_arrow_temp_table(
         con,
         "_fused_inc_sg_edges",
-        {"unique_id_l": [str(e[0]) for e in cross_edges], "unique_id_r": [str(e[1]) for e in cross_edges], "match_weight": [float(e[2]) for e in cross_edges]},
+        {"unique_id_l": [str(e[0]) for e in eff_edges], "unique_id_r": [str(e[1]) for e in eff_edges], "match_weight": [float(e[2]) for e in eff_edges]},
         pa.schema([("unique_id_l", pa.string()), ("unique_id_r", pa.string()), ("match_weight", pa.float64())]),
     )
     try:
         cluster_single_best_links_standalone(
-            con=con, nodes_table="_fused_inc_sg_nodes", edges_table="_fused_inc_sg_edges", output_table_name="_fused_inc_cc_out", seed=seed, ties_method=ties_method, is_multisource=is_ms, threshold_match_weight=threshold_weight
+            con=con, nodes_table="_fused_inc_sg_nodes", edges_table="_fused_inc_sg_edges", output_table_name="_fused_inc_cc_out", seed=seed, ties_method=ties_method, is_multisource=require_cross, threshold_match_weight=threshold_weight
         )
         cc_rows = [(str(r0), str(r1)) for r0, r1 in con.execute("SELECT CAST(unique_id AS VARCHAR), CAST(cluster_id AS VARCHAR) FROM _fused_inc_cc_out").fetchall()]
     finally:
@@ -442,19 +472,51 @@ def _build_incoming_subgraph_edges(
     return extra_nodes, incoming_edges, incoming_weighted
 
 
-def _should_use_correlation_clustering(cfg: Mapping[str, Any] | None, store: ProjectStore | None, method: str | None) -> bool:
-    if method:
-        return method.strip().lower() == "correlation_clustering"
+_VALID_INC_METHODS = frozenset({"connected_components", "single_best_links", "correlation_clustering"})
+
+
+def _resolve_model_cluster_method(store: ProjectStore | None, model_version: str | None) -> str | None:
+    if store is None or not callable(gm := getattr(store, "get_active_or_latest_model", None)):
+        return None
+    mv = gm(model_version) if model_version else gm()
+    cm = (mv.metrics_json or {}).get("cluster_metrics") if mv is not None and isinstance(mv.metrics_json, Mapping) else None
+    if isinstance(cm, Mapping) and isinstance(cm.get("method"), str) and (norm := str(cm["method"]).strip().lower()) in _VALID_INC_METHODS:
+        return norm
+    return None
+
+
+def _resolve_incremental_clustering_method(cfg: Mapping[str, Any] | None, store: ProjectStore | None, method: str | None, *, is_link_only: bool, model_version: str | None = None) -> str:
+    if isinstance(method, str) and (norm_m := method.strip().lower()) in _VALID_INC_METHODS:
+        return norm_m
     if isinstance(cfg, Mapping):
         raw_m = cfg.get("clustering_method") or cfg.get("cluster_method")
-        if isinstance(raw_m, str) and raw_m.strip():
-            return raw_m.strip().lower() == "correlation_clustering"
-    if store is not None and callable(gm := getattr(store, "get_active_or_latest_model", None)):
-        mv = gm()
-        cm = (mv.metrics_json or {}).get("cluster_metrics") if mv is not None and isinstance(mv.metrics_json, Mapping) else None
-        if isinstance(cm, Mapping) and isinstance(cm.get("method"), str):
-            return str(cm["method"]).strip().lower() == "correlation_clustering"
-    return False
+        if isinstance(raw_m, str) and (norm_c := raw_m.strip().lower()) in _VALID_INC_METHODS:
+            return norm_c
+    if (mv_method := _resolve_model_cluster_method(store, model_version)) is not None:
+        return mv_method
+    return "single_best_links" if is_link_only else "connected_components"
+
+
+def _should_use_correlation_clustering(cfg: Mapping[str, Any] | None, store: ProjectStore | None, method: str | None, *, model_version: str | None = None) -> bool:
+    return _resolve_incremental_clustering_method(cfg, store, method, is_link_only=False, model_version=model_version) == "correlation_clustering"
+
+
+def _collect_subgraph_negative_edges(neg_links_by_uid: Mapping[str, Sequence[Mapping[str, Any]]] | None, all_nodes: Sequence[str], *, is_ms: bool, source_canon_map: Mapping[str, str] | None) -> list[tuple[str, str, float]]:
+    if not neg_links_by_uid or not all_nodes:
+        return []
+    node_by_cmp = {_uid_cmp_key(n, is_ms=is_ms, src_canon_map=source_canon_map): n for n in all_nodes}
+    out: list[tuple[str, str, float]] = []
+    for uid, links in neg_links_by_uid.items():
+        u_node = node_by_cmp.get(_uid_cmp_key(uid, is_ms=is_ms, src_canon_map=source_canon_map))
+        if u_node is None:
+            continue
+        for lnk in links:
+            if (t_norm := _resolved_target_uid(lnk, is_ms, source_canon_map)) is None:
+                continue
+            v_node = node_by_cmp.get(_uid_cmp_key(t_norm, is_ms=is_ms, src_canon_map=source_canon_map))
+            if v_node is not None and v_node != u_node:
+                out.append((u_node, v_node, float(lnk.get("match_weight") or 0.0)))
+    return out
 
 
 def _assign_subgraph_correlation(
@@ -514,6 +576,8 @@ def _recluster_induced_subgraph(
     in_job_new_cids: AbstractSet[str] = frozenset(),
     store: ProjectStore | None = None,
     method: str | None = None,
+    model_version: str | None = None,
+    neg_links_by_uid: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     touched_cids, new_ids, pending = _collect_subgraph_pending(subgraph_records, existing_clusters, is_ms=is_ms, source_canon_map=source_canon_map)
     touched_cids |= set(extra_touched_cids)
@@ -538,7 +602,8 @@ def _recluster_induced_subgraph(
     eff_reserved = set(reserved_cids) | _fetch_untouched_colliding_cids(con, clusters_table, cand_cids, touched_cids)
     check_exists = _make_cid_exists_checker(con, clusters_table)
     cl_keys, active_cl, active_ml = _load_subgraph_mlcl_constraints(store, all_nodes, is_ms=is_ms, source_canon_map=source_canon_map, is_link_only=is_link_only, cfg=cfg)
-    if is_link_only:
+    eff_method = _resolve_incremental_clustering_method(cfg, store, method, is_link_only=is_link_only, model_version=model_version)
+    if eff_method == "single_best_links":
         intra_w = _lookup_intra_edge_weights(con, existing_edges_table, intra_edges, node_to_orig_cid, eff_uid_cols, dict(source_canon_map or {}), is_ms=is_ms, threshold_weight=float(threshold_weight), rescored_cmp_uids=rescored_cmp_uids)
         edges_w = _apply_mlcl_to_weighted_edges(incoming_weighted + intra_w, cl_keys, active_ml, is_ms=is_ms, source_canon_map=source_canon_map, threshold_weight=float(threshold_weight))
         ties = str((cfg or {}).get("ties_method") or "lowest_id")
@@ -552,19 +617,21 @@ def _recluster_induced_subgraph(
             seed=su.resolve_project_seed(cfg),
             ties_method=ties,
             is_ms=is_ms,
+            is_link_only=is_link_only,
             threshold_weight=float(threshold_weight),
             reserved_cids=eff_reserved,
             in_job_new_cids=in_job_new_cids,
             check_exists=check_exists,
         ), touched_cids
-    if _should_use_correlation_clustering(cfg, store, method):
+    if eff_method == "correlation_clustering":
         intra_w = _lookup_intra_edge_weights(
             con, existing_edges_table, intra_edges, node_to_orig_cid, eff_uid_cols, dict(source_canon_map or {}), is_ms=is_ms, threshold_weight=float(threshold_weight), rescored_cmp_uids=rescored_cmp_uids, min_weight=float("-inf")
         )
+        neg_w = _collect_subgraph_negative_edges(neg_links_by_uid, all_nodes, is_ms=is_ms, source_canon_map=source_canon_map)
         return _assign_subgraph_correlation(
             con,
             all_nodes,
-            incoming_weighted + intra_w,
+            incoming_weighted + neg_w + intra_w,
             subgraph_records,
             node_to_orig_cid,
             new_ids,
