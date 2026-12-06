@@ -523,3 +523,26 @@ def test_libraries_eszett_given_names_global_canonical_preservation_and_owasp_cs
     ext_res = st.export_library_to_csv(destination_path=out_csv)
     assert ext_res == out_csv.resolve()
     assert out_csv.is_file()
+
+
+def test_f056_import_csv_enforces_extension_allowlist_and_vt_ff_formula_sanitization(temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify F-056: SynonymStore.import_csv rejects non-CSV/TSV/TAB extensions with 400 UNSUPPORTED_FORMAT and accepts .csv/.tsv/.tab."""
+    st = SynonymStore(temp_project_store)
+    for bad_name in ("secrets.conf", "config.ini", "data.json", "notes.txt", "dump.parquet", "no_ext"):
+        bad_file = tmp_path / bad_name
+        bad_file.write_text("term,canonical\nfoo,Bar\n", encoding="utf-8")
+        with pytest.raises(FuseProblemError) as exc_info:
+            st.import_csv(bad_file, category="leak")
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.code == "UNSUPPORTED_FORMAT"
+
+    for ok_name in ("upper.CSV", "syns.tsv", "syns.tab"):
+        ok_file = tmp_path / ok_name
+        ok_file.write_text("term,canonical\ncorp_ok,Corporation OK\n", encoding="utf-8")
+        assert st.import_csv(ok_file, category="ext_ok") == 1
+
+    assert lib_mod._sanitize_formula("\x0b=CMD()") == "'\x0b=CMD()"
+    assert lib_mod._sanitize_formula("\x0c+1") == "'\x0c+1"
+    assert lib_mod._sanitize_formula("\u00a0=HYPERLINK()") == "'\u00a0=HYPERLINK()"
+    assert lib_mod._sanitize_formula("\ufeff@SUM(1)") == "'\ufeff@SUM(1)"
+    assert lib_mod._sanitize_formula("\u00a0safe") == "\u00a0safe"

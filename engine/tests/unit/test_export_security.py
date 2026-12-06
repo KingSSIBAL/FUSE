@@ -270,3 +270,82 @@ def test_excel_cluster_export_checks_base_table_before_weighted_view(tmp_path: P
         with pytest.raises(ValueError, match="EXCEL_ROW_LIMIT_EXCEEDED"):
             export_mod.execute_clusters_export_job(JobContext("j_f101_over", "export", {"format": "xlsx", "destination_path": str(st.project_dir / "exports" / "f101_over.xlsx"), "model_version": "v0001"}, st, threading.Event()))
         assert not any("_fused_exp_clusters_" in q for q in seen_sql)
+
+
+def test_f052_owasp_column_headers_and_vt_ff_nbsp_cell_prefixes(tmp_path: Path) -> None:
+    """Verify F-052: CSV/XLSX sanitize dangerous column headers (even INT/raw_columns) and \\x0b/\\x0c/\\u00a0 cell prefixes while Parquet preserves schema names."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            'CREATE TABLE f052_tbl ("=INT_HDR" INT, " +CMD()" VARCHAR, "\x0b@SUM" VARCHAR, "\u00a0-NEG" VARCHAR, safe_col VARCHAR); '
+            "INSERT INTO f052_tbl VALUES "
+            "(1, '\x0b=CMD()', '\x0c+SUM(1,2)', '\u00a0=HYPERLINK(\"x\")', '\u00a0plain'), "
+            "(2, '\x0bplain', '\x0cplain', '\ufeff-1+1', '\u200b@A1');"
+        )
+        csv_out = export_mod.export_to_csv(tmp_path / "f052.csv", con=con, table_name="f052_tbl", sanitize_formulas=True, raw_columns=[" +CMD()"])
+        with csv_out.open("r", encoding="utf-8", newline="") as f:
+            reader = list(csv.reader(f))
+        assert reader[0] == ["'=INT_HDR", "' +CMD()", "'\x0b@SUM", "'\u00a0-NEG", "safe_col"]
+        # raw_columns opted out of cell sanitization for " +CMD()", while header was still sanitized
+        assert reader[1][1] == "\x0b=CMD()"
+        assert reader[1][2] == "'\x0c+SUM(1,2)"
+        assert reader[1][3] == '\'\u00a0=HYPERLINK("x")'
+        assert reader[1][4] == "\u00a0plain"
+        assert reader[2][2] == "'\x0cplain"
+        assert reader[2][3] == "'\ufeff-1+1"
+        assert reader[2][4] == "'\u200b@A1"
+
+        # Without raw_columns, \x0b=CMD() and \x0bplain cells are neutralized
+        csv_all = export_mod.export_to_csv(tmp_path / "f052_all.csv", con=con, table_name="f052_tbl", sanitize_formulas=True)
+        with csv_all.open("r", encoding="utf-8", newline="") as f:
+            rows_all = list(csv.reader(f))
+        assert rows_all[1][1] == "'\x0b=CMD()"
+        assert rows_all[2][1] == "'\x0bplain"
+
+        # XLSX also sanitizes headers and \x0b/\x0c/\u00a0 cells
+        xlsx_out = export_mod.export_to_excel(tmp_path / "f052.xlsx", con=con, table_name="f052_tbl", sanitize_formulas=True)
+        with zipfile.ZipFile(xlsx_out, "r") as zf:
+            xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            assert "&apos;=INT_HDR" in xml or "'=INT_HDR" in xml
+            assert "&apos;\u00a0=HYPERLINK" in xml or "'\u00a0=HYPERLINK" in xml
+
+        # Parquet keeps original column names intact
+        pq_out = export_mod.export_to_parquet(tmp_path / "f052.parquet", con=con, table_name="f052_tbl", sanitize_formulas=True)
+        assert [f.name for f in pq.read_schema(pq_out)] == ["=INT_HDR", " +CMD()", "\x0b@SUM", "\u00a0-NEG", "safe_col"]
+
+        # Empty clusters fallback also sanitizes dangerous column headers for CSV
+        fb_sql = export_mod._build_export_select_sql(con, "clusters", "csv", ["=evil_hdr", "id"], None, True, None)
+        assert '"\'=evil_hdr"' in fb_sql
+    finally:
+        con.close()
+
+
+def test_f106_resolve_export_destination_blocks_mixed_slash_unc_and_device_before_realpath(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-106: resolve_export_destination rejects mixed-slash UNC, extended UNC, and Win32 device prefixes before os.path.realpath."""
+    with ProjectStore(tmp_path / "proj_f106") as st:
+        st.initialize_layout("F106")
+        orig_realpath = os.path.realpath
+        called_with: list[str] = []
+
+        def _spy_realpath(p: Any, *args: Any, **kwargs: Any) -> str:
+            called_with.append(str(p))
+            return str(orig_realpath(p, *args, **kwargs))
+
+        monkeypatch.setattr(os.path, "realpath", _spy_realpath)
+        for bad in (
+            r"\\evil\share\out.csv",
+            "//evil/share/out.csv",
+            r"\/evil\share\out.csv",
+            r"/\evil/share/out.csv",
+            r"\\?\UNC\evil\share\out.csv",
+            r"\/?\UNC\evil\share\out.csv",
+            r"/\?\C:\out.csv",
+            r"\\.\pipe\out.csv",
+            "//./COM1.csv",
+            r"\??\UNC\evil\share\out.csv",
+            r"\??\C:\out.csv",
+        ):
+            called_with.clear()
+            with pytest.raises(ValueError, match="UNC or Windows device"):
+                export_mod.resolve_export_destination(bad, st, allowed_suffixes=(".csv",))
+            assert called_with == [], f"os.path.realpath called before UNC guard for {bad!r}: {called_with}"

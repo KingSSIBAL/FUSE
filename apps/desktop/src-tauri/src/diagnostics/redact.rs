@@ -11,6 +11,8 @@ use std::sync::LazyLock;
 const REDACTED_TOKEN: &str = "[REDACTED_TOKEN]";
 const REDACTED_WIN_PATH: &str = r"C:\Users\<REDACTED_USER>";
 const REDACTED_WIN_PATH_ESC: &str = r"C:\\Users\\<REDACTED_USER>";
+const REDACTED_UNC_PATH: &str = r"\\<REDACTED_HOST>\Users\<REDACTED_USER>";
+const REDACTED_UNC_PATH_ESC: &str = r"\\\\<REDACTED_HOST>\\Users\\<REDACTED_USER>";
 const BEARER_TOKEN_SENTINEL: &str = "\x00BT\x00";
 
 const JSON_LOG_ALLOWLIST: &[&str] = &[
@@ -43,7 +45,7 @@ static SSN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:SSN[-_ ]?)?\d{3}-\d{2}-\d{4}\b").expect("valid SSN_RE"));
 static WIN_USERS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)[a-z]:(?P<sep>\\\\users\\\\|[\\/]users[\\/])(?P<first>(?:<REDACTED_USER>)?[^\\/"'\t\r\n,;)\]}>: ]+|<REDACTED_USER>)(?P<extra>(?: [^\\/"'\t\r\n,;)\]}>: ]+){1,4})?"#,
+        r#"(?i)(?P<prefix>[a-z]:|(?:\\\\\\\\|[\\/]{2})(?:\?(?:\\\\|[\\/])unc(?:\\\\|[\\/]))?[^\\/"'\t\r\n,;)\]}>: ]+(?:(?:\\\\|[\\/])[^\\/"'\t\r\n,;)\]}>: ]+)?)(?P<sep>\\\\users\\\\|[\\/]users[\\/])(?P<first>(?:<REDACTED_USER>)?[^\\/"'\t\r\n,;)\]}>: ]+|<REDACTED_USER>)(?P<extra>(?: [^\\/"'\t\r\n,;)\]}>: ]+){1,4})?"#,
     )
     .expect("valid WIN_USERS_RE")
 });
@@ -117,9 +119,12 @@ fn scrub_windows_users_paths(input: &str) -> String {
     let mut last = 0;
     let mut pos = 0;
     while let Some(caps) = WIN_USERS_RE.captures_at(input, pos) {
-        let (Some(full), Some(sep), Some(first)) =
-            (caps.get(0), caps.name("sep"), caps.name("first"))
-        else {
+        let (Some(full), Some(prefix), Some(sep), Some(first)) = (
+            caps.get(0),
+            caps.name("prefix"),
+            caps.name("sep"),
+            caps.name("first"),
+        ) else {
             break;
         };
         let next_is_drive = bytes.get(full.end()) == Some(&b':')
@@ -130,12 +135,18 @@ fn scrub_windows_users_paths(input: &str) -> String {
             && is_win_delim_byte(bytes.get(full.end()).copied());
         let end = if use_extra { full.end() } else { first.end() };
         out.push_str(&input[last..full.start()]);
+        let is_unc = !prefix.as_str().ends_with(':');
+        let is_esc = sep.as_str().starts_with(r"\\");
         if !use_extra && first.as_str() == "<REDACTED_USER>" {
             out.push_str(&input[full.start()..end]);
-        } else if sep.as_str().starts_with(r"\\") {
-            out.push_str(REDACTED_WIN_PATH_ESC);
         } else {
-            out.push_str(REDACTED_WIN_PATH);
+            let repl = match (is_unc, is_esc) {
+                (true, true) => REDACTED_UNC_PATH_ESC,
+                (true, false) => REDACTED_UNC_PATH,
+                (false, true) => REDACTED_WIN_PATH_ESC,
+                (false, false) => REDACTED_WIN_PATH,
+            };
+            out.push_str(repl);
         }
         last = end;
         pos = end;
@@ -297,7 +308,7 @@ impl ScrubContext {
             ),
             Value::Object(map) => Value::Object(
                 map.into_iter()
-                    .map(|(k, v)| (k, self.scrub_json_value(v)))
+                    .map(|(k, v)| (self.scrub_text(&k), self.scrub_json_value(v)))
                     .collect(),
             ),
         }
@@ -351,6 +362,29 @@ fn line_end_from(bytes: &[u8], start: usize) -> usize {
         .map_or(bytes.len(), |rel| start + rel)
 }
 
+fn is_adjacent_sql_keyword(bytes: &[u8], start: usize) -> bool {
+    let end = bytes[start..]
+        .iter()
+        .position(|&b| !is_word_byte(Some(b)))
+        .map_or(bytes.len(), |rel| start + rel);
+    let tok = &bytes[start..end];
+    [
+        b"as".as_slice(),
+        b"from",
+        b"where",
+        b"and",
+        b"or",
+        b"union",
+        b"in",
+        b"is",
+        b"then",
+        b"else",
+        b"end",
+    ]
+    .iter()
+    .any(|kw| tok.eq_ignore_ascii_case(kw))
+}
+
 fn scan_single_quote(
     bytes: &[u8],
     quote_pos: usize,
@@ -379,10 +413,13 @@ fn scan_single_quote(
             b'\'' => {
                 if bytes.get(i + 1) == Some(&b'\'') {
                     i += 2;
-                } else if !is_word_byte(bytes.get(i + 1).copied()) {
-                    return Some(i + 1);
-                } else {
+                } else if first_nl.is_some()
+                    && is_word_byte(bytes.get(i + 1).copied())
+                    && !is_adjacent_sql_keyword(bytes, i + 1)
+                {
                     return first_nl;
+                } else {
+                    return Some(i + 1);
                 }
             }
             _ => i += 1,
@@ -490,7 +527,18 @@ mod tests {
                 "WHERE n = 'O\\'Brien' AND m = 'O''Brien'",
                 "WHERE n = '?' AND m = '?'",
             ),
-            ("'abc'def", "'abc'def"),
+            ("'abc'def", "'?'def"),
+            (
+                "SELECT 'Alice Secret PII'AS full_name",
+                "SELECT '?'AS full_name",
+            ),
+            ("SELECT 'secret'FROM users", "SELECT '?'FROM users"),
+            (
+                "WHERE a = 'line1\nline2'AS full_name",
+                "WHERE a = '?'AS full_name",
+            ),
+            ("SELECT E'secret\\'s'AS alias", "SELECT '?'AS alias"),
+            ("SELECT ''AS empty", "SELECT '?'AS empty"),
             (
                 "SELECT $$s1$$, $a_1$s2$a_1$, $_x$s3$_x$, $1$123$1$",
                 "SELECT '?', '?', '?', $1$123$1$",
@@ -532,5 +580,52 @@ mod tests {
         assert!(scrubbed_json.contains("\"message\":\"ok\""));
         assert!(!scrubbed_json.contains("extra"));
         assert_eq!(scrub_json_log_line("plain text", None), "plain text");
+    }
+
+    #[test]
+    fn f054_scrubs_json_object_keys_and_unc_user_paths() {
+        let ctx = ScrubContext::from_env(Some("tok_secret_key"));
+        let val = serde_json::json!({
+            "alice@example.com": "ok",
+            "C:\\Users\\AliceSmith\\data.csv": {
+                "\\\\fileserver\\Users\\BobJones\\file.csv": "SELECT 'Secret PII'AS alias",
+                "123-45-6789": "Bearer tok_secret_key"
+            },
+            "items": [{ "FUSED_TOKEN=tok_secret_key": "nested" }]
+        });
+        let scrubbed = ctx.scrub_json_value(val);
+        let serialized = serde_json::to_string(&scrubbed).expect("serialize scrubbed json");
+        for leaked in [
+            "alice@example.com",
+            "AliceSmith",
+            "fileserver",
+            "BobJones",
+            "Secret PII",
+            "123-45-6789",
+            "tok_secret_key",
+        ] {
+            assert!(
+                !serialized.contains(leaked),
+                "expected {leaked:?} to be scrubbed from {serialized}"
+            );
+        }
+        assert!(serialized.contains("[REDACTED_EMAIL]"));
+        assert!(serialized.contains("[REDACTED_PII]"));
+        assert!(serialized.contains("[REDACTED_TOKEN]"));
+        assert!(serialized.contains("<REDACTED_USER>"));
+
+        for raw_unc in [
+            r"\\fileserver\Users\AliceSmith\Documents\secret.csv",
+            r"\\\\fileserver\\Users\\AliceSmith\\secret.csv",
+            "//fileserver/Users/AliceSmith/secret.csv",
+            r"\\fileserver\c$\Users\Alice Smith\secret.csv",
+            r"\\?\UNC\fileserver\Users\AliceSmith\secret.csv",
+        ] {
+            let once = scrub_windows_users_paths(raw_unc);
+            assert!(!once.contains("fileserver"), "leaked host in {once}");
+            assert!(!once.contains("Alice"), "leaked user in {once}");
+            assert!(once.contains("<REDACTED_USER>"), "missing marker in {once}");
+            assert_eq!(scrub_windows_users_paths(&once), once, "not idempotent");
+        }
     }
 }

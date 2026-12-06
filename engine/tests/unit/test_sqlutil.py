@@ -881,3 +881,70 @@ def test_f017_normalize_lr_suffix_ast_guards_empty_whitespace_and_known_cols() -
     assert "l.first_name = r.first_name" in sql_out
     assert "tag_l = 'X'" in sql_out
     assert "l.tag" not in sql_out
+
+
+def test_f055_readonly_sql_blocks_duckdb_pragma_and_session_metadata_functions() -> None:
+    """Verify F-055: validate_read_only_sql blocks all duckdb_*, pragma_*, current_query, and session introspection functions."""
+    for ok_sql in ("SELECT current_date, current_timestamp", "SELECT duckdb_score, pragma_flag FROM t"):
+        assert su.validate_read_only_sql(ok_sql) is not None
+
+    blocked_queries = (
+        "SELECT * FROM duckdb_databases()",
+        'SELECT * FROM "duckdb_databases"()',
+        "SELECT * FROM main.duckdb_tables()",
+        "SELECT * FROM duckdb_variables()",
+        "SELECT * FROM duckdb_memory()",
+        "SELECT * FROM duckdb_columns()",
+        "SELECT * FROM duckdb_functions()",
+        "SELECT * FROM pragma_database_size()",
+        "SELECT pragma_user_agent()",
+        'SELECT "pragma_user_agent"()',
+        "SELECT * FROM pragma_table_info('t')",
+        "SELECT current_query()",
+        "SELECT current_query_id()",
+        "SELECT current_connection_id()",
+        "SELECT current_transaction_id()",
+        "SELECT current_database()",
+        "SELECT current_schema()",
+        "SELECT current_catalog()",
+        "SELECT current_catalog",
+        "SELECT current_schemas(true)",
+        "SELECT getvariable('x')",
+    )
+    for bad_sql in blocked_queries:
+        with pytest.raises(su.ReadOnlySQLViolationError):
+            su.validate_read_only_sql(bad_sql)
+
+
+def test_f106_resolve_local_abs_path_rejects_mixed_slash_unc_and_device_before_realpath(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-106: resolve_local_abs_path rejects UNC, mixed-slash UNC, Win32 device, and NT native paths before os.path.realpath."""
+    import os
+
+    def _boom_realpath(_p: Any) -> str:
+        raise AssertionError("os.path.realpath must not be called for UNC or device prefixes")
+
+    monkeypatch.setattr(os.path, "realpath", _boom_realpath)
+    bad_paths = (
+        r"\\evil\share\out.csv",
+        "//evil/share/out.csv",
+        r"\/evil\share\out.csv",
+        r"/\evil/share/out.csv",
+        r"\\?\UNC\evil\share\out.csv",
+        r"\/?\UNC\evil\share\out.csv",
+        r"/\?\C:\out.csv",
+        r"\\.\pipe\out.csv",
+        "//./COM1",
+        r"\??\UNC\evil\share\out.csv",
+        r"\??\C:\out.csv",
+        "/??/C:/out.csv",
+    )
+    for bad in bad_paths:
+        assert su.is_unc_or_device_path(bad) is True
+        with pytest.raises(ValueError, match="local drive"):
+            su.resolve_local_abs_path(bad, subject="Export destination")
+
+    # Post-realpath symlink-to-UNC guard
+    monkeypatch.setattr(os.path, "realpath", lambda _p: r"\\evil\share\resolved.csv")
+    monkeypatch.setattr(os.path, "normpath", lambda p: str(p))
+    with pytest.raises(ValueError, match="local drive"):
+        su.resolve_local_abs_path("local_link.csv", subject="Export destination")

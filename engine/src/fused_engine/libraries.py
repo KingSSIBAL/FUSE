@@ -28,8 +28,9 @@ from fused_engine.storage.models import Synonym, _utc_now, _uuid7_str
 _G_FAC: Any = None
 _G_FAC_LOCK = threading.Lock()
 _SEEDS: dict[str, str] = {"company_suffixes": "company_legal_forms.csv", "address_terms": "address_terms.csv", "person_names": "person_given_names.csv"}
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n", "\x0b", "\x0c")
 _FORMULA_OPS = ("=", "+", "-", "@")
+_ALLOWED_LIBRARY_EXTENSIONS: frozenset[str] = frozenset({".csv", ".tsv", ".tab"})
 _NFKC_COMPAT_FROM = "".join(chr(c) for c in range(0xFF01, 0xFF5F)) + "\u3000\u00a0"
 _NFKC_COMPAT_TO = "".join(chr(c) for c in range(0x21, 0x7F)) + "  "
 _NFKC_LIGATURES: tuple[tuple[str, str], ...] = (("\ufb00", "ff"), ("\ufb01", "fi"), ("\ufb02", "fl"), ("\ufb03", "ffi"), ("\ufb04", "ffl"), ("\ufb05", "st"), ("\ufb06", "st"))
@@ -44,7 +45,7 @@ def compile_nfkc_sql(input_expr: str) -> str:
 
 
 def _sanitize_formula(val: str) -> str:
-    return f"'{val}" if val and (val.startswith(_FORMULA_PREFIXES) or val.lstrip().startswith(_FORMULA_OPS)) else val
+    return f"'{val}" if val and (val.startswith(_FORMULA_PREFIXES) or val.lstrip("\ufeff\u200b").lstrip().startswith(_FORMULA_OPS)) else val
 
 
 def _norm_term(s: str) -> str:
@@ -104,6 +105,9 @@ def _parse_variants(raw_vars: str, fallback_term: str) -> list[str]:
 
 def _validate_csv_path(file_path: str | Path) -> Path:
     p = validate_local_file_path(file_path, label="CSV file")
+    if (ext := p.suffix.lower()) not in _ALLOWED_LIBRARY_EXTENSIONS:
+        allowed = ", ".join(sorted(_ALLOWED_LIBRARY_EXTENSIONS))
+        raise FuseProblemError(status_code=400, detail=f"Unsupported file format '{ext}'. Allowed formats: {allowed}", code="UNSUPPORTED_FORMAT", remediation=f"Provide a supported delimited file ({allowed}).")
     if p.stat().st_size == 0:
         raise FuseProblemError(status_code=422, detail=f"CSV file is empty: {p.name}", code="EMPTY_FILE", remediation="Provide a non-empty CSV file with at least a header and one row.")
     return p

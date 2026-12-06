@@ -96,7 +96,14 @@ pub(crate) fn is_local_verbatim_disk_str(raw: &str) -> bool {
 #[must_use]
 pub(crate) fn is_unc_path(path: &Path) -> bool {
     let raw = path.as_os_str().to_string_lossy();
-    if (raw.starts_with(r"\\") || raw.starts_with("//")) && !is_local_verbatim_disk_str(&raw) {
+    let bytes = raw.as_bytes();
+    let starts_two_seps =
+        bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/');
+    let starts_nt_native = bytes.len() >= 4
+        && matches!(bytes[0], b'\\' | b'/')
+        && &bytes[1..3] == b"??"
+        && matches!(bytes[3], b'\\' | b'/');
+    if (starts_two_seps || starts_nt_native) && !is_local_verbatim_disk_str(&raw) {
         return true;
     }
     path.components().any(|c| {
@@ -113,7 +120,6 @@ pub(crate) fn is_unc_path(path: &Path) -> bool {
 pub fn is_valid_diagnostics_zip_path(output_path: &Path) -> bool {
     let raw = output_path.as_os_str().to_string_lossy();
     if raw.is_empty()
-        || output_path.is_dir()
         || raw.ends_with(['/', '\\'])
         || is_unc_path(output_path)
         || output_path
@@ -145,7 +151,10 @@ pub fn is_valid_diagnostics_zip_path(output_path: &Path) -> bool {
         return false;
     }
     let primary = trimmed.split('.').next().unwrap_or("").trim();
-    !is_windows_reserved_stem(trimmed) && !is_windows_reserved_stem(primary)
+    if is_windows_reserved_stem(trimmed) || is_windows_reserved_stem(primary) {
+        return false;
+    }
+    !output_path.is_dir()
 }
 
 fn is_timeout_error(err: &ureq::Error) -> bool {
@@ -424,12 +433,31 @@ mod tests {
             r"C:\Temp\sub\..\escape.zip",
             r"\\server\share\bundle.zip",
             "//server/share/bundle.zip",
+            r"\/server\share\bundle.zip",
+            r"/\server/share/bundle.zip",
             r"\\?\UNC\server\share\bundle.zip",
+            r"\/?\UNC\server\share\bundle.zip",
+            r"/\?\C:\Temp\bundle.zip",
+            "//?/UNC/server/share/bundle.zip",
             r"\\.\pipe\bundle.zip",
+            r"\/.\pipe\bundle.zip",
+            r"\??\UNC\server\share\bundle.zip",
+            r"\??\C:\Temp\bundle.zip",
         ] {
             assert!(
                 !is_valid_diagnostics_zip_path(Path::new(bad)),
                 "expected false for {bad}"
+            );
+        }
+        for unc in [
+            r"\/server\share\bundle.zip",
+            r"/\server/share/bundle.zip",
+            r"\/?\UNC\server\share\bundle.zip",
+            r"\??\UNC\server\share\bundle.zip",
+        ] {
+            assert!(
+                is_unc_path(Path::new(unc)),
+                "expected is_unc_path for {unc}"
             );
         }
         assert!(is_valid_diagnostics_zip_path(Path::new(
@@ -438,5 +466,13 @@ mod tests {
         assert!(is_valid_diagnostics_zip_path(Path::new(
             "/tmp/valid..dots_in_stem.zip"
         )));
+
+        // Existing directory ending with .zip must still be rejected by trailing is_dir() check
+        let dir = unique_unit_dir("zip_dir").expect("create temp dir");
+        let dir_zip = dir.join("folder.zip");
+        fs::create_dir_all(&dir_zip).expect("create folder.zip dir");
+        let valid = is_valid_diagnostics_zip_path(&dir_zip);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!valid);
     }
 }

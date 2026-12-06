@@ -30,6 +30,14 @@ function lineEndFrom(s: string, start: number): number {
   return s.length;
 }
 
+const ADJACENT_SQL_KEYWORDS = new Set(['as', 'from', 'where', 'and', 'or', 'union', 'in', 'is', 'then', 'else', 'end']);
+
+function isAdjacentSqlKeyword(s: string, start: number): boolean {
+  let end = start;
+  while (end < s.length && isWordCode(codeAt(s, end))) end += 1;
+  return ADJACENT_SQL_KEYWORDS.has(s.slice(start, end).toLowerCase());
+}
+
 function scanSingleQuote(s: string, quotePos: number, allowBackslash: boolean, state: SqlScanState): number | null {
   if (state.unclosedSqFrom !== null && quotePos >= state.unclosedSqFrom) return lineEndFrom(s, quotePos + 1);
   let i = quotePos + 1;
@@ -45,8 +53,8 @@ function scanSingleQuote(s: string, quotePos: number, allowBackslash: boolean, s
       i += 2;
     } else if (c === 39) {
       if (codeAt(s, i + 1) === 39) i += 2;
-      else if (!isWordCode(codeAt(s, i + 1))) return i + 1;
-      else return firstNl;
+      else if (firstNl !== null && isWordCode(codeAt(s, i + 1)) && !isAdjacentSqlKeyword(s, i + 1)) return firstNl;
+      else return i + 1;
     } else {
       i += 1;
     }
@@ -96,11 +104,15 @@ function scrubSqlStringLiterals(input: string): string {
   return out + input.slice(last);
 }
 
+const UNC_USERS_RE =
+  /(?:\\\\\\\\|[\\/]{2})(?:\?(?:\\\\|[\\/])UNC(?:\\\\|[\\/]))?[^\\/"'\s,;)\]}>:]+(?:(?:\\\\|[\\/])[^\\/"'\s,;)\]}>:]+)?(?:\\\\|[\\/])Users(?:\\\\|[\\/])(?:[^\\/"'\s,;)\]}>:]+(?: [^\\/"'\s,;)\]}>:]+){0,4}(?=[\\/"',;)\]}>:\r\n\t]|$)|[^\\/"'\s,;)\]}>:]+)/gi;
+
 export function scrubDiagnosticText(input: string): string {
   if (!input) return input;
   const redacted = input
     .replace(/\bBearer\s+(?!token\b)[A-Za-z0-9._\-~+/=]+/gi, 'Bearer [REDACTED_TOKEN]')
     .replace(/(?:\\"|["'])?\bFUSED_TOKEN(?:\\"|["'])?\s*[:=]\s*(?:\\"(?:[^"\\\r\n]|\\[^"\r\n])*(?:\\")?|"[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;"')\]}\\]+)/gi, 'FUSED_TOKEN=[REDACTED_TOKEN]')
+    .replace(UNC_USERS_RE, '\\\\<REDACTED_HOST>\\Users\\<REDACTED_USER>')
     .replace(/[A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)(?:[^\\/"'\s,;)\]}>:]+(?: [^\\/"'\s,;)\]}>:]+){0,4}(?=[\\/"',;)\]}>:\r\n\t]|$)|[^\\/"'\s,;)\]}>:]+)/gi, 'C:\\Users\\<REDACTED_USER>')
     .replace(/\/(?:Users|home)\/[^\\/"'\s]+/gi, '/Users/<REDACTED_USER>')
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]')

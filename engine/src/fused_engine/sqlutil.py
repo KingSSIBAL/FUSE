@@ -31,10 +31,13 @@ _FFS = (
     "read_avro avro_scan arrow_scan arrow_scan_dumb pandas_scan sqlite_query "
     "postgres_query mysql_query postgres_execute mysql_execute "
     "duckdb_temporary_files duckdb_external_file_cache "
-    "duckdb_views duckdb_settings duckdb_extensions current_setting"
+    "duckdb_views duckdb_settings duckdb_extensions current_setting "
+    "current_query current_query_id current_connection_id current_transaction_id "
+    "current_database current_catalog current_schema current_schemas getvariable"
 )
 _FF = set(re.findall(r"\w+", _FFS))
-PROHIBITED_FILE_FUNC_PATTERN = re.compile(rf"\b({'|'.join(sorted(_FF, key=len)[::-1])})\s*\(", re.I)
+_PROHIBITED_FUNC_PREFIXES: tuple[str, ...] = ("duckdb_", "pragma_")
+PROHIBITED_FILE_FUNC_PATTERN = re.compile(rf"\b(?:(?:duckdb|pragma)_\w+|{'|'.join(sorted(_FF, key=len)[::-1])})\s*\(", re.I)
 _AN = "Drop Delete Insert Update Create Alter Command Copy LoadData Pragma Set Attach Detach Kill Merge Into TruncateTable Use Transaction Commit Rollback Grant Revoke Export Execute"
 _BAD_AST = tuple(getattr(exp, n) for n in re.findall(r"\w+", _AN) if hasattr(exp, n))
 _ROOTS = (exp.Select, exp.SetOperation, exp.Describe, exp.Show, exp.Summarize)
@@ -56,11 +59,20 @@ _EXPLAIN_OPT_ANALYZE_RE = re.compile(r"\bANALYZE\b(?!\s*(?:FALSE|0)\b)", re.IGNO
 _WIN_DRIVE_PREFIXES: tuple[str, ...] = tuple(f"{c}:\\" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 
 
+def is_unc_or_device_path(raw: Path | str) -> bool:
+    s = str(raw).strip()
+    if len(s) >= 2 and s[0] in ("\\", "/") and s[1] in ("\\", "/"):
+        return True
+    return len(s) >= 4 and s[0] in ("\\", "/") and s[1:3] == "??" and s[3] in ("\\", "/")
+
+
 def resolve_local_abs_path(raw: Path | str, *, subject: str = "Path") -> Path:
+    if is_unc_or_device_path(raw):
+        raise ValueError(f"{subject} must reside on a local drive root.")
     resolved_abs = os.path.normpath(os.path.realpath(raw))
+    if is_unc_or_device_path(resolved_abs):
+        raise ValueError(f"{subject} must reside on a local drive root.")
     if os.name == "nt":
-        if resolved_abs.startswith("\\\\"):
-            raise ValueError(f"{subject} must reside on a local drive root.")
         if not resolved_abs.startswith(_WIN_DRIVE_PREFIXES):
             raise ValueError(f"{subject} must reside on a local drive root.")
     elif not resolved_abs.startswith(os.sep):
@@ -576,6 +588,11 @@ def resolve_active_clusters_table(con: Any, default_table: str = "clusters") -> 
     return None
 
 
+def _is_prohibited_func_name(name: str) -> bool:
+    low = name.strip().lower()
+    return low in _FF or low.startswith(_PROHIBITED_FUNC_PREFIXES)
+
+
 def _check_ast_node(n: Any) -> None:
     if isinstance(n, _BAD_AST):
         raise ReadOnlySQLViolationError("Modifying AST node prohibited")
@@ -586,7 +603,7 @@ def _check_ast_node(n: Any) -> None:
         full = ".".join(parts)
         bad_full = len(parts) > 1 and (full.endswith(_BAD_EXT) or _COMP_EXT_RE.sub("", full).endswith(_BAD_EXT))
         bad_t = isinstance(n.this, exp.Literal) or (not qt and tn == "table") or (qt and "." in tn) or bad_p or bad_full
-        if bad_t or tn.endswith(_BAD_EXT) or tn in _FF:
+        if bad_t or tn.endswith(_BAD_EXT) or _is_prohibited_func_name(tn):
             raise ReadOnlySQLViolationError("Replacement scans are prohibited")
     elif (
         (isinstance(n, exp.CTE) and not isinstance(n.this, (exp.Query, exp.Values)))
@@ -596,7 +613,7 @@ def _check_ast_node(n: Any) -> None:
         raise ReadOnlySQLViolationError("Replacement scans are prohibited")
     elif isinstance(n, (exp.Anonymous, exp.Func)):
         fn = n.name if isinstance(n, exp.Anonymous) else (getattr(n, "sql_name", str)() or n.key)
-        if str(fn).lower() in _FF:
+        if _is_prohibited_func_name(str(fn)):
             raise ReadOnlySQLViolationError("File-reading functions are prohibited")
 
 

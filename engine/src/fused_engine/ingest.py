@@ -323,17 +323,26 @@ def inspect_source(con: duckdb.DuckDBPyConnection, path: Path, sheet: str | None
 _WIN_DEV_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?$", re.IGNORECASE)
 
 
-def validate_local_file_path(file_path: str | Path, *, label: str = "Source file") -> Path:
-    s = str(file_path)
-    if not s or not s.strip():
+def _check_local_file_lexical(s: str, label: str) -> Path:
+    if not s or not (stripped := s.strip()):
         _prob("INVALID_FILE_PATH", f"{label} path cannot be empty.", f"Provide an absolute or relative path to a valid {label.lower()}.")
     if "\0" in s:
         _prob("PATH_TRAVERSAL_DETECTED", f"{label} path contains invalid null bytes.", "Provide a clean filesystem path without null bytes.")
-    raw_p = Path(s.strip())
+    if su.is_unc_or_device_path(stripped):
+        _prob("INVALID_FILE_PATH", f"{label} path cannot use UNC or Windows device prefixes: {s}", f"Provide a local filesystem path to a valid {label.lower()}.")
+    raw_p = Path(stripped)
     if _WIN_DEV_RE.match(raw_p.name):
         _prob("INVALID_FILE_PATH", f"Reserved Windows device name is not allowed: {s}", "Provide a regular file path without reserved Windows device names.")
+    return raw_p
+
+
+def validate_local_file_path(file_path: str | Path, *, label: str = "Source file") -> Path:
+    s = str(file_path)
+    raw_p = _check_local_file_lexical(s, label)
     try:
         path = raw_p.expanduser().resolve()
+        if su.is_unc_or_device_path(path):
+            _prob("INVALID_FILE_PATH", f"{label} path must reside on a local filesystem: {s}", f"Provide a local filesystem path to a valid {label.lower()}.")
         path_exists = path.exists()
         path_is_file = path_exists and path.is_file()
     except (ValueError, OSError) as exc:
@@ -469,12 +478,20 @@ def invalidate_source_caches(store: Any, cur: Any, source_name: str) -> None:
     raw = r if isinstance(r := getattr(cur, "_raw", None), duckdb.DuckDBPyConnection) else cur
     invalidate_profile_cache(raw, source_name, project_store=store)
     invalidate_profile_cache(raw, f"src_{source_name}", project_store=store)
-    su.drop_rel(raw, f"norm_{source_name}")
+    norm_name = f"norm_{source_name}"
+    su.drop_rel(raw, norm_name)
     c_dir = Path(store.cache_dir) if not getattr(store, "in_memory", True) and hasattr(store, "cache_dir") else None
     su.invalidate_tf_cache(raw, c_dir)
     if c_dir is not None:
         with contextlib.suppress(OSError, TypeError):
-            (c_dir / f"norm_{source_name}.parquet").unlink(missing_ok=True)
+            (c_dir / f"{norm_name}.parquet").unlink(missing_ok=True)
+    stale_views = (norm_name, f"profile_{source_name}", f"profile_src_{source_name}")
+    if isinstance(hv := getattr(store, "_hydrated_views", None), set):
+        lock = getattr(store, "_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            hv.difference_update(stale_views)
+    if callable(clear_counts := getattr(store, "clear_table_counts", None)):
+        clear_counts(*stale_views)
 
 
 _invalidate_source_caches = invalidate_source_caches
@@ -807,7 +824,12 @@ def _copy_tabular_to_parquet(con: Any, eff: Path, fmt: SourceFormat, sel_sheet: 
 def _resolve_ingest_source_path(source_name: str, file_path: Path | str) -> Path:
     if not su.SAFE_IDENTIFIER_REGEX.match(source_name):
         raise ValueError(f"Invalid source name: {source_name}")
-    src_path = Path(str(file_path).strip()).expanduser().resolve()
+    raw_s = str(file_path).strip()
+    if su.is_unc_or_device_path(raw_s):
+        raise ValueError(f"Source file path cannot use UNC or Windows device prefixes: {raw_s}")
+    src_path = Path(raw_s).expanduser().resolve()
+    if su.is_unc_or_device_path(src_path):
+        raise ValueError(f"Source file path must reside on a local filesystem: {raw_s}")
     if not src_path.is_file():
         raise FileNotFoundError(f"Source file not found: {src_path}")
     return src_path
@@ -961,12 +983,7 @@ class IngestPipeline:
             sync_unique_id_column_name(cfg, sources)
             cfg["sources"] = sources
 
-        if callable(upd := getattr(self.store, "update_config", None)):
-            upd(_mutate_catalog)
-        else:
-            cfg = self.store.read_config()
-            _mutate_catalog(cfg)
-            self.store.write_config(cfg)
+        self.store.update_config(_mutate_catalog)
         self.store.set_table_count(source_name, row_count)
         self.store.set_table_count(f"src_{source_name}", row_count)
         with contextlib.suppress(Exception):

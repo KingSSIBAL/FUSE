@@ -1282,3 +1282,100 @@ def test_copy_tabular_to_parquet_guards_preserve_insertion_order_for_file_row_nu
 
     with pytest.raises(RuntimeError, match="inner"), _preserve_insertion_order(_FailResetCon()):
         raise RuntimeError("inner")
+
+
+def test_f053_validate_local_file_path_rejects_unc_and_device_before_resolve(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-053: validate_local_file_path and _resolve_ingest_source_path reject UNC/mixed-slash/device prefixes before expanduser/resolve/exists."""
+    from fused_engine.ingest import _resolve_ingest_source_path, validate_local_file_path
+
+    def _boom(_self: Path, *_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Filesystem resolve/exists must not run on UNC or device paths")
+
+    monkeypatch.setattr(Path, "expanduser", _boom)
+    monkeypatch.setattr(Path, "resolve", _boom)
+    monkeypatch.setattr(Path, "exists", _boom)
+
+    bad_paths = (
+        r"\\evil\share\data.csv",
+        "//evil/share/data.csv",
+        r"\/evil\share\data.csv",
+        r"/\evil/share/data.csv",
+        r"\\?\UNC\evil\share\data.csv",
+        r"\/?\UNC\evil\share\data.csv",
+        r"\\.\pipe\data.csv",
+        r"\??\UNC\evil\share\data.csv",
+        r"\??\C:\data.csv",
+    )
+    for bad in bad_paths:
+        with pytest.raises(FuseProblemError) as exc_info:
+            validate_local_file_path(bad)
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.code == "INVALID_FILE_PATH"
+        with pytest.raises(ValueError, match="UNC or Windows device"):
+            _resolve_ingest_source_path("people", bad)
+
+    # Post-resolve guard catches symlinks that resolve to UNC paths before exists()
+    monkeypatch.setattr(Path, "expanduser", lambda self: self)
+    monkeypatch.setattr(Path, "resolve", lambda _self: Path(r"\\evil\share\resolved.csv"))
+    with pytest.raises(FuseProblemError) as exc_post:
+        validate_local_file_path("local_link.csv")
+    assert exc_post.value.code == "INVALID_FILE_PATH"
+    with pytest.raises(ValueError, match="local filesystem"):
+        _resolve_ingest_source_path("people", "local_link.csv")
+
+
+def test_f090_f091_reingest_clears_norm_counts_hydrated_views_and_uses_update_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-091 (re-ingest clears stale norm_<src> count in SQLite & _hydrated_views) and F-090 (_catalog_source uses store.update_config)."""
+    from fused_engine.storage.models import Meta
+
+    c1 = tmp_path / "v1.csv"
+    c2 = tmp_path / "v2.csv"
+    c1.write_text("id,name\n1,Ada\n2,Bob\n", encoding="utf-8")
+    c2.write_text("id,name\n1,Ada\n2,Bob\n3,Carol\n4,Dave\n5,Eve\n", encoding="utf-8")
+
+    with ProjectStore(tmp_path / "proj_f091") as st:
+        st.initialize_layout("F091")
+        pipe = IngestPipeline(st)
+        pipe.ingest_source("people", c1, unique_id_col="id")
+
+        # Simulate completed normalize + profile artifacts hydrated & cached in SQLite
+        norm_pq = st.cache_dir / "norm_people.parquet"
+        pq.write_table(pa.table({"__row": [1, 2], "id": [1, 2], "name": ["ada", "bob"]}), norm_pq)
+        con = st.get_duckdb_connection()
+        con.execute(f"CREATE OR REPLACE VIEW norm_people AS SELECT * FROM read_parquet('{norm_pq.as_posix()}')")
+        st.set_table_count("norm_people", 2)
+        st._hydrated_views.update({"src_people", "norm_people", "profile_people"})
+        assert st.get_table_count("norm_people") == 2
+
+        # Spy on update_config (F-090) and ensure concurrent config mutations are preserved
+        upd_calls = 0
+        orig_update = st.update_config
+
+        def _spy_update(mutator: Any) -> Any:
+            nonlocal upd_calls
+            upd_calls += 1
+            return orig_update(mutator)
+
+        monkeypatch.setattr(st, "update_config", _spy_update)
+        st.update_config(lambda cfg: cfg.__setitem__("custom_flag", "keep_me"))
+        upd_calls = 0
+
+        res = pipe.ingest_source("people", c2, unique_id_col="id")
+        assert res.row_count == 5
+        assert upd_calls == 1
+        assert st.read_config().get("custom_flag") == "keep_me"
+
+        # F-091: norm_people & profile_people removed from _hydrated_views and SQLite meta.table_counts_json
+        assert "norm_people" not in st._hydrated_views
+        assert "profile_people" not in st._hydrated_views
+        assert "src_people" in st._hydrated_views
+        assert st.get_table_count("norm_people") is None
+        assert st.get_table_count("people") == 5
+        assert st.get_table_count("src_people") == 5
+        with st.get_sqlite_session() as sess:
+            meta = sess.get(Meta, 1)
+            assert meta is not None
+            counts = meta.table_counts_json or {}
+            assert "norm_people" not in counts
+            assert counts["people"] == 5
+            assert counts["src_people"] == 5

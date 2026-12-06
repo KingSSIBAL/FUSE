@@ -244,3 +244,13 @@ async def test_normalize_trigger_rejects_non_src_duckdb_table(client: AsyncClien
     r_bad = await client.post("/api/v1/normalize", json={"source_name": "scored_pairs"})
     assert r_bad.status_code == 404
     assert r_bad.json()["code"] == "SOURCE_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_f056_libraries_import_csv_rejects_disallowed_extensions(client: AsyncClient, tmp_path: Path) -> None:
+    """Verify F-056: POST /api/v1/libraries/import-csv rejects non-CSV/TSV/TAB extensions with HTTP 400 UNSUPPORTED_FORMAT."""
+    conf_file = tmp_path / "evil.conf"
+    conf_file.write_text("term,canonical\nsecret,leak\n", encoding="utf-8")
+    resp = await client.post("/api/v1/libraries/import-csv", params={"file_path": str(conf_file), "category": "leak"})
+    assert resp.status_code == 400
+    assert resp.json()["code"] == "UNSUPPORTED_FORMAT"
