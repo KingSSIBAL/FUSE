@@ -13,10 +13,9 @@ from sqlalchemy import func, select, text
 from fused_engine.api.deps import write_safe_text_export
 from fused_engine.api.routers.dashboard_holdout import HoldoutEvalContext, compute_holdout_evaluation, compute_kish_effective_n, resolve_holdout_evaluation_context, resolve_single_holdout_src
 from fused_engine.api.routers.dashboard_stats import build_ci95, extract_holdout_bounds_and_cis, round_f1_and_delta, safe_float
-from fused_engine.cluster.runner import _model_version_variants
 from fused_engine.schemas.review_outputs import EvaluationLineageSummary, HoldoutMetricsSummary, ReviewRoundHistoryItem
 from fused_engine.sqlutil import build_uk_rap_provenance
-from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound
+from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound, version_variants
 
 if TYPE_CHECKING:
     from fused_engine.schemas import BenchmarkErrorPair
@@ -27,7 +26,7 @@ if TYPE_CHECKING:
 def _model_version_lookup(session: Any) -> dict[str, ModelVersion]:
     out: dict[str, ModelVersion] = {}
     for m in session.scalars(select(ModelVersion)).all():
-        for v in _model_version_variants(str(m.version)):
+        for v in version_variants(str(m.version)):
             out.setdefault(v, m)
     return out
 

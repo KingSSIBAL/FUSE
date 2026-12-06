@@ -25,7 +25,7 @@ from fused_engine.predict import compute_blocking_hash, scored_files_cover_cutpo
 from fused_engine.splink_layer._compat import linker_link_type
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.storage.database import retriable_uow
-from fused_engine.storage.models import Label, LabelSet, Meta, ModelVersion, ReviewRound, _uuid7_str, canonical_model_version_id
+from fused_engine.storage.models import Label, LabelSet, Meta, ModelVersion, ReviewRound, _uuid7_str, canonical_model_version_id, resolve_model_version
 
 from .model_registry import (
     DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT,
@@ -158,7 +158,7 @@ def _resolve_retrain_parent(session: Session, lsid: str, round_id: str | None) -
             _raise_holdout_retrain_forbidden()
         if (in_mv := cast("ModelVersion | None", pkg._get_model_version(session, rr.model_in_version))) is not None:
             return in_mv
-    fallback = session.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True))) or session.scalar(select(ModelVersion).order_by(ModelVersion.created_at.desc(), ModelVersion.version.desc()))
+    fallback = resolve_model_version(session, None, fallback_active=True)
     round_mv = _latest_round_out_model(session, lsid)
     if round_mv is not None and (fallback is None or (round_mv.created_at, _ver_num(round_mv.version)) > (fallback.created_at, _ver_num(fallback.version))):
         return round_mv

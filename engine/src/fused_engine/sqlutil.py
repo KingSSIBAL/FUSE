@@ -287,8 +287,20 @@ def canonical_source_name(name: Any, *, lower: bool = False) -> str:
     return s.lower() if lower else s
 
 
-def canon_src_sql(expr: str) -> str:
-    return f"regexp_replace(TRIM(CAST({expr} AS VARCHAR)), '^(?:norm_)?(?:src_)?', '', 'i')"
+def _canon_src_case_sql(base: str, source_canon_map: Mapping[str, str], *, lower: bool) -> str:
+    lhs = base if lower else f"LOWER({base})"
+    cases = " ".join(f"WHEN {lhs} = {sql_str(k.lower())} THEN {sql_str(v.lower() if lower else v)}" for k, v in source_canon_map.items())
+    return f"CASE {cases} ELSE {base} END"
+
+
+def canon_src_sql(expr: str, source_canon_map: Mapping[str, str] | None = None, *, lower: bool = True, default_empty: str | None = "default") -> str:
+    if not source_canon_map and lower and default_empty == "default" and expr.strip() == "'default'":
+        return "'default'"
+    val = f"TRIM(COALESCE(CAST({expr} AS VARCHAR), ''))" if default_empty is not None else f"TRIM(CAST({expr} AS VARCHAR))"
+    norm = f"LOWER({val})" if lower else val
+    stripped = f"regexp_replace({norm}, '^(?:norm_|src_|input_)+', '', 'i')"
+    base = f"COALESCE(NULLIF({stripped}, ''), {sql_str(default_empty)})" if default_empty is not None else stripped
+    return _canon_src_case_sql(base, source_canon_map, lower=lower) if source_canon_map else base
 
 
 def qualify_uid_sql(col_expr: str, src_expr: str) -> str:
@@ -297,7 +309,7 @@ def qualify_uid_sql(col_expr: str, src_expr: str) -> str:
     pfx = f"split_part({u_str}, ':', 1)"
     rest = f"substr({u_str}, strpos({u_str}, ':') + 1)"
     c_pfx = canon_src_sql(pfx)
-    return f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {u_str} WHEN strpos({u_str}, ':') > 0 AND LOWER({c_pfx}) = LOWER({c_src}) THEN ({c_src} || ':' || {rest}) ELSE ({c_src} || ':' || {u_str}) END"
+    return f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {u_str} WHEN strpos({u_str}, ':') > 0 AND TRIM({pfx}) != '' AND {c_pfx} = {c_src} THEN ({c_src} || ':' || {rest}) ELSE ({c_src} || ':' || {u_str}) END"
 
 
 def escape_identifier(name: str) -> str:

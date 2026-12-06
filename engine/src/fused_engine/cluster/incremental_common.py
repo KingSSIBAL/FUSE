@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import re
 import uuid
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -49,41 +48,31 @@ def _lower_pfx(uid: str, *, is_ms: bool = True, source_canon_map: Mapping[str, s
     return f"{(canon_val or stripped).lower()}:{rest}"
 
 
-def _canon_src_sql(expr: str, source_canon_map: Mapping[str, str] | None = None) -> str:
-    base = f"regexp_replace(TRIM(CAST({expr} AS VARCHAR)), '^(?:norm_)?(?:src_)?', '', 'i')"
-    if not source_canon_map:
-        return base
-    cases = " ".join(f"WHEN LOWER({base}) = {su.sql_str(k.lower())} THEN {su.sql_str(v)}" for k, v in source_canon_map.items())
-    return f"CASE {cases} ELSE {base} END"
-
-
 def _normalize_uid_col_sql(col_expr: str, source_canon_map: Mapping[str, str] | None = None, *, lower_pfx: bool = False, is_ms: bool = False) -> str:
     u_str = f"CAST({col_expr} AS VARCHAR)"
     pfx, rest = f"split_part({u_str}, ':', 1)", f"substr({u_str}, strpos({u_str}, ':') + 1)"
-    c_pfx = _canon_src_sql(pfx, source_canon_map)
-    out_pfx = f"LOWER({c_pfx})" if lower_pfx else c_pfx
+    c_pfx = su.canon_src_sql(pfx, source_canon_map, lower=lower_pfx, default_empty=None)
     if lower_pfx and is_ms:
-        return f"CASE WHEN strpos({u_str}, ':') > 0 THEN ({out_pfx} || ':' || {rest}) ELSE {u_str} END"
-    has_tbl_pfx = f"regexp_matches(LOWER(TRIM({pfx})), '^(?:norm_|src_)')"
+        return f"CASE WHEN strpos({u_str}, ':') > 0 THEN ({c_pfx} || ':' || {rest}) ELSE {u_str} END"
+    has_tbl_pfx = f"regexp_matches(LOWER(TRIM({pfx})), '^(?:norm_|src_|input_)')"
     if source_canon_map:
         keys = sorted({k.lower() for k in source_canon_map} | {v.lower() for v in source_canon_map.values()})
         in_map = f"LOWER({c_pfx}) IN ({', '.join(su.sql_str(k) for k in keys)})"
     else:
         in_map = "FALSE"
-    return f"CASE WHEN strpos({u_str}, ':') > 0 AND ({has_tbl_pfx} OR {in_map}) THEN ({out_pfx} || ':' || {rest}) ELSE {u_str} END"
+    return f"CASE WHEN strpos({u_str}, ':') > 0 AND ({has_tbl_pfx} OR {in_map}) THEN ({c_pfx} || ':' || {rest}) ELSE {u_str} END"
 
 
 def _qualify_uid_sql(col_expr: str, src_expr: str, source_canon_map: Mapping[str, str] | None = None, *, lower_pfx: bool = False, is_ms: bool = True, strip_same_src_pfx: bool = True) -> str:
     u_str = f"CAST({col_expr} AS VARCHAR)"
-    c_src = _canon_src_sql(src_expr, source_canon_map)
-    out_src = f"LOWER({c_src})" if lower_pfx else c_src
+    c_src = su.canon_src_sql(src_expr, source_canon_map, lower=lower_pfx, default_empty=None)
     null_case = _normalize_uid_col_sql(col_expr, source_canon_map, lower_pfx=lower_pfx, is_ms=is_ms)
     if not strip_same_src_pfx:
-        return f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {null_case} ELSE ({out_src} || ':' || {u_str}) END"
+        return f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {null_case} ELSE ({c_src} || ':' || {u_str}) END"
     pfx = f"split_part({u_str}, ':', 1)"
     rest = f"substr({u_str}, strpos({u_str}, ':') + 1)"
-    c_pfx = _canon_src_sql(pfx, source_canon_map)
-    return f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {null_case} WHEN strpos({u_str}, ':') > 0 AND LOWER({c_pfx}) = LOWER({c_src}) THEN ({out_src} || ':' || {rest}) ELSE ({out_src} || ':' || {u_str}) END"
+    c_pfx = su.canon_src_sql(pfx, source_canon_map, lower=lower_pfx, default_empty=None)
+    return f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {null_case} WHEN strpos({u_str}, ':') > 0 AND LOWER({c_pfx}) = LOWER({c_src}) THEN ({c_src} || ':' || {rest}) ELSE ({c_src} || ':' || {u_str}) END"
 
 
 def _configured_uid_cols(cfg: Mapping[str, Any] | None) -> tuple[str, ...]:
@@ -309,13 +298,13 @@ def _has_multisource_edges(con: duckdb.DuckDBPyConnection, store: ProjectStore |
         return False
     q_ed = su.escape_identifier(existing_edges_table)
     src_canon_map = _effective_source_canon_map(con, store, cfg)
-    cl_expr = _canon_src_sql("source_dataset_l", src_canon_map)
-    cr_expr = _canon_src_sql("source_dataset_r", src_canon_map)
-    if con.execute(f"SELECT 1 FROM {q_ed} WHERE LOWER({cl_expr}) != LOWER({cr_expr}) LIMIT 1").fetchone() is not None:  # noqa: S608
+    cl_expr = su.canon_src_sql("source_dataset_l", src_canon_map)
+    cr_expr = su.canon_src_sql("source_dataset_r", src_canon_map)
+    if con.execute(f"SELECT 1 FROM {q_ed} WHERE {cl_expr} != {cr_expr} LIMIT 1").fetchone() is not None:  # noqa: S608
         return True
     if explicit_single_dedupe:
         return False
-    return con.execute(f"SELECT 1 FROM {q_ed} WHERE LOWER({cl_expr}) != (SELECT LOWER({cl_expr}) FROM {q_ed} LIMIT 1) LIMIT 1").fetchone() is not None  # noqa: S608
+    return con.execute(f"SELECT 1 FROM {q_ed} WHERE {cl_expr} != (SELECT {cl_expr} FROM {q_ed} LIMIT 1) LIMIT 1").fetchone() is not None  # noqa: S608
 
 
 def _read_store_cfg(store: ProjectStore | None) -> dict[str, Any]:
@@ -338,15 +327,6 @@ def _detect_multisource(con: duckdb.DuckDBPyConnection, store: ProjectStore | No
     if eff_lt is not None and eff_lt != "dedupe_only" and len(sources) > 1:
         return True
     return _has_multisource_edges(con, store, cfg, existing_edges_table, explicit_single_dedupe=explicit_single_dedupe)
-
-
-def _model_version_variants(version: str) -> list[str]:
-    v = str(version).strip()
-    cands = [v, canonical_model_version_id(v)]
-    if m := re.match(r"^v?(\d+)$", v, re.IGNORECASE | re.ASCII):
-        n = int(m.group(1))
-        cands.extend([f"v{n}", f"v{n:04d}", str(n), f"{n:04d}"])
-    return list(dict.fromkeys(cands))
 
 
 def _resolve_active_model_version(store: ProjectStore | None) -> str | None:

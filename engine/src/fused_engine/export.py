@@ -20,12 +20,12 @@ from sqlalchemy import select, text
 from sqlglot import exp
 
 from fused_engine import sqlutil as su
-from fused_engine.cluster.incremental import _clusters_uid_sql, _configured_source_canon_map, _model_version_variants, _qualify_uid_sql
+from fused_engine.cluster.incremental import _clusters_uid_sql, _configured_source_canon_map, _qualify_uid_sql
 from fused_engine.cluster.runner import resolve_clusters_uid_col
 from fused_engine.ingest import _WIN_DEV_RE, ensure_excel_extension
 from fused_engine.schemas.project_config import SurvivorshipConfig
 from fused_engine.storage.database import with_db_retry
-from fused_engine.storage.models import ModelVersion, Synonym
+from fused_engine.storage.models import Synonym, resolve_model_version, version_variants
 from fused_engine.storage.store import find_scored_source_for_con
 
 if TYPE_CHECKING:
@@ -364,7 +364,7 @@ def export_to_parquet(destination_path: P, **kw: Any) -> Path:
 def _resolve_versioned_export_table(cur: Any, prefix: str, default_table: str, raw_mv: Any) -> str:
     if not raw_mv:
         return default_table
-    cands = [f"{prefix}_{v}" for v in _model_version_variants(str(raw_mv))]
+    cands = [f"{prefix}_{v}" for v in version_variants(str(raw_mv))]
     if hit := next((t for t in cands if su.table_exists(cur, t)), None):
         return hit
     raise ValueError(f"No {prefix} table found for model_version {raw_mv!r} (checked: {', '.join(cands)})")
@@ -516,9 +516,9 @@ def intra_cluster_weights_cte_sql(sp_info: tuple[list[str], str, str, str], thre
 @with_db_retry()
 def _lookup_export_model_threshold(store: Any, target_mv: str, req_mv: str | None) -> tuple[str | None, float]:
     with store.get_sqlite_session() as s:
-        mv = next((m for ver in _model_version_variants(target_mv) if (m := s.get(ModelVersion, ver)) is not None), None) if target_mv else None
+        mv = resolve_model_version(s, target_mv) if target_mv else None
         if mv is None and not req_mv:
-            mv = s.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True))) or s.scalar(select(ModelVersion).order_by(ModelVersion.created_at.desc()))
+            mv = resolve_model_version(s, None, fallback_active=True)
         if mv is not None:
             return mv.version, float(mv.threshold_weight)
     return None, 0.0
@@ -526,7 +526,7 @@ def _lookup_export_model_threshold(store: Any, target_mv: str, req_mv: str | Non
 
 def _resolve_export_clusters_table(con: Any, raw_mv: str | None) -> str | None:
     if raw_mv:
-        cands = [f"clusters_{v}" for v in _model_version_variants(raw_mv)]
+        cands = [f"clusters_{v}" for v in version_variants(raw_mv)]
         return next((t for t in cands if su.SAFE_IDENTIFIER_REGEX.match(t) and su.table_exists(con, t)), None)
     return su.resolve_active_clusters_table(con)
 

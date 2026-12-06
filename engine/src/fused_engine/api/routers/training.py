@@ -19,7 +19,7 @@ from fused_engine.schemas import JobSubmitResponse, ModelVersionSummary, PagedRe
 from fused_engine.schemas.matching_models import ModelDeleteResponse
 from fused_engine.sqlutil import drop_rel
 from fused_engine.storage.database import retriable_uow
-from fused_engine.storage.models import Job, ModelVersion, canonical_model_version_id, version_variants
+from fused_engine.storage.models import Job, ModelVersion, canonical_model_version_id, resolve_model_version, version_variants
 from fused_engine.storage.store import ProjectStore
 from fused_engine.training import ModelVersionNotFoundError, ModelVersionRollbackError, rollback_model_version, run_retrain_round_job, run_training_job, validate_training_params
 
@@ -76,10 +76,6 @@ def list_models(offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0, limit
         return paginate_stmt(session, select(ModelVersion).order_by(ModelVersion.created_at.desc()), select(func.count(ModelVersion.version)), offset, limit, _to_summary)
 
 
-def _resolve_model_version(session: Session, version: str) -> ModelVersion | None:
-    return next((mv for ver in version_variants(version) if (mv := session.get(ModelVersion, ver)) is not None), None)
-
-
 def _ensure_no_active_jobs(session: Session) -> None:
     if session.scalar(select(Job.id).where(Job.status.in_(["running", "queued", "pending"])).limit(1)) is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_ACTIVE_JOBS_DETAIL)
@@ -101,7 +97,7 @@ def _serialized_model_mutation(store: ProjectStore) -> Iterator[None]:
 def _switch_model(version: str, store: ProjectStore, reason: str, *, strict_rollback: bool = False) -> ModelVersionSummary:
     with _serialized_model_mutation(store), store.get_sqlite_session() as session:
         _ensure_no_active_jobs(session)
-        resolved_ver = mv.version if (mv := _resolve_model_version(session, version)) is not None else version
+        resolved_ver = mv.version if (mv := resolve_model_version(session, version)) is not None else version
         try:
             target = rollback_model_version(session, store, target_version=resolved_ver)
         except ModelVersionNotFoundError as e:
@@ -198,7 +194,7 @@ def delete_model(version: str, store: ProjectStore = Depends(get_current_store))
     def _delete() -> str:
         with store.get_sqlite_session() as session:
             _ensure_no_active_jobs(session)
-            if (target := _resolve_model_version(session, version)) is None:
+            if (target := resolve_model_version(session, version)) is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Model version '{version}' not found")
             if target.applied:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot delete the currently applied model version")

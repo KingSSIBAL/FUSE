@@ -17,14 +17,14 @@ from fastapi import HTTPException, status
 from fused_engine.api.deps import find_scored_source, mount_scored_table, preferred_uid_from_cfg, prob
 from fused_engine.api.routers.dashboard_holdout import HoldoutEvalContext, compute_holdout_evaluation, raise_known_truth_error, score_clerical_labels_unfloored, sqlite_labels_predictions_sql, truth_space_from_scored_rows
 from fused_engine.api.routers.dashboard_stats import safe_float
-from fused_engine.cluster.runner import _model_version_variants, compute_pairwise_truth_space, resolve_truth_table_and_col, summarize_cluster_sizes
+from fused_engine.cluster.runner import compute_pairwise_truth_space, resolve_truth_table_and_col, summarize_cluster_sizes
 from fused_engine.errors import FuseProblemError
 from fused_engine.schemas import CurvePoint, DashboardCurvesResponse
 from fused_engine.schemas.review_outputs import ClusterDensitySummary, ClusterMetricsDetailResponse
 from fused_engine.splink_layer.training import compute_splink_truth_space_from_scored
 from fused_engine.sqlutil import SAFE_IDENTIFIER_REGEX, escape_identifier, resolve_active_clusters_table, table_exists
 from fused_engine.storage.database import with_db_retry
-from fused_engine.storage.models import ModelVersion, canonical_model_version_id
+from fused_engine.storage.models import ModelVersion, canonical_model_version_id, resolve_model_version, version_variants
 
 if TYPE_CHECKING:
     from fused_engine.storage.store import ProjectStore
@@ -51,7 +51,7 @@ def snapshot_model_for_cluster_cache(mv: ModelVersion | None) -> ClusterModelSna
 def resolve_version_clusters_table(con: Any, mv_version: str | None) -> str | None:
     if not mv_version:
         return resolve_active_clusters_table(con)
-    for ver in _model_version_variants(mv_version):
+    for ver in version_variants(mv_version):
         cand = f"clusters_{ver}"
         if SAFE_IDENTIFIER_REGEX.match(cand) and table_exists(con, cand):
             return cand
@@ -138,7 +138,7 @@ def _filter_live_suspicious(con: Any, tbl_name: str, suspicious: list[Any]) -> l
 @with_db_retry()
 def _persist_cluster_metrics_cache(store: ProjectStore, mv_version: str, updated_cm: dict[str, Any]) -> None:
     with store.uow() as session:
-        if (mv_row := session.get(ModelVersion, mv_version)) is not None:
+        if (mv_row := resolve_model_version(session, mv_version)) is not None:
             mv_row.metrics_json = {**(mv_row.metrics_json or {}), "cluster_metrics": updated_cm}
             session.add(mv_row)
 

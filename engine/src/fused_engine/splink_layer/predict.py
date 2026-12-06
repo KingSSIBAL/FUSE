@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 from splink import DuckDBAPI, SettingsCreator
 from splink import Linker as Linker
 
+from fused_engine.sqlutil import canon_src_sql as canon_src_sql
 from fused_engine.sqlutil import copy_parquet_atomic, drop_rel, escape_identifier, format_join_key_expr, project_select_sql, sql_str
 
 from . import _compat as _c
@@ -177,14 +178,6 @@ def _pool_rel(con: _Con, src: Any) -> duckdb.DuckDBPyRelation:
 def _pool_settings_cols(linker: Linker) -> tuple[str, str]:
     uc, sc = _c.linker_uid_and_src_cols(linker, default_src="source_dataset")
     return uc, sc or "source_dataset"
-
-
-def canon_src_sql(src_expr: str) -> str:
-    if src_expr.strip() == "'default'":
-        return "'default'"
-    trimmed = f"LOWER(TRIM(COALESCE(CAST({src_expr} AS VARCHAR), '')))"
-    stripped = f"regexp_replace({trimmed}, '^(?:norm_|src_|input_)+', '')"
-    return f"COALESCE(NULLIF({stripped}, ''), 'default')"
 
 
 def canonical_pair_id_sql(sl_expr: str, ul_expr: str, sr_expr: str, ur_expr: str) -> str:

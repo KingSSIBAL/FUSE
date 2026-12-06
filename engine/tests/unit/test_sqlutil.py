@@ -49,9 +49,28 @@ def test_identifier_escaping_unquoting_and_sql_literals() -> None:
     assert su.canonical_source_name("NORM_SRC_People") == "People"
     assert su.canonical_source_name("NORM_SRC_People", lower=True) == "people"
     with duckdb.connect(":memory:") as con:
-        for sample in ("people", "src_people", "norm_people", "norm_src_people", "src_src_people", "src_norm_orders", "norm_norm_orders", "NORM_SRC_People"):
+        for sample, expected in (
+            ("people", "people"),
+            ("src_people", "people"),
+            ("norm_people", "people"),
+            ("norm_src_people", "people"),
+            ("src_src_people", "people"),
+            ("src_norm_orders", "orders"),
+            ("norm_norm_orders", "orders"),
+            ("input_orders", "orders"),
+            ("NORM_SRC_input_People", "people"),
+            ("NORM_SRC_People", "people"),
+            ("", "default"),
+            ("   ", "default"),
+            ("src_", "default"),
+        ):
             sql_res = con.execute(f"SELECT {su.canon_src_sql(su.sql_str(sample))}").fetchone()
-            assert sql_res == (su.canonical_source_name(sample),)
+            assert sql_res == (expected,)
+        assert con.execute(f"SELECT {su.canon_src_sql('NULL')}").fetchone() == ("default",)
+        assert con.execute(f"SELECT {su.canon_src_sql(su.sql_str('default'))}").fetchone() == ("default",)
+        assert con.execute(f"SELECT {su.canon_src_sql(su.sql_str('SRC_sa'), {'sa': 'Sales_A'})}").fetchone() == ("sales_a",)
+        assert con.execute(f"SELECT {su.canon_src_sql(su.sql_str('SRC_sa'), {'sa': 'Sales_A'}, lower=False, default_empty=None)}").fetchone() == ("Sales_A",)
+        assert con.execute(f"SELECT {su.canon_src_sql('NULL', default_empty=None)}").fetchone() == (None,)
     assert su.canonical_source_name(None) == ""
     assert su.canonical_source_name(42) == "42"
 
@@ -100,8 +119,8 @@ def test_qualify_uid_sql_executes_all_prefix_branches() -> None:
             """
         ).fetchall()
         assert rows == [
-            (None, "10"),
-            ("", "11"),
+            ("default", "10"),
+            ("default", "11"),
             ("people", "people:12"),
             ("people", "people:13"),
             ("people", "people:17"),
@@ -115,6 +134,37 @@ def test_qualify_uid_sql_executes_all_prefix_branches() -> None:
         ]
     finally:
         con.close()
+
+
+def test_canon_src_sql_single_source_of_truth_parity() -> None:
+    """Verify F-016: sqlutil, splink_layer.predict, and cluster all share one canonical canon_src_sql implementation."""
+    from fused_engine.cluster import incremental_common as ic
+    from fused_engine.splink_layer import predict as sp
+
+    assert sp.canon_src_sql is su.canon_src_sql
+    assert not hasattr(ic, "_canon_src_sql")
+    src_map = {"sa": "Sales_A", "sb": "Sales_B"}
+    with duckdb.connect(":memory:") as con:
+        q_uid = ic._qualify_uid_sql("uid", "src", src_map)
+        q_uid_low = ic._qualify_uid_sql("uid", "src", src_map, lower_pfx=True)
+        c_default = su.canon_src_sql("src", src_map)
+        rows = con.execute(
+            f"""
+            SELECT {c_default}, {q_uid}, {q_uid_low}
+            FROM (VALUES
+                ('1', 'input_src_sa'),
+                ('2', 'NORM_SRC_sb'),
+                ('3', '  '),
+                ('4', NULL),
+                ('input_sa:5', 'SRC_sa')
+            ) AS t(uid, src)
+            """
+        ).fetchall()
+        assert rows == [("sales_a", "Sales_A:1", "sales_a:1"), ("sales_b", "Sales_B:2", "sales_b:2"), ("default", "3", "3"), ("default", "4", "4"), ("sales_a", "Sales_A:5", "sales_a:5")]
+        # Verify canonical_pair_id_sql uses the exact same canonicalization for input_/norm_/src_ prefixes
+        pid1 = con.execute(f"SELECT {sp.canonical_pair_id_sql(su.sql_str('INPUT_SRC_People'), '1', 'NULL', '2')}").fetchone()
+        pid2 = con.execute(f"SELECT {sp.canonical_pair_id_sql(su.sql_str('norm_people'), '1', su.sql_str('default'), '2')}").fetchone()
+        assert pid1 == pid2
 
 
 def test_is_valid_parquet_and_resolve_resources_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

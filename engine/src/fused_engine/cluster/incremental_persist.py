@@ -15,26 +15,15 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from sqlalchemy import delete, select
+from sqlalchemy import delete
 
 from fused_engine import sqlutil as su
 from fused_engine.splink_layer.predict import canonical_pair_id_sql
 from fused_engine.storage.database import retriable_uow
-from fused_engine.storage.models import BridgeResolution, ClusterTombstone, Job, ModelVersion, canonical_model_version_id
+from fused_engine.storage.models import BridgeResolution, ClusterTombstone, Job, canonical_model_version_id, resolve_model_version, version_variants
 from fused_engine.storage.store import _scored_bases, _ver_key
 
-from .incremental_common import (
-    _clusters_uid_sql,
-    _detect_multisource,
-    _effective_source_canon_map,
-    _lower_pfx,
-    _model_version_variants,
-    _normalize_uid_col_sql,
-    _qualify_uid_sql,
-    _register_arrow_temp_table,
-    _should_mount_active_clusters,
-    _table_exists,
-)
+from .incremental_common import _clusters_uid_sql, _detect_multisource, _effective_source_canon_map, _lower_pfx, _normalize_uid_col_sql, _qualify_uid_sql, _register_arrow_temp_table, _should_mount_active_clusters, _table_exists
 from .incremental_drift import DriftMonitorStep, SequentialEC2STMonitor, compute_prior_shift_bits, update_online_em_m_gated
 
 if TYPE_CHECKING:
@@ -355,7 +344,7 @@ def _append_edges_to_physical_table(con: duckdb.DuckDBPyConnection, tbl: str, sr
 def _find_version_scored_dir(store: ProjectStore, model_version: str, cfg: Mapping[str, Any] | None) -> Path:
     pdir = store.pairs_dir
     ah = str((cfg or {}).get("active_blocking_hash") or "").strip()
-    v_tags = set(_model_version_variants(model_version))
+    v_tags = set(version_variants(model_version))
     if pdir.is_dir():
         candidates = [vd for b in _scored_bases(pdir, ah or None) for vd in b.iterdir() if vd.is_dir() and vd.name in v_tags]
         if candidates:
@@ -555,7 +544,7 @@ def _persist_incremental_scored_edges(
         return
     try:
         phys_tables = {str(r[0]) for r in con.execute("SELECT table_name FROM duckdb_tables() WHERE schema_name = 'main'").fetchall()}
-        ver_cands = [f"scored_{v}" for v in _model_version_variants(model_version)]
+        ver_cands = [f"scored_{v}" for v in version_variants(model_version)]
         phys_targets = [t for t in dict.fromkeys([*ver_cands, *((existing_edges_table, "scored_pairs") if update_active else ())]) if t in phys_tables]
         if phys_targets:
             for pt in phys_targets:
@@ -634,7 +623,7 @@ def rollback_incremental_staging(con: duckdb.DuckDBPyConnection, store: ProjectS
 def _resolve_target_clusters_parquet(store: ProjectStore, clusters_table: str, model_version: str) -> Path:
     cache_dir = getattr(store, "cache_dir", store.project_dir / "cache")
     ver = canonical_model_version_id(model_version)
-    existing_pq = next((p for v in _model_version_variants(ver) if (p := cache_dir / f"clusters_{v}.parquet").is_file()), None)
+    existing_pq = next((p for v in version_variants(ver) if (p := cache_dir / f"clusters_{v}.parquet").is_file()), None)
     if clusters_table.startswith("clusters_"):
         cand_pq = cache_dir / f"{clusters_table}.parquet"
         return cand_pq if cand_pq.is_file() or existing_pq is None else existing_pq
@@ -680,7 +669,6 @@ def _persist_tombstones_and_drift_atomic(store: ProjectStore, tombstones: Sequen
         return [], False
     created_ids: list[int] = []
     drift_written = False
-    variants = _model_version_variants(model_version)
 
     @retriable_uow()
     def _save() -> None:
@@ -694,7 +682,7 @@ def _persist_tombstones_and_drift_atomic(store: ProjectStore, tombstones: Sequen
                 session.flush()
                 created_ids.append(int(row.id))
             if drift_telemetry is not None:
-                mv = session.scalar(select(ModelVersion).where(ModelVersion.version.in_(variants)))
+                mv = resolve_model_version(session, model_version)
                 if mv is not None:
                     mv.metrics_json = {**(mv.metrics_json or {}), "drift_telemetry": drift_telemetry}
                     session.add(mv)
@@ -720,9 +708,8 @@ def _fetch_edge_drift_vectors(con: duckdb.DuckDBPyConnection, table_name: str, *
 def _load_prev_drift_state(store: ProjectStore, model_version: str) -> dict[str, Any] | None:
     if not hasattr(store, "get_sqlite_session"):
         return None
-    variants = _model_version_variants(model_version)
     with contextlib.suppress(Exception), store.get_sqlite_session() as sess:
-        mv = sess.scalar(select(ModelVersion).where(ModelVersion.version.in_(variants)))
+        mv = resolve_model_version(sess, model_version)
         if mv is not None and (mj := mv.metrics_json) and isinstance(dt := mj.get("drift_telemetry"), Mapping):
             return dict(dt)
     return None
@@ -854,7 +841,7 @@ def _restore_parquet_backups(backup: _PersistBackupState) -> bool:
 def _restore_drift_telemetry_in_session(sess: Any, backup: _PersistBackupState) -> None:
     if not backup.drift_telemetry_persisted or not backup.drift_model_version:
         return
-    mv = sess.scalar(select(ModelVersion).where(ModelVersion.version.in_(_model_version_variants(backup.drift_model_version))))
+    mv = resolve_model_version(sess, backup.drift_model_version)
     if mv is None:
         return
     mj = dict(mv.metrics_json or {})

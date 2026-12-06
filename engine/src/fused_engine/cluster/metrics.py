@@ -19,7 +19,7 @@ from fused_engine.splink_layer import cluster as sc
 from fused_engine.splink_layer.training import compute_splink_pairwise_truth_space, extract_truth_space_metrics_at_threshold
 
 from .correlation import _MAX_KTRUSS_EDGES, _MAX_KTRUSS_NODES, compute_cluster_topology_diagnostics
-from .incremental import _canon_src_sql, _configured_source_canon_map, _qualify_uid_sql, _strip_src_pfx
+from .incremental import _configured_source_canon_map, _qualify_uid_sql, _strip_src_pfx
 
 if TYPE_CHECKING:
     import duckdb
@@ -62,9 +62,8 @@ def _is_explicit_single_dedupe(cfg: Mapping[str, Any] | None) -> bool:
 def _strip_pfx_uid_sql(col_expr: str, source_canon_map: Mapping[str, str] | None = None, *, lower_pfx: bool = False) -> str:
     u_str = f"CAST({col_expr} AS VARCHAR)"
     pfx, rest = f"split_part({u_str}, ':', 1)", f"substr({u_str}, strpos({u_str}, ':') + 1)"
-    c_pfx = _canon_src_sql(pfx, source_canon_map)
-    out_pfx = f"LOWER({c_pfx})" if lower_pfx else c_pfx
-    return f"CASE WHEN strpos({u_str}, ':') > 0 THEN ({out_pfx} || ':' || {rest}) ELSE {u_str} END"
+    c_pfx = su.canon_src_sql(pfx, source_canon_map, lower=lower_pfx, default_empty=None)
+    return f"CASE WHEN strpos({u_str}, ':') > 0 THEN ({c_pfx} || ':' || {rest}) ELSE {u_str} END"
 
 
 def _extra_known_sources(con: duckdb.DuckDBPyConnection, cfg: Mapping[str, Any] | None) -> tuple[list[str], bool]:
@@ -94,9 +93,9 @@ def _clusters_fully_source_prefixed(con: duckdb.DuckDBPyConnection, c_ident: str
         return False
     src_canon_map = _configured_source_canon_map(cfg)
     u_expr = f"CAST(c.{q_uid} AS VARCHAR)"
-    c_u_pfx = _canon_src_sql(f"split_part({u_expr}, ':', 1)", src_canon_map)
-    c_s = _canon_src_sql("s.s", src_canon_map)
-    pred = f"strpos({u_expr}, ':') > 0 AND LOWER({c_u_pfx}) = LOWER({c_s})"
+    c_u_pfx = su.canon_src_sql(f"split_part({u_expr}, ':', 1)", src_canon_map, default_empty=None)
+    c_s = su.canon_src_sql("s.s", src_canon_map, default_empty=None)
+    pred = f"strpos({u_expr}, ':') > 0 AND {c_u_pfx} = {c_s}"
     extra_srcs, is_ms = _extra_known_sources(con, cfg)
     extra_sql = " UNION ".join(f"SELECT {su.sql_str(s)} AS s" for s in extra_srcs)
     all_srcs_sql = f"SELECT s FROM _srcs{f' UNION {extra_sql}' if extra_sql else ''}"  # noqa: S608
@@ -140,7 +139,7 @@ def _truth_cardinality_query_sql(t_ident: str, resolved: str, cols: Mapping[str,
     if "source_dataset" not in cols:
         return None
     q_src = su.escape_identifier(cols["source_dataset"])
-    c_src = f"LOWER({_canon_src_sql(q_src)})"
+    c_src = su.canon_src_sql(q_src, default_empty=None)
     return (
         f"WITH cs AS (SELECT {clean_cid} AS cid, {c_src} AS s, COUNT(*)::HUGEINT AS n_cs FROM {t_ident} WHERE {q_src} IS NOT NULL GROUP BY 1, 2), "  # noqa: S608
         "cc AS (SELECT cid, SUM(n_cs)::HUGEINT AS n_c, ((SUM(n_cs)::HUGEINT * SUM(n_cs)::HUGEINT - SUM(n_cs * n_cs)::HUGEINT) // 2) AS p_c FROM cs WHERE cid IS NOT NULL GROUP BY cid) "
@@ -170,9 +169,9 @@ def verify_truth_cluster_cardinality(con: duckdb.DuckDBPyConnection, table_name:
 
 def _has_native_src_colon_pks(con: duckdb.DuckDBPyConnection, tbl_ident: str, q_uid: str, q_src: str, src_canon_map: Mapping[str, str] | None = None, *, peer_ident: str | None = None, q_peer_uid: str | None = None) -> bool:
     u_str = f"CAST({q_uid} AS VARCHAR)"
-    c_src = f"LOWER({_canon_src_sql(q_src, src_canon_map)})"
+    c_src = su.canon_src_sql(q_src, src_canon_map, default_empty=None)
     pfx_sql = f"split_part({u_str}, ':', 1)"
-    c_pfx = f"LOWER({_canon_src_sql(pfx_sql, src_canon_map)})"
+    c_pfx = su.canon_src_sql(pfx_sql, src_canon_map, default_empty=None)
     rest = f"substr({u_str}, strpos({u_str}, ':') + 1)"
     row = con.execute(
         f"WITH _p AS (SELECT {u_str} AS u, {c_src} AS s, (strpos({u_str}, ':') > 0 AND {c_pfx} = {c_src}) AS has_sp, {rest} AS r FROM {tbl_ident} WHERE {q_uid} IS NOT NULL AND {q_src} IS NOT NULL) "  # noqa: S608
@@ -185,7 +184,9 @@ def _has_native_src_colon_pks(con: duckdb.DuckDBPyConnection, tbl_ident: str, q_
         p1 = f"split_part({pu}, ':', 1)"
         pr = f"substr({pu}, strpos({pu}, ':') + 1)"
         p2 = f"split_part({pr}, ':', 1)"
-        prow = con.execute(f"SELECT 1 FROM {peer_ident} WHERE strpos({pu}, ':') > 0 AND strpos({pr}, ':') > 0 AND LOWER({_canon_src_sql(p1, src_canon_map)}) = LOWER({_canon_src_sql(p2, src_canon_map)}) LIMIT 1").fetchone()  # noqa: S608
+        prow = con.execute(
+            f"SELECT 1 FROM {peer_ident} WHERE strpos({pu}, ':') > 0 AND strpos({pr}, ':') > 0 AND {su.canon_src_sql(p1, src_canon_map, default_empty=None)} = {su.canon_src_sql(p2, src_canon_map, default_empty=None)} LIMIT 1"  # noqa: S608
+        ).fetchone()
         if prow is not None:
             return True
     return False
@@ -204,14 +205,16 @@ def _preferred_pair_uid(cfg: Mapping[str, Any] | None) -> str | None:
 def _pairwise_norm_scored_sql(scored_table: str, s_cols: Sequence[str], sl: str, sr: str, src_l: str, src_r: str, t_srcs_sql: str, src_canon_map: Mapping[str, str] | None, *, strip_same_src_pfx: bool = True) -> str:
     q_sl, q_sr = su.escape_identifier(src_l), su.escape_identifier(src_r)
     q_ul, q_ur = su.escape_identifier(sl), su.escape_identifier(sr)
+    c_sl = su.canon_src_sql(q_sl, src_canon_map, default_empty=None)
+    c_sr = su.canon_src_sql(q_sr, src_canon_map, default_empty=None)
     repl = {
-        src_l.lower(): f"LOWER({_canon_src_sql(q_sl, src_canon_map)}) AS {q_sl}",
-        src_r.lower(): f"LOWER({_canon_src_sql(q_sr, src_canon_map)}) AS {q_sr}",
+        src_l.lower(): f"{c_sl} AS {q_sl}",
+        src_r.lower(): f"{c_sr} AS {q_sr}",
         sl.lower(): f"{_qualify_uid_sql(q_ul, q_sl, src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_same_src_pfx)} AS {q_ul}",
         sr.lower(): f"{_qualify_uid_sql(q_ur, q_sr, src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_same_src_pfx)} AS {q_ur}",
     }
     cols_sql = ", ".join(repl.get(c.lower(), su.escape_identifier(c)) for c in s_cols)
-    return f"SELECT {cols_sql} FROM {su.escape_identifier(scored_table)} WHERE LOWER({_canon_src_sql(q_sl, src_canon_map)}) IN ({t_srcs_sql}) AND LOWER({_canon_src_sql(q_sr, src_canon_map)}) IN ({t_srcs_sql})"  # noqa: S608
+    return f"SELECT {cols_sql} FROM {su.escape_identifier(scored_table)} WHERE {c_sl} IN ({t_srcs_sql}) AND {c_sr} IN ({t_srcs_sql})"  # noqa: S608
 
 
 def _call_splink_pairwise_truth_space(con: duckdb.DuckDBPyConnection, scored_table: str, truth_table: str, uid_col: str, clean_truth_sql: str, link_type: str | None, single_dedupe: bool) -> list[dict[str, Any]]:
@@ -251,7 +254,7 @@ def compute_pairwise_truth_space(con: duckdb.DuckDBPyConnection, scored_table: s
         if use_src_norm:
             tmp_sv = f"_fused_truth_sc_{uuid.uuid4().hex[:8]}"
             q_tsrc = su.escape_identifier(t_cols["source_dataset"])
-            t_srcs_sql = f"SELECT DISTINCT LOWER({_canon_src_sql(q_tsrc, src_canon_map)}) FROM {su.escape_identifier(truth_table)} WHERE {q_tsrc} IS NOT NULL"  # noqa: S608
+            t_srcs_sql = f"SELECT DISTINCT {su.canon_src_sql(q_tsrc, src_canon_map, default_empty=None)} FROM {su.escape_identifier(truth_table)} WHERE {q_tsrc} IS NOT NULL"  # noqa: S608
             sc_sql = _pairwise_norm_scored_sql(scored_table, s_cols, sl, sr, s_lmap["source_dataset_l"], s_lmap["source_dataset_r"], t_srcs_sql, src_canon_map, strip_same_src_pfx=strip_pfx)
             con.execute(f"CREATE OR REPLACE TEMP VIEW {su.escape_identifier(tmp_sv)} AS {sc_sql}")
             target_scored = tmp_sv
@@ -261,7 +264,7 @@ def compute_pairwise_truth_space(con: duckdb.DuckDBPyConnection, scored_table: s
             q_tu = su.escape_identifier(t_uid)
             if use_src_norm:
                 q_tsrc = su.escape_identifier(t_cols["source_dataset"])
-                src_sel = f"LOWER({_canon_src_sql(q_tsrc, src_canon_map)}) AS {q_tsrc}, "
+                src_sel = f"{su.canon_src_sql(q_tsrc, src_canon_map, default_empty=None)} AS {q_tsrc}, "
                 u_sel = f"{_qualify_uid_sql(q_tu, q_tsrc, src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_pfx)} AS {su.escape_identifier(target_uid)}"
             else:
                 src_sel = f"{su.escape_identifier(t_cols['source_dataset'])}, " if "source_dataset" in t_cols else ""
@@ -291,19 +294,19 @@ def _bcubed_join_and_uid_sql(
         strip_both = not (_has_native_src_colon_pks(con, t_id, q_tu, q_ts, src_canon_map) or _has_native_src_colon_pks(con, c_id, q_cu, q_cs, src_canon_map))
         c_qual = _qualify_uid_sql(f"c.{q_cu}", f"c.{q_cs}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_both)
         t_qual = _qualify_uid_sql(f"t.{q_tu}", f"t.{q_ts}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_both)
-        join_cond = f"{c_qual} = {t_qual} AND LOWER({_canon_src_sql(f'c.{q_cs}', src_canon_map)}) = LOWER({_canon_src_sql(f't.{q_ts}', src_canon_map)})"
+        join_cond = f"{c_qual} = {t_qual} AND {su.canon_src_sql(f'c.{q_cs}', src_canon_map, default_empty=None)} = {su.canon_src_sql(f't.{q_ts}', src_canon_map, default_empty=None)}"
         return join_cond, t_qual, c_qual
     if "source_dataset" in t_cols:
         q_ts = su.escape_identifier(t_cols["source_dataset"])
         t_src_ref = f"t.{q_ts}"
         if not _is_explicit_single_dedupe(cfg):
-            t_srcs = f"SELECT DISTINCT LOWER({_canon_src_sql(q_ts, src_canon_map)}) AS s FROM {t_id} WHERE {q_ts} IS NOT NULL"  # noqa: S608
+            t_srcs = f"SELECT DISTINCT {su.canon_src_sql(q_ts, src_canon_map, default_empty=None)} AS s FROM {t_id} WHERE {q_ts} IS NOT NULL"  # noqa: S608
             if _clusters_fully_source_prefixed(con, c_id, q_cu, t_srcs, cfg=cfg):
                 strip_t = not _has_native_src_colon_pks(con, t_id, q_tu, q_ts, src_canon_map, peer_ident=c_id, q_peer_uid=q_cu)
                 ncu = _strip_pfx_uid_sql(f"c.{q_cu}", src_canon_map, lower_pfx=True)
                 ntu = _qualify_uid_sql(f"t.{q_tu}", t_src_ref, src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_t)
                 return f"{ncu} = {ntu}", ntu, ncu
-        uid_expr = f"CASE WHEN {t_src_ref} IS NULL OR TRIM(CAST({t_src_ref} AS VARCHAR)) = '' THEN CAST(t.{q_tu} AS VARCHAR) ELSE (LOWER({_canon_src_sql(t_src_ref, src_canon_map)}) || ':' || CAST(t.{q_tu} AS VARCHAR)) END"
+        uid_expr = f"CASE WHEN {t_src_ref} IS NULL OR TRIM(CAST({t_src_ref} AS VARCHAR)) = '' THEN CAST(t.{q_tu} AS VARCHAR) ELSE ({su.canon_src_sql(t_src_ref, src_canon_map, default_empty=None)} || ':' || CAST(t.{q_tu} AS VARCHAR)) END"
         return f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)", uid_expr, f"CAST(c.{q_cu} AS VARCHAR)"
     return f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)", f"CAST(t.{q_tu} AS VARCHAR)", f"CAST(c.{q_cu} AS VARCHAR)"
 
@@ -320,7 +323,7 @@ def compute_bcubed_metrics(con: duckdb.DuckDBPyConnection, clustered_table: str,
     join_cond, uid_expr, c_uid_expr = _bcubed_join_and_uid_sql(con, c_id, t_id, c_cols, t_cols, q_cu, q_tu, src_canon_map, cfg)
     eff_lt = su.normalize_link_mode(link_type or (cfg.get("link_mode") if isinstance(cfg, Mapping) else None), default="")
     scope_dedupe = "source_dataset" in t_cols and not _is_explicit_single_dedupe(cfg) and eff_lt in ("dedupe", "dedupe_only")
-    src_scope_expr = f"COALESCE(LOWER({_canon_src_sql(f't.{su.escape_identifier(t_cols["source_dataset"])}', src_canon_map)}), '')" if scope_dedupe else "''"
+    src_scope_expr = f"COALESCE({su.canon_src_sql(f't.{su.escape_identifier(t_cols["source_dataset"])}', src_canon_map, default_empty=None)}, '')" if scope_dedupe else "''"
     pred_is_sing = f"(c.{q_cu} IS NULL OR c.cluster_id IS NULL)"
     pred_cid_sql = f"struct_pack(is_singleton := {pred_is_sing}, cluster_id := COALESCE(CAST(c.cluster_id AS VARCHAR), ''), uid := CASE WHEN {pred_is_sing} THEN COALESCE({uid_expr}, '') ELSE '' END)"
     truth_cid_sql = (
@@ -614,8 +617,8 @@ def _graph_metrics_uid_exprs(
         qualify_edges = True
     else:
         edge_srcs = (
-            f"SELECT DISTINCT {_canon_src_sql('source_dataset_l', src_canon_map)} AS s FROM ({edge_sql}) WHERE source_dataset_l IS NOT NULL "  # noqa: S608
-            f"UNION SELECT DISTINCT {_canon_src_sql('source_dataset_r', src_canon_map)} AS s FROM ({edge_sql}) WHERE source_dataset_r IS NOT NULL"
+            f"SELECT DISTINCT {su.canon_src_sql('source_dataset_l', src_canon_map, default_empty=None)} AS s FROM ({edge_sql}) WHERE source_dataset_l IS NOT NULL "  # noqa: S608
+            f"UNION SELECT DISTINCT {su.canon_src_sql('source_dataset_r', src_canon_map, default_empty=None)} AS s FROM ({edge_sql}) WHERE source_dataset_r IS NOT NULL"
         )
         qualify_edges = bool(has_ms and not _is_explicit_single_dedupe(cfg) and _clusters_fully_source_prefixed(con, c_ident, q_c_uid, edge_srcs, cfg=cfg))
         if qualify_edges:

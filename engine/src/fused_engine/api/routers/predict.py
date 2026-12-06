@@ -19,12 +19,12 @@ from fused_engine.api.deps import find_scored_parquets, get_current_store, looku
 from fused_engine.api.responses import CustomORJSONResponse
 from fused_engine.api.routers.dashboard import ClusterModelSnapshot, resolve_cached_cluster_metrics, snapshot_model_for_cluster_cache
 from fused_engine.blocking import extract_rule_sql, is_rule_enabled
-from fused_engine.cluster.runner import _model_version_variants, run_cluster_job
+from fused_engine.cluster.runner import run_cluster_job
 from fused_engine.jobs.manager import job_manager
 from fused_engine.predict import estimate_predict_resources, run_predict_job
 from fused_engine.schemas import ClusterRequest, JobSubmitResponse, PairsPreviewResponse, PredictRequest, PredictStatusResponse, PreflightRequest, PreflightResponse, ScoredPairPreviewItem
 from fused_engine.sqlutil import count_table_rows, describe_cols, escape_identifier, is_valid_parquet, resolve_active_clusters_table, resolve_input_tables, resolve_link_type, resolve_pair_id_col, table_exists
-from fused_engine.storage.models import Job, JobCheckpoint, canonical_model_version_id
+from fused_engine.storage.models import Job, JobCheckpoint, canonical_model_version_id, version_variants
 from fused_engine.storage.store import ProjectStore, find_scored_source_for_con
 
 if TYPE_CHECKING:
@@ -132,9 +132,9 @@ def _resolve_preflight_scored_table(store: ProjectStore, cfg: dict[str, Any], ex
         return "scored_pairs" if "scored_pairs" in existing else None
     mv_obj = store.get_active_or_latest_model()
     active_ver = mv_obj.version if mv_obj else (str(cfg["active_model_version"]) if cfg.get("active_model_version") else None)
-    variants = _model_version_variants(req_ver)
+    variants = version_variants(req_ver)
     cands = [f"scored_{v}" for v in variants]
-    if active_ver is not None and not set(variants).isdisjoint(_model_version_variants(active_ver)):
+    if active_ver is not None and not set(variants).isdisjoint(version_variants(active_ver)):
         cands.append("scored_pairs")
     return next((c for c in cands if c in existing), None)
 
@@ -268,7 +268,7 @@ def _is_pool_ready(store: ProjectStore, active_ver: str | None) -> bool:
     pool_files = [f for f in raw_pools if f.is_file() and is_valid_parquet(f)]
     if not pool_files or active_ver is None:
         return bool(pool_files)
-    ver_forms = set(_model_version_variants(active_ver))
+    ver_forms = set(version_variants(active_ver))
     tags = ver_forms | {f"review_pool_{v}" for v in ver_forms}
     has_ver_pool = any(re.match(r"^(?:review_pool_)?v\d+$", pf.stem) or any(re.match(r"^v\d+$", pt) for pt in pf.relative_to(store.project_dir).parts) for pf in pool_files)
     return any(any(t in pf.relative_to(store.project_dir).parts or pf.stem == t for t in tags) for pf in pool_files) if has_ver_pool else True

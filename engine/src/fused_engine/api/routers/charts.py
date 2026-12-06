@@ -16,7 +16,6 @@ from fused_engine.api.deps import fetch_records_by_uids, find_scored_source, get
 from fused_engine.api.responses import CustomORJSONResponse
 from fused_engine.api.routers.dashboard import has_blind_locked_holdout_round
 from fused_engine.cache import cache
-from fused_engine.cluster.runner import _model_version_variants
 from fused_engine.schemas import ChartCatalogItem, ChartResponse, ScorePairRequest
 from fused_engine.splink_layer._compat import drop_created_tables, drop_sdfs
 from fused_engine.splink_layer.predict import create_splink_linker
@@ -31,6 +30,7 @@ from fused_engine.splink_layer.training import (
     generate_unlinkables_chart,
 )
 from fused_engine.sqlutil import canonical_source_name, count_table_rows, project_select_sql, resolve_input_tables, resolve_link_type, resolve_project_seed, resolve_unique_id_col, table_exists
+from fused_engine.storage.models import version_variants
 from fused_engine.storage.store import ProjectStore
 
 router = APIRouter(prefix="/charts", tags=["Charts"], dependencies=[Depends(verify_token)])
@@ -178,7 +178,7 @@ def _build_profile_column_chart(store: ProjectStore, source_name: str | None, co
 def _load_persisted_session_chart(store: ProjectStore | None, model_version: str | None, kind: str) -> dict[str, Any] | None:
     if kind != "parameter_estimate_comparisons" or store is None or getattr(store, "in_memory", True) or not model_version:
         return None
-    for ver in _model_version_variants(model_version):
+    for ver in version_variants(model_version):
         chart_path = store.models_dir / ver / "session_charts.json"
         if chart_path.is_file():
             with contextlib.suppress(Exception):
@@ -200,7 +200,7 @@ def _collect_em_session_charts(sessions: Any) -> list[dict[str, Any]]:
 def _load_em_session_charts(store: ProjectStore, mv_version: str) -> list[dict[str, Any]]:
     if getattr(store, "in_memory", True):
         return []
-    for ver in _model_version_variants(mv_version):
+    for ver in version_variants(mv_version):
         chart_path = store.models_dir / ver / "session_charts.json"
         if not chart_path.is_file():
             continue

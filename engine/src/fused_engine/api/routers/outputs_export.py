@@ -14,12 +14,11 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 import pyarrow as pa
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 
 from fused_engine.api.deps import find_scored_parquets, get_current_store, prob, require_ident, verify_token, write_safe_text_export
 from fused_engine.cluster.incremental import _should_mount_active_clusters
-from fused_engine.cluster.runner import _model_version_variants, match_incremental_subgraph, persist_incremental_results, rollback_incremental_staging
+from fused_engine.cluster.runner import match_incremental_subgraph, persist_incremental_results, rollback_incremental_staging
 from fused_engine.export import collect_lineage_libraries, parse_survivorship_config, preview_golden_records, resolve_export_destination, run_export_job
 from fused_engine.export import execute_clusters_export_job as execute_clusters_export_job
 from fused_engine.ingest import _validate_source_file, get_effective_sources_dir, open_source_sql
@@ -48,7 +47,7 @@ from fused_engine.sqlutil import (
     validate_where_clause,
 )
 from fused_engine.storage.database import with_db_retry
-from fused_engine.storage.models import Job, Meta, ModelVersion, canonical_model_version_id
+from fused_engine.storage.models import Job, Meta, ModelVersion, canonical_model_version_id, resolve_model_version, version_variants
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
@@ -116,7 +115,7 @@ def get_model_package(model_version: str | None = Query(None), destination_path:
     mv = store.get_active_or_latest_model(req_mv)
     if req_mv is not None and mv is None:
         default_ver = canonical_model_version_id(str(cfg.get("active_model_version") or "v0001"))
-        if store.get_active_or_latest_model() is not None or canonical_model_version_id(req_mv) not in set(_model_version_variants(default_ver)):
+        if store.get_active_or_latest_model() is not None or canonical_model_version_id(req_mv) not in set(version_variants(default_ver)):
             raise prob(status.HTTP_404_NOT_FOUND, "MODEL_NOT_FOUND", f"Model version '{req_mv}' not found.", "Specify an existing model version or omit model_version.")
     prov = build_uk_rap_provenance(cfg, seed=mv.seed if mv is not None else None)
     target_version = (mv.version if mv else None) or req_mv or str(cfg.get("active_model_version", "v0001"))
@@ -175,9 +174,9 @@ def _resolve_incremental_uid_col(cols: list[str], cfg: dict[str, Any], source_na
 @with_db_retry()
 def _lookup_model_version(store: ProjectStore, target_mv: str, req_mv: str | None) -> tuple[str | None, float, int | None]:
     with store.get_sqlite_session() as s:
-        mv = next((m for ver in _model_version_variants(target_mv) if (m := s.get(ModelVersion, ver)) is not None), None) if target_mv else None
+        mv = resolve_model_version(s, target_mv) if target_mv else None
         if mv is None and not req_mv:
-            mv = s.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True))) or s.scalar(select(ModelVersion).order_by(ModelVersion.created_at.desc()))
+            mv = resolve_model_version(s, None, fallback_active=True)
         if mv is not None:
             return mv.version, float(mv.threshold_weight), _mv_cutoff(mv)
     return None, 0.0, None
@@ -188,7 +187,7 @@ def _has_versioned_clusters(con: Any) -> bool:
 
 
 def _find_versioned_clusters_table(con: Any, ver: str) -> str | None:
-    return next((t for v in _model_version_variants(ver) if SAFE_IDENTIFIER_REGEX.match(t := f"clusters_{v}") and table_exists(con, t)), None)
+    return next((t for v in version_variants(ver) if SAFE_IDENTIFIER_REGEX.match(t := f"clusters_{v}") and table_exists(con, t)), None)
 
 
 def _resolve_model_and_clusters_table(con: Any, store: ProjectStore, cfg: Mapping[str, Any], model_version: str | None, *, require_fresh: bool = False) -> tuple[str | None, float, str | None, str | None, int]:
@@ -219,7 +218,7 @@ def _resolve_incremental_model(con: Any, store: ProjectStore, cfg: Mapping[str, 
 
 
 def _resolve_incremental_edges_table(con: Any, store: ProjectStore, clusters_tbl: str, model_ver: str) -> str:
-    for v in _model_version_variants(model_ver):
+    for v in version_variants(model_ver):
         if SAFE_IDENTIFIER_REGEX.match(cand := f"scored_{v}") and table_exists(con, cand):
             return cand
     if _should_mount_active_clusters(store, clusters_tbl, model_ver):

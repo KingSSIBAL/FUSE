@@ -5,8 +5,8 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any, TypeGuard
 
-from fused_engine.cluster.runner import _model_version_variants
 from fused_engine.schemas.review_outputs import ConfidenceInterval95
+from fused_engine.storage.models import version_variants
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -547,11 +547,11 @@ def round_f1_and_delta(in_mv: ModelVersion | None, out_mv: ModelVersion | None, 
 
 
 def _paired_f1_override(left: ModelVersion, right: ModelVersion) -> tuple[float | None, float | None]:
-    if right.parent_version and str(right.parent_version) in set(_model_version_variants(str(left.version))):
+    if right.parent_version and str(right.parent_version) in set(version_variants(str(left.version))):
         base_r = finite_metric((right.metrics_json or {}).get("baseline_f1"))
         if base_r is not None:
             return base_r, evaluated_metric(right, "f1")
-    if left.parent_version and str(left.parent_version) in set(_model_version_variants(str(right.version))):
+    if left.parent_version and str(left.parent_version) in set(version_variants(str(right.version))):
         base_l = finite_metric((left.metrics_json or {}).get("baseline_f1"))
         if base_l is not None:
             return evaluated_metric(left, "f1"), base_l
