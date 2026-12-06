@@ -38,12 +38,27 @@ def _load_tool(name: str, filename: str) -> Any:
     return mod
 
 
-def _parse_ps1_modmap(ps1_text: str) -> dict[str, list[str]]:
-    block_match = re.search(r"\$modMap\s*=\s*@\{(.*?)\n\}", ps1_text, flags=re.DOTALL)
-    assert block_match is not None
-    entries = re.findall(r'^\s*"([^"]+)"\s*=\s*"([^"]+)"\s*$', block_match.group(1), flags=re.MULTILINE)
-    assert entries
-    return {mod: tests.split() for mod, tests in entries}
+def _load_ps1_modmap() -> dict[str, list[str]]:
+    proc = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(_REPO_ROOT / "tools/run_mutation.ps1"),
+            "-DumpModuleMap",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    raw: dict[str, str] = json.loads(proc.stdout)
+    assert raw
+    return {mod: tests.split() for mod, tests in raw.items()}
 
 
 def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: str = "2026-12-03") -> None:
@@ -498,8 +513,8 @@ def test_build_datasets_lf_seed_hashes_and_bench_poll_interval(tmp_path: Path) -
 
 
 def test_w3_s2_01_run_mutation_modmap_paths_and_wave2_coverage() -> None:
-    """Verify every tools/run_mutation.ps1 $modMap module/test exists on disk and includes PR #34 + Wave 2 files."""
-    modmap = _parse_ps1_modmap((_REPO_ROOT / "tools/run_mutation.ps1").read_text(encoding="utf-8"))
+    """Verify dynamically derived tools/run_mutation.ps1 module map exists on disk and includes PR #34 + Wave 2 files."""
+    modmap = _load_ps1_modmap()
     src_root = _REPO_ROOT / "engine/src/fused_engine"
     eng_root = _REPO_ROOT / "engine"
 
@@ -558,8 +573,8 @@ def test_w3_s2_01_run_mutation_modmap_paths_and_wave2_coverage() -> None:
 
 
 def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
-    """Verify nightly-assurance.yml stays within <= 18 mutate-py shards, <= 25 Windows runners, and covers all split leaf modules."""
-    modmap = _parse_ps1_modmap((_REPO_ROOT / "tools/run_mutation.ps1").read_text(encoding="utf-8"))
+    """Verify nightly-assurance.yml stays within <= 18 mutate-py shards, <= 25 Windows runners, and covers all runtime engine modules."""
+    modmap = _load_ps1_modmap()
     wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
     matrix_items: list[dict[str, str]] = wf["jobs"]["mutate-py"]["strategy"]["matrix"]["include"]
     ui_items: list[dict[str, str]] = wf["jobs"]["mutate-ui"]["strategy"]["matrix"]["include"]
@@ -606,6 +621,27 @@ def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
         "splink_layer/type_align",
     }
     assert leaf_siblings.issubset(nightly_mods)
+
+    # F-043 completeness check: every runtime module under engine/src/fused_engine/ must be covered.
+    src_root = _REPO_ROOT / "engine/src/fused_engine"
+    covered_leaf: set[str] = set()
+    for mod in nightly_mods:
+        if (src_root / mod).is_dir():
+            covered_leaf |= {
+                p.relative_to(src_root).with_suffix("").as_posix()
+                for p in (src_root / mod).rglob("*.py")
+                if p.name not in ("__init__.py", "__main__.py")
+            }
+        else:
+            covered_leaf.add(mod)
+    exempt_non_runtime = {"api/export_openapi"}
+    all_runtime_leaf = {
+        p.relative_to(src_root).with_suffix("").as_posix()
+        for p in src_root.rglob("*.py")
+        if p.name not in ("__init__.py", "__main__.py") and p.relative_to(src_root).parts[0] != "schemas"
+    } - exempt_non_runtime
+    missing_from_nightly = sorted(all_runtime_leaf - covered_leaf)
+    assert not missing_from_nightly, f"Runtime modules missing from nightly-assurance.yml: {missing_from_nightly}"
 
 
 def test_w3_s5_07_third_party_notices_portable_staging_and_release_gate() -> None:
@@ -819,3 +855,33 @@ def test_f011_f012_f022_f045_f105_tooling_and_sbom_regressions(tmp_path: Path) -
     rust_comps, _ = sbom_mod._collect_rust_components(_REPO_ROOT)
     rust_names = {c["name"] for c in rust_comps}
     assert "specta-typescript" not in rust_names
+
+
+def test_w4_f042_f043_f044_f049_f081_infra_and_lint_regressions() -> None:
+    """Verify F-042 SBOM pins SSoT, F-043 hook env & mutation script, F-044 splink.datasets ban, F-049 CSS split, F-081 TEMP sandbox."""
+    sbom_src = (_REPO_ROOT / "tools/generate_sbom.py").read_text(encoding="utf-8")
+    assert "_PINNED_RESOURCE_LICENSES" not in sbom_src
+    assert "v1.5.6" not in sbom_src
+
+    mut_ps1 = (_REPO_ROOT / "tools/run_mutation.ps1").read_text(encoding="utf-8")
+    assert "Resolve-DynamicModuleMap" in mut_ps1
+    assert "Start-HttpWorkerWithRetry" in mut_ps1
+    assert "[System.IO.Path]::GetTempPath()" in mut_ps1
+    assert 'Join-Path $repoRoot ".cr-tmp-' not in mut_ps1
+
+    hook_env = (_REPO_ROOT / "scripts/_hook_env.sh").read_text(encoding="utf-8")
+    assert "_add_path_dir()" in hook_env
+    assert "_ensure_dist_stub()" in hook_env
+    for hook in ("scripts/pre-commit", "scripts/pre-push"):
+        txt = (_REPO_ROOT / hook).read_text(encoding="utf-8")
+        assert "_hook_env.sh" in txt
+        assert "_add_path_dir()" not in txt
+
+    pyproject = tomllib.loads((_REPO_ROOT / "engine/pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["tool"]["ruff"]["line-length"] == 120
+    banned_api = pyproject["tool"]["ruff"]["lint"]["flake8-tidy-imports"]["banned-api"]
+    assert "splink.datasets" in banned_api
+
+    for css_name in ("styles.css", "article.css", "labs.css", "responsive.css"):
+        css_lines = (_REPO_ROOT / "site/assets" / css_name).read_text(encoding="utf-8").splitlines()
+        assert 0 < len(css_lines) <= 550, f"site/assets/{css_name} has {len(css_lines)} lines"

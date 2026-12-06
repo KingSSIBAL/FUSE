@@ -6,6 +6,7 @@
 
 mod collect;
 mod redact;
+mod sql_redact;
 mod zip;
 
 pub use collect::{

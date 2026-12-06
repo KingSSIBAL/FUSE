@@ -73,25 +73,19 @@ _PYTHON_LICENSE_OVERRIDES: dict[str, str] = {
     "igraph": "GPL-2.0-or-later",
 }
 
-_PINNED_RESOURCE_LICENSES: dict[str, str] = {
-    "resources/duckdb_extensions/v1.5.6/windows_amd64/splink_udfs.duckdb_extension": "MIT",
-    "resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension": "MIT",
-    "resources/labelling_tool/slt.js": "MIT",
-    "resources/labelling_tool/d3.js": "ISC",
-    "resources/labelling_tool/stdlib.js": "ISC",
-    "resources/labelling_tool/template.html": "MIT",
-    "resources/labelling_tool/LICENSE": "BSD-3-Clause AND ISC AND MIT AND Unlicense",
-    "resources/datasets/fake_1000.parquet": "MIT",
-    "resources/datasets/fake_1000_labels.parquet": "MIT",
-    "resources/datasets/historical_50k.parquet": "CC0-1.0 AND MIT",
-    "resources/datasets/febrl3.parquet": "MIT",
-    "resources/datasets/febrl4a.parquet": "MIT",
-    "resources/datasets/febrl4b.parquet": "MIT",
-    "resources/datasets/transactions_origin.parquet": "MIT",
-    "resources/datasets/transactions_destination.parquet": "MIT",
-    "resources/libraries/seed/company_legal_forms.csv": "GPL-3.0-or-later",
-    "resources/libraries/seed/person_given_names.csv": "GPL-3.0-or-later",
-    "resources/libraries/seed/address_terms.csv": "GPL-3.0-or-later",
+# Section defaults and non-default filename license overrides for resources pinned in tools/pins.toml.
+_PINNED_SECTION_LICENSES: dict[str, str] = {
+    "duckdb_extensions": "MIT",
+    "labelling_tool": "MIT",
+    "datasets": "MIT",
+    "libraries": "GPL-3.0-or-later",
+}
+
+_PINNED_FILENAME_LICENSES: dict[str, str] = {
+    "d3.js": "ISC",
+    "stdlib.js": "ISC",
+    "LICENSE": "BSD-3-Clause AND ISC AND MIT AND Unlicense",
+    "historical_50k.parquet": "CC0-1.0 AND MIT",
 }
 
 
@@ -368,10 +362,18 @@ def _collect_frontend_components(repo_root: Path) -> list[dict[str, Any]]:
     return fe
 
 
-def _resolve_pinned_license(resource_key: str) -> list[dict[str, Any]]:
-    if expr := _PINNED_RESOURCE_LICENSES.get(resource_key):
+def _resolve_pinned_license(section: str, resource_key: str) -> list[dict[str, Any]]:
+    expr = _PINNED_FILENAME_LICENSES.get(Path(resource_key).name) or _PINNED_SECTION_LICENSES.get(section)
+    if expr:
         return _to_cyclonedx_licenses(_normalize_spdx_expression(expr))
     return []
+
+
+def _expected_resource_pins(repo_root: Path) -> set[str]:
+    res_dir = repo_root / "resources"
+    if not res_dir.is_dir():
+        return set()
+    return {p.relative_to(repo_root).as_posix() for p in res_dir.rglob("*") if p.is_file()}
 
 
 def _require_sha256(value: object, label: str) -> str:
@@ -396,7 +398,9 @@ def _collect_runtime_pin(rt: object, *, unpinned_python: bool) -> dict[str, Any]
     return py_c
 
 
-def _collect_pinned(pins_toml: Path, *, unpinned_python: bool = False) -> list[dict[str, Any]]:
+def _collect_pinned(
+    pins_toml: Path, *, unpinned_python: bool = False, repo_root: Path = REPO_ROOT
+) -> list[dict[str, Any]]:
     pins = tomllib.loads(pins_toml.read_text(encoding="utf-8"))
     out: list[dict[str, Any]] = [_collect_runtime_pin(pins.get("runtime"), unpinned_python=unpinned_python)]
     schema_v = str(pins.get("schema_version", "1.0.0"))
@@ -424,10 +428,10 @@ def _collect_pinned(pins_toml: Path, *, unpinned_python: bool = False) -> list[d
                 "version": ver,
                 "hashes": [{"alg": "SHA-256", "content": sha}],
             }
-            if lics := _resolve_pinned_license(k):
+            if lics := _resolve_pinned_license(sec, k):
                 comp["licenses"] = lics
             out.append(comp)
-    missing = sorted(set(_PINNED_RESOURCE_LICENSES) - seen_resources)
+    missing = sorted(_expected_resource_pins(repo_root) - seen_resources)
     if missing:
         raise ValueError(f"Missing required resource pin(s) in {pins_toml.name}: {missing}")
     return out
@@ -475,7 +479,7 @@ def _validate_sbom_and_licenses(sbom: dict[str, Any]) -> None:
 def build_sbom(repo_root: Path = REPO_ROOT, *, unpinned_python: bool = False) -> dict[str, Any]:
     rust, app_version = _collect_rust_components(repo_root)
     fe = _collect_frontend_components(repo_root)
-    pinned = _collect_pinned(repo_root / "tools/pins.toml", unpinned_python=unpinned_python)
+    pinned = _collect_pinned(repo_root / "tools/pins.toml", unpinned_python=unpinned_python, repo_root=repo_root)
     py_comps = _collect_python_components(repo_root / "engine/uv.lock")
     all_c = [*pinned, *py_comps, *rust, *fe]
     deduped = list(

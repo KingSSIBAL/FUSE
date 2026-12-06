@@ -8,14 +8,16 @@
 
 mod common;
 
-use common::{read_zip_entries_with_py, require_python_interpreter, unique_temp_dir, ENV_LOCK};
+use common::{
+    read_zip_entries_with_py, require_python_interpreter, unique_temp_dir, MockHttpServer, ENV_LOCK,
+};
 use fuse_desktop_lib::diagnostics::{
     read_log_tail, scrub_json_log_line, scrub_sensitive_text, ENGINE_LOG_TAIL_BYTES,
 };
 use fuse_desktop_lib::supervisor::{
     drain_stderr_capped, parse_handshake_line, SupervisorError, MAX_HANDSHAKE_STDERR_LINES,
 };
-use fuse_desktop_lib::{build_diagnostics_bundle, is_valid_diagnostics_zip_path, EngineEndpoint};
+use fuse_desktop_lib::{build_diagnostics_bundle, is_valid_diagnostics_zip_path};
 use proptest::prelude::{
     any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest, ProptestConfig, Strategy,
 };
@@ -467,25 +469,10 @@ fn test_diagnostics_bundle_native_redacts_canaries_end_to_end() -> common::TestR
         ),
     )?;
     let out_zip = dir.join("bundle_check.zip");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    let reject = std::thread::spawn(move || {
-        if let Ok((s, _)) = listener.accept() {
-            drop(s);
-        }
-        listener
-    });
-    let ep = EngineEndpoint {
-        port,
-        token: tok.to_string(),
-        pid: 77,
-        base_url: format!("http://127.0.0.1:{port}/api/v1"),
-        version: "0.1.0".to_string(),
-    };
+    let reject_srv = MockHttpServer::spawn_drop_all()?;
+    let ep = reject_srv.endpoint(tok, 77);
     let built = build_diagnostics_bundle(&out_zip, &logs_dir, Some(&ep));
-    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
-    let held = reject.join().map_err(|_| "reject panicked")?;
-    drop(held);
+    drop(reject_srv);
     assert_eq!(built?, out_zip);
 
     let entries = read_zip_entries_with_py(&python, &out_zip)?;

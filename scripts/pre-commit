@@ -1,36 +1,9 @@
 #!/bin/sh
 set -e
-REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-cd "$REPO_ROOT"
-
-_add_path_dir() {
-    [ -n "$1" ] || return 0
-    _dir="$1"
-    if command -v cygpath >/dev/null 2>&1; then
-        _dir="$(cygpath -u "$_dir" 2>/dev/null || printf '%s' "$_dir")"
-    fi
-    [ -d "$_dir" ] || return 0
-    case ":$PATH:" in
-        *":$_dir:"*) ;;
-        *) PATH="$_dir:$PATH" ;;
-    esac
-}
-
-_add_path_dir "$HOME/.local/bin"
-_add_path_dir "$HOME/.cargo/bin"
-[ -n "${LOCALAPPDATA:-}" ] && _add_path_dir "$LOCALAPPDATA/pnpm"
-[ -n "${APPDATA:-}" ] && _add_path_dir "$APPDATA/npm"
-export PATH
-
-_resolve_bin() {
-    for _cand in "$@"; do
-        if _found="$(command -v "$_cand" 2>/dev/null)"; then
-            printf '%s\n' "$_found"
-            return 0
-        fi
-    done
-    printf '%s\n' "$1"
-}
+_HOOK_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+_REPO_TOP="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+# shellcheck source=scripts/_hook_env.sh
+if [ -f "$_HOOK_DIR/_hook_env.sh" ]; then . "$_HOOK_DIR/_hook_env.sh"; else . "$_REPO_TOP/scripts/_hook_env.sh"; fi
 
 STAGED="$(git diff --cached --name-only)"
 [ -z "$STAGED" ] && exit 0
@@ -53,8 +26,7 @@ if printf '%s\n' "$STAGED" | grep -qE '^apps/desktop/src-tauri/'; then
     _stub_dist=0
     if [ ! -d apps/desktop/dist ]; then
         _stub_dist=1
-        mkdir -p apps/desktop/dist
-        printf '<!doctype html><title>FUSE</title>\n' > apps/desktop/dist/index.html
+        _ensure_dist_stub
         trap 'rm -rf apps/desktop/dist' EXIT INT TERM
     fi
     "$CARGO_BIN" clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
