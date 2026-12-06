@@ -607,7 +607,7 @@ def _check_ast_node(n: Any) -> None:
             raise ReadOnlySQLViolationError("Replacement scans are prohibited")
     elif (
         (isinstance(n, exp.CTE) and not isinstance(n.this, (exp.Query, exp.Values)))
-        or (isinstance(n, exp.Column) and not getattr(n, "table", None) and not getattr(n.this, "quoted", False) and (n.name or "").strip().lower() == "table")
+        or (isinstance(n, exp.Column) and not getattr(n, "table", None) and not getattr(n.this, "quoted", False) and (n.name or "").strip().lower() in ("table", "current_schema"))
         or (isinstance(n, (exp.Summarize, exp.Describe)) and not isinstance(n.this, (exp.Table, exp.Query, exp.Values)))
     ):
         raise ReadOnlySQLViolationError("Replacement scans are prohibited")

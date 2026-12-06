@@ -885,7 +885,7 @@ def test_f017_normalize_lr_suffix_ast_guards_empty_whitespace_and_known_cols() -
 
 def test_f055_readonly_sql_blocks_duckdb_pragma_and_session_metadata_functions() -> None:
     """Verify F-055: validate_read_only_sql blocks all duckdb_*, pragma_*, current_query, and session introspection functions."""
-    for ok_sql in ("SELECT current_date, current_timestamp", "SELECT duckdb_score, pragma_flag FROM t"):
+    for ok_sql in ("SELECT current_date, current_timestamp", "SELECT duckdb_score, pragma_flag FROM t", 'SELECT t.current_schema, "current_schema" FROM t'):
         assert su.validate_read_only_sql(ok_sql) is not None
 
     blocked_queries = (
@@ -906,6 +906,7 @@ def test_f055_readonly_sql_blocks_duckdb_pragma_and_session_metadata_functions()
         "SELECT current_transaction_id()",
         "SELECT current_database()",
         "SELECT current_schema()",
+        "SELECT current_schema",
         "SELECT current_catalog()",
         "SELECT current_catalog",
         "SELECT current_schemas(true)",

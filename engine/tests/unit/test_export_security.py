@@ -313,9 +313,11 @@ def test_f052_owasp_column_headers_and_vt_ff_nbsp_cell_prefixes(tmp_path: Path) 
         pq_out = export_mod.export_to_parquet(tmp_path / "f052.parquet", con=con, table_name="f052_tbl", sanitize_formulas=True)
         assert [f.name for f in pq.read_schema(pq_out)] == ["=INT_HDR", " +CMD()", "\x0b@SUM", "\u00a0-NEG", "safe_col"]
 
-        # Empty clusters fallback also sanitizes dangerous column headers for CSV
-        fb_sql = export_mod._build_export_select_sql(con, "clusters", "csv", ["=evil_hdr", "id"], None, True, None)
+        # Empty clusters fallback also sanitizes dangerous column headers for CSV (incl. interleaved whitespace + ZWSP/BOM)
+        fb_sql = export_mod._build_export_select_sql(con, "clusters", "csv", ["=evil_hdr", " \u200b=CMD()", "\u00a0\ufeff=CMD()", "id"], None, True, None)
         assert '"\'=evil_hdr"' in fb_sql
+        assert '"\' \u200b=CMD()"' in fb_sql
+        assert '"\'\u00a0\ufeff=CMD()"' in fb_sql
     finally:
         con.close()
 

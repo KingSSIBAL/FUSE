@@ -38,8 +38,7 @@ EXCEL_MAX_DATA_ROWS = 1_048_575
 _SP = "('=','+','-','@',CHR(9),CHR(10),CHR(11),CHR(12),CHR(13))"
 _OPS = "('=','+','-','@')"
 _WS_CHARS = "' ' || CHR(9) || CHR(10) || CHR(11) || CHR(12) || CHR(13) || CHR(160) || CHR(8203) || CHR(12288) || CHR(65279)"
-_HEADER_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n", "\x0b", "\x0c")
-_HEADER_FORMULA_OPS = ("=", "+", "-", "@")
+_HEADER_FORMULA_RE = re.compile(r"^(?:[=+\-@\t\r\n\x0b\x0c]|[\s\u200b\ufeff]*[=+\-@])")
 _BAD_SHEET_RE, _BAD_FILE_RE = re.compile(r"[\\/?*:\[\]]"), re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _BAD_EXPORT_PART_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
 _VALID_PARQUET_COMPRESSIONS = frozenset({"ZSTD", "SNAPPY", "GZIP", "UNCOMPRESSED", "BROTLI", "LZ4"})
@@ -78,9 +77,7 @@ _SCALAR_STR_RE = re.compile(r"(?:N?VAR)?CHAR(?:\(\d+\))?|BPCHAR|TEXT|STRING")
 
 
 def _sanitize_header_name(col: str) -> str:
-    if col and (col.startswith(_HEADER_FORMULA_PREFIXES) or col.lstrip("\ufeff\u200b").lstrip().startswith(_HEADER_FORMULA_OPS)):
-        return f"'{col}"
-    return col
+    return f"'{col}" if col and _HEADER_FORMULA_RE.match(col) else col
 
 
 def _quote_export_ident(col: str) -> str:

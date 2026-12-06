@@ -545,4 +545,6 @@ def test_f056_import_csv_enforces_extension_allowlist_and_vt_ff_formula_sanitiza
     assert lib_mod._sanitize_formula("\x0c+1") == "'\x0c+1"
     assert lib_mod._sanitize_formula("\u00a0=HYPERLINK()") == "'\u00a0=HYPERLINK()"
     assert lib_mod._sanitize_formula("\ufeff@SUM(1)") == "'\ufeff@SUM(1)"
+    assert lib_mod._sanitize_formula(" \u200b=CMD()") == "' \u200b=CMD()"
+    assert lib_mod._sanitize_formula("\u00a0\ufeff=CMD()") == "'\u00a0\ufeff=CMD()"
     assert lib_mod._sanitize_formula("\u00a0safe") == "\u00a0safe"
