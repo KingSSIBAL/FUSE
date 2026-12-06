@@ -61,7 +61,11 @@ def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: 
     (root / "CITATION.cff").write_text(f'cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nversion: "{version}"\ndate-released: "{rel_date}"\nlicense: "GPL-3.0-or-later"\n', encoding="utf-8")
     (root / "site/cite.html").write_text(f'<pre id="cff-download-source">\nversion: "{version}"\ndate-released: "{rel_date}"\n</pre>\n', encoding="utf-8")
     (root / "site/assets/citation-studio.js").write_text(f'const CFF = `\nversion: "{version}"\ndate-released: "{rel_date}"\n`;\n', encoding="utf-8")
-    (root / "site/index.html").write_text(f"<span>Published {rel_date}</span>\n", encoding="utf-8")
+    major_minor = ".".join(version.split(".")[:2])
+    (root / "site/index.html").write_text(f'<span class="version-pill">v{version}</span><span>Published {rel_date}</span>\n', encoding="utf-8")
+    (root / "site/benchmarks.html").write_text(f'<span class="version-pill">v{version}</span>\n', encoding="utf-8")
+    (root / "SECURITY.md").write_text(f"| `{major_minor}.x` | :white_check_mark: Yes |\n| `< {major_minor}.0` | :x: No |\n", encoding="utf-8")
+    (root / "THIRD_PARTY_NOTICES.txt").write_text(f"FUSE — Version {version}\n", encoding="utf-8")
 
 
 def _html_page(filename: str, title: str, h1: str, *, lab_id: str | None = None, extra_body: str = "", extra_head: str = "") -> str:
@@ -99,6 +103,9 @@ def test_check_drift_real_repo_and_synthetic_happy_path(tmp_path: Path) -> None:
     drift = _load_tool("fuse_test_check_drift", "check_drift.py")
     assert drift.check_version_parity(_REPO_ROOT) == "0.4.0"
 
+    _write_synthetic_version_tree(tmp_path, version="0.5.1", rel_date="2026-12-06")
+    assert drift.check_version_parity(tmp_path) == "0.5.1"
+
     _write_synthetic_version_tree(tmp_path, version="1.2.3", rel_date="2026-12-03")
     assert drift.check_version_parity(tmp_path) == "1.2.3"
 
@@ -128,6 +135,21 @@ def test_check_drift_version_and_citation_failure_modes(tmp_path: Path) -> None:
     _write_synthetic_version_tree(tmp_path)
     (tmp_path / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text('<assembly xmlns="urn:schemas-microsoft-com:asm.v1"><assemblyIdentity version="0.3.1.0" name="FUSE"/></assembly>', encoding="utf-8")
     with pytest.raises(RuntimeError, match="windows-app-manifest"):
+        drift.check_version_parity(tmp_path)
+
+    _write_synthetic_version_tree(tmp_path)
+    (tmp_path / "site/benchmarks.html").write_text('<span class="version-pill">v0.2.0</span>\n', encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"Docs/site version parity drift.*site/benchmarks\.html"):
+        drift.check_version_parity(tmp_path)
+
+    _write_synthetic_version_tree(tmp_path)
+    (tmp_path / "SECURITY.md").write_text("| `0.2.x` | :white_check_mark: Yes |\n| `< 0.2.0` | :x: No |\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"Docs/site version parity drift.*SECURITY\.md"):
+        drift.check_version_parity(tmp_path)
+
+    _write_synthetic_version_tree(tmp_path)
+    (tmp_path / "THIRD_PARTY_NOTICES.txt").write_text("FUSE — Version 0.2.0\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"Docs/site version parity drift.*THIRD_PARTY_NOTICES\.txt"):
         drift.check_version_parity(tmp_path)
 
     _write_synthetic_version_tree(tmp_path, version="0.3")
@@ -428,7 +450,15 @@ def test_w3_s2_01_run_mutation_modmap_paths_and_wave2_coverage() -> None:
         "cluster/incremental_subgraph",
         "api/routers/dashboard_curves",
         "api/routers/dashboard_holdout",
+        "api/routers/dashboard_holdout_context",
+        "api/routers/dashboard_holdout_errors",
+        "api/routers/dashboard_holdout_eval",
         "api/routers/dashboard_report",
+        "api/routers/outputs_bridges",
+        "api/routers/outputs_clusters",
+        "api/routers/outputs_export",
+        "api/routers/projects_crud",
+        "api/routers/projects_query",
         "api/routers/dashboard_stats",
         "api/routers/review_common",
         "api/routers/review_labels",
@@ -447,14 +477,21 @@ def test_w3_s2_01_run_mutation_modmap_paths_and_wave2_coverage() -> None:
 
 
 def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
-    """Verify nightly-assurance.yml shards review into 0/3..2/3 and mutates all Wave 2 split leaf modules."""
+    """Verify nightly-assurance.yml stays within <= 18 mutate-py shards, <= 25 Windows runners, and covers all split leaf modules."""
     modmap = _parse_ps1_modmap((_REPO_ROOT / "tools/run_mutation.ps1").read_text(encoding="utf-8"))
     wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
     matrix_items: list[dict[str, str]] = wf["jobs"]["mutate-py"]["strategy"]["matrix"]["include"]
-    assert 0 < len(matrix_items) < 256
+    ui_items: list[dict[str, str]] = wf["jobs"]["mutate-ui"]["strategy"]["matrix"]["include"]
+    rust_shards: list[str] = wf["jobs"]["mutate-rust"]["strategy"]["matrix"]["shard"]
+    assert 0 < len(matrix_items) <= 18
+    assert 1 + len(matrix_items) + len(ui_items) + len(rust_shards) <= 25
 
     review_shards = {str(it["shard"]) for it in matrix_items if it["module"] == "review"}
-    assert review_shards == {"0/3", "1/3", "2/3"}
+    assert review_shards == {"0/2", "1/2"}
+
+    notify = wf["jobs"]["notify-failure"]
+    assert notify["permissions"] == {"issues": "write"}
+    assert "failure()" in str(notify["if"])
 
     nightly_mods = {tok.strip() for it in matrix_items for tok in str(it["module"]).split(",") if tok.strip()}
     assert nightly_mods.issubset(modmap.keys())
@@ -467,8 +504,16 @@ def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
         "cluster/incremental_subgraph",
         "api/routers/dashboard_curves",
         "api/routers/dashboard_holdout",
+        "api/routers/dashboard_holdout_context",
+        "api/routers/dashboard_holdout_errors",
+        "api/routers/dashboard_holdout_eval",
         "api/routers/dashboard_report",
         "api/routers/dashboard_stats",
+        "api/routers/outputs_bridges",
+        "api/routers/outputs_clusters",
+        "api/routers/outputs_export",
+        "api/routers/projects_crud",
+        "api/routers/projects_query",
         "api/routers/review_common",
         "api/routers/review_labels",
         "api/routers/review_oracle",
@@ -550,3 +595,65 @@ def test_check_drift_bundle_only_runs_without_third_party_packages(tmp_path: Pat
     script = f"import sys; sys.path.insert(0, {str(tools_dir)!r}); import check_drift; from pathlib import Path; check_drift.check_bundle_budget(Path({str(tmp_path)!r}))"
     proc = subprocess.run([sys.executable, "-S", "-c", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_check_splink_compat_catches_aliased_settings_dict_setattr_and_private_containers(tmp_path: Path) -> None:
+    """Verify check_splink_compat.py catches aliased _settings_obj, .__dict__[...]=, setattr/delattr, and private container writes."""
+    mod = _load_tool("fuse_test_splink_compat_v05", "check_splink_compat.py")
+    assert mod.scan_splink_compat(_REPO_ROOT / "engine" / "src" / "fused_engine") == []
+
+    pkg = tmp_path / "pkg"
+    (pkg / "splink_layer").mkdir(parents=True)
+    (pkg / "splink_layer" / "_compat.py").write_text(
+        "def bad_compat(lnk, other):\n"
+        "    so = get_settings_obj(lnk)\n"
+        "    cms = getattr(so, 'core_model_settings', None)\n"
+        "    cms.probability_two_random_records_match = 0.5\n"
+        "    ns = getattr(so, '__dict__', None)\n"
+        "    ns['_probability_two_random_records_match'] = 0.5\n"
+        "    other.__dict__['x'] = 1\n"
+        "    other.__dict__.update({'y': 2})\n"
+        "    for cmp in so.comparisons:\n"
+        "        for lv in cmp.comparison_levels:\n"
+        "            setattr(lv, '_m_probability', 0.9)\n"
+        "            delattr(lv, '_u_probability')\n"
+        "    c = getattr(lnk, '_intermediate_table_cache', None)\n"
+        "    c['__splink__df_tf_a'] = 1\n"
+        "    del c['__splink__df_tf_a']\n"
+        "    c.clear()\n"
+        "    s = lnk._em_training_sessions\n"
+        "    s.extend([1])\n"
+        "    s += [2]\n"
+        "    lnk._em_training_sessions = []\n"
+        "    setattr(lnk, '_intermediate_table_cache', {})\n"
+        "    delattr(s, 'x')\n"
+        "    v = vars(other)\n"
+        "    v['z'] = 3\n"
+        "    c2 = getattr(lnk, '_intermediate_table_cache', None) or {}\n"
+        "    c2['k'] = 9\n"
+        "    so += 1\n"
+        "    _ = [setattr(lv2, '_m_probability', 0.5) for cmp2 in so.comparisons for lv2 in cmp2.comparison_levels]\n"
+        "async def bad_async(lnk):\n"
+        "    so = get_settings_obj(lnk)\n"
+        "    async for cmp3 in so.comparisons:\n"
+        "        cmp3.bad = 1\n",
+        encoding="utf-8",
+    )
+    issues = mod.scan_splink_compat(pkg)
+    assert any("forbidden mutation of '_settings_obj' attribute 'probability_two_random_records_match'" in i for i in issues)
+    assert any("forbidden mutation of '_settings_obj' item" in i for i in issues)
+    assert any("forbidden mutation of '__dict__'" in i for i in issues)
+    assert any("forbidden mutation of '__dict__' via '.update()'" in i for i in issues)
+    assert any("forbidden setattr on '_settings_obj'" in i for i in issues)
+    assert any("forbidden delattr on '_settings_obj'" in i for i in issues)
+    assert any("forbidden mutation of '_intermediate_table_cache'" in i for i in issues)
+    assert any("forbidden mutation of '_intermediate_table_cache' via '.clear()'" in i for i in issues)
+    assert any("forbidden mutation of '_em_training_sessions' via '.extend()'" in i for i in issues)
+    assert any("forbidden mutation of '_em_training_sessions'" in i for i in issues)
+    assert any("forbidden setattr on '_intermediate_table_cache'" in i for i in issues)
+    assert any("forbidden delattr on '_em_training_sessions'" in i for i in issues)
+    assert sum("forbidden mutation of '__dict__'" in i for i in issues) >= 3
+    assert sum("forbidden mutation of '_intermediate_table_cache'" in i for i in issues) >= 4
+    assert any(i.endswith("forbidden mutation of '_settings_obj'") for i in issues)
+    assert sum("forbidden setattr on '_settings_obj'" in i for i in issues) >= 2
+    assert any("forbidden mutation of '_settings_obj' attribute 'bad'" in i for i in issues)

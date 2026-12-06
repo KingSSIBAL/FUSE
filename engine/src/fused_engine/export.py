@@ -6,11 +6,12 @@ import json
 import math
 import ntpath
 import os
+import random
 import re
 import uuid
 from collections import Counter
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any
@@ -22,6 +23,7 @@ from fused_engine import sqlutil as su
 from fused_engine.cluster.incremental import _clusters_uid_sql, _configured_source_canon_map, _model_version_variants, _qualify_uid_sql
 from fused_engine.cluster.runner import resolve_clusters_uid_col
 from fused_engine.ingest import _WIN_DEV_RE, ensure_excel_extension
+from fused_engine.schemas.project_config import SurvivorshipConfig
 from fused_engine.storage.database import with_db_retry
 from fused_engine.storage.models import ModelVersion, Synonym
 from fused_engine.storage.store import find_scored_source_for_con
@@ -224,6 +226,7 @@ def write_guild_lineage_json(destination_path: P, store: Any = None, metadata: A
         "link_mode": cfg.get("link_mode", "dedupe_only"),
         "active_model_version": mv_ver or cfg.get("active_model_version", "v0001"),
         "libraries_snapshot": collect_lineage_libraries(store, cfg),
+        "survivorship_rules": dict(surv) if isinstance((surv := cfg.get("survivorship")), Mapping) else None,
         **{k: pr.get(k) for k in ("settings_hash16", "seed", "splink_version", "duckdb_version")},
     }
     sidecar = dest.with_name(f"{dest.name}.lineage.json")
@@ -284,7 +287,7 @@ def _build_export_select_sql(cur: Any, tbl: str, fmt: str, cols: Any, where: str
     return f"SELECT {', '.join(proj)} FROM {esc_t}{w_sql}"  # noqa: S608
 
 
-def _write_atomic_export(cur: Any, sql: str, dest: Path, fmt: str, opts: str, store: Any, *, model_version: Any = None) -> Path:
+def _write_atomic_export(cur: Any, sql: str, dest: Path, fmt: str, opts: str, store: Any, *, model_version: Any = None, lineage_metadata: Mapping[str, Any] | None = None) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if fmt == "xlsx":
         ensure_excel_extension(cur)
@@ -297,7 +300,7 @@ def _write_atomic_export(cur: Any, sql: str, dest: Path, fmt: str, opts: str, st
             part.unlink(missing_ok=True)
         raise
     if store is not None:
-        write_guild_lineage_json(dest, store=store, metadata={"export_format": fmt}, model_version=model_version)
+        write_guild_lineage_json(dest, store=store, metadata={"export_format": fmt, **(lineage_metadata or {})}, model_version=model_version)
     return dest
 
 
@@ -319,7 +322,7 @@ def _run_export(dest_in: P, fmt: str, opts: str, **kw: Any) -> Path:
             tbl = tmp_lbl = _materialize_sqlite_labels_temp(cur, store)
         sql = _build_export_select_sql(cur, tbl, fmt, kw.get("columns"), where, bool(kw.get("sanitize_formulas", False)), kw.get("raw_columns"), skip_excel_count_check=bool(kw.get("skip_excel_count_check", False)))
         dest = Path(dest_in).resolve() if kw.get("prevalidated_dest") else resolve_export_destination(dest_in, store)
-        return _write_atomic_export(cur, sql, dest, fmt, opts, store, model_version=kw.get("model_version"))
+        return _write_atomic_export(cur, sql, dest, fmt, opts, store, model_version=kw.get("model_version"), lineage_metadata=kw.get("lineage_metadata"))
     finally:
         if tmp_lbl is not None:
             su.drop_rel(cur, tmp_lbl)
@@ -377,51 +380,75 @@ def _save_export_resolved_path(store: Any, job_id: str, resolved_path: Path) -> 
     _persist()
 
 
+def _resolve_target_export_table(cur: Any, store: Any, p: Mapping[str, Any]) -> tuple[str, str | None, dict[str, Any], dict[str, Any] | None]:
+    exp_type, raw_mv = p.get("export_type"), p.get("model_version")
+    if exp_type == "golden_records":
+        tmp_tbl, meta = _materialize_golden_records_temp(cur, store, raw_mv, p.get("include_conflict_audit"), p.get("columns"))
+        return tmp_tbl, tmp_tbl, meta, None
+    if exp_type == "posterior_mi":
+        raw_m = p.get("mi_imputations")
+        tmp_tbl, pooled, meta = _materialize_posterior_mi_temp(cur, store, raw_mv, 20 if raw_m is None else int(raw_m))
+        return tmp_tbl, tmp_tbl, meta, pooled
+    if p.get("table_name"):
+        target_table = str(p["table_name"])
+    elif exp_type == "labels":
+        target_table = "labels"
+    elif exp_type == "pairs":
+        target_table = _resolve_versioned_export_table(cur, "scored", "scored_pairs", raw_mv)
+    elif exp_type in (None, "clusters", "excel"):
+        target_table = _resolve_versioned_export_table(cur, "clusters", "clusters", raw_mv)
+    else:
+        target_table = str(exp_type)
+    return su.resolve_active_clusters_table(cur, target_table) or target_table, None, {}, None
+
+
+def _dispatch_export_format(fmt: str, exp_type: Any, base_kw: dict[str, Any], p: Mapping[str, Any]) -> Path:
+    default_san = True
+    if fmt in ("excel", "xlsx") or str(exp_type or "").lower() == "excel":
+        return export_to_excel(**base_kw, sanitize_formulas=bool(p.get("sanitize_formulas", default_san)))
+    if fmt in ("csv", "tsv"):
+        return export_to_csv(**base_kw, sanitize_formulas=bool(p.get("sanitize_formulas", default_san)), delimiter="\t" if fmt == "tsv" else ",")
+    if fmt == "parquet":
+        san_pq = bool(p.get("sanitize_formulas", exp_type in ("golden_records", "posterior_mi")))
+        return export_to_parquet(**base_kw, sanitize_formulas=san_pq)
+    raise ValueError(f"Unsupported export format: {p.get('format')}")
+
+
 def run_export_job(ctx: Any) -> Path:
     store, p = ctx.store, ctx.params
     exp_type, raw_mv = p.get("export_type"), p.get("model_version")
     ctx.report_progress(0, 100)
     cur = ctx.get_duckdb_cursor()
+    tmp_tbl: str | None = None
     try:
         dest = resolve_export_destination(p["destination_path"], store)
         fmt = str(p.get("format") or "parquet").lower()
-        if p.get("table_name"):
-            target_table = str(p["table_name"])
-        elif exp_type == "labels":
-            target_table = "labels"
-        elif exp_type == "pairs":
-            target_table = _resolve_versioned_export_table(cur, "scored", "scored_pairs", raw_mv)
-        elif exp_type in (None, "clusters", "excel"):
-            target_table = _resolve_versioned_export_table(cur, "clusters", "clusters", raw_mv)
-        else:
-            target_table = str(exp_type)
-        actual_table = su.resolve_active_clusters_table(cur, target_table) or target_table
+        actual_table, tmp_tbl, lineage_meta, rubin_pooled = _resolve_target_export_table(cur, store, p)
         ctx.report_progress(30, 100)
         base_kw: dict[str, Any] = {
             "destination_path": dest,
             "store": store,
             "con": cur,
             "table_name": actual_table,
-            "columns": p.get("columns"),
+            "columns": None if exp_type in ("golden_records", "posterior_mi") else p.get("columns"),
             "where_clause": p.get("where_clause"),
             "skip_excel_count_check": bool(p.get("_excel_count_checked", False)),
             "model_version": raw_mv,
             "prevalidated_dest": True,
+            "lineage_metadata": lineage_meta or None,
         }
-        if fmt in ("excel", "xlsx") or str(exp_type or "").lower() == "excel":
-            out = export_to_excel(**base_kw, sanitize_formulas=bool(p.get("sanitize_formulas", True)))
-        elif fmt in ("csv", "tsv"):
-            out = export_to_csv(**base_kw, sanitize_formulas=bool(p.get("sanitize_formulas", True)), delimiter="\t" if fmt == "tsv" else ",")
-        elif fmt == "parquet":
-            out = export_to_parquet(**base_kw)
-        else:
-            raise ValueError(f"Unsupported export format: {p.get('format')}")
+        out = _dispatch_export_format(fmt, exp_type, base_kw, p)
+        if rubin_pooled is not None:
+            _write_rubin_pooled_sidecar(out, rubin_pooled)
         _save_export_resolved_path(store, str(getattr(ctx, "job_id", "") or ""), out)
         with suppress(Exception):
             store.mark_stage_done("export")
         ctx.report_progress(100, 100)
         return out
     finally:
+        if tmp_tbl is not None:
+            with suppress(Exception):
+                su.drop_rel(cur, tmp_tbl)
         with suppress(Exception):
             cur.close()
 
@@ -547,6 +574,8 @@ def _check_excel_cluster_row_limit(con: Any, tbl: str, orig_params: Mapping[str,
 def execute_clusters_export_job(ctx: Any) -> Path:
     view_name: str | None = None
     orig_params = dict(ctx.params or {})
+    if orig_params.get("export_type") in ("golden_records", "posterior_mi"):
+        return run_export_job(ctx)
     raw_mv = str(orig_params["model_version"]) if orig_params.get("model_version") else None
     excel_checked = False
     try:
@@ -697,3 +726,426 @@ def pool_rubin_rules(estimates: Sequence[float], within_variances: Sequence[floa
             if math.isfinite(cand):
                 df = cand
     return {"q_bar": q_bar, "u_bar": u_bar, "b_var": b_var, "t_var": t_var, "se": se, "df": df}
+
+
+_SURVIVORSHIP_META_COLS = frozenset({"cluster_id", "unique_id", "source_dataset", "min_weight", "max_weight", "mean_weight"})
+
+
+def parse_survivorship_config(cfg: Mapping[str, Any] | None) -> SurvivorshipConfig:
+    raw = (cfg or {}).get("survivorship")
+    if isinstance(raw, SurvivorshipConfig):
+        return raw
+    if isinstance(raw, Mapping):
+        return SurvivorshipConfig.model_validate(dict(raw))
+    return SurvivorshipConfig()
+
+
+def _resolve_source_priority_value(records: Sequence[Mapping[str, Any]], col: str, priority: Sequence[str], fallback: Any) -> Any:
+    rank_map = {s.strip().lower(): i for i, s in enumerate(priority)}
+    ranked = [(rank_map.get(str(r.get("source_dataset") or "").strip().lower(), len(rank_map)), r.get(col)) for r in records if r.get(col) is not None]
+    return min(ranked, key=lambda t: (t[0], _canon_tie_key(t[1])))[1] if ranked else fallback
+
+
+def _resolve_column_strategy_value(records: Sequence[Mapping[str, Any]], col: str, strategy: str, priority: Sequence[str], medoid_val: Any) -> Any:
+    if strategy in ("medoid", "fd_mpd"):
+        return medoid_val
+    if strategy == "source_priority":
+        return _resolve_source_priority_value(records, col, priority, medoid_val)
+    non_null = [r.get(col) for r in records if r.get(col) is not None]
+    if not non_null:
+        return None
+    if strategy == "most_frequent":
+        cnts, origs = _column_value_counts(records, (col,))
+        best_fk = min(cnts[col], key=lambda fk: (-cnts[col][fk], _canon_tie_key(origs[col][fk])))
+        return origs[col][best_fk]
+    if strategy == "most_complete":
+        return min(non_null, key=lambda v: (-len(str(v)), _canon_tie_key(v)))
+    return non_null[-1]
+
+
+def _collect_valid_fd_tuples_sql(cur: Any, tbl: str, fd_groups: Sequence[Sequence[str]], attr_set: frozenset[str]) -> dict[tuple[str, ...], list[tuple[Any, ...]]]:
+    valid_by_grp: dict[tuple[str, ...], list[tuple[Any, ...]]] = {}
+    q_tbl = su.escape_identifier(tbl)
+    for grp in fd_groups:
+        g_cols = tuple(c for c in grp if c in attr_set)
+        if len(g_cols) < 2:
+            continue
+        q_cols = ", ".join(su.escape_identifier(c) for c in g_cols)
+        not_null = " AND ".join(f"{su.escape_identifier(c)} IS NOT NULL" for c in g_cols)
+        rows = cur.execute(f"SELECT {q_cols}, COUNT(*)::BIGINT AS cnt FROM {q_tbl} WHERE {not_null} GROUP BY {q_cols}").fetchall()  # noqa: S608
+        by_det: dict[Any, list[tuple[int, tuple[Any, ...]]]] = {}
+        for row in rows:
+            vals, cnt = tuple(row[:-1]), int(row[-1])
+            by_det.setdefault(_freeze_hashable(vals[0]), []).append((cnt, vals))
+        if by_det:
+            best = [min(cands, key=lambda item: (-item[0], tuple(_canon_tie_key(v) for v in item[1])))[1] for cands in by_det.values()]
+            valid_by_grp[g_cols] = sorted(best, key=lambda t: tuple(_canon_tie_key(v) for v in t))
+    return valid_by_grp
+
+
+def _collect_column_conflicts(records: Sequence[Mapping[str, Any]], attr_cols: Sequence[str], golden: Mapping[str, Any], surv_cfg: SurvivorshipConfig) -> list[dict[str, Any]]:
+    conflicts: list[dict[str, Any]] = []
+    for col in attr_cols:
+        uniq: dict[Any, Any] = {}
+        for rec in records:
+            if (val := rec.get(col)) is not None:
+                uniq.setdefault(_freeze_hashable(val), val)
+        if len(uniq) > 1:
+            strat = surv_cfg.column_strategies.get(col, surv_cfg.default_strategy)
+            cands = sorted(uniq.values(), key=_canon_tie_key)
+            conflicts.append({"column": col, "strategy": strat, "chosen": golden.get(col), "candidates": cands})
+    return conflicts
+
+
+def resolve_cluster_golden_record(
+    records: Sequence[Mapping[str, Any]], attr_cols: Sequence[str], surv_cfg: SurvivorshipConfig, valid_fd_by_group: Mapping[tuple[str, ...], Sequence[tuple[Any, ...]]] | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if not attr_cols:
+        return {}, []
+    golden = resolve_golden_record_fd_mpd(records, attr_cols, valid_fd_tuples=None)
+    for g_cols, fds in (valid_fd_by_group or {}).items():
+        if fds and all(c in golden for c in g_cols):
+            golden.update(resolve_golden_record_fd_mpd(records, g_cols, valid_fd_tuples=fds))
+    for col in attr_cols:
+        strat = surv_cfg.column_strategies.get(col, surv_cfg.default_strategy)
+        if strat not in ("medoid", "fd_mpd"):
+            golden[col] = _resolve_column_strategy_value(records, col, strat, surv_cfg.source_priority, golden[col])
+    return golden, _collect_column_conflicts(records, attr_cols, golden, surv_cfg)
+
+
+def _deterministic_cluster_order_sql(cols: Sequence[str]) -> str:
+    low = {c.lower(): c for c in cols}
+    order_cols = [su.escape_identifier(low[k]) for k in ("cluster_id", "source_dataset", "unique_id") if k in low]
+    return f" ORDER BY {', '.join(order_cols)}" if order_cols else ""
+
+
+def _group_cluster_rows(cur: Any, tbl: str, cluster_ids: Sequence[str] | None = None) -> tuple[list[str], list[str], dict[str, list[dict[str, Any]]]]:
+    cols = su.describe_cols(cur, tbl)
+    q_cols = ", ".join(su.escape_identifier(c) for c in cols)
+    order_sql = _deterministic_cluster_order_sql(cols)
+    if cluster_ids is not None:
+        if not cluster_ids:
+            return cols, [c for c in cols if c.lower() not in _SURVIVORSHIP_META_COLS], {}
+        in_sql = ", ".join(su.sql_str(cid) for cid in cluster_ids)
+        raw_rows = cur.execute(f"SELECT {q_cols} FROM {su.escape_identifier(tbl)} WHERE CAST(cluster_id AS VARCHAR) IN ({in_sql}){order_sql}").fetchall()  # noqa: S608
+    else:
+        raw_rows = cur.execute(f"SELECT {q_cols} FROM {su.escape_identifier(tbl)}{order_sql}").fetchall()  # noqa: S608
+    attr_cols = [c for c in cols if c.lower() not in _SURVIVORSHIP_META_COLS]
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for raw in raw_rows:
+        row = dict(zip(cols, raw, strict=True))
+        cid = str(row.get("cluster_id") if row.get("cluster_id") is not None else "")
+        grouped.setdefault(cid, []).append(row)
+    return cols, attr_cols, grouped
+
+
+def _available_sources_from_cfg_and_table(cur: Any, cfg: Mapping[str, Any], tbl: str | None, cols: Sequence[str]) -> list[str]:
+    seen: list[str] = []
+    for src in cfg.get("sources") or ():
+        if isinstance(src, Mapping) and (name := str(src.get("name") or "").strip()) and name not in seen:
+            seen.append(name)
+    src_col = next((c for c in cols if c.lower() == "source_dataset"), None)
+    if tbl is not None and src_col is not None:
+        q_src = su.escape_identifier(src_col)
+        for (val,) in cur.execute(f"SELECT DISTINCT {q_src} FROM {su.escape_identifier(tbl)} WHERE {q_src} IS NOT NULL ORDER BY 1").fetchall():  # noqa: S608
+            if (ds := str(val).strip()) and ds not in seen:
+                seen.append(ds)
+    return seen
+
+
+def _resolve_survivorship_input_tables(cur: Any, cfg: Mapping[str, Any]) -> dict[str, str]:
+    input_tables = su.resolve_input_tables(cur, {**cfg, "link_mode": "link_and_dedupe"})
+    for s in cfg.get("sources") or ():
+        if not isinstance(s, Mapping) or not (sn := str(s.get("name") or "").strip()) or sn in input_tables:
+            continue
+        raw_t = str(s.get("table") or "").strip()
+        if hit := next((c for c in (f"norm_{sn}", f"src_{sn}", raw_t, sn) if c and su.table_exists(cur, c)), None):
+            input_tables[sn] = hit
+    return input_tables
+
+
+def _build_source_enrich_branches(cur: Any, cfg: Mapping[str, Any], input_tables: Mapping[str, str], *, use_comp: bool, src_canon_map: Mapping[str, str]) -> tuple[list[str], list[str]]:
+    branches: list[str] = []
+    all_attrs: list[str] = []
+    seen_attrs: set[str] = set()
+    for src_name, src_tbl in input_tables.items():
+        s_cols = su.describe_cols(cur, src_tbl)
+        s_uid = su.resolve_unique_id_col(cur, src_tbl, cfg=cfg, source_name=src_name)
+        canon_src = src_canon_map.get(su.canonical_source_name(src_name.lower()), src_name)
+        s_key = f"{su.sql_str(canon_src.lower())} || ':' || CAST(s.{su.escape_identifier(s_uid)} AS VARCHAR)" if use_comp else f"CAST(s.{su.escape_identifier(s_uid)} AS VARCHAR)"
+        s_attrs = [c for c in s_cols if not c.startswith("__") and c.lower() not in _SURVIVORSHIP_META_COLS and c.lower() != s_uid.lower()]
+        for c in s_attrs:
+            if c.lower() not in seen_attrs:
+                seen_attrs.add(c.lower())
+                all_attrs.append(c)
+        attr_sql = (", " + ", ".join(f"s.{su.escape_identifier(c)}" for c in s_attrs)) if s_attrs else ""
+        branches.append(f"SELECT {s_key} AS __fuse_jkey, {su.sql_str(canon_src)} AS __fuse_src_ds{attr_sql} FROM {su.escape_identifier(src_tbl)} s")  # noqa: S608
+    return branches, all_attrs
+
+
+@contextmanager
+def _enriched_clusters_relation(cur: Any, store: Any, tbl: str, cfg: Mapping[str, Any], raw_mv: Any = None) -> Any:
+    raw_cols = su.describe_cols(cur, tbl)
+    if any(c.lower() not in _SURVIVORSHIP_META_COLS for c in raw_cols):
+        yield tbl
+        return
+    input_tables = _resolve_survivorship_input_tables(cur, cfg)
+    if not input_tables:
+        yield tbl
+        return
+    scored_src = find_scored_source_for_con(cur, store, str(raw_mv) if raw_mv else None, fallback_any=not raw_mv)
+    use_comp = is_multisource_clusters(cur, tbl, cfg, scored_src=scored_src) or len(input_tables) > 1
+    src_canon_map = _configured_source_canon_map(cfg) if use_comp else {}
+    branches, all_attrs = _build_source_enrich_branches(cur, cfg, input_tables, use_comp=use_comp, src_canon_map=src_canon_map)
+    if not all_attrs:
+        yield tbl
+        return
+    uid_col = resolve_clusters_uid_col(cur, tbl, cfg)
+    low = {c.lower(): c for c in raw_cols}
+    c_join_key = _clusters_uid_sql(set(low), alias="c", is_ms=use_comp, source_canon_map=src_canon_map, lower_pfx=True, uid_col=uid_col)
+    src_expr = f"COALESCE(c.{su.escape_identifier(low['source_dataset'])}, s.__fuse_src_ds)" if "source_dataset" in low else "s.__fuse_src_ds"
+    attr_proj = ", ".join(f"s.{su.escape_identifier(c)}" for c in all_attrs)
+    view_name = f"_fuse_enr_cl_{uuid.uuid4().hex[:8]}"
+    q_view, q_tbl = su.escape_identifier(view_name), su.escape_identifier(tbl)
+    cur.execute(
+        f"CREATE OR REPLACE TEMP VIEW {q_view} AS "  # noqa: S608
+        f"WITH src_union AS ({' UNION ALL BY NAME '.join(branches)}), "
+        f"src_dedup AS (SELECT * FROM src_union QUALIFY ROW_NUMBER() OVER (PARTITION BY __fuse_jkey ORDER BY __fuse_src_ds) = 1) "
+        f"SELECT c.{su.escape_identifier(low.get('cluster_id', 'cluster_id'))} AS cluster_id, c.{su.escape_identifier(uid_col)}, {src_expr} AS source_dataset, {attr_proj} "
+        f"FROM {q_tbl} c LEFT JOIN src_dedup s ON {c_join_key} = s.__fuse_jkey"
+    )
+    try:
+        yield view_name
+    finally:
+        with suppress(Exception):
+            su.drop_rel(cur, view_name)
+
+
+def preview_golden_records(cur: Any, store: Any, surv_cfg: SurvivorshipConfig, *, model_version: str | None = None, limit: int = 10) -> dict[str, Any]:
+    cfg = store.read_config() if store is not None else {}
+    tbl = _resolve_export_clusters_table(cur, model_version)
+    if tbl is None:
+        return {"available_columns": [], "available_sources": _available_sources_from_cfg_and_table(cur, cfg, None, ()), "preview": []}
+    with _enriched_clusters_relation(cur, store, tbl, cfg, model_version) as eff_tbl:
+        top_rows = cur.execute(f"SELECT CAST(cluster_id AS VARCHAR) AS cid FROM {su.escape_identifier(eff_tbl)} GROUP BY 1 ORDER BY CASE WHEN COUNT(*) > 1 THEN 0 ELSE 1 END, 1 LIMIT ?", [limit]).fetchall()  # noqa: S608
+        ordered_cids = [str(r[0] if r[0] is not None else "") for r in top_rows]
+        cols, attr_cols, grouped = _group_cluster_rows(cur, eff_tbl, cluster_ids=ordered_cids)
+        valid_fds = _collect_valid_fd_tuples_sql(cur, eff_tbl, surv_cfg.fd_groups, frozenset(attr_cols)) if surv_cfg.fd_groups else {}
+        items: list[dict[str, Any]] = []
+        for cid in ordered_cids:
+            if recs := grouped.get(cid):
+                golden, conflicts = resolve_cluster_golden_record(recs, attr_cols, surv_cfg, valid_fds)
+                items.append({"cluster_id": cid, "cluster_size": len(recs), "golden_record": golden, "conflict_count": len(conflicts), "conflicts": conflicts})
+        return {"available_columns": attr_cols, "available_sources": _available_sources_from_cfg_and_table(cur, cfg, eff_tbl, cols), "preview": items}
+
+
+def _coerce_arrow_col(vals: list[Any]) -> list[Any]:
+    types = {type(v) for v in vals if v is not None}
+    if not types:
+        return [None] * len(vals)
+    if len(types) > 1 and not types <= {int, float}:
+        return [None if v is None else str(v) for v in vals]
+    return vals
+
+
+def _materialize_pydict_temp_table(cur: Any, prefix: str, col_names: Sequence[str], rows: Sequence[Mapping[str, Any]]) -> str:
+    tmp_tbl = f"{prefix}_{uuid.uuid4().hex[:8]}"
+    if not rows:
+        fb = ", ".join(f"NULL::VARCHAR AS {su.escape_identifier(c)}" for c in col_names)
+        cur.execute(f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(tmp_tbl)} AS SELECT {fb} WHERE FALSE")
+        return tmp_tbl
+    pydict = {c: _coerce_arrow_col([r.get(c) for r in rows]) for c in col_names}
+    av = f"{tmp_tbl}_av"
+    cur.register(av, pa.Table.from_pydict(pydict))
+    try:
+        sel = ", ".join(su.escape_identifier(c) for c in col_names)
+        cur.execute(f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(tmp_tbl)} AS SELECT {sel} FROM {su.escape_identifier(av)}")  # noqa: S608
+    finally:
+        with suppress(Exception):
+            cur.unregister(av)
+    return tmp_tbl
+
+
+def _materialize_golden_records_temp(cur: Any, store: Any, raw_mv: Any, include_audit_override: Any, req_cols: Any) -> tuple[str, dict[str, Any]]:
+    tbl = _resolve_export_clusters_table(cur, str(raw_mv) if raw_mv else None)
+    if tbl is None:
+        raise ValueError("No clusters table available for golden-record export.")
+    cfg = store.read_config() if store is not None else {}
+    raw_surv = parse_survivorship_config(cfg)
+    surv_cfg = raw_surv if raw_surv.enabled else SurvivorshipConfig()
+    include_audit = surv_cfg.conflict_audit if include_audit_override is None else bool(include_audit_override)
+    with _enriched_clusters_relation(cur, store, tbl, cfg, raw_mv) as eff_tbl:
+        _, attr_cols, grouped = _group_cluster_rows(cur, eff_tbl)
+        if req_cols:
+            req_set = {str(c).lower() for c in req_cols}
+            attr_cols = [c for c in attr_cols if c.lower() in req_set]
+        valid_fds = _collect_valid_fd_tuples_sql(cur, eff_tbl, surv_cfg.fd_groups, frozenset(attr_cols)) if surv_cfg.fd_groups else {}
+    out_rows: list[dict[str, Any]] = []
+    conflicted_clusters = 0
+    for cid in sorted(grouped):
+        recs = grouped[cid]
+        golden, conflicts = resolve_cluster_golden_record(recs, attr_cols, surv_cfg, valid_fds)
+        row: dict[str, Any] = {"cluster_id": cid, "cluster_size": len(recs), **golden}
+        if conflicts:
+            conflicted_clusters += 1
+        if include_audit:
+            row["conflict_count"] = len(conflicts)
+            row["conflicted_columns"] = ",".join(str(c["column"]) for c in conflicts)
+            row["conflict_audit_json"] = json.dumps(conflicts, sort_keys=True, separators=(",", ":"), default=str)
+        out_rows.append(row)
+    col_names = ["cluster_id", "cluster_size", *attr_cols, *(["conflict_count", "conflicted_columns", "conflict_audit_json"] if include_audit else [])]
+    tmp_tbl = _materialize_pydict_temp_table(cur, "_fuse_golden", col_names, out_rows)
+    meta = {"export_type": "golden_records", "conflict_audit_enabled": include_audit, "golden_clusters_count": len(out_rows), "conflicted_clusters_count": conflicted_clusters, "survivorship_rules": surv_cfg.model_dump(mode="json")}
+    return tmp_tbl, meta
+
+
+def _weight_to_prob(weight: float) -> float:
+    clamped = max(-50.0, min(50.0, weight))
+    return 1.0 / (1.0 + math.pow(2.0, -clamped))
+
+
+def _load_mi_edges(cur: Any, store: Any, raw_mv: Any, use_comp: bool, uid_col: str, src_canon_map: Mapping[str, str] | None) -> list[tuple[str, str, float]]:
+    scored_src = find_scored_source_for_con(cur, store, str(raw_mv) if raw_mv else None, fallback_any=not raw_mv)
+    sp_info = scored_pair_info(cur, use_comp, scored_src=scored_src, preferred_uid=uid_col, source_canon_map=src_canon_map)
+    if sp_info is None:
+        return []
+    p_cols, sp_ref, sp_l, sp_r = sp_info
+    low = {c.lower(): c for c in p_cols}
+    if "match_probability" in low:
+        p_expr = f"CAST(s.{su.escape_identifier(low['match_probability'])} AS DOUBLE)"
+        has_prob = True
+    elif "match_weight" in low:
+        p_expr = f"CAST(s.{su.escape_identifier(low['match_weight'])} AS DOUBLE)"
+        has_prob = False
+    else:
+        return []
+    rows = cur.execute(f"SELECT {sp_l}, {sp_r}, {p_expr} FROM {sp_ref} s WHERE {sp_l} != {sp_r}").fetchall()  # noqa: S608
+    edges: list[tuple[str, str, float]] = []
+    for u, v, raw_val in rows:
+        if u is None or v is None or raw_val is None or not math.isfinite(float(raw_val)):
+            continue
+        prob = max(0.0, min(1.0, float(raw_val) if has_prob else _weight_to_prob(float(raw_val))))
+        edges.append((str(u), str(v), prob))
+    return edges
+
+
+def _union_find_components(uids: Sequence[str], edges: Sequence[tuple[str, str, float]], rng: random.Random) -> dict[str, str]:
+    parent = {u: u for u in uids}
+
+    def _find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for u, v, prob in edges:
+        if u in parent and v in parent and rng.random() < prob:
+            ru, rv = _find(u), _find(v)
+            if ru != rv:
+                if ru < rv:
+                    parent[rv] = ru
+                else:
+                    parent[ru] = rv
+    return {u: _find(u) for u in uids}
+
+
+def _imputation_estimands(roots: Mapping[str, str]) -> tuple[float, float, float, float]:
+    n = len(roots)
+    if n == 0:
+        return 0.0, 0.0, 0.0, 0.0
+    sizes = list(Counter(roots.values()).values())
+    k = len(sizes)
+    dup_rate = (n - k) / n
+    dup_var = dup_rate * (1.0 - dup_rate) / n
+    mean_sz = n / k
+    size_var = sum((sz - mean_sz) ** 2 for sz in sizes) / (k * (k - 1)) if k > 1 else 0.0
+    return dup_rate, dup_var, mean_sz, size_var
+
+
+def _write_rubin_pooled_sidecar(dest: Path, pooled_summary: Mapping[str, Any]) -> Path:
+    sidecar = dest.with_name(f"{dest.name}.rubin_pooled.json")
+    tmp = sidecar.with_name(f".{sidecar.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(dict(pooled_summary), indent=2), encoding="utf-8")
+        su.replace_atomic(tmp, sidecar)
+        return sidecar
+    except Exception:
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _mi_join_projection_sql(cols: Sequence[str], uid_col: str, attr_cols: Sequence[str]) -> str:
+    src_col = next((c for c in cols if c.lower() == "source_dataset"), None)
+    uid_proj = f"CAST(c.{su.escape_identifier(uid_col)} AS VARCHAR) AS unique_id"
+    parts = [uid_proj]
+    if src_col is not None:
+        parts.append(f"c.{su.escape_identifier(src_col)}")
+    parts.extend(f"c.{su.escape_identifier(c)}" for c in attr_cols)
+    return ", ".join(parts)
+
+
+def _materialize_mi_join_table(cur: Any, tbl: str, uid_expr: str, c_proj: str, imp_ids: list[int], cids: list[str], q_uids: list[str]) -> str:
+    tmp_tbl = f"_fuse_mi_{uuid.uuid4().hex[:8]}"
+    q_tmp, q_tbl = su.escape_identifier(tmp_tbl), su.escape_identifier(tbl)
+    if not imp_ids:
+        cur.execute(f"CREATE OR REPLACE TEMP TABLE {q_tmp} AS SELECT 0::INT AS imputation_id, NULL::VARCHAR AS cluster_id, {c_proj} FROM {q_tbl} c WHERE FALSE")  # noqa: S608
+        return tmp_tbl
+    av = f"{tmp_tbl}_av"
+    cur.register(av, pa.Table.from_pydict({"imputation_id": imp_ids, "cluster_id": cids, "qualified_uid": q_uids}))
+    try:
+        cur.execute(
+            f"CREATE OR REPLACE TEMP TABLE {q_tmp} AS "  # noqa: S608
+            f"SELECT m.imputation_id, m.cluster_id, {c_proj} "
+            f"FROM {su.escape_identifier(av)} m JOIN {q_tbl} c ON m.qualified_uid = {uid_expr} "
+            f"ORDER BY m.imputation_id, m.cluster_id, m.qualified_uid"
+        )
+    finally:
+        with suppress(Exception):
+            cur.unregister(av)
+    return tmp_tbl
+
+
+def _materialize_posterior_mi_temp(cur: Any, store: Any, raw_mv: Any, m_imputations: int) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    if m_imputations < 2:
+        raise ValueError("mi_imputations must be at least 2 for Rubin's Rules pooling.")
+    tbl = _resolve_export_clusters_table(cur, str(raw_mv) if raw_mv else None)
+    if tbl is None:
+        raise ValueError("No clusters table available for posterior MI export.")
+    cfg = store.read_config() if store is not None else {}
+    mv_seed, _ = _resolve_lineage_model(store, raw_mv)
+    seed = mv_seed if mv_seed is not None else int(cfg.get("seed") or 42)
+    raw_cols = su.describe_cols(cur, tbl)
+    uid_col = resolve_clusters_uid_col(cur, tbl, cfg)
+    scored_src = find_scored_source_for_con(cur, store, str(raw_mv) if raw_mv else None, fallback_any=not raw_mv)
+    use_comp = is_multisource_clusters(cur, tbl, cfg, scored_src=scored_src)
+    src_canon_map = _configured_source_canon_map(cfg) if use_comp else None
+    edges = _load_mi_edges(cur, store, raw_mv, use_comp, uid_col, src_canon_map)
+    uid_expr = _clusters_uid_sql({c.lower() for c in raw_cols}, alias="c", is_ms=use_comp, source_canon_map=src_canon_map, lower_pfx=True, uid_col=uid_col)
+    uid_rows = cur.execute(f"SELECT DISTINCT {uid_expr} AS q_uid FROM {su.escape_identifier(tbl)} c WHERE {uid_expr} IS NOT NULL ORDER BY 1").fetchall()  # noqa: S608
+    uids = [str(r[0]) for r in uid_rows]
+    imp_ids: list[int] = []
+    cids: list[str] = []
+    q_uids: list[str] = []
+    dup_est: list[float] = []
+    dup_var: list[float] = []
+    sz_est: list[float] = []
+    sz_var: list[float] = []
+    for m in range(1, m_imputations + 1):
+        roots = _union_find_components(uids, edges, random.Random(seed + m))
+        d_est, d_v, s_est, s_v = _imputation_estimands(roots)
+        dup_est.append(d_est)
+        dup_var.append(d_v)
+        sz_est.append(s_est)
+        sz_var.append(s_v)
+        for u in uids:
+            imp_ids.append(m)
+            cids.append(f"mi_{m:02d}_{roots[u]}")
+            q_uids.append(u)
+    pooled = {"m_imputations": m_imputations, "seed": seed, "duplicate_rate": pool_rubin_rules(dup_est, dup_var), "mean_cluster_size": pool_rubin_rules(sz_est, sz_var)}
+    with _enriched_clusters_relation(cur, store, tbl, cfg, raw_mv) as eff_tbl:
+        eff_cols = su.describe_cols(cur, eff_tbl)
+        attr_cols = [c for c in eff_cols if c.lower() not in _SURVIVORSHIP_META_COLS]
+        tmp_tbl = _materialize_mi_join_table(cur, eff_tbl, uid_expr, _mi_join_projection_sql(eff_cols, uid_col, attr_cols), imp_ids, cids, q_uids)
+    meta = {"export_type": "posterior_mi", "mi_imputations": m_imputations, "rubin_pooled_estimates": pooled}
+    return tmp_tbl, pooled, meta

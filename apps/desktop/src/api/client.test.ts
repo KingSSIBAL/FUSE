@@ -27,7 +27,7 @@ import {
   setActiveApiClient,
   orvalFetch,
   createApiClient,
-  withQueryKey,
+  unwrap,
 } from './client';
 import { queryKeys } from './queryKeys';
 import { connectSSE, parseSSEMessage, type SSEConnectionStatus } from './sse';
@@ -95,10 +95,10 @@ function cleanupClientTest(): void {
   restoreDefaultJobWatcher();
 }
 
-describe('ApiClient HTTP verbs, URL building, RFC 9457 ApiError & query helpers', () => {
+describe('ApiClient transport, URL building, RFC 9457 ApiError & unwrap', () => {
   afterEach(cleanupClientTest);
 
-  it('injects Bearer token by default, honors skipAuth/x-fuse-skip-auth, builds URLs cleanly, and handles 204', async () => {
+  it('injects Bearer token by default, honors skipAuth, builds URLs cleanly, and handles 204', async () => {
     const seenAuth: Array<string | null> = [];
     const seenMethods: string[] = [];
 
@@ -118,29 +118,18 @@ describe('ApiClient HTTP verbs, URL building, RFC 9457 ApiError & query helpers'
     );
     expect(client.buildUrl('/api/v1')).toBe('http://127.0.0.1:8001/api/v1/');
 
-    const g = await client.get<{ method: string; query: string }>('/api/v1/test-item', { q: 'alpha' });
+    const g = unwrap(await client.requestRaw<{ method: string; query: string }>('/api/v1/test-item', { method: 'GET', params: { q: 'alpha' } }));
     expect(g).toEqual({ method: 'GET', query: 'alpha', body: null });
 
-    await client.get('/api/v1/test-item', undefined, { skipAuth: true });
-    const p = await client.post<{ body: { x: number } }>('/api/v1/test-item', { x: 1 });
+    await client.requestRaw('/api/v1/test-item', { method: 'GET', skipAuth: true });
+    const p = unwrap(await client.requestRaw<{ body: { x: number } }>('/api/v1/test-item', { method: 'POST', body: JSON.stringify({ x: 1 }) }));
     expect(p.body).toEqual({ x: 1 });
 
-    const u = await client.put<{ body: { x: number } }>('/api/v1/test-item', { x: 2 });
+    const u = unwrap(await client.requestRaw<{ body: { x: number } }>('/api/v1/test-item', { method: 'PUT', body: JSON.stringify({ x: 2 }) }));
     expect(u.body).toEqual({ x: 2 });
 
-    const d = await client.del('/api/v1/test-item');
+    const d = (await client.requestRaw('/api/v1/test-item', { method: 'DELETE' })).data;
     expect(d).toBeUndefined();
-
-    const qOpts = client.query.queryOptions('get', '/api/v1/test-item', {
-      headers: { 'x-fuse-skip-auth': '1' },
-      params: { query: { q: 'opt' } },
-    });
-    const optRes = await qOpts.queryFn({ signal: new AbortController().signal });
-    expect(optRes).toEqual({ method: 'GET', query: 'opt', body: null });
-
-    const wrapped = withQueryKey(['custom', 1] as const, { queryFn: () => 'ok' });
-    expect(wrapped.queryKey).toEqual(['custom', 1]);
-    expect(wrapped.queryFn({ signal: new AbortController().signal })).toBe('ok');
 
     expect(seenAuth).toEqual([
       'Bearer secret-bearer-123',
@@ -148,9 +137,8 @@ describe('ApiClient HTTP verbs, URL building, RFC 9457 ApiError & query helpers'
       'Bearer secret-bearer-123',
       'Bearer secret-bearer-123',
       'Bearer secret-bearer-123',
-      null,
     ]);
-    expect(seenMethods).toEqual(['GET', 'GET', 'POST', 'PUT', 'DELETE', 'GET']);
+    expect(seenMethods).toEqual(['GET', 'GET', 'POST', 'PUT', 'DELETE']);
   });
 
   it('parses RFC 9457 application/problem+json into ApiError with remediation and handles plain-text errors', async () => {
@@ -174,7 +162,7 @@ describe('ApiClient HTTP verbs, URL building, RFC 9457 ApiError & query helpers'
     const client = new ApiClient(ENDPOINT);
     let caught: unknown;
     try {
-      await client.post('/api/v1/queries/execute', { sql: 'DROP VIEW v' });
+      await client.requestRaw('/api/v1/queries/execute', { method: 'POST', body: JSON.stringify({ sql: 'DROP VIEW v' }) });
     } catch (err) {
       caught = err;
     }
@@ -189,21 +177,20 @@ describe('ApiClient HTTP verbs, URL building, RFC 9457 ApiError & query helpers'
     expect(apiErr.message).toContain('Write queries are forbidden');
     expect(apiErr.message).toContain('Remediation: Use a read-only SELECT query.');
 
-    await expect(client.get('/api/v1/plain-502')).rejects.toThrow('Bad Gateway');
+    await expect(client.requestRaw('/api/v1/plain-502', { method: 'GET' })).rejects.toThrow('Bad Gateway');
   });
 });
 
-describe('ApiClient headers, queryOptions/useMutation & orvalFetch', () => {
+describe('ApiClient headers, URL normalization & orvalFetch', () => {
   afterEach(cleanupClientTest);
 
-  it('enforces headers, non-JSON error guard, URL normalization, queryOptions/useMutation params, and createApiClient active binding', async () => {
+  it('enforces headers, non-JSON error guard, URL normalization, and createApiClient active binding', async () => {
     const captured: Array<{
       method: string;
       url: string;
       accept: string | null;
       contentType: string | null;
       auth: string | null;
-      skipHeader: string | null;
       custom: string | null;
       rawBody: string;
     }> = [];
@@ -216,7 +203,6 @@ describe('ApiClient headers, queryOptions/useMutation & orvalFetch', () => {
           accept: request.headers.get('accept'),
           contentType: request.headers.get('content-type'),
           auth: request.headers.get('authorization'),
-          skipHeader: request.headers.get('x-fuse-skip-auth'),
           custom: request.headers.get('x-custom'),
           rawBody: request.method === 'GET' || request.method === 'DELETE' ? '' : await request.text(),
         });
@@ -237,57 +223,30 @@ describe('ApiClient headers, queryOptions/useMutation & orvalFetch', () => {
     expect(client.buildUrl('/api/v1hdr')).toBe('http://127.0.0.1:8001/api/v1/hdr');
     expect((await orvalFetch<{ data: { ok: boolean } }>('/api/v1/hdr')).data).toEqual({ ok: true });
 
-    await client.request('/api/v1/hdr', { method: 'GET', headers: { Accept: 'text/plain' } });
-    await client.request('/api/v1/hdr', { method: 'POST', body: '{"a":1}', headers: { 'Content-Type': 'text/plain' } });
-    await client.request('/api/v1/hdr', { method: 'POST', body: new Uint8Array([1, 2]) });
-    await client.post('/api/v1/hdr', undefined, { p: 'post_q' });
-    await client.put('/api/v1/hdr', undefined, { p: 'put_q' });
-    await client.del('/api/v1/hdr', { p: 'del_q' });
-
-    const qAuth = client.query.queryOptions('get', '/api/v1/hdr/{id}', {
-      params: { path: { id: 'a/b' }, query: { q: 1 } },
-      headers: { 'x-fuse-skip-auth': '0' },
-    });
-    const fetchSpy = vi.spyOn(globalThis, 'fetch');
-    await qAuth.queryFn({ signal: new AbortController().signal });
-    expect(fetchSpy.mock.calls.at(-1)?.[1]?.method).toBe('GET');
-
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
-      React.createElement(QueryClientProvider, { client: qc }, children);
-    const { result } = renderHook(() => client.query.useMutation('put', '/api/v1/hdr/{id}'), { wrapper });
-    await result.current.mutateAsync({
-      params: { path: { id: 'x y' }, query: { mode: 'raw' } },
-      headers: { 'x-custom': 'yes' },
-      body: '{"raw":true}',
-    });
-    expect(fetchSpy.mock.calls.at(-1)?.[1]?.method).toBe('PUT');
-    fetchSpy.mockRestore();
+    await client.requestRaw('/api/v1/hdr', { method: 'GET', headers: { Accept: 'text/plain' } });
+    await client.requestRaw('/api/v1/hdr', { method: 'POST', body: '{"a":1}', headers: { 'Content-Type': 'text/plain' } });
+    await client.requestRaw('/api/v1/hdr', { method: 'POST', body: new Uint8Array([1, 2]) });
+    await client.requestRaw('/api/v1/hdr', { method: 'POST', params: { p: 'post_q' } });
+    await client.requestRaw('/api/v1/hdr', { method: 'PUT', params: { p: 'put_q' }, headers: { 'x-custom': 'yes' }, body: '{"raw":true}' });
+    await client.requestRaw('/api/v1/hdr', { method: 'DELETE', params: { p: 'del_q' } });
 
     expect(captured[0]).toMatchObject({ accept: 'application/json', contentType: null, auth: 'Bearer secret-bearer-123' });
     expect(captured[1]).toMatchObject({ accept: 'text/plain', contentType: null });
     expect(captured[2]).toMatchObject({ contentType: 'text/plain', rawBody: '{"a":1}' });
     expect(captured[3]?.contentType).not.toBe('application/json');
     expect(captured[4]).toMatchObject({ method: 'POST', url: 'http://127.0.0.1:8001/api/v1/hdr?p=post_q', rawBody: '' });
-    expect(captured[5]).toMatchObject({ method: 'PUT', url: 'http://127.0.0.1:8001/api/v1/hdr?p=put_q', rawBody: '' });
-    expect(captured[6]).toMatchObject({ method: 'DELETE', url: 'http://127.0.0.1:8001/api/v1/hdr?p=del_q' });
-    expect(captured[7]).toMatchObject({
-      method: 'GET',
-      url: 'http://127.0.0.1:8001/api/v1/hdr/a%2Fb?q=1',
-      auth: 'Bearer secret-bearer-123',
-      skipHeader: null,
-    });
-    expect(captured[8]).toMatchObject({
+    expect(captured[5]).toMatchObject({
       method: 'PUT',
-      url: 'http://127.0.0.1:8001/api/v1/hdr/x%20y?mode=raw',
+      url: 'http://127.0.0.1:8001/api/v1/hdr?p=put_q',
       custom: 'yes',
       contentType: 'application/json',
       rawBody: '{"raw":true}',
     });
+    expect(captured[6]).toMatchObject({ method: 'DELETE', url: 'http://127.0.0.1:8001/api/v1/hdr?p=del_q' });
 
     let plainErr: unknown;
     try {
-      await client.get('/api/v1/fake-json-plain');
+      await client.requestRaw('/api/v1/fake-json-plain', { method: 'GET' });
     } catch (e) {
       plainErr = e;
     }
@@ -296,26 +255,15 @@ describe('ApiClient headers, queryOptions/useMutation & orvalFetch', () => {
     expect((plainErr as ApiError).message).toBe('PlainError');
   });
 
-  it('forwards body/data in ApiClient.query.useMutation and guards orvalFetch when activeClient is null', async () => {
-    let capturedBody: unknown = null;
+  it('supports explicit client override in orvalFetch and guards when activeClient is null', async () => {
     server.use(
-      http.post('http://127.0.0.1:8001/api/v1/test-mutation', async ({ request }) => {
-        capturedBody = await request.json();
-        return HttpResponse.json({ success: true, received: capturedBody });
-      }),
       http.get('http://127.0.0.1:8001/api/v1/ping', () => HttpResponse.json({ ok: true })),
     );
 
     const client = new ApiClient(ENDPOINT);
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
-      React.createElement(QueryClientProvider, { client: qc }, children);
-    const { result } = renderHook(() => client.query.useMutation('POST', '/api/v1/test-mutation'), { wrapper });
-
-    await result.current.mutateAsync({ body: { key: 'value_body' } });
-    expect(capturedBody).toEqual({ key: 'value_body' });
-    await result.current.mutateAsync({ data: { key: 'value_data' } });
-    expect(capturedBody).toEqual({ key: 'value_data' });
+    setActiveApiClient(null);
+    const directRes = await orvalFetch<{ data: { ok: boolean }; status: 200 }>('/api/v1/ping', { client });
+    expect(unwrap(directRes)).toEqual({ ok: true });
 
     setActiveApiClient(client);
     const res = await orvalFetch<{ data: { ok: boolean } }>('/api/v1/ping');
@@ -323,7 +271,6 @@ describe('ApiClient headers, queryOptions/useMutation & orvalFetch', () => {
     setActiveApiClient(null);
     await expect(orvalFetch('/api/v1/ping')).rejects.toThrow('Engine client not initialized');
   });
-
 });
 
 describe('ApiClient.requestRaw & orvalFetch response envelopes (W3-S5-05a)', () => {
@@ -494,14 +441,14 @@ describe('waitForJob polling, cancellation & listener cleanup', () => {
     registerJobWatcher(null);
     let releaseSlow!: () => void;
     let slowCalls = 0;
-    vi.spyOn(client, 'get').mockImplementation(() => {
+    vi.spyOn(client, 'requestRaw').mockImplementation(() => {
       slowCalls += 1;
       if (slowCalls === 1) {
         return new Promise((res) => {
-          releaseSlow = () => res({ status: 'running' } as never);
+          releaseSlow = () => res({ data: { status: 'running' }, status: 200, headers: new Headers() } as never);
         });
       }
-      return Promise.resolve({ status: 'done', ok: true } as never);
+      return Promise.resolve({ data: { status: 'done', ok: true }, status: 200, headers: new Headers() } as never);
     });
     const slowWait = waitForJob(client, 'job_slow_poll', () => false, 250);
     await vi.advanceTimersByTimeAsync(1500);
@@ -528,7 +475,7 @@ describe('waitForJob error bounds & cancellation guards', () => {
       emitDup = cb;
       return unsubDup;
     });
-    const getSpy = vi.spyOn(client, 'get').mockResolvedValue({ status: 'running' } as never);
+    const getSpy = vi.spyOn(client, 'requestRaw').mockResolvedValue({ data: { status: 'running' }, status: 200, headers: new Headers() } as never);
     const pDup = waitForJob(client, 'job_dup', () => false, 1000);
     // Initial poll fires immediately without waiting for interval
     expect(getSpy).toHaveBeenCalledTimes(1);
@@ -565,9 +512,9 @@ describe('waitForJob error bounds & cancellation guards', () => {
 
     // Poll returns failed with detail (no error field) and with error field
     registerJobWatcher(null);
-    getSpy.mockResolvedValueOnce({ status: 'failed', detail: 'detail-only' } as never);
+    getSpy.mockResolvedValueOnce({ data: { status: 'failed', detail: 'detail-only' }, status: 200, headers: new Headers() } as never);
     await expect(waitForJob(client, 'job_detail_err', () => false, 100)).rejects.toThrow('detail-only');
-    getSpy.mockResolvedValueOnce({ status: 'cancelled', error: 'explicit-err', detail: 'ignored-detail' } as never);
+    getSpy.mockResolvedValueOnce({ data: { status: 'cancelled', error: 'explicit-err', detail: 'ignored-detail' }, status: 200, headers: new Headers() } as never);
     await expect(waitForJob(client, 'job_explicit_err', () => false, 100)).rejects.toThrow('explicit-err');
 
     // 499 fails fast on attempt 1; 500 retries 9 times and fails on attempt 10
@@ -631,7 +578,7 @@ describe('waitForJob 399/400 status boundary & mid-error cancellation', () => {
     registerJobWatcher(null);
 
     // 400 fails fast on attempt 1; 399 retries and succeeds on attempt 2
-    const getSpy = vi.spyOn(client, 'get');
+    const getSpy = vi.spyOn(client, 'requestRaw');
     getSpy.mockRejectedValueOnce(new ApiError(400, { detail: 'exact-400' }));
     await expect(waitForJob(client, 'job_400_exact', () => false, 50)).rejects.toThrow('exact-400');
 
@@ -639,7 +586,7 @@ describe('waitForJob 399/400 status boundary & mid-error cancellation', () => {
     getSpy.mockImplementation(() => {
       calls399 += 1;
       if (calls399 === 1) return Promise.reject(new ApiError(399, { detail: 'retry-399' }));
-      return Promise.resolve({ status: 'done', ok: true } as never);
+      return Promise.resolve({ data: { status: 'done', ok: true }, status: 200, headers: new Headers() } as never);
     });
     const p399 = waitForJob(client, 'job_399', () => false, 50);
     await vi.advanceTimersByTimeAsync(50);
@@ -647,7 +594,7 @@ describe('waitForJob 399/400 status boundary & mid-error cancellation', () => {
     expect(calls399).toBe(2);
 
     // Non-string error/detail falls back to default message instead of String(123)
-    getSpy.mockResolvedValueOnce({ status: 'failed', error: 123 } as never);
+    getSpy.mockResolvedValueOnce({ data: { status: 'failed', error: 123 }, status: 200, headers: new Headers() } as never);
     await expect(waitForJob(client, 'job_num_err', () => false, 50)).rejects.toThrow('Job job_num_err failed');
 
     // Cancelled during error catch resolves undefined on first attempt
@@ -1195,8 +1142,8 @@ describe('useJobEventSync model metadata & chronological hydration', () => {
 
     let res1!: (v: unknown) => void;
     let res2!: (v: unknown) => void;
-    const p1 = syncActiveModelMetadata({ get: () => new Promise((r) => { res1 = r; }) } as never);
-    const p2 = syncActiveModelMetadata({ get: () => new Promise((r) => { res2 = r; }) } as never);
+    const p1 = syncActiveModelMetadata({ requestRaw: async () => ({ data: await new Promise((r) => { res1 = r; }), status: 200, headers: new Headers() }) } as never);
+    const p2 = syncActiveModelMetadata({ requestRaw: async () => ({ data: await new Promise((r) => { res2 = r; }), status: 200, headers: new Headers() }) } as never);
     res2({ rows: [{ version: 'v5', applied: true, threshold_weight: 5.5 }] });
     await p2;
     res1({ rows: [{ version: 'v4', applied: true, threshold_weight: 1.1 }] });

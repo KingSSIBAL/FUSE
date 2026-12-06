@@ -147,6 +147,9 @@ jobs:
     name: Verify Rust & Coverage (Windows x64)
     runs-on: windows-latest
     timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_BUILD_JOBS: "4"
     permissions:
       contents: read
     defaults:
@@ -194,31 +197,17 @@ jobs:
         run: just rust-fast
 
       - name: Run Rust tests and line coverage gate (single pass)
-        run: |
-          $hadDist = Test-Path "apps/desktop/dist"
-          if (-not $hadDist) {
-            powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/swarm_worktree.ps1 -Slice rust
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          $isStub = (-not $hadDist) -and (-not (Test-Path "apps/desktop/dist/assets"))
-          try {
-            cargo llvm-cov --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets --fail-under-lines 85
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            if ($isStub) {
-              Remove-Item -Recurse -Force "apps/desktop/dist" -ErrorAction SilentlyContinue
-            }
-          }
+        run: just rust-cov
 
   verify:
     name: Verify (Windows x64)
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [verify-py, verify-ui, verify-rust]
+    needs: [workflow-security, verify-py, verify-ui, verify-rust]
     permissions: {}
     steps:
       - name: Confirm parallel verification gates succeeded
-        run: echo "verify-py, verify-ui, and verify-rust passed"
+        run: echo "workflow-security, verify-py, verify-ui, and verify-rust passed"
 
   verify-e2e:
     name: Verify E2E & Accuracy (Windows x64)

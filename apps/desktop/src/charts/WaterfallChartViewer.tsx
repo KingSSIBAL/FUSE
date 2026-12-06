@@ -3,7 +3,12 @@ import { Alert, Button, Group, NativeSelect, TextInput } from '@mantine/core';
 import { useQuery } from '@tanstack/react-query';
 import type { VisualizationSpec } from 'vega-embed';
 import { Activity, AlertCircle, Search, X } from 'lucide-react';
-import { ApiError } from '@/api/client';
+import { ApiError, unwrap } from '@/api/client';
+import {
+  getProjectConfigApiV1ProjectsConfigGet,
+  previewScoredPairsApiV1PredictPairsGet,
+  scorePairChartApiV1ChartsScorePairPost,
+} from '@/api/generated/endpoints';
 import { queryKeys } from '@/api/queryKeys';
 import { VegaChart } from '@/charts/VegaChart';
 import { useEngine } from '@/context/EngineContext';
@@ -49,7 +54,7 @@ export function WaterfallChartViewer({
     queryFn: async () => {
       if (!client) return [];
       try {
-        const cfg = await client.get<{ sources?: Array<{ name?: string }> }>('/api/v1/projects/config');
+        const cfg = unwrap(await getProjectConfigApiV1ProjectsConfigGet({ client }));
         return Array.isArray(cfg?.sources) ? cfg.sources.map((s) => (s?.name ?? '').trim()).filter(Boolean) : [];
       } catch {
         return [];
@@ -73,7 +78,7 @@ export function WaterfallChartViewer({
     queryFn: async () => {
       if (!client) return [];
       try {
-        const r = await client.get<{ rows?: PreviewPairRow[] }>('/api/v1/predict/pairs', { limit: 25, ...(modelKey ? { model_version: modelKey } : {}) });
+        const r = unwrap(await previewScoredPairsApiV1PredictPairsGet({ limit: 25, ...(modelKey ? { model_version: modelKey } : {}) }, { client })) as { rows?: PreviewPairRow[] };
         return Array.isArray(r?.rows) ? r.rows : [];
       } catch {
         return [];
@@ -97,13 +102,13 @@ export function WaterfallChartViewer({
     queryFn: async (): Promise<{ spec: VisualizationSpec | null; error: string | null; blindLocked: boolean }> => {
       if (!client || effL === undefined || effR === undefined) return { spec: null, error: null, blindLocked: false };
       try {
-        const r = await client.post<{ spec?: VisualizationSpec }>('/api/v1/charts/score-pair', {
+        const r = unwrap(await scorePairChartApiV1ChartsScorePairPost({
           uid_l: String(effL),
           uid_r: String(effR),
           ...(effSrcL ? { src_l: effSrcL } : {}),
           ...(effSrcR ? { src_r: effSrcR } : {}),
           ...(modelKey ? { model_version: modelKey } : {}),
-        });
+        }, { client })) as { spec?: VisualizationSpec };
         return { spec: r?.spec ?? null, error: null, blindLocked: false };
       } catch (err: unknown) {
         if (err instanceof ApiError && err.problem?.code === 'HOLDOUT_BLIND_LOCKED') {

@@ -18,4 +18,10 @@ export interface ExportRequest {
   columns?: string[] | null;
   where_clause?: string | null;
   sanitize_formulas?: boolean;
+  /**
+     * @minimum 2
+     * @maximum 100
+     */
+  mi_imputations?: number;
+  include_conflict_audit?: boolean | null;
 }

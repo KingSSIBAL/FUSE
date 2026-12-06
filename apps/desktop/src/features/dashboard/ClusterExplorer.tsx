@@ -3,22 +3,35 @@ import { Alert, Badge, Button, Group, Modal, Paper, SimpleGrid, Slider, Stack, T
 import { AlertTriangle, GitCommitHorizontal, Sliders } from 'lucide-react';
 import type { ColumnDef } from '@tanstack/react-table';
 import { useQuery } from '@tanstack/react-query';
-import { ApiError } from '@/api/client';
-import type { ClusterDetailResponse } from '@/api/generated/model';
+import { ApiError, unwrap } from '@/api/client';
+import {
+  getClusterDetailApiV1OutputsClustersClusterIdGet,
+  listClustersApiV1OutputsClustersGet,
+} from '@/api/generated/endpoints';
 import { queryKeys } from '@/api/queryKeys';
 import { DataGrid } from '@/components/common/DataGrid';
 import { useEngine } from '@/context/EngineContext';
 import { formatInt, formatProb, formatWeight } from '@/lib/format';
 import { useUIStore } from '@/state/useUIStore';
 
+const OKABE_GREEN = '#009E73';
+const OKABE_ORANGE = '#E69F00';
+const OKABE_VERMILION = '#D55E00';
+
+const maxstColor = (v: number): string => (v >= 0.85 ? OKABE_GREEN : v >= 0.5 ? OKABE_ORANGE : OKABE_VERMILION);
+
 export interface ClusterMetrics {
   total_clusters?: number | undefined; singletons?: number | undefined; multi_record_clusters?: number | undefined; total_records?: number | undefined;
   f1?: number | undefined; b3_f1?: number | undefined; truth_col?: string | null | undefined;
+  ktruss_hairball_count?: number | undefined; min_maxst_confidence?: number | null | undefined;
   suspicious_clusters?: Array<Record<string, unknown>> | undefined;
   density_summary?: { mean_density?: number | null | undefined; min_density?: number | null | undefined; max_density?: number | null | undefined } | null | undefined;
 }
 export interface ClusterSummaryRow extends Record<string, unknown> {
-  cluster_id: string; size: number; density: number; is_oversized_hairball?: boolean | undefined;
+  cluster_id: string; size: number; density: number;
+  is_oversized_hairball?: boolean | undefined;
+  is_ktruss_hairball?: boolean | undefined;
+  maxst_bottleneck_confidence?: number | null | undefined;
 }
 const isHairballCluster = (flag: unknown, size: number): boolean => (typeof flag === 'boolean' ? flag : size > 500);
 interface SuspiciousClusterView {
@@ -28,6 +41,8 @@ interface SuspiciousClusterView {
   reason: string;
   bridgeEdges: Array<[string, string]>;
   isOversizedHairball: boolean;
+  isKtrussHairball: boolean;
+  maxstConfidence: number | null;
 }
 interface DetailEdgeRow extends Record<string, unknown> {
   leftNode: string;
@@ -74,7 +89,9 @@ const parseSuspiciousClusters = (rawList: Array<Record<string, unknown>> | undef
         bridgeEdges.push([String(pair[0]), String(pair[1])]);
       }
     }
-    out.push({ clusterId, size, density, reason, bridgeEdges, isOversizedHairball: isHairballCluster(item.is_oversized_hairball, size) });
+    const rawConf = item.maxst_bottleneck_confidence;
+    const maxstConfidence = typeof rawConf === 'number' && Number.isFinite(rawConf) ? rawConf : null;
+    out.push({ clusterId, size, density, reason, bridgeEdges, isOversizedHairball: isHairballCluster(item.is_oversized_hairball, size), isKtrussHairball: Boolean(item.is_ktruss_hairball), maxstConfidence });
   }
   return out;
 };
@@ -102,12 +119,12 @@ export function ClusterExplorer({
   );
   const { data: clusterListData, error: clErr } = useQuery({
     queryKey: [...queryKeys.outputs.clusters(modelVersion, selectedProject), pageIdx, CLUSTER_PAGE_SIZE, density],
-    queryFn: async ({ signal }) => (client ? client.get<ClusterSummaryRow[]>('/api/v1/outputs/clusters', clusterQueryParams, { signal }) : []),
+    queryFn: async ({ signal }) => (client ? (unwrap(await listClustersApiV1OutputsClustersGet(clusterQueryParams, { client, signal })) as ClusterSummaryRow[]) : []),
     enabled: Boolean(client), retry: false,
   });
   const { data: detail, isLoading: detailLoading, error: detailErr } = useQuery({
     queryKey: [...queryKeys.outputs.all, 'cluster-detail', selectedProject, modelVersion ?? 'active', selCluster],
-    queryFn: async ({ signal }) => (client && selCluster ? client.get<ClusterDetailResponse>(`/api/v1/outputs/clusters/${encodeURIComponent(selCluster)}`, mParams, { signal }) : null),
+    queryFn: async ({ signal }) => (client && selCluster ? unwrap(await getClusterDetailApiV1OutputsClustersClusterIdGet(selCluster, mParams, { client, signal })) : null),
     enabled: Boolean(client && selCluster), retry: false,
   });
 
@@ -147,14 +164,27 @@ export function ClusterExplorer({
     { accessorKey: 'size', header: 'Node count (size)', meta: { isNumeric: true }, cell: (i) => formatInt(Number(i.getValue() ?? 0)) },
     { accessorKey: 'density', header: 'Edge density', meta: { isNumeric: true }, cell: (i) => formatProb(Number(i.getValue() ?? 0)) },
     {
+      accessorKey: 'maxst_bottleneck_confidence',
+      header: 'MaxST Confidence',
+      meta: { isNumeric: true },
+      cell: (i) => {
+        const raw = i.getValue<number | null | undefined>() ?? suspiciousById.get(i.row.original.cluster_id)?.maxstConfidence ?? null;
+        if (typeof raw !== 'number' || !Number.isFinite(raw)) return <Text size="xs" c="dimmed">—</Text>;
+        return <Text size="xs" fw={600} ff="monospace" className="tabular-nums" style={{ color: maxstColor(raw) }} data-testid="maxst-confidence-cell">{formatProb(raw)}</Text>;
+      },
+    },
+    {
       accessorKey: 'is_oversized_hairball',
-      header: 'Hairball gate (> 500)',
+      header: 'Hairball / k-Truss',
       cell: (i) => {
         const isHairball = isHairballCluster(i.getValue(), i.row.original.size ?? 0);
-        const bridges = suspiciousById.get(i.row.original.cluster_id)?.bridgeEdges.length ?? 0;
+        const susp = suspiciousById.get(i.row.original.cluster_id);
+        const isKtruss = Boolean(i.row.original.is_ktruss_hairball ?? susp?.isKtrussHairball);
+        const bridges = susp?.bridgeEdges.length ?? 0;
         return (
           <Group gap={4}>
-            {isHairball ? <Badge color="orange" size="xs" data-testid="hairball-warning-badge">Oversized Hairball</Badge> : 'Normal'}
+            {isHairball ? <Badge color="orange" size="xs" data-testid="hairball-warning-badge">Oversized Hairball</Badge> : (!isKtruss ? 'Normal' : null)}
+            {isKtruss && <Badge variant="light" size="xs" style={{ color: OKABE_VERMILION, borderColor: OKABE_VERMILION }} data-testid="ktruss-hairball-badge">k-Truss / Fiedler</Badge>}
             {bridges > 0 && <Badge color="teal" size="xs" variant="light">{formatInt(bridges)} Bridge{bridges === 1 ? '' : 's'}</Badge>}
           </Group>
         );
@@ -250,6 +280,7 @@ export function ClusterExplorer({
                 <Table.Th>Cluster ID</Table.Th>
                 <Table.Th ta="right">Size</Table.Th>
                 <Table.Th ta="right">Density</Table.Th>
+                <Table.Th ta="right">MaxST Conf.</Table.Th>
                 <Table.Th>Flags &amp; reason</Table.Th>
                 <Table.Th>Bridge edges</Table.Th>
               </Table.Tr>
@@ -264,9 +295,13 @@ export function ClusterExplorer({
                   </Table.Td>
                   <Table.Td ta="right" ff="monospace" className="tabular-nums">{formatInt(sc.size)}</Table.Td>
                   <Table.Td ta="right" ff="monospace" className="tabular-nums">{formatProb(sc.density)}</Table.Td>
+                  <Table.Td ta="right" ff="monospace" className="tabular-nums">
+                    {sc.maxstConfidence !== null ? <span style={{ color: maxstColor(sc.maxstConfidence) }}>{formatProb(sc.maxstConfidence)}</span> : '—'}
+                  </Table.Td>
                   <Table.Td>
                     <Group gap={4} wrap="wrap">
                       {sc.isOversizedHairball && <Badge color="orange" size="xs" variant="light">Hairball</Badge>}
+                      {sc.isKtrussHairball && <Badge size="xs" variant="light" style={{ color: OKABE_VERMILION }}>k-Truss/Fiedler</Badge>}
                       {sc.bridgeEdges.length > 0 && <Badge color="teal" size="xs" variant="light" className="tabular-nums">{formatInt(sc.bridgeEdges.length)} Bridge{sc.bridgeEdges.length === 1 ? '' : 's'}</Badge>}
                       {sc.reason && <Text size="xs" c="dimmed">{sc.reason}</Text>}
                     </Group>

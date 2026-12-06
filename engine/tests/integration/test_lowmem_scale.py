@@ -167,7 +167,7 @@ def _run_bounded_spill_pipeline(proj_dir: Path, *, row_count: int, memory_limit:
         rule_sql = "l.surname_dm = r.surname_dm AND l.dob = r.dob"
         settings = SettingsCreator(link_type="dedupe_only", blocking_rules_to_generate_predictions=[block_on("surname_dm", "dob")], comparisons=[cl.ExactMatch("first_name"), cl.ExactMatch("surname"), cl.ExactMatch("dob")])
         linker = create_splink_linker(con=con, input_tables={"norm_synth_lowmem": "norm_synth_lowmem"}, settings=settings, temp_dir=store.temp_dir / "splink_work")
-        estimate_u_using_random_sampling(linker, max_pairs=max_u_pairs, seed=42)
+        linker = estimate_u_using_random_sampling(linker, max_pairs=max_u_pairs, seed=42)
 
         blocked_dir = store.pairs_dir / "spill_run" / "blocked"
         scored_dir = store.pairs_dir / "spill_run" / "scored" / "v1"

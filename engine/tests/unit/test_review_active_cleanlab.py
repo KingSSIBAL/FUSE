@@ -421,21 +421,84 @@ def test_certify_ltt_custom_upper_grid_and_uniform_sample_weights() -> None:
     fine_probs = [0.001] * 100 + [0.008] * 30 + [0.992] * 30 + [0.997] * 100
     fine_labels = [0] * 100 + [1] * 30 + [0] * 30 + [1] * 100
     res_fine = certify_ltt_3zone_thresholds(fine_probs, fine_labels, upper_grid=(0.999, 0.995, 0.99), sample_weights=[2.5] * len(fine_probs))
-    assert res_fine == (0.005, 0.995)
+    assert res_fine == (0.001, 0.995)
     assert certify_ltt_3zone_thresholds([], [], sample_weights=[]) is None
 
     with pytest.raises(ValueError, match="upper_grid"):
         certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], upper_grid=[])
     with pytest.raises(ValueError, match="upper_grid"):
-        certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], upper_grid=[0.50, 0.95])
+        certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], upper_grid=[0.0, 0.95])
     with pytest.raises(ValueError, match="upper_grid"):
         certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], upper_grid=[1.0])
+    with pytest.raises(ValueError, match="grid_steps"):
+        certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], grid_steps=1)
     with pytest.raises(ValueError, match="equal length"):
         certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], sample_weights=[1.0])
     with pytest.raises(ValueError, match="strictly positive"):
         certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], sample_weights=[0.0, 0.0])
-    with pytest.raises(ValueError, match="uniform"):
-        certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], sample_weights=[1.0, 2.0])
+    with pytest.raises(ValueError, match="only one"):
+        certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], weights=[1.0, 1.0], sample_weights=[1.0, 1.0])
+
+
+def test_certify_ltt_configurable_grid_skewed_thresholds_and_importance_weights() -> None:
+    """Verify PR 0.5-05: full (0, 1) grid allowing tau_hi <= 0.50 / tau_lo >= 0.50, grid_steps, and importance-weighted holdouts."""
+    low_probs = [0.05] * 100 + [0.35] * 100
+    low_labels = [0] * 100 + [1] * 100
+    res_low = certify_ltt_3zone_thresholds(low_probs, low_labels, grid_steps=20)
+    assert res_low is not None
+    assert res_low[0] <= res_low[1] <= 0.50
+    assert 0.05 <= res_low[0] <= res_low[1] == pytest.approx(0.35)
+
+    high_probs = [0.60] * 100 + [0.95] * 100
+    high_labels = [0] * 100 + [1] * 100
+    res_high = certify_ltt_3zone_thresholds(high_probs, high_labels, grid_steps=20)
+    assert res_high is not None
+    assert 0.50 <= res_high[0] <= res_high[1]
+    assert res_high[0] == pytest.approx(0.60)
+    assert res_high[0] <= res_high[1] <= 0.95
+
+    res_custom = certify_ltt_3zone_thresholds(low_probs, low_labels, upper_grid=(0.45, 0.35, 0.25), lower_grid=(0.05, 0.15, 0.25))
+    assert res_custom is not None
+    assert 0.05 <= res_custom[0] <= res_custom[1] == pytest.approx(0.35)
+
+    # Importance-weighted stratified holdout (non-uniform Horvitz-Thompson weights)
+    wt_probs = [0.05] * 120 + [0.50] * 20 + [0.95] * 120
+    wt_labels = [0] * 120 + [i % 2 for i in range(20)] + [1] * 120
+    wt_vals = [1.0] * 60 + [2.0] * 60 + [1.5] * 20 + [1.0] * 60 + [2.0] * 60
+    res_wt = certify_ltt_3zone_thresholds(wt_probs, wt_labels, weights=wt_vals)
+    assert res_wt is not None
+    assert 0.0 < res_wt[0] <= res_wt[1] < 1.0
+
+    # Single massive-weight outlier collapses effective sample size -> refuses to certify
+    dom_weights = [1000.0] + [1.0] * 119 + [1.0] * 20 + [1000.0] + [1.0] * 119
+    assert certify_ltt_3zone_thresholds(wt_probs, wt_labels, weights=dom_weights) is None
+
+    # IEEE 754 complement boundary: 1.0 - 0.07 == 0.9299999999999999 < 0.93 must NOT drop p = 0.07
+    p07_probs = [0.07] * 100 + [0.08] * 30 + [0.92] * 30 + [0.93] * 100
+    p07_labels = [0] * 100 + [1] * 30 + [0] * 30 + [1] * 100
+    res_p07 = certify_ltt_3zone_thresholds(p07_probs, p07_labels, grid_steps=100)
+    assert res_p07 is not None
+    assert res_p07[0] == pytest.approx(0.07)
+    assert res_p07[1] == pytest.approx(0.93)
+
+    # Auditor-W2 regression: no empty-gap drift across (0.10, 0.90) with a single 0.20 non-match outlier
+    gap_probs = [0.90] * 200 + [0.10] * 200 + [0.20]
+    gap_labels = [1] * 200 + [0] * 200 + [0]
+    res_gap = certify_ltt_3zone_thresholds(gap_probs, gap_labels, alpha_fdr=0.05, alpha_fnr=0.05, delta=0.05)
+    assert res_gap is not None
+    assert res_gap[0] <= res_gap[1]
+
+    # Auditor-W2 symmetric outlier regression: prefix selection avoids crossing tau_lo > tau_hi
+    sym_probs = [0.90] * 200 + [0.80] + [0.20] + [0.10] * 200
+    sym_labels = [1] * 200 + [1] + [0] + [0] * 200
+    res_sym = certify_ltt_3zone_thresholds(sym_probs, sym_labels, alpha_fdr=0.05, alpha_fnr=0.05, delta=0.05)
+    assert res_sym is not None
+    assert res_sym[0] <= res_sym[1]
+
+    # High-weight error in auto-accept zone exceeds weighted alpha_fdr -> refuses to certify
+    err_labels = [0] * 120 + [i % 2 for i in range(20)] + [0] + [1] * 119
+    err_weights = [1.0] * 120 + [1.0] * 20 + [50.0] + [1.0] * 119
+    assert certify_ltt_3zone_thresholds(wt_probs, err_labels, weights=err_weights) is None
 
 
 @given(

@@ -1221,3 +1221,64 @@ def test_ingest_format_and_identifier_error_branches(tmp_path: Path) -> None:
                 get_source_preview(store, file_path=leg_f)
         with pytest.raises(FuseProblemError):
             get_source_preview(store, file_path=unsup_f)
+
+
+def test_copy_tabular_to_parquet_guards_preserve_insertion_order_for_file_row_number(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify _copy_tabular_to_parquet toggles preserve_insertion_order=true around row_number() OVER () and restores false in finally."""
+    from fused_engine.ingest import SourceFormat, _copy_tabular_to_parquet
+
+    con = ephemeral_duckdb_con
+    con.execute("SET preserve_insertion_order = false")
+    seen_sql: list[str] = []
+
+    class _SpyCon:
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            seen_sql.append(sql)
+            return con.execute(sql, *args, **kwargs)
+
+    spy = _SpyCon()
+    csv_f = tmp_path / "has_frn.csv"
+    csv_f.write_text("file_row_number,name\n10,Ada\n20,Bob\n30,Carol\n", encoding="utf-8")
+    out_pq = tmp_path / "has_frn.parquet"
+    _copy_tabular_to_parquet(spy, csv_f, SourceFormat.CSV, None, ",", "utf-8", ["file_row_number", "name"], out_pq)
+
+    assert "SET preserve_insertion_order = true" in seen_sql
+    assert seen_sql[-1] == "SET preserve_insertion_order = false"
+    assert con.execute("SELECT current_setting('preserve_insertion_order')").fetchone() == (False,)
+    rows = con.execute(f"SELECT __row, file_row_number, name FROM read_parquet({out_pq.as_posix()!r}) ORDER BY __row").fetchall()
+    assert rows == [(1, 10, "Ada"), (2, 20, "Bob"), (3, 30, "Carol")]
+
+    # Restores preserve_insertion_order = false even when COPY fails
+    seen_sql.clear()
+    with pytest.raises(duckdb.Error):
+        _copy_tabular_to_parquet(spy, tmp_path / "missing.csv", SourceFormat.CSV, None, ",", "utf-8", ["file_row_number", "name"], tmp_path / "err.parquet")
+    assert "SET preserve_insertion_order = true" in seen_sql
+    assert seen_sql[-1] == "SET preserve_insertion_order = false"
+    assert con.execute("SELECT current_setting('preserve_insertion_order')").fetchone() == (False,)
+
+    # Without file_row_number column, preserve_insertion_order is not toggled
+    seen_sql.clear()
+    plain_csv = tmp_path / "plain.csv"
+    plain_csv.write_text("id,name\n1,Ada\n2,Bob\n", encoding="utf-8")
+    _copy_tabular_to_parquet(spy, plain_csv, SourceFormat.CSV, None, ",", "utf-8", ["id", "name"], tmp_path / "plain.parquet")
+    assert not any("preserve_insertion_order" in s for s in seen_sql)
+
+    # Nested/concurrent refcount keeps preserve_insertion_order=true until outermost exits and suppresses finally errors
+    from fused_engine.ingest import _preserve_insertion_order
+
+    seen_sql.clear()
+    with _preserve_insertion_order(spy):
+        assert con.execute("SELECT current_setting('preserve_insertion_order')").fetchone() == (True,)
+        with _preserve_insertion_order(spy):
+            assert seen_sql.count("SET preserve_insertion_order = true") == 1
+        assert con.execute("SELECT current_setting('preserve_insertion_order')").fetchone() == (True,)
+    assert seen_sql.count("SET preserve_insertion_order = false") == 1
+    assert con.execute("SELECT current_setting('preserve_insertion_order')").fetchone() == (False,)
+
+    class _FailResetCon:
+        def execute(self, sql: str) -> None:
+            if "false" in sql:
+                raise duckdb.Error("closed")
+
+    with pytest.raises(RuntimeError, match="inner"), _preserve_insertion_order(_FailResetCon()):
+        raise RuntimeError("inner")

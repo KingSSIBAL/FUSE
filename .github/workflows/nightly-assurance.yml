@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       diff_ref:
-        description: "Optional git diff ref/range (e.g. v0.3.0..HEAD) for fast diff-only mutation sweep"
+        description: "Optional git diff ref/range (e.g. v0.4.0..HEAD) for fast diff-only mutation sweep"
         required: false
         default: ""
         type: string
@@ -50,7 +50,11 @@ jobs:
       - name: Run deep Hypothesis property and stateful suites
         env:
           HYPOTHESIS_PROFILE: "nightly"
-        run: uv run --frozen --directory engine pytest tests/unit tests/integration tests/contract -q --tb=short
+        run: |
+          uv run --frozen --directory engine pytest -n auto --maxprocesses=4 --dist=loadscope tests/unit tests/integration tests/contract -m "not cold_start and not lowmem" -q --tb=short
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run --frozen --directory engine pytest tests/unit tests/integration -m "cold_start or lowmem" -q --tb=short
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   mutate-py:
     name: Python Mutation (${{ matrix.label }})
@@ -62,82 +66,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: "cluster/incremental (0/2)", module: "cluster/incremental", shard: "0/2" }
-          - { label: "cluster/incremental (1/2)", module: "cluster/incremental", shard: "1/2" }
-          - { label: "cluster/incremental_persist (0/2)", module: "cluster/incremental_persist", shard: "0/2" }
-          - { label: "cluster/incremental_persist (1/2)", module: "cluster/incremental_persist", shard: "1/2" }
-          - { label: "cluster/incremental_scoring (0/2)", module: "cluster/incremental_scoring", shard: "0/2" }
-          - { label: "cluster/incremental_scoring (1/2)", module: "cluster/incremental_scoring", shard: "1/2" }
-          - { label: "cluster/incremental_common", module: "cluster/incremental_common", shard: "" }
-          - { label: "cluster/incremental_drift", module: "cluster/incremental_drift", shard: "" }
-          - { label: "cluster/incremental_subgraph", module: "cluster/incremental_subgraph", shard: "" }
-          - { label: "api/routers/review", module: "api/routers/review", shard: "" }
-          - { label: "api/routers/review_common", module: "api/routers/review_common", shard: "" }
-          - { label: "api/routers/review_labels", module: "api/routers/review_labels", shard: "" }
-          - { label: "api/routers/review_oracle", module: "api/routers/review_oracle", shard: "" }
-          - { label: "api/routers/review_rounds (0/2)", module: "api/routers/review_rounds", shard: "0/2" }
-          - { label: "api/routers/review_rounds (1/2)", module: "api/routers/review_rounds", shard: "1/2" }
-          - { label: "api/routers/review_tickets", module: "api/routers/review_tickets", shard: "" }
-          - { label: "api/routers/dashboard (0/2)", module: "api/routers/dashboard", shard: "0/2" }
-          - { label: "api/routers/dashboard (1/2)", module: "api/routers/dashboard", shard: "1/2" }
-          - { label: "api/routers/dashboard_curves", module: "api/routers/dashboard_curves", shard: "" }
-          - { label: "api/routers/dashboard_holdout (0/3)", module: "api/routers/dashboard_holdout", shard: "0/3" }
-          - { label: "api/routers/dashboard_holdout (1/3)", module: "api/routers/dashboard_holdout", shard: "1/3" }
-          - { label: "api/routers/dashboard_holdout (2/3)", module: "api/routers/dashboard_holdout", shard: "2/3" }
-          - { label: "api/routers/dashboard_report", module: "api/routers/dashboard_report", shard: "" }
-          - { label: "api/routers/dashboard_stats (0/2)", module: "api/routers/dashboard_stats", shard: "0/2" }
-          - { label: "api/routers/dashboard_stats (1/2)", module: "api/routers/dashboard_stats", shard: "1/2" }
-          - { label: "training (0/3)", module: "training", shard: "0/3" }
-          - { label: "training (1/3)", module: "training", shard: "1/3" }
-          - { label: "training (2/3)", module: "training", shard: "2/3" }
-          - { label: "splink_layer/training", module: "splink_layer/training", shard: "" }
-          - { label: "splink_layer/em (0/2)", module: "splink_layer/em", shard: "0/2" }
-          - { label: "splink_layer/em (1/2)", module: "splink_layer/em", shard: "1/2" }
-          - { label: "splink_layer/evaluation (0/2)", module: "splink_layer/evaluation", shard: "0/2" }
-          - { label: "splink_layer/evaluation (1/2)", module: "splink_layer/evaluation", shard: "1/2" }
-          - { label: "splink_layer/charts,splink_layer/type_align", module: "splink_layer/charts,splink_layer/type_align", shard: "" }
-          - { label: "cluster/runner (0/3)", module: "cluster/runner", shard: "0/3" }
-          - { label: "cluster/runner (1/3)", module: "cluster/runner", shard: "1/3" }
-          - { label: "cluster/runner (2/3)", module: "cluster/runner", shard: "2/3" }
-          - { label: "review (0/3)", module: "review", shard: "0/3" }
-          - { label: "review (1/3)", module: "review", shard: "1/3" }
-          - { label: "review (2/3)", module: "review", shard: "2/3" }
-          - { label: "api/routers/outputs (0/2)", module: "api/routers/outputs", shard: "0/2" }
-          - { label: "api/routers/outputs (1/2)", module: "api/routers/outputs", shard: "1/2" }
-          - { label: "api/routers/projects (0/2)", module: "api/routers/projects", shard: "0/2" }
-          - { label: "api/routers/projects (1/2)", module: "api/routers/projects", shard: "1/2" }
-          - { label: "splink_layer/slt_scoring (0/2)", module: "splink_layer/slt_scoring", shard: "0/2" }
-          - { label: "splink_layer/slt_scoring (1/2)", module: "splink_layer/slt_scoring", shard: "1/2" }
-          - { label: "storage/store (0/2)", module: "storage/store", shard: "0/2" }
-          - { label: "storage/store (1/2)", module: "storage/store", shard: "1/2" }
-          - { label: "predict (0/2)", module: "predict", shard: "0/2" }
-          - { label: "predict (1/2)", module: "predict", shard: "1/2" }
-          - { label: "ingest (0/2)", module: "ingest", shard: "0/2" }
-          - { label: "ingest (1/2)", module: "ingest", shard: "1/2" }
-          - { label: "splink_layer/settings (0/2)", module: "splink_layer/settings", shard: "0/2" }
-          - { label: "splink_layer/settings (1/2)", module: "splink_layer/settings", shard: "1/2" }
-          - { label: "normalize (0/2)", module: "normalize", shard: "0/2" }
-          - { label: "normalize (1/2)", module: "normalize", shard: "1/2" }
-          - { label: "profile (0/2)", module: "profile", shard: "0/2" }
-          - { label: "profile (1/2)", module: "profile", shard: "1/2" }
-          - { label: "sqlutil", module: "sqlutil", shard: "" }
-          - { label: "splink_layer/cluster", module: "splink_layer/cluster", shard: "" }
-          - { label: "blocking", module: "blocking", shard: "" }
-          - { label: "jobs/manager", module: "jobs/manager", shard: "" }
-          - { label: "api/deps", module: "api/deps", shard: "" }
-          - { label: "api/routers/charts", module: "api/routers/charts", shard: "" }
-          - { label: "api/routers/predict", module: "api/routers/predict", shard: "" }
-          - { label: "export", module: "export", shard: "" }
-          - { label: "cluster/correlation", module: "cluster/correlation", shard: "" }
-          - { label: "jobs/context,jobs/events", module: "jobs/context,jobs/events", shard: "" }
-          - { label: "libraries", module: "libraries", shard: "" }
-          - { label: "api/routers/blocking", module: "api/routers/blocking", shard: "" }
-          - { label: "api/routers/system", module: "api/routers/system", shard: "" }
-          - { label: "splink_layer/predict", module: "splink_layer/predict", shard: "" }
-          - { label: "core-small", module: "logging,app,cache,errors,presets,api/responses", shard: "" }
-          - { label: "storage-splink-small", module: "storage/models,storage/database,storage/udfs,splink_layer/tf,splink_layer/_compat", shard: "" }
-          - { label: "rules-routers-a", module: "comparisons,governor,api/routers/ingest,api/routers/comparisons,api/routers/training", shard: "" }
-          - { label: "routers-small-b", module: "api/routers/profile,api/routers/libraries,api/routers/normalize", shard: "" }
+          - { label: "cluster-incremental-a", module: "cluster/incremental,cluster/incremental_common,cluster/incremental_drift", shard: "" }
+          - { label: "cluster-incremental-b", module: "cluster/incremental_persist,cluster/incremental_scoring,cluster/incremental_subgraph", shard: "" }
+          - { label: "cluster-runner-corr", module: "cluster/runner,cluster/metrics,cluster/persist,cluster/correlation", shard: "" }
+          - { label: "review (0/2)", module: "review", shard: "0/2" }
+          - { label: "review (1/2)", module: "review", shard: "1/2" }
+          - { label: "review-routers-a", module: "api/routers/review,api/routers/review_common,api/routers/review_labels,api/routers/review_oracle", shard: "" }
+          - { label: "review-routers-b", module: "api/routers/review_rounds,api/routers/review_tickets", shard: "" }
+          - { label: "dashboard-routers", module: "api/routers/dashboard,api/routers/dashboard_curves,api/routers/dashboard_report,api/routers/dashboard_stats", shard: "" }
+          - { label: "dashboard-holdout", module: "api/routers/dashboard_holdout,api/routers/dashboard_holdout_context,api/routers/dashboard_holdout_eval,api/routers/dashboard_holdout_errors", shard: "" }
+          - { label: "outputs-routers", module: "api/routers/outputs,api/routers/outputs_export,api/routers/outputs_clusters,api/routers/outputs_bridges", shard: "" }
+          - { label: "projects-routers", module: "api/routers/projects,api/routers/projects_crud,api/routers/projects_query", shard: "" }
+          - { label: "training-splink-a", module: "training,splink_layer/training,splink_layer/em,splink_layer/evaluation", shard: "" }
+          - { label: "splink-b", module: "splink_layer/settings,splink_layer/slt_scoring,splink_layer/predict,splink_layer/cluster,splink_layer/charts,splink_layer/type_align", shard: "" }
+          - { label: "pipeline-a", module: "predict,ingest,export,blocking,comparisons", shard: "" }
+          - { label: "pipeline-b", module: "normalize,profile,libraries,sqlutil,storage/store,storage/duckdb_runtime,storage/manifest", shard: "" }
+          - { label: "core-jobs-routers-misc", module: "jobs/manager,jobs/context,jobs/events,api/deps,api/routers/charts,api/routers/predict,api/routers/blocking,api/routers/system,logging,app,cache,errors,presets,api/responses,storage/models,storage/database,storage/udfs,splink_layer/tf,splink_layer/_compat,governor,api/routers/ingest,api/routers/comparisons,api/routers/training,api/routers/profile,api/routers/libraries,api/routers/normalize", shard: "" }
     defaults:
       run:
         shell: pwsh
@@ -174,10 +118,21 @@ jobs:
           MODULE: ${{ matrix.module }}
           SHARD: ${{ matrix.shard }}
           DIFF_REF: ${{ inputs.diff_ref }}
-        run: just mutate "$env:MODULE" "" 4 "$env:DIFF_REF" "$env:SHARD"
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          $diffRef = $env:DIFF_REF
+          if ([string]::IsNullOrWhiteSpace($diffRef) -and $env:EVENT_NAME -eq "schedule" -and (Get-Date).ToUniversalTime().Day -gt 7) {
+            $lastTag = (& git describe --tags --abbrev=0 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($lastTag) -and ((& git rev-parse "$lastTag^{commit}" 2>$null) -ne (& git rev-parse HEAD 2>$null))) {
+              $diffRef = "$lastTag..HEAD"
+            } elseif ((& git rev-parse --verify "HEAD~20" 2>$null) -and $LASTEXITCODE -eq 0) {
+              $diffRef = "HEAD~20..HEAD"
+            }
+          }
+          just mutate "$env:MODULE" "" 4 "$diffRef" "$env:SHARD"
 
   mutate-ui:
-    name: Frontend Mutation (${{ matrix.target }}, Windows x64)
+    name: Frontend Mutation (${{ matrix.label }}, Windows x64)
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
@@ -185,14 +140,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - "src/state/**/*.ts"
-          - "src/hooks/**/*.ts"
-          - "src/api/client.ts"
-          - "src/api/sse.ts"
-          - "src/features/review/SltIframeBridge.tsx"
-          - "src/features/review/labelValidator.ts"
-          - "src/lib/columnUtils.ts"
+        include:
+          - { label: "state-lib", target: "src/state/**/*.ts,src/lib/columnUtils.ts" }
+          - { label: "hooks", target: "src/hooks/**/*.ts" }
+          - { label: "api", target: "src/api/client.ts,src/api/sse.ts" }
+          - { label: "review-bridge", target: "src/features/review/SltIframeBridge.tsx,src/features/review/labelValidator.ts" }
     defaults:
       run:
         shell: pwsh
@@ -225,6 +177,8 @@ jobs:
     name: Rust Mutation (${{ matrix.shard }}, Windows x64)
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -240,16 +194,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-
-      - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: ".node-version"
-          cache: "pnpm"
-          cache-dependency-path: "pnpm-lock.yaml"
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
@@ -282,14 +226,43 @@ jobs:
           checksum: true
           fallback: none
 
-      - name: Install Node.js dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build frontend assets for Tauri mutation harness
-        run: pnpm --dir apps/desktop build
-
       - name: Run Rust shell mutation testing (cargo-mutants)
         env:
           SHARD: ${{ matrix.shard }}
           DIFF_REF: ${{ inputs.diff_ref }}
-        run: just mutate-rust "$env:DIFF_REF" 2 "--shard $env:SHARD"
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          $diffRef = $env:DIFF_REF
+          if ([string]::IsNullOrWhiteSpace($diffRef) -and $env:EVENT_NAME -eq "schedule" -and (Get-Date).ToUniversalTime().Day -gt 7) {
+            $lastTag = (& git describe --tags --abbrev=0 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($lastTag) -and ((& git rev-parse "$lastTag^{commit}" 2>$null) -ne (& git rev-parse HEAD 2>$null))) {
+              $diffRef = "$lastTag..HEAD"
+            } elseif ((& git rev-parse --verify "HEAD~20" 2>$null) -and $LASTEXITCODE -eq 0) {
+              $diffRef = "HEAD~20..HEAD"
+            }
+          }
+          just mutate-rust "$diffRef" 2 "--shard $env:SHARD"
+
+  notify-failure:
+    name: Open Issue on Assurance Failure
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [nightly-hypothesis, mutate-py, mutate-ui, mutate-rust]
+    if: ${{ failure() }}
+    permissions:
+      issues: write
+    steps:
+      - name: Create failure tracking issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_REF: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          gh issue create \
+            --repo "${GH_REPO}" \
+            --title "Nightly Assurance failed on ${RUN_REF}" \
+            --body "The Nightly Assurance workflow (${EVENT_NAME}) failed on \`${RUN_REF}\`. See run logs: ${RUN_URL}"

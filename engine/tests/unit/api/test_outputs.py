@@ -37,7 +37,7 @@ def _exec_inc_job(ctx: JobContext, store: ProjectStore, req: IncrementalMatchReq
         captured.append(runner)
         return "j_inc_mock"
 
-    with patch("fused_engine.api.routers.outputs.job_manager.submit_job", side_effect=fake_submit):
+    with patch("fused_engine.api.routers.outputs_export.job_manager.submit_job", side_effect=fake_submit):
         submit_incremental_match(req, store=store)
     if captured:
         captured[0](ctx)
@@ -80,7 +80,10 @@ async def test_outputs_incremental_clusters_table_and_bridge_routes(client: Asyn
     con.execute("CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v0001 VALUES ('c1', 'u1')")
     con.execute("CREATE TABLE src_delta_inc (unique_id VARCHAR, name VARCHAR); INSERT INTO src_delta_inc VALUES ('u2', 'Bob')")
 
-    with patch("fused_engine.api.routers.outputs.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}) as mock_match, patch("fused_engine.api.routers.outputs.persist_incremental_results") as mock_persist:
+    with (
+        patch("fused_engine.api.routers.outputs_export.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}) as mock_match,
+        patch("fused_engine.api.routers.outputs_export.persist_incremental_results") as mock_persist,
+    ):
         ctx = JobContext("j_inc_tbl", "incremental_match", {}, temp_project_store, threading.Event())
         _exec_inc_job(ctx, temp_project_store, IncrementalMatchRequest(source_name="delta_inc", model_version="v0001"))
         assert mock_match.call_args.kwargs["clusters_table"] == "clusters_v0001"
@@ -103,7 +106,7 @@ async def test_outputs_incremental_clusters_table_and_bridge_routes(client: Asyn
     assert r_bad_target.status_code == 422
     assert r_bad_target.json()["code"] == "INVALID_TARGET_CLUSTER_ID"
 
-    with patch("fused_engine.api.routers.outputs.apply_bridge_resolution_to_clusters"):
+    with patch("fused_engine.api.routers.outputs_bridges.apply_bridge_resolution_to_clusters"):
         r_ok = await client.post("/api/v1/outputs/bridges/br_1/resolve", json={"action": "attach", "target_cluster_id": "c1"})
         assert r_ok.status_code == 200
         assert r_ok.json()["status"] == "resolved"
@@ -138,7 +141,7 @@ def test_outputs_custom_uid_clusters_and_incremental(temp_project_store: Project
     finally:
         set_active_store(None)
 
-    with patch("fused_engine.api.routers.outputs.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}) as mock_match, patch("fused_engine.api.routers.outputs.persist_incremental_results"):
+    with patch("fused_engine.api.routers.outputs_export.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}) as mock_match, patch("fused_engine.api.routers.outputs_export.persist_incremental_results"):
         ctx = JobContext("j_inc_custom", "incremental_match", {}, temp_project_store, threading.Event())
         _exec_inc_job(ctx, temp_project_store, IncrementalMatchRequest(source_name="delta_custom", model_version="v0001"))
         passed_recs = mock_match.call_args.args[2]
@@ -226,7 +229,10 @@ def test_incremental_job_prefers_file_path_and_resolves_model_version_threshold(
         s.add(ModelVersion(version="v0002", kind="em", blocking_hash="0" * 16, settings_json={}, threshold_weight=4.5, applied=False))
         s.commit()
 
-    with patch("fused_engine.api.routers.outputs.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}) as mock_match, patch("fused_engine.api.routers.outputs.persist_incremental_results") as mock_persist:
+    with (
+        patch("fused_engine.api.routers.outputs_export.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}) as mock_match,
+        patch("fused_engine.api.routers.outputs_export.persist_incremental_results") as mock_persist,
+    ):
         # 1. Explicit file_path overrides existing src_delta_reuse, and absent model_version resolves active 'v1' + threshold 2.75
         ctx1 = JobContext("j_inc_fp", "incremental_match", {}, temp_project_store, threading.Event())
         _exec_inc_job(ctx1, temp_project_store, IncrementalMatchRequest(source_name="delta_reuse", file_path=str(delta_csv)))
@@ -268,7 +274,10 @@ def test_incremental_job_resolves_model_version_variants_and_clusters_table(temp
             raise OperationalError("SELECT model_versions", {}, Exception("database is locked"))
         return orig_sess()
 
-    with patch("fused_engine.api.routers.outputs.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}) as mock_match, patch("fused_engine.api.routers.outputs.persist_incremental_results") as mock_persist:
+    with (
+        patch("fused_engine.api.routers.outputs_export.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}) as mock_match,
+        patch("fused_engine.api.routers.outputs_export.persist_incremental_results") as mock_persist,
+    ):
         ctx = JobContext("j_inc_v2", "incremental_match", {}, temp_project_store, threading.Event())
         with patch.object(temp_project_store, "get_sqlite_session", side_effect=_flaky_mv_sess), patch("fused_engine.storage.database.time.sleep", lambda _s: None):
             _exec_inc_job(ctx, temp_project_store, IncrementalMatchRequest(source_name="delta_var", model_version="v2"))
@@ -391,7 +400,7 @@ async def test_outputs_clusters_model_version_hairball_gate_incremental_stream_a
         m_con.execute("SELECT 1").fetchall()
         return {"assigned": [{"unique_id": r["unique_id"], "cluster_id": str(r["unique_id"]), "status": "singleton"} for r in recs], "bridges_queued": []}
 
-    with patch("fused_engine.api.routers.outputs.match_incremental_subgraph", side_effect=_querying_match), patch("fused_engine.api.routers.outputs.persist_incremental_results") as mock_pers:
+    with patch("fused_engine.api.routers.outputs_export.match_incremental_subgraph", side_effect=_querying_match), patch("fused_engine.api.routers.outputs_export.persist_incremental_results") as mock_pers:
         ctx = JobContext("j_inc_25k", "incremental_match", {}, temp_project_store, threading.Event())
         _exec_inc_job(ctx, temp_project_store, IncrementalMatchRequest(source_name="big_delta"))
         assert mock_pers.call_args.kwargs["total_records"] == 25_000
@@ -402,7 +411,7 @@ async def test_outputs_clusters_model_version_hairball_gate_incremental_stream_a
 
     r_bad_merge = await client.post("/api/v1/outputs/bridges/br_m1/resolve", json={"action": "merge", "target_cluster_id": "not_cand"})
     assert (r_bad_merge.status_code, r_bad_merge.json()["code"]) == (422, "INVALID_TARGET_CLUSTER_ID")
-    with patch("fused_engine.api.routers.outputs.apply_bridge_resolution_to_clusters") as mock_apply:
+    with patch("fused_engine.api.routers.outputs_bridges.apply_bridge_resolution_to_clusters") as mock_apply:
         r_nc = await client.post("/api/v1/outputs/bridges/br_nc/resolve", json={"action": "new_cluster"})
         assert r_nc.status_code == 200
         assert mock_apply.call_args.args[4] == "bridge_br_nc"
@@ -458,7 +467,11 @@ async def test_retried_bridge_live_cluster_metrics_and_list_clusters_500(client:
                 raise OperationalError("UPDATE bridge_resolutions", {}, Exception("database is locked"))
         orig_commit(session_self)
 
-    with patch("fused_engine.api.routers.outputs.apply_bridge_resolution_to_clusters", side_effect=_spy_apply), patch.object(Session, "commit", _flaky_write_commit), patch("fused_engine.storage.database.time.sleep", lambda _s: None):
+    with (
+        patch("fused_engine.api.routers.outputs_bridges.apply_bridge_resolution_to_clusters", side_effect=_spy_apply),
+        patch.object(Session, "commit", _flaky_write_commit),
+        patch("fused_engine.storage.database.time.sleep", lambda _s: None),
+    ):
         r_res = await client.post("/api/v1/outputs/bridges/br_atomic/resolve", json={"action": "merge", "target_cluster_id": "c1"})
     assert r_res.status_code == 200
     assert r_res.json()["status"] == "resolved"
@@ -482,6 +495,8 @@ async def test_retried_bridge_live_cluster_metrics_and_list_clusters_500(client:
         "size_histogram": {"3": 1},
         "suspicious_clusters": [{"cluster_id": "c1", "size": 3, "reason": "bridge"}],
         "density_summary": {"mean_density": 1.0, "min_density": 1.0, "max_density": 1.0},
+        "ktruss_hairball_count": 0,
+        "min_maxst_confidence": None,
     }
     assert r_kpis.json()["clusters_count"] == 1
 
@@ -681,7 +696,7 @@ def test_incremental_job_marks_export_and_dashboard_stale(temp_project_store: Pr
     temp_project_store.mark_stage_done("export")
     temp_project_store.mark_stage_done("dashboard")
 
-    with patch("fused_engine.api.routers.outputs.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}), patch("fused_engine.api.routers.outputs.persist_incremental_results"):
+    with patch("fused_engine.api.routers.outputs_export.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}), patch("fused_engine.api.routers.outputs_export.persist_incremental_results"):
         ctx = JobContext("j_inc_stale", "incremental_match", {}, temp_project_store, threading.Event())
         _exec_inc_job(ctx, temp_project_store, IncrementalMatchRequest(source_name="delta_stale", model_version="v0001"))
 
@@ -974,9 +989,9 @@ async def test_outputs_cluster_hairball_edge_cutoff_limit_and_incremental_rollba
             cb()
 
     with (
-        patch("fused_engine.api.routers.outputs.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}),
-        patch("fused_engine.api.routers.outputs.persist_incremental_results", side_effect=_run_on_commit),
-        patch("fused_engine.api.routers.outputs.invalidate_profile_cache", side_effect=RuntimeError("boom")),
+        patch("fused_engine.api.routers.outputs_export.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}),
+        patch("fused_engine.api.routers.outputs_export.persist_incremental_results", side_effect=_run_on_commit),
+        patch("fused_engine.api.routers.outputs_export.invalidate_profile_cache", side_effect=RuntimeError("boom")),
     ):
         ctx = JobContext("j_rb", "incremental_match", {}, temp_project_store, threading.Event())
         with pytest.raises(RuntimeError, match="boom"):
@@ -984,7 +999,10 @@ async def test_outputs_cluster_hairball_edge_cutoff_limit_and_incremental_rollba
     assert temp_project_store.get_table_count("src_people") == 1
     assert temp_project_store.get_table_count("people") is None
 
-    with patch("fused_engine.api.routers.outputs.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}), patch("fused_engine.api.routers.outputs.persist_incremental_results", side_effect=_run_on_commit):
+    with (
+        patch("fused_engine.api.routers.outputs_export.match_incremental_subgraph", return_value={"assigned": [], "bridges_queued": []}),
+        patch("fused_engine.api.routers.outputs_export.persist_incremental_results", side_effect=_run_on_commit),
+    ):
         ctx_ok = JobContext("j_ok", "incremental_match", {}, temp_project_store, threading.Event())
         _exec_inc_job(ctx_ok, temp_project_store, IncrementalMatchRequest(source_name="people", file_path=str(delta_f)))
     matched_src = [s for s in temp_project_store.read_config()["sources"] if s.get("name") == "src_people"]
@@ -1119,7 +1137,7 @@ async def test_outputs_bridge_merge_version_filter_continue_and_dup_only_rewrite
         sa_flag_modified(inst, attr)
 
     # Merge on j_vf1 with target c2 (c1 -> c2): skips br_0_v2 without break, collapses dup c3 in br_1_dup, rewrites single [c1] -> [c2], skips unchanged row
-    with patch("fused_engine.api.routers.outputs.flag_modified", side_effect=_rec_flag):
+    with patch("fused_engine.api.routers.outputs_bridges.flag_modified", side_effect=_rec_flag):
         assert (await client.post("/api/v1/outputs/bridges/br_3_v1m/resolve", json={"action": "merge", "target_cluster_id": "c2"})).status_code == 200
     assert "br_2_unchanged" not in flagged_ids
     with temp_project_store.get_sqlite_session() as s:
@@ -1227,7 +1245,7 @@ def test_delta_source_stage_mid_commit_rollback_restores_parquet_view_and_nonact
 
         from fused_engine.schemas import IncrementalMatchRequest
 
-        with patch("fused_engine.api.routers.outputs.match_incremental_subgraph", side_effect=_spy_match), patch("fused_engine.api.routers.outputs.persist_incremental_results", side_effect=_spy_persist):
+        with patch("fused_engine.api.routers.outputs_export.match_incremental_subgraph", side_effect=_spy_match), patch("fused_engine.api.routers.outputs_export.persist_incremental_results", side_effect=_spy_persist):
             ctx_inc = JobContext("j_inc_v1", "incremental_match", {"model_version": "v0001"}, st, threading.Event())
             out_mod._execute_incremental_job(ctx_inc, st, IncrementalMatchRequest(source_name="main", file_path=str(delta_pq), model_version="v0001"))
         assert seen_edges_tbls == ["scored_v0001", "scored_v0001"]

@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Badge, Button, Card, Group, NativeSelect, Text } from '@mantine/core';
 import { Eye, RefreshCw } from 'lucide-react';
+import { unwrap } from '@/api/client';
+import { previewMacroApiV1NormalizeMacrosPreviewPost, previewSourceApiV1SourcesSourceNamePreviewGet } from '@/api/generated/endpoints';
 import { useEngine } from '@/context/EngineContext';
 import { serializeStepForBackend, type MacroStepType } from './useMacroPipeline';
 
@@ -42,7 +44,7 @@ export function BeforeAfterDiffPreview({ column, outputColumn, steps, sampleValu
       const key = `${activeSource}:${column}`;
       if (!force && cacheRef.current[key]) samples = cacheRef.current[key] ?? [];
       else {
-        const res = await client.get<{ rows?: Array<Record<string, unknown>> }>(`/api/v1/sources/${encodeURIComponent(activeSource)}/preview`, { limit: 50 }, { signal: activeSignal }).catch(() => null);
+        const res = await previewSourceApiV1SourcesSourceNamePreviewGet(activeSource, { limit: 50 }, { client, signal: activeSignal }).then(unwrap).catch(() => null);
         if (activeSignal.aborted || seq !== reqSeqRef.current) { signal?.removeEventListener('abort', onAbort); return; }
         const dist = Array.from(new Set((res?.rows ?? []).map((r) => r[column]).filter((v): v is string | number | boolean => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean').map(String))).slice(0, 8);
         if (dist.length > 0) { cacheRef.current[key] = dist; samples = dist; }
@@ -51,13 +53,11 @@ export function BeforeAfterDiffPreview({ column, outputColumn, steps, sampleValu
     const usingFallback = samples.length === 0;
     if (usingFallback) samples = DEFAULT_SAMPLES;
     try {
-      const res = await client.request<{ rows?: Array<{ input_value?: string | null; output_value?: string | null }>; input_values?: Array<string | null>; output_values?: Array<string | null> }>(
-        '/api/v1/normalize/macros/preview',
-        {
-          method: 'POST',
-          body: JSON.stringify({ macro: { id: 'preview_macro', name: 'Preview', input_column: targetCol, output_column: targetOut, steps: activeSteps }, sample_values: samples }),
-          signal: activeSignal,
-        },
+      const res = unwrap(
+        await previewMacroApiV1NormalizeMacrosPreviewPost(
+          { macro: { id: 'preview_macro', name: 'Preview', input_column: targetCol, output_column: targetOut, steps: activeSteps }, sample_values: samples },
+          { client, signal: activeSignal },
+        ),
       );
       if (activeSignal.aborted || seq !== reqSeqRef.current || !res) return;
       const pairs = Array.isArray(res.rows) && res.rows.length > 0 ? res.rows.map((r) => [r.input_value ?? null, r.output_value ?? null] as const) : (res.input_values ?? []).map((raw, i) => [raw ?? null, res.output_values?.[i] ?? null] as const);

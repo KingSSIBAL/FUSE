@@ -177,6 +177,8 @@ def _parse_density_summary(cm: Mapping[str, Any]) -> ClusterDensitySummary:
 
 
 def build_cluster_metrics_response(cm: Mapping[str, Any]) -> ClusterMetricsDetailResponse:
+    raw_min_conf = cm.get("min_maxst_confidence")
+    min_conf = safe_float(raw_min_conf, default=0.0) if raw_min_conf is not None else None
     return ClusterMetricsDetailResponse(
         total_clusters=int(cm.get("total_clusters", 0)),
         singletons=int(cm.get("singletons", 0)),
@@ -184,6 +186,8 @@ def build_cluster_metrics_response(cm: Mapping[str, Any]) -> ClusterMetricsDetai
         max_cluster_size=int(cm.get("max_cluster_size", 0)),
         size_histogram=dict(cm.get("size_histogram", {})),
         suspicious_clusters=list(cm.get("suspicious_clusters", [])),
+        ktruss_hairball_count=int(cm.get("ktruss_hairball_count", 0)),
+        min_maxst_confidence=min_conf,
         density_summary=_parse_density_summary(cm),
     )
 

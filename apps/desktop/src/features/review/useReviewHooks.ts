@@ -1,6 +1,8 @@
 import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { QueryClientContext, useMutation } from '@tanstack/react-query';
-import { waitForJob } from '@/api/client';
+import { unwrap, waitForJob } from '@/api/client';
+import { issueToolTicketApiV1ReviewToolTicketGet, retrainRoundApiV1ReviewRoundsRoundIdRetrainPost } from '@/api/generated/endpoints';
+import type { IssueToolTicketApiV1ReviewToolTicketGetQueueSource } from '@/api/generated/model';
 import { useEngine } from '@/context/EngineContext';
 import { syncActiveModelMetadata } from '@/hooks/useJobEventSync';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
@@ -52,14 +54,14 @@ export function useReviewTicket({
     }
     setSt((s) => (projChanged ? { iframeUrl: null, nonce: null, error: null } : { ...s, error: null }));
     try {
-      const res = await client.get<{ ticket_id: string; nonce?: string; url: string }>('/api/v1/review/tool-ticket', {
+      const res = unwrap(await issueToolTicketApiV1ReviewToolTicketGet({
         record_id: recordId,
-        model_version: modelVersion || undefined,
-        round_id: roundId || undefined,
+        ...(modelVersion ? { model_version: modelVersion } : {}),
+        ...(roundId ? { round_id: roundId } : {}),
         scores_visible: scoresVisRef.current,
-        ...(queueSource ? { queue_source: queueSource } : {}),
+        ...(queueSource ? { queue_source: queueSource as IssueToolTicketApiV1ReviewToolTicketGetQueueSource } : {}),
         ...(bridgeId ? { bridge_id: bridgeId } : {}),
-      });
+      }, { client }));
       if (mountedRef.current && seq === seqRef.current && useUIStore.getState().currentProjectId === reqProject) {
         setSt({ iframeUrl: client.buildUrl(res.url), nonce: res.nonce ?? null, error: null });
       }
@@ -103,7 +105,7 @@ export function useRetrainRound(onComplete?: () => void) {
       const isStaleOrCancelled = (): boolean => isProjectStale() || seq !== runSeqRef.current;
       try {
         let job_id: string;
-        try { ({ job_id } = await activeClient.post<{ job_id: string }>(`/api/v1/review/rounds/${encodeURIComponent(roundId)}/retrain`)); }
+        try { ({ job_id } = unwrap(await retrainRoundApiV1ReviewRoundsRoundIdRetrainPost(roundId, { client: activeClient }))); }
         catch (err: unknown) { if (isStaleOrCancelled()) return; throw err; }
         if (isStaleOrCancelled()) return;
         setDrawerOpen(true); selectJob(job_id);

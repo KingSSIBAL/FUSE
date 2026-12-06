@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 P = ParamSpec("P")
 R = TypeVar("R")
-CURRENT_SCHEMA_VERSION = "1.2.0"
+CURRENT_SCHEMA_VERSION = "1.3.0"
 _LOCK_PHRASES = ("database is locked", "database table is locked", "database is busy", "temporarily unavailable")
 _V1_1_COLS = (
     ("meta", "stage_state_json", "JSON NOT NULL DEFAULT '{}'"),
@@ -40,6 +40,14 @@ _V1_1_COLS = (
     ("review_rounds", "pool_pair_flips", "INTEGER"),
     ("review_rounds", "pool_flip_rate", "FLOAT"),
 )
+_CREATE_CLUSTER_TOMBSTONES_SQL = """CREATE TABLE IF NOT EXISTS cluster_tombstones (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    old_cluster_id VARCHAR NOT NULL,
+    new_cluster_id VARCHAR,
+    event_type VARCHAR NOT NULL CHECK (event_type IN ('merge', 'split', 'retire')),
+    batch_id VARCHAR NOT NULL,
+    created_at DATETIME NOT NULL
+)"""
 
 
 def set_sqlite_pragmas(dbapi_connection: Any, connection_record: Any, busy_timeout_ms: int = 15000) -> None:
@@ -167,31 +175,56 @@ def _m_1_2(conn: Connection) -> None:
     _recreate_views(conn)
 
 
-MIGRATIONS: dict[str, Callable[[Connection], None]] = {"1.1.0": _m_1_1, "1.2.0": _m_1_2}
+def _m_1_3(conn: Connection) -> None:
+    conn.execute(text(_CREATE_CLUSTER_TOMBSTONES_SQL))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_cluster_tombstones_old_cluster ON cluster_tombstones (old_cluster_id)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_cluster_tombstones_batch ON cluster_tombstones (batch_id)"))
+
+
+MIGRATIONS: dict[str, Callable[[Connection], None]] = {"1.1.0": _m_1_1, "1.2.0": _m_1_2, "1.3.0": _m_1_3}
 
 
 def _vtuple(v: str) -> tuple[int, ...]:
     return tuple(int("".join(c for c in t if c.isascii() and c.isdigit()) or "0") for t in v.strip().split("."))
 
 
-def run_migrations(engine: Engine, sqlite_path: Path | None = None) -> str:
-    Base.metadata.create_all(bind=engine)
+def _read_existing_schema_version(engine: Engine) -> str | None:
     with engine.connect() as conn:
+        has_meta = conn.execute(text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'")).fetchone()
+        if has_meta is None:
+            return None
         row = conn.execute(text("SELECT schema_version FROM meta WHERE id = 1")).fetchone()
-    if row is None:
+        return None if row is None else str(row[0] or "1.0.0")
+
+
+def _backup_before_migration(engine: Engine, sqlite_path: Path | None) -> None:
+    if sqlite_path is None or str(sqlite_path) == ":memory:" or not sqlite_path.exists():
+        return
+    try:
+        backup_sqlite(engine, sqlite_path.with_name("project.sqlite.pre_migrate.bak"))
+    except Exception as exc:
+        raise FuseProblemError(
+            500,
+            f"Pre-migration backup failed; aborting migration without modifying project.sqlite: {exc}",
+            title="Migration Backup Failed",
+            code="MIGRATION_BACKUP_FAILED",
+            remediation="Free disk space or verify write permissions on the project directory before retrying.",
+        ) from exc
+
+
+def run_migrations(engine: Engine, sqlite_path: Path | None = None) -> str:
+    cur = _read_existing_schema_version(engine)
+    if cur is None:
+        Base.metadata.create_all(bind=engine)
         with engine.begin() as tx:
             _recreate_views(tx)
         return CURRENT_SCHEMA_VERSION
-    cur = str(row[0] or "1.0.0")
     if _vtuple(cur) > _vtuple(CURRENT_SCHEMA_VERSION):
         raise FuseProblemError(409, f"Project schema {cur} is newer than engine schema {CURRENT_SCHEMA_VERSION}.", code="PROJECT_SCHEMA_NEWER_THAN_APP", remediation="Upgrade FUSE to open this project.")
     if _vtuple(cur) == _vtuple(CURRENT_SCHEMA_VERSION):
         return cur
-    if sqlite_path is not None and str(sqlite_path) != ":memory:" and sqlite_path.exists():
-        try:
-            backup_sqlite(engine, sqlite_path.with_name("project.sqlite.pre_migrate.bak"))
-        except Exception as exc:
-            logger.warning("Pre-migration backup failed: %s", exc)
+    _backup_before_migration(engine, sqlite_path)
+    Base.metadata.create_all(bind=engine)
     with engine.begin() as conn:
         for tv in sorted(MIGRATIONS, key=_vtuple):
             if _vtuple(tv) > _vtuple(cur):

@@ -27,6 +27,8 @@ import type {
 import type {
   BenchmarkDatasetInfo,
   BenchmarkErrorsResponse,
+  BetaCalibrationRequest,
+  BetaCalibrationResponse,
   BlockingAnalyseResponse,
   BlockingAnalysisRequest,
   BlockingRule,
@@ -60,8 +62,10 @@ import type {
   GetDashboardErrorsApiV1DashboardErrorsGetParams,
   GetDashboardKpisApiV1DashboardKpisGetParams,
   GetEvaluationReportApiV1DashboardReportGetParams,
+  GetLabelNoiseApiV1ReviewLabelNoiseGetParams,
   GetModelPackageApiV1OutputsModelPackageGetParams,
   GetProfileApiV1ProfileGetParams,
+  GetSurvivorshipConfigApiV1OutputsSurvivorshipGetParams,
   GetSystemEventsApiV1JobsEventsGetParams,
   GetToolPageApiV1ReviewToolTicketGetParams,
   GridQueryRequest,
@@ -79,6 +83,7 @@ import type {
   JobSubmitResponse,
   LabelImportRequest,
   LabelImportResponse,
+  LabelNoiseResponse,
   LabelSetCreateRequest,
   LabelSetSummary,
   LabelSubmitResponse,
@@ -90,12 +95,18 @@ import type {
   ListReviewRoundsApiV1ReviewRoundsGetParams,
   ListSynonymsApiV1LibrariesSynonymsGetParams,
   ListTablesApiV1TablesGetParams,
+  ListTombstonesApiV1OutputsTombstonesGetParams,
   LoadDatasetRequest,
   LoadDatasetResponse,
   LoadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPostParams,
+  LttThresholdsRequest,
+  LttThresholdsResponse,
   MacroDefinition,
   MacroPreviewRequest,
   MacroPreviewResponse,
+  MetablockingConfig,
+  MetablockingPreviewRequest,
+  MetablockingPreviewResponse,
   ModelComparisonResponse,
   ModelDeleteResponse,
   ModelPackageResponse,
@@ -142,6 +153,8 @@ import type {
   SourceUniqueIdRequest,
   SourceUniqueIdUpdateResponse,
   SplinkSettingsJsonResponse,
+  SurvivorshipConfig,
+  SurvivorshipConfigResponse,
   SynonymCreateRequest,
   SynonymEntry,
   SynonymListResponse,
@@ -149,8 +162,10 @@ import type {
   TablePreviewResponse,
   TableSchemaResponse,
   TableSummary,
+  TombstonesResponse,
   TrainModelRequest,
   TriggerProfileApiV1ProfilePostParams,
+  UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutParams,
   WorksheetExportRequest,
   WorksheetExportResponse
 } from './model';
@@ -5474,6 +5489,340 @@ export const useAnalyseBlockingRulesApiV1BlockingAnalysePost = <TError = HTTPVal
       return useMutation(getAnalyseBlockingRulesApiV1BlockingAnalysePostMutationOptions(options), queryClient);
     }
 
+export type getMetablockingConfigApiV1BlockingMetablockingGetResponse200 = {
+  data: MetablockingConfig
+  status: 200
+}
+
+export type getMetablockingConfigApiV1BlockingMetablockingGetResponse422 = {
+  data: HTTPValidationError
+  status: 422
+}
+
+export type getMetablockingConfigApiV1BlockingMetablockingGetResponseSuccess = (getMetablockingConfigApiV1BlockingMetablockingGetResponse200) & {
+  headers: Headers;
+};
+export type getMetablockingConfigApiV1BlockingMetablockingGetResponseError = (getMetablockingConfigApiV1BlockingMetablockingGetResponse422) & {
+  headers: Headers;
+};
+
+export type getMetablockingConfigApiV1BlockingMetablockingGetResponse = (getMetablockingConfigApiV1BlockingMetablockingGetResponseSuccess | getMetablockingConfigApiV1BlockingMetablockingGetResponseError)
+
+export const getGetMetablockingConfigApiV1BlockingMetablockingGetUrl = () => {
+
+
+
+
+  return `/api/v1/blocking/metablocking`
+}
+
+/**
+ * @summary Get Metablocking Config
+ */
+export const getMetablockingConfigApiV1BlockingMetablockingGet = async ( options?: Parameters<typeof orvalFetch>[1]): Promise<getMetablockingConfigApiV1BlockingMetablockingGetResponse> => {
+
+  return orvalFetch<getMetablockingConfigApiV1BlockingMetablockingGetResponse>(getGetMetablockingConfigApiV1BlockingMetablockingGetUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getGetMetablockingConfigApiV1BlockingMetablockingGetQueryKey = () => {
+    return [
+    `/api/v1/blocking/metablocking`
+    ] as const;
+    }
+
+
+export const getGetMetablockingConfigApiV1BlockingMetablockingGetQueryOptions = <TData = Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError = HTTPValidationError>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetMetablockingConfigApiV1BlockingMetablockingGetQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>> = ({ signal }) => getMetablockingConfigApiV1BlockingMetablockingGet({ signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetMetablockingConfigApiV1BlockingMetablockingGetQueryResult = NonNullable<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>>
+export type GetMetablockingConfigApiV1BlockingMetablockingGetQueryError = HTTPValidationError
+
+
+export function useGetMetablockingConfigApiV1BlockingMetablockingGet<TData = Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError = HTTPValidationError>(
+  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>,
+          TError,
+          Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetMetablockingConfigApiV1BlockingMetablockingGet<TData = Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError = HTTPValidationError>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>,
+          TError,
+          Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetMetablockingConfigApiV1BlockingMetablockingGet<TData = Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError = HTTPValidationError>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Get Metablocking Config
+ */
+
+export function useGetMetablockingConfigApiV1BlockingMetablockingGet<TData = Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError = HTTPValidationError>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetMetablockingConfigApiV1BlockingMetablockingGetQueryOptions(options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type saveMetablockingConfigApiV1BlockingMetablockingPutResponse200 = {
+  data: MetablockingConfig
+  status: 200
+}
+
+export type saveMetablockingConfigApiV1BlockingMetablockingPutResponse422 = {
+  data: HTTPValidationError
+  status: 422
+}
+
+export type saveMetablockingConfigApiV1BlockingMetablockingPutResponseSuccess = (saveMetablockingConfigApiV1BlockingMetablockingPutResponse200) & {
+  headers: Headers;
+};
+export type saveMetablockingConfigApiV1BlockingMetablockingPutResponseError = (saveMetablockingConfigApiV1BlockingMetablockingPutResponse422) & {
+  headers: Headers;
+};
+
+export type saveMetablockingConfigApiV1BlockingMetablockingPutResponse = (saveMetablockingConfigApiV1BlockingMetablockingPutResponseSuccess | saveMetablockingConfigApiV1BlockingMetablockingPutResponseError)
+
+export const getSaveMetablockingConfigApiV1BlockingMetablockingPutUrl = () => {
+
+
+
+
+  return `/api/v1/blocking/metablocking`
+}
+
+/**
+ * @summary Save Metablocking Config
+ */
+export const saveMetablockingConfigApiV1BlockingMetablockingPut = async (metablockingConfig: MetablockingConfig, options?: Parameters<typeof orvalFetch>[1]): Promise<saveMetablockingConfigApiV1BlockingMetablockingPutResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return orvalFetch<saveMetablockingConfigApiV1BlockingMetablockingPutResponse>(getSaveMetablockingConfigApiV1BlockingMetablockingPutUrl(),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(metablockingConfig)
+  }
+);}
+
+
+
+
+
+export const getSaveMetablockingConfigApiV1BlockingMetablockingPutMutationKey = () => ['saveMetablockingConfigApiV1BlockingMetablockingPut'] as const;
+
+export const getSaveMetablockingConfigApiV1BlockingMetablockingPutMutationOptions = <TError = HTTPValidationError,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof saveMetablockingConfigApiV1BlockingMetablockingPut>>, TError,SaveMetablockingConfigApiV1BlockingMetablockingPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof saveMetablockingConfigApiV1BlockingMetablockingPut>>, TError,SaveMetablockingConfigApiV1BlockingMetablockingPutMutationVariables, TContext> => {
+
+const mutationKey = getSaveMetablockingConfigApiV1BlockingMetablockingPutMutationKey();
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof saveMetablockingConfigApiV1BlockingMetablockingPut>>, SaveMetablockingConfigApiV1BlockingMetablockingPutMutationVariables> = (props) => {
+          const {data} = props ?? {};
+
+          return  saveMetablockingConfigApiV1BlockingMetablockingPut(data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type SaveMetablockingConfigApiV1BlockingMetablockingPutMutationResult = NonNullable<Awaited<ReturnType<typeof saveMetablockingConfigApiV1BlockingMetablockingPut>>>
+    export type SaveMetablockingConfigApiV1BlockingMetablockingPutMutationBody = MetablockingConfig
+    export type SaveMetablockingConfigApiV1BlockingMetablockingPutMutationError = HTTPValidationError
+    export type SaveMetablockingConfigApiV1BlockingMetablockingPutMutationVariables = {data: MetablockingConfig}
+
+    /**
+ * @summary Save Metablocking Config
+ */
+export const useSaveMetablockingConfigApiV1BlockingMetablockingPut = <TError = HTTPValidationError,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof saveMetablockingConfigApiV1BlockingMetablockingPut>>, TError,SaveMetablockingConfigApiV1BlockingMetablockingPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof saveMetablockingConfigApiV1BlockingMetablockingPut>>,
+        TError,
+        SaveMetablockingConfigApiV1BlockingMetablockingPutMutationVariables,
+        TContext
+      > => {
+      return useMutation(getSaveMetablockingConfigApiV1BlockingMetablockingPutMutationOptions(options), queryClient);
+    }
+
+export type previewMetablockingApiV1BlockingMetablockingPreviewPostResponse200 = {
+  data: MetablockingPreviewResponse
+  status: 200
+}
+
+export type previewMetablockingApiV1BlockingMetablockingPreviewPostResponse422 = {
+  data: HTTPValidationError
+  status: 422
+}
+
+export type previewMetablockingApiV1BlockingMetablockingPreviewPostResponseSuccess = (previewMetablockingApiV1BlockingMetablockingPreviewPostResponse200) & {
+  headers: Headers;
+};
+export type previewMetablockingApiV1BlockingMetablockingPreviewPostResponseError = (previewMetablockingApiV1BlockingMetablockingPreviewPostResponse422) & {
+  headers: Headers;
+};
+
+export type previewMetablockingApiV1BlockingMetablockingPreviewPostResponse = (previewMetablockingApiV1BlockingMetablockingPreviewPostResponseSuccess | previewMetablockingApiV1BlockingMetablockingPreviewPostResponseError)
+
+export const getPreviewMetablockingApiV1BlockingMetablockingPreviewPostUrl = () => {
+
+
+
+
+  return `/api/v1/blocking/metablocking/preview`
+}
+
+/**
+ * @summary Preview Metablocking
+ */
+export const previewMetablockingApiV1BlockingMetablockingPreviewPost = async (metablockingPreviewRequest: MetablockingPreviewRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<previewMetablockingApiV1BlockingMetablockingPreviewPostResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return orvalFetch<previewMetablockingApiV1BlockingMetablockingPreviewPostResponse>(getPreviewMetablockingApiV1BlockingMetablockingPreviewPostUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(metablockingPreviewRequest)
+  }
+);}
+
+
+
+
+
+export const getPreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationKey = () => ['previewMetablockingApiV1BlockingMetablockingPreviewPost'] as const;
+
+export const getPreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationOptions = <TError = HTTPValidationError,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewMetablockingApiV1BlockingMetablockingPreviewPost>>, TError,PreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof previewMetablockingApiV1BlockingMetablockingPreviewPost>>, TError,PreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationVariables, TContext> => {
+
+const mutationKey = getPreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationKey();
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof previewMetablockingApiV1BlockingMetablockingPreviewPost>>, PreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationVariables> = (props) => {
+          const {data} = props ?? {};
+
+          return  previewMetablockingApiV1BlockingMetablockingPreviewPost(data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type PreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationResult = NonNullable<Awaited<ReturnType<typeof previewMetablockingApiV1BlockingMetablockingPreviewPost>>>
+    export type PreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationBody = MetablockingPreviewRequest
+    export type PreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationError = HTTPValidationError
+    export type PreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationVariables = {data: MetablockingPreviewRequest}
+
+    /**
+ * @summary Preview Metablocking
+ */
+export const usePreviewMetablockingApiV1BlockingMetablockingPreviewPost = <TError = HTTPValidationError,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewMetablockingApiV1BlockingMetablockingPreviewPost>>, TError,PreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof previewMetablockingApiV1BlockingMetablockingPreviewPost>>,
+        TError,
+        PreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationVariables,
+        TContext
+      > => {
+      return useMutation(getPreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationOptions(options), queryClient);
+    }
+
 export type listComparisonsApiV1ComparisonsGetResponse200 = {
   data: ComparisonConfig[]
   status: 200
@@ -8433,6 +8782,347 @@ export const useImportLabelsApiV1ReviewLabelsImportPost = <TError = HTTPValidati
       return useMutation(getImportLabelsApiV1ReviewLabelsImportPostMutationOptions(options), queryClient);
     }
 
+export type getLabelNoiseApiV1ReviewLabelNoiseGetResponse200 = {
+  data: LabelNoiseResponse
+  status: 200
+}
+
+export type getLabelNoiseApiV1ReviewLabelNoiseGetResponse422 = {
+  data: HTTPValidationError
+  status: 422
+}
+
+export type getLabelNoiseApiV1ReviewLabelNoiseGetResponseSuccess = (getLabelNoiseApiV1ReviewLabelNoiseGetResponse200) & {
+  headers: Headers;
+};
+export type getLabelNoiseApiV1ReviewLabelNoiseGetResponseError = (getLabelNoiseApiV1ReviewLabelNoiseGetResponse422) & {
+  headers: Headers;
+};
+
+export type getLabelNoiseApiV1ReviewLabelNoiseGetResponse = (getLabelNoiseApiV1ReviewLabelNoiseGetResponseSuccess | getLabelNoiseApiV1ReviewLabelNoiseGetResponseError)
+
+export const getGetLabelNoiseApiV1ReviewLabelNoiseGetUrl = (params?: GetLabelNoiseApiV1ReviewLabelNoiseGetParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/v1/review/label-noise?${stringifiedParams}` : `/api/v1/review/label-noise`
+}
+
+/**
+ * @summary Get Label Noise
+ */
+export const getLabelNoiseApiV1ReviewLabelNoiseGet = async (params?: GetLabelNoiseApiV1ReviewLabelNoiseGetParams, options?: Parameters<typeof orvalFetch>[1]): Promise<getLabelNoiseApiV1ReviewLabelNoiseGetResponse> => {
+
+  return orvalFetch<getLabelNoiseApiV1ReviewLabelNoiseGetResponse>(getGetLabelNoiseApiV1ReviewLabelNoiseGetUrl(params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getGetLabelNoiseApiV1ReviewLabelNoiseGetQueryKey = (params?: GetLabelNoiseApiV1ReviewLabelNoiseGetParams,) => {
+    return [
+    `/api/v1/review/label-noise`, ...(params ? [params] : [])
+    ] as const;
+    }
+
+
+export const getGetLabelNoiseApiV1ReviewLabelNoiseGetQueryOptions = <TData = Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError = HTTPValidationError>(params?: GetLabelNoiseApiV1ReviewLabelNoiseGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetLabelNoiseApiV1ReviewLabelNoiseGetQueryKey(params);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>> = ({ signal }) => getLabelNoiseApiV1ReviewLabelNoiseGet(params, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetLabelNoiseApiV1ReviewLabelNoiseGetQueryResult = NonNullable<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>>
+export type GetLabelNoiseApiV1ReviewLabelNoiseGetQueryError = HTTPValidationError
+
+
+export function useGetLabelNoiseApiV1ReviewLabelNoiseGet<TData = Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError = HTTPValidationError>(
+ params: undefined |  GetLabelNoiseApiV1ReviewLabelNoiseGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>,
+          TError,
+          Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetLabelNoiseApiV1ReviewLabelNoiseGet<TData = Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError = HTTPValidationError>(
+ params?: GetLabelNoiseApiV1ReviewLabelNoiseGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>,
+          TError,
+          Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetLabelNoiseApiV1ReviewLabelNoiseGet<TData = Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError = HTTPValidationError>(
+ params?: GetLabelNoiseApiV1ReviewLabelNoiseGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Get Label Noise
+ */
+
+export function useGetLabelNoiseApiV1ReviewLabelNoiseGet<TData = Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError = HTTPValidationError>(
+ params?: GetLabelNoiseApiV1ReviewLabelNoiseGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetLabelNoiseApiV1ReviewLabelNoiseGetQueryOptions(params,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type calibrateBetaApiV1ReviewCalibrateBetaPostResponse200 = {
+  data: BetaCalibrationResponse
+  status: 200
+}
+
+export type calibrateBetaApiV1ReviewCalibrateBetaPostResponse422 = {
+  data: HTTPValidationError
+  status: 422
+}
+
+export type calibrateBetaApiV1ReviewCalibrateBetaPostResponseSuccess = (calibrateBetaApiV1ReviewCalibrateBetaPostResponse200) & {
+  headers: Headers;
+};
+export type calibrateBetaApiV1ReviewCalibrateBetaPostResponseError = (calibrateBetaApiV1ReviewCalibrateBetaPostResponse422) & {
+  headers: Headers;
+};
+
+export type calibrateBetaApiV1ReviewCalibrateBetaPostResponse = (calibrateBetaApiV1ReviewCalibrateBetaPostResponseSuccess | calibrateBetaApiV1ReviewCalibrateBetaPostResponseError)
+
+export const getCalibrateBetaApiV1ReviewCalibrateBetaPostUrl = () => {
+
+
+
+
+  return `/api/v1/review/calibrate-beta`
+}
+
+/**
+ * @summary Calibrate Beta
+ */
+export const calibrateBetaApiV1ReviewCalibrateBetaPost = async (betaCalibrationRequest: BetaCalibrationRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<calibrateBetaApiV1ReviewCalibrateBetaPostResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return orvalFetch<calibrateBetaApiV1ReviewCalibrateBetaPostResponse>(getCalibrateBetaApiV1ReviewCalibrateBetaPostUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(betaCalibrationRequest)
+  }
+);}
+
+
+
+
+
+export const getCalibrateBetaApiV1ReviewCalibrateBetaPostMutationKey = () => ['calibrateBetaApiV1ReviewCalibrateBetaPost'] as const;
+
+export const getCalibrateBetaApiV1ReviewCalibrateBetaPostMutationOptions = <TError = HTTPValidationError,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof calibrateBetaApiV1ReviewCalibrateBetaPost>>, TError,CalibrateBetaApiV1ReviewCalibrateBetaPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof calibrateBetaApiV1ReviewCalibrateBetaPost>>, TError,CalibrateBetaApiV1ReviewCalibrateBetaPostMutationVariables, TContext> => {
+
+const mutationKey = getCalibrateBetaApiV1ReviewCalibrateBetaPostMutationKey();
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof calibrateBetaApiV1ReviewCalibrateBetaPost>>, CalibrateBetaApiV1ReviewCalibrateBetaPostMutationVariables> = (props) => {
+          const {data} = props ?? {};
+
+          return  calibrateBetaApiV1ReviewCalibrateBetaPost(data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type CalibrateBetaApiV1ReviewCalibrateBetaPostMutationResult = NonNullable<Awaited<ReturnType<typeof calibrateBetaApiV1ReviewCalibrateBetaPost>>>
+    export type CalibrateBetaApiV1ReviewCalibrateBetaPostMutationBody = BetaCalibrationRequest
+    export type CalibrateBetaApiV1ReviewCalibrateBetaPostMutationError = HTTPValidationError
+    export type CalibrateBetaApiV1ReviewCalibrateBetaPostMutationVariables = {data: BetaCalibrationRequest}
+
+    /**
+ * @summary Calibrate Beta
+ */
+export const useCalibrateBetaApiV1ReviewCalibrateBetaPost = <TError = HTTPValidationError,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof calibrateBetaApiV1ReviewCalibrateBetaPost>>, TError,CalibrateBetaApiV1ReviewCalibrateBetaPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof calibrateBetaApiV1ReviewCalibrateBetaPost>>,
+        TError,
+        CalibrateBetaApiV1ReviewCalibrateBetaPostMutationVariables,
+        TContext
+      > => {
+      return useMutation(getCalibrateBetaApiV1ReviewCalibrateBetaPostMutationOptions(options), queryClient);
+    }
+
+export type certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostResponse200 = {
+  data: LttThresholdsResponse
+  status: 200
+}
+
+export type certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostResponse422 = {
+  data: HTTPValidationError
+  status: 422
+}
+
+export type certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostResponseSuccess = (certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostResponse200) & {
+  headers: Headers;
+};
+export type certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostResponseError = (certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostResponse422) & {
+  headers: Headers;
+};
+
+export type certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostResponse = (certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostResponseSuccess | certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostResponseError)
+
+export const getCertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostUrl = () => {
+
+
+
+
+  return `/api/v1/review/ltt-thresholds`
+}
+
+/**
+ * @summary Certify Ltt Thresholds Endpoint
+ */
+export const certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPost = async (lttThresholdsRequest: LttThresholdsRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return orvalFetch<certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostResponse>(getCertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(lttThresholdsRequest)
+  }
+);}
+
+
+
+
+
+export const getCertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationKey = () => ['certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPost'] as const;
+
+export const getCertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationOptions = <TError = HTTPValidationError,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPost>>, TError,CertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPost>>, TError,CertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationVariables, TContext> => {
+
+const mutationKey = getCertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationKey();
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPost>>, CertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationVariables> = (props) => {
+          const {data} = props ?? {};
+
+          return  certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPost(data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type CertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationResult = NonNullable<Awaited<ReturnType<typeof certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPost>>>
+    export type CertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationBody = LttThresholdsRequest
+    export type CertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationError = HTTPValidationError
+    export type CertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationVariables = {data: LttThresholdsRequest}
+
+    /**
+ * @summary Certify Ltt Thresholds Endpoint
+ */
+export const useCertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPost = <TError = HTTPValidationError,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPost>>, TError,CertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPost>>,
+        TError,
+        CertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationVariables,
+        TContext
+      > => {
+      return useMutation(getCertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationOptions(options), queryClient);
+    }
+
 export type issueToolTicketApiV1ReviewToolTicketGetResponse200 = {
   data: ReviewTicketResponse
   status: 200
@@ -9671,6 +10361,248 @@ export const useSubmitExcelExportApiV1OutputsExportExcelPost = <TError = HTTPVal
       return useMutation(getSubmitExcelExportApiV1OutputsExportExcelPostMutationOptions(options), queryClient);
     }
 
+export type getSurvivorshipConfigApiV1OutputsSurvivorshipGetResponse200 = {
+  data: SurvivorshipConfigResponse
+  status: 200
+}
+
+export type getSurvivorshipConfigApiV1OutputsSurvivorshipGetResponse422 = {
+  data: HTTPValidationError
+  status: 422
+}
+
+export type getSurvivorshipConfigApiV1OutputsSurvivorshipGetResponseSuccess = (getSurvivorshipConfigApiV1OutputsSurvivorshipGetResponse200) & {
+  headers: Headers;
+};
+export type getSurvivorshipConfigApiV1OutputsSurvivorshipGetResponseError = (getSurvivorshipConfigApiV1OutputsSurvivorshipGetResponse422) & {
+  headers: Headers;
+};
+
+export type getSurvivorshipConfigApiV1OutputsSurvivorshipGetResponse = (getSurvivorshipConfigApiV1OutputsSurvivorshipGetResponseSuccess | getSurvivorshipConfigApiV1OutputsSurvivorshipGetResponseError)
+
+export const getGetSurvivorshipConfigApiV1OutputsSurvivorshipGetUrl = (params?: GetSurvivorshipConfigApiV1OutputsSurvivorshipGetParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/v1/outputs/survivorship?${stringifiedParams}` : `/api/v1/outputs/survivorship`
+}
+
+/**
+ * @summary Get Survivorship Config
+ */
+export const getSurvivorshipConfigApiV1OutputsSurvivorshipGet = async (params?: GetSurvivorshipConfigApiV1OutputsSurvivorshipGetParams, options?: Parameters<typeof orvalFetch>[1]): Promise<getSurvivorshipConfigApiV1OutputsSurvivorshipGetResponse> => {
+
+  return orvalFetch<getSurvivorshipConfigApiV1OutputsSurvivorshipGetResponse>(getGetSurvivorshipConfigApiV1OutputsSurvivorshipGetUrl(params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getGetSurvivorshipConfigApiV1OutputsSurvivorshipGetQueryKey = (params?: GetSurvivorshipConfigApiV1OutputsSurvivorshipGetParams,) => {
+    return [
+    `/api/v1/outputs/survivorship`, ...(params ? [params] : [])
+    ] as const;
+    }
+
+
+export const getGetSurvivorshipConfigApiV1OutputsSurvivorshipGetQueryOptions = <TData = Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError = HTTPValidationError>(params?: GetSurvivorshipConfigApiV1OutputsSurvivorshipGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetSurvivorshipConfigApiV1OutputsSurvivorshipGetQueryKey(params);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>> = ({ signal }) => getSurvivorshipConfigApiV1OutputsSurvivorshipGet(params, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetSurvivorshipConfigApiV1OutputsSurvivorshipGetQueryResult = NonNullable<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>>
+export type GetSurvivorshipConfigApiV1OutputsSurvivorshipGetQueryError = HTTPValidationError
+
+
+export function useGetSurvivorshipConfigApiV1OutputsSurvivorshipGet<TData = Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError = HTTPValidationError>(
+ params: undefined |  GetSurvivorshipConfigApiV1OutputsSurvivorshipGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>,
+          TError,
+          Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetSurvivorshipConfigApiV1OutputsSurvivorshipGet<TData = Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError = HTTPValidationError>(
+ params?: GetSurvivorshipConfigApiV1OutputsSurvivorshipGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>,
+          TError,
+          Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetSurvivorshipConfigApiV1OutputsSurvivorshipGet<TData = Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError = HTTPValidationError>(
+ params?: GetSurvivorshipConfigApiV1OutputsSurvivorshipGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Get Survivorship Config
+ */
+
+export function useGetSurvivorshipConfigApiV1OutputsSurvivorshipGet<TData = Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError = HTTPValidationError>(
+ params?: GetSurvivorshipConfigApiV1OutputsSurvivorshipGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetSurvivorshipConfigApiV1OutputsSurvivorshipGetQueryOptions(params,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type updateSurvivorshipConfigApiV1OutputsSurvivorshipPutResponse200 = {
+  data: SurvivorshipConfigResponse
+  status: 200
+}
+
+export type updateSurvivorshipConfigApiV1OutputsSurvivorshipPutResponse422 = {
+  data: HTTPValidationError
+  status: 422
+}
+
+export type updateSurvivorshipConfigApiV1OutputsSurvivorshipPutResponseSuccess = (updateSurvivorshipConfigApiV1OutputsSurvivorshipPutResponse200) & {
+  headers: Headers;
+};
+export type updateSurvivorshipConfigApiV1OutputsSurvivorshipPutResponseError = (updateSurvivorshipConfigApiV1OutputsSurvivorshipPutResponse422) & {
+  headers: Headers;
+};
+
+export type updateSurvivorshipConfigApiV1OutputsSurvivorshipPutResponse = (updateSurvivorshipConfigApiV1OutputsSurvivorshipPutResponseSuccess | updateSurvivorshipConfigApiV1OutputsSurvivorshipPutResponseError)
+
+export const getUpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutUrl = (params?: UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/v1/outputs/survivorship?${stringifiedParams}` : `/api/v1/outputs/survivorship`
+}
+
+/**
+ * @summary Update Survivorship Config
+ */
+export const updateSurvivorshipConfigApiV1OutputsSurvivorshipPut = async (survivorshipConfig: SurvivorshipConfig,
+    params?: UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutParams, options?: Parameters<typeof orvalFetch>[1]): Promise<updateSurvivorshipConfigApiV1OutputsSurvivorshipPutResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return orvalFetch<updateSurvivorshipConfigApiV1OutputsSurvivorshipPutResponse>(getUpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutUrl(params),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(survivorshipConfig)
+  }
+);}
+
+
+
+
+
+export const getUpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationKey = () => ['updateSurvivorshipConfigApiV1OutputsSurvivorshipPut'] as const;
+
+export const getUpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationOptions = <TError = HTTPValidationError,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateSurvivorshipConfigApiV1OutputsSurvivorshipPut>>, TError,UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof updateSurvivorshipConfigApiV1OutputsSurvivorshipPut>>, TError,UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationVariables, TContext> => {
+
+const mutationKey = getUpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationKey();
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof updateSurvivorshipConfigApiV1OutputsSurvivorshipPut>>, UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationVariables> = (props) => {
+          const {data,params} = props ?? {};
+
+          return  updateSurvivorshipConfigApiV1OutputsSurvivorshipPut(data,params,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationResult = NonNullable<Awaited<ReturnType<typeof updateSurvivorshipConfigApiV1OutputsSurvivorshipPut>>>
+    export type UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationBody = SurvivorshipConfig
+    export type UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationError = HTTPValidationError
+    export type UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationVariables = {data: SurvivorshipConfig;params?: UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutParams}
+
+    /**
+ * @summary Update Survivorship Config
+ */
+export const useUpdateSurvivorshipConfigApiV1OutputsSurvivorshipPut = <TError = HTTPValidationError,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateSurvivorshipConfigApiV1OutputsSurvivorshipPut>>, TError,UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof updateSurvivorshipConfigApiV1OutputsSurvivorshipPut>>,
+        TError,
+        UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationVariables,
+        TContext
+      > => {
+      return useMutation(getUpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationOptions(options), queryClient);
+    }
+
 export type getModelPackageApiV1OutputsModelPackageGetResponse200 = {
   data: ModelPackageResponse
   status: 200
@@ -10155,6 +11087,133 @@ export function useGetClusterDetailApiV1OutputsClustersClusterIdGet<TData = Awai
  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
 
   const queryOptions = getGetClusterDetailApiV1OutputsClustersClusterIdGetQueryOptions(clusterId,params,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type listTombstonesApiV1OutputsTombstonesGetResponse200 = {
+  data: TombstonesResponse
+  status: 200
+}
+
+export type listTombstonesApiV1OutputsTombstonesGetResponse422 = {
+  data: HTTPValidationError
+  status: 422
+}
+
+export type listTombstonesApiV1OutputsTombstonesGetResponseSuccess = (listTombstonesApiV1OutputsTombstonesGetResponse200) & {
+  headers: Headers;
+};
+export type listTombstonesApiV1OutputsTombstonesGetResponseError = (listTombstonesApiV1OutputsTombstonesGetResponse422) & {
+  headers: Headers;
+};
+
+export type listTombstonesApiV1OutputsTombstonesGetResponse = (listTombstonesApiV1OutputsTombstonesGetResponseSuccess | listTombstonesApiV1OutputsTombstonesGetResponseError)
+
+export const getListTombstonesApiV1OutputsTombstonesGetUrl = (params?: ListTombstonesApiV1OutputsTombstonesGetParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/v1/outputs/tombstones?${stringifiedParams}` : `/api/v1/outputs/tombstones`
+}
+
+/**
+ * @summary List Tombstones
+ */
+export const listTombstonesApiV1OutputsTombstonesGet = async (params?: ListTombstonesApiV1OutputsTombstonesGetParams, options?: Parameters<typeof orvalFetch>[1]): Promise<listTombstonesApiV1OutputsTombstonesGetResponse> => {
+
+  return orvalFetch<listTombstonesApiV1OutputsTombstonesGetResponse>(getListTombstonesApiV1OutputsTombstonesGetUrl(params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getListTombstonesApiV1OutputsTombstonesGetQueryKey = (params?: ListTombstonesApiV1OutputsTombstonesGetParams,) => {
+    return [
+    `/api/v1/outputs/tombstones`, ...(params ? [params] : [])
+    ] as const;
+    }
+
+
+export const getListTombstonesApiV1OutputsTombstonesGetQueryOptions = <TData = Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError = HTTPValidationError>(params?: ListTombstonesApiV1OutputsTombstonesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getListTombstonesApiV1OutputsTombstonesGetQueryKey(params);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>> = ({ signal }) => listTombstonesApiV1OutputsTombstonesGet(params, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type ListTombstonesApiV1OutputsTombstonesGetQueryResult = NonNullable<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>>
+export type ListTombstonesApiV1OutputsTombstonesGetQueryError = HTTPValidationError
+
+
+export function useListTombstonesApiV1OutputsTombstonesGet<TData = Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError = HTTPValidationError>(
+ params: undefined |  ListTombstonesApiV1OutputsTombstonesGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>,
+          TError,
+          Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useListTombstonesApiV1OutputsTombstonesGet<TData = Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError = HTTPValidationError>(
+ params?: ListTombstonesApiV1OutputsTombstonesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>,
+          TError,
+          Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useListTombstonesApiV1OutputsTombstonesGet<TData = Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError = HTTPValidationError>(
+ params?: ListTombstonesApiV1OutputsTombstonesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary List Tombstones
+ */
+
+export function useListTombstonesApiV1OutputsTombstonesGet<TData = Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError = HTTPValidationError>(
+ params?: ListTombstonesApiV1OutputsTombstonesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getListTombstonesApiV1OutputsTombstonesGetQueryOptions(params,options)
 
   const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 

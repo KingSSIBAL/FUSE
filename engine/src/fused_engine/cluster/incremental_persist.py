@@ -10,15 +10,16 @@ import shutil
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from fused_engine import sqlutil as su
 from fused_engine.storage.database import retriable_uow
-from fused_engine.storage.models import BridgeResolution, Job, canonical_model_version_id
+from fused_engine.storage.models import BridgeResolution, ClusterTombstone, Job, ModelVersion, canonical_model_version_id
 from fused_engine.storage.store import _scored_bases, _ver_key
 
 from .incremental_common import (
@@ -33,6 +34,7 @@ from .incremental_common import (
     _should_mount_active_clusters,
     _table_exists,
 )
+from .incremental_drift import SequentialEC2STMonitor, compute_prior_shift_bits, update_online_em_m_gated
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -359,7 +361,11 @@ class _PersistBackupState:
     scored_dir: Path | None = None
     inmem_cl_snap: str | None = None
     created_bridge_ids: list[str] = field(default_factory=list)
+    created_tombstone_ids: list[int] = field(default_factory=list)
     created_job_id: str | None = None
+    drift_model_version: str | None = None
+    prev_drift_telemetry: dict[str, Any] | None = None
+    drift_telemetry_persisted: bool = False
 
     def stage_parquet(self, target_pq: Path) -> None:
         if any(t == target_pq for t, _ in self.parquet_backups):
@@ -611,6 +617,135 @@ def _resolve_target_clusters_parquet(store: ProjectStore, clusters_table: str, m
     return existing_pq or (cache_dir / f"clusters_{ver}.parquet")
 
 
+def _compute_overlay_tombstones(con: duckdb.DuckDBPyConnection, *, is_ms: bool, source_canon_map: Mapping[str, str] | None) -> list[tuple[str, str | None, str]]:
+    if not _table_exists(con, "_fused_inc_base") or not _nonempty_temp_table(con, "_fused_inc_overlay"):
+        return []
+    use_cmp = is_ms or bool(source_canon_map)
+    uid_eq = (
+        f"{_normalize_uid_col_sql('b.unique_id', source_canon_map, lower_pfx=True, is_ms=is_ms)} = {_normalize_uid_col_sql('o.unique_id', source_canon_map, lower_pfx=True, is_ms=is_ms)}"
+        if use_cmp
+        else "CAST(b.unique_id AS VARCHAR) = o.unique_id"
+    )
+    rows = con.execute(
+        f"WITH touched AS (SELECT DISTINCT CAST(b.cluster_id AS VARCHAR) AS old_cid FROM _fused_inc_base b JOIN _fused_inc_overlay o ON {uid_eq}) "  # noqa: S608
+        f"SELECT CAST(b.cluster_id AS VARCHAR) AS old_cid, COALESCE(o.cluster_id, CAST(b.cluster_id AS VARCHAR)) AS new_cid "
+        f"FROM _fused_inc_base b JOIN touched t ON CAST(b.cluster_id AS VARCHAR) = t.old_cid LEFT JOIN _fused_inc_overlay o ON {uid_eq}"
+    ).fetchall()
+    by_old: dict[str, set[str]] = {}
+    for old_c, new_c in rows:
+        if old_c is not None:
+            by_old.setdefault(str(old_c), set()).add(str(new_c))
+    return classify_tombstone_events(by_old)
+
+
+def classify_tombstone_events(by_old: Mapping[str, set[str]]) -> list[tuple[str, str | None, str]]:
+    out: list[tuple[str, str | None, str]] = []
+    for old_cid, new_set in sorted(by_old.items()):
+        new_cids = sorted(new_set)
+        if not new_cids:
+            out.append((old_cid, None, "retire"))
+        elif len(new_cids) == 1 and new_cids[0] != old_cid:
+            out.append((old_cid, new_cids[0], "merge"))
+        elif len(new_cids) >= 2:
+            out.extend((old_cid, ncid, "split") for ncid in new_cids if ncid != old_cid)
+    return out
+
+
+def _persist_tombstones_and_drift_atomic(store: ProjectStore, tombstones: Sequence[tuple[str, str | None, str]], drift_telemetry: dict[str, Any] | None, *, batch_id: str, model_version: str) -> tuple[list[int], bool]:
+    if (not tombstones and drift_telemetry is None) or not hasattr(store, "uow"):
+        return [], False
+    created_ids: list[int] = []
+    drift_written = False
+    variants = _model_version_variants(model_version)
+
+    @retriable_uow()
+    def _save() -> None:
+        nonlocal drift_written
+        created_ids.clear()
+        drift_written = False
+        with store.uow() as session:
+            for old_cid, new_cid, evt in tombstones:
+                row = ClusterTombstone(old_cluster_id=old_cid, new_cluster_id=new_cid, event_type=evt, batch_id=batch_id)
+                session.add(row)
+                session.flush()
+                created_ids.append(int(row.id))
+            if drift_telemetry is not None:
+                mv = session.scalar(select(ModelVersion).where(ModelVersion.version.in_(variants)))
+                if mv is not None:
+                    mv.metrics_json = {**(mv.metrics_json or {}), "drift_telemetry": drift_telemetry}
+                    session.add(mv)
+                    drift_written = True
+
+    _save()
+    return created_ids, drift_written
+
+
+def _fetch_edge_drift_vectors(con: duckdb.DuckDBPyConnection, table_name: str, *, limit: int = 2000) -> list[list[float]]:
+    if not _table_exists(con, table_name):
+        return []
+    cols = {c.lower() for c in su.describe_cols(con, table_name)}
+    if "match_weight" not in cols:
+        return []
+    mp_sql = "COALESCE(match_probability, 1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0))))" if "match_probability" in cols else "1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0)))"
+    rows = con.execute(
+        f"SELECT CAST(match_weight AS DOUBLE), CAST({mp_sql} AS DOUBLE) FROM {su.escape_identifier(table_name)} WHERE match_weight IS NOT NULL AND isfinite(match_weight) LIMIT {int(limit)}"  # noqa: S608
+    ).fetchall()
+    return [[float(r[0]), min(1.0, max(0.0, float(r[1])))] for r in rows if r[0] is not None and r[1] is not None and math.isfinite(float(r[0])) and math.isfinite(float(r[1]))]
+
+
+def _load_prev_drift_state(store: ProjectStore, model_version: str) -> dict[str, Any] | None:
+    if not hasattr(store, "get_sqlite_session"):
+        return None
+    variants = _model_version_variants(model_version)
+    with contextlib.suppress(Exception), store.get_sqlite_session() as sess:
+        mv = sess.scalar(select(ModelVersion).where(ModelVersion.version.in_(variants)))
+        if mv is not None and (mj := mv.metrics_json) and isinstance(dt := mj.get("drift_telemetry"), Mapping):
+            return dict(dt)
+    return None
+
+
+def _compute_drift_telemetry(con: duckdb.DuckDBPyConnection, store: ProjectStore, existing_edges_table: str, model_version: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    batch_vecs = _fetch_edge_drift_vectors(con, "_fused_inc_edges_overlay")
+    if not batch_vecs:
+        return None, None
+    ref_vecs = _fetch_edge_drift_vectors(con, existing_edges_table) or batch_vecs
+    prev_raw = _load_prev_drift_state(store, model_version)
+    prev = prev_raw or {}
+    prev_steps = int(prev.get("steps") or 0)
+    prev_log_w = float(prev.get("log_wealth") or 0.0)
+    prev_alarmed = bool(prev.get("alarmed", False))
+    raw_m_hat = prev.get("online_em_m_hat")
+    prev_m_hat = float(raw_m_hat) if isinstance(raw_m_hat, (int, float)) else 0.85
+    mon = SequentialEC2STMonitor(ref_vecs, feature_names=("match_weight", "match_probability"), alpha=0.05, seed=42)
+    if len(batch_vecs) >= 4:
+        mid = len(batch_vecs) // 2
+        mon.update(batch_vecs[:mid])
+        step_res = mon.update(batch_vecs[mid:])
+    else:
+        mon.update(ref_vecs[: min(len(ref_vecs), max(2, len(batch_vecs)))])
+        step_res = mon.update(batch_vecs)
+    total_log_w = prev_log_w + mon.log_wealth
+    total_wealth = math.exp(min(total_log_w, 700.0))
+    alarmed = prev_alarmed or (total_log_w >= -math.log(0.05) - 1e-12)
+    obs_rate = sum(1 for _, p in batch_vecs if p >= 0.5) / float(len(batch_vecs))
+    m_new, em_accepted = update_online_em_m_gated(prev_m_hat, obs_rate, prev_steps)
+    telemetry: dict[str, Any] = {
+        "steps": prev_steps + 1,
+        "e_value": round(float(step_res.e_value), 6),
+        "wealth": round(float(total_wealth), 6),
+        "log_wealth": round(float(total_log_w), 6),
+        "alarm_threshold": round(float(mon.alarm_threshold), 4),
+        "accuracy": round(float(step_res.accuracy), 4),
+        "alarmed": alarmed,
+        "online_em_m_hat": round(float(m_new), 6),
+        "online_em_accepted": bool(em_accepted),
+        "prior_shift_bits": round(float(compute_prior_shift_bits(len(ref_vecs), len(batch_vecs))), 4),
+        "top_drift_features": [{"feature": name, "weight": round(float(w), 4)} for name, w in mon.top_drift_features(k=2)],
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+    return telemetry, prev_raw
+
+
 def _persist_incremental_cluster_assignments(
     con: duckdb.DuckDBPyConnection,
     store: ProjectStore,
@@ -621,11 +756,13 @@ def _persist_incremental_cluster_assignments(
     is_ms: bool = False,
     source_canon_map: Mapping[str, str] | None = None,
     backup: _PersistBackupState | None = None,
-) -> None:
+) -> list[tuple[str, str | None, str]]:
     q_clusters = su.escape_identifier(clusters_table)
     update_active = _should_mount_active_clusters(store, clusters_table, model_version)
+    tombstones: list[tuple[str, str | None, str]] = []
     try:
         merge_sql = _stage_incremental_overlay(con, new_clusters_assigned, clusters_table, is_ms=is_ms, source_canon_map=source_canon_map, update_active=update_active)
+        tombstones = _compute_overlay_tombstones(con, is_ms=is_ms, source_canon_map=source_canon_map)
         target_pq = _resolve_target_clusters_parquet(store, clusters_table, model_version)
         if backup is not None and not getattr(store, "in_memory", True):
             backup.stage_parquet(target_pq)
@@ -638,6 +775,7 @@ def _persist_incremental_cluster_assignments(
         if target_pq.stem not in ("clusters", clusters_table) and _table_exists(con, target_pq.stem):
             su.drop_rel(con, target_pq.stem)
             con.execute(f"CREATE OR REPLACE VIEW {su.escape_identifier(target_pq.stem)} AS\nSELECT cluster_id, unique_id FROM {su.escape_identifier(mount_target)}")
+        return tombstones
     except Exception as exc:
         with contextlib.suppress(Exception):
             rollback_incremental_staging(con, store, clusters_table=clusters_table)
@@ -671,13 +809,32 @@ def _restore_parquet_backups(backup: _PersistBackupState) -> bool:
     return had_disk_clusters
 
 
+def _restore_drift_telemetry_in_session(sess: Any, backup: _PersistBackupState) -> None:
+    if not backup.drift_telemetry_persisted or not backup.drift_model_version:
+        return
+    mv = sess.scalar(select(ModelVersion).where(ModelVersion.version.in_(_model_version_variants(backup.drift_model_version))))
+    if mv is None:
+        return
+    mj = dict(mv.metrics_json or {})
+    if backup.prev_drift_telemetry is not None:
+        mj["drift_telemetry"] = backup.prev_drift_telemetry
+    else:
+        mj.pop("drift_telemetry", None)
+    mv.metrics_json = mj
+    sess.add(mv)
+
+
 def _rollback_sqlite_bridges(store: ProjectStore, backup: _PersistBackupState) -> None:
-    if not backup.created_bridge_ids or not hasattr(store, "uow"):
+    if (not backup.created_bridge_ids and not backup.created_tombstone_ids and not backup.drift_telemetry_persisted) or not hasattr(store, "uow"):
         return
     with contextlib.suppress(Exception), store.uow() as sess:
-        sess.execute(delete(BridgeResolution).where(BridgeResolution.id.in_(backup.created_bridge_ids)))
+        if backup.created_bridge_ids:
+            sess.execute(delete(BridgeResolution).where(BridgeResolution.id.in_(backup.created_bridge_ids)))
+        if backup.created_tombstone_ids:
+            sess.execute(delete(ClusterTombstone).where(ClusterTombstone.id.in_(backup.created_tombstone_ids)))
         if backup.created_job_id is not None:
             sess.execute(delete(Job).where(Job.id == backup.created_job_id))
+        _restore_drift_telemetry_in_session(sess, backup)
 
 
 def _rollback_persist_backup_state(con: duckdb.DuckDBPyConnection, store: ProjectStore, clusters_table: str, *, update_active: bool, backup: _PersistBackupState) -> None:
@@ -713,7 +870,27 @@ def _cleanup_persist_backup_state(con: duckdb.DuckDBPyConnection, backup: _Persi
 
 
 def _needs_persist_rollback(backup: _PersistBackupState) -> bool:
-    return bool(backup.parquet_backups or backup.created_bridge_ids or backup.inmem_cl_snap)
+    return bool(backup.parquet_backups or backup.created_bridge_ids or backup.created_tombstone_ids or backup.drift_telemetry_persisted or backup.inmem_cl_snap)
+
+
+def _record_persist_tombstones_and_telemetry(
+    store: ProjectStore,
+    tombstones: Sequence[tuple[str, str | None, str]],
+    drift_telemetry: dict[str, Any] | None,
+    prev_drift_telemetry: dict[str, Any] | None,
+    backup: _PersistBackupState,
+    *,
+    job_id: str | None,
+    model_version: str,
+    telemetry_out: dict[str, Any] | None,
+) -> None:
+    backup.drift_model_version = model_version
+    backup.prev_drift_telemetry = prev_drift_telemetry
+    backup.created_tombstone_ids, backup.drift_telemetry_persisted = _persist_tombstones_and_drift_atomic(store, tombstones, drift_telemetry, batch_id=job_id or f"inc_{backup.tok}", model_version=model_version)
+    if telemetry_out is not None:
+        telemetry_out["tombstones"] = [{"old_cluster_id": o, "new_cluster_id": n, "event_type": e} for o, n, e in tombstones]
+        if drift_telemetry is not None:
+            telemetry_out["drift_telemetry"] = drift_telemetry
 
 
 def persist_incremental_results(
@@ -729,6 +906,7 @@ def persist_incremental_results(
     existing_edges_table: str = "scored_pairs",
     on_commit: Callable[[], None] | None = None,
     force_clusters_persist: bool = False,
+    telemetry_out: dict[str, Any] | None = None,
 ) -> None:
     from . import incremental as _inc_mod
 
@@ -744,12 +922,15 @@ def persist_incremental_results(
     if should_persist_cl:
         _snapshot_inmem_clusters_before_persist(con, store, clusters_table, model_version, backup)
     try:
+        tombstones: list[tuple[str, str | None, str]] = []
         if should_persist_cl:
-            _persist_incremental_cluster_assignments(con, store, assignments, clusters_table, model_version, is_ms=is_ms, source_canon_map=source_canon_map, backup=backup)
+            tombstones = _persist_incremental_cluster_assignments(con, store, assignments, clusters_table, model_version, is_ms=is_ms, source_canon_map=source_canon_map, backup=backup)
+        drift_telemetry, prev_drift = _compute_drift_telemetry(con, store, existing_edges_table, model_version) if has_edge_changes else (None, None)
         if has_edge_changes:
             _persist_incremental_scored_edges(con, store, existing_edges_table, model_version, cfg, source_canon_map, is_ms=is_ms, update_active=update_active, backup=backup)
         if bridges:
             backup.created_bridge_ids, backup.created_job_id = persist_br_fn(store, bridges, total_records or len(assignments), job_id=job_id, model_version=model_version)
+        _record_persist_tombstones_and_telemetry(store, tombstones, drift_telemetry, prev_drift, backup, job_id=job_id, model_version=model_version, telemetry_out=telemetry_out)
         if on_commit is not None:
             on_commit()
     except Exception:

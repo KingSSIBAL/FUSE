@@ -542,6 +542,11 @@ def open_source_sql(con: duckdb.DuckDBPyConnection, path: Path, store: Any = Non
         _unlink(tmp)
 
 
+def _resolve_catalog_file_path(store: Any, raw_path: str) -> Path:
+    raw_p = Path(raw_path)
+    return raw_p if raw_p.is_absolute() or getattr(store, "in_memory", True) else store.project_dir / raw_p
+
+
 def _resolve_preview_ref(store: Any, cur: Any, source_name: str, *, temp_files: list[Path] | None = None) -> str | None:
     pq_path = get_effective_sources_dir(store) / f"{source_name}.parquet"
     try:
@@ -552,7 +557,7 @@ def _resolve_preview_ref(store: Any, cur: Any, source_name: str, *, temp_files: 
             return f"read_parquet({_pq_sql(pq_path)})"
     with contextlib.suppress(Exception):
         m = next((s for s in store.read_config().get("sources", []) if s.get("name") == source_name), None)
-        if m and m.get("file_path") and (raw := Path(m["file_path"])).exists():
+        if m and m.get("file_path") and (raw := _resolve_catalog_file_path(store, str(m["file_path"]))).exists():
             fmt = detect_file_format(raw)
             sel_sheet: str | None = None
             if fmt == SourceFormat.XLSX:
@@ -754,28 +759,49 @@ def _copy_xlsx_to_parquet(con: Any, source_path: Path, sel_sheet: str | None, cl
         su.drop_rel(con, stg)
 
 
+_PRESERVE_ORDER_LOCK = threading.Lock()
+_PRESERVE_ORDER_REFS = [0]
+
+
+@contextlib.contextmanager
+def _preserve_insertion_order(con: Any) -> Any:
+    with _PRESERVE_ORDER_LOCK:
+        if _PRESERVE_ORDER_REFS[0] == 0:
+            con.execute("SET preserve_insertion_order = true")
+        _PRESERVE_ORDER_REFS[0] += 1
+    try:
+        yield
+    finally:
+        with _PRESERVE_ORDER_LOCK:
+            _PRESERVE_ORDER_REFS[0] = max(0, _PRESERVE_ORDER_REFS[0] - 1)
+            if _PRESERVE_ORDER_REFS[0] == 0:
+                with contextlib.suppress(Exception):
+                    con.execute("SET preserve_insertion_order = false")
+
+
 def _copy_tabular_to_parquet(con: Any, eff: Path, fmt: SourceFormat, sel_sheet: str | None, delim: str | None, enc: str | None, clean_cols: list[str], output_parquet: Path, job_ctx: Any = None) -> None:
     if fmt == SourceFormat.XLSX:
         _copy_xlsx_to_parquet(con, eff, sel_sheet, clean_cols, output_parquet)
         return
     need_row = _needs_persisted_row_col(clean_cols)
     row_pfx = 'row_number() OVER () AS "__row", ' if need_row else ""
-    for parallel in (False,) if need_row else (True, False):
-        rsql = build_read_sql(eff, fmt, sel_sheet, delim, parallel=parallel, encoding=enc)
-        try:
-            raws = [str(r[0]) for r in con.execute(f"DESCRIBE FROM {rsql}").fetchall()]
-            projs = ", ".join(f"{su.escape_identifier(r)} AS {su.escape_identifier(c)}" for r, c in zip(raws, clean_cols, strict=False))
-            con.execute(f"COPY (SELECT {row_pfx}{projs} FROM {rsql}) TO {_pq_sql(output_parquet)} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);")  # noqa: S608
-            return
-        except duckdb.InterruptException:
-            raise
-        except duckdb.Error as exc:
-            if job_ctx and (job_ctx.is_cancelled() or "interrupt" in str(exc).lower()):
+    with _preserve_insertion_order(con) if need_row else contextlib.nullcontext():
+        for parallel in (False,) if need_row else (True, False):
+            rsql = build_read_sql(eff, fmt, sel_sheet, delim, parallel=parallel, encoding=enc)
+            try:
+                raws = [str(r[0]) for r in con.execute(f"DESCRIBE FROM {rsql}").fetchall()]
+                projs = ", ".join(f"{su.escape_identifier(r)} AS {su.escape_identifier(c)}" for r, c in zip(raws, clean_cols, strict=False))
+                con.execute(f"COPY (SELECT {row_pfx}{projs} FROM {rsql}) TO {_pq_sql(output_parquet)} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);")  # noqa: S608
+                return
+            except duckdb.InterruptException:
                 raise
-            msg = str(exc).lower()
-            if parallel and ("parallel" in msg or "quoted" in msg) and ("new lines" in msg or "newline" in msg):
-                continue
-            raise
+            except duckdb.Error as exc:
+                if job_ctx and (job_ctx.is_cancelled() or "interrupt" in str(exc).lower()):
+                    raise
+                msg = str(exc).lower()
+                if parallel and ("parallel" in msg or "quoted" in msg) and ("new lines" in msg or "newline" in msg):
+                    continue
+                raise
 
 
 def _resolve_ingest_source_path(source_name: str, file_path: Path | str) -> Path:
@@ -787,6 +813,15 @@ def _resolve_ingest_source_path(source_name: str, file_path: Path | str) -> Path
     return src_path
 
 
+def _to_project_rel_posix(store: Any, path: Path) -> str:
+    if not getattr(store, "in_memory", True):
+        try:
+            return path.resolve().relative_to(store.project_dir.resolve()).as_posix()
+        except ValueError:
+            pass
+    return str(path).replace("\\", "/")
+
+
 def _commit_ingested_source(
     pipe: IngestPipeline, cur: Any, job_ctx: Any, source_name: str, src_path: Path, target_pq: Path, resolved_uid: str | None, resolved_tc: str | None, total_rows: int, raw_cols: list[str], schema: dict[str, str], t0: float
 ) -> None:
@@ -795,7 +830,7 @@ def _commit_ingested_source(
     pipe._catalog_source(source_name, src_path, target_pq, resolved_uid, total_rows, raw_cols, schema, truth_col=resolved_tc)
     with contextlib.suppress(Exception):
         invalidate_source_caches(pipe.store, cur, source_name)
-    reg_out = str(pipe.store.sqlite_path) if not pipe.store.in_memory else str(target_pq)
+    reg_out = _to_project_rel_posix(pipe.store, pipe.store.sqlite_path if not pipe.store.in_memory else target_pq)
     with contextlib.suppress(Exception):
         _step_done(job_ctx, "register", source_name, reg_out, total_rows, t0, 3)
 
@@ -832,7 +867,7 @@ class IngestPipeline:
                 replaced = True
                 cnt = cur.execute(f"SELECT count(*) FROM read_parquet({_pq_sql(target_pq)})").fetchone()  # noqa: S608
                 total_rows = int(cnt[0]) if cnt else 0
-                _step_done(job_ctx, "convert", source_name, str(target_pq), total_rows, t0, 1)
+                _step_done(job_ctx, "convert", source_name, _to_project_rel_posix(self.store, target_pq), total_rows, t0, 1)
                 view_name = register_source_view(self.store, source_name, target_pq, mapped_uid, con=cur, invalidate_caches=False)
                 _step_done(job_ctx, "synthesize_view", source_name, view_name, total_rows, t0, 2)
                 _commit_ingested_source(self, cur, job_ctx, source_name, src_path, target_pq, resolved_uid, resolved_tc, total_rows, raw_cols, schema, t0)
@@ -892,8 +927,8 @@ class IngestPipeline:
 
     def _catalog_source(self, source_name: str, original_path: Path, parquet_path: Path, unique_id_col: str | None, row_count: int, raw_columns: list[str], schema: dict[str, str], truth_col: str | None = None) -> None:
         view_cols = list(schema)
-        is_rel = not self.store.in_memory and parquet_path.is_relative_to(self.store.project_dir)
-        rel_pq = str(parquet_path.relative_to(self.store.project_dir) if is_rel else parquet_path).replace("\\", "/")
+        rel_pq = _to_project_rel_posix(self.store, parquet_path)
+        rel_src = _to_project_rel_posix(self.store, original_path)
         gt_prio = {"cluster": 0, "ground_truth": 1, "__fuse_truth_cluster": 2}
         gt_cols = sorted([c for c in view_cols if c.lower() in gt_prio], key=lambda c: gt_prio[c.lower()])
         file_sz = parquet_path.stat().st_size if parquet_path.exists() else 0
@@ -903,7 +938,7 @@ class IngestPipeline:
             sources = list(cfg.get("sources") or ())
             entry: dict[str, Any] = {
                 "name": source_name,
-                "file_path": str(original_path),
+                "file_path": rel_src,
                 "parquet_path": rel_pq,
                 "unique_id_col": resolve_unique_id_col(unique_id_col, view_cols),
                 "row_count": row_count,

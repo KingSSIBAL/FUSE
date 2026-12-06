@@ -101,10 +101,10 @@ def test_fast_em_preserves_u_positive_label_clamping_and_cold_resumption(people_
 
     settings = compile_settings({"link_type": "dedupe_only", "blocking_rules": ["l.surname = r.surname", "l.dob = r.dob"], "comparisons": default_people_comparisons(), "probability_two_random_records_match": p1})
     linker = create_splink_linker(con, {tbl: tbl}, settings, tmp_path / "em_work")
-    estimate_u_using_random_sampling(linker, max_pairs=500, seed=42, target_rows_per_sample_chunk=250)
+    linker = estimate_u_using_random_sampling(linker, max_pairs=500, seed=42, target_rows_per_sample_chunk=250)
     u_before = [lv.u_probability for lv in linker._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
     assert abs(sum(u for u in u_before if u is not None) - 1.0) < 0.05
-    estimate_parameters_using_expectation_maximisation(linker, training_rule="l.surname = r.surname")
+    _, linker = estimate_parameters_using_expectation_maximisation(linker, training_rule="l.surname = r.surname")
     u_after = [lv.u_probability for lv in linker._settings_obj.comparisons[0].comparison_levels if not lv.is_null_level]
     assert u_before == u_after
     with pytest.raises(ValueError, match="EM training failed on rule"):
@@ -114,7 +114,7 @@ def test_fast_em_preserves_u_positive_label_clamping_and_cold_resumption(people_
         "CREATE TABLE pairwise_labels (unique_id_l INT, unique_id_r INT, source_dataset_l VARCHAR, source_dataset_r VARCHAR, clerical_match_score DOUBLE); "
         f"INSERT INTO pairwise_labels VALUES (1,2,'{tbl}','{tbl}',1.0),(1,3,'{tbl}','{tbl}',1.0),(4,5,'{tbl}','{tbl}',1.0),(6,7,'{tbl}','{tbl}',1.0),(1,4,'{tbl}','{tbl}',0.0),(2,6,'{tbl}','{tbl}',0.0)"
     )
-    estimate_m_from_pairwise_labels(linker, labels_table="pairwise_labels")
+    linker = estimate_m_from_pairwise_labels(linker, labels_table="pairwise_labels")
     eval_rows = evaluate_thresholds_from_labels(linker, labels_table="pairwise_labels")
     assert len(eval_rows) > 0
     assert 0.0 <= float(eval_rows[0]["f1"]) <= 1.0

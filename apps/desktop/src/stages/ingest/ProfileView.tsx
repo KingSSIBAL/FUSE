@@ -2,8 +2,13 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ActionIcon, Badge, Button, Card, Group, NativeSelect, Progress, Stack, Table, Text, TextInput, Title } from '@mantine/core';
 import { Activity, AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, ChevronDown, ChevronRight, Search } from 'lucide-react';
 import { useEngine } from '@/context/EngineContext';
-import { ApiError } from '@/api/client';
-import type { ProfileResponse } from '@/api/generated/model';
+import { ApiError, unwrap } from '@/api/client';
+import {
+  getProfileApiV1ProfileGet,
+  getProjectConfigApiV1ProjectsConfigGet,
+  triggerProfileApiV1ProfilePost,
+  updateSemanticTypesApiV1ProfileSemanticTypesPut,
+} from '@/api/generated/endpoints';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useUIStore } from '@/state/useUIStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
@@ -105,8 +110,9 @@ export function ProfileView(): React.JSX.Element {
   useEffect(() => {
     if (!client) return;
     let a = true;
-    void client.get<{ sources?: Array<{ name: string }> }>('/api/v1/projects/config').then((cfg) => {
-      const names = (cfg?.sources ?? []).map((s) => s.name).filter(Boolean);
+    void getProjectConfigApiV1ProjectsConfigGet({ client }).then((resp) => {
+      const cfg = unwrap(resp);
+      const names = (cfg?.sources ?? []).map((s) => s.name).filter((n): n is string => typeof n === 'string' && n.length > 0);
       if (a) setSourcesState({ project: selectedProject, names, loaded: true });
     }).catch(() => { if (a) setSourcesState((p) => ({ project: selectedProject, names: p.project === selectedProject ? p.names : [], loaded: true })); });
     return () => { a = false; };
@@ -117,7 +123,7 @@ export function ProfileView(): React.JSX.Element {
     let a = true;
     void (async () => {
       try {
-        const res = await client.get<ProfileResponse>('/api/v1/profile', { source_name: activeSource });
+        const res = unwrap(await getProfileApiV1ProfileGet({ source_name: activeSource }, { client }));
         if (!a || !res) return;
         const resolved = asStr(res.source, activeSource);
         const mapped = Array.isArray(res.columns) ? res.columns.map((c, i) => mapRawColumn(c as unknown as Record<string, unknown>, i, resolved)) : [];
@@ -154,7 +160,7 @@ export function ProfileView(): React.JSX.Element {
     setLiveProfiles((prev) => prev.map((p) => (p.columnName === col ? { ...p, semanticType: next } : p)));
     if (!client) return;
     try {
-      await client.put('/api/v1/profile/semantic-types', { source_name: reqSource, semantic_types: { [col]: next } });
+      await updateSemanticTypesApiV1ProfileSemanticTypesPut({ source_name: reqSource, semantic_types: { [col]: next } }, { client });
       if (!isLatestForCol()) return;
       markDownstreamStale('ingest', `Semantic type updated for ${col}`);
       showToast.success(`Updated semantic type for "${col}" to ${next}.`);
@@ -169,9 +175,9 @@ export function ProfileView(): React.JSX.Element {
     const isStale = captureGuard();
     profilingRef.current = true;
     setIsProfiling(true);
-    void client
-      .post<{ job_id?: string }>('/api/v1/profile', { source_name: activeSource })
-      .then((res) => {
+    void triggerProfileApiV1ProfilePost({ source_name: activeSource }, undefined, { client })
+      .then((resp) => {
+        const res = unwrap(resp);
         if (isStale()) return;
         showToast.info('Column profiling started.');
         if (res?.job_id) {

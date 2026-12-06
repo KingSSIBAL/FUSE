@@ -473,3 +473,83 @@ def test_property_ec2st_and_online_em_invariants(ref_vals: list[tuple[float, flo
     assert math.isfinite(m_new)
     assert 1e-6 <= m_new <= 1.0 - 1e-6
     assert updated is (abs(obs_rate - m_hat) < 0.25)
+
+
+def test_hungarian_deterministic_sorted_old_i_invariance() -> None:
+    """Verify Hungarian matching is deterministic regardless of dict insertion order or tie ordering."""
+    old_a = {"c_b": {"x1", "x2"}, "c_a": {"x3", "x4"}, "c_c": {"x5", "x6"}}
+    old_b = {"c_c": {"x5", "x6"}, "c_a": {"x3", "x4"}, "c_b": {"x1", "x2"}}
+    new_clusters = [{"x1", "x2", "x3", "x4"}, {"x5", "x6"}]
+
+    res_a = match_cluster_ids_hungarian(old_a, new_clusters)
+    res_b = match_cluster_ids_hungarian(old_b, new_clusters)
+    assert res_a == res_b == ["c_a", "c_c"]
+
+
+def test_classify_tombstone_events_merge_split_retire() -> None:
+    from fused_engine.cluster.incremental_persist import classify_tombstone_events
+
+    events = classify_tombstone_events({"c_same": {"c_same"}, "c_merged": {"c_target"}, "c_split": {"c_split", "c_split_child"}, "c_retired": set()})
+    assert events == [("c_merged", "c_target", "merge"), ("c_retired", None, "retire"), ("c_split", "c_split_child", "split")]
+
+
+def test_drift_telemetry_persistence_short_batch_and_rollback() -> None:
+    from fused_engine.cluster.incremental_persist import persist_incremental_results
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    with ProjectStore(":memory:") as store:
+        store.initialize_layout("DriftUnit")
+        with store.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
+        con = store.get_duckdb_cursor()
+        try:
+            con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR)")
+            con.execute(
+                "CREATE TABLE _fused_inc_edges_overlay AS "
+                "SELECT 'd' AS source_dataset_l, 'u1' AS unique_id_l, 'u1' AS qual_uid_l, 'd' AS source_dataset_r, 'u2' AS unique_id_r, 'u2' AS qual_uid_r, 4.0::DOUBLE AS match_weight, 0.94::DOUBLE AS match_probability "
+                "UNION ALL SELECT 'd', 'u3', 'u3', 'd', 'u4', 'u4', 3.5::DOUBLE, 0.92::DOUBLE"
+            )
+            telem1: dict[str, object] = {}
+            persist_incremental_results(con, store, [{"unique_id": "u1", "cluster_id": "c1"}], [], model_version="v0001", job_id="j1", telemetry_out=telem1)
+            dt1 = telem1["drift_telemetry"]
+            assert isinstance(dt1, dict)
+            assert dt1["steps"] == 1
+            assert dt1["online_em_accepted"] is True
+
+            # Second step with shock shift triggers shock-gated online EM; verify rollback restores step 1 telemetry
+            con.execute(
+                "CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS "
+                "SELECT 'd' AS source_dataset_l, 'u5' AS unique_id_l, 'u5' AS qual_uid_l, 'd' AS source_dataset_r, 'u6' AS unique_id_r, 'u6' AS qual_uid_r, -5.0::DOUBLE AS match_weight, 0.03::DOUBLE AS match_probability "
+                "UNION ALL SELECT 'd', 'u7', 'u7', 'd', 'u8', 'u8', -6.0::DOUBLE, 0.02::DOUBLE "
+                "UNION ALL SELECT 'd', 'u9', 'u9', 'd', 'u10', 'u10', -5.5::DOUBLE, 0.02::DOUBLE "
+                "UNION ALL SELECT 'd', 'u11', 'u11', 'd', 'u12', 'u12', -4.5::DOUBLE, 0.04::DOUBLE"
+            )
+
+            def _boom() -> None:
+                msg = "boom"
+                raise RuntimeError(msg)
+
+            with pytest.raises(RuntimeError, match="boom"):
+                persist_incremental_results(con, store, [{"unique_id": "u5", "cluster_id": "c2"}], [], model_version="v0001", job_id="j_fail", on_commit=_boom)
+            mv_after_rb = store.get_active_or_latest_model()
+            assert mv_after_rb is not None
+            assert isinstance(mv_after_rb.metrics_json, dict)
+            assert mv_after_rb.metrics_json["drift_telemetry"]["steps"] == 1
+
+            # Now commit step 2 cleanly and verify shock-gated online EM
+            con.execute(
+                "CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS "
+                "SELECT 'd' AS source_dataset_l, 'u5' AS unique_id_l, 'u5' AS qual_uid_l, 'd' AS source_dataset_r, 'u6' AS unique_id_r, 'u6' AS qual_uid_r, -5.0::DOUBLE AS match_weight, 0.03::DOUBLE AS match_probability "
+                "UNION ALL SELECT 'd', 'u7', 'u7', 'd', 'u8', 'u8', -6.0::DOUBLE, 0.02::DOUBLE "
+                "UNION ALL SELECT 'd', 'u9', 'u9', 'd', 'u10', 'u10', -5.5::DOUBLE, 0.02::DOUBLE "
+                "UNION ALL SELECT 'd', 'u11', 'u11', 'd', 'u12', 'u12', -4.5::DOUBLE, 0.04::DOUBLE"
+            )
+            telem2: dict[str, object] = {}
+            persist_incremental_results(con, store, [{"unique_id": "u5", "cluster_id": "c2"}], [], model_version="v0001", job_id="j2", telemetry_out=telem2)
+            dt2 = telem2["drift_telemetry"]
+            assert isinstance(dt2, dict)
+            assert dt2["steps"] == 2
+            assert dt2["online_em_accepted"] is False
+        finally:
+            con.close()

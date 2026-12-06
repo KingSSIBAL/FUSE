@@ -53,7 +53,7 @@ class Meta(Base):
     __tablename__ = "meta"
     __table_args__ = (CheckConstraint("id = 1", name="ck_meta_id_singleton"),)
     id: Mapped[int] = mapped_column(primary_key=True, default=1)
-    schema_version: Mapped[str] = mapped_column(default="1.2.0")
+    schema_version: Mapped[str] = mapped_column(default="1.3.0")
     fused_version: Mapped[str] = mapped_column(default=__version__)
     draft_config_json: Mapped[dict[str, Any]] = mapped_column(default=dict)
     stage_state_json: Mapped[dict[str, Any]] = mapped_column(default=dict)
@@ -174,6 +174,17 @@ class BridgeResolution(Base):
     target_cluster_id: Mapped[str | None]
     reviewer: Mapped[str | None]
     resolved_at: Mapped[datetime | None]
+
+
+class ClusterTombstone(Base):
+    __tablename__ = "cluster_tombstones"
+    __table_args__ = (CheckConstraint("event_type IN ('merge', 'split', 'retire')", name="ck_cluster_tombstones_event_type"), Index("ix_cluster_tombstones_old_cluster", "old_cluster_id"), Index("ix_cluster_tombstones_batch", "batch_id"))
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    old_cluster_id: Mapped[str]
+    new_cluster_id: Mapped[str | None] = mapped_column(default=None)
+    event_type: Mapped[str]
+    batch_id: Mapped[str]
+    created_at: Mapped[datetime] = mapped_column(default=_utc_now)
 
 
 class AuditLog(Base):

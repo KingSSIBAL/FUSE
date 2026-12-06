@@ -3,7 +3,16 @@ import { Alert, Autocomplete, Badge, Button, Group, NativeSelect, Pagination, Pa
 import { CheckCircle2, GitMerge, AlertTriangle, Play, RotateCcw, FolderOpen, PlusCircle, Maximize2 } from 'lucide-react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { idleOpenapiQuery, waitForJob, withQueryKey } from '@/api/client';
+import { unwrap, waitForJob } from '@/api/client';
+import {
+  getClusterDetailApiV1OutputsClustersClusterIdGet,
+  getJobApiV1JobsJobIdGet,
+  getProjectConfigApiV1ProjectsConfigGet,
+  listBridgeItemsApiV1OutputsBridgesGet,
+  listModelsApiV1TrainingModelsGet,
+  resolveBridgeApiV1OutputsBridgesBridgeIdResolvePost,
+  submitIncrementalMatchApiV1OutputsIncrementalPost,
+} from '@/api/generated/endpoints';
 import type { BridgeItemResponse } from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
@@ -13,6 +22,7 @@ import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
 import { useEngine } from '@/context/EngineContext';
 import { showToast } from '@/lib/toast';
+import { DriftTombstonePanel } from './DriftTombstonePanel';
 
 const VALID_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const BRIDGE_PAGE_SIZE = 25;
@@ -145,15 +155,15 @@ export function IncrementalMatchingView(): React.JSX.Element {
     setIsRunning(false);
   });
 
-  const q = client?.query ?? idleOpenapiQuery;
   const { data: configRaw } = useQuery({
-    ...withQueryKey([...queryKeys.projects.config(selectedProject ?? undefined)] as const, q.queryOptions('get', '/api/v1/projects/config')),
+    queryKey: [...queryKeys.projects.config(selectedProject ?? undefined)] as const,
+    queryFn: async ({ signal }) => unwrap(await getProjectConfigApiV1ProjectsConfigGet({ client: client ?? undefined, signal })),
     enabled: Boolean(client),
     retry: false,
   });
   const { data: modelsRaw } = useQuery({
     queryKey: [...queryKeys.training.models(), selectedProject] as const,
-    queryFn: async () => (client ? client.get<{ rows?: Array<{ version?: string | number; applied?: boolean }> } | Array<{ version?: string | number; applied?: boolean }>>('/api/v1/training/models') : { rows: [] }),
+    queryFn: async () => (client ? (unwrap(await listModelsApiV1TrainingModelsGet(undefined, { client })) as { rows?: Array<{ version?: string | number; applied?: boolean }> } | Array<{ version?: string | number; applied?: boolean }>) : { rows: [] }),
     enabled: Boolean(client),
     retry: false,
   });
@@ -203,9 +213,9 @@ export function IncrementalMatchingView(): React.JSX.Element {
       const bridgeSeq = ++bridgesSeqRef.current;
       const isStale = () => Boolean(signal?.aborted) || isProjectStale() || bridgesSeqRef.current !== bridgeSeq;
       const queryParams = versionFilter ? { model_version: versionFilter } : undefined;
-      client
-        .get<RawBridge[] | Record<string, unknown>>('/api/v1/outputs/bridges', queryParams, { signal: signal ?? null })
-        .then((res) => {
+      listBridgeItemsApiV1OutputsBridgesGet(queryParams, { client, signal: signal ?? null })
+        .then((resp) => {
+          const res = unwrap(resp) as unknown as RawBridge[] | Record<string, unknown>;
           if (isStale() || !res) return;
           const obj = !Array.isArray(res) ? (res as { bridges?: RawBridge[]; items?: RawBridge[] }) : undefined;
           const list = Array.isArray(res) ? res : (obj?.bridges ?? obj?.items ?? []);
@@ -289,11 +299,11 @@ export function IncrementalMatchingView(): React.JSX.Element {
     let jobId: string | null = null;
     const pickedVer = modelVersion || activeModelVer || undefined;
     try {
-      const res = await client.post<{ job_id: string } & Record<string, unknown>>('/api/v1/outputs/incremental', {
+      const res = unwrap(await submitIncrementalMatchApiV1OutputsIncrementalPost({
         file_path: filePath.trim(),
         source_name: trimmedSource || 'incoming_delta',
         ...(modelVersion ? { model_version: modelVersion } : {}),
-      });
+      }, { client })) as { job_id: string } & Record<string, unknown>;
       if (isStale()) return;
       jobId = res.job_id;
       const p0 = extractStats(res);
@@ -301,7 +311,7 @@ export function IncrementalMatchingView(): React.JSX.Element {
       useJobProgressStore.getState().updateProgress({ jobId, progress: 0, status: 'queued' });
       let jr = await waitForJob(client, jobId, isStale);
       if (!isStale() && Object.keys(extractStats(jr)).length === 0) {
-        jr = await client.get<Record<string, unknown>>(`/api/v1/jobs/${encodeURIComponent(jobId)}`).catch(() => jr);
+        jr = await getJobApiV1JobsJobIdGet(jobId, { client }).then((r) => unwrap(r) as unknown as Record<string, unknown>).catch(() => jr);
       }
       if (isStale()) return;
       runningRef.current = false;
@@ -340,11 +350,10 @@ export function IncrementalMatchingView(): React.JSX.Element {
     const resLabel = resolutionLabel ?? action;
     resolvingIdsRef.current.set(bridgeId, resLabel);
     setBridges((p) => p.map((x) => (x.id === bridgeId ? { ...x, status: 'resolved' as const, resolution: resLabel } : x)));
-    void client
-      .post(`/api/v1/outputs/bridges/${encodeURIComponent(bridgeId)}/resolve`, {
+    void resolveBridgeApiV1OutputsBridgesBridgeIdResolvePost(bridgeId, {
         action,
         ...(targetClusterId ? { target_cluster_id: targetClusterId } : {}),
-      })
+      }, { client })
       .then(() => {
         if (isStale()) return;
         hasRunStatsRef.current = true;
@@ -384,7 +393,7 @@ export function IncrementalMatchingView(): React.JSX.Element {
       for (let i = 0; i < br.candidateClusters.length; i += CLUSTER_FETCH_CONCURRENCY) {
         const batch = br.candidateClusters.slice(i, i + CLUSTER_FETCH_CONCURRENCY);
         const batchRes = await Promise.allSettled(
-          batch.map((cl) => client.get<{ records?: Array<Record<string, unknown>> }>(`/api/v1/outputs/clusters/${encodeURIComponent(cl.id)}`, mv ? { model_version: mv } : undefined)),
+          batch.map((cl) => getClusterDetailApiV1OutputsClustersClusterIdGet(cl.id, mv ? { model_version: mv } : undefined, { client }).then(unwrap)),
         );
         if (isStale()) return;
         settled.push(...batchRes);
@@ -584,6 +593,7 @@ export function IncrementalMatchingView(): React.JSX.Element {
           );
         })}
       </Stack>
+      <DriftTombstonePanel refreshNonce={stats.newRecordsIngested + stats.directlyAttached + stats.newSingletons} />
     </Stack>
   );
 }

@@ -62,7 +62,7 @@ from fused_engine.api.routers.dashboard_stats import (
 from fused_engine.cluster.runner import compute_bcubed_metrics, compute_pairwise_truth_metrics, resolve_truth_table_and_col, verify_truth_cluster_cardinality
 from fused_engine.errors import FuseProblemError
 from fused_engine.schemas import BenchmarkErrorPair, BenchmarkErrorsResponse, DashboardCurvesResponse, ModelComparisonResponse
-from fused_engine.schemas.review_outputs import ClusterMetricsDetailResponse, DashboardKpisResponse, EvaluationReportResponse, EvaluationSourceKind
+from fused_engine.schemas.review_outputs import ClusterMetricsDetailResponse, DashboardKpisResponse, EvaluationReportResponse, EvaluationSourceKind, OasisActiveInferenceMetrics
 from fused_engine.sqlutil import describe_cols, resolve_input_tables, resolve_link_type
 from fused_engine.storage.models import LabelSet, ModelVersion
 from fused_engine.storage.store import ProjectStore
@@ -183,6 +183,22 @@ def _holdout_meta_for_kpis(mode: str, eval_source: EvaluationSourceKind, holdout
     return holdout_ctx.response_rate, holdout_ctx.n_unsure, holdout_ctx.stale, holdout_ctx.stale_reason
 
 
+def _extract_oasis_metrics(metrics: Mapping[str, Any]) -> OasisActiveInferenceMetrics | None:
+    if "oasis_f1" not in metrics:
+        return None
+    return OasisActiveInferenceMetrics(
+        precision=safe_float(metrics.get("oasis_precision", 0.0)),
+        recall=safe_float(metrics.get("oasis_recall", 0.0)),
+        f1=safe_float(metrics.get("oasis_f1", 0.0)),
+        tp=max(0.0, float(metrics.get("oasis_tp") or 0.0)),
+        fp=max(0.0, float(metrics.get("oasis_fp") or 0.0)),
+        fn=max(0.0, float(metrics.get("oasis_fn") or 0.0)),
+        total_matches=max(0.0, float(metrics.get("oasis_total_matches") or 0.0)),
+        sample_size=max(0, int(metrics.get("oasis_sample_size") or 0)),
+        population_size=max(0, int(metrics.get("oasis_population_size") or 0)),
+    )
+
+
 def _assemble_kpis_response(
     session: Any,
     mv: ModelVersion | None,
@@ -249,6 +265,7 @@ def _assemble_kpis_response(
         recall_ci_95=rec_ci,
         holdout_stale=ho_stale,
         holdout_stale_reason=ho_stale_reason,
+        oasis_metrics=_extract_oasis_metrics(metrics),
     )
 
 

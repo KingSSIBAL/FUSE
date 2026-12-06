@@ -661,6 +661,14 @@ def test_run_migrations_versions_and_backup_failure_fallback(tmp_path: Path, mon
     monkeypatch.setattr(sdb, "backup_sqlite", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk_full")))
     eng = sdb.create_sqlite_engine(db_v11)
     try:
+        with pytest.raises(FuseProblemError) as bak_exc:
+            sdb.run_migrations(eng, db_v11)
+        assert bak_exc.value.code == "MIGRATION_BACKUP_FAILED"
+        assert m11_calls == 0
+        with eng.connect() as conn:
+            assert conn.execute(text("SELECT schema_version FROM meta WHERE id = 1")).scalar() == "1.1.0"
+        monkeypatch.undo()
+        monkeypatch.setitem(sdb.MIGRATIONS, "1.1.0", _spy_m11)
         assert sdb.run_migrations(eng, db_v11) == sdb.CURRENT_SCHEMA_VERSION
         assert m11_calls == 0
         assert sdb.run_migrations(eng, db_v11) == sdb.CURRENT_SCHEMA_VERSION

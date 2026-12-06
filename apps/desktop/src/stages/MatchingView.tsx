@@ -2,7 +2,8 @@ import React, { useEffect, useRef } from 'react';
 import { Activity, Cpu, Filter, GitMerge, Lock, Network, Sliders } from 'lucide-react';
 import { Alert, Group, Stack, Tabs, Text, Title } from '@mantine/core';
 import { useQuery } from '@tanstack/react-query';
-import { idleOpenapiQuery, withQueryKey } from '@/api/client';
+import { unwrap } from '@/api/client';
+import { getPredictStatusApiV1PredictStatusGet } from '@/api/generated/endpoints';
 import { useEngine } from '@/context/EngineContext';
 import { queryKeys } from '@/api/queryKeys';
 import { useUIStore } from '@/state/useUIStore';
@@ -49,10 +50,10 @@ export function MatchingView(): React.JSX.Element {
   });
   const isMatchingLocked = Boolean(lockingJob);
   const { client } = useEngine();
-  const q = client?.query ?? idleOpenapiQuery;
 
   const { data: predictStatus } = useQuery({
-    ...withQueryKey([...queryKeys.predict.status(), selectedProject], q.queryOptions('get', '/api/v1/predict/status')),
+    queryKey: [...queryKeys.predict.status(), selectedProject],
+    queryFn: async ({ signal }) => unwrap(await getPredictStatusApiV1PredictStatusGet({ client: client ?? undefined, signal })),
     enabled: Boolean(client),
     retry: false,
   });

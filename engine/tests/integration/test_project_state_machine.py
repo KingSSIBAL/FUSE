@@ -159,8 +159,8 @@ def _verify_positive_only_m_filter(store: ProjectStore, model_ver: str, labels: 
         con.register("_sm_mix", mix_pa)
         lnk_a = create_splink_linker(con, tbl_map, clean_settings, store.temp_dir / "sm_m_a", validate_settings=False)
         lnk_b = create_splink_linker(con, tbl_map, clean_settings, store.temp_dir / "sm_m_b", validate_settings=False)
-        estimate_m_from_pairwise_labels(lnk_a, "_sm_pos")
-        estimate_m_from_pairwise_labels(lnk_b, "_sm_mix")
+        lnk_a = estimate_m_from_pairwise_labels(lnk_a, "_sm_pos")
+        lnk_b = estimate_m_from_pairwise_labels(lnk_b, "_sm_mix")
         assert _extract_linker_m_vector(lnk_a) == pytest.approx(_extract_linker_m_vector(lnk_b), abs=1e-12)
     finally:
         for rel in ("_sm_pos", "_sm_mix"):

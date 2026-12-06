@@ -136,7 +136,7 @@ def _verify_positive_only_m_estimation(con: duckdb.DuckDBPyConnection, src_name:
     extreme_linker = create_splink_linker(
         con, {src_name: f"src_{src_name}"}, {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 1e-15, "comparisons": [extreme_comp]}, tmp_path / "clamp_work", validate_settings=False
     )
-    clamp_linker_probabilities(extreme_linker)
+    extreme_linker = clamp_linker_probabilities(extreme_linker)
     _assert_settings_clamped(cast("dict[str, Any]", cast("Any", extreme_linker._settings_obj).as_dict()))
 
     con.execute(
@@ -150,8 +150,8 @@ def _verify_positive_only_m_estimation(con: duckdb.DuckDBPyConnection, src_name:
     )
     lnk_pos = create_splink_linker(con, {src_name: f"src_{src_name}"}, v1_settings, tmp_path / "m_pos", validate_settings=False)
     lnk_mix = create_splink_linker(con, {src_name: f"src_{src_name}"}, v1_settings, tmp_path / "m_mix", validate_settings=False)
-    estimate_m_from_pairwise_labels(lnk_pos, "_cal_pos_only")
-    estimate_m_from_pairwise_labels(lnk_mix, "_cal_mixed")
+    lnk_pos = estimate_m_from_pairwise_labels(lnk_pos, "_cal_pos_only")
+    lnk_mix = estimate_m_from_pairwise_labels(lnk_mix, "_cal_mixed")
     mu_pos = _extract_nonnull_mu(lnk_pos)
     mu_mix = _extract_nonnull_mu(lnk_mix)
     assert len(mu_pos) == len(mu_mix)
@@ -336,9 +336,9 @@ class TestRealWorldFake1000Pipeline:
         )
         linker = create_splink_linker(con=con, input_tables={tbl: tbl}, settings=settings, temp_dir=tmp_path / "splink_work")
         linker.table_management.compute_tf_table("city")
-        estimate_u_using_random_sampling(linker, max_pairs=10000, seed=42)
-        estimate_parameters_using_expectation_maximisation(linker, training_rule="l.first_name = r.first_name AND l.surname = r.surname")
-        estimate_parameters_using_expectation_maximisation(linker, training_rule="l.dob = r.dob")
+        linker = estimate_u_using_random_sampling(linker, max_pairs=10000, seed=42)
+        _, linker = estimate_parameters_using_expectation_maximisation(linker, training_rule="l.first_name = r.first_name AND l.surname = r.surname")
+        _, linker = estimate_parameters_using_expectation_maximisation(linker, training_rule="l.dob = r.dob")
         b_dir = tmp_path / "blocked"
         s_dir = tmp_path / "scored"
         block_pairs_chunked(con=con, table_name=tbl, output_dir=b_dir, num_chunks=2, linker=linker, rules=["l.first_name = r.first_name", "l.surname = r.surname"])
@@ -355,8 +355,8 @@ class TestRealWorldFake1000Pipeline:
             comparisons=[cl.NameComparison("first_name"), cl.NameComparison("surname"), cl.ExactMatch("dob"), cl.ExactMatch("email")],
         )
         linker = create_splink_linker(con, {tbl: tbl}, settings, tmp_path / "acc_work")
-        estimate_u_using_random_sampling(linker, max_pairs=10000, seed=42)
-        estimate_parameters_using_expectation_maximisation(linker, training_rule="l.email = r.email")
+        linker = estimate_u_using_random_sampling(linker, max_pairs=10000, seed=42)
+        _, linker = estimate_parameters_using_expectation_maximisation(linker, training_rule="l.email = r.email")
         pt = linker.inference.predict(threshold_match_weight=0.0).physical_name
         ev = con.execute(f"SELECT COUNT(*), SUM(CASE WHEN l.cluster = r.cluster THEN 1 ELSE 0 END) FROM {pt} p JOIN {tbl} l ON p.unique_id_l = l.unique_id JOIN {tbl} r ON p.unique_id_r = r.unique_id").fetchone()
         assert ev is not None
@@ -385,7 +385,7 @@ class TestRealWorldFake1000Pipeline:
                 link_type="dedupe_only", blocking_rules_to_generate_predictions=[block_on("surname", "first_name")], comparisons=[cl.ExactMatch("first_name"), cl.ExactMatch("surname"), cl.ExactMatch("dob"), cl.ExactMatch("city")]
             )
             linker = create_splink_linker(con, {"synth_10k": "synth_10k"}, settings, tmp_path / "perf_work")
-            estimate_u_using_random_sampling(linker, max_pairs=50000, seed=42)
+            linker = estimate_u_using_random_sampling(linker, max_pairs=50000, seed=42)
             b_dir = tmp_path / "perf_blocked"
             s_dir = tmp_path / "perf_scored"
             block_pairs_chunked(con, "synth_10k", b_dir, num_chunks=2, linker=linker, rules=["l.surname = r.surname AND l.first_name = r.first_name"])

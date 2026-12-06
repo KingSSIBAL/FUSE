@@ -27,6 +27,15 @@ function resetStores(): void {
   useReviewStore.getState().resetReviewStore();
 }
 
+const mockReqClient = (fn: (path: string, body: never) => Promise<unknown>) =>
+  ({
+    requestRaw: async (url: string, opts?: RequestInit) => ({
+      data: typeof opts?.body === 'string' ? await fn(url, JSON.parse(opts.body) as never) : await (fn as (path: string) => Promise<unknown>)(url),
+      status: 200,
+      headers: new Headers(),
+    }),
+  }) as never;
+
 describe('useUIStore: themePreference ("Follow Windows") & fitToScreenZoom adaptation', () => {
   beforeEach(resetStores);
 
@@ -396,7 +405,7 @@ describe('useUIStore: staleness propagation, project scoping & next-step guidanc
     expect(useUIStore.getState().stageStatuses.matching.status).toBe('locked');
 
     const putSpy = vi.fn(async () => ({}));
-    await persistLinkModeChange({ put: putSpy } as never, 'dedupe_only');
+    await persistLinkModeChange(mockReqClient(putSpy), 'dedupe_only');
     expect(putSpy).not.toHaveBeenCalled();
 
     useUIStore.getState().updateProjectMetadata({ isNormalized: true });
@@ -524,21 +533,21 @@ describe('useUIStore: persistLinkModeChange sequencing & getNextStepGuidance', (
 
     let rej1!: (e: Error) => void;
     let rej3!: (e: Error) => void;
-    const p1 = persistLinkModeChange({ put: () => new Promise((_, r) => { rej1 = r; }) } as never, 'link_only');
-    await persistLinkModeChange({ put: async () => ({}) } as never, 'link_and_dedupe');
+    const p1 = persistLinkModeChange(mockReqClient(() => new Promise((_, r) => { rej1 = r; })), 'link_only');
+    await persistLinkModeChange(mockReqClient(async () => ({})), 'link_and_dedupe');
     rej1(new Error('superseded'));
     await p1;
     expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_and_dedupe');
     expect(errSpy).not.toHaveBeenCalled();
     expect(okSpy).toHaveBeenCalledTimes(1);
 
-    const p3 = persistLinkModeChange({ put: () => new Promise((_, r) => { rej3 = r; }) } as never, 'dedupe_only');
+    const p3 = persistLinkModeChange(mockReqClient(() => new Promise((_, r) => { rej3 = r; })), 'dedupe_only');
     ui.setSelectedProject('p_b', { ...meta, id: 'p_b', hasSources: true, isProfiled: true, isNormalized: true, hasModel: true, hasPredictions: true, hasClusters: true, linkMode: 'link_only' });
     rej3(new Error('switched'));
     await p3;
     expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_only');
 
-    await persistLinkModeChange({ put: async () => { throw new Error('boom'); } } as never, 'dedupe_only');
+    await persistLinkModeChange(mockReqClient(async () => { throw new Error('boom'); }), 'dedupe_only');
     expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_only');
     expect(errSpy).toHaveBeenCalledWith('Failed to update link mode: boom');
     okSpy.mockRestore();
@@ -563,7 +572,7 @@ describe('useUIStore: clampSeed & persistSeedChange sequencing, invalidation & r
     expect(useUIStore.getState().projectMetadata?.seed).toBe(42);
 
     const noopPut = vi.fn(async () => ({}));
-    await persistSeedChange({ put: noopPut } as never, 42.7);
+    await persistSeedChange(mockReqClient(noopPut), 42.7);
     expect(noopPut).not.toHaveBeenCalled();
 
     ui.setSelectedProject('p_seed', {
@@ -587,12 +596,10 @@ describe('useUIStore: clampSeed & persistSeedChange sequencing, invalidation & r
     const invSpy = vi.spyOn(qc, 'invalidateQueries');
     const putPayloads: Array<Record<string, unknown>> = [];
     await persistSeedChange(
-      {
-        put: async (_url: string, body: Record<string, unknown>) => {
+      mockReqClient(async (_url: string, body: Record<string, unknown>) => {
           putPayloads.push(body);
           return {};
-        },
-      } as never,
+        },),
       99.8,
       qc,
     );
@@ -609,8 +616,8 @@ describe('useUIStore: clampSeed & persistSeedChange sequencing, invalidation & r
     expect(okSpy).toHaveBeenCalledWith('Random seed updated to 99.');
 
     let rejStale!: (e: Error) => void;
-    const pStale = persistSeedChange({ put: () => new Promise((_, r) => { rejStale = r; }) } as never, 101);
-    await persistSeedChange({ put: async () => ({}) } as never, 202);
+    const pStale = persistSeedChange(mockReqClient(() => new Promise((_, r) => { rejStale = r; })), 101);
+    await persistSeedChange(mockReqClient(async () => ({})), 202);
     rejStale(new Error('superseded'));
     await pStale;
     expect(useUIStore.getState().projectMetadata?.seed).toBe(202);
@@ -618,7 +625,7 @@ describe('useUIStore: clampSeed & persistSeedChange sequencing, invalidation & r
 
     ui.setStageStatus('matching', 'done');
     ui.setStageStatus('review', 'ready');
-    await persistSeedChange({ put: async () => { throw new Error('disk locked'); } } as never, 303);
+    await persistSeedChange(mockReqClient(async () => { throw new Error('disk locked'); }), 303);
     expect(useUIStore.getState().projectMetadata?.seed).toBe(202);
     expect(useUIStore.getState().stageStatuses.matching.status).toBe('done');
     expect(useUIStore.getState().stageStatuses.review.status).toBe('ready');
@@ -1244,7 +1251,7 @@ describe('useUIStore: caches, closeActiveWorkspace & settings race guards', () =
 
     const postSpy = vi.fn(async () => ({}));
     invSpy.mockClear();
-    expect(await closeActiveWorkspace({ post: postSpy } as never, qc)).toBe(true);
+    expect(await closeActiveWorkspace(mockReqClient(postSpy), qc)).toBe(true);
     expect(postSpy).toHaveBeenCalledWith('/api/v1/projects/close');
     expect(useUIStore.getState().selectedProject).toBeNull();
     expect(useUIStore.getState().activeModal).toBeNull();
@@ -1258,7 +1265,7 @@ describe('useUIStore: caches, closeActiveWorkspace & settings race guards', () =
     expect(await closeActiveWorkspace(null, null)).toBe(true);
     expect(infoSpy).toHaveBeenCalledWith('Closed active workspace.');
 
-    expect(await closeActiveWorkspace({ post: async () => { throw new Error('busy'); } } as never, qc)).toBe(false);
+    expect(await closeActiveWorkspace(mockReqClient(async () => { throw new Error('busy'); }), qc)).toBe(false);
     expect(errSpy).toHaveBeenCalledWith('Failed to close workspace: busy');
 
     // persistLinkModeChange: verify payload, rollback restores stageStatuses, superseded success skips toast, and resetUIStore invalidates seq
@@ -1274,14 +1281,12 @@ describe('useUIStore: caches, closeActiveWorkspace & settings race guards', () =
     let resolveSuperseded!: () => void;
     const putCalls: unknown[] = [];
     const pSup = persistLinkModeChange(
-      {
-        put: (_u: string, b: unknown) => {
+      mockReqClient((_u: string, b: unknown) => {
           putCalls.push(b);
           return new Promise<void>((r) => {
             resolveSuperseded = r;
           });
-        },
-      } as never,
+        },),
       'link_only',
     );
     expect(putCalls).toEqual([{ link_mode: 'link_only' }]);
@@ -1296,7 +1301,7 @@ describe('useUIStore: caches, closeActiveWorkspace & settings race guards', () =
       hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 0,
     });
     useUIStore.getState().setStageStatus('matching', 'done');
-    await persistLinkModeChange({ put: async () => { throw new Error('fail-lm'); } } as never, 'link_only');
+    await persistLinkModeChange(mockReqClient(async () => { throw new Error('fail-lm'); }), 'link_only');
     expect(useUIStore.getState().stageStatuses.matching.status).toBe('done');
 
     // persistSeedChange: project switch during in-flight request skips toast & invalidation
@@ -1304,12 +1309,10 @@ describe('useUIStore: caches, closeActiveWorkspace & settings race guards', () =
     invSpy.mockClear();
     okSpy.mockClear();
     const pSeedSwitched = persistSeedChange(
-      {
-        put: () =>
+      mockReqClient(() =>
           new Promise<void>((r) => {
             resolveSeed = r;
-          }),
-      } as never,
+          }),),
       777,
       qc,
     );
@@ -2241,10 +2244,10 @@ describe('workspacePersistence: cache eviction, linkMode invalidation & rapid ro
       isNormalized: true, hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 0,
     });
 
-    expect(await closeActiveWorkspace({ post: async () => { throw new Error('locked'); } } as never, qc)).toBe(false);
+    expect(await closeActiveWorkspace(mockReqClient(async () => { throw new Error('locked'); }), qc)).toBe(false);
     expect(qc.getQueryData(queryKeys.tables.all)).toEqual([{ name: 'raw_a' }]);
 
-    expect(await closeActiveWorkspace({ post: async () => ({}) } as never, qc)).toBe(true);
+    expect(await closeActiveWorkspace(mockReqClient(async () => ({})), qc)).toBe(true);
     expect(cancelSpy).toHaveBeenCalled();
     expect(removeSpy).toHaveBeenCalled();
     expect(qc.getQueryData(queryKeys.projects.config())).toBeUndefined();
@@ -2269,7 +2272,7 @@ describe('workspacePersistence: cache eviction, linkMode invalidation & rapid ro
     });
     useUIStore.getState().setStageStatus('matching', 'done');
 
-    await persistLinkModeChange({ put: async () => ({}) } as never, 'link_only');
+    await persistLinkModeChange(mockReqClient(async () => ({})), 'link_only');
     for (const key of [queryKeys.projects.config(), queryKeys.training.all, queryKeys.charts.all, queryKeys.dashboard.all, queryKeys.outputs.all, queryKeys.predict.all]) {
       expect(invSpy).toHaveBeenCalledWith({ queryKey: key });
     }
@@ -2277,8 +2280,8 @@ describe('workspacePersistence: cache eviction, linkMode invalidation & rapid ro
     // Confirmed baseline is now link_only + matching='stale'; set matching='done' to verify status restoration too
     useUIStore.getState().setStageStatus('matching', 'done');
     let rejectFirstLm!: (e: Error) => void;
-    const pLm1 = persistLinkModeChange({ put: () => new Promise((_, r) => { rejectFirstLm = r; }) } as never, 'link_and_dedupe');
-    const pLm2 = persistLinkModeChange({ put: async () => { throw new Error('fail-c'); } } as never, 'dedupe_only');
+    const pLm1 = persistLinkModeChange(mockReqClient(() => new Promise((_, r) => { rejectFirstLm = r; })), 'link_and_dedupe');
+    const pLm2 = persistLinkModeChange(mockReqClient(async () => { throw new Error('fail-c'); }), 'dedupe_only');
     await pLm2;
     rejectFirstLm(new Error('late-b'));
     await pLm1;
@@ -2287,8 +2290,8 @@ describe('workspacePersistence: cache eviction, linkMode invalidation & rapid ro
 
     // Same rapid A -> B -> C test for persistSeedChange (42 -> 100 pending -> 200 fails => rolls back to confirmed 42)
     let rejectFirstSeed!: (e: Error) => void;
-    const pSd1 = persistSeedChange({ put: () => new Promise((_, r) => { rejectFirstSeed = r; }) } as never, 100, qc);
-    const pSd2 = persistSeedChange({ put: async () => { throw new Error('fail-seed-c'); } } as never, 200, qc);
+    const pSd1 = persistSeedChange(mockReqClient(() => new Promise((_, r) => { rejectFirstSeed = r; })), 100, qc);
+    const pSd2 = persistSeedChange(mockReqClient(async () => { throw new Error('fail-seed-c'); }), 200, qc);
     await pSd2;
     rejectFirstSeed(new Error('late-seed-b'));
     await pSd1;
@@ -2340,8 +2343,8 @@ describe('workspacePersistence: out-of-order PUT failure then older PUT success'
 
     let resolveLm1!: (v: unknown) => void;
     let rejectLm2!: (e: Error) => void;
-    const pLm1 = persistLinkModeChange({ put: () => new Promise((r) => { resolveLm1 = r; }) } as never, 'link_only', qc);
-    const pLm2 = persistLinkModeChange({ put: () => new Promise((_, r) => { rejectLm2 = r; }) } as never, 'link_and_dedupe', qc);
+    const pLm1 = persistLinkModeChange(mockReqClient(() => new Promise((r) => { resolveLm1 = r; })), 'link_only', qc);
+    const pLm2 = persistLinkModeChange(mockReqClient(() => new Promise((_, r) => { rejectLm2 = r; })), 'link_and_dedupe', qc);
 
     // seq 2 (B -> C) fails first -> rolls back to A ('dedupe_only') & restores 'done'/'ready'
     rejectLm2(new Error('fail-seq2'));
@@ -2360,7 +2363,7 @@ describe('workspacePersistence: out-of-order PUT failure then older PUT success'
     expect(invSpy).toHaveBeenCalledWith({ queryKey: queryKeys.predict.all });
 
     // Subsequent failure (B -> C) rolls back to confirmed B ('link_only'), not A
-    await persistLinkModeChange({ put: async () => { throw new Error('fail-seq3'); } } as never, 'link_and_dedupe', qc);
+    await persistLinkModeChange(mockReqClient(async () => { throw new Error('fail-seq3'); }), 'link_and_dedupe', qc);
     expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_only');
 
     // Same out-of-order seq 2 fail -> seq 1 succeed verification for persistSeedChange
@@ -2368,8 +2371,8 @@ describe('workspacePersistence: out-of-order PUT failure then older PUT success'
     useUIStore.getState().setStageStatus('matching', 'done');
     let resolveSd1!: (v: unknown) => void;
     let rejectSd2!: (e: Error) => void;
-    const pSd1 = persistSeedChange({ put: () => new Promise((r) => { resolveSd1 = r; }) } as never, 777, qc);
-    const pSd2 = persistSeedChange({ put: () => new Promise((_, r) => { rejectSd2 = r; }) } as never, 999, qc);
+    const pSd1 = persistSeedChange(mockReqClient(() => new Promise((r) => { resolveSd1 = r; })), 777, qc);
+    const pSd2 = persistSeedChange(mockReqClient(() => new Promise((_, r) => { rejectSd2 = r; })), 999, qc);
     rejectSd2(new Error('fail-seed-seq2'));
     await pSd2;
     expect(useUIStore.getState().projectMetadata?.seed).toBe(42);

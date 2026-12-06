@@ -11,9 +11,10 @@ audit:
     uv run --frozen --directory engine pip-audit --local --desc off
     pnpm audit --prod --audit-level=high
 
-e2e: check
+e2e:
+    pnpm --dir apps/desktop build
     uv run --frozen --directory engine pytest tests/integration -m "lowmem or accuracy" --tb=short -q
-    pnpm --dir apps/desktop test:e2e
+    $env:VITE_PREVIEW = "1"; pnpm --dir apps/desktop test:e2e
 
 py-lint:
     uv run --frozen --directory engine ruff check . ../tools
@@ -27,13 +28,14 @@ py-lint:
     uv run --frozen --directory engine python ../tools/check_academic_site.py
 
 py-fast: py-lint
-    uv run --frozen --directory engine pytest tests/unit --tb=short -q
+    uv run --frozen --directory engine pytest -n auto --maxprocesses=6 --dist=loadscope tests/unit -m "not cold_start" --tb=short -q
+    uv run --frozen --directory engine pytest tests/unit -m "cold_start" --tb=short -q
 
 py: py-lint
-    # Run cold-start timing test serially so -n auto worker contention doesn't skew <1.8s boot check
-    uv run --frozen --directory engine pytest -n auto tests/unit tests/integration -m "not lowmem and not accuracy and not contract" -k "not test_p15_cold_start_fast_boot_deferred_warmup_and_rss_cap" --cov=fused_engine --cov-branch --tb=short -q
-    uv run --frozen --directory engine pytest tests/unit/test_core_runtime.py -k "test_p15_cold_start_fast_boot_deferred_warmup_and_rss_cap" --cov=fused_engine --cov-branch --cov-append --cov-fail-under=90 --tb=short -q
-    uv run --frozen --directory engine pytest tests/contract -m "contract" --tb=short -q
+    # Run cold-start timing test serially so xdist worker contention doesn't skew <1.8s boot check
+    uv run --frozen --directory engine pytest -n auto --maxprocesses=6 --dist=loadscope tests/unit tests/integration -m "not lowmem and not accuracy and not contract and not cold_start" --cov=fused_engine --cov-branch --tb=short -q
+    uv run --frozen --directory engine pytest tests/unit -m "cold_start" --cov=fused_engine --cov-branch --cov-append --cov-fail-under=90 --tb=short -q
+    uv run --frozen --directory engine pytest -n auto --maxprocesses=4 --dist=loadscope tests/contract -m "contract" --tb=short -q
 
 drift:
     uv run --frozen --directory engine python ../tools/check_drift.py
@@ -61,12 +63,15 @@ _with-rust-dist +$steps:
     try { \
         foreach ($s in $env:steps.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) { \
             if ($s -eq 'clippy') { cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings } \
-            elseif ($s -eq 'test') { cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked }; \
+            elseif ($s -eq 'test') { cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked } \
+            elseif ($s -eq 'llvm-cov') { cargo llvm-cov --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets --fail-under-lines 85 }; \
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } \
         } \
     } finally { if ($isStub) { Remove-Item -Recurse -Force "apps/desktop/dist" -ErrorAction SilentlyContinue } }
 
 rust-fast: _rust-static (_with-rust-dist "clippy")
+
+rust-cov: (_with-rust-dist "llvm-cov")
 
 verify-rust: (_with-rust-dist "clippy test")
 

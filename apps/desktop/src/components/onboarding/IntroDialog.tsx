@@ -2,6 +2,8 @@ import React, { useState, useEffect, useCallback, useContext, useRef } from 'rea
 import { QueryClientContext } from '@tanstack/react-query';
 import { Button, Modal, TextInput } from '@mantine/core';
 import { ShieldCheck, Cpu, Layers, Sparkles, ArrowRight, ArrowLeft } from 'lucide-react';
+import { unwrap } from '@/api/client';
+import { systemInfoApiV1SystemInfoGet } from '@/api/generated/endpoints';
 import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
 import { useUIStore } from '@/state/useUIStore';
@@ -42,10 +44,9 @@ export const IntroDialog: React.FC<IntroDialogProps> = ({ isOpen: propOpen, onCl
 
   const triggerCalibrationCheck = useCallback(() => {
     if (status !== 'online' || !client) return;
-    void client
-      .get('/api/v1/system/info')
-      .then((info) => {
-        queryClient?.setQueryData(queryKeys.system.info(), info);
+    void systemInfoApiV1SystemInfoGet({ client })
+      .then((resp) => {
+        queryClient?.setQueryData(queryKeys.system.info(), unwrap(resp));
       })
       .catch(() => {
         /* non-blocking background calibration check */

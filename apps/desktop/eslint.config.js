@@ -98,11 +98,40 @@ export default tseslint.config(
       '@typescript-eslint/no-unnecessary-condition': 'off',
       '@typescript-eslint/no-dynamic-delete': 'off',
       '@typescript-eslint/no-deprecated': 'off',
+      'no-restricted-globals': [
+        'error',
+        {
+          name: 'fetch',
+          message: 'Use Orval-generated functions from @/api/generated/endpoints instead of raw fetch.',
+        },
+      ],
+      'no-restricted-properties': [
+        'error',
+        {
+          object: 'globalThis',
+          property: 'fetch',
+          message: 'Use Orval-generated functions from @/api/generated/endpoints instead of globalThis.fetch.',
+        },
+        {
+          object: 'window',
+          property: 'fetch',
+          message: 'Use Orval-generated functions from @/api/generated/endpoints instead of window.fetch.',
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/api/client.ts', 'src/api/sse.ts'],
+    rules: {
+      'no-restricted-globals': 'off',
+      'no-restricted-properties': 'off',
     },
   },
   {
     files: ['src/**/*.test.{ts,tsx}', 'src/test/**/*.{ts,tsx}'],
     rules: {
+      'no-restricted-globals': 'off',
+      'no-restricted-properties': 'off',
       'max-lines': 'off',
       'boundaries/dependencies': 'off',
       '@typescript-eslint/no-non-null-assertion': 'off',

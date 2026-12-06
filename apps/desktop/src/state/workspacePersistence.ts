@@ -1,5 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query';
 import type { ApiClient } from '@/api/client';
+import { closeProjectApiV1ProjectsClosePost, updateProjectSettingsApiV1ProjectsSettingsPut } from '@/api/generated/endpoints';
 import { queryKeys } from '@/api/queryKeys';
 import { showToast } from '@/lib/toast';
 import { useJobProgressStore } from './useJobProgressStore';
@@ -95,7 +96,7 @@ export async function closeActiveWorkspace(
     if (qc) {
       await qc.cancelQueries({ predicate: (q) => isProjectScopedQueryKey(q.queryKey) });
     }
-    if (client) await client.post('/api/v1/projects/close');
+    if (client) await closeProjectApiV1ProjectsClosePost({ client });
     useUIStore.getState().closeModal();
     useUIStore.getState().setSelectedProject(null);
     useReviewStore.getState().resetReviewStore();
@@ -248,7 +249,7 @@ async function persistWorkspaceSetting<T>(cfg: PersistSettingConfig<T>): Promise
   const qc = resolveQueryClient(cfg.queryClient);
 
   try {
-    await client.put('/api/v1/projects/settings', cfg.body);
+    await updateProjectSettingsApiV1ProjectsSettingsPut(cfg.body, { client });
     if (!isSameWorkspace()) return;
     slot.activeSeqs.delete(seq);
     slot.inFlight = slot.activeSeqs.size;

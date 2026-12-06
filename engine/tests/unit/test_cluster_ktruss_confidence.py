@@ -308,3 +308,21 @@ def test_property_trussness_maxst_and_complete_bipartite_invariants(data: tuple[
         assert conf == 0.0
 
     assert detect_hairball_ktruss_cascade(_complete_bipartite(a, b)) is False
+
+
+def test_default_ktruss_caps_and_cluster_topology_diagnostics() -> None:
+    assert corr_mod._MAX_KTRUSS_NODES == 2_000
+    assert corr_mod._MAX_KTRUSS_EDGES == 20_000
+
+    # Oversized vertex graph degrades safely to True without running O(|E|^1.5) truss peeling
+    g_over_nodes = ig.Graph(n=corr_mod._MAX_KTRUSS_NODES + 1, edges=[(0, 1)], directed=False)
+    assert detect_hairball_ktruss_cascade(g_over_nodes) is True
+
+    # compute_cluster_topology_diagnostics edge cases & cap degradation
+    assert corr_mod.compute_cluster_topology_diagnostics(1, []) == (False, 1.0)
+    assert corr_mod.compute_cluster_topology_diagnostics(0, []) == (False, 1.0)
+    assert corr_mod.compute_cluster_topology_diagnostics(corr_mod._MAX_KTRUSS_NODES + 1, [("a", "b", 0.9)]) == (True, 0.0)
+    assert corr_mod.compute_cluster_topology_diagnostics(4, [("a", "a", 0.9)]) == (False, 0.0)
+    assert corr_mod.compute_cluster_topology_diagnostics(2, [("a", "b", 0.9), ("b", "a", 0.7), ("a", "b", float("nan"))]) == (False, 0.9)
+    assert corr_mod.compute_cluster_topology_diagnostics(2, [("a", "b", 0.9), ("c", "d", 0.9), ("e", "f", 0.9)], max_vertices=4) == (True, 0.0)
+    assert corr_mod.compute_cluster_topology_diagnostics(4, [("a", "b", 0.9), ("b", "c", 0.9), ("c", "d", 0.9)], max_edges=2) == (True, 0.0)

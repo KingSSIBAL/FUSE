@@ -23,7 +23,17 @@ const h = vi.hoisted(() => {
     put,
     post,
     embed,
-    client: { get, post, put },
+    client: {
+      get,
+      post,
+      put,
+      requestRaw: async (url: string, opts?: RequestInit) => {
+        const method = (opts?.method ?? 'GET').toUpperCase();
+        const body: unknown = typeof opts?.body === 'string' ? JSON.parse(opts.body) : undefined;
+        const data: unknown = method === 'POST' ? await post(url, body) : method === 'PUT' ? await put(url, body) : await get(url);
+        return { data, status: 200, headers: new Headers() };
+      },
+    },
   };
 });
 

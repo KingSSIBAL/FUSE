@@ -23,7 +23,17 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["cluster_correlation_leiden", "compute_edge_trussness", "compute_maxst_bottleneck_confidence", "detect_hairball_ktruss_cascade"]
+__all__ = [
+    "MAX_KTRUSS_EDGES",
+    "MAX_KTRUSS_NODES",
+    "_MAX_KTRUSS_EDGES",
+    "_MAX_KTRUSS_NODES",
+    "cluster_correlation_leiden",
+    "compute_cluster_topology_diagnostics",
+    "compute_edge_trussness",
+    "compute_maxst_bottleneck_confidence",
+    "detect_hairball_ktruss_cascade",
+]
 
 _DEFAULT_RESOLUTION = 0.25
 _DEFAULT_ITERATIONS = 5
@@ -470,6 +480,10 @@ def cluster_correlation_leiden(
             su.drop_rel(con, tmp)
 
 
+_MAX_KTRUSS_NODES = 2_000
+_MAX_KTRUSS_EDGES = 20_000
+MAX_KTRUSS_NODES = _MAX_KTRUSS_NODES
+MAX_KTRUSS_EDGES = _MAX_KTRUSS_EDGES
 _BIPARTITE_MIN_DENSITY = 0.75
 _FIEDLER_HAIRBALL_THRESHOLD = 0.25
 _FIEDLER_MAX_ITER = 120
@@ -590,7 +604,7 @@ def _bipartite_density(g: ig.Graph) -> float | None:
     return (float(g.ecount()) / float(n0 * n1)) if (n0 > 0 and n1 > 0) else 0.0
 
 
-def detect_hairball_ktruss_cascade(g: ig.Graph, *, max_vertices: int = _DEFAULT_MAX_NODES, max_edges: int = _DEFAULT_MAX_EDGES) -> bool:
+def detect_hairball_ktruss_cascade(g: ig.Graph, *, max_vertices: int = _MAX_KTRUSS_NODES, max_edges: int = _MAX_KTRUSS_EDGES) -> bool:
     """Detect hairball clusters via gated k-truss bridge peeling with Fiedler fallback."""
     _validate_graph_caps(max_vertices, max_edges)
     _validate_simple_undirected_graph(g)
@@ -637,3 +651,37 @@ def compute_maxst_bottleneck_confidence(g: ig.Graph, edge_probs: Sequence[float]
         return 0.0
     mst_edge_ids: list[int] = list(g.spanning_tree(weights=[-p for p in probs], return_tree=False))
     return min(probs[eid] for eid in mst_edge_ids)
+
+
+def _dedup_prob_edges(weighted_edges: Sequence[tuple[str, str, float]]) -> dict[tuple[str, str], float]:
+    best: dict[tuple[str, str], float] = {}
+    for u, v, raw_p in weighted_edges:
+        if u == v:
+            continue
+        key = _canon_pair(u, v)
+        p = min(1.0, max(0.0, float(raw_p))) if math.isfinite(float(raw_p)) else 0.0
+        if key not in best or p > best[key]:
+            best[key] = p
+    return best
+
+
+def compute_cluster_topology_diagnostics(n_nodes: int, weighted_edges: Sequence[tuple[str, str, float]], *, max_vertices: int = _MAX_KTRUSS_NODES, max_edges: int = _MAX_KTRUSS_EDGES) -> tuple[bool, float]:
+    """Compute (is_ktruss_hairball, maxst_bottleneck_confidence) for one cluster with safe vertex/edge caps."""
+    _validate_graph_caps(max_vertices, max_edges)
+    if n_nodes <= 1:
+        return False, 1.0
+    if n_nodes > max_vertices or len(weighted_edges) > max_edges:
+        return True, 0.0
+    best = _dedup_prob_edges(weighted_edges)
+    if not best:
+        return False, 0.0
+    nodes = sorted({x for e in best for x in e})
+    total_n = max(n_nodes, len(nodes))
+    if total_n > max_vertices:
+        return True, 0.0
+    idx = {u: i for i, u in enumerate(nodes)}
+    ordered = sorted(best.items())
+    g = ig.Graph(n=total_n, edges=[(idx[u], idx[v]) for (u, v), _ in ordered], directed=False)
+    is_hb = detect_hairball_ktruss_cascade(g, max_vertices=max_vertices, max_edges=max_edges)
+    conf = compute_maxst_bottleneck_confidence(g, [p for _, p in ordered])
+    return is_hb, round(conf, 4)

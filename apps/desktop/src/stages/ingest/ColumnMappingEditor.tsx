@@ -2,7 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query';
 import { Alert, Badge, Button, Card, Group, NativeSelect, Stack, Text, TextInput, Title } from '@mantine/core';
 import { Check, Link2, Save, Unlink } from 'lucide-react';
-import type { ApiClient } from '@/api/client';
+import { unwrap, type ApiClient } from '@/api/client';
+import {
+  getProjectConfigApiV1ProjectsConfigGet,
+  getTableSchemaApiV1TablesTableNameSchemaGet,
+  updateSourceMappingApiV1SourcesMappingPut,
+} from '@/api/generated/endpoints';
 import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
@@ -26,8 +31,8 @@ async function resolveSchemaCols(client: ApiClient, src: string, rawCols?: strin
   const clean = (cols: string[]) => cols.filter((c) => c !== '__row' && !isGroundTruthOrInternalColumn(c));
   const cfgCols = clean(rawCols ?? []);
   if (cfgCols.length > 0) return cfgCols;
-  const s = await client.get<{ columns?: Array<{ name: string }> }>(`/api/v1/tables/${encodeURIComponent(src)}/schema`)
-    .catch(() => client.get<{ columns?: Array<{ name: string }> }>(`/api/v1/tables/${encodeURIComponent(`src_${src}`)}/schema`).catch(() => null));
+  const s = await getTableSchemaApiV1TablesTableNameSchemaGet(src, { client }).then(unwrap)
+    .catch(() => getTableSchemaApiV1TablesTableNameSchemaGet(`src_${src}`, { client }).then(unwrap).catch(() => null));
   const raw = s?.columns?.map((c) => c.name);
   return clean(raw && raw.length > 0 ? raw : fb);
 }
@@ -103,16 +108,16 @@ export function ColumnMappingEditor(): React.JSX.Element {
     if (!client) return;
     const isProjStale = captureGuard(), seq = ++loadSeqRef.current;
     try {
-      const sources = (await client.get<{ sources?: Array<{ name: string; mapping?: Record<string, string>; columns?: string[] }> }>('/api/v1/projects/config'))?.sources ?? [];
+      const sources = unwrap(await getProjectConfigApiV1ProjectsConfigGet({ client }))?.sources ?? [];
       if (isProjStale() || seq !== loadSeqRef.current) return;
       if (sources.length < 2) { setIsSingleSource(true); setSecondarySources([]); setSourceNames({ left: sources[0]?.name ?? 'default', right: '' }); setMappings([]); return; }
       setIsSingleSource(false);
-      const srcLObj = sources[0], srcL = srcLObj?.name ?? 'source_1', spokes = sources.slice(1).map((s) => s.name).filter(Boolean);
+      const srcLObj = sources[0], srcL = srcLObj?.name ?? 'source_1', spokes = sources.slice(1).map((s) => s.name).filter((n): n is string => typeof n === 'string' && n.length > 0);
       leftRef.current = { ...(srcLObj?.mapping ?? {}) }; setSecondarySources(spokes);
-      spokesRef.current = Object.fromEntries(sources.slice(1).filter((s) => s.name).map((s) => [s.name, { ...(s.mapping ?? {}) }]));
+      spokesRef.current = Object.fromEntries(sources.slice(1).filter((s): s is typeof s & { name: string } => typeof s.name === 'string' && s.name.length > 0).map((s) => [s.name, { ...(s.mapping ?? {}) }] as const));
       const activeR = targetR && spokes.includes(targetR) ? targetR : (spokes[0] ?? 'source_2'), srcRObj = sources.find((s) => s.name === activeR) ?? sources[1];
       setSourceNames({ left: srcL, right: activeR });
-      const [colsL, colsR] = await Promise.all([resolveSchemaCols(client, srcL, srcLObj?.columns, Object.keys(srcLObj?.mapping ?? {})), resolveSchemaCols(client, activeR, srcRObj?.columns, Object.keys(srcRObj?.mapping ?? {}))]);
+      const [colsL, colsR] = await Promise.all([resolveSchemaCols(client, srcL, srcLObj?.columns ?? undefined, Object.keys(srcLObj?.mapping ?? {})), resolveSchemaCols(client, activeR, srcRObj?.columns ?? undefined, Object.keys(srcRObj?.mapping ?? {}))]);
       if (isProjStale() || seq !== loadSeqRef.current) return;
       setAvailableRCols(colsR); setMappings(buildLoadedPairs(colsL, srcLObj?.mapping ?? {}, srcRObj?.mapping ?? {}, colsR));
     } catch { if (!isProjStale() && seq === loadSeqRef.current) setMappings([]); }
@@ -153,9 +158,9 @@ export function ColumnMappingEditor(): React.JSX.Element {
     savingRef.current = true;
     setIsSaving(true);
     try {
-      await client.put('/api/v1/sources/mapping', { source_name: leftName, mapping: mergedL });
+      await updateSourceMappingApiV1SourcesMappingPut({ source_name: leftName, mapping: mergedL }, { client });
       if (isStale()) return;
-      await client.put('/api/v1/sources/mapping', { source_name: rightName, mapping: mappingR });
+      await updateSourceMappingApiV1SourcesMappingPut({ source_name: rightName, mapping: mappingR }, { client });
       if (isStale()) return;
       spokesRef.current = nextSpokes;
       leftRef.current = mergedL;

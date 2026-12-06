@@ -943,3 +943,51 @@ def prune_candidate_pairs_metablocking(
     row = con.execute(f"SELECT COUNT(*) FROM {q_out}").fetchone()  # noqa: S608
     pair_count = int(row[0]) if row and row[0] is not None else 0
     return MetaBlockingResult(pair_count=pair_count, output_table=target, mode=mode, sql=sql)
+
+
+def _plain_eq_column(ast: Any, avail: Mapping[str, str]) -> str | None:
+    node = ast.unnest() if hasattr(ast, "unnest") else ast
+    if not isinstance(node, (e.EQ, e.NullSafeEQ)):
+        return None
+    left, right = node.left, node.right
+    if not (isinstance(left, e.Column) and isinstance(right, e.Column)):
+        return None
+    if {_sides(left), _sides(right)} != _BOTH:
+        return None
+    low = left.name.lower()
+    return avail[low] if low == right.name.lower() and low in avail else None
+
+
+def split_metablocking_rules(con: Any, input_table: str, rules: Sequence[Any]) -> tuple[list[str], list[str]]:
+    """Split enabled rules into plain exact-column block keys and non-exact/compound passthrough rules."""
+    avail = {c.lower(): c for c in su.describe_cols(con, input_table) if c}
+    if not avail:
+        return [], []
+    cols: list[str] = []
+    seen_cols: set[str] = set()
+    passthrough: list[str] = []
+    avail_keys = set(avail)
+    for r in rules:
+        if not is_rule_enabled(r) or not (raw_sql := extract_rule_sql(r).strip()):
+            continue
+        has_arrays = bool(extract_rule_arrays(r))
+        for branch in split_top_level_or_rules(raw_sql):
+            ast = _norm_ast(branch, avail_keys)
+            col = None if (has_arrays or ast is None) else _plain_eq_column(ast, avail)
+            if col is not None:
+                if col.lower() not in seen_cols:
+                    seen_cols.add(col.lower())
+                    cols.append(col)
+            elif branch.strip():
+                passthrough.append(branch.strip())
+    return cols, passthrough
+
+
+def extract_metablocking_columns(con: Any, input_table: str, rules: Sequence[Any]) -> list[str]:
+    """Extract plain exact-equality blocking column names from enabled rules that exist in input_table."""
+    return split_metablocking_rules(con, input_table, rules)[0]
+
+
+def has_array_explode_rules(rules: Sequence[Any]) -> bool:
+    """Return True if any enabled blocking rule declares arrays_to_explode."""
+    return any(is_rule_enabled(r) and bool(extract_rule_arrays(r)) for r in rules)

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import importlib
 import logging
 import os
+import sqlite3
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING
 
@@ -136,6 +138,25 @@ def _http_problem_response(request: Request, exc: StarletteHTTPException) -> Cus
     return _problem_response(request, err)
 
 
+def _is_disk_full_error(exc: BaseException) -> bool:
+    orig = getattr(exc, "orig", exc)
+    if (isinstance(exc, OSError) and exc.errno == errno.ENOSPC) or (isinstance(orig, OSError) and orig.errno == errno.ENOSPC):
+        return True
+    if getattr(orig, "sqlite_errorname", None) == "SQLITE_FULL" or getattr(orig, "sqlite_errorcode", None) == getattr(sqlite3, "SQLITE_FULL", 13):
+        return True
+    low = str(exc).lower()
+    return "database or disk is full" in low or "sqlite_full" in low
+
+
+def _map_unhandled_exception(exc: Exception) -> tuple[int, str, str, str] | None:
+    if _is_disk_full_error(exc):
+        return (507, "Insufficient Storage", "DISK_FULL", "Free disk space on the project or temporary drive and retry.")
+    mp = next((_EXCEPTION_MAP[c.__name__] for c in type(exc).__mro__ if c.__name__ in _EXCEPTION_MAP), None)
+    if mp is None and any(c.__name__ == "IngestReaderError" for c in type(exc).__mro__):
+        return (400, "Ingestion Reader Error", "INGEST_READER_ERROR", "Verify file format, permissions, and encoding.")
+    return mp
+
+
 def _register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> CustomORJSONResponse:
@@ -148,10 +169,7 @@ def _register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> CustomORJSONResponse:
-        mp = next((_EXCEPTION_MAP[c.__name__] for c in type(exc).__mro__ if c.__name__ in _EXCEPTION_MAP), None)
-        if mp is None and any(c.__name__ == "IngestReaderError" for c in type(exc).__mro__):
-            mp = (400, "Ingestion Reader Error", "INGEST_READER_ERROR", "Verify file format, permissions, and encoding.")
-        if mp is not None:
+        if (mp := _map_unhandled_exception(exc)) is not None:
             return _problem_response(request, FuseProblemError(mp[0], str(exc), title=mp[1], code=mp[2], remediation=mp[3], problem_type="about:blank"))
         logger.exception("Unhandled server exception at %s: %s", request.url.path, exc)
         return _problem_response(request, FuseProblemError(500, "An unexpected internal server error occurred.", problem_type="about:blank"))

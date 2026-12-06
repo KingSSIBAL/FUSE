@@ -2,12 +2,13 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Alert, Badge, Button, Group, Paper, Stack, Tabs, Text, Title } from '@mantine/core';
 import { useHotkeys } from '@mantine/hooks';
 import { useShallow } from 'zustand/react/shallow';
-import { ArrowRight, CheckSquare, Activity, History, AlertCircle, Sparkles, Award, PlusCircle, FileUp } from 'lucide-react';
+import { ArrowRight, CheckSquare, Activity, History, AlertCircle, Sparkles, Award, PlusCircle, FileUp, Sliders } from 'lucide-react';
 import { useUIStore } from '@/state/useUIStore';
 import { useReviewStore } from '@/state/useReviewStore';
 import { useEngine } from '@/context/EngineContext';
 import { SltIframeBridge, type SltBridgeHandle, type SltDecisionPayload } from '@/features/review/SltIframeBridge';
 import { BridgeInspectionBanner, HoldoutRoundBanner, HoldoutSampleButton } from '@/features/review/HoldoutAndBridgeControls';
+import { CalibrationAndLttPanel } from '@/features/review/CalibrationAndLttPanel';
 import { FocusReviewSplit, FocusShortcutStrip, PriorRoundsTable, ReviewActionsBar, ReviewHeaderBar, RoundSummaryCard } from '@/features/review/ReviewRoundControls';
 import { AccuracyDashboard, PairwiseLabelImportModal, WaterfallChartViewer } from '@/features/dashboard/AccuracyDashboard';
 import { useReviewSession } from './review/useReviewRoundLoader';
@@ -126,7 +127,7 @@ export function ReviewView(): React.JSX.Element {
       <Paper withBorder p="sm" radius="md">{headerInner}</Paper>
       {alertsEl}
       <Tabs keepMounted={false} value={currentTab} onChange={(v) => { if (v) setActiveSubStep('review', v); }}>
-        <Tabs.List><Tabs.Tab value="queue" leftSection={<CheckSquare size={14} />}>Interactive Queue</Tabs.Tab><Tabs.Tab value="rounds" leftSection={<History size={14} />}>Review Rounds</Tabs.Tab><Tabs.Tab value="dashboard" leftSection={<Activity size={14} />}>Accuracy Dashboard</Tabs.Tab></Tabs.List>
+        <Tabs.List><Tabs.Tab value="queue" leftSection={<CheckSquare size={14} />}>Interactive Queue</Tabs.Tab><Tabs.Tab value="rounds" leftSection={<History size={14} />}>Review Rounds</Tabs.Tab><Tabs.Tab value="dashboard" leftSection={<Activity size={14} />}>Accuracy Dashboard</Tabs.Tab><Tabs.Tab value="calibration" leftSection={<Sliders size={14} />}>Calibration &amp; LTT</Tabs.Tab></Tabs.List>
         <Tabs.Panel value="queue" pt="sm">
           {s.totalPairs === 0 ? emptyQueueEl : isFinished ? summaryEl(() => { void s.handleStartRound(); }) : (
             <Stack gap="sm">
@@ -149,6 +150,7 @@ export function ReviewView(): React.JSX.Element {
           </Stack>
         </Tabs.Panel>
         <Tabs.Panel value="dashboard" pt="sm"><AccuracyDashboard defaultEvalMode={dashDefaultMode} /></Tabs.Panel>
+        <Tabs.Panel value="calibration" pt="sm"><CalibrationAndLttPanel /></Tabs.Panel>
       </Tabs>
       <PairwiseLabelImportModal open={importOpen} onClose={() => setImportOpen(false)} client={client} defaultKind={s.isHoldout ? 'holdout' : importKind} roundId={s.isHoldout ? targetRoundId : null} onSuccess={s.triggerRefresh} />
     </div>

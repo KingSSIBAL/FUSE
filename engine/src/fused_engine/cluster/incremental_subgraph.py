@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
@@ -10,10 +11,11 @@ from fused_engine import sqlutil as su
 from fused_engine.splink_layer.cluster import cluster_active_nodes_standalone, cluster_single_best_links_standalone
 
 from .incremental_common import _clusters_uid_sql, _is_cross_source_pair, _lower_pfx, _register_arrow_temp_table, _resolved_target_uid, _table_exists, _uid_cmp_key
+from .incremental_drift import match_cluster_ids_hungarian
 from .incremental_scoring import _lookup_existing_scored_edges
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Sequence
     from collections.abc import Set as AbstractSet
 
     import duckdb
@@ -22,7 +24,15 @@ if TYPE_CHECKING:
 
 
 def _collect_real_intra_cluster_edges(
-    ex_by_uid: Mapping[str, list[dict[str, Any]]], cmp_to_node: Mapping[str, str], node_to_orig_cid: Mapping[str, str], src_canon_map: Mapping[str, str], *, is_ms: bool, threshold_weight: float, same_cluster_only: bool = False
+    ex_by_uid: Mapping[str, list[dict[str, Any]]],
+    cmp_to_node: Mapping[str, str],
+    node_to_orig_cid: Mapping[str, str],
+    src_canon_map: Mapping[str, str],
+    *,
+    is_ms: bool,
+    threshold_weight: float,
+    same_cluster_only: bool = False,
+    min_weight: float | None = None,
 ) -> list[tuple[str, str, float]]:
     use_cmp = is_ms or bool(src_canon_map)
     best: dict[tuple[str, str], tuple[str, str, float]] = {}
@@ -36,7 +46,8 @@ def _collect_real_intra_cluster_edges(
             v_k = _lower_pfx(v_raw, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else v_raw
             v_node = cmp_to_node.get(v_k)
             mw = float(raw_w) if (raw_w := lnk.get("match_weight")) is not None else (float(threshold_weight) + 1e-6)
-            if v_node is None or u_node == v_node or (same_cluster_only and node_to_orig_cid.get(u_node) != node_to_orig_cid.get(v_node)) or mw < float(threshold_weight):
+            eff_min = float(threshold_weight) if min_weight is None else float(min_weight)
+            if v_node is None or u_node == v_node or (same_cluster_only and node_to_orig_cid.get(u_node) != node_to_orig_cid.get(v_node)) or mw < eff_min:
                 continue
             key = (u_k, v_k) if u_k <= v_k else (v_k, u_k)
             if key not in best or mw > best[key][2]:
@@ -148,13 +159,51 @@ def _claim_singleton_cid(comp: str, members: list[str], node_to_orig_cid: Mappin
     return _next_available_cid(preferred, m, claimed, check_exists=check_exists)
 
 
+def _build_old_cluster_sets(node_to_orig_cid: Mapping[str, str], new_node_ids: AbstractSet[str]) -> dict[str, set[str]]:
+    old_clusters: dict[str, set[str]] = {}
+    for node, orig_cid in sorted(node_to_orig_cid.items()):
+        if node not in new_node_ids:
+            old_clusters.setdefault(orig_cid, set()).add(node)
+    for node, orig_cid in sorted(node_to_orig_cid.items()):
+        if orig_cid not in old_clusters:
+            old_clusters.setdefault(orig_cid, set()).add(node)
+    return old_clusters
+
+
+def _apply_hungarian_pass(comp_items: Sequence[tuple[str, list[str]]], old_clusters: Mapping[str, set[str]], singleton_ids: AbstractSet[str], comp_to_cid: dict[str, str], claimed: set[str]) -> None:
+    pending = [(comp, members) for comp, members in comp_items if comp not in comp_to_cid]
+    if not old_clusters or not pending:
+        return
+    matched_ids = match_cluster_ids_hungarian(old_clusters, [set(members) for _, members in pending])
+    for (comp, members), matched_cid in zip(pending, matched_ids, strict=True):
+        if matched_cid is not None and matched_cid not in claimed and (len(members) == 1 or matched_cid not in singleton_ids):
+            comp_to_cid[comp] = matched_cid
+            claimed.add(matched_cid)
+
+
 def _map_components_to_cids(
-    comp_to_nodes: Mapping[str, list[str]], node_to_orig_cid: Mapping[str, str], *, reserved_cids: AbstractSet[str] = frozenset(), new_node_ids: AbstractSet[str] = frozenset(), check_exists: Callable[[str], bool] | None = None
+    comp_to_nodes: Mapping[str, list[str]],
+    node_to_orig_cid: Mapping[str, str],
+    *,
+    reserved_cids: AbstractSet[str] = frozenset(),
+    new_node_ids: AbstractSet[str] = frozenset(),
+    in_job_new_cids: AbstractSet[str] = frozenset(),
+    check_exists: Callable[[str], bool] | None = None,
 ) -> dict[str, str]:
-    singleton_ids = {members[0] for members in comp_to_nodes.values() if len(members) == 1}
-    comp_to_cid, claimed = _claim_multi_cids(comp_to_nodes, node_to_orig_cid, singleton_ids, reserved_cids, new_node_ids=new_node_ids, check_exists=check_exists)
-    rem = [(comp, members) for comp, members in comp_to_nodes.items() if comp not in comp_to_cid]
-    for comp, members in sorted(rem, key=lambda kv: (kv[1][0] in new_node_ids, kv[1][0] != node_to_orig_cid.get(kv[1][0]), kv[1][0])):
+    old_clusters = _build_old_cluster_sets(node_to_orig_cid, new_node_ids)
+    comp_items = sorted(comp_to_nodes.items(), key=lambda kv: (tuple(sorted(kv[1])), kv[0]))
+    singleton_ids = {members[0] for _, members in comp_items if len(members) == 1}
+    comp_to_cid: dict[str, str] = {}
+    claimed: set[str] = set(reserved_cids)
+    pre_old = {cid: ms for cid, ms in old_clusters.items() if cid not in in_job_new_cids}
+    _apply_hungarian_pass(comp_items, pre_old, singleton_ids, comp_to_cid, claimed)
+    if in_job_new_cids:
+        in_job_old = {cid: ms for cid, ms in old_clusters.items() if cid in in_job_new_cids}
+        _apply_hungarian_pass(comp_items, in_job_old, singleton_ids, comp_to_cid, claimed)
+    rem = [(comp, members) for comp, members in comp_items if comp not in comp_to_cid]
+    rem_multi, claimed = _claim_multi_cids(dict(rem), node_to_orig_cid, singleton_ids, claimed, new_node_ids=new_node_ids, check_exists=check_exists)
+    comp_to_cid.update(rem_multi)
+    for comp, members in sorted(((c, m) for c, m in rem if c not in comp_to_cid), key=lambda kv: (kv[1][0] in new_node_ids, kv[1][0] != node_to_orig_cid.get(kv[1][0]), kv[1][0])):
         comp_to_cid[comp] = _claim_singleton_cid(comp, members, node_to_orig_cid, claimed, singleton_ids, check_exists=check_exists)
     return comp_to_cid
 
@@ -166,13 +215,14 @@ def _finalize_subgraph_assignments(
     new_node_ids: set[str],
     *,
     reserved_cids: AbstractSet[str] = frozenset(),
+    in_job_new_cids: AbstractSet[str] = frozenset(),
     check_exists: Callable[[str], bool] | None = None,
 ) -> list[dict[str, Any]]:
     comp_to_nodes, node_to_comp = dict[str, list[str]](), dict[str, str]()
     for node, comp in cc_rows:
         comp_to_nodes.setdefault(comp, []).append(node)
         node_to_comp[node] = comp
-    comp_to_cid = _map_components_to_cids(comp_to_nodes, node_to_orig_cid, reserved_cids=reserved_cids, new_node_ids=new_node_ids, check_exists=check_exists)
+    comp_to_cid = _map_components_to_cids(comp_to_nodes, node_to_orig_cid, reserved_cids=reserved_cids, new_node_ids=new_node_ids, in_job_new_cids=in_job_new_cids, check_exists=check_exists)
     assigned = [{"unique_id": uid, "cluster_id": comp_to_cid.get(comp := node_to_comp.get(uid, uid), uid), "status": "singleton" if len(comp_to_nodes.get(comp, [uid])) <= 1 else "joined"} for uid, _ in subgraph_records]
     for m, orig_cid in node_to_orig_cid.items():
         if m not in new_node_ids and (comp_opt := node_to_comp.get(m)) is not None and (fc := comp_to_cid.get(comp_opt, orig_cid)) != orig_cid:
@@ -189,6 +239,7 @@ def _assign_subgraph_components(
     new_node_ids: set[str],
     *,
     reserved_cids: AbstractSet[str] = frozenset(),
+    in_job_new_cids: AbstractSet[str] = frozenset(),
     check_exists: Callable[[str], bool] | None = None,
 ) -> list[dict[str, Any]]:
     _register_arrow_temp_table(con, "_fused_inc_sg_nodes", {"unique_id": [str(n) for n in all_nodes]}, pa.schema([("unique_id", pa.string())]))
@@ -201,7 +252,7 @@ def _assign_subgraph_components(
             su.drop_rel(con, t)
     seen_nodes = {n for n, _ in cc_rows}
     cc_rows.extend((str(n), str(n)) for n in all_nodes if str(n) not in seen_nodes)
-    return _finalize_subgraph_assignments(cc_rows, subgraph_records, node_to_orig_cid, new_node_ids, reserved_cids=reserved_cids, check_exists=check_exists)
+    return _finalize_subgraph_assignments(cc_rows, subgraph_records, node_to_orig_cid, new_node_ids, reserved_cids=reserved_cids, in_job_new_cids=in_job_new_cids, check_exists=check_exists)
 
 
 def _assign_subgraph_sbl(
@@ -217,11 +268,12 @@ def _assign_subgraph_sbl(
     is_ms: bool = True,
     threshold_weight: float | None = None,
     reserved_cids: AbstractSet[str] = frozenset(),
+    in_job_new_cids: AbstractSet[str] = frozenset(),
     check_exists: Callable[[str], bool] | None = None,
 ) -> list[dict[str, Any]]:
     cross_edges = [(u, v, w) for u, v, w in weighted_edges if _is_cross_source_pair(u, v)]
     if not cross_edges:
-        return _finalize_subgraph_assignments([(str(n), str(n)) for n in all_nodes], subgraph_records, node_to_orig_cid, new_node_ids, reserved_cids=reserved_cids, check_exists=check_exists)
+        return _finalize_subgraph_assignments([(str(n), str(n)) for n in all_nodes], subgraph_records, node_to_orig_cid, new_node_ids, reserved_cids=reserved_cids, in_job_new_cids=in_job_new_cids, check_exists=check_exists)
     _register_arrow_temp_table(con, "_fused_inc_sg_nodes", {"unique_id": [str(n) for n in all_nodes]}, pa.schema([("unique_id", pa.string())]))
     _register_arrow_temp_table(
         con,
@@ -237,7 +289,7 @@ def _assign_subgraph_sbl(
     finally:
         for t in ("_fused_inc_sg_nodes", "_fused_inc_sg_edges", "_fused_inc_cc_out"):
             su.drop_rel(con, t)
-    return _finalize_subgraph_assignments(cc_rows, subgraph_records, node_to_orig_cid, new_node_ids, reserved_cids=reserved_cids, check_exists=check_exists)
+    return _finalize_subgraph_assignments(cc_rows, subgraph_records, node_to_orig_cid, new_node_ids, reserved_cids=reserved_cids, in_job_new_cids=in_job_new_cids, check_exists=check_exists)
 
 
 def _collect_subgraph_pending(
@@ -279,6 +331,7 @@ def _lookup_intra_edge_weights(
     is_ms: bool,
     threshold_weight: float,
     rescored_cmp_uids: AbstractSet[str] = frozenset(),
+    min_weight: float | None = None,
 ) -> list[tuple[str, str, float]]:
     fallback_w = float(threshold_weight) + 1e-6
     if not node_to_orig_cid:
@@ -292,7 +345,7 @@ def _lookup_intra_edge_weights(
         return []
     ex_by_uid: dict[str, list[dict[str, Any]]] = {}
     _lookup_existing_scored_edges(con, existing_edges_table, list(cmp_to_node), cmp_to_node, eff_uid_cols, src_canon_map, is_ms=is_ms, edges_by_uid=ex_by_uid)
-    found = _collect_real_intra_cluster_edges(ex_by_uid, cmp_to_node, node_to_orig_cid, src_canon_map, is_ms=is_ms, threshold_weight=threshold_weight, same_cluster_only=False)
+    found = _collect_real_intra_cluster_edges(ex_by_uid, cmp_to_node, node_to_orig_cid, src_canon_map, is_ms=is_ms, threshold_weight=threshold_weight, same_cluster_only=False, min_weight=min_weight)
     return found if has_existing else _append_missing_fallback_edges(found, intra_edges, set(cmp_to_node.values()), fallback_w)
 
 
@@ -305,24 +358,30 @@ def _norm_pair_key(u: str, v: str, *, is_ms: bool, src_canon_map: Mapping[str, s
 
 def _load_subgraph_mlcl_constraints(
     store: ProjectStore | None, all_nodes: Sequence[str], *, is_ms: bool, source_canon_map: Mapping[str, str] | None, is_link_only: bool, cfg: Mapping[str, Any] | None
-) -> tuple[set[tuple[str, str]], list[tuple[str, str]]]:
+) -> tuple[set[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]:
     if store is None or not all_nodes:
-        return set(), []
+        return set(), [], []
     from .runner import resolve_store_mlcl_pairs
 
     eff_canon = dict(source_canon_map or {})
     cl_pairs, ml_pairs = resolve_store_mlcl_pairs(store, eff_canon, has_ms=is_ms, use_sbl=is_link_only, eff_cfg=cfg)
     if not cl_pairs and not ml_pairs:
-        return set(), []
+        return set(), [], []
     use_cmp = is_ms or bool(eff_canon)
     node_by_cmp = {(_lower_pfx(n, is_ms=is_ms, source_canon_map=eff_canon) if use_cmp else n): n for n in all_nodes}
-    cl_keys = {_norm_pair_key(u, v, is_ms=is_ms, src_canon_map=eff_canon) for u, v in cl_pairs}
+    cl_keys: set[tuple[str, str]] = set()
+    active_cl: list[tuple[str, str]] = []
+    for u, v in cl_pairs:
+        ku, kv = _norm_pair_key(u, v, is_ms=is_ms, src_canon_map=eff_canon)
+        cl_keys.add((ku, kv))
+        if (nu := node_by_cmp.get(ku)) is not None and (nv := node_by_cmp.get(kv)) is not None and nu != nv:
+            active_cl.append((nu, nv))
     active_ml: list[tuple[str, str]] = []
     for u, v in ml_pairs:
         ku, kv = _norm_pair_key(u, v, is_ms=is_ms, src_canon_map=eff_canon)
         if (nu := node_by_cmp.get(ku)) is not None and (nv := node_by_cmp.get(kv)) is not None and nu != nv:
             active_ml.append((nu, nv))
-    return cl_keys, active_ml
+    return cl_keys, active_cl, active_ml
 
 
 def _apply_mlcl_to_weighted_edges(
@@ -383,6 +442,57 @@ def _build_incoming_subgraph_edges(
     return extra_nodes, incoming_edges, incoming_weighted
 
 
+def _should_use_correlation_clustering(cfg: Mapping[str, Any] | None, store: ProjectStore | None, method: str | None) -> bool:
+    if method:
+        return method.strip().lower() == "correlation_clustering"
+    if isinstance(cfg, Mapping):
+        raw_m = cfg.get("clustering_method") or cfg.get("cluster_method")
+        if isinstance(raw_m, str) and raw_m.strip():
+            return raw_m.strip().lower() == "correlation_clustering"
+    if store is not None and callable(gm := getattr(store, "get_active_or_latest_model", None)):
+        mv = gm()
+        cm = (mv.metrics_json or {}).get("cluster_metrics") if mv is not None and isinstance(mv.metrics_json, Mapping) else None
+        if isinstance(cm, Mapping) and isinstance(cm.get("method"), str):
+            return str(cm["method"]).strip().lower() == "correlation_clustering"
+    return False
+
+
+def _assign_subgraph_correlation(
+    con: duckdb.DuckDBPyConnection,
+    all_nodes: list[str],
+    weighted_edges: list[tuple[str, str, float]],
+    subgraph_records: list[tuple[str, list[dict[str, Any]]]],
+    node_to_orig_cid: dict[str, str],
+    new_node_ids: set[str],
+    *,
+    cl_pairs: Sequence[tuple[str, str]],
+    ml_pairs: Sequence[tuple[str, str]],
+    threshold_weight: float = 0.0,
+    seed: int = 42,
+    reserved_cids: AbstractSet[str] = frozenset(),
+    in_job_new_cids: AbstractSet[str] = frozenset(),
+    check_exists: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
+    from .correlation import cluster_correlation_leiden
+
+    _register_arrow_temp_table(con, "_fused_inc_sg_nodes", {"unique_id": [str(n) for n in all_nodes]}, pa.schema([("unique_id", pa.string())]))
+    _register_arrow_temp_table(
+        con,
+        "_fused_inc_sg_edges",
+        {"unique_id_l": [str(e[0]) for e in weighted_edges], "unique_id_r": [str(e[1]) for e in weighted_edges], "match_weight": [float(e[2]) for e in weighted_edges]},
+        pa.schema([("unique_id_l", pa.string()), ("unique_id_r", pa.string()), ("match_weight", pa.float64())]),
+    )
+    try:
+        cluster_correlation_leiden(
+            con=con, nodes_table="_fused_inc_sg_nodes", edges_table="_fused_inc_sg_edges", output_table="_fused_inc_cc_out", threshold_match_weight=float(threshold_weight), cannot_link_pairs=cl_pairs, must_link_pairs=ml_pairs, seed=seed
+        )
+        cc_rows = [(str(r0), str(r1)) for r0, r1 in con.execute("SELECT CAST(unique_id AS VARCHAR), CAST(cluster_id AS VARCHAR) FROM _fused_inc_cc_out").fetchall()]
+    finally:
+        for t in ("_fused_inc_sg_nodes", "_fused_inc_sg_edges", "_fused_inc_cc_out"):
+            su.drop_rel(con, t)
+    return _finalize_subgraph_assignments(cc_rows, subgraph_records, node_to_orig_cid, new_node_ids, reserved_cids=reserved_cids, in_job_new_cids=in_job_new_cids, check_exists=check_exists)
+
+
 def _recluster_induced_subgraph(
     con: duckdb.DuckDBPyConnection,
     subgraph_records: list[tuple[str, list[dict[str, Any]]]],
@@ -401,7 +511,9 @@ def _recluster_induced_subgraph(
     rescored_cmp_uids: AbstractSet[str] = frozenset(),
     exclude_nodes: AbstractSet[str] = frozenset(),
     reserved_cids: AbstractSet[str] = frozenset(),
+    in_job_new_cids: AbstractSet[str] = frozenset(),
     store: ProjectStore | None = None,
+    method: str | None = None,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     touched_cids, new_ids, pending = _collect_subgraph_pending(subgraph_records, existing_clusters, is_ms=is_ms, source_canon_map=source_canon_map)
     touched_cids |= set(extra_touched_cids)
@@ -425,7 +537,7 @@ def _recluster_induced_subgraph(
     cand_cids = set(all_nodes) | set(node_to_orig_cid.values())
     eff_reserved = set(reserved_cids) | _fetch_untouched_colliding_cids(con, clusters_table, cand_cids, touched_cids)
     check_exists = _make_cid_exists_checker(con, clusters_table)
-    cl_keys, active_ml = _load_subgraph_mlcl_constraints(store, all_nodes, is_ms=is_ms, source_canon_map=source_canon_map, is_link_only=is_link_only, cfg=cfg)
+    cl_keys, active_cl, active_ml = _load_subgraph_mlcl_constraints(store, all_nodes, is_ms=is_ms, source_canon_map=source_canon_map, is_link_only=is_link_only, cfg=cfg)
     if is_link_only:
         intra_w = _lookup_intra_edge_weights(con, existing_edges_table, intra_edges, node_to_orig_cid, eff_uid_cols, dict(source_canon_map or {}), is_ms=is_ms, threshold_weight=float(threshold_weight), rescored_cmp_uids=rescored_cmp_uids)
         edges_w = _apply_mlcl_to_weighted_edges(incoming_weighted + intra_w, cl_keys, active_ml, is_ms=is_ms, source_canon_map=source_canon_map, threshold_weight=float(threshold_weight))
@@ -442,9 +554,29 @@ def _recluster_induced_subgraph(
             is_ms=is_ms,
             threshold_weight=float(threshold_weight),
             reserved_cids=eff_reserved,
+            in_job_new_cids=in_job_new_cids,
+            check_exists=check_exists,
+        ), touched_cids
+    if _should_use_correlation_clustering(cfg, store, method):
+        intra_w = _lookup_intra_edge_weights(
+            con, existing_edges_table, intra_edges, node_to_orig_cid, eff_uid_cols, dict(source_canon_map or {}), is_ms=is_ms, threshold_weight=float(threshold_weight), rescored_cmp_uids=rescored_cmp_uids, min_weight=float("-inf")
+        )
+        return _assign_subgraph_correlation(
+            con,
+            all_nodes,
+            incoming_weighted + intra_w,
+            subgraph_records,
+            node_to_orig_cid,
+            new_ids,
+            cl_pairs=active_cl,
+            ml_pairs=active_ml,
+            threshold_weight=float(threshold_weight),
+            seed=su.resolve_project_seed(cfg),
+            reserved_cids=eff_reserved,
+            in_job_new_cids=in_job_new_cids,
             check_exists=check_exists,
         ), touched_cids
     all_edges = _apply_mlcl_to_unweighted_edges(incoming_edges + intra_edges, cl_keys, active_ml, is_ms=is_ms, source_canon_map=source_canon_map)
     if not all_edges:
-        return _finalize_subgraph_assignments([(str(n), str(n)) for n in all_nodes], subgraph_records, node_to_orig_cid, new_ids, reserved_cids=eff_reserved, check_exists=check_exists), touched_cids
-    return _assign_subgraph_components(con, all_nodes, all_edges, subgraph_records, node_to_orig_cid, new_ids, reserved_cids=eff_reserved, check_exists=check_exists), touched_cids
+        return _finalize_subgraph_assignments([(str(n), str(n)) for n in all_nodes], subgraph_records, node_to_orig_cid, new_ids, reserved_cids=eff_reserved, in_job_new_cids=in_job_new_cids, check_exists=check_exists), touched_cids
+    return _assign_subgraph_components(con, all_nodes, all_edges, subgraph_records, node_to_orig_cid, new_ids, reserved_cids=eff_reserved, in_job_new_cids=in_job_new_cids, check_exists=check_exists), touched_cids

@@ -3194,6 +3194,186 @@
         }
       }
     },
+    "/api/v1/blocking/metablocking": {
+      "get": {
+        "tags": [
+          "Blocking"
+        ],
+        "summary": "Get Metablocking Config",
+        "operationId": "get_metablocking_config_api_v1_blocking_metablocking_get",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetablockingConfig"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Blocking"
+        ],
+        "summary": "Save Metablocking Config",
+        "operationId": "save_metablocking_config_api_v1_blocking_metablocking_put",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MetablockingConfig"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetablockingConfig"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/blocking/metablocking/preview": {
+      "post": {
+        "tags": [
+          "Blocking"
+        ],
+        "summary": "Preview Metablocking",
+        "operationId": "preview_metablocking_api_v1_blocking_metablocking_preview_post",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MetablockingPreviewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetablockingPreviewResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/comparisons": {
       "get": {
         "tags": [
@@ -4963,6 +5143,244 @@
         }
       }
     },
+    "/api/v1/review/label-noise": {
+      "get": {
+        "tags": [
+          "Review"
+        ],
+        "summary": "Get Label Noise",
+        "operationId": "get_label_noise_api_v1_review_label_noise_get",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "label_set_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Label Set Id"
+            }
+          },
+          {
+            "name": "model_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Model Version"
+            }
+          },
+          {
+            "name": "folds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 20,
+              "minimum": 2,
+              "default": 5,
+              "title": "Folds"
+            }
+          },
+          {
+            "name": "l2",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "maximum": 1000.0,
+              "minimum": 0.0,
+              "default": 2.0,
+              "title": "L2"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LabelNoiseResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/review/calibrate-beta": {
+      "post": {
+        "tags": [
+          "Review"
+        ],
+        "summary": "Calibrate Beta",
+        "operationId": "calibrate_beta_api_v1_review_calibrate_beta_post",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BetaCalibrationRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BetaCalibrationResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/review/ltt-thresholds": {
+      "post": {
+        "tags": [
+          "Review"
+        ],
+        "summary": "Certify Ltt Thresholds Endpoint",
+        "operationId": "certify_ltt_thresholds_endpoint_api_v1_review_ltt_thresholds_post",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LttThresholdsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LttThresholdsResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/review/tool-ticket": {
       "get": {
         "tags": [
@@ -5933,6 +6351,178 @@
         }
       }
     },
+    "/api/v1/outputs/survivorship": {
+      "get": {
+        "tags": [
+          "Outputs"
+        ],
+        "summary": "Get Survivorship Config",
+        "operationId": "get_survivorship_config_api_v1_outputs_survivorship_get",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "model_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Model Version"
+            }
+          },
+          {
+            "name": "preview_limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 10,
+              "title": "Preview Limit"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SurvivorshipConfigResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Outputs"
+        ],
+        "summary": "Update Survivorship Config",
+        "operationId": "update_survivorship_config_api_v1_outputs_survivorship_put",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "model_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Model Version"
+            }
+          },
+          {
+            "name": "preview_limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 10,
+              "title": "Preview Limit"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SurvivorshipConfig"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SurvivorshipConfigResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/outputs/model-package": {
       "get": {
         "tags": [
@@ -6261,6 +6851,137 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ClusterDetailResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/outputs/tombstones": {
+      "get": {
+        "tags": [
+          "Outputs"
+        ],
+        "summary": "List Tombstones",
+        "operationId": "list_tombstones_api_v1_outputs_tombstones_get",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "event_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "merge",
+                    "split",
+                    "retire"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Event Type"
+            }
+          },
+          {
+            "name": "old_cluster_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Old Cluster Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 2000,
+              "minimum": 1,
+              "default": 200,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TombstonesResponse"
                 }
               }
             }
@@ -6714,6 +7435,144 @@
         ],
         "title": "BenchmarkErrorsResponse"
       },
+      "BetaCalibrationRequest": {
+        "properties": {
+          "label_set_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label Set Id"
+          },
+          "model_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Version"
+          },
+          "max_eta": {
+            "type": "number",
+            "exclusiveMaximum": 0.5,
+            "minimum": 0.0,
+            "title": "Max Eta",
+            "default": 0.3
+          },
+          "exclude_suspected_mislabels": {
+            "type": "boolean",
+            "title": "Exclude Suspected Mislabels",
+            "default": false
+          },
+          "bins": {
+            "type": "integer",
+            "maximum": 50.0,
+            "minimum": 2.0,
+            "title": "Bins",
+            "default": 10
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "BetaCalibrationRequest"
+      },
+      "BetaCalibrationResponse": {
+        "properties": {
+          "model_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Version"
+          },
+          "sample_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Sample Count",
+            "default": 0
+          },
+          "a": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "A"
+          },
+          "b": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "B"
+          },
+          "c": {
+            "type": "number",
+            "title": "C"
+          },
+          "eta": {
+            "type": "number",
+            "exclusiveMaximum": 0.5,
+            "minimum": 0.0,
+            "title": "Eta"
+          },
+          "ece_before": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Ece Before"
+          },
+          "ece_after": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Ece After"
+          },
+          "brier_before": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Brier Before"
+          },
+          "brier_after": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Brier After"
+          },
+          "reliability_bins": {
+            "items": {
+              "$ref": "#/components/schemas/CalibrationReliabilityBin"
+            },
+            "type": "array",
+            "title": "Reliability Bins"
+          },
+          "persisted": {
+            "type": "boolean",
+            "title": "Persisted",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "a",
+          "b",
+          "c",
+          "eta",
+          "ece_before",
+          "ece_after",
+          "brier_before",
+          "brier_after"
+        ],
+        "title": "BetaCalibrationResponse"
+      },
       "BlockingAnalyseResponse": {
         "properties": {
           "results": {
@@ -7056,6 +7915,49 @@
         ],
         "title": "BridgeResolveResponse"
       },
+      "CalibrationReliabilityBin": {
+        "properties": {
+          "bin_lower": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Bin Lower"
+          },
+          "bin_upper": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Bin Upper"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Count"
+          },
+          "mean_predicted": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Mean Predicted"
+          },
+          "empirical_positive_rate": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Empirical Positive Rate"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "bin_lower",
+          "bin_upper",
+          "count",
+          "mean_predicted",
+          "empirical_positive_rate"
+        ],
+        "title": "CalibrationReliabilityBin"
+      },
       "ChartResponse": {
         "properties": {
           "kind": {
@@ -7148,6 +8050,24 @@
             "title": "Edges Truncated",
             "default": false
           },
+          "is_ktruss_hairball": {
+            "type": "boolean",
+            "title": "Is Ktruss Hairball",
+            "default": false
+          },
+          "maxst_bottleneck_confidence": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Maxst Bottleneck Confidence"
+          },
           "min_weight": {
             "anyOf": [
               {
@@ -7229,6 +8149,25 @@
             },
             "type": "array",
             "title": "Suspicious Clusters"
+          },
+          "ktruss_hairball_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Ktruss Hairball Count",
+            "default": 0
+          },
+          "min_maxst_confidence": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Maxst Confidence"
           },
           "density_summary": {
             "$ref": "#/components/schemas/ClusterDensitySummary"
@@ -7350,6 +8289,24 @@
             "title": "Is Oversized Hairball",
             "default": false
           },
+          "is_ktruss_hairball": {
+            "type": "boolean",
+            "title": "Is Ktruss Hairball",
+            "default": false
+          },
+          "maxst_bottleneck_confidence": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Maxst Bottleneck Confidence"
+          },
           "canonical_label": {
             "anyOf": [
               {
@@ -7403,6 +8360,57 @@
           "density"
         ],
         "title": "ClusterSummaryItem"
+      },
+      "ClusterTombstoneItem": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Id"
+          },
+          "old_cluster_id": {
+            "type": "string",
+            "title": "Old Cluster Id"
+          },
+          "new_cluster_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "New Cluster Id"
+          },
+          "event_type": {
+            "type": "string",
+            "enum": [
+              "merge",
+              "split",
+              "retire"
+            ],
+            "title": "Event Type"
+          },
+          "batch_id": {
+            "type": "string",
+            "title": "Batch Id"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "old_cluster_id",
+          "event_type",
+          "batch_id",
+          "created_at"
+        ],
+        "title": "ClusterTombstoneItem"
       },
       "ColumnSchema": {
         "properties": {
@@ -8177,6 +9185,16 @@
               }
             ],
             "title": "Holdout Stale Reason"
+          },
+          "oasis_metrics": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OasisActiveInferenceMetrics"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -8267,6 +9285,121 @@
           "text"
         ],
         "title": "DiffSegment"
+      },
+      "DriftFeatureScore": {
+        "properties": {
+          "feature": {
+            "type": "string",
+            "title": "Feature"
+          },
+          "weight": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Weight"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "feature",
+          "weight"
+        ],
+        "title": "DriftFeatureScore"
+      },
+      "DriftTelemetrySummary": {
+        "properties": {
+          "steps": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Steps",
+            "default": 0
+          },
+          "e_value": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "E Value",
+            "default": 1.0
+          },
+          "wealth": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Wealth",
+            "default": 1.0
+          },
+          "log_wealth": {
+            "type": "number",
+            "title": "Log Wealth",
+            "default": 0.0
+          },
+          "alarm_threshold": {
+            "type": "number",
+            "exclusiveMinimum": 0.0,
+            "title": "Alarm Threshold",
+            "default": 20.0
+          },
+          "accuracy": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Accuracy",
+            "default": 0.5
+          },
+          "alarmed": {
+            "type": "boolean",
+            "title": "Alarmed",
+            "default": false
+          },
+          "online_em_m_hat": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Online Em M Hat"
+          },
+          "online_em_accepted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Online Em Accepted"
+          },
+          "prior_shift_bits": {
+            "type": "number",
+            "title": "Prior Shift Bits",
+            "default": 0.0
+          },
+          "top_drift_features": {
+            "items": {
+              "$ref": "#/components/schemas/DriftFeatureScore"
+            },
+            "type": "array",
+            "title": "Top Drift Features"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "DriftTelemetrySummary"
       },
       "EvaluationLineageSummary": {
         "properties": {
@@ -8468,7 +9601,9 @@
             "enum": [
               "clusters",
               "pairs",
-              "labels"
+              "labels",
+              "golden_records",
+              "posterior_mi"
             ],
             "title": "Export Type",
             "default": "clusters"
@@ -8523,6 +9658,24 @@
             "type": "boolean",
             "title": "Sanitize Formulas",
             "default": true
+          },
+          "mi_imputations": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 2.0,
+            "title": "Mi Imputations",
+            "default": 20
+          },
+          "include_conflict_audit": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Include Conflict Audit"
           }
         },
         "additionalProperties": false,
@@ -9670,6 +10823,120 @@
         ],
         "title": "LabelImportResponse"
       },
+      "LabelNoiseItem": {
+        "properties": {
+          "uid_l": {
+            "type": "string",
+            "title": "Uid L"
+          },
+          "src_l": {
+            "type": "string",
+            "title": "Src L",
+            "default": "default"
+          },
+          "uid_r": {
+            "type": "string",
+            "title": "Uid R"
+          },
+          "src_r": {
+            "type": "string",
+            "title": "Src R",
+            "default": "default"
+          },
+          "clerical_match_score": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Clerical Match Score"
+          },
+          "predicted_probability": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Predicted Probability"
+          },
+          "self_confidence": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Self Confidence"
+          },
+          "suspected_mislabel": {
+            "type": "boolean",
+            "title": "Suspected Mislabel",
+            "default": false
+          },
+          "label_set_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label Set Id"
+          },
+          "round_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Round Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "uid_l",
+          "uid_r",
+          "clerical_match_score",
+          "predicted_probability",
+          "self_confidence"
+        ],
+        "title": "LabelNoiseItem"
+      },
+      "LabelNoiseResponse": {
+        "properties": {
+          "model_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Version"
+          },
+          "total_labeled": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total Labeled",
+            "default": 0
+          },
+          "suspected_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Suspected Count",
+            "default": 0
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/LabelNoiseItem"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "LabelNoiseResponse"
+      },
       "LabelSetCreateRequest": {
         "properties": {
           "name": {
@@ -9850,6 +11117,244 @@
         ],
         "title": "LoadDatasetResponse"
       },
+      "LttThresholdsRequest": {
+        "properties": {
+          "label_set_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label Set Id"
+          },
+          "model_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Version"
+          },
+          "alpha_fdr": {
+            "type": "number",
+            "exclusiveMaximum": 1.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Alpha Fdr",
+            "default": 0.05
+          },
+          "alpha_fnr": {
+            "type": "number",
+            "exclusiveMaximum": 1.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Alpha Fnr",
+            "default": 0.05
+          },
+          "delta": {
+            "type": "number",
+            "exclusiveMaximum": 1.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Delta",
+            "default": 0.05
+          },
+          "grid_steps": {
+            "type": "integer",
+            "maximum": 1000.0,
+            "minimum": 2.0,
+            "title": "Grid Steps",
+            "default": 100
+          },
+          "upper_grid": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upper Grid"
+          },
+          "lower_grid": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lower Grid"
+          },
+          "use_beta_calibration": {
+            "type": "boolean",
+            "title": "Use Beta Calibration",
+            "default": true
+          },
+          "weights": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Weights"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "LttThresholdsRequest"
+      },
+      "LttThresholdsResponse": {
+        "properties": {
+          "model_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Version"
+          },
+          "certified": {
+            "type": "boolean",
+            "title": "Certified"
+          },
+          "sample_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Sample Count",
+            "default": 0
+          },
+          "tau_lo": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tau Lo"
+          },
+          "tau_hi": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tau Hi"
+          },
+          "alpha": {
+            "type": "number",
+            "exclusiveMaximum": 1.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Alpha"
+          },
+          "alpha_fdr": {
+            "type": "number",
+            "exclusiveMaximum": 1.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Alpha Fdr"
+          },
+          "alpha_fnr": {
+            "type": "number",
+            "exclusiveMaximum": 1.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Alpha Fnr"
+          },
+          "delta": {
+            "type": "number",
+            "exclusiveMaximum": 1.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Delta"
+          },
+          "empirical_fdr": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Empirical Fdr"
+          },
+          "empirical_fnr": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Empirical Fnr"
+          },
+          "auto_reject_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Auto Reject Count",
+            "default": 0
+          },
+          "clerical_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Clerical Count",
+            "default": 0
+          },
+          "auto_accept_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Auto Accept Count",
+            "default": 0
+          },
+          "persisted": {
+            "type": "boolean",
+            "title": "Persisted",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "certified",
+          "alpha",
+          "alpha_fdr",
+          "alpha_fnr",
+          "delta"
+        ],
+        "title": "LttThresholdsResponse"
+      },
       "MacroDefinition": {
         "properties": {
           "id": {
@@ -10015,6 +11520,189 @@
           "type"
         ],
         "title": "MacroStep"
+      },
+      "MetablockingConfig": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": false
+          },
+          "method": {
+            "type": "string",
+            "enum": [
+              "arcs_rcnp",
+              "cbs_cnp"
+            ],
+            "title": "Method",
+            "default": "arcs_rcnp"
+          },
+          "k": {
+            "type": "integer",
+            "maximum": 500.0,
+            "minimum": 1.0,
+            "title": "K",
+            "default": 15
+          },
+          "max_block_size": {
+            "type": "integer",
+            "maximum": 50000.0,
+            "minimum": 2.0,
+            "title": "Max Block Size",
+            "default": 400
+          },
+          "weighting_scheme": {
+            "type": "string",
+            "enum": [
+              "cbs",
+              "jaccard",
+              "ecbs",
+              "js",
+              "arcs"
+            ],
+            "title": "Weighting Scheme",
+            "default": "cbs"
+          },
+          "pruning_method": {
+            "type": "string",
+            "enum": [
+              "wep",
+              "cep",
+              "wnp",
+              "cnp"
+            ],
+            "title": "Pruning Method",
+            "default": "wep"
+          },
+          "top_k": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 50000.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Top K"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "MetablockingConfig"
+      },
+      "MetablockingPreviewRequest": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          },
+          "method": {
+            "type": "string",
+            "enum": [
+              "arcs_rcnp",
+              "cbs_cnp"
+            ],
+            "title": "Method",
+            "default": "arcs_rcnp"
+          },
+          "k": {
+            "type": "integer",
+            "maximum": 500.0,
+            "minimum": 1.0,
+            "title": "K",
+            "default": 15
+          },
+          "max_block_size": {
+            "type": "integer",
+            "maximum": 50000.0,
+            "minimum": 2.0,
+            "title": "Max Block Size",
+            "default": 400
+          },
+          "block_columns": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Block Columns"
+          },
+          "rules": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/BlockingRule"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rules"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "MetablockingPreviewRequest"
+      },
+      "MetablockingPreviewResponse": {
+        "properties": {
+          "edge_reduction_pct": {
+            "type": "number",
+            "maximum": 100.0,
+            "minimum": 0.0,
+            "title": "Edge Reduction Pct"
+          },
+          "raw_pairs": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Raw Pairs"
+          },
+          "kept_pairs": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Kept Pairs"
+          },
+          "method": {
+            "type": "string",
+            "enum": [
+              "arcs_rcnp",
+              "cbs_cnp"
+            ],
+            "title": "Method"
+          },
+          "k": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "K"
+          },
+          "max_block_size": {
+            "type": "integer",
+            "minimum": 2.0,
+            "title": "Max Block Size"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "edge_reduction_pct",
+          "raw_pairs",
+          "kept_pairs",
+          "method",
+          "k",
+          "max_block_size"
+        ],
+        "title": "MetablockingPreviewResponse"
       },
       "ModelComparisonResponse": {
         "properties": {
@@ -10217,6 +11905,70 @@
         "additionalProperties": false,
         "type": "object",
         "title": "NormalizeTriggerRequest"
+      },
+      "OasisActiveInferenceMetrics": {
+        "properties": {
+          "precision": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Precision",
+            "default": 0.0
+          },
+          "recall": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Recall",
+            "default": 0.0
+          },
+          "f1": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "F1",
+            "default": 0.0
+          },
+          "tp": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Tp",
+            "default": 0.0
+          },
+          "fp": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Fp",
+            "default": 0.0
+          },
+          "fn": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Fn",
+            "default": 0.0
+          },
+          "total_matches": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Total Matches",
+            "default": 0.0
+          },
+          "sample_size": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Sample Size",
+            "default": 0
+          },
+          "population_size": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Population Size",
+            "default": 0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "OasisActiveInferenceMetrics"
       },
       "PagedResponse_JobResponse_": {
         "properties": {
@@ -11738,6 +13490,16 @@
             "type": "boolean",
             "title": "Is Holdout",
             "default": false
+          },
+          "oasis_metrics": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OasisActiveInferenceMetrics"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -12781,6 +14543,165 @@
         ],
         "title": "StageStatusEntry"
       },
+      "SurvivorshipConfig": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": false
+          },
+          "default_strategy": {
+            "type": "string",
+            "enum": [
+              "medoid",
+              "fd_mpd",
+              "source_priority",
+              "most_frequent",
+              "most_complete",
+              "most_recent"
+            ],
+            "title": "Default Strategy",
+            "default": "medoid"
+          },
+          "source_priority": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Source Priority"
+          },
+          "column_strategies": {
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "medoid",
+                "fd_mpd",
+                "source_priority",
+                "most_frequent",
+                "most_complete",
+                "most_recent"
+              ]
+            },
+            "type": "object",
+            "title": "Column Strategies"
+          },
+          "fd_groups": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "array",
+            "title": "Fd Groups"
+          },
+          "conflict_audit": {
+            "type": "boolean",
+            "title": "Conflict Audit",
+            "default": true
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "SurvivorshipConfig"
+      },
+      "SurvivorshipConfigResponse": {
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/SurvivorshipConfig"
+          },
+          "available_columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Available Columns"
+          },
+          "available_sources": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Available Sources"
+          },
+          "preview": {
+            "items": {
+              "$ref": "#/components/schemas/SurvivorshipPreviewItem"
+            },
+            "type": "array",
+            "title": "Preview"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "config"
+        ],
+        "title": "SurvivorshipConfigResponse"
+      },
+      "SurvivorshipConflictEntry": {
+        "properties": {
+          "column": {
+            "type": "string",
+            "title": "Column"
+          },
+          "strategy": {
+            "type": "string",
+            "title": "Strategy"
+          },
+          "chosen": {},
+          "candidates": {
+            "items": {},
+            "type": "array",
+            "title": "Candidates"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "column",
+          "strategy"
+        ],
+        "title": "SurvivorshipConflictEntry"
+      },
+      "SurvivorshipPreviewItem": {
+        "properties": {
+          "cluster_id": {
+            "type": "string",
+            "title": "Cluster Id"
+          },
+          "cluster_size": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Cluster Size"
+          },
+          "golden_record": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Golden Record"
+          },
+          "conflict_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Conflict Count",
+            "default": 0
+          },
+          "conflicts": {
+            "items": {
+              "$ref": "#/components/schemas/SurvivorshipConflictEntry"
+            },
+            "type": "array",
+            "title": "Conflicts"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "cluster_id",
+          "cluster_size"
+        ],
+        "title": "SurvivorshipPreviewItem"
+      },
       "SynonymCreateRequest": {
         "properties": {
           "category": {
@@ -13140,6 +15061,36 @@
           "type"
         ],
         "title": "TableSummary"
+      },
+      "TombstonesResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ClusterTombstoneItem"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total",
+            "default": 0
+          },
+          "drift_telemetry": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DriftTelemetrySummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "TombstonesResponse"
       },
       "TrainModelRequest": {
         "properties": {

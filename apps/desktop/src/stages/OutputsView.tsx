@@ -7,7 +7,18 @@ import {
 import { isTauri } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
 import { useQuery } from '@tanstack/react-query';
-import { idleOpenapiQuery, waitForJob, withQueryKey } from '@/api/client';
+import { unwrap, waitForJob } from '@/api/client';
+import {
+  getClusterMetricsApiV1DashboardClusterMetricsGet,
+  getDashboardKpisApiV1DashboardKpisGet,
+  getJobApiV1JobsJobIdGet,
+  getModelPackageApiV1OutputsModelPackageGet,
+  getPredictStatusApiV1PredictStatusGet,
+  listClustersApiV1OutputsClustersGet,
+  previewScoredPairsApiV1PredictPairsGet,
+  submitExcelExportApiV1OutputsExportExcelPost,
+  submitExportApiV1OutputsExportPost,
+} from '@/api/generated/endpoints';
 import { queryKeys } from '@/api/queryKeys';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useUIStore } from '@/state/useUIStore';
@@ -18,6 +29,7 @@ import { formatInt, formatWeight, normalizeModelVer } from '@/lib/format';
 import { showToast } from '@/lib/toast';
 import { CLUSTER_PAGE_SIZE, ClusterExplorer, type ClusterMetrics } from '@/features/dashboard/ClusterExplorer';
 import { IncrementalMatchingView } from '@/features/outputs/IncrementalMatchingView';
+import { SurvivorshipEditor } from '@/features/outputs/SurvivorshipEditor';
 
 export { IncrementalMatchingView };
 
@@ -25,8 +37,10 @@ const EXCEL_ROW_LIMIT = 1_048_575;
 // shortcut: caps client weight aggregation at /outputs/clusters max limit=5000, upgrade to server-side SQL weight summary if >5k multi-record clusters need KPIs
 const MAX_CLUSTER_SUMMARY_LIMIT = 5000;
 
+export type ExportDatasetType = 'clusters' | 'pairs' | 'golden_records' | 'posterior_mi';
+
 function getPairsExportMeta(
-  exportType: 'clusters' | 'pairs',
+  exportType: ExportDatasetType,
   activeModelVersion: string | number,
   clustersModelVersion: string | number | undefined,
   scoredPairsCount: number | undefined,
@@ -40,10 +54,11 @@ function getPairsExportMeta(
   return { activeVer, targetVer, needsFallbackPairs };
 }
 function useFallbackPairsTotal(enabled: boolean, modelVersion: string | number | undefined, selectedProject: string | null): number | undefined {
-  const { client } = useEngine(), q = client?.query ?? idleOpenapiQuery;
+  const { client } = useEngine();
   const ver = modelVersion != null ? String(modelVersion).trim() : '';
   const { data } = useQuery({
-    ...withQueryKey([...queryKeys.predict.all, 'pairs-count', ver, selectedProject] as const, q.queryOptions('get', '/api/v1/predict/pairs', { params: { query: { model_version: ver, limit: 1 } } })),
+    queryKey: [...queryKeys.predict.all, 'pairs-count', ver, selectedProject] as const,
+    queryFn: async ({ signal }) => unwrap(await previewScoredPairsApiV1PredictPairsGet({ model_version: ver, limit: 1 }, { client: client ?? undefined, signal })),
     enabled: Boolean(client) && enabled && ver.length > 0,
     retry: false,
   });
@@ -65,11 +80,11 @@ function readResolvedPath(jobData: Record<string, unknown> | undefined): string 
 export function ExportPanel({
   totalRows = 0, scoredPairsCount, fullReady, exportType: controlledExportType, onExportTypeChange, activeModelVersion = 1, clustersModelVersion,
 }: {
-  totalRows?: number | undefined; scoredPairsCount?: number | undefined; fullReady?: boolean | undefined; exportType?: 'clusters' | 'pairs' | undefined; onExportTypeChange?: ((next: 'clusters' | 'pairs') => void) | undefined; activeModelVersion?: string | number | undefined; clustersModelVersion?: string | number | undefined;
+  totalRows?: number | undefined; scoredPairsCount?: number | undefined; fullReady?: boolean | undefined; exportType?: ExportDatasetType | undefined; onExportTypeChange?: ((next: ExportDatasetType) => void) | undefined; activeModelVersion?: string | number | undefined; clustersModelVersion?: string | number | undefined;
 }): React.JSX.Element {
   const { client } = useEngine();
   const projectMetadata = useUIStore((s) => s.projectMetadata);
-  const [internalExportType, setInternalExportType] = useState<'clusters' | 'pairs'>('clusters');
+  const [internalExportType, setInternalExportType] = useState<ExportDatasetType>('clusters');
   const exportType = controlledExportType ?? internalExportType;
   const setExportType = onExportTypeChange ?? setInternalExportType;
 
@@ -102,12 +117,12 @@ export function ExportPanel({
 
   const { activeVer, targetVer, needsFallbackPairs } = getPairsExportMeta(exportType, activeModelVersion, clustersModelVersion, scoredPairsCount, fullReady);
   const fallbackPairsTotal = useFallbackPairsTotal(needsFallbackPairs, clustersModelVersion, selectedProject);
-  const effectiveRows = exportType === 'pairs' ? (needsFallbackPairs ? (fallbackPairsTotal ?? 0) : (scoredPairsCount ?? 0)) : totalRows;
+  const effectiveRows = exportType === 'pairs' ? (needsFallbackPairs ? (fallbackPairsTotal ?? 0) : (scoredPairsCount ?? 0)) : (exportType === 'posterior_mi' ? totalRows * 20 : totalRows);
   const isExcelDisabled = effectiveRows > EXCEL_ROW_LIMIT;
 
-  const q = client?.query ?? idleOpenapiQuery;
   const { data: pkgRaw } = useQuery({
-    ...withQueryKey([...queryKeys.outputs.modelPackage(String(activeModelVersion)), selectedProject] as const, q.queryOptions('get', '/api/v1/outputs/model-package', { params: { query: { model_version: String(activeModelVersion) } } })),
+    queryKey: [...queryKeys.outputs.modelPackage(String(activeModelVersion)), selectedProject] as const,
+    queryFn: async ({ signal }) => unwrap(await getModelPackageApiV1OutputsModelPackageGet({ model_version: String(activeModelVersion) }, { client: client ?? undefined, signal })),
     enabled: Boolean(client),
   });
   const pkg = pkgRaw as Record<string, unknown> | undefined;
@@ -140,10 +155,10 @@ export function ExportPanel({
       }
     }
     if (isStale()) return;
-    const url = format === 'xlsx' ? '/api/v1/outputs/export/excel' : '/api/v1/outputs/export';
     let jobId: string | null = null;
     try {
-      const res = await client.post<{ job_id: string }>(url, { export_type: exportType, format, destination_path: chosenPath, sanitize_formulas: sanitizeOwasp, model_version: targetVer });
+      const payload = exportType === 'posterior_mi' ? { export_type: exportType, format, destination_path: chosenPath, sanitize_formulas: sanitizeOwasp, model_version: targetVer, mi_imputations: 20 } : { export_type: exportType, format, destination_path: chosenPath, sanitize_formulas: sanitizeOwasp, model_version: targetVer };
+      const res = unwrap(format === 'xlsx' ? await submitExcelExportApiV1OutputsExportExcelPost(payload, { client }) : await submitExportApiV1OutputsExportPost(payload, { client }));
       if (isStale()) return;
       jobId = res.job_id;
       useJobProgressStore.getState().updateProgress({ jobId, step: 'export', progress: 0, status: 'queued' });
@@ -151,7 +166,7 @@ export function ExportPanel({
       if (isStale()) return;
       let resolvedPath = readResolvedPath(jr);
       if (!resolvedPath && (!jr || !jr.params)) {
-        const jobRes = await client.get<Record<string, unknown>>(`/api/v1/jobs/${encodeURIComponent(jobId)}`).catch(() => undefined);
+        const jobRes = await getJobApiV1JobsJobIdGet(jobId, { client }).then((r) => unwrap(r) as unknown as Record<string, unknown>).catch(() => undefined);
         if (isStale()) return;
         resolvedPath = readResolvedPath(jobRes);
       }
@@ -189,12 +204,12 @@ export function ExportPanel({
       if (isTauri()) {
         const pickedPath = await save({ defaultPath: defaultSavePath, filters: [{ name: 'JSON', extensions: ['json'] }] });
         if (isStale() || !pickedPath) return;
-        await client.get('/api/v1/outputs/model-package', { model_version: cleanVer, destination_path: pickedPath });
+        await getModelPackageApiV1OutputsModelPackageGet({ model_version: cleanVer, destination_path: pickedPath }, { client });
         if (isStale()) return;
         showToast.success(`Downloaded ${pickedPath}.`);
         return;
       }
-      const data = targetVer === activeVer && pkg ? pkg : await client.get<Record<string, unknown>>('/api/v1/outputs/model-package', { model_version: cleanVer });
+      const data = targetVer === activeVer && pkg ? pkg : unwrap(await getModelPackageApiV1OutputsModelPackageGet({ model_version: cleanVer }, { client }));
       if (isStale()) return;
       if (typeof URL.createObjectURL === 'function') {
         const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
@@ -226,7 +241,7 @@ export function ExportPanel({
         <Group justify="space-between" wrap="wrap" gap="xs">
           <Group gap="sm">
             <Group gap="xs"><DownloadCloud size={16} aria-hidden="true" /><Text fw={600} size="sm">Resolved clusters &amp; pairwise links export</Text></Group>
-            <SegmentedControl size="xs" aria-label="Export dataset type" data-testid="export-type-select" value={exportType} onChange={(v) => setExportType(v === 'pairs' ? 'pairs' : 'clusters')} data={[{ value: 'clusters', label: 'Resolved Clusters' }, { value: 'pairs', label: 'Pairwise Links' }]} />
+            <SegmentedControl size="xs" aria-label="Export dataset type" data-testid="export-type-select" value={exportType} onChange={(v) => setExportType(v as ExportDatasetType)} data={[{ value: 'clusters', label: 'Resolved Clusters' }, { value: 'pairs', label: 'Pairwise Links' }, { value: 'golden_records', label: 'Golden Records' }, { value: 'posterior_mi', label: 'Posterior MI (M=20)' }]} />
           </Group>
           <Group gap="xs">
             <Badge variant="outline" size="xs">UK RAP #{typeof pkg?.seed === 'number' ? pkg.seed : 42} · Splink {typeof pkg?.splink_version === 'string' ? pkg.splink_version : '5.0.0'} · DuckDB {typeof pkg?.duckdb_version === 'string' ? pkg.duckdb_version : '1.5.6'}</Badge>
@@ -396,17 +411,17 @@ export function OutputsView(): React.JSX.Element {
   const setActiveSubStep = useUIStore((s) => s.setActiveSubStep);
   const projectMetadata = useUIStore((s) => s.projectMetadata);
   const selectedProject = useUIStore((s) => s.selectedProject);
-  const { client } = useEngine(), q = client?.query ?? idleOpenapiQuery;
+  const { client } = useEngine();
   const rawTab = rawSubStep || 'export';
   const currentTab = rawTab === 'clusters' || rawTab === 'graph' ? 'clusters' : rawTab === 'incremental' ? 'incremental' : 'export';
   const verStr = projectMetadata?.activeModelVersion != null ? String(projectMetadata.activeModelVersion) : undefined;
-  const { data: predictStatus } = useQuery({ ...withQueryKey([...queryKeys.predict.status(), selectedProject] as const, q.queryOptions('get', '/api/v1/predict/status')), enabled: Boolean(client) });
+  const { data: predictStatus } = useQuery({ queryKey: [...queryKeys.predict.status(), selectedProject] as const, queryFn: async ({ signal }) => unwrap(await getPredictStatusApiV1PredictStatusGet({ client: client ?? undefined, signal })), enabled: Boolean(client) });
   const rawClustersVer = predictStatus?.clusters_model_version;
   const clustersVerStr = rawClustersVer || verStr;
-  const mQuery = clustersVerStr ? { params: { query: { model_version: clustersVerStr } } } : {};
+  const mParams = clustersVerStr ? { model_version: clustersVerStr } : undefined;
 
-  const { data: metricsData } = useQuery({ ...withQueryKey([...queryKeys.dashboard.clusterMetrics(clustersVerStr), selectedProject] as const, q.queryOptions('get', '/api/v1/dashboard/cluster-metrics', mQuery)), enabled: Boolean(client), retry: false });
-  const { data: kpisData } = useQuery({ ...withQueryKey([...queryKeys.dashboard.kpis(clustersVerStr), selectedProject] as const, q.queryOptions('get', '/api/v1/dashboard/kpis', mQuery)), enabled: Boolean(client), retry: false });
+  const { data: metricsData } = useQuery({ queryKey: [...queryKeys.dashboard.clusterMetrics(clustersVerStr), selectedProject] as const, queryFn: async ({ signal }) => unwrap(await getClusterMetricsApiV1DashboardClusterMetricsGet(mParams, { client: client ?? undefined, signal })), enabled: Boolean(client), retry: false });
+  const { data: kpisData } = useQuery({ queryKey: [...queryKeys.dashboard.kpis(clustersVerStr), selectedProject] as const, queryFn: async ({ signal }) => unwrap(await getDashboardKpisApiV1DashboardKpisGet(mParams, { client: client ?? undefined, signal })), enabled: Boolean(client), retry: false });
   const clusterMetrics = useMemo<ClusterMetrics | null>(() => (!metricsData && !kpisData ? null : { ...kpisData, ...metricsData, ...(typeof kpisData?.total_records === 'number' ? { total_records: kpisData.total_records } : {}) }), [metricsData, kpisData]);
   const multiClusterCount = clusterMetrics?.multi_record_clusters ?? 0;
   const summaryLimit = multiClusterCount > CLUSTER_PAGE_SIZE ? Math.min(MAX_CLUSTER_SUMMARY_LIMIT, multiClusterCount) : CLUSTER_PAGE_SIZE;
@@ -416,17 +431,17 @@ export function OutputsView(): React.JSX.Element {
   );
   const { data: clusterSummaryData } = useQuery({
     queryKey: [...queryKeys.outputs.clusters(clustersVerStr, selectedProject), 0, summaryLimit, 0],
-    queryFn: async ({ signal }) => (client ? client.get<ClusterWeightSummaryRow[]>('/api/v1/outputs/clusters', initialClusterParams, { signal }) : []),
+    queryFn: async ({ signal }) => (client ? (unwrap(await listClustersApiV1OutputsClustersGet(initialClusterParams, { client, signal })) as ClusterWeightSummaryRow[]) : []),
     enabled: Boolean(client) && currentTab === 'clusters',
     retry: false,
   });
   const clusterSummaryRows = useMemo(() => (Array.isArray(clusterSummaryData) ? clusterSummaryData : []), [clusterSummaryData]);
 
-  const [exportType, setExportType] = useState<'clusters' | 'pairs'>('clusters');
+  const [exportType, setExportType] = useState<ExportDatasetType>('clusters');
   const { needsFallbackPairs } = getPairsExportMeta(exportType, projectMetadata?.activeModelVersion ?? 1, rawClustersVer ?? undefined, predictStatus?.scored_pairs_count, predictStatus?.full_ready);
   const fallbackPairsTotal = useFallbackPairsTotal(needsFallbackPairs, rawClustersVer ?? undefined, selectedProject);
   const totalRows = clusterMetrics?.total_records ?? (projectMetadata as { totalRows?: number } | null)?.totalRows ?? clusterMetrics?.total_clusters ?? 0;
-  const exportRowCount = exportType === 'pairs' ? (needsFallbackPairs ? (fallbackPairsTotal ?? 0) : (predictStatus?.scored_pairs_count ?? 0)) : totalRows;
+  const exportRowCount = exportType === 'pairs' ? (needsFallbackPairs ? (fallbackPairsTotal ?? 0) : (predictStatus?.scored_pairs_count ?? 0)) : (exportType === 'posterior_mi' ? totalRows * 20 : totalRows);
 
   return (
     <Stack gap="md">
@@ -434,7 +449,7 @@ export function OutputsView(): React.JSX.Element {
       <Tabs keepMounted={false} value={currentTab} onChange={(v) => { if (v) setActiveSubStep('outputs', v); }}>
         <Tabs.List><Tabs.Tab value="clusters" leftSection={<Network size={14} />}>Clusters &amp; Graph</Tabs.Tab><Tabs.Tab value="export" leftSection={<DownloadCloud size={14} />}>Export Datasets</Tabs.Tab><Tabs.Tab value="incremental" leftSection={<GitMerge size={14} />}>Incremental Matching</Tabs.Tab></Tabs.List>
         <Tabs.Panel value="clusters" pt="md"><Stack gap="md"><ClusterWeightSummaryPanel rows={clusterSummaryRows} clusterMetrics={clusterMetrics} /><ClusterExplorer {...(clustersVerStr ? { modelVersion: clustersVerStr } : {})} clusterMetrics={clusterMetrics} /></Stack></Tabs.Panel>
-        <Tabs.Panel value="export" pt="md"><Stack gap="md"><ExportProgressBanner totalRows={exportRowCount} /><ExportPanel totalRows={totalRows} scoredPairsCount={predictStatus?.scored_pairs_count} fullReady={predictStatus?.full_ready} exportType={exportType} onExportTypeChange={setExportType} activeModelVersion={projectMetadata?.activeModelVersion ?? 1} {...(predictStatus?.clusters_model_version != null ? { clustersModelVersion: predictStatus.clusters_model_version } : {})} /></Stack></Tabs.Panel>
+        <Tabs.Panel value="export" pt="md"><Stack gap="md"><ExportProgressBanner totalRows={exportRowCount} /><ExportPanel totalRows={totalRows} scoredPairsCount={predictStatus?.scored_pairs_count} fullReady={predictStatus?.full_ready} exportType={exportType} onExportTypeChange={setExportType} activeModelVersion={projectMetadata?.activeModelVersion ?? 1} {...(predictStatus?.clusters_model_version != null ? { clustersModelVersion: predictStatus.clusters_model_version } : {})} /><SurvivorshipEditor /></Stack></Tabs.Panel>
         <Tabs.Panel value="incremental" pt="md"><IncrementalMatchingView /></Tabs.Panel>
       </Tabs>
     </Stack>

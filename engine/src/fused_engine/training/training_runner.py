@@ -237,7 +237,7 @@ def _resolve_em_rule_max_pairs(linker: Any, rule: str, base_max: int | None, em_
     return max(1, round(p_hat * (em_prop**2)))
 
 
-def _run_em_sessions(ctx: JobContext, linker: Any, rules: list[str], init_cnt: int, total_rows: int, params: dict[str, Any]) -> dict[str, Any]:
+def _run_em_sessions(ctx: JobContext, linker: Any, rules: list[str], init_cnt: int, total_rows: int, params: dict[str, Any]) -> tuple[dict[str, Any], Any]:
     pkg = _tr_pkg()
     em_max: int | None = params.get("max_pairs") or (1_000_000 if total_rows > 500_000 else None)
     em_prop = _resolve_em_proportion(total_rows, params)
@@ -248,8 +248,9 @@ def _run_em_sessions(ctx: JobContext, linker: Any, rules: list[str], init_cnt: i
         ctx.check_cancelled()
         rule_max = _resolve_em_rule_max_pairs(linker, rule, em_max, em_prop)
         try:
-            sess = pkg.estimate_parameters_using_expectation_maximisation(linker, training_rule=rule, fix_u_probabilities=fix_u, estimate_without_term_frequencies=est_no_tf, max_pairs=rule_max, record_sample_proportion=em_prop)
-            _st.clamp_linker_probabilities(linker)
+            res = pkg.estimate_parameters_using_expectation_maximisation(linker, training_rule=rule, fix_u_probabilities=fix_u, estimate_without_term_frequencies=est_no_tf, max_pairs=rule_max, record_sample_proportion=em_prop)
+            sess, linker = res if isinstance(res, tuple) and len(res) == 2 else (res, linker)
+            linker = cast("Any", _st.clamp_linker_probabilities(linker)) or linker
             ok += 1
             if (entry := _capture_em_session_entry(sess, idx, rule)) is not None:
                 session_entries.append(entry)
@@ -261,8 +262,8 @@ def _run_em_sessions(ctx: JobContext, linker: Any, rules: list[str], init_cnt: i
                 raise ValueError(f"EM training failed on rule '{rule}'. The dataset or sample size may be too small: {err}") from err
     if ok == 0 and last_err is not None:
         raise ValueError(f"All EM training sessions failed. Sample size or candidate pair counts too small: {last_err}") from last_err
-    _st.clamp_linker_probabilities(linker)
-    return _build_session_charts_payload(linker, session_entries)
+    linker = cast("Any", _st.clamp_linker_probabilities(linker)) or linker
+    return _build_session_charts_payload(linker, session_entries), linker
 
 
 def _extract_settings_tf_columns(settings_dict: Mapping[str, Any]) -> list[str]:
@@ -402,15 +403,13 @@ def _save_trained_model(
     if not pkg._begin(ctx, "save_model", 95):
         return
     if not saved.get("model_version"):
-        _st.clamp_linker_probabilities(linker)
+        linker = cast("Any", _st.clamp_linker_probabilities(linker)) or linker
+        cur_cfg = store.read_config() if hasattr(store, "read_config") else {}
         meta: dict[str, Any] = {
             "kind": kind,
             "seed": seed,
             "blocking_hash": _model_blocking_hash(
-                con,
-                input_tables,
-                blocking_rules or settings_dict.get("blocking_rules_to_generate_predictions") or [],
-                link_type=su.reconcile_link_type(settings_dict, store.read_config() if hasattr(store, "read_config") else {}, len(input_tables)),
+                con, input_tables, blocking_rules or settings_dict.get("blocking_rules_to_generate_predictions") or [], link_type=su.reconcile_link_type(settings_dict, cur_cfg, len(input_tables)), metablocking=cur_cfg.get("metablocking")
             ),
             "label_set_id": params.get("label_set_id"),
             "description": f"Trained model ({kind}, seed={seed})",
@@ -445,11 +444,13 @@ def run_training_job(ctx: JobContext) -> None:
         if kind != "prior" and pkg._begin(ctx, "u_estimation", 60):
             raw_u_mp = params.get("max_pairs") if kind == "u" else None
             mp, nc = min(max(1, int(raw_u_mp or 5_000_000)), 50_000_000), int(params.get("num_chunks") or (10 if total_rows > 500_000 else 1))
-            pkg.estimate_u_using_random_sampling(linker, max_pairs=mp, seed=seed, num_chunks=nc)
+            linker = pkg.estimate_u_using_random_sampling(linker, max_pairs=mp, seed=seed, num_chunks=nc) or linker
             saved["settings_dict"] = _as_dict(linker)
             _done(ctx, "u_estimation", ckpt=(ckpt_file, saved))
         if kind not in ("u", "prior") and pkg._begin(ctx, "em_training", 85):
-            if session_charts := pkg._run_em_sessions(ctx, linker, rules_to_train, init_cnt, total_rows, params):
+            em_out = pkg._run_em_sessions(ctx, linker, rules_to_train, init_cnt, total_rows, params)
+            session_charts, linker = em_out if isinstance(em_out, tuple) and len(em_out) == 2 else (em_out, linker)
+            if session_charts:
                 saved["session_charts"] = session_charts
             saved["settings_dict"] = _clamp_settings_probabilities(_as_dict(linker))
             _done(ctx, "em_training", ckpt=(ckpt_file, saved))

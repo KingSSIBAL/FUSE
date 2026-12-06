@@ -215,6 +215,8 @@ async def test_dashboard_curves_duckdb_cluster_metrics_and_single_pass_int_label
         "size_histogram": {"1": 1, "2": 1},
         "suspicious_clusters": [],
         "density_summary": {"mean_density": 1.0, "min_density": 1.0, "max_density": 1.0},
+        "ktruss_hairball_count": 0,
+        "min_maxst_confidence": None,
     }
 
     with temp_project_store.get_sqlite_session() as sess, sqlite_labels_predictions_sql(con, sess, label_set_id="ls_sp") as sql:
@@ -766,6 +768,8 @@ async def test_cluster_metrics_cache_hit_persist_and_invalidation(client: AsyncC
         "size_histogram": {"1": 1, "2": 1},
         "suspicious_clusters": [{"cluster_id": "c1", "size": 2, "reason": "low_density"}],
         "density_summary": {"mean_density": 0.9, "min_density": 0.8, "max_density": 1.0},
+        "ktruss_hairball_count": 0,
+        "min_maxst_confidence": None,
     }
     assert r1.json() == expected_v1
 
@@ -1613,7 +1617,7 @@ async def test_dashboard_linker_missing_unsure_per_band_stale_report_and_ci_roun
         raise ValueError("plain linker error")
 
     with monkeypatch.context() as mp:
-        mp.setattr("fused_engine.api.routers.dashboard_holdout.score_holdout_labels_with_linker", _raise_plain)
+        mp.setattr("fused_engine.api.routers.dashboard_holdout_eval.score_holdout_labels_with_linker", _raise_plain)
         r_fb = await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout", "holdout_round_id": "rr_lm"})
     assert r_fb.status_code == 200
 

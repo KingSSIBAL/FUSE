@@ -4,12 +4,20 @@ import { QueryClientContext } from '@tanstack/react-query';
 import { isTauri } from '@tauri-apps/api/core';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { AlertCircle, Code2, Copy } from 'lucide-react';
-import { ApiClient, setActiveApiClient } from '@/api/client';
-import { getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet } from '@/api/generated/endpoints';
+import { unwrap } from '@/api/client';
+import {
+  compileComparisonApiV1ComparisonsCompilePost,
+  getComparisonPaletteApiV1ComparisonsPaletteGet,
+  getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet,
+  getProfileApiV1ProfileGet,
+  listComparisonTemplatesApiV1ComparisonsTemplatesGet,
+  listComparisonsApiV1ComparisonsGet,
+  updateComparisonsApiV1ComparisonsPut,
+} from '@/api/generated/endpoints';
 import type {
-  ComparisonCompileResponse,
+  ComparisonCompileRequest,
+  ComparisonConfig,
   ComparisonLevelMeta,
-  ComparisonPaletteResponse,
   SplinkSettingsJsonResponse,
 } from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
@@ -155,7 +163,8 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
   useEffect(() => {
     if (!client) return;
     let active = true;
-    void client.get<ComparisonPaletteResponse>('/api/v1/comparisons/palette').then((res) => {
+    void getComparisonPaletteApiV1ComparisonsPaletteGet({ client }).then((resp) => {
+      const res = unwrap(resp);
       if (!active || !res || Array.isArray(res) || typeof res !== 'object') return;
       const raw = res.comparisons;
       if (Array.isArray(raw)) {
@@ -173,7 +182,8 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
         if (lvls.length > 0) setPaletteLevels(lvls);
       }
     }).catch(() => {});
-    void client.get('/api/v1/comparisons/templates').then((res) => {
+    void listComparisonTemplatesApiV1ComparisonsTemplatesGet({ client }).then((resp) => {
+      const res = unwrap(resp) as unknown[];
       if (!active || !Array.isArray(res)) return;
       const valid = res.filter(isComparisonTemplateItem);
       setTemplates(valid);
@@ -186,7 +196,8 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
     const isStale = captureGuard();
     if (!client) return;
     let cancelled = false;
-    void client.get<Array<Record<string, unknown>>>('/api/v1/comparisons').then((res) => {
+    void listComparisonsApiV1ComparisonsGet({ client }).then((resp) => {
+      const res = unwrap(resp) as unknown as Array<Record<string, unknown>>;
       if (cancelled || isStale() || !Array.isArray(res)) return;
       saveSeqRef.current += 1;
       committedSeqRef.current = saveSeqRef.current;
@@ -204,7 +215,7 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
       setLevels(mapped); levelsRef.current = mapped;
       setCompCols(cols);
     }).catch((err: unknown) => { if (!cancelled && !isStale()) showToast.problem('Failed to load comparisons', err); });
-    void client.get('/api/v1/profile').catch(() => []).then((res) => {
+    void getProfileApiV1ProfileGet(undefined, { client }).then(unwrap).catch(() => []).then((res) => {
       if (cancelled || isStale()) return;
       const rawCols = Array.isArray(res) ? res : (res && typeof res === 'object' && Array.isArray((res as { columns?: unknown }).columns) ? (res as { columns: unknown[] }).columns : []);
       const nextTypes: Record<string, string> = {};
@@ -306,7 +317,7 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
       setCompCols(updatedComps.map(colKey).filter((c) => c && !isGroundTruthOrInternalColumn(c)));
     }
     if (!client) return;
-    client.put<unknown[]>('/api/v1/comparisons', updatedComps)
+    updateComparisonsApiV1ComparisonsPut(updatedComps as unknown as ComparisonConfig[], { client })
       .then(() => {
         if (!isStale() && seq > committedSeqRef.current) {
           committedSeqRef.current = seq;
@@ -393,7 +404,7 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
         ...(effectivePartnerCol && effectivePartnerCol !== reqCol ? { partner_column: effectivePartnerCol } : {}),
         ...(parsedParams ? { params: parsedParams } : {}),
       };
-      const res = await client.post<ComparisonCompileResponse>('/api/v1/comparisons/compile', body);
+      const res = unwrap(await compileComparisonApiV1ComparisonsCompilePost(body as unknown as ComparisonCompileRequest, { client }));
       if (isStale()) return;
       const rawLevels = Array.isArray(res?.comparison_levels) ? (res.comparison_levels as unknown as Array<Record<string, unknown>>) : [];
       const mapped = rawLevels.map((lv, idx) => mapRawLevel(lv, idx));
@@ -464,15 +475,7 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
     setJsonLoading(true);
     setJsonError(null);
     try {
-      let data: SplinkSettingsJsonResponse;
-      if (client instanceof ApiClient) {
-        setActiveApiClient(client);
-        const resp = await getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet();
-        if (resp.status !== 200) throw new Error('Failed to compile Splink settings JSON.');
-        data = resp.data;
-      } else {
-        data = await (client as ApiClient).get<SplinkSettingsJsonResponse>('/api/v1/comparisons/settings-json');
-      }
+      const data: SplinkSettingsJsonResponse = unwrap(await getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet({ client }));
       if (isStale()) return;
       setSplinkJson(data);
     } catch (err: unknown) {

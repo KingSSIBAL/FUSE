@@ -305,3 +305,104 @@ def test_prop_pool_rubin_rules_variance_bounds_and_strict_json(pairs: list[tuple
     elif df is not None:
         assert math.isfinite(df)
         assert df + 1e-7 >= len(pairs) - 1
+
+
+def test_parse_survivorship_config_and_all_column_strategies() -> None:
+    from fused_engine.export import parse_survivorship_config, resolve_cluster_golden_record
+    from fused_engine.schemas import SurvivorshipConfig
+
+    default_cfg = parse_survivorship_config(None)
+    assert default_cfg.default_strategy == "medoid"
+    assert parse_survivorship_config({"survivorship": default_cfg}) is default_cfg
+    parsed = parse_survivorship_config({"survivorship": {"enabled": True, "default_strategy": "most_frequent", "source_priority": ["a", "b"]}})
+    assert parsed.enabled is True
+    assert parsed.source_priority == ["a", "b"]
+
+    assert resolve_cluster_golden_record([{"a": 1}], (), default_cfg) == ({}, [])
+
+    recs = [
+        {"source_dataset": "b", "name": "Al", "city": "NYC", "tag": "v1", "empty": None},
+        {"source_dataset": "a", "name": "Alice Smith", "city": "Boston", "tag": "v2", "empty": None},
+        {"source_dataset": "c", "name": "Alice", "city": "Boston", "tag": "v3", "empty": None},
+    ]
+    surv = SurvivorshipConfig(
+        enabled=True, default_strategy="medoid", source_priority=["a", "b", "c"], column_strategies={"name": "most_complete", "city": "most_frequent", "tag": "most_recent", "empty": "most_complete"}, fd_groups=[["single_col"]]
+    )
+    golden, conflicts = resolve_cluster_golden_record(recs, ("name", "city", "tag", "empty"), surv)
+    assert golden == {"name": "Alice Smith", "city": "Boston", "tag": "v3", "empty": None}
+    assert {c["column"] for c in conflicts} == {"name", "city", "tag"}
+
+    sp_cfg = SurvivorshipConfig(enabled=True, default_strategy="source_priority", source_priority=["a", "b"])
+    g_sp, _ = resolve_cluster_golden_record(recs, ("name",), sp_cfg)
+    assert g_sp["name"] == "Alice Smith"
+
+    # Same-source tie breaks deterministically via canonical key regardless of order
+    tied = [{"source_dataset": "a", "name": "Zed"}, {"source_dataset": "a", "name": "Amy"}]
+    assert resolve_cluster_golden_record(tied, ("name",), sp_cfg)[0]["name"] == "Amy"
+    assert resolve_cluster_golden_record(list(reversed(tied)), ("name",), sp_cfg)[0]["name"] == "Amy"
+
+
+def test_preview_and_export_edge_cases_for_golden_and_mi(temp_project_store: Any) -> None:
+    import threading
+
+    from fused_engine.export import preview_golden_records, run_export_job
+    from fused_engine.jobs.context import JobContext
+    from fused_engine.schemas import SurvivorshipConfig
+
+    con = temp_project_store.get_duckdb_connection()
+    # Missing clusters table -> empty preview and explicit ValueError on export
+    empty_prev = preview_golden_records(con, temp_project_store, SurvivorshipConfig())
+    assert empty_prev["preview"] == []
+
+    with pytest.raises(ValueError, match="No clusters table available for golden-record export"):
+        run_export_job(JobContext("j_g_miss", "export", {"export_type": "golden_records", "format": "parquet", "destination_path": "g.parquet"}, temp_project_store, threading.Event()))
+
+    with pytest.raises(ValueError, match="mi_imputations must be at least 2"):
+        run_export_job(JobContext("j_mi_1", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "m.parquet", "mi_imputations": 1}, temp_project_store, threading.Event()))
+
+    with pytest.raises(ValueError, match="mi_imputations must be at least 2"):
+        run_export_job(JobContext("j_mi_0", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "m0.parquet", "mi_imputations": 0}, temp_project_store, threading.Event()))
+
+    with pytest.raises(ValueError, match="No clusters table available for posterior MI export"):
+        run_export_job(JobContext("j_mi_miss", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "m.parquet", "mi_imputations": 5}, temp_project_store, threading.Event()))
+
+    # Empty clusters table -> golden export succeeds cleanly with 0 rows
+    con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, name VARCHAR)")
+    out_empty = run_export_job(JobContext("j_g_empty", "export", {"export_type": "golden_records", "format": "csv", "destination_path": "g_empty.csv", "include_conflict_audit": False}, temp_project_store, threading.Event()))
+    assert out_empty.is_file()
+
+    # Single-record cluster + match_weight-only scored_pairs (no match_probability) + columns subset
+    con.execute("INSERT INTO clusters VALUES ('c1', 'u1', 'Alice'), ('c1', 'u2', 'Alicia')")
+    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
+    con.execute("INSERT INTO scored_pairs VALUES ('u1', 'u2', 1.5), ('u1', 'u2', NULL)")
+
+    # Disabled survivorship config must fall back to default medoid resolution (ignoring custom overrides)
+    cfg = temp_project_store.read_config()
+    cfg["survivorship"] = {"enabled": False, "default_strategy": "most_complete", "column_strategies": {"name": "most_complete"}, "source_priority": [], "fd_groups": [], "conflict_audit": False}
+    temp_project_store.write_config(cfg)
+    out_sub = run_export_job(JobContext("j_g_sub", "export", {"export_type": "golden_records", "format": "csv", "destination_path": "g_sub.csv", "columns": ["name"], "include_conflict_audit": False}, temp_project_store, threading.Event()))
+    assert out_sub.is_file()
+    assert "Alice" in out_sub.read_text(encoding="utf-8")
+
+    out_mi = run_export_job(JobContext("j_mi_w", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "mi_w.parquet", "mi_imputations": 4}, temp_project_store, threading.Event()))
+    assert out_mi.is_file()
+    assert out_mi.with_name(f"{out_mi.name}.rubin_pooled.json").is_file()
+
+    # Scored pairs without probability or weight columns -> gracefully returns 0 edges
+    con.execute("DROP TABLE scored_pairs; CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR)")
+    out_mi_no_score = run_export_job(JobContext("j_mi_ns", "export", {"export_type": "posterior_mi", "format": "csv", "destination_path": "mi_ns.csv", "mi_imputations": 3}, temp_project_store, threading.Event()))
+    assert out_mi_no_score.is_file()
+
+
+@pytest.mark.asyncio
+async def test_outputs_survivorship_get_and_put_unit(client: Any, temp_project_store: Any) -> None:
+    r0 = await client.get("/api/v1/outputs/survivorship")
+    assert r0.status_code == 200
+    assert r0.json()["config"]["enabled"] is False
+    assert r0.json()["preview"] == []
+
+    payload = {"enabled": True, "default_strategy": "fd_mpd", "source_priority": ["s1", "s2"], "column_strategies": {"email": "most_recent"}, "fd_groups": [["zip", "city"]], "conflict_audit": True}
+    r1 = await client.put("/api/v1/outputs/survivorship", json=payload)
+    assert r1.status_code == 200
+    assert r1.json()["config"] == payload
+    assert temp_project_store.read_config()["survivorship"] == payload

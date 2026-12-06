@@ -320,9 +320,9 @@ def _finish_job(ctx: JobContext, store: ProjectStore, *, backup: bool = False, a
     ctx.report_progress(100, 100)
 
 
-def _model_blocking_hash(con: Any, input_tables: Mapping[str, str], rules: Sequence[Any], *, link_type: str | None = None) -> str:
+def _model_blocking_hash(con: Any, input_tables: Mapping[str, str], rules: Sequence[Any], *, link_type: str | None = None, metablocking: Mapping[str, Any] | None = None) -> str:
     if any(bc.is_rule_enabled(r) and bc.extract_rule_sql(r) for r in rules):
-        return compute_blocking_hash(con, input_tables, rules, link_type=link_type)
+        return compute_blocking_hash(con, input_tables, rules, link_type=link_type, metablocking=metablocking)
     return "initial"
 
 

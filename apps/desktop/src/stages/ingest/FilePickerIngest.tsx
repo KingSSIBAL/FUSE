@@ -5,6 +5,13 @@ import { AlertTriangle, FileText, FolderOpen, Save, UploadCloud } from 'lucide-r
 import { open } from '@tauri-apps/plugin-dialog';
 import { isTauri } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { unwrap } from '@/api/client';
+import {
+  getProjectConfigApiV1ProjectsConfigGet,
+  ingestSourceApiV1SourcesPost,
+  updateSourceTruthColumnApiV1SourcesTruthColumnPut,
+  updateSourceUniqueIdApiV1SourcesUniqueIdPut,
+} from '@/api/generated/endpoints';
 import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
@@ -82,7 +89,7 @@ export function FilePickerIngest(): React.JSX.Element {
     if (!client) return;
     const isProjStale = captureGuard(), seq = ++loadSeqRef.current;
     try {
-      const srcs = (await client.get<{ sources?: Array<Record<string, unknown>> }>('/api/v1/projects/config'))?.sources ?? [];
+      const srcs = (unwrap(await getProjectConfigApiV1ProjectsConfigGet({ client }))?.sources ?? []) as unknown as Array<Record<string, unknown>>;
       if (isProjStale() || seq !== loadSeqRef.current) return;
       const hydrated: SourceFileItem[] = srcs.map((s, i) => {
         const name = asStr(s.name, `source_${String(i + 1)}`), p = asStr(s.file_path) || asStr(s.path) || name, truth = asStr(s.truth_col);
@@ -139,13 +146,13 @@ export function FilePickerIngest(): React.JSX.Element {
     const nextUid = uniqueIdCol.trim() || 'id', nextTruth = truthCol.trim() || null;
     savingDesigRef.current = true;
     try {
-      const srcs = (await client.get<{ sources?: Array<{ name: string }> }>('/api/v1/projects/config'))?.sources ?? [];
+      const srcs = (unwrap(await getProjectConfigApiV1ProjectsConfigGet({ client }))?.sources ?? []).filter((s): s is typeof s & { name: string } => typeof s?.name === 'string' && s.name.length > 0);
       if (isStale() || srcs.length === 0) return;
       const targets = reqSource ? srcs.filter((s) => s.name === reqSource) : srcs;
       if (targets.length === 0) return;
       for (const s of targets) {
-        if (sendUid) { await client.put('/api/v1/sources/unique-id', { source_name: s.name, unique_id_col: nextUid }); if (isStale()) return; }
-        if (sendTruth) { await client.put('/api/v1/sources/truth-column', { source_name: s.name, truth_col: nextTruth }); if (isStale()) return; }
+        if (sendUid) { await updateSourceUniqueIdApiV1SourcesUniqueIdPut({ source_name: s.name, unique_id_col: nextUid }, { client }); if (isStale()) return; }
+        if (sendTruth) { await updateSourceTruthColumnApiV1SourcesTruthColumnPut({ source_name: s.name, truth_col: nextTruth }, { client }); if (isStale()) return; }
       }
       for (const queryKey of [queryKeys.projects.config(), queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.tables.all]) {
         void queryClient.invalidateQueries({ queryKey });
@@ -188,12 +195,12 @@ export function FilePickerIngest(): React.JSX.Element {
           const item: SourceFileItem = { ...entry.item, uniqueIdCol: entry.uniqueIdCol, truthCol: entry.truthCol ?? '' };
           const normP = normalizePath(item.path);
           try {
-            const res = await client.post<{ job_id?: string }>('/api/v1/sources', {
+            const res = unwrap(await ingestSourceApiV1SourcesPost({
               name: item.name,
               file_path: item.path,
               unique_id_col: entry.uniqueIdCol,
               truth_col: entry.truthCol,
-            });
+            }, { client }));
             if (isStale()) return;
             if (res?.job_id && !isTermJob(useJobStore.getState().jobs[res.job_id]?.status)) {
               queuedJobIds.push(res.job_id);

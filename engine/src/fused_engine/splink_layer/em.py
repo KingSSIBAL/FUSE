@@ -31,8 +31,6 @@ if TYPE_CHECKING:
 type _Rule = str | _c.BlockingRuleCreator
 type _Rec = dict[str, Any]
 type _Con = duckdb.DuckDBPyConnection
-type _SavedLevelPrior = tuple[Any, Any, Any, list[Any]]
-
 logger = logging.getLogger(__name__)
 SPLINK_BLOCKING_ANALYSIS_LOCK = _c.SPLINK_BLOCKING_ANALYSIS_LOCK
 PROB_EPSILON: float = 1e-6
@@ -241,7 +239,13 @@ def _clamp(val: float) -> float:
     return max(PROB_EPSILON, min(1.0 - PROB_EPSILON, float(val)))
 
 
+def _is_fixed_m(lv: Any) -> bool:
+    return bool(lv.get("fix_m_probability", False)) if isinstance(lv, Mapping) else bool(getattr(lv, "_fix_m_probability", False))
+
+
 def _raw_level_m(lv: Any) -> Any:
+    if isinstance(lv, Mapping):
+        return lv.get("m_probability")
     raw = getattr(lv, "_m_probability", None)
     if raw is not None:
         return raw
@@ -262,8 +266,8 @@ def _parse_fixed_values(fixed_lvs: Sequence[Any], total_levels: int, cname: str)
 
 
 def _validate_fixed_levels(nn: Sequence[Any], cname: str) -> tuple[list[tuple[Any, float]], list[Any], float]:
-    fixed_lvs = [lv for lv in nn if getattr(lv, "_fix_m_probability", False)]
-    unfixed = [lv for lv in nn if not getattr(lv, "_fix_m_probability", False)]
+    fixed_lvs = [lv for lv in nn if _is_fixed_m(lv)]
+    unfixed = [lv for lv in nn if not _is_fixed_m(lv)]
     if not fixed_lvs:
         return [], unfixed, 0.0
     fixed = _parse_fixed_values(fixed_lvs, len(nn), cname)
@@ -307,48 +311,46 @@ def _project_bounded_simplex(weights: Sequence[float], total_mass: float, floor:
     return _waterfill_simplex(w, float(total_mass), floor)
 
 
-def _clamp_level_u(lv: Any) -> None:
-    raw_u = getattr(lv, "_u_probability", None)
-    _, u = _c.safe_level_probabilities(lv)
-    if u is not None and _is_finite_num(u) and (raw_u is None or _is_finite_num(raw_u)):
-        _c.set_level_probability(lv, "u", _clamp(u))
+def _clamp_level_dict_u(lv: Mapping[str, Any]) -> dict[str, Any]:
+    ld = dict(lv)
+    if not ld.get("is_null_level") and _is_finite_num(u := ld.get("u_probability")):
+        ld["u_probability"] = _clamp(float(u))
+    return ld
 
 
-def _unfixed_clamp_m(lv: Any) -> float | None:
-    raw = _raw_level_m(lv)
-    if _is_finite_num(raw):
-        return float(raw)
-    if isinstance(raw, str):
-        m_val = _c.safe_level_probabilities(lv, raw=False)[0]
-        if _is_finite_num(m_val):
-            return float(m_val)
-    return None
-
-
-def _clamp_comparison_levels(comp: Any) -> None:
-    levels = list(getattr(comp, "comparison_levels", ()))
-    for lv in levels:
-        _clamp_level_u(lv)
-    nn = [lv for lv in levels if not getattr(lv, "is_null_level", False)]
-    if any(getattr(lv, "_fix_m_probability", False) for lv in nn):
-        _, unfixed, fixed_mass = _validate_fixed_levels(nn, str(getattr(comp, "output_column_name", None) or ""))
-        m_vals = [_unfixed_clamp_m(lv) for lv in unfixed]
-        if unfixed and all(v is not None for v in m_vals):
-            projected = _project_bounded_simplex([v for v in m_vals if v is not None], max(len(unfixed) * PROB_EPSILON, 1.0 - fixed_mass))
+def _clamp_comparison_levels(comp: Mapping[str, Any]) -> dict[str, Any]:
+    cd = dict(comp)
+    if not isinstance(raw_levels := cd.get("comparison_levels"), list):
+        return cd
+    levels = [_clamp_level_dict_u(lv) if isinstance(lv, Mapping) else lv for lv in raw_levels]
+    nn = [lv for lv in levels if isinstance(lv, dict) and not lv.get("is_null_level")]
+    if any(_is_fixed_m(lv) for lv in nn):
+        _, unfixed, fixed_mass = _validate_fixed_levels(nn, str(cd.get("output_column_name") or ""))
+        if unfixed and any(_is_finite_num(lv.get("m_probability")) for lv in unfixed):
+            m_vals = [float(lv["m_probability"]) if _is_finite_num(lv.get("m_probability")) else 0.0 for lv in unfixed]
+            projected = _project_bounded_simplex(m_vals, max(len(unfixed) * PROB_EPSILON, 1.0 - fixed_mass))
             for lv, prob in zip(unfixed, projected, strict=True):
-                _c.set_level_probability(lv, "m", prob)
-        return
-    for lv in levels:
-        raw_m = getattr(lv, "_m_probability", None)
-        m, _ = _c.safe_level_probabilities(lv)
-        if m is not None and _is_finite_num(m) and (raw_m is None or _is_finite_num(raw_m)):
-            _c.set_level_probability(lv, "m", _clamp(m))
+                lv["m_probability"] = prob
+    else:
+        for lv in nn:
+            if _is_finite_num(m := lv.get("m_probability")):
+                lv["m_probability"] = _clamp(float(m))
+    cd["comparison_levels"] = levels
+    return cd
 
 
-def clamp_linker_probabilities(linker: Linker) -> None:
-    _c.clamp_linker_prior(linker)
-    for comp in getattr(_c.get_settings_obj(linker), "comparisons", None) or ():
-        _clamp_comparison_levels(comp)
+def clamp_linker_probabilities(linker: Linker) -> Linker:
+    raw = _c.linker_settings_dict(linker)
+    overrides: dict[str, Any] = {}
+    if _is_finite_num(p := raw.get("probability_two_random_records_match")):
+        clamped_p = max(1e-9, min(1.0 - 1e-9, float(p)))
+        if clamped_p != float(p):
+            overrides["probability_two_random_records_match"] = clamped_p
+    if isinstance(comps := raw.get("comparisons"), list):
+        patched = [_clamp_comparison_levels(c) if isinstance(c, Mapping) else c for c in comps]
+        if patched != comps:
+            overrides["comparisons"] = patched
+    return cast("Linker", _c.clone_linker_with_settings(linker, **overrides)) if overrides else linker
 
 
 def probe_em_rule_pair_count(linker: Any, blocking_rule: _Rule, record_sample_proportion: float) -> float | None:
@@ -387,11 +389,11 @@ def probe_em_rule_pair_count(linker: Any, blocking_rule: _Rule, record_sample_pr
         _c.drop_created_tables(con, linker, before)
 
 
-def estimate_u_using_random_sampling(linker: Linker, max_pairs: int | float = 5_000_000, seed: int | None = 42, **kw: Any) -> None:
+def estimate_u_using_random_sampling(linker: Linker, max_pairs: int | float = 5_000_000, seed: int | None = 42, **kw: Any) -> Linker:
     before, con = _c.splink_table_names(linker), _c.get_linker_duckdb_con(linker)
     try:
         linker.training.estimate_u_using_random_sampling(max_pairs=float(max(1, max_pairs)), seed=seed, min_count_per_level=int(kw.get("min_count_per_level", 10)), num_chunks=int(kw.get("num_chunks", 1)))
-        clamp_linker_probabilities(linker)
+        return clamp_linker_probabilities(linker)
     finally:
         if con is not None:
             _c.drop_created_tables(con, linker, before)
@@ -427,7 +429,7 @@ def _run_em_branch(linker: Linker, norm_rule: Any, ek: _Rec) -> Any:
         raise ValueError(f"Splink training exception: {e}") from e
 
 
-def estimate_parameters_using_expectation_maximisation(linker: Linker, blocking_rule: _Rule | None = None, **kw: Any) -> Any:
+def estimate_parameters_using_expectation_maximisation(linker: Linker, blocking_rule: _Rule | None = None, **kw: Any) -> tuple[Any, Linker]:
     if (rule := blocking_rule if blocking_rule is not None else kw.get("training_rule")) is None:
         raise ValueError("A blocking_rule or training_rule must be provided for EM estimation.")
     built = _build_blocking_rule_creator(rule)
@@ -439,9 +441,8 @@ def estimate_parameters_using_expectation_maximisation(linker: Linker, blocking_
         for norm_rule in branches:
             if (branch_sess := _run_em_branch(work_linker, norm_rule, ek)) is not None:
                 sess = branch_sess
-        _c.sync_trained_linker_params(work_linker, linker)
-        clamp_linker_probabilities(linker)
-        return sess
+        updated = cast("Linker", _c.sync_trained_linker_params(work_linker, linker))
+        return sess, clamp_linker_probabilities(updated)
     finally:
         if con is not None:
             _c.drop_created_tables(con, linker, before)
@@ -508,34 +509,6 @@ def _prepare_positive_labels_target(con: _Con, tbl: str, te: str, cnames: set[st
     return pos_tbl, pos_tbl, pos_cnt
 
 
-def _snapshot_level_priors(nn_list: Sequence[Sequence[Any]]) -> tuple[list[_SavedLevelPrior], list[list[float | None]]]:
-    saved: list[_SavedLevelPrior] = []
-    priors: list[list[float | None]] = []
-    for nn in nn_list:
-        comp_priors: list[float | None] = []
-        for lv in nn:
-            dict_p = (getattr(lv, "_comparison_level_dict", None) or {}).get("m_probability")
-            trained_p = list(getattr(lv, "_trained_m_probabilities", None) or ())
-            saved.append((lv, getattr(lv, "_m_probability", None), dict_p, trained_p))
-            comp_priors.append(_c.safe_level_probabilities(lv, raw=False)[0])
-        priors.append(comp_priors)
-    return saved, priors
-
-
-def _restore_level_priors(saved_priors: Sequence[_SavedLevelPrior]) -> None:
-    for lv, raw_p, dict_p, trained_p in saved_priors:
-        with contextlib.suppress(Exception):
-            lv.m_probability = raw_p
-        if isinstance(ns := getattr(lv, "__dict__", None), dict):
-            ns["_m_probability"] = raw_p
-            ns["_trained_m_probabilities"] = trained_p
-        if isinstance(d := getattr(lv, "_comparison_level_dict", None), dict):
-            if dict_p is not None:
-                d["m_probability"] = dict_p
-            else:
-                d.pop("m_probability", None)
-
-
 def _shrink_level_m(c_k: float, n_c: float, reg: float, alpha_0: float) -> float:
     if n_c <= 0.0:
         return reg
@@ -544,35 +517,36 @@ def _shrink_level_m(c_k: float, n_c: float, reg: float, alpha_0: float) -> float
     return (c_k + alpha_0 * reg) / (n_c + alpha_0)
 
 
-def _shrink_comparison_m(comp: Any, nn: Sequence[Any], pr: Sequence[float | None], *, has_mu: bool, level_counts: Mapping[tuple[str, int], float], comp_counts: Mapping[str, float], pos_cnt: int, alpha_0: float) -> None:
-    cname = str(getattr(comp, "output_column_name", None) or "")
+def _shrink_comparison_m_dict(
+    comp_d: Mapping[str, Any], cv_vals: Sequence[int], pr: Sequence[float | None], *, has_mu: bool, level_counts: Mapping[tuple[str, int], float], comp_counts: Mapping[str, float], pos_cnt: int, alpha_0: float
+) -> dict[str, Any]:
+    cd = dict(comp_d)
+    raw_levels = cd.get("comparison_levels")
+    if not isinstance(raw_levels, list):
+        return cd
+    levels = [dict(lv) if isinstance(lv, Mapping) else lv for lv in raw_levels]
+    nn = [lv for lv in levels if isinstance(lv, dict) and not lv.get("is_null_level")]
+    cname = str(cd.get("output_column_name") or "")
     n_c = comp_counts.get(cname, 0.0) if has_mu else float(pos_cnt)
     _, unfixed_lvs, sum_fixed = _validate_fixed_levels(nn, cname)
     if not unfixed_lvs:
-        return
-    unfixed = [(lv, pv) for lv, pv in zip(nn, pr, strict=True) if not getattr(lv, "_fix_m_probability", False)]
+        cd["comparison_levels"] = levels
+        return cd
+    unfixed = [(lv, cv, pv) for lv, cv, pv in zip(nn, cv_vals, pr, strict=True) if not _is_fixed_m(lv)]
     residual_mass = max(len(unfixed) * PROB_EPSILON, 1.0 - sum_fixed)
-    raw_regs = [float(pv) if pv is not None and _is_finite_num(pv) and pv > 0.0 else (1.0 / len(unfixed)) for _, pv in unfixed]
+    raw_regs = [float(pv) if pv is not None and _is_finite_num(pv) and pv > 0.0 else (1.0 / len(unfixed)) for _, _, pv in unfixed]
     reg_sum = sum(raw_regs)
     norm_regs = [r / reg_sum for r in raw_regs] if reg_sum > 0.0 else [1.0 / len(unfixed)] * len(unfixed)
-    counts = [0.0] * len(unfixed) if n_c <= 0.0 else [level_counts.get((cname, int(getattr(lv, "comparison_vector_value", -1))), 0.0) if has_mu else n_c * float(_c.safe_level_probabilities(lv, raw=True)[0] or 0.0) for lv, _ in unfixed]
+    counts = [0.0] * len(unfixed) if n_c <= 0.0 else [level_counts.get((cname, cv), 0.0) if has_mu else n_c * float(_c.safe_level_probabilities(lv)[0] or 0.0) for lv, cv, _ in unfixed]
     n_unfixed = sum(counts)
     raw_post = [_shrink_level_m(c_k, n_unfixed, nreg, alpha_0) for c_k, nreg in zip(counts, norm_regs, strict=True)]
-    projected = _project_bounded_simplex(raw_post, residual_mass)
-    for (lv, _), prob in zip(unfixed, projected, strict=True):
-        _c.set_level_probability(lv, "m", prob)
-        if isinstance(ns := getattr(lv, "__dict__", None), dict) and "_trained_m_probabilities" in ns:
-            ns["_trained_m_probabilities"] = [{"probability": prob, "description": "estimate m from pairwise labels", "m_or_u": "m"}]
+    for (lv, _, _), prob in zip(unfixed, _project_bounded_simplex(raw_post, residual_mass), strict=True):
+        lv["m_probability"] = prob
+    cd["comparison_levels"] = levels
+    return cd
 
 
-def _apply_dirichlet_m_shrinkage(
-    comps: Sequence[Any], nn_list: Sequence[Sequence[Any]], priors: Sequence[Sequence[float | None]], *, has_mu: bool, level_counts: Mapping[tuple[str, int], float], comp_counts: Mapping[str, float], pos_cnt: int, alpha_0: float
-) -> None:
-    for comp, nn, pr in zip(comps, nn_list, priors, strict=True):
-        _shrink_comparison_m(comp, nn, pr, has_mu=has_mu, level_counts=level_counts, comp_counts=comp_counts, pos_cnt=pos_cnt, alpha_0=alpha_0)
-
-
-def estimate_m_from_pairwise_labels(linker: Linker, labels_table_name: str | None = None, **kw: Any) -> None:
+def estimate_m_from_pairwise_labels(linker: Linker, labels_table_name: str | None = None, **kw: Any) -> Linker:
     alpha_0 = float(kw.get("alpha_0", 20.0))
     con, tbl, te, cnames, ecols, pos_cnt, need_alias = _chk_lbls(linker, labels_table_name or kw.get("labels_table"))
     before = _c.splink_table_names(linker)
@@ -581,18 +555,16 @@ def estimate_m_from_pairwise_labels(linker: Linker, labels_table_name: str | Non
     try:
         tgt, pos_tbl, pos_cnt = _prepare_positive_labels_target(con, tbl, te, cnames, ecols, pos_cnt, need_alias)
         nn_list = [[lv for lv in getattr(c, "comparison_levels", ()) if not getattr(lv, "is_null_level", False)] for c in comps]
-        saved_priors, priors = _snapshot_level_priors(nn_list)
+        priors = [[_c.safe_level_probabilities(lv, raw=False)[0] for lv in nn] for nn in nn_list]
+        cv_lists = [[int(getattr(lv, "comparison_vector_value", -1)) for lv in nn] for nn in nn_list]
         for comp, nn in zip(comps, nn_list, strict=True):
             _validate_fixed_levels(nn, str(getattr(comp, "output_column_name", None) or ""))
-        try:
-            cast("Any", linker.training).estimate_m_from_pairwise_labels(tgt)
-            has_mu, level_counts, comp_counts = _read_mu_nonnull_counts(con, linker, before)
-            if pos_cnt > 0:
-                _apply_dirichlet_m_shrinkage(comps, nn_list, priors, has_mu=has_mu, level_counts=level_counts, comp_counts=comp_counts, pos_cnt=pos_cnt, alpha_0=alpha_0)
-            clamp_linker_probabilities(linker)
-        except Exception:
-            _restore_level_priors(saved_priors)
-            raise
+        cast("Any", linker.training).estimate_m_from_pairwise_labels(tgt)
+        has_mu, level_counts, comp_counts = _read_mu_nonnull_counts(con, linker, before)
+        if pos_cnt > 0 and isinstance(comp_dicts := _c.linker_settings_dict(linker).get("comparisons"), list):
+            patched = [_shrink_comparison_m_dict(cd, cvs, pr, has_mu=has_mu, level_counts=level_counts, comp_counts=comp_counts, pos_cnt=pos_cnt, alpha_0=alpha_0) for cd, cvs, pr in zip(comp_dicts, cv_lists, priors, strict=True)]
+            linker = cast("Linker", _c.clone_linker_with_settings(linker, comparisons=patched))
+        return clamp_linker_probabilities(linker)
     finally:
         drop_rel(con, pos_tbl)
         _c.drop_created_tables(con, linker, before)

@@ -317,7 +317,8 @@ async def test_settings_null_seed_fallback_and_febrl3_split_load(client: AsyncCl
         active = get_optional_store()
         assert active is not None
         for src_entry in active.read_config()["sources"]:
-            assert Path(src_entry["file_path"]).exists()
+            src_p = Path(src_entry["file_path"])
+            assert (src_p if src_p.is_absolute() else active.project_dir / src_p).exists()
     finally:
         if (active := get_optional_store()) is not None and active is not temp_project_store:
             job_manager.cancel_store_jobs(active)
