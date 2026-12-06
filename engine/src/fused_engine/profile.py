@@ -69,7 +69,42 @@ _NEG_NAMES: dict[str, tuple[str, ...]] = {
 }
 _NORM_RAW = "email:trim lower|phone:trim phone_e164|person_name:trim strip_accents title double_metaphone|date:trim date_iso|datetime:trim date_iso|url:trim lower|ip_address:trim lower|postal_code:trim upper|numeric_id:trim|uuid:trim lower|boolean:trim lower|categorical:trim upper|free_text:trim collapse_spaces|address:trim title collapse_spaces|company_name:trim strip_accents upper|numeric:trim|unknown:"
 _NORMS: dict[str, list[str]] = {k: v.split() for part in _NORM_RAW.split("|") for k, v in [part.split(":", 1)]}
-_NUM_TOKENS = ("INT", "FLOAT", "DOUBLE", "DECIMAL", "NUMERIC", "REAL", "HUGEINT")
+_FLOAT_TYPES = frozenset({"FLOAT", "FLOAT4", "FLOAT8", "DOUBLE", "DOUBLE PRECISION", "REAL"})
+_INT_TYPES = frozenset(
+    {
+        "TINYINT",
+        "SMALLINT",
+        "INTEGER",
+        "INT",
+        "BIGINT",
+        "HUGEINT",
+        "UTINYINT",
+        "USMALLINT",
+        "UINTEGER",
+        "UBIGINT",
+        "UHUGEINT",
+        "INT1",
+        "INT2",
+        "INT4",
+        "INT8",
+        "INT16",
+        "INT32",
+        "INT64",
+        "INT128",
+        "UINT8",
+        "UINT16",
+        "UINT32",
+        "UINT64",
+        "UINT128",
+        "SHORT",
+        "LONG",
+        "SIGNED",
+    }
+)
+_DEC_TYPES = frozenset({"DECIMAL", "NUMERIC", "DEC"})
+_TEMPORAL_TYPES = frozenset({"DATE", "TIMESTAMP", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS", "TIMESTAMP_US", "DATETIME"})
+_TIME_TYPES = frozenset({"TIME", "TIMETZ", "TIME WITH TIME ZONE", "TIME WITHOUT TIME ZONE"})
+_BOOL_TYPES = frozenset({"BOOL", "BOOLEAN"})
 
 
 @dataclass
@@ -242,16 +277,24 @@ def invalidate_profile_cache(con: duckdb.DuckDBPyConnection, source_name: str, p
     return ok
 
 
+def _scalar_base_type(dtype: str) -> str:
+    u = dtype.strip().upper()
+    if "[" in u or "]" in u:
+        return ""
+    return u.split("(", 1)[0].strip()
+
+
 def is_float_type(dtype: str) -> bool:
-    return any(t in dtype.upper() for t in ("FLOAT", "DOUBLE", "REAL"))
+    return _scalar_base_type(dtype) in _FLOAT_TYPES
 
 
 def is_numeric_type(dtype: str) -> bool:
-    return is_float_type(u := dtype.upper()) or any(t in u for t in ("INT", "DECIMAL", "NUMERIC", "HUGEINT"))
+    base = _scalar_base_type(dtype)
+    return base in _FLOAT_TYPES or base in _INT_TYPES or base in _DEC_TYPES
 
 
 def is_temporal_type(dtype: str) -> bool:
-    return any(t in dtype.upper() for t in ("DATE", "TIMESTAMP"))
+    return _scalar_base_type(dtype) in _TEMPORAL_TYPES
 
 
 def _try_rows(cur: duckdb.DuckDBPyConnection, sql: str) -> list[Any]:
@@ -485,14 +528,8 @@ def evaluate_column_name_heuristics(column_name: str) -> dict[str, float]:
     return scores
 
 
-def _score_values(values: list[Any], dtype: str, total_count: int, distinct_count: int, avg_length: float | None) -> dict[str, float]:  # noqa: C901  # ponytail: split when next touched
-    if not (vs := [str(v).strip() for v in values if v is not None and str(v).strip() != ""]):
-        return {}
-    n, udt, p = len(vs), dtype.upper(), COMPILED_PATTERNS
-    if any(t in udt for t in ("DATE", "TIMESTAMP", "TIME")):
-        return {"date": 0.95}
-    if "BOOL" in udt:
-        return {"boolean": 0.95}
+def _score_text_patterns(vs: list[str], dtype: str, total_count: int, distinct_count: int, avg_length: float | None) -> dict[str, float]:
+    n, p = len(vs), COMPILED_PATTERNS
     sc: dict[str, float] = {k: sum(1 for v in vs if p[k].match(v)) / n for k in ("email", "phone", "url", "ip_address", "postal_code", "uuid")}
     sc["date"] = sum(1 for v in vs if p["date_iso"].match(v) or p["date_us"].match(v) or p["date_eu"].match(v)) / n
     bool_set = {"true", "false", "0", "1", "yes", "no", "t", "f", "y", "n"}
@@ -505,8 +542,21 @@ def _score_values(values: list[Any], dtype: str, total_count: int, distinct_coun
     if (nid := sum(1 for v in vs if p["numeric_id"].match(v)) / n) >= 0.8:
         dr = distinct_count / max(total_count, 1) if total_count > 0 else 1.0
         sc["numeric_id"] = nid * (0.8 if dr > 0.5 else 0.5)
-    if any(t in udt for t in _NUM_TOKENS):
+    if is_numeric_type(dtype):
         sc["numeric"] = 0.75 if sc.get("numeric_id", 0.0) >= 0.8 else 0.85
+    return sc
+
+
+def _score_values(values: list[Any], dtype: str, total_count: int, distinct_count: int, avg_length: float | None) -> dict[str, float]:
+    if not (vs := [str(v).strip() for v in values if v is not None and str(v).strip() != ""]):
+        return {}
+    base = _scalar_base_type(dtype)
+    if is_temporal_type(dtype) or base in _TIME_TYPES:
+        return {"date": 0.95}
+    if base in _BOOL_TYPES:
+        return {"boolean": 0.95}
+    sc = _score_text_patterns(vs, dtype, total_count, distinct_count, avg_length)
+    n = len(vs)
     if (distinct_count > 0 and (distinct_count <= 25 or (total_count > 50 and distinct_count / total_count < 0.15))) or (len(set(vs)) <= 5 and n >= 3):
         sc["categorical"] = 0.75
     if (avg_length if avg_length is not None else sum(len(v) for v in vs) / n) > 35 and sum(1 for v in vs if " " in v) / n > 0.6:
@@ -570,7 +620,7 @@ def suggest_semantic_type(
         with contextlib.suppress(Exception):
             ve, ce = su.escape_identifier(f"src_{source_name}"), su.escape_identifier(column_name)
             samples = [r[0] for r in cur.execute(f"SELECT cast({ce} as varchar) FROM {ve} WHERE {ce} IS NOT NULL USING SAMPLE reservoir(100 ROWS) REPEATABLE ({int(seed)})").fetchall() if r[0] is not None]  # noqa: S608
-    ns, vs, is_num = evaluate_column_name_heuristics(column_name), _score_values(samples, dtype, total_count, distinct_count, avg_length), any(t in dtype.upper() for t in _NUM_TOKENS)
+    ns, vs, is_num = evaluate_column_name_heuristics(column_name), _score_values(samples, dtype, total_count, distinct_count, avg_length), is_numeric_type(dtype)
     combined, rules = dict[str, float](), list[str]()
     for sem in set(NAME_HEURISTICS) | set(vs):
         combined[sem], r = _combine_pair(sem, ns.get(sem, 0.0), vs.get(sem, 0.0), is_num, bool(samples))

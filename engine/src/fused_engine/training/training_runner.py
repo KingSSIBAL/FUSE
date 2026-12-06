@@ -250,7 +250,6 @@ def _run_em_sessions(ctx: JobContext, linker: Any, rules: list[str], init_cnt: i
         try:
             res = pkg.estimate_parameters_using_expectation_maximisation(linker, training_rule=rule, fix_u_probabilities=fix_u, estimate_without_term_frequencies=est_no_tf, max_pairs=rule_max, record_sample_proportion=em_prop)
             sess, linker = res if isinstance(res, tuple) and len(res) == 2 else (res, linker)
-            linker = cast("Any", _st.clamp_linker_probabilities(linker)) or linker
             ok += 1
             if (entry := _capture_em_session_entry(sess, idx, rule)) is not None:
                 session_entries.append(entry)
@@ -262,8 +261,9 @@ def _run_em_sessions(ctx: JobContext, linker: Any, rules: list[str], init_cnt: i
                 raise ValueError(f"EM training failed on rule '{rule}'. The dataset or sample size may be too small: {err}") from err
     if ok == 0 and last_err is not None:
         raise ValueError(f"All EM training sessions failed. Sample size or candidate pair counts too small: {last_err}") from last_err
+    charts_payload = _build_session_charts_payload(linker, session_entries)
     linker = cast("Any", _st.clamp_linker_probabilities(linker)) or linker
-    return _build_session_charts_payload(linker, session_entries), linker
+    return charts_payload, linker
 
 
 def _extract_settings_tf_columns(settings_dict: Mapping[str, Any]) -> list[str]:

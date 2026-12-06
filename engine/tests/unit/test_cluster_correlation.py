@@ -173,12 +173,13 @@ def test_multisource_whitespace_case_and_all_singletons() -> None:
         rows = con.execute("SELECT unique_id, cluster_id FROM ms_norm ORDER BY unique_id").fetchall()
         assert rows[0][1] == rows[1][1]
 
-        # Negative threshold with 2-node positive edge and seed sensitivity on symmetric tie
-        _register_graph(con, ["u1", "u2", "u3", "u4"], [("u1", "u2", -0.5), ("u3", "u4", 5.0)])
+        # Negative threshold: above-threshold edge (-0.5 >= -1.0) merges (excess +0.5 > 0); sub-threshold (-1.5 < -1.0) stays split
+        _register_graph(con, ["u1", "u2", "u3", "u4", "u5", "u6"], [("u1", "u2", -0.5), ("u3", "u4", 5.0), ("u5", "u6", -1.5)])
         cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_neg2", threshold_match_weight=-1.0, seed=42)
         cneg = _cluster_map(con, "t_neg2")
-        assert cneg["u1"] != cneg["u2"]
+        assert cneg["u1"] == cneg["u2"]
         assert cneg["u3"] == cneg["u4"]
+        assert cneg["u5"] != cneg["u6"]
     finally:
         con.close()
 
@@ -200,7 +201,7 @@ def test_leiden_directed_resolution_cweight_boundaries_and_fallback_exact_limits
 
         # 3) ML overwrite & c_weight scaling above _MIN_CONSTRAINT_WEIGHT (kills iu<iv->iu>iv and abs_sum mutants via 3rd node d)
         _register_graph(con, ["a", "b", "c", "d"], [("a", "b", -100_000.0), ("a", "c", 12_000.0), ("b", "c", -11_000.0), ("c", "d", 500.0), ("b", "d", -600.0)])
-        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_cw", threshold_match_weight=-200_000.0, resolution=1.0, must_link_pairs=[("a", "b")], seed=42)
+        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_cw", threshold_match_weight=0.0, resolution=1.0, must_link_pairs=[("a", "b")], seed=42)
         ccw = _cluster_map(con, "t_cw")
         assert ccw["a"] == ccw["b"] == ccw["c"]
         assert ccw["d"] != ccw["a"]
@@ -262,8 +263,8 @@ def test_leiden_cl_objective_reverse_ml_merge_and_fastpath_guard() -> None:
         assert crev["0"] == crev["z"]
         assert crev["0"] != crev["1"]
 
-        # 9) Missing-edge default weight 0.0 (vs +/-1.0 mutant) in _prefer_side_u; x keeps a & b connected after CL subtraction
-        _register_graph(con, ["a", "b", "n1", "n2", "p", "q", "x"], [("a", "x", 9.0), ("x", "b", 9.0), ("q", "a", 0.5), ("p", "b", 0.5), ("n1", "a", -0.5), ("n2", "b", -0.5)])
+        # 9) Missing-edge default excess 0.0 (vs +/-1.0 mutant) in _prefer_side_u; x keeps component connected after CL subtraction
+        _register_graph(con, ["a", "b", "n1", "n2", "p", "q", "x"], [("a", "x", 9.0), ("x", "b", 9.0), ("q", "a", 0.5), ("p", "b", 0.5), ("n1", "x", 1.0), ("n2", "x", 1.0), ("n1", "a", -1.5), ("n2", "b", -1.5)])
         cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_def0", threshold_match_weight=-1.0, cannot_link_pairs=[("a", "b")], max_component_edges=2, seed=42)
         cdef0 = _cluster_map(con, "t_def0")
         assert cdef0["q"] == cdef0["n2"] == cdef0["a"]
@@ -332,7 +333,14 @@ def test_oom_fallback_to_connected_components_and_cl_guard() -> None:
 def test_negative_weight_pair_at_negative_threshold_splits_unless_must_link() -> None:
     con = duckdb.connect(":memory:")
     try:
+        # Above-threshold negative weight (-1.5 >= -2.0 -> excess +0.5 > 0) merges
         _register_graph(con, ["a", "b"], [("a", "b", -1.5)])
+        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="out_merge", threshold_match_weight=-2.0, seed=42)
+        cmap_merge = _cluster_map(con, "out_merge")
+        assert cmap_merge["a"] == cmap_merge["b"]
+
+        # Sub-threshold negative weight (-2.5 < -2.0 -> excess -0.5 < 0) splits unless must-link
+        _register_graph(con, ["a", "b"], [("a", "b", -2.5)])
         cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="out_split", threshold_match_weight=-2.0, seed=42)
         cmap_split = _cluster_map(con, "out_split")
         assert cmap_split["a"] != cmap_split["b"]
@@ -340,6 +348,32 @@ def test_negative_weight_pair_at_negative_threshold_splits_unless_must_link() ->
         cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="out_ml", threshold_match_weight=-2.0, must_link_pairs=[("a", "b")], seed=42)
         cmap_ml = _cluster_map(con, "out_ml")
         assert cmap_ml["a"] == cmap_ml["b"]
+    finally:
+        con.close()
+
+
+def test_correlation_clustering_optimizes_threshold_shifted_excess() -> None:
+    """Verify F-070: Leiden CPM optimizes shifted excess (w - tau) for both tau > 0 and tau < 0."""
+    con = duckdb.connect(":memory:")
+    try:
+        # 1) tau = 4.0 > 0: sub-threshold positive edges (w = 1.0 < 4.0 -> excess -3.0) repel and split two cliques bridged by one edge at 4.1
+        left = ["a0", "a1", "a2"]
+        right = ["b0", "b1", "b2"]
+        edges = [(left[i], left[j], 8.0) for i in range(3) for j in range(i + 1, 3)]
+        edges += [(right[i], right[j], 8.0) for i in range(3) for j in range(i + 1, 3)]
+        edges += [("a0", "b0", 4.1), ("a1", "b1", 1.0), ("a2", "b2", 1.0), ("a1", "b2", 1.0), ("a2", "b1", 1.0)]
+        _register_graph(con, left + right, edges)
+        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_pos_tau", threshold_match_weight=4.0, resolution=0.25, seed=42)
+        cpos = _cluster_map(con, "t_pos_tau")
+        assert cpos["a0"] == cpos["a1"] == cpos["a2"]
+        assert cpos["b0"] == cpos["b1"] == cpos["b2"]
+        assert cpos["a0"] != cpos["b0"]
+
+        # 2) tau = -3.0 < 0: above-threshold negative clique (w = -1.0 >= -3.0 -> excess +2.0 > 0) stays merged
+        _register_graph(con, ["x0", "x1", "x2"], [("x0", "x1", -1.0), ("x1", "x2", -1.0), ("x0", "x2", -1.0)])
+        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_neg_tau", threshold_match_weight=-3.0, resolution=0.25, seed=42)
+        cneg = _cluster_map(con, "t_neg_tau")
+        assert cneg["x0"] == cneg["x1"] == cneg["x2"]
     finally:
         con.close()
 

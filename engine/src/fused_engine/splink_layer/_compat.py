@@ -174,6 +174,18 @@ def sync_trained_linker_params(src_linker: Any, dst_linker: Any) -> Any:
     return clone_linker_with_settings(dst_linker, **overrides) if overrides else dst_linker
 
 
+def blocked_label_projection_cols(linker: Any) -> list[str]:
+    """Return explicit ID, source, clerical_match_score, and match_key columns produced by `block_from_labels`."""
+    cis = getattr(get_settings_obj(linker), "column_info_settings", None)
+    uid_col = str(getattr(cis, "unique_id_column_name", None) or linker_uid_and_src_cols(linker, default_src=None)[0])
+    src_col = getattr(cis, "source_dataset_column_name", None)
+    cols = [f"{uid_col}_l", f"{uid_col}_r"]
+    if isinstance(src_col, str) and src_col:
+        cols.extend((f"{src_col}_l", f"{src_col}_r"))
+    cols.extend(("clerical_match_score", "match_key"))
+    return cols
+
+
 def linker_uid_and_src_cols(linker: Any, *, default_src: str | None = "source_dataset") -> tuple[str, str | None]:
     """Extract `(unique_id_column_name, source_dataset_column_name)` from `linker`'s settings object."""
     so = get_settings_obj(linker)

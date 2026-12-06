@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import math
 import random
+from typing import TYPE_CHECKING
 
 import pytest
 from hypothesis import given, settings
@@ -12,6 +13,9 @@ from hypothesis import strategies as st
 
 from fused_engine.cluster import incremental as inc_mod
 from fused_engine.cluster.incremental import SequentialEC2STMonitor, compute_prior_shift_bits, match_cluster_ids_hungarian, update_online_em_m_gated
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _sample_gamma_batch(rng: random.Random, n: int, *, drift: bool = False) -> list[list[float]]:
@@ -551,5 +555,121 @@ def test_drift_telemetry_persistence_short_batch_and_rollback() -> None:
             assert isinstance(dt2, dict)
             assert dt2["steps"] == 2
             assert dt2["online_em_accepted"] is False
+        finally:
+            con.close()
+
+
+def test_incremental_persisted_pair_id_matches_canonical_predict_hash(tmp_path: Path) -> None:
+    """Verify F-071: incremental_persist computes canonical pair_id matching splink_layer.predict.canonical_pair_id_sql."""
+    from fused_engine.cluster.incremental_persist import persist_incremental_results
+    from fused_engine.splink_layer.predict import canonical_pair_id_sql, compute_pool_flip_rate
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    with ProjectStore(tmp_path / "f071_proj") as store:
+        store.initialize_layout("F071")
+        with store.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
+        con = store.get_duckdb_cursor()
+        try:
+            con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR)")
+            # Reversed (l, r) ordering, uppercase/prefixed sources, and empty single-source names
+            con.execute(
+                "CREATE TABLE _fused_inc_edges_overlay AS "
+                "SELECT 'SRC_B' AS source_dataset_l, '2' AS unique_id_l, 'src_b:2' AS qual_uid_l, "
+                "'norm_a' AS source_dataset_r, '1' AS unique_id_r, 'norm_a:1' AS qual_uid_r, 5.0::DOUBLE AS match_weight, 0.97::DOUBLE AS match_probability "
+                "UNION ALL SELECT '', '9', '9', '', '3', '3', -2.0::DOUBLE, 0.2::DOUBLE"
+            )
+            persist_incremental_results(con, store, [{"unique_id": "src_b:2", "cluster_id": "c1"}], [], model_version="v0001", job_id="j_pid")
+            inc_pq = next(store.pairs_dir.glob("*/scored/v0001/incremental_edges.parquet"))
+            inc_rows = con.execute(f"SELECT pair_id, match_weight FROM read_parquet('{inc_pq.as_posix()}') ORDER BY match_weight DESC").fetchall()
+            ref_pq = tmp_path / "ref_pool.parquet"
+            pid_sql = canonical_pair_id_sql("source_dataset_l", "unique_id_l", "source_dataset_r", "unique_id_r")
+            con.execute(
+                f"COPY (SELECT source_dataset_l, unique_id_l, source_dataset_r, unique_id_r, match_weight, {pid_sql} AS pair_id FROM ("
+                "SELECT 'a' AS source_dataset_l, '1' AS unique_id_l, 'b' AS source_dataset_r, '2' AS unique_id_r, 5.0::DOUBLE AS match_weight "
+                "UNION ALL SELECT 'default', '3', 'default', '9', 3.0::DOUBLE"
+                f")) TO '{ref_pq.as_posix()}' (FORMAT PARQUET)"
+            )
+            ref_rows = con.execute(f"SELECT pair_id FROM read_parquet('{ref_pq.as_posix()}') ORDER BY match_weight DESC").fetchall()
+            assert [int(r[0]) for r in inc_rows] == [int(r[0]) for r in ref_rows]
+            flips, flip_rate = compute_pool_flip_rate(con, ref_pq, inc_pq, threshold_weight=0.0, prev_threshold_weight=0.0)
+            assert flips == 1
+            assert flip_rate == pytest.approx(0.5)
+        finally:
+            con.close()
+
+
+def test_drift_telemetry_prior_shift_small_batch_ec2st_and_online_em_estimator() -> None:
+    """Verify F-072: prior_shift_bits uses record counts, small batches avoid ref-vs-ref E-C2ST, and online_em_m_hat uses posterior-weighted match prob."""
+    from fused_engine.cluster.incremental_persist import persist_incremental_results
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    with ProjectStore(":memory:") as store:
+        store.initialize_layout("F072")
+        with store.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
+        con = store.get_duckdb_cursor()
+        try:
+            # 100 base records in clusters and 20 reference edges (10 matches p=0.95, 10 non-matches p=0.01)
+            con.execute("CREATE TABLE clusters AS SELECT ('c' || i)::VARCHAR AS cluster_id, ('u' || i)::VARCHAR AS unique_id FROM range(100) t(i)")
+            con.execute(
+                "CREATE TABLE scored_pairs AS "
+                "SELECT 'd' AS source_dataset_l, ('u' || i)::VARCHAR AS unique_id_l, 'd' AS source_dataset_r, ('u' || (i + 1))::VARCHAR AS unique_id_r, "
+                "CASE WHEN i < 10 THEN 4.5::DOUBLE ELSE -5.0::DOUBLE END AS match_weight, "
+                "CASE WHEN i < 10 THEN 0.95::DOUBLE ELSE 0.01::DOUBLE END AS match_probability "
+                "FROM range(20) t(i)"
+            )
+            # 1) Add 100 new records with only 2 healthy-match + 18 non-match edges (raw rate p>=0.5 is 0.10, posterior-weighted ~0.87)
+            con.execute(
+                "CREATE TABLE _fused_inc_edges_overlay AS "
+                "SELECT 'd' AS source_dataset_l, ('u' || (100 + i))::VARCHAR AS unique_id_l, ('u' || (100 + i))::VARCHAR AS qual_uid_l, "
+                "'d' AS source_dataset_r, ('u' || (101 + i))::VARCHAR AS unique_id_r, ('u' || (101 + i))::VARCHAR AS qual_uid_r, "
+                "CASE WHEN i < 2 THEN 4.5::DOUBLE ELSE -5.0::DOUBLE END AS match_weight, "
+                "CASE WHEN i < 2 THEN 0.95::DOUBLE ELSE 0.01::DOUBLE END AS match_probability "
+                "FROM range(20) t(i)"
+            )
+            telem_prior: dict[str, object] = {}
+            new_100 = [{"unique_id": f"u{100 + i}", "cluster_id": f"c{100 + i}"} for i in range(100)]
+            persist_incremental_results(con, store, new_100, [], model_version="v0001", job_id="j_f072_1", telemetry_out=telem_prior)
+            dt1 = telem_prior["drift_telemetry"]
+            assert isinstance(dt1, dict)
+            # 100 -> 200 records => log2(100/200) = -1.0 bits (NOT edge counts)
+            assert dt1["prior_shift_bits"] == pytest.approx(-1.0, abs=1e-3)
+            # Posterior-weighted m_hat avoids false shock-gate under 90% non-match candidate dilution
+            assert dt1["online_em_accepted"] is True
+            assert float(dt1["online_em_m_hat"]) > 0.7
+
+            # 2) Small shifted batch (size 2 < 4) against high-weight reference detects shift instead of training ref-vs-ref
+            con.execute(
+                "CREATE OR REPLACE TABLE scored_pairs AS "
+                "SELECT 'd' AS source_dataset_l, ('r' || i)::VARCHAR AS unique_id_l, 'd' AS source_dataset_r, ('s' || i)::VARCHAR AS unique_id_r, "
+                "5.0::DOUBLE AS match_weight, 0.97::DOUBLE AS match_probability FROM range(20) t(i)"
+            )
+            con.execute(
+                "CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS "
+                "SELECT 'd' AS source_dataset_l, 'sb1' AS unique_id_l, 'sb1' AS qual_uid_l, 'd' AS source_dataset_r, 'sb2' AS unique_id_r, 'sb2' AS qual_uid_r, -6.0::DOUBLE AS match_weight, 0.01::DOUBLE AS match_probability "
+                "UNION ALL SELECT 'd', 'sb3', 'sb3', 'd', 'sb4', 'sb4', -6.5::DOUBLE, 0.01::DOUBLE"
+            )
+            telem_small: dict[str, object] = {}
+            persist_incremental_results(con, store, [{"unique_id": "sb1", "cluster_id": "csb1"}], [], model_version="v0001", job_id="j_f072_2", telemetry_out=telem_small)
+            dt2 = telem_small["drift_telemetry"]
+            assert isinstance(dt2, dict)
+            assert float(dt2["e_value"]) > 1.0
+            assert float(dt2["accuracy"]) == pytest.approx(1.0)
+
+            # 3) Singleton batch (size 1) keeps neutral e_value=1.0 without destroying martingale wealth
+            prev_log_w = float(dt2["log_wealth"])
+            con.execute(
+                "CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS "
+                "SELECT 'd' AS source_dataset_l, 'sb5' AS unique_id_l, 'sb5' AS qual_uid_l, 'd' AS source_dataset_r, 'sb6' AS unique_id_r, 'sb6' AS qual_uid_r, -6.0::DOUBLE AS match_weight, 0.01::DOUBLE AS match_probability"
+            )
+            telem_one: dict[str, object] = {}
+            persist_incremental_results(con, store, [{"unique_id": "sb5", "cluster_id": "csb5"}], [], model_version="v0001", job_id="j_f072_3", telemetry_out=telem_one)
+            dt3 = telem_one["drift_telemetry"]
+            assert isinstance(dt3, dict)
+            assert float(dt3["e_value"]) == pytest.approx(1.0)
+            assert float(dt3["log_wealth"]) == pytest.approx(prev_log_w)
         finally:
             con.close()

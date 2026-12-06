@@ -466,3 +466,41 @@ def test_profile_columns_loop_preserves_prof_rows_after_zero_row_fallback(mem_db
     with patch("fused_engine.profile._batch_profile_metrics_and_junk", return_value={}), patch("fused_engine.profile._profile_single_column", side_effect=_fake_single):
         _run_profile_columns_loop(dummy_ctx, mem_db, "t", {"bad_col": "VARCHAR", "ok_col": "VARCHAR"}, ["bad_col", "ok_col"], "src_t", 600_000, "src_t", None, 42, "profile_t", 600_000, 3)
     assert seen_rows == [600_000, 600_000]
+
+
+def test_complex_and_interval_types_not_misclassified_and_batch_profile_succeeds(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Verify F-085: DOUBLE[], FLOAT[], INTEGER[], INTERVAL, and STRUCT are never misclassified as float/numeric/temporal."""
+    for non_scalar in ("DOUBLE[]", "FLOAT[]", "DOUBLE[3]", "INTEGER[]", "DECIMAL(10, 2)[]", "INTERVAL", "STRUCT(a INTEGER, b VARCHAR)", "MAP(VARCHAR, DOUBLE)", "LIST(DOUBLE)"):
+        assert not is_float_type(non_scalar), non_scalar
+        assert not is_numeric_type(non_scalar), non_scalar
+    for non_temp in ("DATE[]", "TIMESTAMP[]", "STRUCT(d DATE)", "INTERVAL"):
+        assert not is_temporal_type(non_temp), non_temp
+    for flt in ("FLOAT", "FLOAT4", "FLOAT8", "DOUBLE", "DOUBLE PRECISION", "REAL"):
+        assert is_float_type(flt)
+        assert is_numeric_type(flt)
+    for num in ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UBIGINT", "DECIMAL(10, 2)", "NUMERIC(18, 4)"):
+        assert is_numeric_type(num)
+        assert not is_float_type(num)
+    for tmp in ("DATE", "TIMESTAMP", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"):
+        assert is_temporal_type(tmp)
+
+    mem_db.execute(
+        "CREATE TABLE tp_complex AS "
+        "SELECT [1.0, 2.0]::DOUBLE[] AS emb, [0.5, 1.5]::FLOAT[] AS fvec, [10, 20]::INTEGER[] AS ids, "
+        "INTERVAL 2 DAY AS dur, {'a': 1, 'b': 'x'} AS meta, 3.5::DOUBLE AS score, 'Alice' AS name "
+        "UNION ALL "
+        "SELECT [3.0, 4.0]::DOUBLE[], [2.5, 3.5]::FLOAT[], [30, 40]::INTEGER[], INTERVAL 5 DAY, {'a': 2, 'b': 'y'}, 7.5::DOUBLE, 'Bob'"
+    )
+    cols_and_dtypes = [(str(r[0]), str(r[1])) for r in mem_db.execute("DESCRIBE tp_complex").fetchall()]
+    batched = _batch_profile_metrics_and_junk(mem_db, "tp_complex", cols_and_dtypes, 2, "tp_complex", None)
+    assert set(batched) == {"emb", "fvec", "ids", "dur", "meta", "score", "name"}
+    emb_m, _ = batched["emb"]
+    assert emb_m.min_value == "[1.0, 2.0]"
+    assert emb_m.max_value == "[3.0, 4.0]"
+    assert emb_m.avg_string_length is not None
+    assert emb_m.avg_string_length > 0.0
+    assert compute_histogram_buckets(mem_db, "tp_complex", "emb", dtype="DOUBLE[]", total_rows=2) == []
+    assert compute_histogram_buckets(mem_db, "tp_complex", "dur", dtype="INTERVAL", total_rows=2) == []
+    assert compute_histogram_buckets(mem_db, "tp_complex", "meta", dtype="STRUCT(a INTEGER, b VARCHAR)", total_rows=2) == []
+    assert suggest_semantic_type("emb", "DOUBLE[]", sample_values=["[1.0, 2.0]", "[3.0, 4.0]"], total_count=2, distinct_count=2).suggested_type != "numeric"
+    assert suggest_semantic_type("dur", "INTERVAL", sample_values=["2 days", "5 days"], total_count=2, distinct_count=2).suggested_type != "numeric"
