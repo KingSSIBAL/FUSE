@@ -47,7 +47,13 @@ describe('scrubDiagnosticText parity with diagnostics.rs (P2-A8-01)', () => {
       ["n'v1' N'v2' b'10' B'01' x'ff' X'AA'", "'?' '?' '?' '?' '?' '?'"],
       ["name'foo' don't", "name'foo' don't"],
       ["WHERE n = 'O\\'Brien' AND m = 'O''Brien'", "WHERE n = '?' AND m = '?'"],
-      ["'abc'def", "'abc'def"],
+      ["'abc'def", "'?'def"],
+      ["SELECT 'Alice Secret PII'AS full_name", "SELECT '?'AS full_name"],
+      ["SELECT 'secret'FROM users", "SELECT '?'FROM users"],
+      ["WHERE a = 'line1\nline2'AS full_name", "WHERE a = '?'AS full_name"],
+      ["WHERE name = 'AliceSecret\nINFO: don't fail", "WHERE name = '?'\nINFO: don't fail"],
+      ["SELECT E'secret\\'s'AS alias", "SELECT '?'AS alias"],
+      ["SELECT ''AS empty", "SELECT '?'AS empty"],
       ['SELECT $$s1$$, $a_1$s2$a_1$, $_x$s3$_x$, $1$123$1$', "SELECT '?', '?', '?', $1$123$1$"],
       ['SELECT $abc', 'SELECT $abc'],
       ['a $$unclosed\nb $$closed$$ c', "a '?'closed'?'"],
@@ -56,6 +62,24 @@ describe('scrubDiagnosticText parity with diagnostics.rs (P2-A8-01)', () => {
     ];
     for (const [raw, expected] of cases) {
       expect(scrubDiagnosticText(raw)).toBe(expected);
+    }
+  });
+
+  it('redacts UNC user paths including admin shares and JSON-escaped variants idempotently (F-054)', () => {
+    const uncCases = [
+      String.raw`\\fileserver\Users\AliceSmith\Documents\secret.csv`,
+      String.raw`\\\\fileserver\\Users\\AliceSmith\\Documents\\secret.csv`,
+      '//fileserver/Users/AliceSmith/Documents/secret.csv',
+      String.raw`\\fileserver\c$\Users\Alice Smith\secret.csv`,
+      String.raw`\\?\UNC\fileserver\Users\AliceSmith\secret.csv`,
+    ];
+    for (const raw of uncCases) {
+      const scrubbed = scrubDiagnosticText(raw);
+      expect(scrubbed).not.toContain('fileserver');
+      expect(scrubbed).not.toContain('AliceSmith');
+      expect(scrubbed).not.toContain('Alice Smith');
+      expect(scrubbed).toContain('<REDACTED_USER>');
+      expect(scrubDiagnosticText(scrubbed)).toBe(scrubbed);
     }
   });
 });

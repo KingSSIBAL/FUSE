@@ -13,8 +13,18 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   return false;
 }
 
+const FORMULA_INJECTION_RE = /^(?:[=+\-@\t\r\v\f]|[\s\u200b]*[=+\-@])/;
+
 export function sanitizeClipboardSelection(selection: string): string {
-  return selection.split(/\r?\n/).map((line) => line.split('\t').map((cell) => (/^[=+\-@\t\r]/.test(cell) ? `'${cell}` : cell)).join('\t')).join('\n');
+  return selection
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .split('\t')
+        .map((cell) => (FORMULA_INJECTION_RE.test(cell) ? `'${cell}` : cell))
+        .join('\t'),
+    )
+    .join('\n');
 }
 
 export function handleGridCopy(e: { clipboardData: { setData: (format: string, data: string) => void }; preventDefault: () => void }, selection: string | undefined): boolean {
