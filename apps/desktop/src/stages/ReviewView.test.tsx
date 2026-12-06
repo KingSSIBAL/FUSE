@@ -245,7 +245,9 @@ describe('ReviewView PredictClusterSlider sync and round numbering', () => {
     fireEvent.click(await screen.findByTestId('apply-model-btn'));
     await waitFor(() => {
       expect((screen.getByLabelText('Match weight cutoff threshold') as HTMLInputElement).value).toBe('4.2');
-      expect(clusterBodies).toContainEqual(expect.objectContaining({ auto_threshold: false, threshold_match_weight: 4.2 }));
+      expect(clusterBodies).toContainEqual(
+        expect.objectContaining({ auto_threshold: false, threshold_match_weight: 4.2 }),
+      );
     });
   });
 

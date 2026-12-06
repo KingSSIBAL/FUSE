@@ -186,7 +186,9 @@ describe('ExportPanel model version resolution and unmount cleanup', () => {
     );
 
     try {
-      const { unmount } = renderWithProviders(<ExportPanel totalRows={50} activeModelVersion={2} clustersModelVersion={1} />);
+      const { unmount } = renderWithProviders(
+        <ExportPanel totalRows={50} activeModelVersion={2} clustersModelVersion={1} />,
+      );
       const warningText = await screen.findByText(/Model v2 not applied/i);
       expect(warningText).toBeInstanceOf(HTMLElement);
       await waitFor(() => expect(requestedPkgVers).toContain('2'));

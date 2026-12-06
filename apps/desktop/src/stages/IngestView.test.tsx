@@ -258,7 +258,12 @@ describe('IngestView row count sync and multi-source designations sequential sav
 
     const beforeTruthSave = configSettled;
     act(() => {
-      useUIStore.getState().updateProjectMetadata({ isNormalized: true, hasModel: true, hasPredictions: true, hasClusters: true });
+      useUIStore.getState().updateProjectMetadata({
+        isNormalized: true,
+        hasModel: true,
+        hasPredictions: true,
+        hasClusters: true,
+      });
       useUIStore.getState().setStageStatus('matching', 'done');
       useUIStore.getState().setStageStatus('review', 'ready');
     });

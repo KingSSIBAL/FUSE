@@ -385,7 +385,14 @@ describe('ExportPanel format reset and error handling', () => {
     );
 
     try {
-      renderWithProviders(<ExportPanel totalRows={500} scoredPairsCount={1_500_000} activeModelVersion={1} clustersModelVersion={1} />);
+      renderWithProviders(
+        <ExportPanel
+          totalRows={500}
+          scoredPairsCount={1_500_000}
+          activeModelVersion={1}
+          clustersModelVersion={1}
+        />,
+      );
       await screen.findByText(/UK RAP #42/);
 
       fireEvent.click(screen.getByRole('button', { name: /Microsoft Excel \(\.xlsx\)/i }));

@@ -36,7 +36,14 @@ describe('Common components: DataGrid & GlossaryTerm', () => {
     ];
 
     const { rerender } = renderWithProviders(
-      <DataGrid data={rows} columns={columns} pageSize={150} totalRows={20000} pageIndex={67} onPageChange={() => {}} />,
+      <DataGrid
+        data={rows}
+        columns={columns}
+        pageSize={150}
+        totalRows={20000}
+        pageIndex={67}
+        onPageChange={() => {}}
+      />,
     );
 
     expect(screen.getByRole('region', { name: 'Data Grid' })).toBeInstanceOf(HTMLElement);

@@ -206,7 +206,10 @@ describe('ReviewFocusAndHoldout accuracy dashboard holdout vs training evaluatio
       }),
       http.get('*/api/v1/dashboard/curves', ({ request }) => {
         curveModes.push(new URL(request.url).searchParams.get('evaluation_mode'));
-        return HttpResponse.json({ precision_recall: [{ x: 0.82, y: 0.88, threshold: 0.0 }], roc: [{ x: 0.02, y: 0.82, threshold: 0.0 }] });
+        return HttpResponse.json({
+          precision_recall: [{ x: 0.82, y: 0.88, threshold: 0.0 }],
+          roc: [{ x: 0.02, y: 0.82, threshold: 0.0 }],
+        });
       }),
       http.get('*/api/v1/predict/pairs', () => {
         previewPairCalls += 1;

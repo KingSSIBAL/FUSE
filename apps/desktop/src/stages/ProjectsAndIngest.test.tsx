@@ -267,7 +267,14 @@ describe('ProjectsView inactive project card open and link mode update', () => {
       }),
       http.get('*/api/v1/projects/status', () => {
         settled.status += 1;
-        return HttpResponse.json(buildProjectStatusResponse({ is_open: true, disk_free_bytes: 1 * 1024 ** 3, sources_count: 1, disk_total_bytes: 0 }));
+        return HttpResponse.json(
+          buildProjectStatusResponse({
+            is_open: true,
+            disk_free_bytes: 1 * 1024 ** 3,
+            sources_count: 1,
+            disk_total_bytes: 0,
+          }),
+        );
       }),
       http.put('*/api/v1/projects/settings', async ({ request }) => {
         settingsBody = (await request.json()) as Record<string, unknown>;

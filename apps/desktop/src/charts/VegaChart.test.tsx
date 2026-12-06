@@ -183,7 +183,9 @@ describe('VegaChart options merging, low-memory guard & height calculation', () 
     const passedOpts = embedSpy.mock.calls[0]?.[2] as EmbedOptions | undefined;
 
     expect(passedOpts?.config).toEqual(FUSE_DARK_CHART_THEME);
-    const cfg = passedOpts?.config as { background?: string; font?: string; range?: { category?: string[]; diverging?: string[] } } | undefined;
+    const cfg = passedOpts?.config as
+      | { background?: string; font?: string; range?: { category?: string[]; diverging?: string[] } }
+      | undefined;
     expect(cfg?.background).toBe('transparent');
     expect(cfg?.font).toBe("'Inter Variable', system-ui, -apple-system, sans-serif");
     expect(cfg?.range?.category).toContain('#0072B2');
@@ -235,7 +237,9 @@ describe('VegaChart options merging, low-memory guard & height calculation', () 
     const passedOpts = embedSpy.mock.calls[0]?.[2] as EmbedOptions | undefined;
     expect(typeof passedSpec).toBe('object');
     expect(passedSpec.width).toBe('container');
-    const mergedCfg = passedOpts?.config as { font?: string; axis?: { labelAngle?: number; labelFontSize?: number } } | undefined;
+    const mergedCfg = passedOpts?.config as
+      | { font?: string; axis?: { labelAngle?: number; labelFontSize?: number } }
+      | undefined;
     expect(mergedCfg?.font).toBe(FUSE_LIGHT_CHART_THEME.font);
     expect(mergedCfg?.axis?.labelAngle).toBe(-45);
     expect(mergedCfg?.axis?.labelFontSize).toBe(12);
