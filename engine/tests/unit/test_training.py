@@ -1760,6 +1760,32 @@ def test_f092_model_activation_and_save_are_atomic_single_transaction(t_store: P
     assert mv3.version == "v3"
     assert t_store.read_config()["active_model_version"] == "v3"
 
+    # Act / Assert: lock acquisition order strictly follows F-062 (_sqlite_lock -> _lock) in both save and activate
+    events: list[str] = []
+
+    class _TracingLock:
+        def __init__(self, label: str, inner: Any) -> None:
+            self._label, self._inner = label, inner
+
+        def __enter__(self) -> None:
+            events.append(self._label)
+            self._inner.__enter__()
+
+        def __exit__(self, *args: Any) -> None:
+            self._inner.__exit__(*args)
+
+    monkeypatch.setattr(t_store, "_sqlite_lock", _TracingLock("sqlite", t_store._sqlite_lock))
+    monkeypatch.setattr(t_store, "_lock", _TracingLock("cfg", t_store._lock))
+    tr_mod.save_model_version(None, t_store, {"comparisons": []}, {"kind": "em", "applied": True})
+    assert events[:2] == ["sqlite", "cfg"]
+
+    with t_store.get_sqlite_session() as s:
+        v1_row = s.get(ModelVersion, "v1")
+        assert v1_row is not None
+        events.clear()
+        tr_mod._activate_target(s, t_store, v1_row)
+    assert events[:2] == ["sqlite", "cfg"]
+
 
 def test_f102_training_ckpt_survives_reopen_and_recomputes_when_missing_or_corrupt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify F-102: train_ckpt survives clean_orphan_spills on reopen and missing/corrupt ckpt triggers clean recompute."""

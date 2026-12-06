@@ -139,9 +139,16 @@ def _sync_activated_store(store: ProjectStore, target: ModelVersion, *, synced_c
             store.set_table_count("scored_pairs", sum(pq.read_metadata(f).num_rows for f in sfiles))
 
 
-def _activate_target(session: Session, store: ProjectStore, target: ModelVersion) -> ModelVersion:
-    lock = getattr(store, "_lock", None) or contextlib.nullcontext()
+@contextlib.contextmanager
+def _store_tx_locks(store: Any) -> Any:
+    """Acquire store locks in strict F-062 order: _sqlite_lock -> _lock."""
+    sqlite_lock = getattr(store, "_sqlite_lock", None) or contextlib.nullcontext()
+    cfg_lock = getattr(store, "_lock", None) or contextlib.nullcontext()
+    with sqlite_lock, cfg_lock:
+        yield
 
+
+def _activate_target(session: Session, store: ProjectStore, target: ModelVersion) -> ModelVersion:
     @retriable_uow()
     def _commit_applied(s: Session) -> dict[str, Any]:
         try:
@@ -155,7 +162,7 @@ def _activate_target(session: Session, store: ProjectStore, target: ModelVersion
             s.rollback()
             raise
 
-    with lock:
+    with _store_tx_locks(store):
         synced_cfg = _commit_applied(session)
         _refresh_store_config_cache(store, synced_cfg)
     _sync_activated_store(store, target, synced_cfg=synced_cfg)
@@ -266,8 +273,7 @@ def save_model_version(session: Session | None, project_store: ProjectStore, set
     raw_tw = meta.get("threshold_weight")
     if raw_tw is not None and int(meta.get("label_count") or 0) == 0 and abs(float(raw_tw) - DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT) <= 1e-9:
         stamped["__fuse_threshold_calibrated"] = True
-    lock = getattr(project_store, "_lock", None) or contextlib.nullcontext()
-    with lock:
+    with _store_tx_locks(project_store):
         row, synced_cfg = _commit_model_version_tx(session, project_store, stamped, meta)
         if synced_cfg is not None:
             _refresh_store_config_cache(project_store, synced_cfg)
