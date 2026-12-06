@@ -313,7 +313,7 @@ def test_sqlite_wal_pragmas_constraints_and_concurrent_retry(tmp_path: Path) -> 
 
         sf = db_mod.create_session_factory(eng)
 
-        @db_mod.with_db_retry(max_retries=15, base_delay=0.005, max_delay=0.1, jitter=True)
+        @db_mod.retriable_uow(max_retries=15, base_delay=0.005, max_delay=0.1, jitter=True)
         def _inc() -> None:
             s = sf()
             try:
@@ -397,7 +397,7 @@ def test_sqlite_labels_current_view_and_lock_retry_rollback(
     assert not db_mod._is_sqlite_lock_contention(sqlite3.OperationalError("no such table: locked_users"))
     cnt = [0, 0]
 
-    @db_mod.with_db_retry(max_retries=3, base_delay=0.005)
+    @db_mod.retriable_uow(max_retries=3, base_delay=0.005)
     def _recover(s: Session) -> str:
         cnt[0] += 1
         if cnt[0] < 3:
@@ -405,7 +405,7 @@ def test_sqlite_labels_current_view_and_lock_retry_rollback(
         assert len(s.new) == 0
         return "ok"
 
-    @db_mod.with_db_retry(max_retries=3, base_delay=0.005)
+    @db_mod.retriable_uow(max_retries=3, base_delay=0.005)
     def _fail_fast() -> None:
         cnt[1] += 1
         raise OperationalError("SELECT 1", [], Exception("syntax error"))

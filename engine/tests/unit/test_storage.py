@@ -1899,3 +1899,38 @@ def test_f062_uow_and_close_preserve_lock_order_without_deadlock(tmp_path: Path)
     assert not t_close.is_alive()
     assert errors == []
     assert st.is_closed is True
+
+
+def test_f026_parquet_backup_stage_commit_and_rollback(tmp_path: Path) -> None:
+    """Verify ParquetBackupStage snapshots existing files, unlinks newly created targets on rollback, and cleans .bak on commit."""
+    from fused_engine.storage.parquet_backup import ParquetBackupStage
+
+    existing = tmp_path / "clusters_v1.parquet"
+    created = tmp_path / "inc_part.parquet"
+    existing.write_bytes(b"original-bytes")
+
+    stage = ParquetBackupStage()
+    assert stage.has_staged is False
+    bak = stage.stage(existing)
+    assert bak is not None
+    assert bak.is_file()
+    assert stage.stage(existing) == bak
+    assert stage.stage(created) is None
+    assert stage.has_staged is True
+
+    existing.write_bytes(b"mutated-bytes")
+    created.write_bytes(b"new-bytes")
+
+    restored = stage.restore()
+    assert restored == [existing]
+    assert existing.read_bytes() == b"original-bytes"
+    assert not created.exists()
+    assert not bak.exists()
+
+    stage2 = ParquetBackupStage()
+    bak2 = stage2.stage(existing)
+    assert bak2 is not None
+    assert bak2.is_file()
+    stage2.cleanup()
+    assert not bak2.exists()
+    assert existing.read_bytes() == b"original-bytes"

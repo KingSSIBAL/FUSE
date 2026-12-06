@@ -1191,3 +1191,79 @@ def test_f106_resolve_local_abs_path_rejects_mixed_slash_unc_and_device_before_r
     monkeypatch.setattr(os.path, "normpath", lambda p: str(p))
     with pytest.raises(ValueError, match="local drive"):
         su.resolve_local_abs_path("local_link.csv", subject="Export destination")
+
+
+def test_f027_numeric_coercion_sigmoid_and_iter_rows() -> None:
+    """Verify Layer-6 finite_float, non_bool_int, clamp_prob, sigmoid, and iter_rows helpers."""
+    assert su.finite_float(3) == 3.0
+    assert su.finite_float(-2.5) == -2.5
+    for bad in (True, False, "1.0", float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite"):
+            su.finite_float(bad, "x")
+
+    assert su.non_bool_int(7) == 7
+    for bad_int in (True, False, 1.5, "3"):
+        with pytest.raises(ValueError, match="integer"):
+            su.non_bool_int(bad_int, "n")
+
+    assert su.clamp_prob(0.0) == pytest.approx(1e-6)
+    assert su.clamp_prob(1.0) == pytest.approx(1.0 - 1e-6)
+    assert su.clamp_prob(0.4, eps=0.05) == pytest.approx(0.4)
+    for bad_eps in (0.0, 0.5, -0.1, 1.0):
+        with pytest.raises(ValueError, match="eps"):
+            su.clamp_prob(0.5, eps=bad_eps)
+
+    assert su.sigmoid(0.0) == pytest.approx(0.5)
+    assert su.sigmoid(1000.0, clamp=60.0) == pytest.approx(1.0)
+    assert 0.0 < su.sigmoid(-1000.0, clamp=60.0) < 1e-20
+    assert su.sigmoid(1000.0) == pytest.approx(1.0)
+    assert su.sigmoid(-1000.0) >= 0.0
+
+    con = duckdb.connect(":memory:")
+    try:
+        rows = list(su.iter_rows(con, "SELECT range AS i FROM range(?)", chunk_size=2, params=[5]))
+        assert rows == [(0,), (1,), (2,), (3,), (4,)]
+        rows_no_params = list(su.iter_rows(con, "SELECT 42", chunk_size=1))
+        assert rows_no_params == [(42,)]
+    finally:
+        con.close()
+
+
+def test_f026_f027_match_probability_source_view_and_path_confinement(tmp_path: Path) -> None:
+    """Verify match_probability_sql, match_weight_to_probability, build_source_view_select_sql, and path confinement."""
+    assert su.match_weight_to_probability(0.0) == pytest.approx(0.5)
+    assert su.match_weight_to_probability(1000.0) == pytest.approx(1.0)
+    assert su.match_weight_to_probability(float("nan")) == 0.0
+
+    mp_sql = su.match_probability_sql('"scored_pairs"', ["unique_id_l", "Match_Probability"])
+    assert mp_sql == 'SELECT CAST("Match_Probability" AS DOUBLE) AS match_probability FROM "scored_pairs"'
+    mw_sql = su.match_probability_sql('"scored_pairs"', {"match_weight": "match_weight"})
+    assert (
+        mw_sql
+        == 'SELECT 1.0 / (1.0 + pow(2.0, -CAST("match_weight" AS DOUBLE))) AS match_probability FROM "scored_pairs"'
+    )
+    assert su.match_probability_sql('"scored_pairs"', ["unique_id_l"]) is None
+
+    pq_path = tmp_path / "src.parquet"
+    assert "file_row_number=true" in su.build_source_view_select_sql(pq_path, ["id", "name"], {"name": "full_name"})
+    assert 'SELECT "__row", "id" FROM' in su.build_source_view_select_sql(pq_path, ["__row", "id"])
+    assert 'SELECT "__row" FROM' in su.build_source_view_select_sql(pq_path, ["__row"])
+    assert "row_number() OVER (ORDER BY" in su.build_source_view_select_sql(pq_path, ["file_row_number", "id"])
+    assert "row_number() OVER () AS __row, *" in su.build_source_view_select_sql(pq_path, [])
+
+    assert su.is_reserved_windows_device_name("CON") is True
+    assert su.is_reserved_windows_device_name("nul.txt") is True
+    assert su.is_reserved_windows_device_name("regular.parquet") is False
+    assert su.has_relative_drive("C:rel/out.parquet") is True
+    assert su.has_relative_drive("sub/out.parquet") is False
+
+    root = tmp_path / "root"
+    root.mkdir()
+    inside = su.confine_path_to_root("sub/a.parquet", root, subject="Parquet output", root_label="project dir")
+    assert inside == (root / "sub" / "a.parquet").resolve()
+    assert su.is_within_dir(root, root, strict_inside=False) is True
+    assert su.is_within_dir(root, root, strict_inside=True) is False
+    with pytest.raises(ValueError, match="drive-relative"):
+        su.confine_path_to_root("C:rel.parquet", root, subject="Parquet output")
+    with pytest.raises(ValueError, match="project dir"):
+        su.confine_path_to_root("../escape.parquet", root, subject="Parquet output", root_label="project dir")
