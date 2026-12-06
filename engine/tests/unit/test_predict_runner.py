@@ -1058,3 +1058,88 @@ def test_f002_metablocking_preserves_block_slice_and_score_chunk_checkpoints_on_
         with st.get_sqlite_session() as s:
             mb_ckpts = list(s.scalars(select(JobCheckpoint).where(JobCheckpoint.job_id == "j_f002", JobCheckpoint.step == "metablock_chunk")))
             assert len(mb_ckpts) >= 2
+
+
+def test_f090_sync_active_blocking_hash_uses_update_config_and_preserves_concurrent_writes(tmp_path: Path) -> None:
+    """Verify F-090: _sync_active_blocking_hash mutates config via store.update_config without clobbering concurrent updates."""
+    import concurrent.futures
+
+    with ProjectStore(tmp_path / "proj_f090_hash") as st:
+        st.initialize_layout("F090Hash")
+        ctx = JobContext("j_f090", "score_full", {}, st, threading.Event())
+        barrier = threading.Barrier(3)
+
+        def _sync_hash() -> dict[str, Any]:
+            barrier.wait(timeout=5.0)
+            return pred_mod._sync_active_blocking_hash(ctx, "a1b2c3d4e5f60718")
+
+        def _set_seed() -> None:
+            barrier.wait(timeout=5.0)
+            st.update_config(lambda c: c.__setitem__("seed", 999))
+
+        def _set_note() -> None:
+            barrier.wait(timeout=5.0)
+            st.update_config(lambda c: c.__setitem__("custom_note", "keep_me"))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            futs: list[concurrent.futures.Future[Any]] = [pool.submit(_sync_hash), pool.submit(_set_seed), pool.submit(_set_note)]
+            for fut in futs:
+                fut.result(timeout=5.0)
+
+        final_cfg = st.read_config()
+        assert final_cfg["active_blocking_hash"] == "a1b2c3d4e5f60718"
+        assert final_cfg["seed"] == 999
+        assert final_cfg["custom_note"] == "keep_me"
+
+
+def test_f083_and_f001_predict_job_blocking_hash_scoping_and_missing_model_no_fallback(tmp_path: Path) -> None:
+    """Verify F-083 & F-001: predict fails cleanly on missing explicit model_version and scopes pool/counts to active_blocking_hash."""
+    from fused_engine.errors import FuseProblemError
+
+    with ProjectStore(tmp_path / "proj_f083_f001") as st:
+        st.initialize_layout("F083F001")
+        con = st.get_duckdb_connection()
+        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR, city VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith', 'NYC'), (2, 'Smith', 'LA'), (3, 'Jones', 'NYC')")
+        cmp = _sn_cmp()
+        rl_old = ["l.surname = r.surname"]
+        rl_new = ["l.city = r.city"]
+        st.write_config({"blocking": rl_old, "comparisons": [cmp], "seed": 42})
+        mvc = {"link_type": "dedupe_only", "probability_two_random_records_match": 0.5, "blocking_rules_to_generate_predictions": rl_old, "comparisons": [cmp]}
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    Job(id="j_old", kind="score_full", status="running"),
+                    Job(id="j_bad", kind="score_full", status="running"),
+                    Job(id="j_new", kind="score_pool", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=mvc),
+                ]
+            )
+            s.commit()
+
+        # Run initial full predict on old blocking rule
+        pred_mod.run_predict_job(JobContext("j_old", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0}, st, threading.Event()))
+        old_bh = st.read_config()["active_blocking_hash"]
+        assert st.get_table_count("scored_pairs") == 1
+
+        # F-001: explicit nonexistent model_version fails cleanly without mutating state or falling back to v1
+        with pytest.raises(FuseProblemError) as exc_bad:
+            pred_mod.run_predict_job(JobContext("j_bad", "score_full", {"mode": "full", "model_version": "v999"}, st, threading.Event()))
+        assert (exc_bad.value.status_code, exc_bad.value.code) == (404, "MODEL_NOT_FOUND")
+        assert st.read_config()["active_blocking_hash"] == old_bh
+        assert not list(st.project_dir.glob("pairs/**/v999*"))
+
+        # F-083: _restore_scored_pairs_count clears stale count when switched to a blocking hash without scored artifacts
+        ctx_rst = JobContext("j_rst", "score_pool", {}, st, threading.Event())
+        pred_mod._restore_scored_pairs_count(ctx_rst, st.project_dir, "0" * 16, {"active_model_version": "v1"})
+        assert st.get_table_count("scored_pairs") is None
+
+        # Switch blocking rules -> new blocking hash must NOT reuse old_bh's review pool
+        st.update_config(lambda c: c.__setitem__("blocking", rl_new))
+        pred_mod.run_predict_job(JobContext("j_new", "score_pool", {"mode": "pool", "model_version": "v1", "num_chunks": 1, "threshold": -15.0, "pool_size": 50}, st, threading.Event()))
+        new_bh = st.read_config()["active_blocking_hash"]
+        assert new_bh != old_bh
+        new_pool = st.project_dir / "pairs" / new_bh / "pool" / "review_pool_v1.parquet"
+        assert new_pool.is_file()
+        assert pq.read_metadata(new_pool).num_rows == 1
+        pair_uids = con.execute(f"SELECT unique_id_l, unique_id_r FROM read_parquet('{new_pool.as_posix()}')").fetchall()
+        assert pair_uids == [(1, 3)]

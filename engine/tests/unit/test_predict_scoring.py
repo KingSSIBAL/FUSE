@@ -1047,3 +1047,153 @@ def test_prop_compute_pool_flip_rate_invariants(weights: list[tuple[float, float
         swap_flips, swap_rate = compute_pool_flip_rate(con, new_pq, old_pq, threshold_weight=tau_old, prev_threshold_weight=tau_new)
         assert swap_flips == flips
         assert swap_rate == pytest.approx(rate, abs=1e-12)
+
+
+def _ref_pref_key(other: Any, w: float, p: float, tb: int, ties: str) -> tuple[Any, ...]:
+    if ties == "highest_weight":
+        return (-w, -p, (-other if isinstance(other, int) else other))
+    if ties == "random":
+        return (-w, tb, other)
+    return (-w, other)
+
+
+def _ref_drop_tied_edges(edges: list[tuple[Any, Any, float, float, int]]) -> list[tuple[Any, Any, float, float, int]]:
+    deg_w: dict[tuple[Any, float], int] = {}
+    for u, v, w, _, _ in edges:
+        deg_w[(u, w)] = deg_w.get((u, w), 0) + 1
+        deg_w[(v, w)] = deg_w.get((v, w), 0) + 1
+    return [e for e in edges if deg_w[(e[0], e[2])] == 1 and deg_w[(e[1], e[2])] == 1]
+
+
+def _reference_mutual_best_peel(edges: list[tuple[Any, Any, float, float, int]], ties: str) -> dict[Any, str]:
+    rem = _ref_drop_tied_edges(edges) if ties == "drop" else list(edges)
+    matched: dict[Any, str] = {}
+    while rem:
+        best: dict[Any, tuple[tuple[Any, ...], Any]] = {}
+        for u, v, w, p, tb in rem:
+            for a, b in ((u, v), (v, u)):
+                k = _ref_pref_key(b, w, p, tb, ties)
+                if a not in best or k < best[a][0]:
+                    best[a] = (k, b)
+        picked = {a for a, (_, b) in best.items() if b in best and best[b][1] == a}
+        if not picked:
+            break
+        for u, v, _, _, _ in rem:
+            if u in picked and best[u][1] == v:
+                matched[u] = matched[v] = str(min(u, v))
+        rem = [e for e in rem if e[0] not in picked and e[1] not in picked]
+    return matched
+
+
+def test_f100_single_source_sbl_monotonic_chain_o1_sql_and_all_ties_parity(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-100: single-source SBL solves long monotonic chains in O(1) SQL queries with exact parity across all ties_methods."""
+    from fused_engine.splink_layer import cluster as sbl_mod
+
+    con = ephemeral_duckdb_con
+    chain_len = 400
+    con.execute(
+        f"CREATE TABLE mc_nodes AS SELECT range::INT AS unique_id FROM range(1, {chain_len + 1}); "
+        f"CREATE TABLE mc_edges AS SELECT range::INT AS unique_id_l, (range + 1)::INT AS unique_id_r, "
+        f"({chain_len + 1} - range)::DOUBLE AS match_weight FROM range(1, {chain_len});"
+    )
+    sql_log: list[str] = []
+
+    class _SpyCon:
+        def __init__(self, raw: duckdb.DuckDBPyConnection) -> None:
+            self._raw = raw
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            sql_log.append(sql)
+            return self._raw.execute(sql, params) if params is not None else self._raw.execute(sql)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._raw, name)
+
+    monkeypatch.setattr(sbl_mod, "_SBL_BMAP_FLUSH_SIZE", 64)
+    spy_con: Any = _SpyCon(con)
+    sbl_mod.cluster_single_best_links_standalone(spy_con, "mc_nodes", "mc_edges", "mc_out", ties_method="lowest_id")
+
+    # O(1) SQL statements (independent of chain length 400; old peeling loop ran >200 iterations)
+    assert len(sql_log) <= 20
+    assert not any("_fused_sbl_rnd" in q or "__splink__df_ranked" in q for q in sql_log)
+    cmap = dict(con.execute("SELECT unique_id, cluster_id FROM mc_out").fetchall())
+    for i in range(1, chain_len + 1, 2):
+        assert cmap[i] == str(i)
+        assert cmap[i + 1] == str(i)
+
+    # Exact parity against reference mutual-best peeling across all 4 ties_methods on a complex int graph
+    raw_edges = [(1, 2, 10.0, 0.99), (2, 3, 8.0, 0.95), (3, 4, 8.0, 0.95), (4, 5, 6.0, 0.90), (5, 6, 6.0, 0.92), (5, 10, 6.0, 0.92), (7, 8, 5.0, 0.85), (7, 9, 5.0, 0.85), (8, 9, 5.0, 0.85), (11, 12, 4.0, 0.80)]
+    con.execute("CREATE TABLE par_nodes AS SELECT range::INT AS unique_id FROM range(1, 14)")
+    con.execute("CREATE TABLE par_edges (unique_id_l INT, unique_id_r INT, match_weight DOUBLE, match_probability DOUBLE)")
+    con.executemany("INSERT INTO par_edges VALUES (?, ?, ?, ?)", raw_edges)
+    hashed = {
+        (int(u), int(v)): int(tb)
+        for u, v, tb in con.execute("SELECT LEAST(unique_id_l, unique_id_r), GREATEST(unique_id_l, unique_id_r), hash(LEAST(unique_id_l, unique_id_r), GREATEST(unique_id_l, unique_id_r), 77) FROM par_edges").fetchall()
+    }
+    ref_in = [(min(u, v), max(u, v), w, p, hashed[(min(u, v), max(u, v))]) for u, v, w, p in raw_edges]
+
+    monkeypatch.setattr(sbl_mod, "_SBL_BMAP_FLUSH_SIZE", 2)
+    for ties in ("lowest_id", "highest_weight", "drop", "random"):
+        out_tbl = f"par_out_{ties}"
+        sbl_mod.cluster_single_best_links_standalone(con, "par_nodes", "par_edges", out_tbl, ties_method=ties, seed=77)
+        got = {int(u): str(c) for u, c in con.execute(f"SELECT unique_id, cluster_id FROM {out_tbl}").fetchall()}
+        ref_matched = _reference_mutual_best_peel(ref_in, ties)
+        expected = {i: ref_matched.get(i, str(i)) for i in range(1, 14)}
+        assert got == expected, f"Parity mismatch for ties_method={ties!r}"
+
+
+def test_f119_sbl_single_source_colon_ids_not_misclassified_as_multisource(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify F-119: cluster_single_best_links_standalone(is_multisource=False) preserves same-prefix colon UIDs as single-source matches."""
+    from fused_engine.splink_layer import cluster as sbl_mod
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE c_nodes (unique_id VARCHAR); "
+        "INSERT INTO c_nodes VALUES ('org:1'), ('org:2'), ('dept:1'), ('dept:2'), ('dept:3'); "
+        "CREATE TABLE c_edges (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO c_edges VALUES ('org:1', 'org:2', 9.0), ('dept:1', 'dept:2', 8.0), ('org:1', 'dept:3', 4.0); "
+        "CREATE TABLE c_hs_nodes (source_dataset VARCHAR, unique_id VARCHAR); "
+        "INSERT INTO c_hs_nodes VALUES ('s1', 'org:1'), ('s1', 'org:2'), ('s2', 'dept:1'), ('s2', 'dept:2'); "
+        "CREATE TABLE c_hs_edges (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO c_hs_edges VALUES ('s1', 'org:1', 's1', 'org:2', 9.0), ('s2', 'dept:1', 's2', 'dept:2', 8.0);"
+    )
+
+    # Single-source dedupe_only (is_multisource=False): same-prefix matches ('org:1' <-> 'org:2', 'dept:1' <-> 'dept:2') MUST survive
+    sbl_mod.cluster_single_best_links_standalone(con, "c_nodes", "c_edges", "c_out_dedupe", is_multisource=False)
+    m_ded = dict(con.execute("SELECT unique_id, cluster_id FROM c_out_dedupe").fetchall())
+    assert m_ded["org:1"] == m_ded["org:2"]
+    assert m_ded["dept:1"] == m_ded["dept:2"]
+    assert m_ded["dept:3"] != m_ded["org:1"]
+
+    # Even with source_dataset columns present, explicit is_multisource=False forces single-source dedupe
+    sbl_mod.cluster_single_best_links_standalone(con, "c_hs_nodes", "c_hs_edges", "c_out_hs_ded", is_multisource=False)
+    m_hs_ded = dict(con.execute("SELECT unique_id, cluster_id FROM c_out_hs_ded").fetchall())
+    assert m_hs_ded["org:1"] == m_hs_ded["org:2"]
+    assert m_hs_ded["dept:1"] == m_hs_ded["dept:2"]
+
+    # Explicit is_multisource=True treats colon prefixes as sources and drops intra-source edges
+    sbl_mod.cluster_single_best_links_standalone(con, "c_nodes", "c_edges", "c_out_ms", is_multisource=True)
+    m_ms = dict(con.execute("SELECT unique_id, cluster_id FROM c_out_ms").fetchall())
+    assert m_ms["org:1"] == m_ms["dept:3"]
+    assert m_ms["org:1"] != m_ms["org:2"]
+    assert m_ms["dept:1"] != m_ms["dept:2"]
+
+
+def test_f001_resolve_predict_model_rejects_nonexistent_and_blank_explicit_version(tmp_path: Path) -> None:
+    """Verify F-001: _resolve_predict_model fails cleanly on nonexistent or blank explicit model_version instead of falling back to active model."""
+    with ProjectStore(tmp_path / "proj_f001_pred") as st:
+        st.initialize_layout("F001Pred")
+        with st.get_sqlite_session() as s:
+            s.add(ModelVersion(version="v1", kind="em", applied=True, threshold_weight=1.5, settings_json={"comparisons": [_sn_cmp()]}))
+            s.commit()
+        ctx = JobContext("j_f001", "score_full", {}, st, threading.Event())
+
+        with pytest.raises(FuseProblemError) as exc_missing:
+            pred_mod._resolve_predict_model(ctx, {"model_version": "v999", "mode": "full"})
+        assert (exc_missing.value.status_code, exc_missing.value.code) == (404, "MODEL_NOT_FOUND")
+        assert "no active model exists" not in exc_missing.value.detail
+
+        for blank_ver in ("", "   "):
+            with pytest.raises(FuseProblemError) as exc_blank:
+                pred_mod._resolve_predict_model(ctx, {"model_version": blank_ver, "mode": "full"})
+            assert (exc_blank.value.status_code, exc_blank.value.code) == (400, "INVALID_MODEL_VERSION")
