@@ -906,3 +906,17 @@ def test_f017_settings_blocking_rule_guards_empty_base_and_known_lr_columns() ->
     assert "l.surname = r.surname" in sql_known
     assert "flag_l = 'Y'" in sql_known
     assert "l.flag" not in sql_known
+
+
+def test_f120_compile_settings_identifier_and_empty_comparison_guards() -> None:
+    """Verify F-120: compile_settings aligns identifier rules (<=128 chars, no spaces/hyphens/leading digits) even with allow_empty_comparisons."""
+    for bad_id in ("bad-id", "record id", "123id", "a.b", "x" * 129, 999):
+        with pytest.raises(ValueError, match="not a valid identifier"):
+            settings.compile_settings({"link_type": "dedupe_only", "unique_id_column_name": bad_id, "comparisons": [_cmp("fn")]})
+        with pytest.raises(ValueError, match="not a valid identifier"):
+            settings.compile_settings({"link_type": "dedupe_only", "unique_id_column_name": bad_id, "comparisons": []}, allow_empty_comparisons=True)
+
+    with pytest.raises(ValueError, match="At least one comparison is required"):
+        settings.compile_settings({"link_type": "dedupe_only", "comparisons": []})
+    sc_empty = settings.compile_settings({"link_type": "dedupe_only", "unique_id_column_name": "person_id", "comparisons": []}, allow_empty_comparisons=True)
+    assert sc_empty.create_settings_dict("duckdb")["unique_id_column_name"] == "person_id"

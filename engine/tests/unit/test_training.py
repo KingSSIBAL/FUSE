@@ -423,7 +423,7 @@ def test_training_checkpoint_resume_and_save_model_idempotency(t_store: ProjectS
     ctx1 = JobContext("j_tr_res", "train_em", params, t_store, threading.Event())
     with pytest.raises(JobCancelledException, match="stop before em"):
         tr_mod.run_training_job(ctx1)
-    ckpt_path = t_store.temp_dir / "train_ckpt_j_tr_res.json"
+    ckpt_path = t_store.cache_dir / "checkpoints" / "train_ckpt_j_tr_res.json"
     assert ctx1.is_checkpoint_done("u_estimation", "0")
     assert not ctx1.is_checkpoint_done("em_training", "0")
     assert ckpt_path.is_file()
@@ -481,7 +481,8 @@ def test_training_resume_realigns_saved_unique_id_column_name(t_store: ProjectSt
     ctx_uid = JobContext("j_tr_uid", "train_u", {"kind": "u"}, t_store, threading.Event())
     for step in ("init", "prior", "u_estimation"):
         ctx_uid.record_checkpoint(step, "0", "", 0, 0)
-    uid_ckpt = t_store.temp_dir / "train_ckpt_j_tr_uid.json"
+    uid_ckpt = t_store.cache_dir / "checkpoints" / "train_ckpt_j_tr_uid.json"
+    uid_ckpt.parent.mkdir(parents=True, exist_ok=True)
     uid_ckpt.write_text(json.dumps({"settings_dict": {"link_type": "dedupe_only", "unique_id_column_name": "rec_id", "blocking_rules_to_generate_predictions": ["l.sn = r.sn"], "comparisons": [_exact("sn")]}}), encoding="utf-8")
     tr_mod.run_training_job(ctx_uid)
     with t_store.get_sqlite_session() as s:
@@ -507,7 +508,7 @@ def test_run_training_job_resume_array_blocking_hash(t_store: ProjectStore, monk
     ctx_u1 = JobContext("j_arr_u", "train_em", {"kind": "em"}, t_store, threading.Event())
     with pytest.raises(JobCancelledException, match="pause after u"):
         tr_mod.run_training_job(ctx_u1)
-    ckpt_u = json.loads((t_store.temp_dir / "train_ckpt_j_arr_u.json").read_text(encoding="utf-8"))
+    ckpt_u = json.loads((t_store.cache_dir / "checkpoints" / "train_ckpt_j_arr_u.json").read_text(encoding="utf-8"))
     assert "ARRAY_HAS_ANY" not in json.dumps(ckpt_u["settings_dict"]["blocking_rules_to_generate_predictions"])
 
     monkeypatch.setattr(tr_mod, "_run_em_sessions", orig_em)
@@ -1716,3 +1717,172 @@ def test_submodule_exports_version_variants_cleanup_linker_and_sync_activated_st
     with pytest.raises(OSError, match="disk full"):
         tr_mod._sync_activated_store(t_store, mv)
     assert "Failed updating active_model_version='v9' in project config" in caplog.text
+
+
+def test_f092_model_activation_and_save_are_atomic_single_transaction(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-092: _activate_target and save_model_version commit ModelVersion.applied and Meta.draft_config_json atomically."""
+    # Arrange
+    t_store.write_config({**t_store.read_config(), "active_model_version": "v1"})
+    with t_store.get_sqlite_session() as s:
+        mv1 = ModelVersion(version="v1", kind="em", blocking_hash="h1", applied=True, settings_json={"comparisons": []})
+        mv2 = ModelVersion(version="v2", kind="labels", parent_version="v1", blocking_hash="h2", applied=False, settings_json={"comparisons": []})
+        s.add_all([mv1, mv2])
+        s.commit()
+
+    # Act: fail commit during activation -> neither applied nor draft_config_json may advance (zero split-brain)
+    with t_store.get_sqlite_session() as s:
+        target = s.get(ModelVersion, "v2")
+        assert target is not None
+        orig_commit = s.commit
+        monkeypatch.setattr(s, "commit", _raiser(OSError("commit_failed")))
+        with pytest.raises(OSError, match="commit_failed"):
+            tr_mod._activate_target(s, t_store, target)
+        monkeypatch.setattr(s, "commit", orig_commit)
+
+    # Assert rollback left both SQLite rows consistent on v1
+    with t_store.get_sqlite_session() as s:
+        m1, m2 = s.get(ModelVersion, "v1"), s.get(ModelVersion, "v2")
+        assert m1 is not None
+        assert m2 is not None
+        assert (m1.applied, m2.applied) == (True, False)
+    assert t_store.read_config()["active_model_version"] == "v1"
+
+    # Act: successful activation updates both in a single transaction without calling store.update_config
+    monkeypatch.setattr(t_store, "update_config", _raiser(AssertionError("second config tx forbidden")))
+    with t_store.get_sqlite_session() as s:
+        target = s.get(ModelVersion, "v2")
+        assert target is not None
+        tr_mod._activate_target(s, t_store, target)
+    assert t_store.read_config()["active_model_version"] == "v2"
+
+    # Act: save_model_version(applied=True) also commits both atomically without a second config tx
+    mv3 = tr_mod.save_model_version(None, t_store, {"comparisons": []}, {"kind": "em", "applied": True})
+    assert mv3.version == "v3"
+    assert t_store.read_config()["active_model_version"] == "v3"
+
+    # Act / Assert: lock acquisition order strictly follows F-062 (_sqlite_lock -> _lock) in both save and activate
+    events: list[str] = []
+
+    class _TracingLock:
+        def __init__(self, label: str, inner: Any) -> None:
+            self._label, self._inner = label, inner
+
+        def __enter__(self) -> None:
+            events.append(self._label)
+            self._inner.__enter__()
+
+        def __exit__(self, *args: Any) -> None:
+            self._inner.__exit__(*args)
+
+    monkeypatch.setattr(t_store, "_sqlite_lock", _TracingLock("sqlite", t_store._sqlite_lock))
+    monkeypatch.setattr(t_store, "_lock", _TracingLock("cfg", t_store._lock))
+    tr_mod.save_model_version(None, t_store, {"comparisons": []}, {"kind": "em", "applied": True})
+    assert events[:2] == ["sqlite", "cfg"]
+
+    with t_store.get_sqlite_session() as s:
+        v1_row = s.get(ModelVersion, "v1")
+        assert v1_row is not None
+        events.clear()
+        tr_mod._activate_target(s, t_store, v1_row)
+    assert events[:2] == ["sqlite", "cfg"]
+
+
+def test_f102_training_ckpt_survives_reopen_and_recomputes_when_missing_or_corrupt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-102: train_ckpt survives clean_orphan_spills on reopen and missing/corrupt ckpt triggers clean recompute."""
+    proj_dir = tmp_path / "f102_train"
+    params = {"kind": "em"}
+    with ProjectStore(proj_dir) as st1:
+        st1.initialize_layout("F102Train")
+        con = st1.get_duckdb_connection()
+        con.execute("CREATE TABLE src_t (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_t VALUES (1,'Ada','Smith'),(2,'Ada','Smith'),(3,'Bob','Jones'),(4,'Bob','Smyth')")
+        con.execute(f"COPY src_t TO '{(st1.sources_dir / 'src_t.parquet').as_posix()}' (FORMAT PARQUET)")
+        st1.write_config({**st1.read_config(), "sources": [{"name": "t"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+        with st1.get_sqlite_session() as s:
+            s.add(Job(id="j_f102_tr", kind="train_em", status="running", params_json=params))
+            s.commit()
+
+        orig_em = tr_mod._run_em_sessions
+        monkeypatch.setattr(tr_mod, "_run_em_sessions", _raiser(JobCancelledException("crash after u")))
+        with pytest.raises(JobCancelledException, match="crash after u"):
+            tr_mod.run_training_job(JobContext("j_f102_tr", "train_em", params, st1, threading.Event()))
+        ckpt_file = st1.cache_dir / "checkpoints" / "train_ckpt_j_f102_tr.json"
+        assert ckpt_file.is_file()
+
+    # Reopen store (runs clean_orphan_spills wiping temp_dir) -> durable ckpt survives and u_estimation is not rerun
+    monkeypatch.setattr(tr_mod, "_run_em_sessions", orig_em)
+    with ProjectStore(proj_dir) as st2:
+        st2.get_duckdb_connection()
+        ckpt_file = st2.cache_dir / "checkpoints" / "train_ckpt_j_f102_tr.json"
+        assert ckpt_file.is_file()
+        monkeypatch.setattr(tr_mod, "estimate_u_using_random_sampling", _raiser(AssertionError("u must stay skipped across reopen")))
+        tr_mod.run_training_job(JobContext("j_f102_tr", "train_em", params, st2, threading.Event()))
+        with st2.get_sqlite_session() as s:
+            assert s.get(ModelVersion, "v1") is not None
+
+        # Corrupt checkpoint on a second job -> _init_env unlinks it and u_estimation recomputes cleanly
+        monkeypatch.undo()
+        with st2.get_sqlite_session() as s:
+            s.add(Job(id="j_f102_corrupt", kind="train_em", status="running", params_json=params))
+            s.commit()
+        monkeypatch.setattr(tr_mod, "_run_em_sessions", _raiser(JobCancelledException("pause_c")))
+        with pytest.raises(JobCancelledException, match="pause_c"):
+            tr_mod.run_training_job(JobContext("j_f102_corrupt", "train_em", params, st2, threading.Event()))
+        corrupt_file = st2.cache_dir / "checkpoints" / "train_ckpt_j_f102_corrupt.json"
+        corrupt_file.write_text("{bad json", encoding="utf-8")
+        monkeypatch.setattr(tr_mod, "_run_em_sessions", orig_em)
+        u_calls = 0
+        orig_u = tr_mod.estimate_u_using_random_sampling
+
+        def _spy_u(*a: Any, **kw: Any) -> Any:
+            nonlocal u_calls
+            u_calls += 1
+            return orig_u(*a, **kw)
+
+        monkeypatch.setattr(tr_mod, "estimate_u_using_random_sampling", _spy_u)
+        tr_mod.run_training_job(JobContext("j_f102_corrupt", "train_em", params, st2, threading.Event()))
+        assert u_calls == 1
+
+
+def test_f102_missing_ckpt_after_em_done_reruns_both_u_and_em(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-102: deleting train_ckpt after both u_estimation and em_training are done re-runs both u_estimation and em_training on resume."""
+    proj_dir = tmp_path / "f102_em_done"
+    params = {"kind": "em"}
+    with ProjectStore(proj_dir) as st:
+        st.initialize_layout("F102EmDone")
+        con = st.get_duckdb_connection()
+        con.execute("CREATE TABLE src_t (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_t VALUES (1,'Ada','Smith'),(2,'Ada','Smith'),(3,'Bob','Jones'),(4,'Bob','Smyth')")
+        con.execute(f"COPY src_t TO '{(st.sources_dir / 'src_t.parquet').as_posix()}' (FORMAT PARQUET)")
+        st.write_config({**st.read_config(), "sources": [{"name": "t"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_f102_em", kind="train_em", status="running", params_json=params))
+            s.commit()
+
+        # Run through u_estimation and em_training, then cancel right before save_model
+        orig_save = tr_mod.save_model_version
+        monkeypatch.setattr(tr_mod, "save_model_version", _raiser(JobCancelledException("crash before save")))
+        with pytest.raises(JobCancelledException, match="crash before save"):
+            tr_mod.run_training_job(JobContext("j_f102_em", "train_em", params, st, threading.Event()))
+        ckpt_file = st.cache_dir / "checkpoints" / "train_ckpt_j_f102_em.json"
+        assert ckpt_file.is_file()
+        assert json.loads(ckpt_file.read_text(encoding="utf-8")).get("em_trained") is True
+
+        # Delete checkpoint JSON while SQLite still marks both u_estimation and em_training as done
+        ckpt_file.unlink()
+        monkeypatch.setattr(tr_mod, "save_model_version", orig_save)
+        counts = {"u": 0, "em": 0}
+        orig_u, orig_em = tr_mod.estimate_u_using_random_sampling, tr_mod._run_em_sessions
+
+        def _spy_u(*a: Any, **kw: Any) -> Any:
+            counts["u"] += 1
+            return orig_u(*a, **kw)
+
+        def _spy_em(*a: Any, **kw: Any) -> Any:
+            counts["em"] += 1
+            return orig_em(*a, **kw)
+
+        monkeypatch.setattr(tr_mod, "estimate_u_using_random_sampling", _spy_u)
+        monkeypatch.setattr(tr_mod, "_run_em_sessions", _spy_em)
+        tr_mod.run_training_job(JobContext("j_f102_em", "train_em", params, st, threading.Event()))
+        assert counts == {"u": 1, "em": 1}
+        with st.get_sqlite_session() as s:
+            assert s.get(ModelVersion, "v1") is not None

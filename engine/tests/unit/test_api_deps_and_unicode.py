@@ -303,3 +303,22 @@ def test_verify_token_and_write_safe_text_export_delegation(temp_project_store: 
         write_safe_text_export("fail.md", (".md",), "x", temp_project_store)
     assert exc_io.value.status_code == 422
     assert list((temp_project_store.project_dir / "exports").glob("*.tmp")) == []
+
+
+def test_f120_require_col_enforces_identifier_rule_for_unique_id_columns() -> None:
+    """Verify F-120: require_col rejects spaces/hyphens/leading digits on unique ID columns while still allowing them on regular columns."""
+    from fused_engine.api.deps import require_col
+
+    # Act / Assert: valid unique ID columns accepted
+    for good_uid in ("unique_id", "__row", "person_id", "ID_1", "a" * 128):
+        assert require_col(good_uid, "unique ID column") == good_uid
+
+    # Act / Assert: non-identifier unique ID columns rejected with 400 INVALID_COLUMN_NAME
+    for bad_uid in ("record-id", "record id", "123id", "rec.id", " uid ", "a" * 129):
+        with pytest.raises(FuseProblemError) as exc_uid:
+            require_col(bad_uid, "unique ID column")
+        assert (exc_uid.value.status_code, exc_uid.value.code) == (400, "INVALID_COLUMN_NAME")
+
+    # Act / Assert: regular data/mapping columns still allow spaces and hyphens
+    assert require_col("First Name", "column") == "First Name"
+    assert require_col("Record-ID", "mapping column") == "Record-ID"

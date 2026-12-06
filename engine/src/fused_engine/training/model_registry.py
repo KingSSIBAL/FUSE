@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import logging
 import math
@@ -16,13 +17,14 @@ from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
 import pyarrow.parquet as pq
 from sqlalchemy import select
+from sqlalchemy.orm.attributes import flag_modified
 
 from fused_engine import blocking as bc
 from fused_engine import sqlutil as su
 from fused_engine.predict import compute_blocking_hash
 from fused_engine.splink_layer._compat import drop_sdfs, linker_settings_dict, splink_version
 from fused_engine.storage.database import retriable_uow
-from fused_engine.storage.models import ModelVersion, canonical_model_version_id, version_variants
+from fused_engine.storage.models import Meta, ModelVersion, canonical_model_version_id, version_variants
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
@@ -92,11 +94,39 @@ def _update_store_active_model(store: ProjectStore, version: str, tbh: str, *, h
     return {}
 
 
-def _sync_activated_store(store: ProjectStore, target: ModelVersion) -> None:
+def _target_blocking_dir_info(store: ProjectStore, target: ModelVersion) -> tuple[Path | None, str, bool]:
     pdir = Path(raw_pdir) if not getattr(store, "in_memory", True) and (raw_pdir := getattr(store, "pairs_dir", None)) and Path(raw_pdir).is_dir() else None
     tbh = str(target.blocking_hash or "").strip()
     has_target_pdir = bool(pdir is not None and tbh and tbh not in ("initial", "0000000000000000") and "/" not in tbh and "\\" not in tbh and (pdir / tbh).is_dir())
-    cfg = _update_store_active_model(store, target.version, tbh, has_target_pdir=has_target_pdir)
+    return pdir, tbh, has_target_pdir
+
+
+def _stage_active_model_config(session: Session, store: ProjectStore, target: ModelVersion) -> dict[str, Any]:
+    _pdir, tbh, has_target_pdir = _target_blocking_dir_info(store, target)
+    meta = session.get(Meta, 1, populate_existing=True)
+    cfg = dict(meta.draft_config_json) if meta is not None and isinstance(meta.draft_config_json, dict) else {}
+    cfg["active_model_version"] = target.version
+    if has_target_pdir:
+        cfg["active_blocking_hash"] = tbh
+    now = datetime.now(UTC)
+    if meta is not None:
+        meta.draft_config_json = cfg
+        meta.updated_at = now
+        flag_modified(meta, "draft_config_json")
+        session.add(meta)
+    else:
+        session.add(Meta(id=1, draft_config_json=cfg, updated_at=now))
+    return cfg
+
+
+def _refresh_store_config_cache(store: ProjectStore, cfg: dict[str, Any]) -> None:
+    if hasattr(store, "_config_cache"):
+        store._config_cache = copy.deepcopy(cfg)
+
+
+def _sync_activated_store(store: ProjectStore, target: ModelVersion, *, synced_cfg: dict[str, Any] | None = None) -> None:
+    pdir, tbh, has_target_pdir = _target_blocking_dir_info(store, target)
+    cfg = synced_cfg if synced_cfg is not None else _update_store_active_model(store, target.version, tbh, has_target_pdir=has_target_pdir)
     if callable(hv := getattr(store, "hydrate_views", None)):
         with contextlib.suppress(Exception):
             hv()
@@ -109,16 +139,33 @@ def _sync_activated_store(store: ProjectStore, target: ModelVersion) -> None:
             store.set_table_count("scored_pairs", sum(pq.read_metadata(f).num_rows for f in sfiles))
 
 
+@contextlib.contextmanager
+def _store_tx_locks(store: Any) -> Any:
+    """Acquire store locks in strict F-062 order: _sqlite_lock -> _lock."""
+    sqlite_lock = getattr(store, "_sqlite_lock", None) or contextlib.nullcontext()
+    cfg_lock = getattr(store, "_lock", None) or contextlib.nullcontext()
+    with sqlite_lock, cfg_lock:
+        yield
+
+
 def _activate_target(session: Session, store: ProjectStore, target: ModelVersion) -> ModelVersion:
     @retriable_uow()
-    def _commit_applied(s: Session) -> None:
-        for m in s.scalars(select(ModelVersion)):
-            m.applied = m.version == target.version
-        target.applied = True
-        s.commit()
+    def _commit_applied(s: Session) -> dict[str, Any]:
+        try:
+            for m in s.scalars(select(ModelVersion)):
+                m.applied = m.version == target.version
+            target.applied = True
+            cfg = _stage_active_model_config(s, store, target)
+            s.commit()
+            return cfg
+        except Exception:
+            s.rollback()
+            raise
 
-    _commit_applied(session)
-    _sync_activated_store(store, target)
+    with _store_tx_locks(store):
+        synced_cfg = _commit_applied(session)
+        _refresh_store_config_cache(store, synced_cfg)
+    _sync_activated_store(store, target, synced_cfg=synced_cfg)
     return target
 
 
@@ -193,32 +240,45 @@ def _write_model_artifacts(project_store: ProjectStore, row: ModelVersion, stamp
             write_json_atomic(mdir / "session_charts.json", session_charts)
 
 
+def _commit_model_version_tx(session: Session | None, project_store: ProjectStore, stamped: dict[str, Any], meta: dict[str, Any]) -> tuple[ModelVersion, dict[str, Any] | None]:
+    if session is not None:
+
+        @retriable_uow()
+        def _tx_sess(s: Session) -> tuple[ModelVersion, dict[str, Any] | None]:
+            try:
+                r = _insert_model_version(s, stamped, meta)
+                cfg = _stage_active_model_config(s, project_store, r) if r.applied else None
+                s.commit()
+                return r, cfg
+            except Exception:
+                s.rollback()
+                raise
+
+        return _tx_sess(session)
+
+    @retriable_uow()
+    def _tx_uow() -> tuple[ModelVersion, dict[str, Any] | None]:
+        cm = project_store.uow if hasattr(project_store, "uow") else project_store.get_sqlite_session
+        with cm() as s:
+            r = _insert_model_version(s, stamped, meta)
+            cfg = _stage_active_model_config(s, project_store, r) if r.applied else None
+            return r, cfg
+
+    return _tx_uow()
+
+
 def save_model_version(session: Session | None, project_store: ProjectStore, settings_dict: dict[str, Any], metadata: dict[str, Any] | None = None, *, session_charts: dict[str, Any] | None = None) -> ModelVersion:
     meta, s_ver = metadata or {}, splink_version()
     stamped = {**settings_dict, "__fuse_splink_version": s_ver}
     raw_tw = meta.get("threshold_weight")
     if raw_tw is not None and int(meta.get("label_count") or 0) == 0 and abs(float(raw_tw) - DEFAULT_UNCALIBRATED_THRESHOLD_WEIGHT) <= 1e-9:
         stamped["__fuse_threshold_calibrated"] = True
-    if session is not None:
-
-        @retriable_uow()
-        def _tx_sess(s: Session) -> ModelVersion:
-            r = _insert_model_version(s, stamped, meta)
-            s.commit()
-            return r
-
-        row = _tx_sess(session)
-    else:
-
-        @retriable_uow()
-        def _tx_uow() -> ModelVersion:
-            cm = project_store.uow if hasattr(project_store, "uow") else project_store.get_sqlite_session
-            with cm() as s:
-                return _insert_model_version(s, stamped, meta)
-
-        row = _tx_uow()
+    with _store_tx_locks(project_store):
+        row, synced_cfg = _commit_model_version_tx(session, project_store, stamped, meta)
+        if synced_cfg is not None:
+            _refresh_store_config_cache(project_store, synced_cfg)
     if row.applied:
-        _sync_activated_store(project_store, row)
+        _sync_activated_store(project_store, row, synced_cfg=synced_cfg)
     _write_model_artifacts(project_store, row, stamped, s_ver, session_charts=session_charts)
     return row
 
@@ -265,13 +325,15 @@ def _clamp_settings_probabilities(settings: dict[str, Any]) -> dict[str, Any]:
 
 
 def _done(ctx: JobContext, step: str, rows: int = 0, ckpt: tuple[Path, dict[str, Any]] | None = None) -> None:
+    out_path = ""
     if ckpt is not None:
         write_json_atomic(ckpt[0], ckpt[1], indent=None)
-    ctx.record_checkpoint(step=step, chunk_key="0", output_path="", row_count=rows, duration_ms=0, status="done")
+        out_path = str(ckpt[0])
+    ctx.record_checkpoint(step=step, chunk_key="0", output_path=out_path, row_count=rows, duration_ms=0, status="done")
 
 
-def _begin(ctx: JobContext, step: str, pct: int) -> bool:
-    if ctx.is_checkpoint_done(step, "0"):
+def _begin(ctx: JobContext, step: str, pct: int, saved: Mapping[str, Any] | None = None, required_key: str | None = None) -> bool:
+    if ctx.is_checkpoint_done(step, "0") and (required_key is None or (saved is not None and required_key in saved)):
         return False
     ctx.check_cancelled()
     ctx.report_progress(pct, 100)
@@ -285,6 +347,13 @@ def _resolve_temp_dir(store: Any) -> Path:
         base = Path(tempfile.mkdtemp(prefix="fused_pairs_"))
         store._in_memory_base_dir = base
     return Path(base) / "temp"
+
+
+def _resolve_ckpt_dir(store: Any) -> Path:
+    if not getattr(store, "in_memory", False):
+        base = getattr(store, "cache_dir", None)
+        return (Path(base) if base is not None else Path(store.project_dir) / "cache") / "checkpoints"
+    return _resolve_temp_dir(store) / "checkpoints"
 
 
 def cleanup_linker_tables(con: Any, linker: Any) -> None:

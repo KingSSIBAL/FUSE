@@ -39,7 +39,7 @@ from fused_engine.schemas import (
 from fused_engine.schemas.review_outputs import ReviewLabelSubmitRequest
 from fused_engine.sqlutil import canonical_source_name, escape_identifier, resolve_link_type, resolve_pair_id_col, sql_str
 from fused_engine.storage.database import with_db_retry
-from fused_engine.storage.models import Label, LabelSet, Meta, ModelVersion, ReviewRound, _uuid7_str
+from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound, _uuid7_str
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
@@ -52,7 +52,9 @@ router = APIRouter(tags=["Review"])
 
 @router.post("/review/labels", response_model=LabelSubmitResponse, dependencies=[Depends(verify_token)])
 def submit_label(req: ReviewLabelSubmitRequest, store: ProjectStore = Depends(get_current_store)) -> LabelSubmitResponse:
-    if str(req.uid_l) == str(req.uid_r) and canonical_source_name(req.src_l.lower()) == canonical_source_name(req.src_r.lower()):
+    canon_l = strip_src_norm_ci(canonical_source_name(req.src_l, lower=True)) or "default"
+    canon_r = strip_src_norm_ci(canonical_source_name(req.src_r, lower=True)) or "default"
+    if str(req.uid_l) == str(req.uid_r) and canon_l == canon_r:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot label a record against itself")
 
     @with_db_retry()
@@ -69,8 +71,8 @@ def submit_label(req: ReviewLabelSubmitRequest, store: ProjectStore = Depends(ge
                 canon_mv = next((ver for ver in _model_version_variants(mv_raw) if session.get(ModelVersion, ver) is not None), None)
             blind_locked = (ls is not None and ls.kind == "holdout") or is_holdout_round(rr, ls.kind if ls is not None else None) or has_blind_locked_holdout_round(session)
             eff_scores_visible = False if blind_locked else bool(req.scores_visible)
-            uid_l, src_l, uid_r, src_r = req.uid_l, req.src_l, req.uid_r, req.src_r
-            if (src_l or "", uid_sort_key(uid_l)) > (src_r or "", uid_sort_key(uid_r)):
+            uid_l, src_l, uid_r, src_r = req.uid_l, canon_l, req.uid_r, canon_r
+            if (src_l, uid_sort_key(uid_l)) > (src_r, uid_sort_key(uid_r)):
                 uid_l, uid_r, src_l, src_r = uid_r, uid_l, src_r, src_l
             lbl = Label(
                 id=_uuid7_str(),
@@ -768,33 +770,29 @@ def certify_ltt_thresholds_endpoint(req: LttThresholdsRequest, store: ProjectSto
                 mv.metrics_json = {**(dict(mv.metrics_json or {})), "ltt_thresholds": ltt_metrics}
                 flag_modified(mv, "metrics_json")
                 session.add(mv)
-            ltt_cfg = LttConfig(enabled=True, lower_threshold=tau_lo, upper_threshold=tau_hi, alpha=alpha).model_dump()
-            if (meta := session.get(Meta, 1)) is not None:
-                cfg = dict(meta.draft_config_json or {})
-                cfg["ltt"] = ltt_cfg
-                meta.draft_config_json = cfg
-                meta.updated_at = now
-                flag_modified(meta, "draft_config_json")
-                session.add(meta)
-            session.commit()
-            with store._lock:
-                store._config_cache = None
-            return LttThresholdsResponse(
-                model_version=mv_ver,
-                certified=True,
-                sample_count=len(rows),
-                tau_lo=tau_lo,
-                tau_hi=tau_hi,
-                alpha=alpha,
-                alpha_fdr=req.alpha_fdr,
-                alpha_fnr=req.alpha_fnr,
-                delta=req.delta,
-                empirical_fdr=emp_fdr,
-                empirical_fnr=emp_fnr,
-                auto_reject_count=n_rej,
-                clerical_count=n_clr,
-                auto_accept_count=n_acc,
-                persisted=True,
-            )
+                session.commit()
+        ltt_cfg = LttConfig(enabled=True, lower_threshold=tau_lo, upper_threshold=tau_hi, alpha=alpha).model_dump()
+
+        def _set_ltt(cfg: dict[str, Any]) -> None:
+            cfg["ltt"] = ltt_cfg
+
+        store.update_config(_set_ltt)
+        return LttThresholdsResponse(
+            model_version=mv_ver,
+            certified=True,
+            sample_count=len(rows),
+            tau_lo=tau_lo,
+            tau_hi=tau_hi,
+            alpha=alpha,
+            alpha_fdr=req.alpha_fdr,
+            alpha_fnr=req.alpha_fnr,
+            delta=req.delta,
+            empirical_fdr=emp_fdr,
+            empirical_fnr=emp_fnr,
+            auto_reject_count=n_rej,
+            clerical_count=n_clr,
+            auto_accept_count=n_acc,
+            persisted=True,
+        )
 
     return _run()

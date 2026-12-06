@@ -1224,7 +1224,7 @@ def test_p6_retrain_ver_rounds_labels_maps_and_uid_types_exact(t_store: ProjectS
         assert tr_mod._resolve_retrain_parent(s, "ls_b", "rr_b_hi") is not None
         assert tr_mod._resolve_retrain_parent(s, "ls_b", "rr_b_lo") is not None
         qrows = tr_mod._query_retrain_label_rows(s, "ls_a")
-        assert [(r["source_dataset_l"], r["source_dataset_r"]) for r in qrows] == [("default", "default"), ("srcA", "srcB")]
+        assert [(r["source_dataset_l"], r["source_dataset_r"]) for r in qrows] == [("default", "default"), ("srca", "srcb")]
 
     con = t_store.get_duckdb_connection()
     con.execute("CREATE TABLE t_col (unique_id VARCHAR, other VARCHAR); INSERT INTO t_col VALUES (NULL, 'x:y'), ('a:b', NULL);")
@@ -1754,3 +1754,67 @@ def test_holdout_quarantine_uses_configured_sources_for_only_src_in_single_and_m
         assert only_cb is None
         assert q_cb == {("alpha", "1", "beta", "2")}
         assert [(r["source_dataset_l"], r["unique_id_l"], r["source_dataset_r"], r["unique_id_r"]) for r in kept_cb] == [("alpha", "5", "alpha", "6")]
+
+
+def test_f102_retrain_ckpt_missing_recomputes_without_mislinking_round(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-102: deleting retrain_ckpt invalidates checkpoints so resume recomputes instead of mislinking model_out_version to parent."""
+    import json
+
+    from fused_engine.storage.models import ReviewRound
+
+    proj_dir = tmp_path / "f102_retrain"
+    params = {"kind": "retrain_round", "label_set_id": "ls_f102", "round_id": "rr_f102"}
+    with ProjectStore(proj_dir) as st:
+        st.initialize_layout("F102Retrain")
+        con = st.get_duckdb_connection()
+        con.execute("CREATE TABLE src_rp (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_rp VALUES (1,'Ada','Smith'),(2,'Ada','Smith'),(3,'Bob','Jones'),(4,'Cam','Lee')")
+        con.execute(f"COPY src_rp TO '{(st.sources_dir / 'src_rp.parquet').as_posix()}' (FORMAT PARQUET)")
+        v1_settings = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "blocking_rules_to_generate_predictions": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]}
+        st.write_config({**st.read_config(), "sources": [{"name": "rp"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+        with st.get_sqlite_session() as s:
+            s.add_all([ModelVersion(version="v1", kind="em", blocking_hash="h1", applied=True, threshold_weight=0.0, settings_json=v1_settings), LabelSet(id="ls_f102", name="LS", kind="human")])
+            s.flush()
+            s.add_all(
+                [
+                    _lbl("lf1", "ls_f102", "1", "2", 1.0),
+                    _lbl("lf2", "ls_f102", "3", "4", 0.0),
+                    ReviewRound(id="rr_f102", label_set_id="ls_f102", model_in_version="v1", status="in_progress"),
+                    Job(id="j_f102_rt", kind="retrain_round", status="running", params_json=params),
+                ]
+            )
+            s.commit()
+
+        # Pause after estimate_m and evaluate_thresholds (before save_model), then delete checkpoint file
+        orig_save = tr_mod.save_model_version
+        monkeypatch.setattr(tr_mod, "save_model_version", _raiser(JobCancelledException("stop_before_save")))
+        with pytest.raises(JobCancelledException, match="stop_before_save"):
+            tr_mod.run_retrain_round_job(JobContext("j_f102_rt", "retrain_round", params, st, threading.Event()))
+        ckpt_file = st.cache_dir / "checkpoints" / "retrain_ckpt_j_f102_rt.json"
+        assert ckpt_file.is_file()
+        assert json.loads(ckpt_file.read_text(encoding="utf-8")).get("thresholds_evaluated") is True
+        ckpt_file.unlink()
+
+        # Resume must re-run BOTH estimate_m and evaluate_thresholds and link ReviewRound.model_out_version to v2
+        monkeypatch.setattr(tr_mod, "save_model_version", orig_save)
+        counts = {"est": 0, "eval": 0}
+        orig_est = tr_mod.estimate_m_from_pairwise_labels
+        orig_eval_lbl = splink_training.evaluate_thresholds_from_labels
+
+        def _spy_est(*a: Any, **kw: Any) -> Any:
+            counts["est"] += 1
+            return orig_est(*a, **kw)
+
+        def _spy_eval_lbl(*a: Any, **kw: Any) -> Any:
+            counts["eval"] += 1
+            return orig_eval_lbl(*a, **kw)
+
+        monkeypatch.setattr(tr_mod, "estimate_m_from_pairwise_labels", _spy_est)
+        monkeypatch.setattr(splink_training, "evaluate_thresholds_from_labels", _spy_eval_lbl)
+        tr_mod.run_retrain_round_job(JobContext("j_f102_rt", "retrain_round", params, st, threading.Event()))
+        assert counts["est"] == 1
+        assert counts["eval"] >= 2  # baseline_f1 + evaluate_thresholds stage both ran
+        with st.get_sqlite_session() as s:
+            rr = s.get(ReviewRound, "rr_f102")
+            assert rr is not None
+            assert rr.status == "completed"
+            assert rr.model_out_version == "v2"

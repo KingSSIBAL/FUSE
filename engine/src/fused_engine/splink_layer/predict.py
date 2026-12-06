@@ -54,9 +54,7 @@ def _prepare_linker_settings(settings: SettingsCreator | dict[str, Any]) -> Sett
     if not isinstance(settings, dict):
         return settings
     clean_settings = {k: v for k, v in settings.items() if not str(k).startswith("__fuse_")}
-    with contextlib.suppress(Exception):
-        return compile_settings(clean_settings)
-    return clean_settings
+    return compile_settings(clean_settings, allow_empty_comparisons=not clean_settings.get("comparisons"))
 
 
 def create_splink_linker(con: _Con, input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str, settings: SettingsCreator | dict[str, Any], temp_dir: _P | None = None, **kw: Any) -> Linker:

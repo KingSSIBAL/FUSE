@@ -688,7 +688,7 @@ def _compute_parent_baseline_f1(
 
 def _retrain_estimate_m_stage(ctx: JobContext, linker: Any, labels_tbl: str, lcnt: int, has_pos: bool, parent_ver: Any, prior_thr: float, saved: dict[str, Any], ckpt_file: Path, *, baseline_fn: Any = None) -> Any:
     pkg = _tr_pkg()
-    if not pkg._begin(ctx, "estimate_m", 60):
+    if not pkg._begin(ctx, "estimate_m", 60, saved, "settings_dict"):
         return linker
     if "baseline_f1" not in saved:
         with contextlib.suppress(Exception):
@@ -742,12 +742,12 @@ def _retrain_evaluate_thresholds_stage(
 ) -> tuple[dict[str, float], float]:
     metrics: dict[str, float] = saved.get("metrics_dict", {"f1": 0.0, "precision": 0.0, "recall": 0.0})
     thr_w = round(float(saved.get("threshold_weight", parent_thr)), 1)
-    if not _tr_pkg()._begin(ctx, "evaluate_thresholds", 85):
+    if not _tr_pkg()._begin(ctx, "evaluate_thresholds", 85, saved, "thresholds_evaluated"):
         return metrics, thr_w
     recs = _st.evaluate_thresholds_from_labels(linker, labels_table_name=labels_tbl, match_weight_round_to_nearest=0.1)
     if recs:
         metrics, thr_w = _select_retrain_threshold_metrics(recs, pos_cnt, neg_cnt, parent_thr, thr_w, saved, anchor_thr=anchor_thr)
-        saved.update(metrics_dict=metrics, threshold_weight=thr_w)
+        saved.update(metrics_dict=metrics, threshold_weight=thr_w, thresholds_evaluated=True)
         _done(ctx, "evaluate_thresholds", lcnt, ckpt=(ckpt_file, saved))
     else:
         _done(ctx, "evaluate_thresholds", lcnt, ckpt=None)
@@ -775,7 +775,7 @@ def _retrain_save_model_stage(
     applied: bool = False,
 ) -> None:
     pkg = _tr_pkg()
-    if not pkg._begin(ctx, "save_model", 95):
+    if not pkg._begin(ctx, "save_model", 95, saved, "model_version"):
         return
     if not (out_ver := str(saved.get("model_version") or "")):
         linker = cast("Any", _st.clamp_linker_probabilities(linker)) or linker
@@ -842,7 +842,7 @@ def run_retrain_round_job(ctx: JobContext) -> None:
         metrics, thr_w = pkg._retrain_evaluate_thresholds_stage(ctx, linker, labels_tbl, lcnt, pos_cnt, neg_cnt, eff_prior_thr, saved, ckpt_file, anchor_thr=anchor_thr)
         applied = bool(params["applied"]) if "applied" in params else not bool(rid)
         _retrain_save_model_stage(ctx, con, store, linker, input_tables, aligned_tables, cfg, settings_dict, lsid, lcnt, seed, parent_ver, thr_w, metrics, saved, ckpt_file, applied=applied)
-        out_ver = str(saved.get("model_version") or parent_ver or "")
+        out_ver = str(saved.get("model_version") or "")
         if rid and out_ver and pkg._begin(ctx, "update_round", 98):
             linker = cast("Any", _st.clamp_linker_probabilities(linker)) or linker
             _update_round_on_retrain(con, store, linker, rid, out_ver, thr_w, prev_thr=parent_thr, seed=seed, pos_cnt=pos_cnt, neg_cnt=neg_cnt)
