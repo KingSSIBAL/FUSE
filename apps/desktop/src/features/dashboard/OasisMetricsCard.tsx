@@ -91,7 +91,8 @@ export function OasisMetricsCard({
               {formatInt(Math.round(oasis.totalMatches))}
             </Text>
             <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">
-              TP {Math.round(oasis.tp).toLocaleString()} · FP {Math.round(oasis.fp).toLocaleString()} · FN {Math.round(oasis.fn).toLocaleString()}
+              TP {Math.round(oasis.tp).toLocaleString()} · FP {Math.round(oasis.fp).toLocaleString()} · FN{' '}
+              {Math.round(oasis.fn).toLocaleString()}
             </Text>
           </div>
         </SimpleGrid>

@@ -68,6 +68,8 @@ function seedActiveWorkspaceAndJobs(): void {
   });
 }
 
+type RestartPayload = { port: number; token: string; pid: number; base_url: string; version: string };
+
 function resetAll(): void {
   vi.restoreAllMocks();
   tauriMocks.isTauri.mockReset().mockReturnValue(false);
@@ -189,6 +191,11 @@ describe('EngineContext sidecar-restart reopen failure recovery (PA1-A8-06 & PA2
     );
     unmount();
   });
+});
+
+describe('EngineContext sidecar-restart deduplication & online sync (W3-S5-03)', () => {
+  beforeEach(resetAll);
+  afterEach(resetAll);
 
   it('deduplicates engine-restarted emitted before and after manual restartEngine resolves, and surfaces watchdog health failure (W3-S5-03)', async () => {
     seedActiveWorkspaceAndJobs();
@@ -288,6 +295,11 @@ describe('EngineContext sidecar-restart reopen failure recovery (PA1-A8-06 & PA2
       useJobStore.setState({ handleJobEvent: origHandleJobEvent });
     }
   });
+});
+
+describe('EngineContext provider binding, error guard, and newer-sidecar race (F-096)', () => {
+  beforeEach(resetAll);
+  afterEach(resetAll);
 
   it('sets activeApiClient before child useEffect hooks call orvalFetch on online transition', async () => {
     server.use(
@@ -328,7 +340,7 @@ describe('EngineContext sidecar-restart reopen failure recovery (PA1-A8-06 & PA2
 
   it('accepts watchdog engine-restarted for a newer sidecar while manual restart recovery is still in flight (F-096)', async () => {
     seedActiveWorkspaceAndJobs();
-    let onRestarted: ((ev: { payload: { port: number; token: string; pid: number; base_url: string; version: string } }) => void) | undefined;
+    let onRestarted: ((ev: { payload: RestartPayload }) => void) | undefined;
     let resolveListenersReady!: () => void;
     const listenersReady = new Promise<void>((r) => {
       resolveListenersReady = r;
@@ -360,7 +372,7 @@ describe('EngineContext sidecar-restart reopen failure recovery (PA1-A8-06 & PA2
     tauriMocks.isTauri.mockReturnValue(true);
     tauriMocks.listen.mockImplementation(async (evt, cb) => {
       if (evt === 'engine-restarted') {
-        onRestarted = cb as (ev: { payload: { port: number; token: string; pid: number; base_url: string; version: string } }) => void;
+        onRestarted = cb as (ev: { payload: RestartPayload }) => void;
         resolveListenersReady();
       }
       return () => {};
@@ -407,6 +419,11 @@ describe('EngineContext sidecar-restart reopen failure recovery (PA1-A8-06 & PA2
     expect(useUIStore.getState().selectedProject).toBe('proj_crash');
     unmount();
   });
+});
+
+describe('EngineContext listener error logging & watchdog events (F-045)', () => {
+  beforeEach(resetAll);
+  afterEach(resetAll);
 
   it('logs listener attach failures and handles typed engineWatchdogTripped events (F-045)', async () => {
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
