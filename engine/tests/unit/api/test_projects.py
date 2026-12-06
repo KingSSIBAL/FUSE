@@ -807,6 +807,8 @@ async def test_f061_project_switch_clears_event_bus_buffer_and_updates_scope(cli
 
     assert (await client.post("/api/v1/projects/open", json={"path": str(proj_b)})).status_code == 200
     assert event_bus.active_project_id == str(proj_b.resolve())
-    assert event_bus.get_replay_events(0) == []
+    replayed_after_switch = event_bus.get_replay_events(0)
+    assert [ev.event_type for ev in replayed_after_switch] == ["engine.restarted"]
+    assert replayed_after_switch[0].project_id == str(proj_b.resolve())
     event_bus.publish_job_event("job.done", "j_late_a", "train", 1.0, "Late A", project_id=str(proj_a.resolve()))
-    assert event_bus.get_replay_events(0) == []
+    assert event_bus.get_replay_events(0) == replayed_after_switch
