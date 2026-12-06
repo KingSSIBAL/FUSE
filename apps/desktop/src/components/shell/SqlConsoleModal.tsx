@@ -112,7 +112,9 @@ export default function SqlConsoleModal(): React.JSX.Element | null {
           </ActionIcon>
         </Group>
         <Text size="xs" c="dimmed">
-          Query in-memory workspace views (<code>src_*</code>, <code>norm_*</code>, <code>profile_*</code>, <code>tf_*</code>, <code>scored_pairs</code>, <code>clusters</code>, <code>clusters_v*</code>). Mutating statements and external file readers are blocked.
+          Query in-memory workspace views (<code>src_*</code>, <code>norm_*</code>, <code>profile_*</code>,{' '}
+          <code>tf_*</code>, <code>scored_pairs</code>, <code>clusters</code>, <code>clusters_v*</code>). Mutating
+          statements and external file readers are blocked.
         </Text>
         <div className="flex flex-col gap-2">
           <LazySqlCodeEditor

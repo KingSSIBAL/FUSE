@@ -200,7 +200,9 @@ export function WaterfallChartViewer({
         style={{ minHeight: height }}
       >
         <Activity className="w-6 h-6 mb-2 text-subtle" />
-        <span>Blind holdout active: waterfall breakdown and pair lookup are quarantined until holdout labeling completes.</span>
+        <span>
+          Blind holdout active: waterfall breakdown and pair lookup are quarantined until holdout labeling completes.
+        </span>
       </div>
     );
   }
@@ -346,7 +348,10 @@ export function WaterfallChartViewer({
           style={{ minHeight: height }}
         >
           <Activity className="w-6 h-6 mb-2 text-subtle" />
-          <span>No pair selected for waterfall breakdown. Enter a pair above or select a candidate pair to inspect match weights.</span>
+          <span>
+            No pair selected for waterfall breakdown. Enter a pair above or select a candidate pair to inspect match
+            weights.
+          </span>
         </div>
       ) : (
         <VegaChart spec={spec} isLoading={isFetching} height={height} className="w-full" />

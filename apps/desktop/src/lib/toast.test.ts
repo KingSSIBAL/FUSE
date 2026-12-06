@@ -128,6 +128,12 @@ describe('showToast remediation splitting and problem handling', () => {
     expect(parseProblemError(new TypeError(''))).toEqual({ summary: 'TypeError' });
     expect(parseProblemError({ title: '  ', detail: '' })).toEqual({ summary: 'Unexpected error' });
   });
+});
+
+describe('showToast success, info, and job status toasts', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
   it('covers success, info, job status toasts, explicit Remediation description, and empty problem prefix', () => {
     const spy = vi.spyOn(notifications, 'show').mockReturnValue('toast-5');

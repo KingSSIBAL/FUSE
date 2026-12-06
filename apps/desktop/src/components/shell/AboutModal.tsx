@@ -1,17 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Badge, Button, Modal, Tabs } from '@mantine/core';
-import {
-  Archive,
-  BookOpen,
-  Check,
-  Copy,
-  Cpu,
-  Info,
-  Lock,
-  ShieldCheck,
-  WifiOff,
-  type LucideIcon,
-} from 'lucide-react';
+import { Archive, BookOpen, Check, Copy, Cpu, Info } from 'lucide-react';
 import { setActiveApiClient } from '@/api/client';
 import { systemInfoApiV1SystemInfoGet, useSystemInfoApiV1SystemInfoGet } from '@/api/generated/endpoints';
 import { useEngine } from '@/context/EngineContext';
@@ -20,109 +9,21 @@ import { exportSupportBundle } from '@/lib/diagnosticsBundle';
 import { formatBytes, formatInt } from '@/lib/format';
 import { showToast } from '@/lib/toast';
 import { OVERLAY_SHADOW } from '@/theme';
+import {
+  buildBibtexCitation,
+  buildSystemSummary,
+  LICENSE_INVENTORY,
+  PAPER_URL,
+  REPO_URL,
+  SECURITY_GUARANTEES,
+} from './aboutContent';
 
-const REPO_URL = 'https://github.com/KingSSIBAL/FUSE';
-const PAPER_URL = 'https://kingssibal.github.io/FUSE/';
 const COPY_FEEDBACK_MS = 2000;
-
 type CopySlot = 'repo' | 'paper' | 'bibtex' | 'summary';
-
-interface SecurityGuaranteeRow {
-  readonly id: string;
-  readonly icon: LucideIcon;
-  readonly title: string;
-  readonly detail: string;
-}
-
-interface LicenseInventoryRow {
-  readonly component: string;
-  readonly version: string;
-  readonly license: string;
-}
-
-const SECURITY_GUARANTEES: readonly SecurityGuaranteeRow[] = [
-  {
-    id: 'offline',
-    icon: WifiOff,
-    title: 'Zero runtime network calls',
-    detail:
-      'WebView2 runs with background networking disabled, strict W3C CSP Level 3, bundled variable fonts, and offline DuckDB extensions.',
-  },
-  {
-    id: 'auth',
-    icon: Lock,
-    title: 'Ephemeral 127.0.0.1 Bearer token & 128-bit slt.js nonce',
-    detail:
-      'Loopback IPC enforces per-session Bearer credentials while clerical review iframes verify origin, event.source, and a 128-bit ticket nonce.',
-  },
-  {
-    id: 'job-object',
-    icon: ShieldCheck,
-    title: 'Win32 Job Object sidecar supervision',
-    detail:
-      'Safe Rust RAII KILL_ON_JOB_CLOSE handle guarantees deterministic Python sidecar termination with zero orphaned background processes.',
-  },
-];
-
-const LICENSE_INVENTORY: readonly LicenseInventoryRow[] = [
-  { component: 'Splink', version: '5.0.0', license: 'MIT' },
-  { component: 'DuckDB', version: '1.5.6', license: 'MIT' },
-  { component: 'splink_udfs & excel extensions', version: '1.5.6 (windows_amd64)', license: 'MIT' },
-  { component: 'python-igraph', version: 'Pinned via uv.lock', license: 'GPL-2.0-or-later' },
-  { component: 'PyArrow', version: 'Pinned via uv.lock', license: 'Apache-2.0' },
-  { component: 'SQLGlot', version: 'Pinned via uv.lock', license: 'MIT' },
-  {
-    component: 'FastAPI / Pydantic / SQLAlchemy',
-    version: 'Pinned via uv.lock',
-    license: 'MIT / BSD-3-Clause / Apache-2.0',
-  },
-  { component: 'Tauri 2', version: '2.x', license: 'Apache-2.0 / MIT' },
-  { component: 'React 18 / Mantine v7 / TanStack', version: '18.3 / 7.17 / 5.x–8.x', license: 'MIT' },
-  { component: 'Vega-Lite / D3', version: '6.5 / 7.8.5', license: 'BSD-3-Clause / ISC' },
-  { component: 'Inter & JetBrains Mono', version: 'Variable WOFF2', license: 'SIL OFL 1.1' },
-];
-
-function buildBibtexCitation(version: string): string {
-  return [
-    '@software{agub2026fuse,',
-    '  author = {Agub, Reijel C.},',
-    '  title = {FUSE: Offline Desktop Entity-Resolution Workbench},',
-    `  version = {${version}},`,
-    '  year = {2026},',
-    '  license = {GPL-3.0-or-later},',
-    `  url = {${REPO_URL}}`,
-    '}',
-  ].join('\n');
-}
-
-function buildSystemSummary(params: {
-  version: string;
-  status: string;
-  threads: string;
-  duckdbMemoryLimit: string;
-  hostRamTotal: string;
-}): string {
-  return [
-    `FUSE v${params.version} (GPL-3.0-or-later)`,
-    'Stack: Splink 5.0.0 · DuckDB 1.5.6 · Python 3.12 · Tauri 2',
-    `Engine status: ${params.status}`,
-    `Worker threads: ${params.threads}`,
-    `DuckDB memory limit: ${params.duckdbMemoryLimit}`,
-    `Host RAM total: ${params.hostRamTotal}`,
-  ].join('\n');
-}
 
 function BinaryOrbitMark(): React.JSX.Element {
   return (
-    <svg
-      width="20"
-      height="20"
-      viewBox="0 0 24 24"
-      fill="none"
-      aria-hidden="true"
-      focusable="false"
-      className="w-5 h-5"
-    >
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false" className="w-5 h-5">
       <path d="M12 4.2A7.8 7.8 0 0 1 19.13 15.17" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
       <path d="M12 19.8A7.8 7.8 0 0 1 4.87 8.83" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
       <circle cx="12" cy="12" r="3.4" fill="currentColor" />
@@ -142,9 +43,7 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
     query: {
       enabled: opened && status === 'online' && Boolean(client),
       queryFn: async ({ signal }) => {
-        if (client) {
-          setActiveApiClient(client);
-        }
+        if (client) setActiveApiClient(client);
         return systemInfoApiV1SystemInfoGet({ signal });
       },
     },
@@ -173,9 +72,7 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-      }
+      if (timerRef.current) clearTimeout(timerRef.current);
     };
   }, []);
 
@@ -186,15 +83,11 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
         showToast.error(`Failed to copy ${label} to clipboard`);
         return;
       }
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-      }
+      if (timerRef.current) clearTimeout(timerRef.current);
       setCopiedSlot(slot);
       showToast.success(`Copied ${label} to clipboard`);
       timerRef.current = setTimeout(() => {
-        if (mountedRef.current) {
-          setCopiedSlot((prev) => (prev === slot ? null : prev));
-        }
+        if (mountedRef.current) setCopiedSlot((prev) => (prev === slot ? null : prev));
       }, COPY_FEEDBACK_MS);
     });
   };
@@ -228,41 +121,21 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
         <Tabs
           value={activeTab}
           onChange={(val) => {
-            if (val === 'overview' || val === 'runtime') {
-              setActiveTab(val);
-            }
+            if (val === 'overview' || val === 'runtime') setActiveTab(val);
           }}
           keepMounted={false}
         >
           <Tabs.List>
-            <Tabs.Tab
-              value="overview"
-              leftSection={<Info
-                className="w-3.5 h-3.5"
-                strokeWidth={1.5}
-                aria-hidden="true"
-              />}
-            >
+            <Tabs.Tab value="overview" leftSection={<Info className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />}>
               Overview
             </Tabs.Tab>
-            <Tabs.Tab
-              value="runtime"
-              leftSection={<Cpu
-                className="w-3.5 h-3.5"
-                strokeWidth={1.5}
-                aria-hidden="true"
-              />}
-            >
+            <Tabs.Tab value="runtime" leftSection={<Cpu className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />}>
               Runtime &amp; licenses
             </Tabs.Tab>
           </Tabs.List>
-
           <Tabs.Panel value="overview" pt="sm">
             <div className="space-y-4">
-              <section
-                aria-label="Creator and attribution"
-                className="rounded-lg border border-border bg-muted/50 p-3.5 space-y-2.5"
-              >
+              <section aria-label="Creator and attribution" className="rounded-lg border border-border bg-muted/50 p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-foreground">Reijel C. Agub</span>
@@ -279,11 +152,7 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
                   out-of-core DuckDB + Splink 5 graph clustering, and active-learning clerical review.
                 </p>
               </section>
-
-              <section
-                aria-label="Project and research links"
-                className="rounded-lg border border-border bg-card divide-y divide-border"
-              >
+              <section aria-label="Project and research links" className="rounded-lg border border-border bg-card divide-y divide-border">
                 <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
                   <div className="min-w-0 space-y-0.5">
                     <div className="text-xs font-medium text-foreground">Source repository</div>
@@ -305,7 +174,6 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
                     Copy repo URL
                   </Button>
                 </div>
-
                 <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
                   <div className="min-w-0 space-y-0.5">
                     <div className="text-xs font-medium text-foreground">Academic research portal</div>
@@ -328,7 +196,6 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
                   </Button>
                 </div>
               </section>
-
               <section aria-labelledby="about-bibtex-heading" className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <h3 id="about-bibtex-heading" className="text-xs font-semibold text-foreground">
@@ -356,7 +223,6 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
                   {bibtex}
                 </pre>
               </section>
-
               <section aria-labelledby="about-security-heading" className="space-y-2">
                 <h3 id="about-security-heading" className="text-xs font-semibold text-foreground">
                   Offline security guarantees
@@ -375,7 +241,6 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
               </section>
             </div>
           </Tabs.Panel>
-
           <Tabs.Panel value="runtime" pt="sm">
             <div className="space-y-4">
               <section aria-labelledby="about-runtime-heading" className="space-y-2.5">
@@ -409,7 +274,6 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
                     </Button>
                   </div>
                 </div>
-
                 <dl className="m-0 grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-2.5 rounded-lg border border-border bg-muted/50 p-3 text-xs tabular-nums">
                   <div>
                     <dt className="text-muted-foreground">Application</dt>
@@ -451,7 +315,6 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
                   </div>
                 </dl>
               </section>
-
               <section aria-labelledby="about-licenses-heading" className="space-y-2">
                 <h3 id="about-licenses-heading" className="text-xs font-semibold text-foreground">
                   Third-party licenses &amp; supply chain
@@ -486,7 +349,6 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
             </div>
           </Tabs.Panel>
         </Tabs>
-
         <div className="pt-3 border-t border-border flex items-center justify-between gap-2">
           <div>
             {onOpenDocs && (
