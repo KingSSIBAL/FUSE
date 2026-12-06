@@ -455,3 +455,119 @@ def test_metablocking_preserves_array_explode_partial_overlap_and_validates_boun
         MetablockingConfig(enabled=True, k=501)
     with pytest.raises(ValidationError):
         MetablockingConfig(enabled=True, max_block_size=50_001)
+
+
+def test_f082_primary_unfloored_holdout_eval_preserves_oasis_population_size(tmp_path: Path) -> None:
+    """Verify F-082: primary unfloored Linker holdout evaluation passes scored_src on both fresh and cached calls."""
+    from fused_engine.api.routers.dashboard_holdout_context import HoldoutEvalContext
+    from fused_engine.api.routers.dashboard_holdout_eval import compute_holdout_evaluation
+
+    with ProjectStore.open_project(tmp_path / "f082_oasis", project_name="F082 OASIS") as store:
+        con = store.get_duckdb_connection()
+        con.execute("CREATE TABLE norm_people (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_people VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones'), (4, 'Jones')")
+        pop_rows = [(i, i + 1000, 0.85 if i % 2 == 0 else 0.15, 2.5 if i % 2 == 0 else -2.5) for i in range(1, 501)]
+        con.execute("CREATE TABLE scored_pairs (unique_id_l BIGINT, unique_id_r BIGINT, match_probability DOUBLE, match_weight DOUBLE)")
+        con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?, ?)", pop_rows)
+        cfg = {"link_mode": "dedupe_only", "sources": [{"name": "people", "norm_table": "norm_people", "unique_id_col": "unique_id"}], "blocking": [{"id": "b1", "rule_sql": "l.surname = r.surname", "enabled": True}]}
+        store.write_config(cfg)
+        settings = {
+            "link_type": "dedupe_only",
+            "unique_id_column_name": "unique_id",
+            "blocking_rules_to_generate_predictions": ["l.surname = r.surname"],
+            "comparisons": [
+                {
+                    "output_column_name": "surname",
+                    "comparison_levels": [
+                        {"sql_condition": '"surname_l" IS NULL OR "surname_r" IS NULL', "is_null_level": True},
+                        {"sql_condition": '"surname_l" = "surname_r"', "m_probability": 0.9, "u_probability": 0.1},
+                        {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+                    ],
+                }
+            ],
+        }
+        mv = ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json=settings)
+        ho_ctx = HoldoutEvalContext(
+            label_set_id="ls_ho_f082",
+            round_id="rr_ho_f082",
+            rows=[("1", "2", 1.0, "people", "people"), ("3", "4", 0.0, "people", "people")],
+            unsure_rows=[],
+            band_populations=[250.0, 0.0, 0.0, 250.0],
+            pair_band_ci={"people:::1:::people:::2": 3, "people:::3:::people:::4": 0},
+            cutpoints=[-4.0, 0.0, 4.0],
+            n_unsure=0,
+        )
+        _, fresh_metrics, _, _ = compute_holdout_evaluation(con, store, mv, cfg, ho_ctx, threshold_w=0.0)
+        _, cached_metrics, _, _ = compute_holdout_evaluation(con, store, mv, cfg, ho_ctx, threshold_w=0.0)
+        assert fresh_metrics["oasis_population_size"] == pytest.approx(500.0)
+        assert cached_metrics["oasis_population_size"] == pytest.approx(500.0)
+        assert fresh_metrics["oasis_sample_size"] == pytest.approx(2.0)
+
+
+def test_f003_metablocking_preview_multisource_distinct_unique_id_cols(tmp_path: Path) -> None:
+    """Verify F-003: POST /blocking/metablocking/preview preserves secondary-source rows when unique_id_col names differ."""
+    with ProjectStore.open_project(tmp_path / "f003_mb_uid", project_name="F003 MB UID") as store:
+        with contextlib.closing(store.get_duckdb_cursor()) as con:
+            con.execute("CREATE TABLE norm_crm (id_a VARCHAR, surname VARCHAR); INSERT INTO norm_crm VALUES ('a1', 'Smith'), ('a2', 'Jones'), ('a3', 'Smith')")
+            con.execute("CREATE TABLE norm_erp (id_b VARCHAR, surname VARCHAR); INSERT INTO norm_erp VALUES ('b1', 'Smith'), ('b2', 'Jones')")
+        store.write_config(
+            {
+                "link_mode": "link_only",
+                "sources": [{"name": "crm", "raw_table": "norm_crm", "norm_table": "norm_crm", "unique_id_col": "id_a"}, {"name": "erp", "raw_table": "norm_erp", "norm_table": "norm_erp", "unique_id_col": "id_b"}],
+                "blocking": [{"id": "b_sn", "rule_sql": "l.surname = r.surname", "enabled": True}],
+            }
+        )
+        client = _build_client(store)
+        res = client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 100})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["raw_pairs"] == 3
+        assert body["kept_pairs"] == 3
+        assert body["edge_reduction_pct"] == pytest.approx(0.0)
+
+
+def test_f116_f099_f078_multisource_join_key_metablocking_presym_and_no_select_star(tmp_path: Path) -> None:
+    """Verify F-116 (Splink 5 join_key_l/r multi-source filtering), F-099 (single pre-symmetrization across chunks), and F-078 (no SELECT *)."""
+    import sqlglot
+    from sqlglot import exp
+
+    from fused_engine.splink_layer.predict import compute_blocked_pairs_for_chunk, create_splink_linker
+
+    with contextlib.closing(duckdb.connect(":memory:")) as con:
+        con.execute("CREATE TABLE t_a AS SELECT 1 AS unique_id, 'Alice' AS surname UNION ALL SELECT 2, 'Alice' UNION ALL SELECT 3, 'Bob'")
+        con.execute("CREATE TABLE t_b AS SELECT 10 AS unique_id, 'Alice' AS surname UNION ALL SELECT 20, 'Bob'")
+        for lt, expected_min_rows in (("link_only", 2), ("link_and_dedupe", 3)):
+            s = {
+                "link_type": lt,
+                "unique_id_column_name": "unique_id",
+                "blocking_rules_to_generate_predictions": ["l.surname = r.surname"],
+                "comparisons": [
+                    {
+                        "output_column_name": "surname",
+                        "comparison_levels": [
+                            {"sql_condition": '"surname_l" IS NULL OR "surname_r" IS NULL', "is_null_level": True},
+                            {"sql_condition": '"surname_l" = "surname_r"', "m_probability": 0.9, "u_probability": 0.1},
+                            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+                        ],
+                    }
+                ],
+            }
+            lnk = create_splink_linker(con, {"src_a": "t_a", "src_b": "t_b"}, s, temp_dir=tmp_path / f"tmp_{lt}", validate_settings=False)
+            bf1 = tmp_path / f"blocked_{lt}_1.parquet"
+            bf2 = tmp_path / f"blocked_{lt}_2.parquet"
+            compute_blocked_pairs_for_chunk(lnk, (1, 1), (1, 1), bf1)
+            pq.write_table(pq.read_table(bf1), bf2)
+            assert set(pq.read_schema(bf1).names) >= {"join_key_l", "join_key_r"}
+            out_dir = tmp_path / f"out_{lt}"
+            pruned = apply_metablocking_to_blocked_files(con, {"src_a": "t_a", "src_b": "t_b"}, ["l.surname = r.surname"], [bf1, bf2], uid_col="unique_id", link_type=lt, mode="arcs_rcnp", k=5, max_block_size=100, output_dir=out_dir)
+            assert len(pruned) == 2
+            assert pq.read_metadata(pruned[0]).num_rows >= expected_min_rows
+            assert pq.read_metadata(pruned[1]).num_rows == pq.read_metadata(pruned[0]).num_rows
+
+        # F-078 + F-099: explicit projection (no exp.Star) and symmetrized=True omits WITH/UNION CTE
+        bf_jk = tmp_path / "blocked_link_only_1.parquet"
+        for cols, has_src in ((["unique_id_l", "unique_id_r"], False), (["source_dataset_l", "unique_id_l", "source_dataset_r", "unique_id_r"], True), (["match_key", "join_key_l", "join_key_r"], True)):
+            for sym in (False, True):
+                q = build_metablocking_filter_sql(bf_jk, "mb_tbl", cols, preferred_uid="unique_id", has_src=has_src, symmetrized=sym)
+                parsed = sqlglot.parse_one(q, read="duckdb")
+                assert list(parsed.find_all(exp.Star)) == []
+                assert ("UNION" in q) is (not sym)

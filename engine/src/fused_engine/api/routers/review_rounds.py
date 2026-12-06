@@ -32,6 +32,7 @@ from fused_engine.api.routers.review_common import (
 from fused_engine.cache import invalidate_cache_sync
 from fused_engine.cluster.runner import _model_version_variants
 from fused_engine.jobs.manager import job_manager
+from fused_engine.predict import scored_files_cover_cutpoint
 from fused_engine.review import estimate_active_inference_metrics_duckdb, materialize_round_candidates, sample_review_batch_cte
 from fused_engine.schemas import HoldoutSampleRequest, JobSubmitResponse, LabelSetCreateRequest, LabelSetSummary, ReviewCursorUpdateRequest, ReviewRoundCreateRequest
 from fused_engine.schemas.review_outputs import HoldoutSampleDetailResponse, OasisActiveInferenceMetrics, ReviewRoundDetailResponse
@@ -667,12 +668,12 @@ def _ensure_holdout_pipeline_ready(cfg: Mapping[str, Any], mv: ModelVersion | No
         )
 
 
-def _resolve_sync_holdout_sources(con: Any, store: ProjectStore, mv: ModelVersion | None, cfg: Mapping[str, Any]) -> tuple[str, Any, Any | None]:
+def _resolve_sync_holdout_sources(con: Any, store: ProjectStore, mv: ModelVersion | None, cfg: Mapping[str, Any], *, min_cutpoint: float = -4.0) -> tuple[str, Any, Any | None]:
     if mv is None:
         return "", None, None
     bhash, bfiles, sfiles = discover_holdout_pair_files(con, store, mv, cfg)
     if bfiles and sfiles:
-        return bhash, bfiles, sfiles
+        return (bhash, bfiles, sfiles) if scored_files_cover_cutpoint(sfiles, min_cutpoint) else (bhash, None, None)
     raw_rules = cfg.get("blocking") or (mv.settings_json or {}).get("blocking_rules_to_generate_predictions") or []
     if not raw_rules and _nonempty_table(con, "scored_pairs"):
         b_tbl = "blocked_pairs" if _nonempty_table(con, "blocked_pairs") else None
@@ -691,7 +692,7 @@ def holdout_sample(req: Annotated[HoldoutSampleRequest | None, Body()] = None, s
     with contextlib.closing(store.get_duckdb_cursor()) as con:
         if not resolve_input_tables(con, cfg):
             raise prob(status.HTTP_409_CONFLICT, "NO_INPUT_SOURCES", "No ingested source tables found in project.", "Ingest at least one dataset before building a measuring sample.")
-        cur_bhash, b_src, s_src = _resolve_sync_holdout_sources(con, store, mv, cfg)
+        cur_bhash, b_src, s_src = _resolve_sync_holdout_sources(con, store, mv, cfg, min_cutpoint=cuts[0])
         if s_src is None or mv is None:
             _ensure_holdout_pipeline_ready(cfg, mv)
         cur_row_counts = compute_source_row_counts(con, cfg, store)

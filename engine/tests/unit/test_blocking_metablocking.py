@@ -260,3 +260,41 @@ def test_property_metablocking_subset_canonical_order_and_spillable_ast(spec: tu
                 assert (sl, ul) < (sr, ur)
     finally:
         con.close()
+
+
+def test_f073_arcs_link_only_uses_clean_clean_cross_source_cardinality() -> None:
+    """Verify F-073: ARCS link_only uses n_A*n_B (and multi-source sum_{s<t} n_s*n_t) instead of n*(n-1)/2."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE mb_asym (src VARCHAR, uid BIGINT, blk VARCHAR)")
+        # Anchor entity (a, 1) sits in:
+        # - Block B1: 100 rows in src='a' x 1 row in src='b' -> true clean-clean pairs = 100 (ARCS = 0.01)
+        #   (buggy n*(n-1)/2 = 101*100/2 = 5050 -> ARCS = 0.000198)
+        # - Block B2: 20 rows in src='a' x 20 rows in src='b' -> true clean-clean pairs = 400 (ARCS = 0.0025)
+        #   (buggy n*(n-1)/2 = 40*39/2 = 780 -> ARCS = 0.001282)
+        rows_b1 = [("a", i, "B1") for i in range(1, 101)] + [("b", 1000, "B1")]
+        rows_b2 = [("a", 1, "B2")] + [("a", 200 + i, "B2") for i in range(1, 20)] + [("b", 2000 + j, "B2") for j in range(1, 21)]
+        con.executemany("INSERT INTO mb_asym VALUES (?, ?, ?)", rows_b1 + rows_b2)
+
+        res = prune_candidate_pairs_metablocking(con, "mb_asym", ["blk"], unique_id_col="uid", source_dataset_col="src", link_type="link_only", mode="arcs_rcnp", k=1, max_block_size=400, output_table="mb_asym_out")
+        pairs = _fetch_ms_pairs(con, res.output_table)
+        anchor_partners = [ur for sl, ul, sr, ur in pairs if sl == "a" and ul == 1 and sr == "b"]
+        # With k=1, B1 (ARCS=0.01) MUST beat every B2 partner (ARCS=0.0025)
+        assert anchor_partners == [1000]
+
+        # 3-source clean-clean: (10x1x0 -> 10 pairs) beats (4x4x4 -> 48 pairs)
+        con.execute("CREATE TABLE mb_3s (src VARCHAR, uid BIGINT, blk VARCHAR)")
+        rows_3 = (
+            [("a", i, "B_small") for i in range(1, 11)]
+            + [("b", 500, "B_small")]
+            + [("a", 1, "B_3way")]
+            + [("a", 20 + i, "B_3way") for i in range(1, 4)]
+            + [("b", 600 + i, "B_3way") for i in range(1, 5)]
+            + [("c", 700 + i, "B_3way") for i in range(1, 5)]
+        )
+        con.executemany("INSERT INTO mb_3s VALUES (?, ?, ?)", rows_3)
+        res3 = prune_candidate_pairs_metablocking(con, "mb_3s", ["blk"], unique_id_col="uid", source_dataset_col="src", link_type="link_only", mode="arcs_rcnp", k=1, max_block_size=400, output_table="mb_3s_out")
+        pairs3 = _fetch_ms_pairs(con, res3.output_table)
+        assert [(sr, ur) for sl, ul, sr, ur in pairs3 if sl == "a" and ul == 1] == [("b", 500)]
+    finally:
+        con.close()

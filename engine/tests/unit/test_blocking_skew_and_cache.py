@@ -383,3 +383,31 @@ async def test_skew_transient_failure_retries_and_cache_invalidates_on_data_or_p
             assert healed is not None
             assert healed.est_pairs is None
             assert healed.largest_block_json == {"skew_estimate": 0.5}
+
+
+def test_f097_independent_multisource_reservoir_seeds_unbiased_on_aligned_tables() -> None:
+    """Verify F-097: derive_table_sample_seed decorrelates multi-source reservoir sampling on aligned tables."""
+    import duckdb
+
+    from fused_engine.blocking import count_comparisons_with_records
+    from fused_engine.sqlutil import derive_table_sample_seed
+
+    assert derive_table_sample_seed(42, 0) == 42
+    s1 = derive_table_sample_seed(42, 1)
+    s2 = derive_table_sample_seed(42, 2)
+    assert s1 != 42
+    assert s2 != 42
+    assert s1 != s2
+    assert derive_table_sample_seed(42, 1) == s1
+
+    con = duckdb.connect(":memory:")
+    try:
+        # 4,000 aligned rows in A and B where row i matches ONLY row i -> true pair count = 4,000.
+        # Identical seed across A and B produces ~40,000 (10x bias at p=0.1); independent seeds estimate ~4,000.
+        con.execute("CREATE TABLE aligned_a AS SELECT i AS unique_id, 'k_' || CAST(i AS VARCHAR) AS k FROM range(1, 4001) t(i)")
+        con.execute("CREATE TABLE aligned_b AS SELECT i AS unique_id, 'k_' || CAST(i AS VARCHAR) AS k FROM range(1, 4001) t(i)")
+        ests = [count_comparisons_with_records(con, {"a": "aligned_a", "b": "aligned_b"}, ["l.k = r.k"], link_type="link_only", record_sample_proportion=0.1, seed=sd)[0][0].pair_count for sd in (42, 43, 44, 45, 46)]
+        mean_est = sum(ests) / len(ests)
+        assert 1_500 <= mean_est <= 7_500, f"Expected unbiased mean near 4000, got {mean_est} from {ests}"
+    finally:
+        con.close()

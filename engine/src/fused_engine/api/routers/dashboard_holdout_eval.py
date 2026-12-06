@@ -492,12 +492,16 @@ def _resolve_scored_holdout_bands(holdout_ctx: HoldoutEvalContext, single_src: s
     return bands, strict_bands
 
 
+def _find_holdout_scored_src(store: ProjectStore, mv: ModelVersion | None) -> str | None:
+    mv_ver = mv.version if mv is not None else None
+    return find_scored_source(store, mv_ver, fallback_any=mv_ver is None, include_pool=True)
+
+
 def _evaluate_holdout_via_scored(
     con: Any, store: ProjectStore, mv: ModelVersion | None, cfg: Mapping[str, Any], holdout_ctx: HoldoutEvalContext, single_src: str | None, threshold_w: float, include_errors: bool
 ) -> tuple[list[dict[str, Any]], dict[str, float], list[BenchmarkErrorPair], int]:
     bands, strict_bands = _resolve_scored_holdout_bands(holdout_ctx, single_src)
-    mv_ver = mv.version if mv is not None else None
-    scored_src = find_scored_source(store, mv_ver, fallback_any=mv_ver is None, include_pool=True)
+    scored_src = _find_holdout_scored_src(store, mv)
     if scored_src is None:
         return [], extract_truth_space_metrics_at_threshold([], threshold_weight=threshold_w), [], 0
     all_pairs = [*holdout_ctx.rows, *((u_l, u_r, _UNSURE_SCORE_SENTINEL, s_l, s_r) for u_l, u_r, s_l, s_r in holdout_ctx.unsure_rows)]
@@ -559,10 +563,13 @@ def compute_holdout_evaluation(
     if clean_settings and input_tables:
         eff_lt = reconcile_link_type(clean_settings, cfg, len(input_tables))
         ckey = _holdout_cache_key(store, mv, clean_settings, input_tables, eff_lt, holdout_ctx)
+        scored_src = _find_holdout_scored_src(store, mv)
         with _HOLDOUT_CACHE_LOCK:
             cached_rows = _HOLDOUT_SCORED_CACHE.get(ckey)
         if cached_rows is not None:
-            return _eval_from_scored_holdout_rows(con, cached_rows, holdout_ctx.band_populations, threshold_w, include_errors, n_unsure=holdout_ctx.n_unsure, expected_unsure_by_band=exp_uns, stratified_bands=strat_bands)
+            return _eval_from_scored_holdout_rows(
+                con, cached_rows, holdout_ctx.band_populations, threshold_w, include_errors, n_unsure=holdout_ctx.n_unsure, expected_unsure_by_band=exp_uns, stratified_bands=strat_bands, scored_src=scored_src
+            )
         try:
             with _holdout_linker_and_labels(con, store, clean_settings, cfg, input_tables, holdout_ctx, single_src) as (linker, lbl_tbl):
                 scored_rows = score_holdout_labels_with_linker(linker, lbl_tbl, cutpoints=holdout_ctx.cutpoints, require_bands=bool(holdout_ctx.band_populations))
@@ -570,7 +577,9 @@ def compute_holdout_evaluation(
                 if len(_HOLDOUT_SCORED_CACHE) >= 16:
                     _HOLDOUT_SCORED_CACHE.pop(next(iter(_HOLDOUT_SCORED_CACHE)))
                 _HOLDOUT_SCORED_CACHE[ckey] = scored_rows
-            return _eval_from_scored_holdout_rows(con, scored_rows, holdout_ctx.band_populations, threshold_w, include_errors, n_unsure=holdout_ctx.n_unsure, expected_unsure_by_band=exp_uns, stratified_bands=strat_bands)
+            return _eval_from_scored_holdout_rows(
+                con, scored_rows, holdout_ctx.band_populations, threshold_w, include_errors, n_unsure=holdout_ctx.n_unsure, expected_unsure_by_band=exp_uns, stratified_bands=strat_bands, scored_src=scored_src
+            )
         except (KeyboardInterrupt, SystemExit, duckdb.InterruptException):
             raise
         except Exception as e:

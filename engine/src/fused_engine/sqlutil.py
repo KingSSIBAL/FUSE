@@ -778,3 +778,30 @@ def format_join_key_expr(uid_col: str | None, src_col: str | None, jk_col: str |
     if uid_col is not None and uid_col.lower() != jk and (not multi_source or jk_col is None):
         return f"{escape_identifier(uid_col)} AS {alias}"
     return escape_identifier(jk_col) if jk_col is not None else None
+
+
+def normalize_lr_suffix_ast(ast: Any, known: set[str] | None = None, *, dialect: str = "duckdb") -> Any:
+    """Rewrite unqualified *_l / *_r columns to l.<col> / r.<col>, guarding empty bases and known literal columns."""
+
+    def _fix_col(n: Any) -> Any:
+        if not isinstance(n, exp.Column) or n.table or not n.name.lower().endswith(("_l", "_r")):
+            return n
+        base = n.name[:-2]
+        if len(n.name) <= 2 or not base.strip() or (known and n.name.lower() in known):
+            return n
+        return exp.Column(this=exp.to_identifier(base), table=exp.to_identifier(n.name.lower()[-1]))
+
+    with suppress(Exception):
+        parsed = sqlglot.parse_one(ast, read=dialect) if isinstance(ast, str) else ast
+        return parsed.transform(_fix_col)
+    return None
+
+
+def derive_table_sample_seed(seed: int, index: int) -> int:
+    """Derive an independent deterministic 31-bit DuckDB sampling seed for each source table index."""
+    base = int(seed)
+    if index <= 0:
+        return base
+    digest = hashlib.blake2b(f"{base}:{index}".encode(), digest_size=4).digest()
+    derived = int.from_bytes(digest, "little") & 0x7FFFFFFF
+    return derived if derived != base else ((derived + 1) & 0x7FFFFFFF)

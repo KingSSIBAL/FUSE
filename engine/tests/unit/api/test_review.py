@@ -200,6 +200,7 @@ async def test_review_colon_uid_round_create_auto_label_and_tool_page(client: As
         tk = (await client.get("/api/v1/review/tool-ticket", params={"record_id": rec_id})).json()["ticket_id"]
         pg = await client.get(f"/api/v1/review/tool/{tk}")
         assert pg.status_code == 200
+        assert pg.headers.get("cache-control") == "no-store"
         assert "AliceColon1" in pg.text
         assert expected_txt in pg.text
 

@@ -18,7 +18,7 @@ from splink import ColumnExpression, SettingsCreator
 from splink.blocking_rule_library import CustomRule, block_on
 from sqlglot import exp
 
-from fused_engine.sqlutil import SAFE_IDENTIFIER_REGEX, escape_identifier, split_top_level_or_rules, unquote_identifier, validate_arrays_to_explode, validate_where_clause
+from fused_engine.sqlutil import SAFE_IDENTIFIER_REGEX, escape_identifier, normalize_lr_suffix_ast, split_top_level_or_rules, unquote_identifier, validate_arrays_to_explode, validate_where_clause
 
 from . import _compat as _c
 
@@ -82,18 +82,6 @@ def _salt(rule: _c.BlockingRuleCreator, salt: int | None) -> _c.BlockingRuleCrea
     if salt is not None:
         cast("Any", rule).salting_partitions = salt
     return rule
-
-
-def _norm_ast(ast: Any, dialect: str = "duckdb") -> Any:
-    def _fix_col(n: exp.Expression) -> exp.Expression:
-        if not isinstance(n, exp.Column) or n.table or not n.name.lower().endswith(("_l", "_r")):
-            return n
-        return exp.Column(this=exp.to_identifier(n.name[:-2]), table=exp.to_identifier(n.name.lower()[-1]))
-
-    with contextlib.suppress(Exception):
-        parsed = sqlglot.parse_one(ast, read=dialect) if isinstance(ast, str) else ast
-        return parsed.transform(_fix_col)
-    return None
 
 
 def _is_afn(n: Any) -> bool:
@@ -202,7 +190,8 @@ def _rewrite_exploded_array_preds(ast: Any, explode_cols: list[str]) -> Any:
 
 def create_custom_blocking_rule(blocking_rule: str, **kw: Any) -> _c.BlockingRuleCreator:
     d = _nd(kw.get("sql_dialect"))
-    a = _norm_ast(blocking_rule, dialect=d)
+    known = {str(c).lower() for c in kc} if (kc := kw.get("known_columns")) else None
+    a = normalize_lr_suffix_ast(blocking_rule, known, dialect=d)
     norm = str(a.sql(dialect=d)) if a is not None else blocking_rule
     arr = validate_arrays_to_explode(kw.get("arrays_to_explode"))
     if arr is None:
@@ -688,7 +677,7 @@ def _compile_blocking_rule_sql(sql: str, arr: Any = None, dial: Any = None, salt
         raise ValueError("Blocking rule SQL expression cannot be empty")
     nd = _nd(dial) if dial is not None else None
     d = _nd(nd)
-    if ast := _norm_ast(clean, dialect=d):
+    if ast := normalize_lr_suffix_ast(clean, dialect=d):
         clean = str(ast.sql(dialect=d))
     parts = [clean]
     if " or " in clean.lower():
@@ -697,7 +686,7 @@ def _compile_blocking_rule_sql(sql: str, arr: Any = None, dial: Any = None, salt
     multi = len(parts) > 1
     res: list[_c.BlockingRuleCreator] = []
     for s in parts:
-        a = _norm_ast(s, dialect=d)
+        a = normalize_lr_suffix_ast(s, dialect=d)
         ns = str(a.sql(dialect=d)) if a is not None else s
         b_arr = _filter_branch_arrays(a, ns, d, arr) if (multi and arr is not None) else arr
         res.append(create_custom_blocking_rule(ns, arrays_to_explode=b_arr if b_arr is not None else _infer_explode_arrays(ns, d), sql_dialect=nd, salting_partitions=salt))

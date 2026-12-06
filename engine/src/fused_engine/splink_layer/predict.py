@@ -316,6 +316,27 @@ def _resolve_flip_id_col(cols: Sequence[str], side: str) -> str:
     return f"join_key_{side}"
 
 
+def _canon_pair_side_exprs(alias: str, ul_col: str, ur_col: str) -> tuple[str, str, str, str]:
+    sl = f"COALESCE(CAST({alias}.\"source_dataset_l\" AS VARCHAR), '')"
+    sr = f"COALESCE(CAST({alias}.\"source_dataset_r\" AS VARCHAR), '')"
+    ul = f"CAST({alias}.{ul_col} AS VARCHAR)"
+    ur = f"CAST({alias}.{ur_col} AS VARCHAR)"
+    cond = f"({sl} < {sr} OR ({sl} = {sr} AND {ul} <= {ur}))"
+    return (f"CASE WHEN {cond} THEN {sl} ELSE {sr} END", f"CASE WHEN {cond} THEN {ul} ELSE {ur} END", f"CASE WHEN {cond} THEN {sr} ELSE {sl} END", f"CASE WHEN {cond} THEN {ur} ELSE {ul} END")
+
+
+def _fallback_flip_join_clause(pc_list: list[str], cc_list: list[str], pc: set[str], cc: set[str]) -> str:
+    ulp, urp = escape_identifier(_resolve_flip_id_col(pc_list, "l")), escape_identifier(_resolve_flip_id_col(pc_list, "r"))
+    ulc, urc = escape_identifier(_resolve_flip_id_col(cc_list, "l")), escape_identifier(_resolve_flip_id_col(cc_list, "r"))
+    if {"source_dataset_l", "source_dataset_r"} <= pc and {"source_dataset_l", "source_dataset_r"} <= cc:
+        p0, p1, p2, p3 = _canon_pair_side_exprs("p", ulp, urp)
+        c0, c1, c2, c3 = _canon_pair_side_exprs("c", ulc, urc)
+        return f"({p0}) = ({c0}) AND ({p1}) = ({c1}) AND ({p2}) = ({c2}) AND ({p3}) = ({c3})"
+    pul, pur = f"CAST(p.{ulp} AS VARCHAR)", f"CAST(p.{urp} AS VARCHAR)"
+    cul, cur = f"CAST(c.{ulc} AS VARCHAR)", f"CAST(c.{urc} AS VARCHAR)"
+    return f"LEAST({pul}, {pur}) = LEAST({cul}, {cur}) AND GREATEST({pul}, {pur}) = GREATEST({cul}, {cur})"
+
+
 def compute_pool_flip_rate(con: _Con, pool_prev_path: _P, pool_curr_path: _P, threshold_weight: float = 0.0, prev_threshold_weight: float | None = None) -> tuple[int, float]:
     pp = Path(pool_prev_path).resolve()
     cp = Path(pool_curr_path).resolve()
@@ -325,18 +346,7 @@ def compute_pool_flip_rate(con: _Con, pool_prev_path: _P, pool_curr_path: _P, th
     cc_list = list(pq.read_schema(cp).names)
     pc = set(pc_list)
     cc = set(cc_list)
-    if "pair_id" in pc and "pair_id" in cc:
-        jc = 'p."pair_id" = c."pair_id"'
-    else:
-        ulp = escape_identifier(_resolve_flip_id_col(pc_list, "l"))
-        urp = escape_identifier(_resolve_flip_id_col(pc_list, "r"))
-        ulc = escape_identifier(_resolve_flip_id_col(cc_list, "l"))
-        urc = escape_identifier(_resolve_flip_id_col(cc_list, "r"))
-        jc = f"CAST(p.{ulp} AS VARCHAR) = CAST(c.{ulc} AS VARCHAR) AND CAST(p.{urp} AS VARCHAR) = CAST(c.{urc} AS VARCHAR)"
-        for s in ("source_dataset_l", "source_dataset_r"):
-            if s in pc and s in cc:
-                se = escape_identifier(s)
-                jc += f" AND p.{se} = c.{se}"
+    jc = 'p."pair_id" = c."pair_id"' if ("pair_id" in pc and "pair_id" in cc) else _fallback_flip_join_clause(pc_list, cc_list, pc, cc)
     ctw = float(threshold_weight)
     ptw = ctw if prev_threshold_weight is None else float(prev_threshold_weight)
     ps = sql_str(pp.as_posix())

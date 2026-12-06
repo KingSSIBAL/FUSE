@@ -791,3 +791,24 @@ def test_tf_multifile_parquet_view_list_value_fingerprint(ephemeral_duckdb_con: 
     pq.write_table(pa.table({"unique_id": [3, 4], "city": ["Cebu", "Cebu"]}), p_b)
     splink_tf.compute_tf_table(con, "multi_cities", "city", cache_dir=cdir)
     assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["Cebu"] == pytest.approx(0.5)
+
+
+def test_f098_compute_pool_flip_rate_canonicalizes_swapped_lr_without_pair_id(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify F-098: compute_pool_flip_rate fallback join matches swapped (l, r) pairs when pair_id is absent."""
+    con = ephemeral_duckdb_con
+    p_prev = tmp_path / "prev_single.parquet"
+    p_curr = tmp_path / "curr_single.parquet"
+    pq.write_table(pa.table({"unique_id_l": ["1", "2", "3"], "unique_id_r": ["10", "20", "30"], "match_weight": [2.0, -2.0, 2.0]}), p_prev)
+    # Pair (1,10) swapped to (10,1) stays >=0 (no flip); (2,20) swapped to (20,2) flips <0 -> >=0; (3,30) stays >=0
+    pq.write_table(pa.table({"unique_id_l": ["10", "20", "3"], "unique_id_r": ["1", "2", "30"], "match_weight": [3.0, 2.0, 2.5]}), p_curr)
+    flips_s, rate_s = predict.compute_pool_flip_rate(con, p_prev, p_curr, threshold_weight=0.0)
+    assert flips_s == 1
+    assert rate_s == pytest.approx(1.0 / 3.0)
+
+    ms_prev = tmp_path / "prev_ms.parquet"
+    ms_curr = tmp_path / "curr_ms.parquet"
+    pq.write_table(pa.table({"source_dataset_l": ["a", "a"], "unique_id_l": ["1", "2"], "source_dataset_r": ["b", "b"], "unique_id_r": ["1", "2"], "match_weight": [3.0, -3.0]}), ms_prev)
+    pq.write_table(pa.table({"source_dataset_l": ["b", "b"], "unique_id_l": ["1", "2"], "source_dataset_r": ["a", "a"], "unique_id_r": ["1", "2"], "match_weight": [4.0, 4.0]}), ms_curr)
+    flips_ms, rate_ms = predict.compute_pool_flip_rate(con, ms_prev, ms_curr, threshold_weight=0.0)
+    assert flips_ms == 1
+    assert rate_ms == pytest.approx(0.5)

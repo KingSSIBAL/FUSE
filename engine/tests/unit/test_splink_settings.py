@@ -889,3 +889,20 @@ def test_compat_pure_json_clamp_clone_and_sync(ephemeral_duckdb_con: duckdb.Duck
         assert _compat._clamped_comparisons_json(["skip", {"output_column_name": "x"}]) == [{"output_column_name": "x"}]
     finally:
         _compat.drop_sdfs(tf_sdf, force=True, evict_linker=lnk)
+
+
+def test_f017_settings_blocking_rule_guards_empty_base_and_known_lr_columns() -> None:
+    """Verify F-017: splink_layer.settings uses guarded normalize_lr_suffix_ast instead of mangling _l/known *_l columns."""
+    from fused_engine.splink_layer import settings as settings_mod
+
+    assert not hasattr(settings_mod, "_norm_ast")
+    rule_short = settings_mod.create_custom_blocking_rule("l.surname = r.surname AND _l IS NOT NULL")
+    sql_short = rule_short.get_blocking_rule("duckdb").blocking_rule_sql
+    assert 'l.""' not in sql_short
+    assert "_l IS NULL" in sql_short
+
+    rule_known = settings_mod.create_custom_blocking_rule("surname_l = surname_r AND flag_l = 'Y'", known_columns=["flag_l"])
+    sql_known = rule_known.get_blocking_rule("duckdb").blocking_rule_sql
+    assert "l.surname = r.surname" in sql_known
+    assert "flag_l = 'Y'" in sql_known
+    assert "l.flag" not in sql_known
