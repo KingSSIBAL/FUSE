@@ -1815,3 +1815,48 @@ def test_f102_training_ckpt_survives_reopen_and_recomputes_when_missing_or_corru
         monkeypatch.setattr(tr_mod, "estimate_u_using_random_sampling", _spy_u)
         tr_mod.run_training_job(JobContext("j_f102_corrupt", "train_em", params, st2, threading.Event()))
         assert u_calls == 1
+
+
+def test_f102_missing_ckpt_after_em_done_reruns_both_u_and_em(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-102: deleting train_ckpt after both u_estimation and em_training are done re-runs both u_estimation and em_training on resume."""
+    proj_dir = tmp_path / "f102_em_done"
+    params = {"kind": "em"}
+    with ProjectStore(proj_dir) as st:
+        st.initialize_layout("F102EmDone")
+        con = st.get_duckdb_connection()
+        con.execute("CREATE TABLE src_t (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_t VALUES (1,'Ada','Smith'),(2,'Ada','Smith'),(3,'Bob','Jones'),(4,'Bob','Smyth')")
+        con.execute(f"COPY src_t TO '{(st.sources_dir / 'src_t.parquet').as_posix()}' (FORMAT PARQUET)")
+        st.write_config({**st.read_config(), "sources": [{"name": "t"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_f102_em", kind="train_em", status="running", params_json=params))
+            s.commit()
+
+        # Run through u_estimation and em_training, then cancel right before save_model
+        orig_save = tr_mod.save_model_version
+        monkeypatch.setattr(tr_mod, "save_model_version", _raiser(JobCancelledException("crash before save")))
+        with pytest.raises(JobCancelledException, match="crash before save"):
+            tr_mod.run_training_job(JobContext("j_f102_em", "train_em", params, st, threading.Event()))
+        ckpt_file = st.cache_dir / "checkpoints" / "train_ckpt_j_f102_em.json"
+        assert ckpt_file.is_file()
+        assert json.loads(ckpt_file.read_text(encoding="utf-8")).get("em_trained") is True
+
+        # Delete checkpoint JSON while SQLite still marks both u_estimation and em_training as done
+        ckpt_file.unlink()
+        monkeypatch.setattr(tr_mod, "save_model_version", orig_save)
+        counts = {"u": 0, "em": 0}
+        orig_u, orig_em = tr_mod.estimate_u_using_random_sampling, tr_mod._run_em_sessions
+
+        def _spy_u(*a: Any, **kw: Any) -> Any:
+            counts["u"] += 1
+            return orig_u(*a, **kw)
+
+        def _spy_em(*a: Any, **kw: Any) -> Any:
+            counts["em"] += 1
+            return orig_em(*a, **kw)
+
+        monkeypatch.setattr(tr_mod, "estimate_u_using_random_sampling", _spy_u)
+        monkeypatch.setattr(tr_mod, "_run_em_sessions", _spy_em)
+        tr_mod.run_training_job(JobContext("j_f102_em", "train_em", params, st, threading.Event()))
+        assert counts == {"u": 1, "em": 1}
+        with st.get_sqlite_session() as s:
+            assert s.get(ModelVersion, "v1") is not None

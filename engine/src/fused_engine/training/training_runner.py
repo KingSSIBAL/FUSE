@@ -456,12 +456,13 @@ def run_training_job(ctx: JobContext) -> None:
             linker = pkg.estimate_u_using_random_sampling(linker, max_pairs=mp, seed=seed, num_chunks=nc) or linker
             saved["settings_dict"] = _as_dict(linker)
             _done(ctx, "u_estimation", ckpt=(ckpt_file, saved))
-        if kind not in ("u", "prior") and pkg._begin(ctx, "em_training", 85, saved, "settings_dict"):
+        if kind not in ("u", "prior") and pkg._begin(ctx, "em_training", 85, saved, "em_trained"):
             em_out = pkg._run_em_sessions(ctx, linker, rules_to_train, init_cnt, total_rows, params)
             session_charts, linker = em_out if isinstance(em_out, tuple) and len(em_out) == 2 else (em_out, linker)
             if session_charts:
                 saved["session_charts"] = session_charts
             saved["settings_dict"] = _clamp_settings_probabilities(_as_dict(linker))
+            saved["em_trained"] = True
             _done(ctx, "em_training", ckpt=(ckpt_file, saved))
         _save_trained_model(ctx, con, store, linker, input_tables, blocking_rules, settings_dict, params, kind, seed, saved, ckpt_file)
         _finish_job(ctx, store, applied=bool(params.get("applied", True)))

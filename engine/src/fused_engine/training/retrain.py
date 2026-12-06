@@ -742,12 +742,12 @@ def _retrain_evaluate_thresholds_stage(
 ) -> tuple[dict[str, float], float]:
     metrics: dict[str, float] = saved.get("metrics_dict", {"f1": 0.0, "precision": 0.0, "recall": 0.0})
     thr_w = round(float(saved.get("threshold_weight", parent_thr)), 1)
-    if not _tr_pkg()._begin(ctx, "evaluate_thresholds", 85, saved, "threshold_weight"):
+    if not _tr_pkg()._begin(ctx, "evaluate_thresholds", 85, saved, "thresholds_evaluated"):
         return metrics, thr_w
     recs = _st.evaluate_thresholds_from_labels(linker, labels_table_name=labels_tbl, match_weight_round_to_nearest=0.1)
     if recs:
         metrics, thr_w = _select_retrain_threshold_metrics(recs, pos_cnt, neg_cnt, parent_thr, thr_w, saved, anchor_thr=anchor_thr)
-        saved.update(metrics_dict=metrics, threshold_weight=thr_w)
+        saved.update(metrics_dict=metrics, threshold_weight=thr_w, thresholds_evaluated=True)
         _done(ctx, "evaluate_thresholds", lcnt, ckpt=(ckpt_file, saved))
     else:
         _done(ctx, "evaluate_thresholds", lcnt, ckpt=None)
