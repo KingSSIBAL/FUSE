@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { useUIStore } from './useUIStore';
+import { getProjectStateEpoch, useUIStore } from './useUIStore';
 
 export type LabelDecision = 'match' | 'non_match' | 'unsure';
 export type SubmissionStatus = 'pending' | 'persisted' | 'failed';
@@ -8,6 +8,11 @@ export interface CandidatePair { uid_l: string; src_l?: string | undefined; uid_
 export interface StagedLabel { round_id?: string | null | undefined; uid_l: string; src_l: string; uid_r: string; src_r: string; clerical_match_score: number | null; decision: LabelDecision; reviewer: string; queue_source: string; scores_visible?: boolean | undefined; note?: string | null | undefined; timestamp: number; }
 export interface PendingLabelSubmission extends StagedLabel { status: SubmissionStatus; labelId?: string | undefined; errorMessage?: string | undefined; retryCount: number; }
 type PairRef = { uid_l: string; uid_r: string; src_l?: string | undefined; src_r?: string | undefined };
+export interface RoundResumeSnapshot {
+  resumedIdx: number;
+  priorLabeled: number | null;
+  decidedIdx: number[] | null;
+}
 export interface ReviewState {
   activeProjectId: string | null;
   activeRoundId: string | null;
@@ -24,8 +29,11 @@ export interface ReviewState {
   submissionErrors: Array<{ pairKey: string; error: string; timestamp: number }>;
   reviewerId: string;
   hideScores: boolean;
+  roundResumeByKey: Record<string, RoundResumeSnapshot>;
   setActiveProjectId: (projectId: string | null) => void;
   setActiveRound: (roundId: string, labelSetId: string, recordIds: string[], queueSource?: ReviewQueueSource | (string & {}), initialIndex?: number, knownSources?: readonly string[]) => void;
+  setRoundResumeState: (key: string, patch: Partial<RoundResumeSnapshot>) => void;
+  clearRoundResumeState: (key?: string) => void;
   startBridgeInspection: (params: { bridgeId: string; pairs: CandidatePair[]; labelSetId?: string | null | undefined }) => void;
   setCandidatePairs: (pairs: CandidatePair[], initialIndex?: number) => void;
   nextPair: () => boolean;
@@ -174,6 +182,7 @@ const INITIAL = {
   submissionErrors: [] as Array<{ pairKey: string; error: string; timestamp: number }>,
   reviewerId: 'reviewer',
   hideScores: true,
+  roundResumeByKey: {} as Record<string, RoundResumeSnapshot>,
 };
 
 let projectWatcherInitialized = false;
@@ -218,8 +227,26 @@ export const useReviewStore = create<ReviewState>()((set, get) => ({
   setActiveRound: (roundId, labelSetId, recordIds, queueSource = 'uncertain', initialIndex = 0, knownSources) => {
     ensureProjectWatcher();
     const pairs = derivePairsFromRecordIds(recordIds, knownSources), idx = pairs.length > 0 ? Math.max(0, Math.min(initialIndex, pairs.length - 1)) : 0;
-    set({ activeRoundId: roundId, activeBridgeId: null, activeLabelSetId: labelSetId, queueSource, candidatePairs: pairs, activePairIndex: idx });
+    set((cur) => {
+      let nextResume = cur.roundResumeByKey;
+      if (cur.activeRoundId && cur.activeRoundId !== roundId) {
+        const oldSuffix = `:${cur.activeRoundId}`;
+        nextResume = Object.fromEntries(Object.entries(cur.roundResumeByKey).filter(([k]) => !k.endsWith(oldSuffix)));
+      }
+      return { activeRoundId: roundId, activeBridgeId: null, activeLabelSetId: labelSetId, queueSource, candidatePairs: pairs, activePairIndex: idx, roundResumeByKey: nextResume };
+    });
   },
+  setRoundResumeState: (key, patch) => set((cur) => {
+    const prev = cur.roundResumeByKey[key] ?? { resumedIdx: 0, priorLabeled: null, decidedIdx: null };
+    return { roundResumeByKey: { ...cur.roundResumeByKey, [key]: { ...prev, ...patch } } };
+  }),
+  clearRoundResumeState: (key) => set((cur) => {
+    if (key === undefined) return { roundResumeByKey: {} };
+    if (!(key in cur.roundResumeByKey)) return cur;
+    const next = { ...cur.roundResumeByKey };
+    delete next[key];
+    return { roundResumeByKey: next };
+  }),
   startBridgeInspection: ({ bridgeId, pairs, labelSetId }) => {
     ensureProjectWatcher();
     set((cur) => ({
@@ -271,27 +298,29 @@ export const useReviewStore = create<ReviewState>()((set, get) => ({
     const start = get();
     if (start.isPersisting) return;
     const projectId = start.activeProjectId;
+    const startEpoch = getProjectStateEpoch();
     const failed = Object.values(start.pendingSubmissions).filter((sub) => sub.status === 'failed');
     if (!failed.length) return;
     const seq = ++retrySeq;
+    const isStaleProject = (): boolean => getProjectStateEpoch() !== startEpoch || get().activeProjectId !== projectId;
     set({ isPersisting: true });
     try {
       for (const entry of failed) {
         const cur = get();
-        if (cur.activeProjectId !== projectId) break;
+        if (isStaleProject()) break;
         const pk = generatePairKey(entry.uid_l, entry.uid_r, entry.src_l, entry.src_r);
         const sub = cur.pendingSubmissions[pk];
         if (!sub || sub.status !== 'failed' || sub.timestamp !== entry.timestamp) continue;
         try {
           await persister(entry, entry.timestamp);
         } catch (err: unknown) {
-          if (get().activeProjectId !== projectId) break;
+          if (isStaleProject()) break;
           get().markSubmissionFailed(pk, err instanceof Error ? err.message : String(err), entry.timestamp);
         }
-        if (get().activeProjectId !== projectId) break;
+        if (isStaleProject()) break;
       }
     } finally {
-      if (retrySeq === seq) set({ isPersisting: false });
+      if (retrySeq === seq && !isStaleProject()) set({ isPersisting: false });
     }
   },
   toggleHideScores: () => set((s) => ({ hideScores: !s.hideScores })),

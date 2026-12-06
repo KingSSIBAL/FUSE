@@ -643,4 +643,45 @@ describe('BeforeAfterDiffPreview debounce, superseded refresh & accessibility', 
       vi.useRealTimers();
     }
   });
+
+  it('ignores fuse:save-active shortcut while a modal is open and saves once modal closes (F-007)', async () => {
+    let putCount = 0;
+    seedProj('proj_macro_modal_guard');
+    server.use(
+      getListMacrosApiV1NormalizeMacrosGetMockHandler(() => [
+        buildMacroDefinition({ id: 'm1', name: 'first_name', input_column: 'first_name', output_column: 'first_name', steps: [{ type: 'trim', enabled: true }] }),
+      ]),
+      getGetProjectConfigApiV1ProjectsConfigGetMockHandler(() =>
+        buildProjectConfig({ sources: [{ name: 's1', columns: ['first_name'] }] }),
+      ),
+      getGetTableSchemaApiV1TablesTableNameSchemaGetMockHandler(() =>
+        buildTableSchemaResponse({ columns: [{ name: 'first_name', type: 'VARCHAR', nullable: true, primary_key: false }] }),
+      ),
+      getGetProfileApiV1ProfileGetMockHandler(() => buildProfileResponse()),
+      getPreviewSourceApiV1SourcesSourceNamePreviewGetMockHandler(() => buildSourcePreviewResponse()),
+      getPreviewMacroApiV1NormalizeMacrosPreviewPostMockHandler(() => buildMacroPreviewResponse()),
+      getPutMacrosApiV1NormalizeMacrosPutMockHandler(async ({ request }) => {
+        putCount += 1;
+        return (await request.json()) as Array<ReturnType<typeof buildMacroDefinition>>;
+      }),
+    );
+
+    renderWithProviders(<MacroStepChain />);
+    expect(await screen.findByText('trim_whitespace')).toBeInstanceOf(HTMLElement);
+
+    useUIStore.getState().openModal('sql_console');
+    act(() => {
+      window.dispatchEvent(new CustomEvent('fuse:save-active'));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(putCount).toBe(0);
+
+    useUIStore.getState().closeModal();
+    act(() => {
+      window.dispatchEvent(new CustomEvent('fuse:save-active'));
+    });
+    await waitFor(() => expect(putCount).toBe(1));
+  });
 });

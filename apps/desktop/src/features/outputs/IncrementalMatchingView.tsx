@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Alert, Autocomplete, Badge, Button, Group, NativeSelect, Pagination, Paper, SimpleGrid, Stack, Text, TextInput } from '@mantine/core';
 import { CheckCircle2, GitMerge, AlertTriangle, Play, RotateCcw, FolderOpen, PlusCircle, Maximize2 } from 'lucide-react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
@@ -16,7 +16,7 @@ import {
 import type { BridgeItemResponse } from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
-import { useUIStore } from '@/state/useUIStore';
+import { type IncrementalSessionSnapshot, useUIStore } from '@/state/useUIStore';
 import { useReviewStore, type CandidatePair } from '@/state/useReviewStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
@@ -84,22 +84,7 @@ interface IncrementalStats {
   bridgeItemsQueued: number;
 }
 
-interface IncrementalSessionSnapshot {
-  projectId: string | null;
-  bridges: BridgeItem[];
-  stats: IncrementalStats;
-  filePath: string;
-  sourceName: string;
-  modelVersion: string;
-  userPickedModel: boolean;
-  hasRunStats: boolean;
-}
-
 const ZERO_STATS: IncrementalStats = { newRecordsIngested: 0, directlyAttached: 0, newSingletons: 0, bridgeItemsQueued: 0 };
-let sessionSnap: IncrementalSessionSnapshot | null = null;
-useUIStore.subscribe((s) => {
-  if (sessionSnap && s.selectedProject !== sessionSnap.projectId) sessionSnap = null;
-});
 
 function hydratedJobStats(): Partial<IncrementalStats> {
   const { jobs, recentJobIds } = useJobStore.getState();
@@ -118,7 +103,8 @@ export function IncrementalMatchingView(): React.JSX.Element {
   const { client } = useEngine();
   const queryClient = useQueryClient();
   const initProj = useUIStore.getState().selectedProject;
-  const initSnap = sessionSnap && sessionSnap.projectId === initProj ? sessionSnap : null;
+  const storedSnap = useUIStore.getState().incrementalSession;
+  const initSnap = storedSnap && storedSnap.projectId === initProj ? storedSnap : null;
   const [bridges, setBridges] = useState<BridgeItem[]>(() => initSnap?.bridges ?? []);
   const [bridgePage, setBridgePage] = useState(1);
   const [stats, setStats] = useState<IncrementalStats>(() => initSnap?.stats ?? ZERO_STATS);
@@ -129,20 +115,20 @@ export function IncrementalMatchingView(): React.JSX.Element {
   const [error, setError] = useState<string | null>(null);
   const userPickedModelRef = useRef(Boolean(initSnap?.userPickedModel));
   const hasRunStatsRef = useRef(Boolean(initSnap?.hasRunStats));
-  const bridgesSeqRef = useRef(0);
+  const skipNextStatsSyncRef = useRef(false);
   const inspectSeqRef = useRef(0);
   const runningRef = useRef(false);
   const runSeqRef = useRef(0);
   const resolvingIdsRef = useRef(new Map<string, string>());
   const activeModelVerRef = useRef('');
 
-  const { selectedProject, mountedRef, captureGuard } = useProjectGuard(() => {
-    bridgesSeqRef.current += 1;
+  const { selectedProject, captureGuard } = useProjectGuard(() => {
     inspectSeqRef.current += 1;
     runSeqRef.current += 1;
     runningRef.current = false;
+    skipNextStatsSyncRef.current = false;
     resolvingIdsRef.current.clear();
-    sessionSnap = null;
+    useUIStore.getState().setIncrementalSession(null);
     hasRunStatsRef.current = false;
     setBridges([]);
     setBridgePage(1);
@@ -186,15 +172,35 @@ export function IncrementalMatchingView(): React.JSX.Element {
   }, [modelRows]);
   activeModelVerRef.current = activeModelVer;
 
+  const effectiveModelVer = modelVersion || activeModelVer || undefined;
+  const bridgesQueryKey = useMemo(
+    () => ['outputs-bridges', selectedProject, effectiveModelVer ?? 'active'] as const,
+    [selectedProject, effectiveModelVer],
+  );
+  const { data: bridgesRaw, error: bridgesQueryErr } = useQuery({
+    queryKey: bridgesQueryKey,
+    queryFn: async ({ signal }) => {
+      if (!client) return null;
+      return unwrap(
+        await listBridgeItemsApiV1OutputsBridgesGet(
+          effectiveModelVer ? { model_version: effectiveModelVer } : undefined,
+          { client, signal },
+        ),
+      );
+    },
+    enabled: Boolean(client),
+    retry: false,
+    staleTime: 0,
+  });
+
   useEffect(() => () => {
     runningRef.current = false;
     runSeqRef.current += 1;
-    bridgesSeqRef.current += 1;
     inspectSeqRef.current += 1;
   }, []);
 
   useEffect(() => {
-    sessionSnap = {
+    const snap: IncrementalSessionSnapshot = {
       projectId: selectedProject,
       bridges,
       stats,
@@ -204,81 +210,64 @@ export function IncrementalMatchingView(): React.JSX.Element {
       userPickedModel: userPickedModelRef.current,
       hasRunStats: hasRunStatsRef.current,
     };
+    useUIStore.getState().setIncrementalSession(snap);
   }, [selectedProject, bridges, stats, filePath, sourceName, modelVersion]);
 
-  const loadBridges = useCallback(
-    (signal?: AbortSignal, versionFilter?: string, refreshBridgesOnly = false) => {
-      if (!client || !mountedRef.current) return;
-      const isProjectStale = captureGuard();
-      const bridgeSeq = ++bridgesSeqRef.current;
-      const isStale = () => Boolean(signal?.aborted) || isProjectStale() || bridgesSeqRef.current !== bridgeSeq;
-      const queryParams = versionFilter ? { model_version: versionFilter } : undefined;
-      listBridgeItemsApiV1OutputsBridgesGet(queryParams, { client, signal: signal ?? null })
-        .then((resp) => {
-          const res = unwrap(resp) as unknown as RawBridge[] | Record<string, unknown>;
-          if (isStale() || !res) return;
-          const obj = !Array.isArray(res) ? (res as { bridges?: RawBridge[]; items?: RawBridge[] }) : undefined;
-          const list = Array.isArray(res) ? res : (obj?.bridges ?? obj?.items ?? []);
-          const mapped: BridgeItem[] = list.map((it) => {
-            const cids = Array.from(new Set((it.candidate_cluster_ids ?? []).map((c) => c.trim()).filter(Boolean)));
-            const candidateClusters = cids.map((cid) => {
-              const w = it.match_weights?.[cid];
-              return typeof w === 'number' && Number.isFinite(w) ? { id: cid, matchWeight: w } : { id: cid };
-            });
-            const pendingRes = resolvingIdsRef.current.get(it.id);
-            const mv = it.model_version?.trim() || versionFilter;
-            return {
-              id: it.id,
-              incomingRecordId: it.record_id,
-              sourceDataset: it.source_dataset?.trim() || 'incoming_delta',
-              recordSummary: `Record ${it.record_id} links candidate clusters`,
-              candidateClusters,
-              status: pendingRes ? 'resolved' : 'pending',
-              ...(pendingRes ? { resolution: pendingRes } : {}),
-              ...(mv ? { modelVersion: mv } : {}),
-            };
-          });
-          setBridges((prev) => {
-            const mappedIds = new Set(mapped.map((m) => m.id));
-            const targetMv = canonModelVer(versionFilter);
-            const keptResolved = prev.filter(
-              (b) => b.status === 'resolved' && !mappedIds.has(b.id) && (!targetMv || !b.modelVersion || canonModelVer(b.modelVersion) === targetMv),
-            );
-            const resolvedMap = new Map(prev.filter((b) => b.status === 'resolved').map((b) => [b.id, b.resolution]));
-            return [
-              ...mapped.map((m) => (m.status === 'pending' && resolvedMap.has(m.id) ? { ...m, status: 'resolved' as const, resolution: resolvedMap.get(m.id) } : m)),
-              ...keptResolved,
-            ];
-          });
-          if (refreshBridgesOnly) return;
-          const p = extractStats(Array.isArray(res) ? undefined : res, mapped.length);
-          const fromJob = !hasRunStatsRef.current && Array.isArray(res) ? hydratedJobStats() : {};
-          if (Object.keys(fromJob).length > 0 || p.newRecordsIngested !== undefined || p.directlyAttached !== undefined) hasRunStatsRef.current = true;
-          setStats((s) => ({
-            ...s,
-            ...fromJob,
-            ...p,
-            newRecordsIngested: p.newRecordsIngested ?? fromJob.newRecordsIngested ?? Math.max(s.newRecordsIngested, mapped.length),
-            bridgeItemsQueued: p.bridgeItemsQueued ?? mapped.length,
-          }));
-        })
-        .catch((e: unknown) => {
-          if (!isStale()) setError(e instanceof Error ? e.message : String(e));
-        });
-    },
-    [captureGuard, client, mountedRef],
-  );
-
-  const prevSelectedProjRef = useRef(selectedProject);
   useEffect(() => {
-    const projectChanged = prevSelectedProjRef.current !== selectedProject;
-    prevSelectedProjRef.current = selectedProject;
-    setError(null);
-    const ctrl = new AbortController();
-    const verFilter = !projectChanged ? (modelVersion || activeModelVer || undefined) : undefined;
-    loadBridges(ctrl.signal, verFilter);
-    return () => ctrl.abort();
-  }, [loadBridges, selectedProject]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (!bridgesRaw) return;
+    const obj = !Array.isArray(bridgesRaw) ? (bridgesRaw as { bridges?: RawBridge[]; items?: RawBridge[] }) : undefined;
+    const list = Array.isArray(bridgesRaw) ? bridgesRaw : (obj?.bridges ?? obj?.items ?? []);
+    const mapped: BridgeItem[] = list.map((it) => {
+      const cids = Array.from(new Set((it.candidate_cluster_ids ?? []).map((c) => c.trim()).filter(Boolean)));
+      const candidateClusters = cids.map((cid) => {
+        const w = it.match_weights?.[cid];
+        return typeof w === 'number' && Number.isFinite(w) ? { id: cid, matchWeight: w } : { id: cid };
+      });
+      const pendingRes = resolvingIdsRef.current.get(it.id);
+      const mv = it.model_version?.trim() || effectiveModelVer;
+      return {
+        id: it.id,
+        incomingRecordId: it.record_id,
+        sourceDataset: it.source_dataset?.trim() || 'incoming_delta',
+        recordSummary: `Record ${it.record_id} links candidate clusters`,
+        candidateClusters,
+        status: pendingRes ? 'resolved' : 'pending',
+        ...(pendingRes ? { resolution: pendingRes } : {}),
+        ...(mv ? { modelVersion: mv } : {}),
+      };
+    });
+    setBridges((prev) => {
+      const mappedIds = new Set(mapped.map((m) => m.id));
+      const targetMv = canonModelVer(effectiveModelVer);
+      const keptResolved = prev.filter(
+        (b) => b.status === 'resolved' && !mappedIds.has(b.id) && (!targetMv || !b.modelVersion || canonModelVer(b.modelVersion) === targetMv),
+      );
+      const resolvedMap = new Map(prev.filter((b) => b.status === 'resolved').map((b) => [b.id, b.resolution]));
+      return [
+        ...mapped.map((m) => (m.status === 'pending' && resolvedMap.has(m.id) ? { ...m, status: 'resolved' as const, resolution: resolvedMap.get(m.id) } : m)),
+        ...keptResolved,
+      ];
+    });
+    const refreshOnly = skipNextStatsSyncRef.current;
+    skipNextStatsSyncRef.current = false;
+    if (refreshOnly) return;
+    const p = extractStats(Array.isArray(bridgesRaw) ? undefined : bridgesRaw, mapped.length);
+    const fromJob = !hasRunStatsRef.current && Array.isArray(bridgesRaw) ? hydratedJobStats() : {};
+    if (Object.keys(fromJob).length > 0 || p.newRecordsIngested !== undefined || p.directlyAttached !== undefined) hasRunStatsRef.current = true;
+    setStats((s) => ({
+      ...s,
+      ...fromJob,
+      ...p,
+      newRecordsIngested: p.newRecordsIngested ?? fromJob.newRecordsIngested ?? Math.max(s.newRecordsIngested, mapped.length),
+      bridgeItemsQueued: p.bridgeItemsQueued ?? mapped.length,
+    }));
+  }, [bridgesRaw, effectiveModelVer]);
+
+  useEffect(() => {
+    if (bridgesQueryErr) {
+      setError(bridgesQueryErr instanceof Error ? bridgesQueryErr.message : String(bridgesQueryErr));
+    }
+  }, [bridgesQueryErr]);
 
   useEffect(() => {
     if (!userPickedModelRef.current) setModelVersion(activeModelVer);
@@ -297,7 +286,6 @@ export function IncrementalMatchingView(): React.JSX.Element {
     setIsRunning(true);
     setError(null);
     let jobId: string | null = null;
-    const pickedVer = modelVersion || activeModelVer || undefined;
     try {
       const res = unwrap(await submitIncrementalMatchApiV1OutputsIncrementalPost({
         file_path: filePath.trim(),
@@ -321,11 +309,10 @@ export function IncrementalMatchingView(): React.JSX.Element {
         const p = extractStats(jr);
         if (Object.keys(p).length) { hasRunStatsRef.current = true; setStats((s) => ({ ...s, ...p })); }
       }
-      for (const queryKey of [queryKeys.outputs.all, queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.predict.all, queryKeys.tables.all, queryKeys.sources.all, queryKeys.profile.all, queryKeys.normalize.all, queryKeys.projects.config(selectedProject ?? undefined)]) {
+      for (const queryKey of [bridgesQueryKey, queryKeys.outputs.all, queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.predict.all, queryKeys.tables.all, queryKeys.sources.all, queryKeys.profile.all, queryKeys.normalize.all, queryKeys.projects.config(selectedProject ?? undefined)]) {
         void queryClient.invalidateQueries({ queryKey });
       }
       showToast.success('Incremental batch matched and touched-subgraph clusters updated.');
-      loadBridges(undefined, pickedVer);
     } catch (e: unknown) {
       if (isStale()) return;
       runningRef.current = false;
@@ -363,7 +350,8 @@ export function IncrementalMatchingView(): React.JSX.Element {
           void queryClient.invalidateQueries({ queryKey });
         }
         if (action === 'merge') {
-          loadBridges(undefined, modelVersion || activeModelVer || undefined, true);
+          skipNextStatsSyncRef.current = true;
+          void queryClient.invalidateQueries({ queryKey: bridgesQueryKey });
         }
         showToast.success(`Resolved bridge record ${bridgeId}.`);
       })
@@ -490,7 +478,6 @@ export function IncrementalMatchingView(): React.JSX.Element {
                 userPickedModelRef.current = Boolean(nextVer);
                 setModelVersion(nextVer);
                 setBridgePage(1);
-                loadBridges(undefined, nextVer || activeModelVer || undefined);
               }}
             />
             <TextInput size="xs" w={220} aria-label="Delta file path" placeholder="Select or paste delta file..." value={filePath} onChange={(e) => setFilePath(e.currentTarget.value)} />

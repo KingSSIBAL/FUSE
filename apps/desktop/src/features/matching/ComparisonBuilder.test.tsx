@@ -6,6 +6,8 @@ import { axe } from 'vitest-axe';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { createTestQueryClient, renderWithMantine as render } from '@/test/utils';
 import { queryKeys } from '@/api/queryKeys';
+import * as clipboard from '@/lib/clipboard';
+import { showToast } from '@/lib/toast';
 import { useUIStore } from '@/state/useUIStore';
 
 const h = vi.hoisted(() => {
@@ -701,5 +703,34 @@ describe('ComparisonLevelEditor SQL parity & probability clamping (#13-UI, #19-U
       fix_m_probability: false,
       u_probability: 0.000001,
     });
+  });
+
+  it('shows error toast instead of false-positive success when clipboard copy fails in ComparisonBuilder (F-013)', async () => {
+    resetComparisonMocks();
+    h.cols = ['first_name'];
+    h.get.mockImplementation(async (url: string) => {
+      if (url.includes('/api/v1/comparisons')) return [];
+      if (url.includes('/api/v1/training/splink-json')) return { link_type: 'dedupe_only', comparisons: [] };
+      return [];
+    });
+    const copySpy = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValueOnce(false);
+    const errSpy = vi.spyOn(showToast, 'error');
+    const okSpy = vi.spyOn(showToast, 'success');
+
+    const qc = createTestQueryClient();
+    render(
+      <QueryClientProvider client={qc}>
+        <ComparisonBuilder />
+      </QueryClientProvider>,
+    );
+
+    const previewBtn = await screen.findByRole('button', { name: /Splink JSON/i });
+    fireEvent.click(previewBtn);
+    const copyBtn = await screen.findByTestId('copy-splink-json-btn');
+    fireEvent.click(copyBtn);
+
+    await waitFor(() => expect(copySpy).toHaveBeenCalledTimes(1));
+    expect(errSpy).toHaveBeenCalledWith('Clipboard is unavailable in this environment.');
+    expect(okSpy).not.toHaveBeenCalled();
   });
 });

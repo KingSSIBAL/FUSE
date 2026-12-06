@@ -26,6 +26,7 @@ import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
 import { useEngine } from '@/context/EngineContext';
 import { formatInt, formatWeight, normalizeModelVer } from '@/lib/format';
+import { downloadBlob } from '@/lib/download';
 import { showToast } from '@/lib/toast';
 import { CLUSTER_PAGE_SIZE, ClusterExplorer, type ClusterMetrics } from '@/features/dashboard/ClusterExplorer';
 import { IncrementalMatchingView } from '@/features/outputs/IncrementalMatchingView';
@@ -211,17 +212,7 @@ export function ExportPanel({
       }
       const data = targetVer === activeVer && pkg ? pkg : unwrap(await getModelPackageApiV1OutputsModelPackageGet({ model_version: cleanVer }, { client }));
       if (isStale()) return;
-      if (typeof URL.createObjectURL === 'function') {
-        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-        const objUrl = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = objUrl;
-        a.download = defaultFilename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => { if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(objUrl); }, 1000);
-      }
+      downloadBlob(JSON.stringify(data, null, 2), defaultFilename, 'application/json');
       showToast.success(`Downloaded ${defaultFilename}.`);
     } catch (e: unknown) {
       if (!isStale()) {

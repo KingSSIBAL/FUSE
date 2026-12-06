@@ -2,22 +2,19 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, Network, Play, RefreshCw } from 'lucide-react';
 import { Badge, Button, Card, Group, NumberInput, SegmentedControl, SimpleGrid, Slider, Stack, Switch, Text, Title, Tooltip } from '@mantine/core';
 import { useQueryClient } from '@tanstack/react-query';
-import { unwrap, waitForJob } from '@/api/client';
+import { unwrap } from '@/api/client';
 import {
-  cancelJobApiV1JobsJobIdCancelPost,
   listModelsApiV1TrainingModelsGet,
   predictPreflightApiV1PredictPreflightPost,
-  submitClusteringApiV1PredictClusterPost,
-  submitPredictApiV1PredictPost,
 } from '@/api/generated/endpoints';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { invalidateMatchingCaches, useUIStore } from '@/state/useUIStore';
-import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { GlossaryTerm } from '@/components/common/GlossaryTerm';
 import { normalizeModelVer, roundThreshold } from '@/lib/format';
 import { showToast } from '@/lib/toast';
 import { PreflightFeasibilityAlert, type PreflightFeasibilityInfo } from '@/features/matching/TrainingOptionsPanel';
+import { runPredictAndClusterPipeline } from './predictClusterPipeline';
 
 const SLIDER_MARKS = [-20, 0, 20, 40].map((v) => ({ value: v, label: v > 0 ? `+${v}` : String(v) }));
 const formatCutoffProb = (th: number): string => {
@@ -130,30 +127,27 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
     const isProjectStale = captureGuard();
     const runSeq = ++runSeqRef.current;
     const isStale = () => !runningRef.current || isProjectStale() || runSeqRef.current !== runSeq;
-    let predJobId: string | null = null;
-    let clustJobId: string | null = null;
     setRunningMode(skipPredict ? 'cluster' : 'full');
     runningRef.current = true;
     const rawActiveVer = useUIStore.getState().projectMetadata?.activeModelVersion;
     const modelVer = rawActiveVer !== null && rawActiveVer !== undefined && String(rawActiveVer).trim()
-      ? ( /^v/i.test(String(rawActiveVer).trim()) ? String(rawActiveVer).trim() : `v${String(rawActiveVer).trim()}` )
+      ? (/^v/i.test(String(rawActiveVer).trim()) ? String(rawActiveVer).trim() : `v${String(rawActiveVer).trim()}`)
       : 'v1';
     try {
-      if (!skipPredict) {
-        const pred = unwrap(await submitPredictApiV1PredictPost({ model_version: modelVer, mode: 'full', threshold_match_weight: thresholdRef.current }, { client }));
-        if (isStale()) return;
-        predJobId = pred.job_id;
-        useJobProgressStore.getState().updateProgress({ jobId: pred.job_id, progress: 0, status: 'queued' });
-        await waitForJob(client, pred.job_id, isStale);
-        if (isStale()) return;
-      }
       const useAuto = autoThresholdRef.current;
-      const clust = unwrap(await submitClusteringApiV1PredictClusterPost({ model_version: modelVer, threshold_match_weight: thresholdRef.current, auto_threshold: useAuto, method: clusterMethod, ties_method: tiesMethod, hairball_node_cutoff: 500 }, { client }));
-      if (isStale()) return;
-      clustJobId = clust.job_id;
-      useJobProgressStore.getState().updateProgress({ jobId: clust.job_id, progress: 0, status: 'queued' });
-      await waitForJob(client, clust.job_id, isStale);
-      if (isStale()) return;
+      const result = await runPredictAndClusterPipeline({
+        client,
+        modelVersion: modelVer,
+        threshold: thresholdRef.current,
+        getThreshold: () => thresholdRef.current,
+        skipPredict,
+        autoThreshold: useAuto,
+        clusterMethod,
+        tiesMethod,
+        hairballNodeCutoff: 500,
+        isStale,
+      });
+      if (result.cancelled || isStale()) return;
       let finalThreshold = thresholdRef.current;
       if (useAuto) {
         try {
@@ -181,7 +175,6 @@ export function PredictClusterSlider({ isActive = true, isLocked = false, onRunP
       showToast.success(skipPredict ? 'Graph re-clustering complete.' : 'Pairwise scoring and clustering complete.');
     } catch (err: unknown) {
       if (isStale()) return;
-      for (const id of [clustJobId, predJobId]) if (id) void cancelJobApiV1JobsJobIdCancelPost(id, { client }).catch(() => {});
       setRunningMode(null);
       runningRef.current = false;
       showToast.problem(`${skipPredict ? 'Re-cluster' : 'Predict & Cluster'} failed`, err);

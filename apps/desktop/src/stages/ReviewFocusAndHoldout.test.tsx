@@ -1494,5 +1494,40 @@ describe('ReviewView completed holdout summary wires Manski Unsure bounds & P/R 
     expect((await screen.findByTestId('round-recall-ci95')).textContent).toBe('R 95% CI: [0.420, 1.000]');
     expect(await axe(container)).toHaveNoViolations();
   });
+
+  it('clears consumed single-use ticket URL and issues a fresh ticket when toggling Focus Mode (F-103)', async () => {
+    const user = userEvent.setup();
+    let ticketSeq = 0;
+    server.use(
+      http.get('*/api/v1/review/rounds', () =>
+        HttpResponse.json([
+          { id: 'r_f103', round_number: 1, label_set_id: 'set_1', status: 'in_progress', current_index: 0, labeled_count: 0, record_ids: ['default:1:default:2'] },
+        ]),
+      ),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.85, labels_count: 0 })),
+      http.get('*/api/v1/review/tool-ticket', () => {
+        ticketSeq += 1;
+        return HttpResponse.json({
+          ticket_id: `tkt_f103_${ticketSeq}`,
+          nonce: '0123456789abcdef0123456789abcdef',
+          url: `/api/v1/review/tool/tkt_f103_${ticketSeq}`,
+          expires_in_s: 60,
+        });
+      }),
+      http.post('*/api/v1/charts/score-pair', () => HttpResponse.json({ spec: null })),
+    );
+
+    renderWithProviders(<ReviewView />);
+    const inlineIframe = (await screen.findByTitle('Splink Review Framing')) as HTMLIFrameElement;
+    expect(inlineIframe.src).toContain('/api/v1/review/tool/tkt_f103_1');
+
+    await user.click(screen.getByTestId('toggle-focus-mode-btn'));
+    await waitFor(() => {
+      const focusIframe = screen.queryByTitle('Splink Review Framing') as HTMLIFrameElement | null;
+      expect(focusIframe).not.toBeNull();
+      expect(focusIframe?.src).toContain('/api/v1/review/tool/tkt_f103_2');
+    });
+    expect(ticketSeq).toBe(2);
+  });
 });
 

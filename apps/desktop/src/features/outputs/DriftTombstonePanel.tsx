@@ -131,6 +131,7 @@ export function DriftTombstonePanel({ refreshNonce = 0 }: { refreshNonce?: numbe
                 size="xs"
                 ff="monospace"
                 color={drift.online_em_accepted ? 'teal' : 'yellow'}
+                leftSection={drift.online_em_accepted ? <CheckCircle2 size={11} aria-hidden="true" /> : <AlertTriangle size={11} aria-hidden="true" />}
                 data-testid="online-em-gate-badge"
               >
                 Online EM: {drift.online_em_accepted ? 'Accepted' : 'Shock-Gated'}

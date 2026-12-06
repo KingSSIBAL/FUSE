@@ -1,8 +1,9 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/test/setup';
 import { renderWithProviders } from '@/test/utils';
+import { showToast } from '@/lib/toast';
 import { useUIStore } from '@/state/useUIStore';
 import { CalibrationAndLttPanel } from './CalibrationAndLttPanel';
 
@@ -119,8 +120,59 @@ describe('CalibrationAndLttPanel Stack C workflows & Okabe-Ito 3-zone band', () 
     const band = await screen.findByTestId('ltt-3zone-band');
     expect(band.textContent).toContain('0.180');
     expect(band.textContent).toContain('0.820');
-    expect(['#D55E00', 'rgb(213, 94, 0)']).toContain(screen.getByTestId('ltt-zone-reject').style.backgroundColor);
-    expect(['#94A3B8', 'rgb(148, 163, 184)']).toContain(screen.getByTestId('ltt-zone-clerical').style.backgroundColor);
-    expect(['#0072B2', 'rgb(0, 114, 178)']).toContain(screen.getByTestId('ltt-zone-accept').style.backgroundColor);
+    expect(screen.getByTestId('ltt-zone-reject').style.backgroundColor).toBe('var(--mantine-color-orange-filled)');
+    expect(screen.getByTestId('ltt-zone-reject').style.color).toBe('var(--mantine-color-orange-filled-contrast)');
+    expect(screen.getByTestId('ltt-zone-clerical').style.backgroundColor).toBe('var(--mantine-color-gray-filled)');
+    expect(screen.getByTestId('ltt-zone-accept').style.backgroundColor).toBe('var(--mantine-color-blue-filled)');
+  });
+});
+
+describe('CalibrationAndLttPanel stale-project guard (F-008)', () => {
+  beforeEach(() => {
+    useUIStore.getState().resetUIStore();
+    useUIStore.getState().setSelectedProject('proj_cal', {
+      id: 'proj_cal',
+      name: 'Calibration Project',
+      path: 'C:/proj_cal',
+      linkMode: 'dedupe_only',
+      activeModelVersion: 1,
+      isModelApplied: true,
+      hasSources: true,
+      isProfiled: true,
+      isNormalized: true,
+      hasModel: true,
+      hasPredictions: true,
+      hasClusters: false,
+      labelCount: 220,
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('suppresses stale-project error toasts across project switches in CalibrationAndLttPanel (F-008)', async () => {
+    const probSpy = vi.spyOn(showToast, 'problem');
+    let resolveScan!: (res: Response) => void;
+    server.use(
+      http.get('*/api/v1/review/label-noise', () => new Promise<Response>((r) => { resolveScan = r; })),
+    );
+
+    renderWithProviders(<CalibrationAndLttPanel />);
+    const scanBtn = screen.getByTestId('scan-label-noise-btn');
+    await waitFor(() => expect((scanBtn as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(scanBtn);
+    await waitFor(() => expect(resolveScan).toBeTypeOf('function'));
+
+    act(() => {
+      useUIStore.getState().setSelectedProject('proj_cal_next');
+    });
+    await act(async () => {
+      resolveScan(HttpResponse.json({ detail: 'Stale project error' }, { status: 500 }));
+      await Promise.resolve();
+    });
+
+    expect(probSpy).not.toHaveBeenCalled();
+    expect(screen.getByTestId('scan-label-noise-btn').hasAttribute('data-loading')).toBe(false);
   });
 });

@@ -12,6 +12,7 @@ import * as columnUtils from '@/lib/columnUtils';
 import { queryKeys } from '@/api/queryKeys';
 import { useGlobalHotkeys } from '@/hooks/useGlobalHotkeys';
 import { ReviewView } from './ReviewView';
+import { countCompletedPairs } from './review/useReviewRoundLoader';
 import { PredictClusterSlider } from './matching/PredictClusterSlider';
 
 function resetReviewTestState() {
@@ -378,14 +379,14 @@ describe('ReviewView mid-round resume and iframe FUSE.labels', () => {
     window.dispatchEvent(new MessageEvent('message', {
       source: childWin,
       origin: 'null',
-      data: { type: 'FUSE.labels', nonce, rows: [{ uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default', label: 'match' }] },
+      data: { type: 'FUSE.labels', nonce, scores_visible: false, rows: [{ uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default', label: 'match' }] },
     }));
     await waitFor(() => expect(cursorUpdates).toContainEqual({ current_index: 1 }));
 
     window.dispatchEvent(new MessageEvent('message', {
       source: childWin,
       origin: 'null',
-      data: { type: 'FUSE.labels', nonce, rows: [{ uid_l: '3', uid_r: '4', src_l: 'default', src_r: 'default', label: 'non_match' }] },
+      data: { type: 'FUSE.labels', nonce, scores_visible: false, rows: [{ uid_l: '3', uid_r: '4', src_l: 'default', src_r: 'default', label: 'non_match' }] },
     }));
     await waitFor(() => expect(cursorUpdates).toContainEqual({ current_index: 2, status: 'completed' }));
   });
@@ -802,13 +803,13 @@ describe('ReviewView deduplication and threshold drift metrics', () => {
     const childWin = { postMessage: vi.fn() } as unknown as Window;
     Object.defineProperty(iframe, 'contentWindow', { value: childWin, configurable: true });
 
-    window.dispatchEvent(new MessageEvent('message', { source: childWin, origin: 'null', data: { type: 'FUSE.labels', nonce, rows: [{ uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default', clerical_match_score: 1.0 }] } }));
-    window.dispatchEvent(new MessageEvent('message', { source: childWin, origin: 'null', data: { type: 'label_decision', nonce, uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default', clerical_match_score: 1.0 } }));
+    window.dispatchEvent(new MessageEvent('message', { source: childWin, origin: 'null', data: { type: 'FUSE.labels', nonce, scores_visible: false, rows: [{ uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default', clerical_match_score: 1.0 }] } }));
+    window.dispatchEvent(new MessageEvent('message', { source: childWin, origin: 'null', data: { type: 'label_decision', nonce, scores_visible: false, uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default', clerical_match_score: 1.0 } }));
     await waitFor(() => expect(labelPosts).toHaveLength(1));
     expect(useReviewStore.getState().activePairIndex).toBe(1);
     expect(cursors).toEqual([{ current_index: 1 }]);
 
-    window.dispatchEvent(new MessageEvent('message', { source: childWin, origin: 'null', data: { type: 'FUSE.labels', nonce, rows: [{ uid_l: '1', uid_r: '99', src_l: 'default', src_r: 'default', clerical_match_score: 0.0 }] } }));
+    window.dispatchEvent(new MessageEvent('message', { source: childWin, origin: 'null', data: { type: 'FUSE.labels', nonce, scores_visible: false, rows: [{ uid_l: '1', uid_r: '99', src_l: 'default', src_r: 'default', clerical_match_score: 0.0 }] } }));
     await waitFor(() => expect(labelPosts).toHaveLength(2));
     expect(useReviewStore.getState().activePairIndex).toBe(1);
     expect(cursors).toEqual([{ current_index: 1 }]);
@@ -1116,5 +1117,66 @@ describe('ReviewView oracle banner truthCol guard and R retrain shortcut', () =>
     await screen.findByTestId('apply-model-btn');
     fireEvent.keyDown(document.body, { key: 'r', bubbles: true });
     expect(retrainCalls).toBe(2);
+  });
+});
+
+describe('ReviewView countCompletedPairs and handleApplyModel stale cancellation (F-034, F-089)', () => {
+  beforeEach(() => {
+    resetReviewTestState();
+  });
+
+  it('computes countCompletedPairs cleanly across resumedIdx, decidedIdx, and priorLabeled without module globals (F-034)', () => {
+    const pairs = [
+      { uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default', match_weight: 1.0 },
+      { uid_l: '3', uid_r: '4', src_l: 'default', src_r: 'default', match_weight: 0.5 },
+      { uid_l: '5', uid_r: '6', src_l: 'default', src_r: 'default', match_weight: 0.2 },
+    ];
+    expect(countCompletedPairs(pairs, 1, null, new Set([0, 2]))).toBe(2);
+    expect(countCompletedPairs(pairs, 2, null, null)).toBe(2);
+    expect(countCompletedPairs(pairs, 0, 3, null)).toBe(3);
+
+    useReviewStore.getState().setRoundResumeState('proj_rev::rnd_u', { resumedIdx: 2, decidedIdx: [0, 1] });
+    expect(useReviewStore.getState().roundResumeByKey['proj_rev::rnd_u']?.resumedIdx).toBe(2);
+    useReviewStore.getState().resetReviewStore();
+    expect(useReviewStore.getState().roundResumeByKey).toEqual({});
+  });
+
+  it('cancels active cluster job on project switch during handleApplyModel without cancelling completed predict job (F-089)', async () => {
+    const cancelledJobIds: string[] = [];
+    let resolveCluster!: (r: Response) => void;
+    server.use(
+      http.get('*/api/v1/review/rounds', () =>
+        HttpResponse.json([
+          { id: 'r_apply_stale', round_number: 1, label_set_id: 'set_1', status: 'completed', current_index: 1, labeled_count: 1, record_ids: ['default:1:default:2'], model_in_version: 'v1', model_out_version: 'v2' },
+        ]),
+      ),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 1 })),
+      http.get('*/api/v1/review/tool-ticket', () => HttpResponse.json({ ticket_id: 'tkt_ap_st', nonce: 'abc', url: '/api/v1/review/tool/tkt_ap_st', expires_in_s: 60 })),
+      http.post('*/api/v1/training/models/v2/apply', () => HttpResponse.json({ version: 'v2', applied: true, threshold_weight: 4.2 })),
+      http.get('*/api/v1/training/models', () => HttpResponse.json({ rows: [{ version: 'v2', applied: true, threshold_weight: 4.2 }] })),
+      http.post('*/api/v1/predict/preflight', () => HttpResponse.json({ estimated_pairs: 10, estimated_clusters: 4, estimated_singletons: 2 })),
+      http.post('*/api/v1/predict', () => HttpResponse.json({ job_id: 'job_rev_pred_ok' })),
+      http.post('*/api/v1/predict/cluster', () => HttpResponse.json({ job_id: 'job_rev_clust_pend' })),
+      http.get('*/api/v1/jobs/:id', ({ params }) => {
+        if (params.id === 'job_rev_pred_ok') return HttpResponse.json({ id: 'job_rev_pred_ok', status: 'completed', progress: 1 });
+        return new Promise<Response>((r) => { resolveCluster = r; });
+      }),
+      http.post('*/api/v1/jobs/:id/cancel', ({ params }) => {
+        cancelledJobIds.push(String(params.id));
+        return HttpResponse.json({ status: 'cancelled' });
+      }),
+    );
+
+    renderWithProviders(<ReviewView />);
+    const applyBtn = await screen.findByTestId('apply-model-btn');
+    fireEvent.click(applyBtn);
+    await waitFor(() => expect(resolveCluster).toBeTypeOf('function'));
+
+    act(() => {
+      useUIStore.getState().setSelectedProject('proj_switched_apply');
+    });
+    await waitFor(() => expect(cancelledJobIds).toContain('job_rev_clust_pend'));
+    expect(cancelledJobIds).not.toContain('job_rev_pred_ok');
+    resolveCluster(HttpResponse.json({ id: 'job_rev_clust_pend', status: 'cancelled' }));
   });
 });

@@ -287,13 +287,19 @@ describe('labelValidator bounds & SltIframeBridge layout/error states', () => {
     expect(missingId.valid).toBe(false);
 
     const fallbackId = validateLabelPayload(
-      { type: 'FUSE.labels', nonce: VALID_NONCE, rows: [{ uid_l: '', unique_id_l: 'fallback_left', uid_r: '9', label: 'match' }] },
+      { type: 'FUSE.labels', nonce: VALID_NONCE, scores_visible: true, rows: [{ uid_l: '', unique_id_l: 'fallback_left', uid_r: '9', label: 'match' }] },
       VALID_NONCE,
     );
     expect(fallbackId.valid).toBe(true);
     if (fallbackId.valid) {
       expect(fallbackId.rows[0]?.uid_l).toBe('fallback_left');
     }
+
+    const missingSv = validateLabelPayload(
+      { type: 'FUSE.labels', nonce: VALID_NONCE, rows: [{ uid_l: '1', uid_r: '2', label: 'match' }] },
+      VALID_NONCE,
+    );
+    expect(missingSv.valid).toBe(false);
 
     const rowVis = validateLabelPayload(
       { type: 'FUSE.labels', nonce: VALID_NONCE, rows: [{ uid_l: '1', uid_r: '2', label: 'match', scores_visible: false }] },
@@ -329,6 +335,7 @@ describe('labelValidator bounds & SltIframeBridge layout/error states', () => {
       {
         type: 'FUSE.labels',
         nonce: VALID_NONCE,
+        scores_visible: false,
         rows: [
           { uid_l: '1', uid_r: '2', label: 'match', queue_source: 'bridge' },
           { uid_l: '3', uid_r: '4', label: 'match', queue_source: 'holdout' },

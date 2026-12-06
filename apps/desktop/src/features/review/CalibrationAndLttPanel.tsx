@@ -23,11 +23,6 @@ import {
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { showToast } from '@/lib/toast';
-import { useUIStore } from '@/state/useUIStore';
-
-const OKABE_VERMILION = '#D55E00';
-const OKABE_GREY = '#94A3B8';
-const OKABE_BLUE = '#0072B2';
 
 export interface LabelNoiseItem {
   uid_l: string;
@@ -117,7 +112,7 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
   const betaSeqRef = useRef(0);
   const lttSeqRef = useRef(0);
 
-  const { mountedRef } = useProjectGuard(() => {
+  const { captureGuard } = useProjectGuard(() => {
     noiseSeqRef.current += 1;
     betaSeqRef.current += 1;
     lttSeqRef.current += 1;
@@ -131,24 +126,26 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
 
   const handleScanNoise = useCallback(async () => {
     if (!client) return;
+    const isProjectStale = captureGuard();
     const seq = ++noiseSeqRef.current;
-    const projId = useUIStore.getState().currentProjectId;
+    const isStale = () => isProjectStale() || seq !== noiseSeqRef.current;
     setNoiseLoading(true);
     try {
       const data = unwrap(await getLabelNoiseApiV1ReviewLabelNoiseGet(undefined, { client })) as unknown as LabelNoiseResponse;
-      if (!mountedRef.current || seq !== noiseSeqRef.current || useUIStore.getState().currentProjectId !== projId) return;
+      if (isStale()) return;
       setNoiseData(data);
     } catch (e: unknown) {
-      if (mountedRef.current) showToast.problem('Failed to scan label noise', e);
+      if (!isStale()) showToast.problem('Failed to scan label noise', e);
     } finally {
-      if (mountedRef.current && seq === noiseSeqRef.current) setNoiseLoading(false);
+      if (!isStale()) setNoiseLoading(false);
     }
-  }, [client, mountedRef]);
+  }, [captureGuard, client]);
 
   const handleFitBeta = useCallback(async () => {
     if (!client) return;
+    const isProjectStale = captureGuard();
     const seq = ++betaSeqRef.current;
-    const projId = useUIStore.getState().currentProjectId;
+    const isStale = () => isProjectStale() || seq !== betaSeqRef.current;
     setBetaLoading(true);
     try {
       const data = unwrap(
@@ -157,20 +154,21 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
           { client },
         ),
       ) as unknown as BetaCalibrationResponse;
-      if (!mountedRef.current || seq !== betaSeqRef.current || useUIStore.getState().currentProjectId !== projId) return;
+      if (isStale()) return;
       setBetaData(data);
       showToast.success('Noise-aware Beta calibration updated.');
     } catch (e: unknown) {
-      if (mountedRef.current) showToast.problem('Beta calibration failed', e);
+      if (!isStale()) showToast.problem('Beta calibration failed', e);
     } finally {
-      if (mountedRef.current && seq === betaSeqRef.current) setBetaLoading(false);
+      if (!isStale()) setBetaLoading(false);
     }
-  }, [client, excludeSuspected, maxEta, mountedRef]);
+  }, [captureGuard, client, excludeSuspected, maxEta]);
 
   const handleCertifyLtt = useCallback(async () => {
     if (!client) return;
+    const isProjectStale = captureGuard();
     const seq = ++lttSeqRef.current;
-    const projId = useUIStore.getState().currentProjectId;
+    const isStale = () => isProjectStale() || seq !== lttSeqRef.current;
     setLttLoading(true);
     try {
       const data = unwrap(
@@ -185,15 +183,15 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
           { client },
         ),
       ) as unknown as LttThresholdsResponse;
-      if (!mountedRef.current || seq !== lttSeqRef.current || useUIStore.getState().currentProjectId !== projId) return;
+      if (isStale()) return;
       setLttData(data);
       if (data.certified) showToast.success('Certified 3-zone LTT thresholds persisted.');
     } catch (e: unknown) {
-      if (mountedRef.current) showToast.problem('LTT threshold certification failed', e);
+      if (!isStale()) showToast.problem('LTT threshold certification failed', e);
     } finally {
-      if (mountedRef.current && seq === lttSeqRef.current) setLttLoading(false);
+      if (!isStale()) setLttLoading(false);
     }
-  }, [alphaFdr, alphaFnr, client, delta, gridSteps, mountedRef, useBeta]);
+  }, [alphaFdr, alphaFnr, captureGuard, client, delta, gridSteps, useBeta]);
 
   const visibleNoiseItems = (noiseData?.items ?? []).filter((it) => !suspectedOnly || it.suspected_mislabel);
   const rejectPct = lttData?.certified && lttData.tau_lo !== null ? Math.max(0, Math.min(100, lttData.tau_lo * 100)) : 0;
@@ -206,7 +204,7 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
         <Stack gap="sm">
           <Group justify="space-between" wrap="wrap" gap="xs">
             <Group gap="xs">
-              <AlertTriangle size={16} color="var(--mantine-color-orange-text)" />
+              <AlertTriangle size={16} aria-hidden="true" color="var(--mantine-color-orange-text)" />
               <Title order={4} size="h5">Suspected Mislabels (Confident Learning)</Title>
               {noiseData && (
                 <Badge size="xs" color={noiseData.suspected_count > 0 ? 'orange' : 'blue'}>
@@ -258,7 +256,11 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
                     <Table.Td ff="monospace">{it.predicted_probability.toFixed(3)}</Table.Td>
                     <Table.Td ff="monospace">{it.self_confidence.toFixed(3)}</Table.Td>
                     <Table.Td>
-                      <Badge size="xs" color={it.suspected_mislabel ? 'orange' : 'blue'}>
+                      <Badge
+                        size="xs"
+                        color={it.suspected_mislabel ? 'orange' : 'blue'}
+                        leftSection={it.suspected_mislabel ? <AlertTriangle size={11} aria-hidden="true" /> : <CheckCircle2 size={11} aria-hidden="true" />}
+                      >
                         {it.suspected_mislabel ? 'Suspected Mislabel' : 'Consistent'}
                       </Badge>
                     </Table.Td>
@@ -274,10 +276,10 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
         <Stack gap="sm">
           <Group justify="space-between" wrap="wrap" gap="xs">
             <Group gap="xs">
-              <Sliders size={16} color="var(--mantine-color-blue-text)" />
+              <Sliders size={16} aria-hidden="true" color="var(--mantine-color-blue-text)" />
               <Title order={4} size="h5">Noise-Aware Beta Calibration</Title>
               {betaData?.persisted && (
-                <Badge size="xs" color="blue" leftSection={<CheckCircle2 size={11} />}>
+                <Badge size="xs" color="blue" leftSection={<CheckCircle2 size={11} aria-hidden="true" />}>
                   Saved to Model
                 </Badge>
               )}
@@ -345,10 +347,10 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
         <Stack gap="sm">
           <Group justify="space-between" wrap="wrap" gap="xs">
             <Group gap="xs">
-              <ShieldCheck size={16} color="var(--mantine-color-blue-text)" />
+              <ShieldCheck size={16} aria-hidden="true" color="var(--mantine-color-blue-text)" />
               <Title order={4} size="h5">3-Zone LTT Thresholds</Title>
               {lttData?.certified && lttData.persisted && (
-                <Badge size="xs" color="blue" leftSection={<CheckCircle2 size={11} />}>
+                <Badge size="xs" color="blue" leftSection={<CheckCircle2 size={11} aria-hidden="true" />}>
                   Certified &amp; Saved
                 </Badge>
               )}
@@ -386,21 +388,21 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
                 <div
                   data-testid="ltt-zone-reject"
                   title={`Auto-Reject: p <= ${lttData.tau_lo.toFixed(3)}`}
-                  style={{ width: `${rejectPct}%`, backgroundColor: OKABE_VERMILION, color: '#0f172a', fontSize: 11, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', overflow: 'hidden' }}
+                  style={{ width: `${rejectPct}%`, backgroundColor: 'var(--mantine-color-orange-filled)', color: 'var(--mantine-color-orange-filled-contrast)', fontSize: 11, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', overflow: 'hidden' }}
                 >
                   {rejectPct >= 14 ? `Reject (${lttData.auto_reject_count})` : ''}
                 </div>
                 <div
                   data-testid="ltt-zone-clerical"
                   title={`Clerical Review: ${lttData.tau_lo.toFixed(3)} < p < ${lttData.tau_hi.toFixed(3)}`}
-                  style={{ width: `${clericalPct}%`, backgroundColor: OKABE_GREY, color: '#0f172a', fontSize: 11, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', overflow: 'hidden' }}
+                  style={{ width: `${clericalPct}%`, backgroundColor: 'var(--mantine-color-gray-filled)', color: 'var(--mantine-color-gray-filled-contrast)', fontSize: 11, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', overflow: 'hidden' }}
                 >
                   {clericalPct >= 14 ? `Clerical (${lttData.clerical_count})` : ''}
                 </div>
                 <div
                   data-testid="ltt-zone-accept"
                   title={`Auto-Accept: p >= ${lttData.tau_hi.toFixed(3)}`}
-                  style={{ width: `${acceptPct}%`, backgroundColor: OKABE_BLUE, color: '#fff', fontSize: 11, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', overflow: 'hidden' }}
+                  style={{ width: `${acceptPct}%`, backgroundColor: 'var(--mantine-color-blue-filled)', color: 'var(--mantine-color-blue-filled-contrast)', fontSize: 11, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', overflow: 'hidden' }}
                 >
                   {acceptPct >= 14 ? `Accept (${lttData.auto_accept_count})` : ''}
                 </div>

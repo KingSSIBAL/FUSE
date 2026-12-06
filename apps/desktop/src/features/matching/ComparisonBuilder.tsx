@@ -1,8 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo, useContext } from 'react';
 import { Alert, Badge, Button, Card, Code, Group, Modal, Select, Stack, Text, TextInput } from '@mantine/core';
 import { QueryClientContext } from '@tanstack/react-query';
-import { isTauri } from '@tauri-apps/api/core';
-import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { AlertCircle, Code2, Copy } from 'lucide-react';
 import { unwrap } from '@/api/client';
 import {
@@ -24,6 +22,7 @@ import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useUIStore } from '@/state/useUIStore';
+import { copyToClipboard } from '@/lib/clipboard';
 import { isGroundTruthOrInternalColumn, markDownstreamStale, useProjectColumns } from '@/lib/columnUtils';
 import { asStr } from '@/lib/format';
 import { showToast } from '@/lib/toast';
@@ -322,7 +321,7 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
         if (!isStale() && seq > committedSeqRef.current) {
           committedSeqRef.current = seq;
           committedCompListRef.current = updatedComps;
-          void qc?.invalidateQueries({ queryKey: ['comparisons'] });
+          void qc?.invalidateQueries({ queryKey: queryKeys.comparisons.all });
           void qc?.invalidateQueries({ queryKey: queryKeys.charts.all });
           if (seq === saveSeqRef.current || rolledBackSeqRef.current === saveSeqRef.current) {
             if (rolledBackSeqRef.current === saveSeqRef.current) {
@@ -490,13 +489,9 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
   const handleCopySplinkJson = async () => {
     if (!splinkJson) return;
     const formatted = JSON.stringify(splinkJson, null, 2);
-    try {
-      if (isTauri()) await writeText(formatted);
-      else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) await navigator.clipboard.writeText(formatted);
-      showToast.success('Copied Splink settings JSON to clipboard.');
-    } catch (err: unknown) {
-      showToast.problem('Failed to copy JSON', err);
-    }
+    const ok = await copyToClipboard(formatted);
+    if (ok) showToast.success('Copied Splink settings JSON to clipboard.');
+    else showToast.error('Clipboard is unavailable in this environment.');
   };
 
   return (

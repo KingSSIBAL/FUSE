@@ -9,6 +9,7 @@ import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useJobStore } from '@/state/useJobStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
+import { useUIStore } from '@/state/useUIStore';
 import { showToast } from '@/lib/toast';
 import { BeforeAfterDiffPreview } from './BeforeAfterDiffPreview';
 import {
@@ -45,7 +46,7 @@ export function MacroStepChain(): React.JSX.Element {
     setSourceFilter('all');
   });
 
-  useEffect(() => { const fn = (e: Event) => { e.preventDefault(); if (targetColumn) syncMacros(targetColumn, stepsRef.current); }; window.addEventListener('fuse:save-active', fn); return () => window.removeEventListener('fuse:save-active', fn); }, [targetColumn, syncMacros]);
+  useEffect(() => { const fn = (e: Event) => { if (useUIStore.getState().activeModal !== null) return; e.preventDefault(); if (targetColumn) syncMacros(targetColumn, stepsRef.current); }; window.addEventListener('fuse:save-active', fn); return () => window.removeEventListener('fuse:save-active', fn); }, [targetColumn, syncMacros]);
 
   const activeInputCol = (targetColumn ? inputColByOutCol[targetColumn] : undefined) || targetColumn;
   const isDerivedTarget = Boolean(targetColumn && activeInputCol && activeInputCol !== targetColumn);

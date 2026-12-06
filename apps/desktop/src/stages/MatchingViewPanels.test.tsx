@@ -155,7 +155,7 @@ describe('PredictClusterSlider failure cancellation and pendingAction auto-launc
     vi.restoreAllMocks();
   });
 
-  it('cancels both clustJobId and predJobId and resets running state when mounted PredictClusterSlider fails', async () => {
+  it('cancels clustJobId without cancelling completed predJobId and resets running state when mounted PredictClusterSlider fails (F-006)', async () => {
     const user = userEvent.setup();
     const cancelledIds: string[] = [];
     const toastSpy = vi.spyOn(showToast, 'error');
@@ -186,7 +186,7 @@ describe('PredictClusterSlider failure cancellation and pendingAction auto-launc
     await user.click(runBtn);
 
     await waitFor(() => {
-      expect(cancelledIds).toEqual(['job_clust_fail', 'job_pred_fail']);
+      expect(cancelledIds).toEqual(['job_clust_fail']);
       expect(toastSpy).toHaveBeenCalledWith(expect.stringContaining('Predict & Cluster failed:'));
       expect(runBtn.disabled).toBe(false);
     });
@@ -1014,5 +1014,46 @@ describe('PredictClusterSlider Re-cluster Only action and -4.0 prune floor', () 
       ]);
     });
     expect(await axe(container, { rules: { 'label-title-only': { enabled: false } } })).toHaveNoViolations();
+  });
+});
+
+describe('PredictClusterSlider stale-exit cancellation (F-006)', () => {
+  beforeEach(resetPanelEnv);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('cancels only active cluster job on stale exit and does not cancel completed predict job (F-006)', async () => {
+    const user = userEvent.setup();
+    const cancelledJobIds: string[] = [];
+    let resolveClusterJob!: (r: Response) => void;
+
+    server.use(
+      http.post('*/api/v1/predict/preflight', () =>
+        HttpResponse.json({ estimated_pairs: 12, estimated_clusters: 4, estimated_singletons: 2 }),
+      ),
+      http.post('*/api/v1/predict', () => HttpResponse.json({ job_id: 'job_pred_ok' })),
+      http.post('*/api/v1/predict/cluster', () => HttpResponse.json({ job_id: 'job_clust_pend' })),
+      http.get('*/api/v1/jobs/:id', ({ params }) => {
+        if (params.id === 'job_pred_ok') {
+          return HttpResponse.json({ id: 'job_pred_ok', status: 'completed', progress: 1 });
+        }
+        return new Promise<Response>((r) => { resolveClusterJob = r; });
+      }),
+      http.post('*/api/v1/jobs/:id/cancel', ({ params }) => {
+        cancelledJobIds.push(String(params.id));
+        return HttpResponse.json({ status: 'cancelled' });
+      }),
+    );
+
+    const view = renderWithProviders(<PredictClusterSlider />);
+    await screen.findByText('12 pairs');
+    await user.click(screen.getByTestId('run-predict-btn'));
+    await waitFor(() => expect(resolveClusterJob).toBeTypeOf('function'));
+
+    view.unmount();
+    await waitFor(() => expect(cancelledJobIds).toContain('job_clust_pend'));
+    expect(cancelledJobIds).not.toContain('job_pred_ok');
+    resolveClusterJob(HttpResponse.json({ id: 'job_clust_pend', status: 'cancelled' }));
   });
 });

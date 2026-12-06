@@ -56,6 +56,7 @@ export function MetablockingPanel({
     setMethod('arcs_rcnp');
     setK(15);
     setMaxBlockSize(400);
+    setLoading(false);
     setPreview(null);
   });
 

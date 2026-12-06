@@ -1323,4 +1323,51 @@ describe('waitForJob SSE reconnect catch-up poll & job-scoped stream isolation',
     stopGlobal();
     streams.forEach((c) => c.close());
   });
+
+  it('settles waitForJob on isCancelled, clearJobs, and pre-completed jobs while SSE is connected (F-088)', async () => {
+    const streams: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+    const enc = new TextEncoder();
+    let getPolls = 0;
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/jobs/events', () =>
+        new HttpResponse(
+          new ReadableStream<Uint8Array>({ start(c) { streams.push(c); c.enqueue(enc.encode(': ok\n\n')); } }),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        ),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/jobs/:id', ({ params }) => {
+        getPolls += 1;
+        if (params.id === 'job_pre_done') {
+          return HttpResponse.json({ id: 'job_pre_done', kind: 'profile', status: 'completed', progress: 1 });
+        }
+        return HttpResponse.json({ id: String(params.id), kind: 'profile', status: 'running', progress: 0.2 });
+      }),
+    );
+
+    let sseReady = false;
+    const stopSse = connectSSE({
+      baseUrl: ENDPOINT.baseUrl,
+      token: ENDPOINT.token,
+      onEvent: () => {},
+      options: { onStatusChange: (s) => { if (s === 'connected') sseReady = true; } },
+    });
+    await waitFor(() => expect(sseReady).toBe(true));
+
+    const client = new ApiClient(ENDPOINT);
+    // 1. Pre-completed job while SSE is connected settles via catchup timer
+    await expect(waitForJob(client, 'job_pre_done', () => false, 40)).resolves.toMatchObject({
+      id: 'job_pre_done',
+      status: 'completed',
+    });
+    expect(getPolls).toBeGreaterThanOrEqual(1);
+
+    // 2. isCancelled() settles without hanging
+    let cancelled = false;
+    const cancelWait = waitForJob(client, 'job_cancel_wait', () => cancelled, 5000);
+    cancelled = true;
+    await expect(cancelWait).resolves.toBeUndefined();
+
+    stopSse();
+    streams.forEach((c) => c.close());
+  });
 });

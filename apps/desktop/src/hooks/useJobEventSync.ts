@@ -8,7 +8,7 @@ import { ApiClient, unwrap, type EngineEndpoint } from '../api/client';
 import { listModelsApiV1TrainingModelsGet } from '../api/generated/endpoints';
 import { markDownstreamStale } from '../lib/columnUtils';
 import { useJobProgressStore } from '../state/useJobProgressStore';
-import { useUIStore } from '../state/useUIStore';
+import { getProjectStateEpoch, useUIStore } from '../state/useUIStore';
 import { queryKeys } from '../api/queryKeys';
 
 type ModelRow = {
@@ -38,10 +38,16 @@ export async function syncActiveModelMetadata(
   isCancelled: () => boolean = () => false,
 ): Promise<void> {
   const reqProject = useUIStore.getState().selectedProject;
+  const startEpoch = getProjectStateEpoch();
   const seq = ++modelSyncSeq;
   try {
     const modelsRes = unwrap(await listModelsApiV1TrainingModelsGet(undefined, { client })) as { rows?: ModelRow[] } | ModelRow[];
-    if (isCancelled() || seq !== modelSyncSeq || useUIStore.getState().selectedProject !== reqProject) return;
+    if (
+      isCancelled() ||
+      seq !== modelSyncSeq ||
+      getProjectStateEpoch() !== startEpoch ||
+      useUIStore.getState().selectedProject !== reqProject
+    ) return;
     const list = Array.isArray(modelsRes) ? modelsRes : (modelsRes?.rows ?? []);
     const activeModel = list.find((item) => item.applied) ?? list[0];
     if (!activeModel) return;
@@ -89,7 +95,7 @@ function invalidateByKind(qc: ReturnType<typeof useQueryClient>, rawKind: string
     );
     invDownstream();
   }
-  else if (k.includes('incremental_match') || k.includes('match_incremental')) [queryKeys.outputs.all, queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.predict.all, queryKeys.tables.all].forEach(inv);
+  else if (k.includes('incremental_match') || k.includes('match_incremental')) [['outputs-bridges'], queryKeys.outputs.all, queryKeys.dashboard.all, queryKeys.charts.all, queryKeys.predict.all, queryKeys.tables.all].forEach(inv);
   else if (k.includes('score_pool')) [queryKeys.predict.all, queryKeys.review.all, queryKeys.dashboard.all, queryKeys.charts.all].forEach(inv);
   else if (k.includes('predict') || k.includes('score') || k.includes('cluster') || k.includes('match')) {
     inv(queryKeys.predict.all);
@@ -121,12 +127,18 @@ function isEventForCurrentProject(ev: JobEventEnvelope): boolean {
 
 export function useJobEventSync(endpointProp?: EngineEndpoint | null): void {
   const queryClient = useQueryClient();
-  const { endpoint: engineEndpoint, status: engineStatus, isTauriMode, restartSeq, retryConnect } = useEngine();
+  const { client: engineClient, endpoint: engineEndpoint, status: engineStatus, isTauriMode, restartSeq, retryConnect } = useEngine();
   const selectedProject = useUIStore((s) => s.selectedProject);
   const endpoint = endpointProp !== undefined ? endpointProp : engineEndpoint;
   const status = endpointProp !== undefined ? (endpointProp ? 'online' : 'connecting') : engineStatus;
   const baseUrl = endpoint?.baseUrl;
   const token = endpoint?.token;
+  const engineClientRef = useRef(engineClient);
+  engineClientRef.current = engineClient;
+  const resolveClient = useCallback((): ApiClient | null => {
+    if (endpointProp === undefined && engineClientRef.current) return engineClientRef.current;
+    return baseUrl ? new ApiClient({ port: endpoint?.port ?? 0, baseUrl, token: token ?? '' }) : null;
+  }, [baseUrl, endpoint?.port, endpointProp, token]);
   const handleJobEvent = useJobStore((s) => s.handleJobEvent), setDrawerOpen = useJobStore((s) => s.setDrawerOpen);
   const disconnectRef = useRef<(() => void) | null>(null);
   const initialHydrationProjectRef = useRef<string | null | undefined>(undefined);
@@ -156,8 +168,9 @@ export function useJobEventSync(endpointProp?: EngineEndpoint | null): void {
       }
     }
     if (hasCompleted) void queryClient.invalidateQueries({ queryKey: queryKeys.projects.config() });
-    if (hasTrained && baseUrl) void syncActiveModelMetadata(new ApiClient({ port: 0, baseUrl, token: token ?? '' }), isCancelled);
-  }, [queryClient, baseUrl, token]);
+    const syncClient = hasTrained ? resolveClient() : null;
+    if (syncClient) void syncActiveModelMetadata(syncClient, isCancelled);
+  }, [queryClient, resolveClient]);
 
   useEffect(() => {
     if (status !== 'online' || !baseUrl) { disconnectRef.current?.(); disconnectRef.current = null; return; }
@@ -165,15 +178,24 @@ export function useJobEventSync(endpointProp?: EngineEndpoint | null): void {
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     const hydrateCtrls = new Set<AbortController>();
     initialHydrationProjectRef.current = useUIStore.getState().selectedProject;
-    const syncModels = (): void => { void syncActiveModelMetadata(new ApiClient({ port: 0, baseUrl, token: token ?? '' }), () => disposed); };
+    const syncModels = (): void => {
+      const syncClient = resolveClient();
+      if (syncClient) void syncActiveModelMetadata(syncClient, () => disposed);
+    };
     const hydrateNow = (): void => {
       const targetProj = useUIStore.getState().selectedProject;
+      const startEpoch = getProjectStateEpoch();
       const ctrl = new AbortController();
       hydrateCtrls.add(ctrl);
+      const isHydrateStale = (): boolean =>
+        disposed ||
+        ctrl.signal.aborted ||
+        getProjectStateEpoch() !== startEpoch ||
+        useUIStore.getState().selectedProject !== targetProj;
       void fetchJobsSnapshot(baseUrl, token, ctrl.signal)
         .then((rows) => {
-          if (rows && !disposed && !ctrl.signal.aborted && useUIStore.getState().selectedProject === targetProj) {
-            applyHydratedJobs(rows, () => disposed || useUIStore.getState().selectedProject !== targetProj);
+          if (rows && !isHydrateStale()) {
+            applyHydratedJobs(rows, isHydrateStale);
           }
         })
         .catch(() => {})
@@ -256,7 +278,7 @@ export function useJobEventSync(endpointProp?: EngineEndpoint | null): void {
       disconnectRef.current?.();
       disconnectRef.current = null;
     };
-  }, [baseUrl, token, endpointProp, status, isTauriMode, retryConnect, queryClient, handleJobEvent, setDrawerOpen, reconnectSeq, applyHydratedJobs]);
+  }, [baseUrl, token, endpointProp, status, isTauriMode, retryConnect, queryClient, handleJobEvent, setDrawerOpen, reconnectSeq, applyHydratedJobs, resolveClient]);
 
   useEffect(() => {
     if (status !== 'online' || !baseUrl || !selectedProject) {
@@ -265,10 +287,15 @@ export function useJobEventSync(endpointProp?: EngineEndpoint | null): void {
     }
     if (initialHydrationProjectRef.current === selectedProject && restartSeq === 0) return;
     initialHydrationProjectRef.current = selectedProject;
+    const startEpoch = getProjectStateEpoch();
     const ctrl = new AbortController();
+    const isProjHydrateStale = (): boolean =>
+      ctrl.signal.aborted ||
+      getProjectStateEpoch() !== startEpoch ||
+      useUIStore.getState().selectedProject !== selectedProject;
     void fetchJobsSnapshot(baseUrl, token, ctrl.signal).then((rows) => {
-      if (rows && !ctrl.signal.aborted && useUIStore.getState().selectedProject === selectedProject) {
-        applyHydratedJobs(rows, () => ctrl.signal.aborted);
+      if (rows && !isProjHydrateStale()) {
+        applyHydratedJobs(rows, isProjHydrateStale);
       }
     }).catch(() => {});
     return () => { ctrl.abort(); };

@@ -311,7 +311,7 @@ export function DiagnosticsChartsCard(): React.JSX.Element {
   useEffect(() => { setTfColumn(null); }, [selectedProject]);
 
   const { data: comparisonsList } = useQuery<unknown[]>({
-    queryKey: ['comparisons', 'list', selectedProject],
+    queryKey: queryKeys.comparisons.list(selectedProject),
     enabled: Boolean(client),
     retry: false,
     queryFn: async () => (client ? unwrap(await listComparisonsApiV1ComparisonsGet({ client })) : []),

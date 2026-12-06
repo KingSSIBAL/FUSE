@@ -391,4 +391,28 @@ describe('DataGrid keyboard navigation, clipboard sanitization & WCAG 2.2 AA axe
     rerender(<DataGrid data={[]} columns={DEMO_COLUMNS} totalRows={0} emptyMessage="Nothing ingested yet" />);
     expect(await axe(container)).toHaveNoViolations();
   });
+
+  it('disables sorting and omits 10k sort-cap warning when server-paginated without onSortingChange (F-009)', async () => {
+    const user = userEvent.setup();
+    const rows: DemoRow[] = [
+      { id: 'r1', name: 'Zed', score: 1.0 },
+      { id: 'r2', name: 'Amy', score: 9.0 },
+    ];
+    renderWithMantine(
+      <DataGrid
+        data={rows}
+        columns={DEMO_COLUMNS}
+        totalRows={20_000}
+        pageIndex={0}
+        pageSize={10}
+        onPageChange={() => {}}
+      />,
+    );
+
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Sort by/i })).toBeNull();
+    await user.click(screen.getByText('Full Name'));
+    const bodyText = screen.getByRole('region', { name: 'Data Grid' }).textContent ?? '';
+    expect(bodyText.indexOf('Zed')).toBeLessThan(bodyText.indexOf('Amy'));
+  });
 });

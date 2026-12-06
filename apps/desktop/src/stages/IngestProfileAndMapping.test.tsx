@@ -1748,4 +1748,45 @@ describe('ProfileView ARIA tablist keyboard navigation', () => {
     expect(tabC.getAttribute('aria-selected')).toBe('true');
     expect(await axe(container)).toHaveNoViolations();
   });
+
+  it('ignores fuse:save-active in ColumnMappingEditor while a modal is open (F-007)', async () => {
+    let mappingSaves = 0;
+    seedProj('proj_map_modal', { linkMode: 'link_only' });
+    server.use(
+      http.get('*/api/v1/projects/config', () =>
+        HttpResponse.json(
+          buildProjectConfig({
+            sources: [
+              { name: 'src_a', columns: ['first_name'], mapping: { first_name: 'first_name' } },
+              { name: 'src_b', columns: ['given_name'], mapping: { given_name: 'first_name' } },
+            ],
+          }),
+        ),
+      ),
+      http.get('*/api/v1/tables/:table/schema', () => HttpResponse.json({ columns: [{ name: 'first_name' }] })),
+      http.put('*/api/v1/sources/mapping', () => {
+        mappingSaves += 1;
+        return HttpResponse.json({ status: 'ok' });
+      }),
+    );
+
+    renderWithProviders(<ColumnMappingEditor />);
+    const saveBtn = (await screen.findByTestId('save-column-mappings-btn')) as HTMLButtonElement;
+    await waitFor(() => expect(saveBtn.disabled).toBe(false));
+
+    useUIStore.getState().openModal('about');
+    act(() => {
+      window.dispatchEvent(new CustomEvent('fuse:save-active'));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mappingSaves).toBe(0);
+
+    useUIStore.getState().closeModal();
+    act(() => {
+      window.dispatchEvent(new CustomEvent('fuse:save-active'));
+    });
+    await waitFor(() => expect(mappingSaves).toBe(2));
+  });
 });

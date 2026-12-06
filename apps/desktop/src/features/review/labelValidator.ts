@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 export interface ValidatedLabelEntry {
   uid_l: string; src_l: string; uid_r: string; src_r: string; clerical_match_score: number | null;
-  reviewer: string; queue_source: string; scores_visible?: boolean | undefined; note?: string | null | undefined; confidence?: number | undefined;
+  reviewer: string; queue_source: string; scores_visible: boolean; note?: string | null | undefined; confidence?: number | undefined;
 }
 
 const TRUE_SET = new Set(['match', '1', '1.0', 'yes', 'true']);
@@ -42,14 +42,14 @@ const RowBatchSchema = z.array(
       clerical_match_score: normalizeScore(r.clerical_match_score ?? r.label, r.decision),
       reviewer: typeof r.reviewer === 'string' && r.reviewer.trim() ? r.reviewer.trim() : 'reviewer',
       queue_source: normalizeQueueSource(r.queue_source),
-      scores_visible: typeof r.scores_visible === 'boolean' ? r.scores_visible : undefined,
+      scores_visible: typeof r.scores_visible === 'boolean' ? r.scores_visible : false,
       note: typeof (r.note ?? r.notes) === 'string' ? String(r.note ?? r.notes).slice(0, 1000) : null,
       confidence: typeof r.confidence === 'number' && Number.isFinite(r.confidence) ? Math.max(0, Math.min(1, r.confidence)) : undefined,
     })),
 ).min(1);
 
 export function validateLabelPayload(data: unknown, expectedNonce?: string | null):
-  | { valid: true; type: 'FUSE.labels'; nonce?: string | undefined; scores_visible?: boolean | undefined; rows: ValidatedLabelEntry[] }
+  | { valid: true; type: 'FUSE.labels'; nonce?: string | undefined; scores_visible: boolean; rows: ValidatedLabelEntry[] }
   | { valid: false; error: string; details?: unknown } {
   if (!data || typeof data !== 'object') return { valid: false, error: 'Invalid label payload' };
   const raw = data as Record<string, unknown>;
@@ -57,8 +57,16 @@ export function validateLabelPayload(data: unknown, expectedNonce?: string | nul
   if (!expectedNonce || expectedNonce.length < 22 || typeof raw.nonce !== 'string' || raw.nonce !== expectedNonce) return { valid: false, error: 'Invalid postMessage nonce' };
   const rawRows = raw.type === 'FUSE.labels' ? raw.rows : [raw];
   if (!Array.isArray(rawRows) || rawRows.length === 0) return { valid: false, error: 'Invalid label payload' };
+  const topSv = typeof raw.scores_visible === 'boolean' ? raw.scores_visible : undefined;
+  const rowsHaveBooleanSv = rawRows.every((r) => Boolean(r) && typeof r === 'object' && typeof (r as Record<string, unknown>).scores_visible === 'boolean');
+  if (topSv === undefined && !rowsHaveBooleanSv) return { valid: false, error: 'Missing scores_visible flag' };
   const rows = RowBatchSchema.safeParse(rawRows);
   if (!rows.success) return { valid: false, error: rows.error.issues[0]?.message ?? 'Invalid label payload', details: rows.error.issues };
-  const sv = typeof raw.scores_visible === 'boolean' ? raw.scores_visible : undefined;
-  return { valid: true, type: 'FUSE.labels', nonce: raw.nonce, scores_visible: sv, rows: rows.data.map((r) => ({ ...r, scores_visible: sv ?? r.scores_visible })) };
+  return {
+    valid: true,
+    type: 'FUSE.labels',
+    nonce: raw.nonce,
+    scores_visible: topSv ?? rows.data[0]?.scores_visible ?? false,
+    rows: rows.data.map((r) => ({ ...r, scores_visible: topSv ?? r.scores_visible })),
+  };
 }

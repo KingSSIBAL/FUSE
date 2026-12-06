@@ -619,4 +619,60 @@ describe('connectSSE global vs job-filtered connection status tracking', () => {
     expect(isSSEConnected()).toBe(false);
     expect(observed).toEqual([true, false]);
   });
+
+  it('guards ctrl.signal.aborted in connectSSE onopen (F-107) and resets ID tracker on engine.resync (F-063)', async () => {
+    // 1. Aborting immediately before fetch/onopen completes must not leak connectedStreamCount
+    let streamCtrl!: ReadableStreamDefaultController<Uint8Array>;
+    let resolveResp!: (r: Response) => void;
+    server.use(
+      http.get(
+        `${API_BASE}/jobs/events`,
+        () =>
+          new Promise<Response>((r) => {
+            resolveResp = r;
+          }),
+      ),
+    );
+    const statuses: SSEConnectionStatus[] = [];
+    const disconnect = connectSSE(API_BASE, 'tok', () => {}, {
+      onStatusChange: (s) => statuses.push(s),
+    });
+    await waitFor(() => expect(resolveResp).toBeTypeOf('function'));
+    disconnect();
+    resolveResp(
+      new HttpResponse(
+        new ReadableStream<Uint8Array>({ start(c) { streamCtrl = c; } }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      ),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(isSSEConnected()).toBe(false);
+    expect(statuses).not.toContain('connected');
+    try { streamCtrl?.close(); } catch { /* ignore */ }
+
+    // 2. Clean sidecar restart sends engine.resync; tracker must accept subsequent events 1..N
+    let resyncCtrl!: ReadableStreamDefaultController<Uint8Array>;
+    const enc = new TextEncoder();
+    const seenEvents: JobEventEnvelope[] = [];
+    server.use(
+      http.get(`${API_BASE}/jobs/events`, () =>
+        new HttpResponse(
+          new ReadableStream<Uint8Array>({ start(c) { resyncCtrl = c; c.enqueue(enc.encode(': ok\n\n')); } }),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        ),
+      ),
+    );
+    const stopResync = connectSSE(API_BASE, 'tok', (ev) => { seenEvents.push(ev); });
+    await waitFor(() => expect(resyncCtrl).toBeDefined());
+    resyncCtrl.enqueue(enc.encode('id: 10\nevent: job.progress\ndata: {"job_id":"j1","progress":0.5}\n\n'));
+    resyncCtrl.enqueue(enc.encode('id: 5\nevent: job.progress\ndata: {"job_id":"j1","progress":0.2}\n\n'));
+    resyncCtrl.enqueue(enc.encode('event: engine.resync\ndata: {}\n\n'));
+    resyncCtrl.enqueue(enc.encode('id: 1\nevent: job.started\ndata: {"job_id":"j2"}\n\n'));
+    resyncCtrl.enqueue(enc.encode('id: 2\nevent: job.done\ndata: {"job_id":"j2"}\n\n'));
+    await waitFor(() => expect(seenEvents.map((e) => e.event_type)).toEqual(['job.progress', 'engine.resync', 'job.started', 'job.done']));
+    stopResync();
+    resyncCtrl.close();
+  });
 });

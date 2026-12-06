@@ -22,6 +22,10 @@ export type LinkMode = 'dedupe_only' | 'link_only' | 'link_and_dedupe';
 export interface StageStatusRecord { status: StageStatus; reason?: string | undefined; origin?: StaleOriginStage | undefined; }
 export interface NextStepGuidance { message: string; actionLabel: string; targetStage: PipelineStage; targetSubStep?: PipelineSubStep | undefined; runsAction?: boolean | undefined; }
 export interface ProjectMetadata { id: string; name: string; path: string; linkMode: LinkMode; seed?: number | undefined; activeModelVersion: string | number | null; isModelApplied: boolean; hasSources: boolean; isProfiled: boolean; isNormalized: boolean; hasModel: boolean; hasPredictions: boolean; hasClusters: boolean; labelCount: number; totalRows?: number | undefined; decisionThreshold?: number | undefined; }
+export interface IncrementalBridgeClusterSnap { id: string; matchWeight?: number | undefined; }
+export interface IncrementalBridgeItemSnap { id: string; incomingRecordId: string; sourceDataset: string; recordSummary: string; candidateClusters: IncrementalBridgeClusterSnap[]; status: 'pending' | 'resolved'; resolution?: string | undefined; modelVersion?: string | undefined; }
+export interface IncrementalStatsSnap { newRecordsIngested: number; directlyAttached: number; newSingletons: number; bridgeItemsQueued: number; }
+export interface IncrementalSessionSnapshot { projectId: string | null; bridges: IncrementalBridgeItemSnap[]; stats: IncrementalStatsSnap; filePath: string; sourceName: string; modelVersion: string; userPickedModel: boolean; hasRunStats: boolean; }
 
 export interface UIState {
   activeStage: PipelineStage;
@@ -41,6 +45,7 @@ export interface UIState {
   themePreference: ThemePreference;
   fitToScreenZoom: boolean;
   fitToScreenNoticeOpen: boolean;
+  incrementalSession: IncrementalSessionSnapshot | null;
   setTheme: (theme: ThemePreference) => void;
   setThemePreference: (pref: ThemePreference) => void;
   toggleTheme: () => void;
@@ -60,6 +65,7 @@ export interface UIState {
   toggleSidebar: () => void;
   setFocusMode: (active: boolean) => void;
   setPendingAction: (action: PipelineSubStep | null) => void;
+  setIncrementalSession: (snap: IncrementalSessionSnapshot | null) => void;
   resetUIStore: () => void;
   isStageUnlocked: (stage: PipelineStage) => boolean;
   getNextStepGuidance: () => NextStepGuidance | null;
@@ -71,7 +77,7 @@ const FUSE_FIT_ZOOM_NOTICE_KEY = 'fuse_fit_zoom_notice_dismissed';
 
 const SUB_STEPS: Record<PipelineStage, string> = { projects: 'list', ingest: 'sources', matching: 'blocking', review: 'queue', outputs: 'clusters' };
 const LOCKED_STATUSES: Record<PipelineStage, StageStatusRecord> = { projects: { status: 'ready' }, ingest: { status: 'locked', reason: 'Open or create a project first' }, matching: { status: 'locked', reason: 'Complete data ingestion and normalization first' }, review: { status: 'locked', reason: 'Train a model and score candidate pairs first' }, outputs: { status: 'locked', reason: 'Execute clustering at threshold first' } };
-const CLEARED = { selectedProject: null, currentProjectId: null, projectMetadata: null, activeStage: 'projects' as PipelineStage, stageStatuses: LOCKED_STATUSES, isFocusMode: false, pendingAction: null, manualThresholdProject: null as string | null, activeSubStep: SUB_STEPS };
+const CLEARED = { selectedProject: null, currentProjectId: null, projectMetadata: null, activeStage: 'projects' as PipelineStage, stageStatuses: LOCKED_STATUSES, isFocusMode: false, pendingAction: null, manualThresholdProject: null as string | null, activeSubStep: SUB_STEPS, incrementalSession: null as IncrementalSessionSnapshot | null };
 const normVer = (v: string | number): string => String(v).replace(/^v/i, '') || '1';
 let projectStateEpoch = 0;
 let systemThemeCleanup: (() => void) | null = null;
@@ -191,7 +197,7 @@ export const useUIStore = create<UIState>()((set, get) => {
     isStageUnlocked: (st) => { const { selectedProject, projectMetadata: m } = get(); return st === 'projects' ? true : !selectedProject || !m ? false : st === 'ingest' ? true : st === 'matching' ? m.hasSources && m.isNormalized : st === 'review' ? m.hasPredictions : m.hasClusters; },
     setActiveStage: (stage, subStep) => { if (!get().isStageUnlocked(stage)) return false; set((s) => ({ activeStage: stage, activeSubStep: subStep ? { ...s.activeSubStep, [stage]: subStep } : s.activeSubStep, isFocusMode: stage === 'review' ? s.isFocusMode : false })); return true; },
     setActiveSubStep: (stage, subStep) => set((s) => ({ activeSubStep: { ...s.activeSubStep, [stage]: subStep } })),
-    setSelectedProject: (id, metadata) => { if (!id) { projectStateEpoch += 1; set(CLEARED); return; } const switched = id !== get().selectedProject; if (switched) projectStateEpoch += 1; const m = metadata ?? makeMeta(id), reset = switched ? { isFocusMode: false, pendingAction: null, manualThresholdProject: null, activeSubStep: SUB_STEPS } : {}; set({ selectedProject: id, currentProjectId: id, projectMetadata: m, activeStage: 'ingest', stageStatuses: deriveStatuses(m), ...reset }); },
+    setSelectedProject: (id, metadata) => { if (!id) { projectStateEpoch += 1; set(CLEARED); return; } const switched = id !== get().selectedProject; if (switched) projectStateEpoch += 1; const m = metadata ?? makeMeta(id), reset = switched ? { isFocusMode: false, pendingAction: null, manualThresholdProject: null, activeSubStep: SUB_STEPS, incrementalSession: null } : {}; set({ selectedProject: id, currentProjectId: id, projectMetadata: m, activeStage: 'ingest', stageStatuses: deriveStatuses(m), ...reset }); },
     updateProjectMetadata: (partial) => set((s) => {
       if (!s.projectMetadata) return s;
       const meta = { ...s.projectMetadata, ...partial }, derived = deriveStatuses(meta), next = { ...s.stageStatuses };
@@ -209,6 +215,7 @@ export const useUIStore = create<UIState>()((set, get) => {
     toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
     setFocusMode: (isFocusMode) => set({ isFocusMode }),
     setPendingAction: (pendingAction) => set({ pendingAction }),
+    setIncrementalSession: (incrementalSession) => set({ incrementalSession }),
     resetUIStore: () => {
       projectStateEpoch += 1;
       systemThemeCleanup?.();
