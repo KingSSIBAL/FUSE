@@ -1417,9 +1417,9 @@ async def test_incremental_prenorm_macros_versioned_bridges_and_idless_batches(c
     with temp_project_store.get_sqlite_session() as sess:
         sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, settings_json=settings))
         sess.add(ModelVersion(version="v0002", kind="em", applied=False, threshold_weight=0.0, settings_json=settings))
-        sess.add(Job(id="j_prenorm", kind="incremental_match", status="running", progress=0.0))
-        sess.add(Job(id="j_idless_1", kind="incremental_match", status="running", progress=0.0))
-        sess.add(Job(id="j_idless_2", kind="incremental_match", status="running", progress=0.0))
+        sess.add(Job(id="j_prenorm", kind="incremental_match", status="done", progress=0.0))
+        sess.add(Job(id="j_idless_1", kind="incremental_match", status="done", progress=0.0))
+        sess.add(Job(id="j_idless_2", kind="incremental_match", status="done", progress=0.0))
         sess.commit()
 
     delta_csv = tmp_path / "prenorm.csv"

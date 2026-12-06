@@ -29,6 +29,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _replace_view_atomic(con: Any, name: str, select_sql: str) -> None:
+    clean = su.unquote_identifier(name)
+    q_name = su.escape_identifier(clean)
+    if con.execute("SELECT 1 FROM duckdb_tables() WHERE schema_name = 'main' AND table_name = ? LIMIT 1", [clean]).fetchone() is not None:
+        con.execute(f"DROP TABLE IF EXISTS {q_name}")
+    con.execute(f"CREATE OR REPLACE VIEW {q_name} AS {select_sql}")
+
+
+def _store_write_locks(store: Any) -> tuple[Any, Any]:
+    return (getattr(store, "_sqlite_lock", None) or contextlib.nullcontext(), getattr(store, "_lock", None) or contextlib.nullcontext())
+
+
 def _stage_parquet_path(con: duckdb.DuckDBPyConnection, store: Any, rel_name: str) -> Path | None:
     if getattr(store, "in_memory", True):
         return None
@@ -104,15 +116,15 @@ def _build_cluster_kpis(sz: dict[str, Any], metrics: GraphMetricsSummary | dict[
 
 def _persist_empty_clusters_table(store: ProjectStore, cur: Any, model_version: str, target_table: str) -> dict[str, Any]:
     q_target = su.escape_identifier(target_table)
-    su.drop_rel(cur, "clusters")
-    su.drop_rel(cur, target_table)
     if store.in_memory:
+        su.drop_rel(cur, "clusters")
+        su.drop_rel(cur, target_table)
         cur.execute(f"CREATE OR REPLACE TABLE {q_target} (cluster_id VARCHAR, unique_id VARCHAR)")
         _cleanup_stale_cluster_variants(store, cur, model_version, None, None)
     else:
         _write_clusters_cache_parquet(store, cur, "SELECT CAST(NULL AS VARCHAR) AS cluster_id, CAST(NULL AS VARCHAR) AS unique_id WHERE FALSE", model_version, target_table)
     if target_table != "clusters":
-        cur.execute(f'CREATE OR REPLACE VIEW "clusters" AS SELECT cluster_id, unique_id FROM {q_target}')  # noqa: S608
+        _replace_view_atomic(cur, "clusters", f"SELECT cluster_id, unique_id FROM {q_target}")  # noqa: S608
     return {"total_clusters": 0, "singletons": 0, "multi_record_clusters": 0, "max_cluster_size": 0, "size_histogram": {}, "density_summary": {"mean_density": 1.0, "min_density": 1.0, "max_density": 1.0}, "suspicious_clusters": []}
 
 
@@ -163,11 +175,10 @@ def _persist_populated_clusters_table(store: ProjectStore, cur: Any, model_versi
     tot_in, dedup_sql = _verify_no_cluster_row_drops(cur, clusters_table)
     if store.in_memory:
         return _build_cluster_kpis(_persist_inmem_populated_clusters(store, cur, model_version, target_table, dedup_sql, tot_in), metrics)
-    stage_pq = _stage_parquet_path(cur, store, clusters_table) if clusters_table == "clusters" and target_table != "clusters" else None
+    stage_pq = _stage_parquet_path(cur, store, clusters_table) if clusters_table != target_table else None
     _write_clusters_cache_parquet(store, cur, dedup_sql, model_version, target_table)
     if target_table != "clusters":
-        su.drop_rel(cur, "clusters")
-        cur.execute(f'CREATE OR REPLACE VIEW "clusters" AS SELECT cluster_id, unique_id FROM {q_target}')  # noqa: S608
+        _replace_view_atomic(cur, "clusters", f"SELECT cluster_id, unique_id FROM {q_target}")  # noqa: S608
     if stage_pq is not None:
         with contextlib.suppress(OSError):
             stage_pq.unlink(missing_ok=True)
@@ -189,31 +200,33 @@ def persist_clusters(
 ) -> None:
     model_version = canonical_model_version_id(model_version)
     eff_cutoff = _resolve_hairball_cutoff(metrics, hairball_node_cutoff)
-    should_close, cur = con is None, (store.get_duckdb_cursor() if con is None else con)
-    try:
-        target_table = f"clusters_{model_version}"
-        kpis = _persist_empty_clusters_table(store, cur, model_version, target_table) if not _table_exists(cur, clusters_table) else _persist_populated_clusters_table(store, cur, model_version, target_table, clusters_table, metrics)
-        if method:
-            kpis["method"] = method
-        _check_con_cancelled(cur)
+    sqlite_lock, lock_ctx = _store_write_locks(store)
+    with sqlite_lock, lock_ctx:
+        should_close, cur = con is None, (store.get_duckdb_cursor() if con is None else con)
+        try:
+            target_table = f"clusters_{model_version}"
+            kpis = _persist_empty_clusters_table(store, cur, model_version, target_table) if not _table_exists(cur, clusters_table) else _persist_populated_clusters_table(store, cur, model_version, target_table, clusters_table, metrics)
+            if method:
+                kpis["method"] = method
+            _check_con_cancelled(cur)
 
-        @retriable_uow()
-        def _save_model_metrics() -> None:
-            with store.uow() as session:
-                variants = _model_version_variants(model_version)
-                mv = next((target for v in variants if (target := session.get(ModelVersion, v)) is not None), None)
-                if mv is None:
-                    mv = session.scalar(select(ModelVersion).where(ModelVersion.version.in_(variants)))
-                if mv is not None:
-                    mv.metrics_json = {**(mv.metrics_json or {}), "cluster_metrics": kpis, "hairball_node_cutoff": eff_cutoff}
-                    if threshold_weight is not None:
-                        mv.threshold_weight = float(threshold_weight)
-                    session.add(mv)
+            @retriable_uow()
+            def _save_model_metrics() -> None:
+                with store.uow() as session:
+                    variants = _model_version_variants(model_version)
+                    mv = next((target for v in variants if (target := session.get(ModelVersion, v)) is not None), None)
+                    if mv is None:
+                        mv = session.scalar(select(ModelVersion).where(ModelVersion.version.in_(variants)))
+                    if mv is not None:
+                        mv.metrics_json = {**(mv.metrics_json or {}), "cluster_metrics": kpis, "hairball_node_cutoff": eff_cutoff}
+                        if threshold_weight is not None:
+                            mv.threshold_weight = float(threshold_weight)
+                        session.add(mv)
 
-        _save_model_metrics()
-    finally:
-        if should_close:
-            cur.close()
+            _save_model_metrics()
+        finally:
+            if should_close:
+                cur.close()
 
 
 def _resolve_clusters_view_version(con: duckdb.DuckDBPyConnection, tbl: str) -> str | None:
@@ -263,8 +276,7 @@ def _restore_inmem_bridge_backup(rcon: duckdb.DuckDBPyConnection, bak_tbl: str, 
     rcon.execute(f"ALTER TABLE {su.escape_identifier(bak_tbl)} RENAME TO {su.escape_identifier(mount_name)}")
     for r_name in existing_rels:
         if r_name != mount_name:
-            su.drop_rel(rcon, r_name)
-            rcon.execute(f"CREATE OR REPLACE VIEW {su.escape_identifier(r_name)} AS {su.project_select_sql(rcon, mount_name)}")
+            _replace_view_atomic(rcon, r_name, su.project_select_sql(rcon, mount_name))
 
 
 def _rollback_bridge_clusters(store: ProjectStore, tbl: str, target_pq: Path, bak_pq: Path | None, bak_tbl: str, existing_rels: list[str], *, in_mem: bool, had_pq: bool, update_active: bool) -> None:
@@ -349,6 +361,14 @@ def _bridge_row_predicate(uid_pred: str, pseudo_cid: str, cand_cids: list[str], 
     return uid_pred
 
 
+def _bridge_uid_fits_type(con: duckdb.DuckDBPyConnection, ins_uid: str, uid_type: str) -> bool:
+    u = uid_type.strip().upper()
+    if any(tok in u for tok in ("CHAR", "TEXT", "STRING")):
+        return True
+    row = con.execute(f"SELECT CAST(TRY_CAST(? AS {uid_type}) AS VARCHAR) = ?", [ins_uid, ins_uid]).fetchone()
+    return bool(row and row[0])
+
+
 def _build_bridge_resolution_sql(con: duckdb.DuckDBPyConnection, tbl: str, br_uid: str, br_src: str | None, cand_cids: list[str], action: str, target_cid: str, cfg: Mapping[str, Any] | None) -> str:
     q_tbl = su.escape_identifier(tbl)
     desc = [(str(r[0]), str(r[1])) for r in con.execute(f"DESCRIBE {q_tbl}").fetchall()]
@@ -362,9 +382,11 @@ def _build_bridge_resolution_sql(con: duckdb.DuckDBPyConnection, tbl: str, br_ui
     actual_row = con.execute(f"SELECT CAST(cluster_id AS VARCHAR) FROM {q_tbl} WHERE {uid_pred} LIMIT 1").fetchone()  # noqa: S608
     eff_bridge_cid = str(actual_row[0]) if (actual_row and actual_row[0] is not None) else pseudo_cid
     row_pred = _bridge_row_predicate(uid_pred, eff_bridge_cid, cand_cids, action)
-    other_cols = [su.escape_identifier(c) for c, _ in desc if c.lower() != "cluster_id"]
+    widen_uid = not _bridge_uid_fits_type(con, ins_uid, uid_type)
+    eff_uid_type = "VARCHAR" if widen_uid else uid_type
+    other_cols = [(f"CAST({su.escape_identifier(c)} AS VARCHAR) AS {su.escape_identifier(c)}" if widen_uid and c.lower() == uid_col.lower() else su.escape_identifier(c)) for c, _ in desc if c.lower() != "cluster_id"]
     other_sel = f", {', '.join(other_cols)}" if other_cols else ""
-    ins_cols = [f"CAST({su.sql_str(target_cid)} AS VARCHAR) AS cluster_id", f"TRY_CAST({su.sql_str(ins_uid)} AS {uid_type}) AS {q_uid}"]
+    ins_cols = [f"CAST({su.sql_str(target_cid)} AS VARCHAR) AS cluster_id", f"CAST({su.sql_str(ins_uid)} AS {eff_uid_type}) AS {q_uid}"]
     if q_src is not None:
         src_lit = "NULL" if ins_src is None else su.sql_str(ins_src)
         ins_cols.append(f"CAST({src_lit} AS VARCHAR) AS {q_src}")
@@ -391,31 +413,32 @@ def _remount_sibling_cluster_views(con: duckdb.DuckDBPyConnection, store: Projec
     has_disk_pq = not getattr(store, "in_memory", False) and target_pq.is_file()
     for rel_name in existing_rels:
         if rel_name != mount_target:
-            su.drop_rel(con, rel_name)
             view_sel = f"SELECT * FROM read_parquet({su.sql_str(target_pq.resolve())})" if has_disk_pq else su.project_select_sql(con, mount_target)  # noqa: S608
-            con.execute(f"CREATE OR REPLACE VIEW {su.escape_identifier(rel_name)} AS {view_sel}")
+            _replace_view_atomic(con, rel_name, view_sel)
 
 
 def apply_bridge_resolution_to_clusters(store: ProjectStore, br_uid: str, cand_cids: list[str], action: str, target_cid: str, *, br_src: str | None = None, model_version: str | None = None) -> Callable[[bool], None]:
-    con = store.get_duckdb_cursor()
-    try:
-        if (tbl := _resolve_target_bridge_clusters_table(con, model_version)) is None:
-            return lambda _ok: None
-        cfg = store.read_config() if hasattr(store, "read_config") else None
-        update_active = _should_mount_active_clusters(store, tbl, model_version)
-        bridge_sql = _build_bridge_resolution_sql(con, tbl, br_uid, br_src, cand_cids, action, target_cid, cfg)
-        target_pq, existing_rels = _resolve_bridge_target_parquet(con, store, tbl, model_version, cfg)
-        finalize = _snapshot_bridge_clusters_state(con, store, tbl, target_pq, existing_rels, update_active=update_active)
+    sqlite_lock, lock_ctx = _store_write_locks(store)
+    with sqlite_lock, lock_ctx:
+        con = store.get_duckdb_cursor()
         try:
-            mount_target = "clusters" if update_active else tbl
-            store.write_parquet_atomic(bridge_sql, target_pq, con=con, mount_view_as=mount_target)
-            _remount_sibling_cluster_views(con, store, target_pq, mount_target, existing_rels)
-        except Exception:
+            if (tbl := _resolve_target_bridge_clusters_table(con, model_version)) is None:
+                return lambda _ok: None
+            cfg = store.read_config() if hasattr(store, "read_config") else None
+            update_active = _should_mount_active_clusters(store, tbl, model_version)
+            bridge_sql = _build_bridge_resolution_sql(con, tbl, br_uid, br_src, cand_cids, action, target_cid, cfg)
+            target_pq, existing_rels = _resolve_bridge_target_parquet(con, store, tbl, model_version, cfg)
+            finalize = _snapshot_bridge_clusters_state(con, store, tbl, target_pq, existing_rels, update_active=update_active)
+            try:
+                mount_target = "clusters" if update_active else tbl
+                store.write_parquet_atomic(bridge_sql, target_pq, con=con, mount_view_as=mount_target)
+                _remount_sibling_cluster_views(con, store, target_pq, mount_target, existing_rels)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    con.close()
+                finalize(False)
+                raise
+            return finalize
+        finally:
             with contextlib.suppress(Exception):
                 con.close()
-            finalize(False)
-            raise
-        return finalize
-    finally:
-        with contextlib.suppress(Exception):
-            con.close()

@@ -23,15 +23,20 @@ export interface ProblemDetails {
 }
 
 export class ApiError extends Error {
+  public code?: string | undefined;
   public remediation?: string | undefined;
   public requestId?: string | undefined;
   public jobId?: string | undefined;
 
   constructor(public status: number, public problem: ProblemDetails | null, message?: string) {
     const remediation = problem?.remediation;
-    const baseMessage = message || problem?.title || problem?.detail || `HTTP Error ${status}`;
+    const title = typeof problem?.title === 'string' ? problem.title.trim() : '';
+    const detail = typeof problem?.detail === 'string' ? problem.detail.trim() : '';
+    const problemMessage = title && detail && detail !== title ? `${title}: ${detail}` : title || detail;
+    const baseMessage = message || problemMessage || `HTTP Error ${status}`;
     super(remediation ? `${baseMessage}\nRemediation: ${remediation}` : baseMessage);
     this.name = 'ApiError';
+    this.code = typeof problem?.code === 'string' ? problem.code : undefined;
     this.remediation = remediation;
     this.requestId = typeof problem?.request_id === 'string' ? problem.request_id : undefined;
     this.jobId = typeof problem?.job_id === 'string' ? problem.job_id : undefined;

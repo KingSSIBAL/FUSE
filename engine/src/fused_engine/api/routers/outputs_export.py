@@ -100,18 +100,26 @@ def get_survivorship_config(model_version: str | None = Query(None), preview_lim
 
 @router.put("/outputs/survivorship", response_model=SurvivorshipConfigResponse)
 def update_survivorship_config(req: SurvivorshipConfig, model_version: str | None = Query(None), preview_limit: int = Query(default=10, ge=1, le=50), store: ProjectStore = Depends(get_current_store)) -> SurvivorshipConfigResponse:
-    cfg = store.read_config()
-    cfg["survivorship"] = req.model_dump(mode="json")
-    store.write_config(cfg)
+    surv_payload = req.model_dump(mode="json")
+
+    def _set_survivorship(cfg: dict[str, Any]) -> None:
+        cfg["survivorship"] = surv_payload
+
+    store.update_config(_set_survivorship)
     return _build_survivorship_response(store, req, model_version, preview_limit)
 
 
 @router.get("/outputs/model-package", response_model=ModelPackageResponse)
 def get_model_package(model_version: str | None = Query(None), destination_path: Annotated[str | None, Query()] = None, store: ProjectStore = Depends(get_current_store)) -> ModelPackageResponse:
     cfg = store.read_config()
-    mv = store.get_active_or_latest_model(model_version)
+    req_mv = model_version.strip() if isinstance(model_version, str) and model_version.strip() else None
+    mv = store.get_active_or_latest_model(req_mv)
+    if req_mv is not None and mv is None:
+        default_ver = canonical_model_version_id(str(cfg.get("active_model_version") or "v0001"))
+        if store.get_active_or_latest_model() is not None or canonical_model_version_id(req_mv) not in set(_model_version_variants(default_ver)):
+            raise prob(status.HTTP_404_NOT_FOUND, "MODEL_NOT_FOUND", f"Model version '{req_mv}' not found.", "Specify an existing model version or omit model_version.")
     prov = build_uk_rap_provenance(cfg, seed=mv.seed if mv is not None else None)
-    target_version = (mv.version if mv else None) or model_version or str(cfg.get("active_model_version", "v0001"))
+    target_version = (mv.version if mv else None) or req_mv or str(cfg.get("active_model_version", "v0001"))
     splink_settings = (
         {k: v for k, v in mv.settings_json.items() if not str(k).startswith("__fuse_")}
         if (mv and mv.settings_json)
@@ -203,6 +211,8 @@ def _resolve_model_and_clusters_table(con: Any, store: ProjectStore, cfg: Mappin
 
 def _resolve_incremental_model(con: Any, store: ProjectStore, cfg: Mapping[str, Any], req_mv: str) -> tuple[str, float, str]:
     found_ver, threshold_w, tbl, clean_req, _ = _resolve_model_and_clusters_table(con, store, cfg, req_mv, require_fresh=True)
+    if clean_req and found_ver is None and store.get_active_or_latest_model() is not None:
+        raise prob(status.HTTP_404_NOT_FOUND, "MODEL_NOT_FOUND", f"Model version '{clean_req}' not found.", "Specify an existing model version or omit model_version.")
     model_ver = found_ver or canonical_model_version_id(clean_req or str(cfg.get("active_model_version") or "").strip() or "v0001")
     fallback_tbl = (cand if SAFE_IDENTIFIER_REGEX.match(cand := f"clusters_{model_ver}") else "clusters") if clean_req else "clusters"
     return model_ver, threshold_w, tbl or fallback_tbl
@@ -293,6 +303,7 @@ class _DeltaSourceStage:
         self.pq_bak: Path | None = None
         self.pq_existed = False
         self.cfg_written = False
+        self.prev_source_entry: dict[str, Any] | None = None
         self.committed = False
         self.has_delta = False
 
@@ -347,26 +358,35 @@ class _DeltaSourceStage:
                 con.unregister(av)
         con.execute(f"CREATE OR REPLACE VIEW {escape_identifier(self.tbl)} AS {self._combined_sql(con)}")
 
+    def _find_source_idx(self, sources: Sequence[Any], canon_src: str) -> int | None:
+        idx = next((i for i, s in enumerate(sources) if isinstance(s, Mapping) and str(s.get("name") or "") == self.source_name), None)
+        if idx is None:
+            idx = next((i for i, s in enumerate(sources) if isinstance(s, Mapping) and canonical_source_name(str(s.get("name") or "")) == canon_src), None)
+        return idx
+
     def _update_cfg_sources(self, con: Any, pq_target: Path, rows: int) -> None:
-        cfg = self.store.read_config()
-        sources = [dict(s) if isinstance(s, Mapping) else s for s in (cfg.get("sources") or ())]
         schema = {str(r[0]): str(r[1]) for r in con.execute(f"DESCRIBE {escape_identifier(self.tbl)}").fetchall()}
         cols = list(schema)
         in_mem = getattr(self.store, "in_memory", True)
         rel_pq = str(pq_target.relative_to(self.store.project_dir) if not in_mem and pq_target.is_relative_to(self.store.project_dir) else pq_target).replace("\\", "/")
         canon_src = canonical_source_name(self.source_name)
-        idx = next((i for i, s in enumerate(sources) if isinstance(s, Mapping) and str(s.get("name") or "") == self.source_name), None)
-        if idx is None:
-            idx = next((i for i, s in enumerate(sources) if isinstance(s, Mapping) and canonical_source_name(str(s.get("name") or "")) == canon_src), None)
-        base = dict(sources[idx]) if idx is not None else {"name": self.source_name, "file_path": self.file_path, "unique_id_col": self.d_uid, "incremental_delta": True}
-        entry = {**base, "parquet_path": rel_pq, "row_count": rows, "column_count": len(cols), "columns": cols, "schema": schema, "ingested_at": datetime.now(UTC).isoformat(), "status": "ready"}
-        if not entry.get("unique_id_col"):
-            entry["unique_id_col"] = self.d_uid
-        if idx is not None:
-            sources[idx] = entry
-        else:
-            sources.append(entry)
-        self.store.write_config({**cfg, "sources": sources})
+        now_iso = datetime.now(UTC).isoformat()
+
+        def _apply_source(cfg: dict[str, Any]) -> None:
+            sources = [dict(s) if isinstance(s, Mapping) else s for s in (cfg.get("sources") or ())]
+            idx = self._find_source_idx(sources, canon_src)
+            self.prev_source_entry = dict(sources[idx]) if idx is not None else None
+            base = dict(sources[idx]) if idx is not None else {"name": self.source_name, "file_path": self.file_path, "unique_id_col": self.d_uid, "incremental_delta": True}
+            entry = {**base, "parquet_path": rel_pq, "row_count": rows, "column_count": len(cols), "columns": cols, "schema": schema, "ingested_at": now_iso, "status": "ready"}
+            if not entry.get("unique_id_col"):
+                entry["unique_id_col"] = self.d_uid
+            if idx is not None:
+                sources[idx] = entry
+            else:
+                sources.append(entry)
+            cfg["sources"] = sources
+
+        self.store.update_config(_apply_source)
         self.cfg_written = True
         self.store.set_table_count(self.source_name, rows)
         self.store.set_table_count(self.tbl, rows)
@@ -403,7 +423,6 @@ class _DeltaSourceStage:
             self.pq_bak = self.target_pq.with_name(f".{self.target_pq.name}.{self.tok}.bak")
             shutil.copyfile(self.target_pq, self.pq_bak)
         pq_target = self.target_pq or Path(f"{self.source_name}.parquet")
-        drop_rel(con, self.tbl)
         rows = self.store.write_parquet_atomic(self._combined_sql(con), pq_target, con=con, mount_view_as=self.tbl)
         self._update_cfg_sources(con, pq_target, rows)
         self._sync_norm_and_caches(con)
@@ -424,13 +443,30 @@ class _DeltaSourceStage:
                 else:
                     self.store.clear_table_counts(k)
 
+    def _rollback_cfg_source(self) -> None:
+        canon_src = canonical_source_name(self.source_name)
+
+        def _revert_source(cfg: dict[str, Any]) -> None:
+            sources = [dict(s) if isinstance(s, Mapping) else s for s in (cfg.get("sources") or ())]
+            idx = self._find_source_idx(sources, canon_src)
+            if self.prev_source_entry is not None:
+                if idx is not None:
+                    sources[idx] = dict(self.prev_source_entry)
+                else:
+                    sources.append(dict(self.prev_source_entry))
+            elif idx is not None:
+                sources.pop(idx)
+            cfg["sources"] = sources
+
+        self.store.update_config(_revert_source)
+
     def rollback(self, con: Any) -> None:
         if self.committed:
             self.cleanup_temp(con)
             return
         if self.cfg_written:
             with contextlib.suppress(Exception):
-                self.store.write_config(self.orig_cfg)
+                self._rollback_cfg_source()
             self._restore_orig_counts()
         if self.target_pq is not None:
             if self.pq_bak is not None and self.pq_bak.is_file():

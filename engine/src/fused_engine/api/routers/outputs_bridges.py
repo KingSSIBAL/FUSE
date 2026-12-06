@@ -188,10 +188,29 @@ def _commit_bridge_resolved(store: ProjectStore, bridge_id: str, action: str, ta
         session.commit()
 
 
+_BRIDGE_CONFLICT_JOB_KINDS = ("cluster", "graph_metrics", "incremental_match", "match_incremental")
+_ACTIVE_JOB_STATUSES = ("queued", "running", "pending")
+
+
+@with_db_retry()
+def _ensure_no_active_cluster_jobs(store: ProjectStore) -> None:
+    with store.get_sqlite_session() as session:
+        active = session.scalar(select(Job).where(Job.status.in_(_ACTIVE_JOB_STATUSES), Job.kind.in_(_BRIDGE_CONFLICT_JOB_KINDS)).limit(1))
+    if active is not None:
+        raise prob(
+            status.HTTP_409_CONFLICT,
+            "CLUSTER_JOB_ACTIVE",
+            f"Cannot resolve bridge while {active.kind} job '{active.id}' is {active.status}.",
+            "Wait for the active clustering or incremental matching job to finish before resolving bridge items.",
+        )
+
+
 @router.post("/outputs/bridges/{bridge_id}/resolve", response_model=BridgeResolveResponse)
 def resolve_bridge(bridge_id: str, req: BridgeResolveRequest, store: ProjectStore = Depends(get_current_store)) -> BridgeResolveResponse:
+    sqlite_lock = getattr(store, "_sqlite_lock", None) or contextlib.nullcontext()
     lock_ctx = getattr(store, "_lock", None) or contextlib.nullcontext()
-    with lock_ctx:
+    with sqlite_lock, lock_ctx:
+        _ensure_no_active_cluster_jobs(store)
         br_uid, br_src, cand_cids, target_cid, br_mv = _load_pending_bridge(store, bridge_id, req)
         finalize_clusters = _apply_bridge_resolution_to_clusters(store, br_uid, cand_cids, req.action, target_cid, br_src=br_src, model_version=br_mv)
         try:

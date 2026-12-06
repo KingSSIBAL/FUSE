@@ -255,6 +255,14 @@ def _stage_incremental_edges_overlay(con: duckdb.DuckDBPyConnection, rows: Seque
         su.drop_rel(con, "_fused_inc_edges_batch")
 
 
+def _replace_view_atomic(con: Any, name: str, select_sql: str) -> None:
+    clean = su.unquote_identifier(name)
+    q_name = su.escape_identifier(clean)
+    if con.execute("SELECT 1 FROM duckdb_tables() WHERE schema_name = 'main' AND table_name = ? LIMIT 1", [clean]).fetchone() is not None:
+        con.execute(f"DROP TABLE IF EXISTS {q_name}")
+    con.execute(f"CREATE OR REPLACE VIEW {q_name} AS {select_sql}")
+
+
 def _edge_id_sql_type(ctype: str, *, allow_int_uid: bool) -> str:
     return ctype if (allow_int_uid or "INT" not in ctype.strip().upper()) else "VARCHAR"
 
@@ -266,10 +274,11 @@ def _edge_overlay_col_expr(cname: str, ctype: str, *, uid_l_col: str = "unique_i
     uid_l = "o.unique_id_l" if (not is_ms or has_src_cols) else "o.qual_uid_l"
     uid_r = "o.unique_id_r" if (not is_ms or has_src_cols) else "o.qual_uid_r"
     id_type = _edge_id_sql_type(ctype, allow_int_uid=allow_int_uid)
+    jk_type = "VARCHAR" if is_ms else id_type
     if col_l == "join_key_l":
-        return f"TRY_CAST({"o.source_dataset_l || '-__-' || o.unique_id_l" if is_ms else uid_l} AS {id_type}) AS {qc}"
+        return f"TRY_CAST({"o.source_dataset_l || '-__-' || o.unique_id_l" if is_ms else uid_l} AS {jk_type}) AS {qc}"
     if col_l == "join_key_r":
-        return f"TRY_CAST({"o.source_dataset_r || '-__-' || o.unique_id_r" if is_ms else uid_r} AS {id_type}) AS {qc}"
+        return f"TRY_CAST({"o.source_dataset_r || '-__-' || o.unique_id_r" if is_ms else uid_r} AS {jk_type}) AS {qc}"
     if col_l in (uid_l_col.lower(), "unique_id_l"):
         return f"TRY_CAST({uid_l} AS {id_type}) AS {qc}"
     if col_l in (uid_r_col.lower(), "unique_id_r"):
@@ -277,9 +286,24 @@ def _edge_overlay_col_expr(cname: str, ctype: str, *, uid_l_col: str = "unique_i
     return f"NULL::{ctype} AS {qc}"
 
 
-def _overlay_allows_bigint_uids(con: duckdb.DuckDBPyConnection) -> bool:
-    row = con.execute("SELECT 1 FROM _fused_inc_edges_overlay WHERE TRY_CAST(unique_id_l AS BIGINT) IS NULL OR TRY_CAST(unique_id_r AS BIGINT) IS NULL LIMIT 1").fetchone()
+def _overlay_allows_bigint_uids(con: duckdb.DuckDBPyConnection, *, is_ms: bool = False, has_src: bool = True) -> bool:
+    ul_c, ur_c = ("qual_uid_l", "qual_uid_r") if (is_ms and not has_src) else ("unique_id_l", "unique_id_r")
+    row = con.execute(f"SELECT 1 FROM _fused_inc_edges_overlay WHERE TRY_CAST({ul_c} AS BIGINT) IS NULL OR TRY_CAST({ur_c} AS BIGINT) IS NULL LIMIT 1").fetchone()  # noqa: S608
     return row is None
+
+
+def _widen_physical_edge_id_cols(con: duckdb.DuckDBPyConnection, q_tbl: str, desc: list[tuple[str, str]], el: str, er: str, *, is_ms: bool, allow_int: bool) -> list[tuple[str, str]]:
+    id_cols = {el.lower(), er.lower(), "unique_id_l", "unique_id_r", "join_key_l", "join_key_r"}
+    updated: list[tuple[str, str]] = []
+    for c, ct in desc:
+        cl = c.lower()
+        need_widen = cl in id_cols and "INT" in ct.strip().upper() and (not allow_int or (is_ms and cl in ("join_key_l", "join_key_r")))
+        if need_widen:
+            con.execute(f"ALTER TABLE {q_tbl} ALTER COLUMN {su.escape_identifier(c)} SET DATA TYPE VARCHAR")
+            updated.append((c, "VARCHAR"))
+        else:
+            updated.append((c, ct))
+    return updated
 
 
 def _edge_table_endpoint_cmp_sql(alias: str, q_col: str, side: str, src_canon_map: Mapping[str, str], *, is_ms: bool, has_src: bool) -> str:
@@ -321,7 +345,8 @@ def _append_edges_to_physical_table(con: duckdb.DuckDBPyConnection, tbl: str, sr
         con.execute(f"DELETE FROM {q_tbl} USING _fused_inc_rescored_uids r WHERE {r_cond}")  # noqa: S608
     if not has_overlay:
         return
-    allow_int = _overlay_allows_bigint_uids(con)
+    allow_int = _overlay_allows_bigint_uids(con, is_ms=is_ms, has_src=has_src)
+    desc = _widen_physical_edge_id_cols(con, q_tbl, desc, el, er, is_ms=is_ms, allow_int=allow_int)
     projs = ", ".join(_edge_overlay_col_expr(c, ct, uid_l_col=el, uid_r_col=er, is_ms=is_ms, has_src_cols=has_src, allow_int_uid=allow_int) for c, ct in desc)
     pair_cond = _edge_pair_match_cond(q_tbl, q_el, q_er, src_canon_map, is_ms=is_ms, has_src=has_src)
     con.execute(f"DELETE FROM {q_tbl} USING _fused_inc_edges_overlay o WHERE {pair_cond}; INSERT INTO {q_tbl} SELECT {projs} FROM _fused_inc_edges_overlay o;")  # noqa: S608
@@ -346,11 +371,9 @@ def _mount_version_scored_views(con: duckdb.DuckDBPyConnection, store: ProjectSt
         su.drop_rel(raw_con, v_rel)
         return
     v_sql = f"SELECT * FROM read_parquet([{', '.join(su.sql_str(p.resolve()) for p in all_pqs)}], union_by_name=true)"  # noqa: S608
-    su.drop_rel(raw_con, v_rel)
-    raw_con.execute(f"CREATE OR REPLACE VIEW {su.escape_identifier(v_rel)} AS {v_sql}")
+    _replace_view_atomic(raw_con, v_rel, v_sql)
     if update_active:
-        su.drop_rel(raw_con, "scored_pairs")
-        raw_con.execute(f'CREATE OR REPLACE VIEW "scored_pairs" AS {v_sql}')
+        _replace_view_atomic(raw_con, "scored_pairs", v_sql)
         if hasattr(store, "set_table_count"):
             store.set_table_count("scored_pairs", sum(pq.read_metadata(f).num_rows for f in all_pqs))
 
@@ -433,7 +456,7 @@ def _write_merged_inc_edges_file(
     el = su.resolve_pair_id_col(col_names, "l") or "unique_id_l"
     er = su.resolve_pair_id_col(col_names, "r") or "unique_id_r"
     has_src = {"source_dataset_l", "source_dataset_r"} <= {c.lower() for c in col_names}
-    allow_int = _overlay_allows_bigint_uids(con) if has_overlay else True
+    allow_int = _overlay_allows_bigint_uids(con, is_ms=is_ms, has_src=has_src) if has_overlay else True
     projs = ", ".join(_edge_overlay_col_expr(c, ct, uid_l_col=el, uid_r_col=er, is_ms=is_ms, has_src_cols=has_src, allow_int_uid=allow_int) for c, ct in desc)
     overlay_sql = f"SELECT {projs} FROM _fused_inc_edges_overlay o"  # noqa: S608
     prev_tmp = "_fused_inc_prev_edges"
@@ -780,7 +803,6 @@ def _persist_incremental_cluster_assignments(
     source_canon_map: Mapping[str, str] | None = None,
     backup: _PersistBackupState | None = None,
 ) -> list[tuple[str, str | None, str]]:
-    q_clusters = su.escape_identifier(clusters_table)
     update_active = _should_mount_active_clusters(store, clusters_table, model_version)
     tombstones: list[tuple[str, str | None, str]] = []
     try:
@@ -790,14 +812,11 @@ def _persist_incremental_cluster_assignments(
         if backup is not None and not getattr(store, "in_memory", True):
             backup.stage_parquet(target_pq)
         mount_target = "clusters" if update_active else clusters_table
-        su.drop_rel(con, mount_target)
         store.write_parquet_atomic(merge_sql, target_pq, con=con, mount_view_as=mount_target)
         if update_active and clusters_table != "clusters":
-            su.drop_rel(con, clusters_table)
-            con.execute(f'CREATE OR REPLACE VIEW {q_clusters} AS\nSELECT cluster_id, unique_id FROM "clusters"')
+            _replace_view_atomic(con, clusters_table, 'SELECT cluster_id, unique_id FROM "clusters"')
         if target_pq.stem not in ("clusters", clusters_table) and _table_exists(con, target_pq.stem):
-            su.drop_rel(con, target_pq.stem)
-            con.execute(f"CREATE OR REPLACE VIEW {su.escape_identifier(target_pq.stem)} AS\nSELECT cluster_id, unique_id FROM {su.escape_identifier(mount_target)}")
+            _replace_view_atomic(con, target_pq.stem, f"SELECT cluster_id, unique_id FROM {su.escape_identifier(mount_target)}")  # noqa: S608
         return tombstones
     except Exception as exc:
         with contextlib.suppress(Exception):
@@ -875,8 +894,7 @@ def _rollback_persist_backup_state(con: duckdb.DuckDBPyConnection, store: Projec
             su.drop_rel(raw_con, clusters_table)
             raw_con.execute(f"CREATE OR REPLACE TABLE {su.escape_identifier(clusters_table)} AS {su.project_select_sql(raw_con, backup.inmem_cl_snap)}")
             if clusters_table != "clusters" and update_active:
-                su.drop_rel(raw_con, "clusters")
-                raw_con.execute(f'CREATE OR REPLACE VIEW "clusters" AS {su.project_select_sql(raw_con, clusters_table)}')
+                _replace_view_atomic(raw_con, "clusters", su.project_select_sql(raw_con, clusters_table))
 
 
 def _cleanup_persist_backup_state(con: duckdb.DuckDBPyConnection, backup: _PersistBackupState) -> None:
@@ -935,32 +953,35 @@ def persist_incremental_results(
 
     persist_br_fn = getattr(_inc_mod, "_persist_bridge_resolutions", _persist_bridge_resolutions)
     model_version = canonical_model_version_id(model_version)
-    cfg = store.read_config() if hasattr(store, "read_config") else None
-    is_ms = _detect_multisource(con, store, clusters_table, existing_edges_table)
-    update_active = _should_mount_active_clusters(store, clusters_table, model_version)
-    source_canon_map = _effective_source_canon_map(con, store, cfg)
-    has_edge_changes = _table_exists(con, "_fused_inc_edges_overlay") or _table_exists(con, "_fused_inc_rescored_uids")
-    should_persist_cl = force_clusters_persist or bool(assignments) or _table_exists(con, "_fused_inc_overlay")
-    n_base_records = _count_relation_rows(con, "_fused_inc_base" if _table_exists(con, "_fused_inc_base") else clusters_table)
-    backup = _PersistBackupState()
-    if should_persist_cl:
-        _snapshot_inmem_clusters_before_persist(con, store, clusters_table, model_version, backup)
-    try:
-        tombstones: list[tuple[str, str | None, str]] = []
+    sqlite_lock = getattr(store, "_sqlite_lock", None) or contextlib.nullcontext()
+    lock_ctx = getattr(store, "_lock", None) or contextlib.nullcontext()
+    with sqlite_lock, lock_ctx:
+        cfg = store.read_config() if hasattr(store, "read_config") else None
+        is_ms = _detect_multisource(con, store, clusters_table, existing_edges_table)
+        update_active = _should_mount_active_clusters(store, clusters_table, model_version)
+        source_canon_map = _effective_source_canon_map(con, store, cfg)
+        has_edge_changes = _table_exists(con, "_fused_inc_edges_overlay") or _table_exists(con, "_fused_inc_rescored_uids")
+        should_persist_cl = force_clusters_persist or bool(assignments) or _table_exists(con, "_fused_inc_overlay")
+        n_base_records = _count_relation_rows(con, "_fused_inc_base" if _table_exists(con, "_fused_inc_base") else clusters_table)
+        backup = _PersistBackupState()
         if should_persist_cl:
-            tombstones = _persist_incremental_cluster_assignments(con, store, assignments, clusters_table, model_version, is_ms=is_ms, source_canon_map=source_canon_map, backup=backup)
-        n_curr_records = _count_relation_rows(con, clusters_table) if _table_exists(con, clusters_table) else n_base_records
-        drift_telemetry, prev_drift = _compute_drift_telemetry(con, store, existing_edges_table, model_version, n_base_records=n_base_records, n_curr_records=n_curr_records) if has_edge_changes else (None, None)
-        if has_edge_changes:
-            _persist_incremental_scored_edges(con, store, existing_edges_table, model_version, cfg, source_canon_map, is_ms=is_ms, update_active=update_active, backup=backup)
-        if bridges:
-            backup.created_bridge_ids, backup.created_job_id = persist_br_fn(store, bridges, total_records or len(assignments), job_id=job_id, model_version=model_version)
-        _record_persist_tombstones_and_telemetry(store, tombstones, drift_telemetry, prev_drift, backup, job_id=job_id, model_version=model_version, telemetry_out=telemetry_out)
-        if on_commit is not None:
-            on_commit()
-    except Exception:
-        if _needs_persist_rollback(backup):
-            _rollback_persist_backup_state(con, store, clusters_table, update_active=update_active, backup=backup)
-        raise
-    finally:
-        _cleanup_persist_backup_state(con, backup)
+            _snapshot_inmem_clusters_before_persist(con, store, clusters_table, model_version, backup)
+        try:
+            tombstones: list[tuple[str, str | None, str]] = []
+            if should_persist_cl:
+                tombstones = _persist_incremental_cluster_assignments(con, store, assignments, clusters_table, model_version, is_ms=is_ms, source_canon_map=source_canon_map, backup=backup)
+            n_curr_records = _count_relation_rows(con, clusters_table) if _table_exists(con, clusters_table) else n_base_records
+            drift_telemetry, prev_drift = _compute_drift_telemetry(con, store, existing_edges_table, model_version, n_base_records=n_base_records, n_curr_records=n_curr_records) if has_edge_changes else (None, None)
+            if has_edge_changes:
+                _persist_incremental_scored_edges(con, store, existing_edges_table, model_version, cfg, source_canon_map, is_ms=is_ms, update_active=update_active, backup=backup)
+            if bridges:
+                backup.created_bridge_ids, backup.created_job_id = persist_br_fn(store, bridges, total_records or len(assignments), job_id=job_id, model_version=model_version)
+            _record_persist_tombstones_and_telemetry(store, tombstones, drift_telemetry, prev_drift, backup, job_id=job_id, model_version=model_version, telemetry_out=telemetry_out)
+            if on_commit is not None:
+                on_commit()
+        except Exception:
+            if _needs_persist_rollback(backup):
+                _rollback_persist_backup_state(con, store, clusters_table, update_active=update_active, backup=backup)
+            raise
+        finally:
+            _cleanup_persist_backup_state(con, backup)

@@ -295,8 +295,14 @@ def test_incremental_job_resolves_model_version_variants_and_clusters_table(temp
         assert exc_info.value.code == "CLUSTERS_STALE_FOR_MODEL"
 
         drop_rel(con, "clusters_v0002")
-        ctx_legacy = JobContext("j_inc_v3_leg", "incremental_match", {}, temp_project_store, threading.Event())
-        _exec_inc_job(ctx_legacy, temp_project_store, IncrementalMatchRequest(source_name="delta_var", model_version="v3"))
+        ctx_missing_leg = JobContext("j_inc_v3_leg", "incremental_match", {}, temp_project_store, threading.Event())
+        with pytest.raises(FuseProblemError) as exc_404:
+            _exec_inc_job(ctx_missing_leg, temp_project_store, IncrementalMatchRequest(source_name="delta_var", model_version="v3"))
+        assert exc_404.value.status_code == 404
+        assert exc_404.value.code == "MODEL_NOT_FOUND"
+
+        ctx_legacy = JobContext("j_inc_v2_leg", "incremental_match", {}, temp_project_store, threading.Event())
+        _exec_inc_job(ctx_legacy, temp_project_store, IncrementalMatchRequest(source_name="delta_var", model_version="v2"))
         assert mock_match.call_args.kwargs["clusters_table"] == "clusters"
 
 
@@ -408,6 +414,8 @@ async def test_outputs_clusters_model_version_hairball_gate_incremental_stream_a
         j_done = s.get(Job, "j_inc_25k")
         assert j_done is not None
         assert (j_done.params_json or {})["new_singletons"] == 25_000
+        j_done.status = "done"
+        s.commit()
 
     r_bad_merge = await client.post("/api/v1/outputs/bridges/br_m1/resolve", json={"action": "merge", "target_cluster_id": "not_cand"})
     assert (r_bad_merge.status_code, r_bad_merge.json()["code"]) == (422, "INVALID_TARGET_CLUSTER_ID")
@@ -1315,3 +1323,73 @@ async def test_h01_submit_export_and_worksheet_destination_validation(client: As
     assert r_ext.status_code == 200
     assert r_ext.json()["path"] == str(ext_xlsx)
     assert ext_xlsx.is_file()
+
+
+@pytest.mark.asyncio
+async def test_f111_cluster_detail_dense_clique_above_ui_cap_not_flagged_hairball(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify F-111: healthy 50-node clique (1,225 edges > 1,000 UI cap, <= 20,000 k-Truss cap) is NOT falsely flagged as a hairball."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters_v0001 AS SELECT 'clique50' AS cluster_id, CAST(i AS VARCHAR) AS unique_id FROM range(1, 51) t(i); "
+        "CREATE TABLE scored_v0001 AS "
+        "SELECT CAST(a.i AS VARCHAR) AS unique_id_l, CAST(b.i AS VARCHAR) AS unique_id_r, 6.0::DOUBLE AS match_weight, 0.98::DOUBLE AS match_probability "
+        "FROM range(1, 51) a(i) JOIN range(1, 51) b(i) ON a.i < b.i;"
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, threshold_weight=0.0, applied=True))
+        s.commit()
+
+    resp = await client.get("/api/v1/outputs/clusters/clique50", params={"model_version": "v0001"})
+    assert resp.status_code == 200
+    det = resp.json()
+    assert det["total_records"] == 50
+    assert det["total_edges"] == 1225
+    assert len(det["edges"]) == 1000
+    assert det["edges_truncated"] is True
+    assert det["is_ktruss_hairball"] is False
+    assert det["maxst_bottleneck_confidence"] == pytest.approx(0.98, abs=1e-4)
+
+
+@pytest.mark.asyncio
+async def test_f095_f090_f001_f005_outputs_bridge_conflict_config_update_and_nonexistent_model(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify F-095 409 active-job guard on resolve_bridge, F-090 update_config on survivorship, and F-001/F-005 404 on nonexistent model_version."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'u1'), ('c2', 'u2');")
+    con.execute("CREATE TABLE src_s (unique_id VARCHAR, name VARCHAR); INSERT INTO src_s VALUES ('u1', 'Ada'), ('u2', 'Grace');")
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, threshold_weight=0.0, applied=True, settings_json={"comparisons": []}))
+        s.add(Job(id="j_inc_done", kind="incremental_match", status="done", params_json={"model_version": "v0001"}))
+        s.add(Job(id="j_clust_busy", kind="cluster", status="running", params_json={"model_version": "v0001"}))
+        s.flush()
+        s.add(BridgeResolution(id="br_f095", incremental_job_id="j_inc_done", uid="u9", src="s", candidate_cluster_ids_json=["c1", "c2"], status="pending"))
+        s.commit()
+
+    # F-095: resolve_bridge must return 409 CLUSTER_JOB_ACTIVE while a cluster job is running
+    r_busy = await client.post("/api/v1/outputs/bridges/br_f095/resolve", json={"action": "attach", "target_cluster_id": "c1"})
+    assert r_busy.status_code == 409
+    assert r_busy.json()["code"] == "CLUSTER_JOB_ACTIVE"
+    assert "remediation" in r_busy.json()
+
+    # Once the cluster job finishes, resolve_bridge succeeds cleanly
+    with temp_project_store.get_sqlite_session() as s:
+        jb = s.get(Job, "j_clust_busy")
+        assert jb is not None
+        jb.status = "done"
+        s.commit()
+    r_ok = await client.post("/api/v1/outputs/bridges/br_f095/resolve", json={"action": "attach", "target_cluster_id": "c1"})
+    assert r_ok.status_code == 200
+
+    # F-001 + F-005: explicit nonexistent model_version returns 404 MODEL_NOT_FOUND on model-package and incremental
+    r_pkg_404 = await client.get("/api/v1/outputs/model-package", params={"model_version": "v9999"})
+    assert r_pkg_404.status_code == 404
+    assert r_pkg_404.json()["code"] == "MODEL_NOT_FOUND"
+
+    r_inc_404 = await client.post("/api/v1/outputs/incremental", json={"source_name": "s", "model_version": "v9999"})
+    assert r_inc_404.status_code == 404
+    assert r_inc_404.json()["code"] == "MODEL_NOT_FOUND"
+
+    # F-090: PUT /outputs/survivorship uses atomic store.update_config without clobbering unrelated config keys
+    temp_project_store.update_config(lambda c: c.__setitem__("custom_marker", "keep_me"))
+    r_surv = await client.put("/api/v1/outputs/survivorship", json={"enabled": True, "default_strategy": "most_frequent", "source_priority": [], "column_strategies": {}})
+    assert r_surv.status_code == 200
+    assert temp_project_store.read_config().get("custom_marker") == "keep_me"

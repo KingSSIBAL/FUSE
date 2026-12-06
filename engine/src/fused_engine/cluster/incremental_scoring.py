@@ -77,13 +77,16 @@ def _coerce_pyarrow_col(vals: list[object], ctype: str) -> list[object]:
 
 
 def _load_incremental_model_settings(store: ProjectStore | None, cfg: Mapping[str, Any] | None, model_version: str) -> dict[str, Any] | None:
+    req_mv = str(model_version or "").strip()
     if store is not None and hasattr(store, "get_sqlite_session"):
         with contextlib.suppress(Exception), store.get_sqlite_session() as sess:
-            mv = next((m for v in _model_version_variants(model_version) if (m := sess.get(ModelVersion, v)) is not None), None)
-            if mv is None:
+            mv = next((m for v in _model_version_variants(req_mv) if (m := sess.get(ModelVersion, v)) is not None), None) if req_mv else None
+            if mv is None and not req_mv:
                 mv = sess.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True))) or sess.scalar(select(ModelVersion).order_by(ModelVersion.created_at.desc()))
             if mv is not None and mv.settings_json.get("comparisons"):
                 return {k: v for k, v in mv.settings_json.items() if not str(k).startswith("__fuse_")}
+            if mv is None and req_mv and sess.scalar(select(ModelVersion.version).limit(1)) is not None:
+                return None
     if cfg and cfg.get("comparisons"):
         return {"comparisons": list(cfg["comparisons"]), "blocking_rules_to_generate_predictions": list(cfg.get("blocking") or [])}
     return None
@@ -536,9 +539,9 @@ def _block_and_score_prior_inc(con: duckdb.DuckDBPyConnection, eff_lnk: Any, inp
         _c.drop_created_tables(con, lnk)
 
 
-def _run_prior_only_incremental_predict(eff_lnk: Any, ex_sdfs: list[Any], new_sdf: Any, n_unscored: int, threshold_weight: float) -> tuple[Any, Any]:
+def _run_prior_only_incremental_predict(eff_lnk: Any, ex_sdfs: list[Any], new_sdf: Any, n_unscored: int, threshold_weight: float | None) -> tuple[Any, Any]:
     mw, mp = _c.linker_prior_mw_mp(eff_lnk)
-    if mw < threshold_weight or (con := _c.get_linker_duckdb_con(eff_lnk)) is None:
+    if (threshold_weight is not None and mw < threshold_weight) or (con := _c.get_linker_duckdb_con(eff_lnk)) is None:
         return None, None
     sdict = {k: v for k, v in _c.linker_settings_dict(eff_lnk).items() if not str(k).startswith("__fuse_")}
     uc, link_only = str(sdict.get("unique_id_column_name") or "unique_id"), sdict.get("link_type") == "link_only"
@@ -554,7 +557,7 @@ def _run_prior_only_incremental_predict(eff_lnk: Any, ex_sdfs: list[Any], new_sd
     return within_sdf, between_sdf
 
 
-def _run_splink_predict_calls(linker: Any, ex_views: Mapping[str, str], new_sdf: Any, n_unscored: int, threshold_weight: float) -> tuple[Any, Any]:
+def _run_splink_predict_calls(linker: Any, ex_views: Mapping[str, str], new_sdf: Any, n_unscored: int, threshold_weight: float | None) -> tuple[Any, Any]:
     eff_lnk = _c.clone_linker_with_settings(linker, retain_matching_columns=False, retain_intermediate_calculation_columns=False)
     ex_sdfs = list((getattr(eff_lnk, "_input_tables_dict", None) or {}).values()) if ex_views else []
     if not _c.linker_has_comparisons(eff_lnk):
@@ -585,6 +588,7 @@ def _score_unscored_with_splink(
     src_canon_map: Mapping[str, str],
     evaluated_raw_out: set[str] | None = None,
     keep_tf_tables: bool = False,
+    keep_subthreshold: bool = False,
     edge_idx: dict[str, dict[str, dict[str, Any]]] | None = None,
 ) -> list[tuple[str, str, str, str, str, str, float, float]]:
     persisted_rows: list[tuple[str, str, str, str, str, str, float, float]] = []
@@ -614,7 +618,8 @@ def _score_unscored_with_splink(
         linker = create_splink_linker(con, ex_views or {"delta": new_view}, settings, temp_dir=temp_dir, validate_settings=False)
         _ensure_incremental_tf_lookups(con, linker, ex_views, tf_sdfs, temp_tf_tbls)
         new_sdf = linker._db_api.register(con.table(new_view), table_name=f"__splink__inc_new_{tok}", dataset_display_name="delta")
-        within_sdf, between_sdf = _run_splink_predict_calls(linker, ex_views, new_sdf, len(unscored), threshold_weight)
+        score_thr: float | None = None if keep_subthreshold else float(threshold_weight)
+        within_sdf, between_sdf = _run_splink_predict_calls(linker, ex_views, new_sdf, len(unscored), score_thr)
         if evaluated_raw_out is not None:
             evaluated_raw_out.update(q_to_raw.values())
         def_src = next(iter(ex_views), "default")
@@ -808,6 +813,7 @@ def _find_missing_link_edges(
     scored_rows_out: list[tuple[str, str, str, str, str, str, float, float]] | None = None,
     rescored_uids_out: list[tuple[str, str]] | None = None,
     keep_tf_tables: bool = False,
+    keep_subthreshold: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     del clusters_table
     edges_by_uid: dict[str, list[dict[str, Any]]] = {}
@@ -850,6 +856,7 @@ def _find_missing_link_edges(
             src_canon_map=src_canon_map,
             evaluated_raw_out=evaluated_raw,
             keep_tf_tables=keep_tf_tables,
+            keep_subthreshold=keep_subthreshold,
             edge_idx=edge_idx,
         )
         if scored_rows_out is not None:

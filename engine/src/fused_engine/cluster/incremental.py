@@ -12,7 +12,7 @@ import pyarrow as pa
 from sqlalchemy import select
 
 from fused_engine import sqlutil as su
-from fused_engine.storage.models import BridgeResolution, Job, canonical_model_version_id
+from fused_engine.storage.models import BridgeResolution, Job, ModelVersion, canonical_model_version_id
 
 from .incremental_common import _META_RECORD_COLS as _META_RECORD_COLS
 from .incremental_common import _bare_from_qualified as _bare_from_qualified
@@ -86,6 +86,7 @@ from .incremental_subgraph import _make_cid_exists_checker as _make_cid_exists_c
 from .incremental_subgraph import _map_components_to_cids as _map_components_to_cids
 from .incremental_subgraph import _next_available_cid as _next_available_cid
 from .incremental_subgraph import _recluster_induced_subgraph as _recluster_induced_subgraph
+from .incremental_subgraph import _resolve_incremental_clustering_method as _resolve_incremental_clustering_method
 
 if TYPE_CHECKING:
     import duckdb
@@ -319,6 +320,36 @@ def _collect_in_batch_targets(
     return targets
 
 
+def _subthreshold_record_links(
+    recs: Sequence[dict[str, Any]],
+    edges_by_uid: Mapping[str, list[dict[str, Any]]],
+    uid_cols: Sequence[str],
+    src_uid_map: Mapping[str, str],
+    src_canon_map: Mapping[str, str],
+    *,
+    is_ms: bool,
+    is_link_only: bool,
+    threshold_weight: float,
+    bridge_uids: AbstractSet[str],
+) -> dict[str, list[dict[str, Any]]]:
+    out: dict[str, list[dict[str, Any]]] = {}
+    for rec in recs:
+        uid = str(u) if (u := _extract_uid(rec, uid_cols, source_uid_map=src_uid_map, source_canon_map=src_canon_map)) is not None else ""
+        if not uid:
+            continue
+        raw_links = rec.get("candidate_links") or edges_by_uid.get(uid, [])
+        neg = [
+            lnk
+            for lnk in raw_links
+            if float(lnk.get("match_weight", -10.0)) < float(threshold_weight)
+            and (not is_link_only or ((t_norm := _resolved_target_uid(lnk, is_ms, src_canon_map)) is not None and _is_cross_source_pair(uid, t_norm)))
+            and not (bridge_uids and _is_bridge_target_link(lnk, bridge_uids, src_canon_map, is_ms=is_ms))
+        ]
+        if neg:
+            out[uid] = neg
+    return out
+
+
 def _partition_incremental_records(
     recs: Sequence[dict[str, Any]],
     edges_by_uid: Mapping[str, list[dict[str, Any]]],
@@ -329,6 +360,7 @@ def _partition_incremental_records(
     *,
     is_ms: bool,
     is_link_only: bool = False,
+    use_sbl: bool | None = None,
     threshold_weight: float,
     model_version: str,
     pending_bridge_uids: AbstractSet[str] = frozenset(),
@@ -340,7 +372,8 @@ def _partition_incremental_records(
     staged, new_cids_by_idx = _stage_partition_inputs(
         recs, edges_by_uid, existing_cl, uid_cols, src_uid_map, src_canon_map, is_ms=is_ms, is_link_only=is_link_only, threshold_weight=threshold_weight, bridge_uids=bridge_uids, in_job_new_cids=in_job_new_cids
     )
-    bridge_comp_w = {} if is_link_only else _find_batch_bridge_components(staged, src_canon_map, is_ms=is_ms, new_cids_by_idx=new_cids_by_idx)
+    eff_sbl = is_link_only if use_sbl is None else use_sbl
+    bridge_comp_w = {} if eff_sbl else _find_batch_bridge_components(staged, src_canon_map, is_ms=is_ms, new_cids_by_idx=new_cids_by_idx)
     for idx in bridge_comp_w:
         uid = staged[idx][1]
         bridge_uids.add(uid)
@@ -503,6 +536,18 @@ def _refresh_bridges_after_rescore(
             b["cluster_id_a"], b["cluster_id_b"] = matched[0], matched[1]
 
 
+def _validate_explicit_incremental_model_version(store: ProjectStore | None, model_version: str) -> None:
+    req_mv = str(model_version or "").strip()
+    if not req_mv or store is None or not hasattr(store, "get_sqlite_session"):
+        return
+    missing = False
+    with contextlib.suppress(Exception), store.get_sqlite_session() as sess:
+        if sess.scalar(select(ModelVersion.version).limit(1)) is not None:
+            missing = not any(sess.get(ModelVersion, v) is not None for v in _model_version_variants(req_mv))
+    if missing:
+        raise ValueError(f"Model version '{req_mv}' not found.")
+
+
 def _stage_unpersisted_incremental(con: duckdb.DuckDBPyConnection, assigned: list[dict[str, Any]], bridges: list[dict[str, Any]], clusters_table: str, src_canon_map: Mapping[str, str], *, is_ms: bool, update_active: bool) -> None:
     if bridges:
         _stage_pending_bridge_uids(con, bridges, src_canon_map, is_ms=is_ms)
@@ -511,8 +556,11 @@ def _stage_unpersisted_incremental(con: duckdb.DuckDBPyConnection, assigned: lis
         _stage_in_job_new_cids(con, assigned)
         targets = {clusters_table, "clusters"} if (clusters_table != "clusters" and update_active) else {clusters_table}
         for tbl in targets:
-            su.drop_rel(con, tbl)
-            con.execute(f"CREATE OR REPLACE VIEW {su.escape_identifier(tbl)} AS\n{merge_sql}")
+            clean_t = su.unquote_identifier(tbl)
+            q_t = su.escape_identifier(clean_t)
+            if con.execute("SELECT 1 FROM duckdb_tables() WHERE schema_name = 'main' AND table_name = ? LIMIT 1", [clean_t]).fetchone() is not None:
+                con.execute(f"DROP TABLE IF EXISTS {q_t}")
+            con.execute(f"CREATE OR REPLACE VIEW {q_t} AS\n{merge_sql}")
 
 
 def match_incremental_subgraph(
@@ -530,12 +578,16 @@ def match_incremental_subgraph(
     method: str | None = None,
 ) -> dict[str, Any]:
     model_version = canonical_model_version_id(model_version)
+    _validate_explicit_incremental_model_version(store, model_version)
     cfg = store.read_config() if hasattr(store, "read_config") else None
     uid_cols, src_uid_map, src_canon_map = _configured_uid_cols(cfg), _configured_source_uid_map(cfg), _effective_source_canon_map(con, store, cfg)
     is_ms = _detect_multisource(con, store, clusters_table, existing_edges_table)
     is_link_only = _is_incremental_link_only(store, cfg, model_version, is_ms=is_ms)
-    pending_bridge_uids = set[str]() if is_link_only else _load_pending_bridge_uids(con, store, clusters_table, model_version, src_canon_map, is_ms=is_ms)
-    in_job_new_cids = set[str]() if is_link_only else _load_in_job_new_cids(con)
+    resolved_method = _resolve_incremental_clustering_method(cfg, store, method, is_link_only=is_link_only, model_version=model_version)
+    use_sbl = resolved_method == "single_best_links"
+    use_corr = resolved_method == "correlation_clustering"
+    pending_bridge_uids = set[str]() if use_sbl else _load_pending_bridge_uids(con, store, clusters_table, model_version, src_canon_map, is_ms=is_ms)
+    in_job_new_cids = set[str]() if use_sbl else _load_in_job_new_cids(con)
     recs = _prepare_records(new_records, is_ms, uid_cols=uid_cols, source_uid_map=src_uid_map, source_canon_map=src_canon_map)
     scored_rows: list[tuple[str, str, str, str, str, str, float, float]] = []
     rescored_uids: list[tuple[str, str]] = []
@@ -554,6 +606,7 @@ def match_incremental_subgraph(
         scored_rows_out=scored_rows,
         rescored_uids_out=rescored_uids,
         keep_tf_tables=not persist,
+        keep_subthreshold=use_corr,
     )
     if rescored_uids:
         _stage_rescored_uids(con, rescored_uids, src_canon_map, is_ms=is_ms)
@@ -574,6 +627,7 @@ def match_incremental_subgraph(
         src_canon_map,
         is_ms=is_ms,
         is_link_only=is_link_only,
+        use_sbl=use_sbl,
         threshold_weight=threshold_weight,
         model_version=model_version,
         pending_bridge_uids=pending_bridge_uids,
@@ -583,6 +637,9 @@ def match_incremental_subgraph(
     reserved_non_sg = _resolve_non_subgraph_cid_collisions(con, clusters_table, assigned, touched_cids | rescored_prior_cids, is_ms=is_ms, source_canon_map=src_canon_map)
     if sg_records or rescored_prior_cids:
         br_exclude = {_uid_cmp_key(str(a["unique_id"]), is_ms=is_ms, src_canon_map=src_canon_map) for a in assigned if a.get("status") == "bridge_pending"} | {str(a["unique_id"]) for a in assigned if a.get("status") == "bridge_pending"}
+        neg_links = (
+            _subthreshold_record_links(recs, edges_by_uid, uid_cols, src_uid_map, src_canon_map, is_ms=is_ms, is_link_only=is_link_only, threshold_weight=threshold_weight, bridge_uids=pending_bridge_uids | br_exclude) if use_corr else None
+        )
         sg_ass, sg_t = _recluster_induced_subgraph(
             con,
             sg_records,
@@ -602,7 +659,9 @@ def match_incremental_subgraph(
             reserved_cids=reserved_non_sg,
             in_job_new_cids=in_job_new_cids,
             store=store,
-            method=method,
+            method=resolved_method,
+            model_version=model_version,
+            neg_links_by_uid=neg_links,
         )
         assigned.extend(sg_ass)
         touched_cids.update(sg_t)
