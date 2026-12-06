@@ -115,8 +115,8 @@ def test_validate_blocking_sql_accepts_valid_equijoin_and_array_predicates(good_
 
 
 def test_validate_blocking_sql_none_ast_raises_value_error() -> None:
-    """Verify validate_blocking_sql raises ValueError when _norm_ast returns None instead of crashing with AttributeError."""
-    with patch("fused_engine.blocking._norm_ast", return_value=None), pytest.raises(ValueError, match="Invalid SQL in blocking rule"):
+    """Verify validate_blocking_sql raises ValueError when normalize_lr_suffix_ast returns None instead of crashing with AttributeError."""
+    with patch("fused_engine.sqlutil.normalize_lr_suffix_ast", return_value=None), pytest.raises(ValueError, match="Invalid SQL in blocking rule"):
         validate_blocking_sql("l.col = r.col")
 
 

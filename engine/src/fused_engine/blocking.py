@@ -53,23 +53,8 @@ def is_id_like_column(col_name: str) -> bool:
     return low in _ID_COL_NAMES or low.endswith(_ID_COL_SUFFIXES)
 
 
-def _norm_ast(ast: Any, known: set[str] | None = None, *, dialect: str = "duckdb") -> Any:
-    def _fix_col(n: Any) -> Any:
-        if not isinstance(n, e.Column) or n.table or not n.name.lower().endswith(("_l", "_r")):
-            return n
-        base = n.name[:-2]
-        if len(n.name) <= 2 or not base.strip() or (known and n.name.lower() in known):
-            return n
-        return e.Column(this=e.to_identifier(base), table=e.to_identifier(n.name.lower()[-1]))
-
-    with contextlib.suppress(Exception):
-        parsed = sqlglot.parse_one(ast, read=dialect) if isinstance(ast, str) else ast
-        return parsed.transform(_fix_col)
-    return None
-
-
 def normalize_sql_ast(ast: Any, known: set[str] | None = None, *, dialect: str = "duckdb") -> Any:
-    return _norm_ast(ast, known, dialect=dialect)
+    return su.normalize_lr_suffix_ast(ast, known, dialect=dialect)
 
 
 def _sides(n: Any) -> frozenset[str]:
@@ -147,7 +132,7 @@ def validate_blocking_sql(sql_str: str, dialect: str = "duckdb", known_columns: 
         raise ValueError(f"Invalid SQL syntax in blocking rule: {pe}") from pe
     if len(stmts) != 1 or stmts[0].find(e.AggFunc, e.Window, e.ByteString) or any(stmts[0].find(t) for t in _BAD):
         raise ValueError("DDL, DML, SELECT, aggregates, and window functions are forbidden in blocking rules")
-    ast = _norm_ast(stmts[0], {c.lower() for c in known_columns} if known_columns else None, dialect=dialect)
+    ast = su.normalize_lr_suffix_ast(stmts[0], {c.lower() for c in known_columns} if known_columns else None, dialect=dialect)
     if ast is None:
         raise ValueError("Invalid SQL in blocking rule")
     if not _equi_keys(ast):
@@ -187,7 +172,7 @@ def extract_rule_arrays(r: Any) -> list[str]:
 def filter_branch_arrays(branch_sql: str, arrays_to_explode: list[str] | None, dialect: str = "duckdb") -> list[str] | None:
     if (validated := validate_arrays_to_explode(arrays_to_explode)) is None:
         return None
-    return [str(c) for c in _filter_branch_arrays(_norm_ast(branch_sql, dialect=dialect), branch_sql, dialect, validated)]
+    return [str(c) for c in _filter_branch_arrays(su.normalize_lr_suffix_ast(branch_sql, dialect=dialect), branch_sql, dialect, validated)]
 
 
 def expand_blocking_rule(r: Any) -> list[Any]:
@@ -198,7 +183,7 @@ def expand_blocking_rule(r: Any) -> list[Any]:
     multi = len(kept) > 1
     out: list[Any] = []
     for b in kept:
-        ast = _norm_ast(b)
+        ast = su.normalize_lr_suffix_ast(b)
         b_arr = _filter_branch_arrays(ast, b, "duckdb", arr) if (multi and arr is not None) else arr
         if b_arr is None or (multi and bool(arr) and b_arr == [] and _infer_explode_arrays(ast if ast is not None else b) is None):
             out.append(b)
@@ -214,7 +199,7 @@ def filter_rules_for_tables(con: Any, tables: Any, rules: list[Any]) -> list[Any
             avail |= {c.lower() for c in su.describe_cols(con, t) if c}
     if not avail or not rules:
         return rules
-    ok = [r for r in rules if not (a := _norm_ast(extract_rule_sql(r), avail)) or {c.name.lower() for c in a.find_all(e.Column) if len(_sides(c)) == 1} <= avail]
+    ok = [r for r in rules if not (a := su.normalize_lr_suffix_ast(extract_rule_sql(r), avail)) or {c.name.lower() for c in a.find_all(e.Column) if len(_sides(c)) == 1} <= avail]
     return ok or rules
 
 
@@ -256,7 +241,7 @@ def _normalize_blocking_rules(rules: Any) -> list[tuple[str, str, str, Any, str]
             continue
         for j, b in enumerate(bs, start=1):
             d = extract_rule_sql(b)
-            ast_node = _norm_ast(d)
+            ast_node = su.normalize_lr_suffix_ast(d)
             es = str(ast_node.sql("duckdb")) if ast_node else d
             arr = _raw_rule_arrays(b)
             srule: Any = {"blocking_rule": es, "arrays_to_explode": arr} if arr is not None else es
@@ -453,7 +438,8 @@ def _prepare_sampled_count_tables(raw: Any, use_t: list[str], eff_prop: float, s
         ns = max(1, round(eff_prop * t_rows))
         if t_rows > ns:
             tmp = f"_fuse_bcnt_{idx}_{tok}"
-            raw.execute(f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(tmp)} AS {su.project_select_sql(raw, t)} USING SAMPLE reservoir({ns} ROWS) REPEATABLE ({seed})")
+            t_seed = su.derive_table_sample_seed(seed, idx)
+            raw.execute(f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(tmp)} AS {su.project_select_sql(raw, t)} USING SAMPLE reservoir({ns} ROWS) REPEATABLE ({t_seed})")
             temps.append(tmp)
             sampled.append(tmp)
             smp_cnts.append(ns)
@@ -710,7 +696,7 @@ def detect_block_skew(con: Any, input_tables: Any, rule: Any, limit: int = 10, l
     seen: set[tuple[str, tuple[str, ...]]] = set()
     for branch in branches:
         bsql = extract_rule_sql(branch)
-        if not (tree := _norm_ast(bsql)) or _has_bare_list_intersect(tree):
+        if not (tree := su.normalize_lr_suffix_ast(bsql)) or _has_bare_list_intersect(tree):
             raise ValueError(f"Blocking rule '{bsql}' is invalid or lacks an equi-join predicate")
         raw = _raw_rule_arrays(branch)
         arr = filter_branch_arrays(bsql, raw if raw is not None else _infer_explode_arrays(tree)) or []
@@ -844,22 +830,41 @@ def _build_multisource_mb_cte(q_tbl: str, q_uid: str, q_src: str, q_cols: Sequen
     grp_cols = "_b_rule, _b_key, _src" if valid_lt == "dedupe_only" else "_b_rule, _b_key"
     join_valid = "b._b_rule = v._b_rule AND b._b_key = v._b_key AND b._src = v._src" if valid_lt == "dedupe_only" else "b._b_rule = v._b_rule AND b._b_key = v._b_key"
     ord_sql = _mb_pair_order_pred(valid_lt, "l", "r", "_src", "_uid")
-    weight_expr = "SUM(1.0 / (CAST(l.sz AS DOUBLE) * (l.sz - 1) / 2.0)) AS arcs" if valid_mode == "arcs_rcnp" else "COUNT(*) AS arcs"
+    weight_expr = "SUM(1.0 / l.pair_card) AS arcs" if valid_mode == "arcs_rcnp" else "COUNT(*) AS arcs"
     u_lt_v = "u_src < v_src OR (u_src = v_src AND u_uid < v_uid)"
     out_cols = "source_dataset_l, unique_id_l, source_dataset_r, unique_id_r"
     pruned_select = f"SELECT {out_cols} FROM _mb_topk GROUP BY {out_cols} HAVING COUNT(*) = 2" if valid_mode == "arcs_rcnp" else f"SELECT DISTINCT {out_cols} FROM _mb_topk"  # noqa: S608
+    if valid_lt == "link_only":
+        valid_blocks_cte = (
+            "_mb_src_cnts AS (\n"  # noqa: S608
+            "    SELECT _b_rule, _b_key, _src, COUNT(*) AS src_sz\n"
+            "    FROM _mb_blocks\n"
+            "    GROUP BY _b_rule, _b_key, _src\n"
+            "),\n"
+            "_mb_valid_blocks AS (\n"
+            "    SELECT _b_rule, _b_key, SUM(src_sz) AS sz,\n"
+            "           (CAST(SUM(src_sz) AS DOUBLE) * CAST(SUM(src_sz) AS DOUBLE) - SUM(CAST(src_sz AS DOUBLE) * CAST(src_sz AS DOUBLE))) / 2.0 AS pair_card\n"
+            "    FROM _mb_src_cnts\n"
+            "    GROUP BY _b_rule, _b_key\n"
+            f"    HAVING SUM(src_sz) BETWEEN 2 AND {max_block_size} AND COUNT(*) >= 2\n"
+            "),\n"
+        )
+    else:
+        valid_blocks_cte = (
+            "_mb_valid_blocks AS (\n"  # noqa: S608
+            f"    SELECT {grp_cols}, COUNT(*) AS sz, CAST(COUNT(*) AS DOUBLE) * (COUNT(*) - 1) / 2.0 AS pair_card\n"
+            "    FROM _mb_blocks\n"
+            f"    GROUP BY {grp_cols}\n"
+            f"    HAVING COUNT(*) BETWEEN 2 AND {max_block_size}\n"
+            "),\n"
+        )
     return (
         "WITH _mb_blocks AS (\n"  # noqa: S608
         f"    {block_unions}\n"
         "),\n"
-        "_mb_valid_blocks AS (\n"
-        f"    SELECT {grp_cols}, COUNT(*) AS sz\n"
-        "    FROM _mb_blocks\n"
-        f"    GROUP BY {grp_cols}\n"
-        f"    HAVING COUNT(*) BETWEEN 2 AND {max_block_size}\n"
-        "),\n"
+        f"{valid_blocks_cte}"
         "_mb_members AS (\n"
-        "    SELECT b._b_rule, b._b_key, b._src, b._uid, v.sz\n"
+        "    SELECT b._b_rule, b._b_key, b._src, b._uid, v.pair_card\n"
         "    FROM _mb_blocks AS b\n"
         f"    INNER JOIN _mb_valid_blocks AS v ON {join_valid}\n"
         "),\n"
@@ -972,7 +977,7 @@ def split_metablocking_rules(con: Any, input_table: str, rules: Sequence[Any]) -
             continue
         has_arrays = bool(extract_rule_arrays(r))
         for branch in split_top_level_or_rules(raw_sql):
-            ast = _norm_ast(branch, avail_keys)
+            ast = su.normalize_lr_suffix_ast(branch, avail_keys)
             col = None if (has_arrays or ast is None) else _plain_eq_column(ast, avail)
             if col is not None:
                 if col.lower() not in seen_cols:

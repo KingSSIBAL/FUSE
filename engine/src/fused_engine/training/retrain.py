@@ -21,7 +21,7 @@ import fused_engine.splink_layer.training as _st
 from fused_engine import blocking as bc
 from fused_engine import sqlutil as su
 from fused_engine.errors import FuseProblemError
-from fused_engine.predict import compute_blocking_hash, write_pool_link_type
+from fused_engine.predict import compute_blocking_hash, scored_files_cover_cutpoint, write_pool_link_type
 from fused_engine.splink_layer._compat import linker_link_type
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.storage.database import retriable_uow
@@ -1033,7 +1033,7 @@ def run_holdout_benchmark_job(ctx: JobContext) -> None:
     finally:
         with contextlib.suppress(Exception):
             con.close()
-    if not bfiles or not sfiles:
+    if not bfiles or not sfiles or not scored_files_cover_cutpoint(sfiles, cuts[0]):
         pkg.run_predict_job(_child_job_ctx(ctx, "score_full", {"mode": "full", "model_version": mv.version, "score_floor": min(-4.0, cuts[0]), "seed": seed}))
     con = ctx.get_duckdb_cursor()
     try:

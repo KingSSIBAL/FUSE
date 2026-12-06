@@ -545,4 +545,4 @@ def get_tool_page(ticket: str, scores_visible: Annotated[bool | None, Query()] =
     rendered = render_labelling_tool_html(
         comparisons_recs=wide_scored_recs, settings=settings, nonce=nonce, show_predictions=show_preds and not holdout_locked, hidden_columns=hidden_cols, holdout_locked=holdout_locked, parent_origin=parent_origin
     )
-    return HTMLResponse(content=rendered, headers={"Content-Security-Policy": _build_tool_csp(nonce)})
+    return HTMLResponse(content=rendered, headers={"Content-Security-Policy": _build_tool_csp(nonce), "Cache-Control": "no-store"})

@@ -446,3 +446,72 @@ async def test_import_labels_src_aliases_and_two_source_link_only_default(client
         omitted_rows = [(lbl.src_l, lbl.uid_l, lbl.src_r, lbl.uid_r, lbl.clerical_match_score) for lbl in sess.query(Label).filter(Label.label_set_id == r_omitted.json()["label_set_id"]).all()]
     assert alias_rows == [("crm", "10", "erp", "200", 1.0)]
     assert omitted_rows == [("crm", "11", "erp", "201", 0.0)]
+
+
+@pytest.mark.asyncio
+async def test_f084_and_f114_stack_c_null_scored_src_holdout_quarantine_and_cross_set_dedup(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify F-084 (NULL source_dataset in scored_pairs matches labeled source) and F-114 (holdout quarantine 409 + cross-set dedup)."""
+    from datetime import UTC, datetime, timedelta
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("DROP TABLE IF EXISTS scored_pairs")
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_probability DOUBLE, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES "
+        "('1', NULL, '2', NULL, 0.92, 3.5), "
+        "('3', NULL, '4', NULL, 0.08, -3.5), "
+        "('5', NULL, '6', NULL, 0.88, 2.8), "
+        "('7', NULL, '8', NULL, 0.12, -2.8), "
+        "('9', NULL, '10', NULL, 0.75, 1.5), "
+        "('99', 'customers', '100', 'customers', 0.99, 6.0)"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "customers", "unique_id_col": "unique_id"}]})
+    t0 = datetime.now(UTC)
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add_all(
+            [LabelSet(id="ls_hum_f114", name="human", kind="human", created_at=t0), LabelSet(id="ls_imp_f114", name="imported", kind="imported", created_at=t0), LabelSet(id="ls_ho_f114", name="holdout", kind="holdout", created_at=t0)]
+        )
+        sess.flush()
+        sess.add_all(
+            [
+                # 4 decided pairs in human set (using 'customers' while scored_pairs has NULL source_dataset -> tests F-084)
+                Label(id="l_f1", label_set_id="ls_hum_f114", uid_l="1", src_l="customers", uid_r="2", src_r="customers", clerical_match_score=1.0, reviewer="human", queue_source="manual", created_at=t0),
+                Label(id="l_f2", label_set_id="ls_hum_f114", uid_l="3", src_l="customers", uid_r="4", src_r="customers", clerical_match_score=0.0, reviewer="human", queue_source="manual", created_at=t0 + timedelta(seconds=1)),
+                Label(id="l_f3", label_set_id="ls_hum_f114", uid_l="5", src_l="customers", uid_r="6", src_r="customers", clerical_match_score=1.0, reviewer="human", queue_source="manual", created_at=t0 + timedelta(seconds=2)),
+                Label(id="l_f4", label_set_id="ls_hum_f114", uid_l="7", src_l="customers", uid_r="8", src_r="customers", clerical_match_score=0.0, reviewer="human", queue_source="manual", created_at=t0 + timedelta(seconds=3)),
+                # Duplicate of (1,2) in imported set (swapped + src_ prefix) -> MUST NOT double count
+                Label(id="l_dup", label_set_id="ls_imp_f114", uid_l="2", src_l="src_customers", uid_r="1", src_r="norm_customers", clerical_match_score=0.0, reviewer="import", queue_source="imported", created_at=t0 + timedelta(seconds=4)),
+                # Pair (9,10) decided in imported, superseded by NULL (unsure) in human -> MUST be excluded
+                Label(id="l_imp_9", label_set_id="ls_imp_f114", uid_l="9", src_l="customers", uid_r="10", src_r="customers", clerical_match_score=1.0, reviewer="import", queue_source="imported", created_at=t0),
+                Label(id="l_uns_9", label_set_id="ls_hum_f114", uid_l="9", src_l="customers", uid_r="10", src_r="customers", clerical_match_score=None, reviewer="human", queue_source="manual", created_at=t0 + timedelta(seconds=5)),
+                # Holdout pair (99,100) -> MUST NEVER leak into label-noise/calibrate-beta/ltt-thresholds
+                Label(id="l_ho_99", label_set_id="ls_ho_f114", uid_l="99", src_l="customers", uid_r="100", src_r="customers", clerical_match_score=1.0, reviewer="human", queue_source="holdout", created_at=t0),
+            ]
+        )
+        sess.commit()
+
+    # Explicit holdout label_set_id is rejected with 409 across all 3 Stack C endpoints
+    r_ho_noise = await client.get("/api/v1/review/label-noise", params={"label_set_id": "ls_ho_f114"})
+    r_ho_beta = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_ho_f114"})
+    r_ho_ltt = await client.post("/api/v1/review/ltt-thresholds", json={"label_set_id": "ls_ho_f114"})
+    for resp in (r_ho_noise, r_ho_beta, r_ho_ltt):
+        assert resp.status_code == 409
+        assert resp.json()["code"] == "HOLDOUT_QUARANTINE_FORBIDDEN"
+
+    # Omitted label_set_id excludes holdout (99,100), deduplicates (1,2) with human winning, drops unsure-overridden (9,10), and matches NULL scored_pairs sources (F-084)
+    r_all_noise = await client.get("/api/v1/review/label-noise", params={"folds": 2})
+    assert r_all_noise.status_code == 200
+    body = r_all_noise.json()
+    assert body["total_labeled"] == 4
+    returned_pairs = {(it["uid_l"], it["uid_r"]): it["clerical_match_score"] for it in body["items"]}
+    assert ("99", "100") not in returned_pairs
+    assert ("9", "10") not in returned_pairs
+    assert returned_pairs[("1", "2")] == 1.0
+
+    r_beta = await client.post("/api/v1/review/calibrate-beta", json={"exclude_suspected_mislabels": False})
+    assert r_beta.status_code == 200
+    assert r_beta.json()["sample_count"] == 4
+
+    r_ltt = await client.post("/api/v1/review/ltt-thresholds", json={"use_beta_calibration": False})
+    assert r_ltt.status_code == 200
+    assert r_ltt.json()["sample_count"] == 4

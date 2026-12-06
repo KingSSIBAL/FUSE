@@ -452,7 +452,9 @@ def _scored_src_match_clause(has_src: bool) -> str:
     ns = "LOWER(regexp_replace(TRIM({s}), '^(src_|norm_)', '', 'i'))"
     nl = "LOWER(regexp_replace(TRIM({l}), '^(src_|norm_)', '', 'i'))"
     eq = f"({ns} IN ('', 'default') OR {nl} IN ('', 'default') OR {ns} = {nl})"
-    return f" AND {eq.format(s='COALESCE(CAST(s.source_dataset_l AS VARCHAR), chr(39) || chr(39))', l='e.src_l')} AND {eq.format(s='COALESCE(CAST(s.source_dataset_r AS VARCHAR), chr(39) || chr(39))', l='e.src_r')}"
+    s_l = "COALESCE(CAST(s.source_dataset_l AS VARCHAR), '')"
+    s_r = "COALESCE(CAST(s.source_dataset_r AS VARCHAR), '')"
+    return f" AND {eq.format(s=s_l, l='e.src_l')} AND {eq.format(s=s_r, l='e.src_r')}"
 
 
 def _to_prob_and_weight(raw_prob: object, raw_weight: object) -> tuple[float, float]:
@@ -465,14 +467,69 @@ def _to_prob_and_weight(raw_prob: object, raw_weight: object) -> tuple[float, fl
     return p_clean, w_clean
 
 
-def _fetch_decided_labels(session: Session, label_set_id: str | None) -> list[tuple[str, str, str, str, float, str | None, str | None]]:
-    where_ls = " AND label_set_id = :lsid" if label_set_id else ""
-    params: dict[str, object] = {"lsid": label_set_id} if label_set_id else {}
-    rows = session.execute(
-        text(f"SELECT uid_l, src_l, uid_r, src_r, clerical_match_score, label_set_id, round_id FROM labels_current WHERE clerical_match_score IS NOT NULL{where_ls} ORDER BY created_at ASC, id ASC"),  # noqa: S608
-        params,
-    ).all()
-    return [(str(r[0]), str(r[1] or "default"), str(r[2]), str(r[3] or "default"), float(r[4]), str(r[5]) if r[5] is not None else None, str(r[6]) if r[6] is not None else None) for r in rows]
+def _infer_single_label_src(cfg: Mapping[str, Any] | None, raw_rows: Sequence[Any]) -> str | None:
+    if cfg is not None:
+        srcs = known_sources_from_cfg(dict(cfg))
+        if len(srcs) == 1 and resolve_link_type(dict(cfg), 1) == "dedupe_only":
+            return strip_src_norm_ci(next(iter(srcs))) or None
+    non_def = {s for r in raw_rows for raw_s in (r[1], r[3]) if (s := strip_src_norm_ci(str(raw_s or ""))) and s != "default"}
+    return next(iter(non_def)) if len(non_def) == 1 else None
+
+
+def _canon_label_dedup_key(uid_l: str, src_l: str, uid_r: str, src_r: str, single_src: str | None) -> tuple[str, str, str, str]:
+    sl = strip_src_norm_ci(src_l)
+    sr = strip_src_norm_ci(src_r)
+    fb = single_src or "default"
+    sl = fb if sl in ("", "default") else sl
+    sr = fb if sr in ("", "default") else sr
+    return (sl, uid_l, sr, uid_r) if (sl, uid_l) <= (sr, uid_r) else (sr, uid_r, sl, uid_l)
+
+
+def _query_non_holdout_label_rows(session: Session, label_set_id: str | None) -> list[Any]:
+    if label_set_id:
+        ls = session.get(LabelSet, label_set_id)
+        if ls is not None and ls.kind == "holdout":
+            raise prob(
+                status.HTTP_409_CONFLICT,
+                "HOLDOUT_QUARANTINE_FORBIDDEN",
+                "Holdout evaluation label sets cannot be used for calibration, LTT certification, or label-noise analysis.",
+                "Select a non-holdout ('human' or 'imported') label set or omit label_set_id.",
+            )
+        sql = (
+            "SELECT lc.uid_l, lc.src_l, lc.uid_r, lc.src_r, lc.clerical_match_score, lc.label_set_id, lc.round_id, lc.created_at, lc.id "
+            "FROM labels_current lc JOIN label_sets ls ON ls.id = lc.label_set_id "
+            "WHERE ls.kind != 'holdout' AND lc.label_set_id = :lsid "
+            "ORDER BY lc.created_at DESC, lc.id DESC"
+        )
+        return list(session.execute(text(sql), {"lsid": label_set_id}).all())
+    sql = (
+        "SELECT lc.uid_l, lc.src_l, lc.uid_r, lc.src_r, lc.clerical_match_score, lc.label_set_id, lc.round_id, lc.created_at, lc.id "
+        "FROM labels_current lc JOIN label_sets ls ON ls.id = lc.label_set_id "
+        "WHERE ls.kind != 'holdout' "
+        "ORDER BY CASE WHEN ls.kind = 'imported' THEN 1 ELSE 0 END ASC, lc.created_at DESC, lc.id DESC"
+    )
+    return list(session.execute(text(sql)).all())
+
+
+def _fetch_decided_labels(session: Session, label_set_id: str | None, *, cfg: Mapping[str, Any] | None = None) -> list[tuple[str, str, str, str, float, str | None, str | None]]:
+    raw_rows = _query_non_holdout_label_rows(session, label_set_id)
+    if not raw_rows:
+        return []
+    single_src = _infer_single_label_src(cfg, raw_rows)
+    seen: set[tuple[str, str, str, str]] = set()
+    kept: list[tuple[str, str, tuple[str, str, str, str, float, str | None, str | None]]] = []
+    for r in raw_rows:
+        ul, sl, ur, sr = str(r[0]), str(r[1] or "default"), str(r[2]), str(r[3] or "default")
+        key = _canon_label_dedup_key(ul, sl, ur, sr, single_src)
+        if key in seen:
+            continue
+        seen.add(key)
+        if r[4] is not None:
+            ls_v = None if r[5] is None else str(r[5])
+            rr_v = None if r[6] is None else str(r[6])
+            kept.append((str(r[7] or ""), str(r[8] or ""), (ul, sl, ur, sr, float(r[4]), ls_v, rr_v)))
+    kept.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in kept]
 
 
 def _query_scored_features(con: Any, scored_src: str, lbl_rows: list[tuple[str, str, str, str, float, str | None, str | None]], preferred_uid: str | None) -> dict[int, tuple[float, tuple[float, ...]]]:
@@ -515,13 +572,14 @@ def _query_scored_features(con: Any, scored_src: str, lbl_rows: list[tuple[str, 
 def _load_labeled_scored_pairs(store: ProjectStore, session: Session, *, label_set_id: str | None, model_version: str | None) -> tuple[ModelVersion | None, list[_LabeledScoredPair]]:
     mv = get_model_version(session, model_version)
     mv_ver = mv.version if mv is not None else None
-    lbl_rows = _fetch_decided_labels(session, label_set_id)
+    cfg = store.read_config()
+    lbl_rows = _fetch_decided_labels(session, label_set_id, cfg=cfg)
     if not lbl_rows:
         return mv, []
     scored_src = find_scored_source(store, mv_ver, fallback_any=(mv_ver is None), include_pool=True)
     if scored_src is None:
         return mv, []
-    pref_uid = preferred_uid_from_cfg(store.read_config())
+    pref_uid = preferred_uid_from_cfg(cfg)
     con = store.get_duckdb_cursor()
     try:
         matched = _query_scored_features(con, scored_src, lbl_rows, pref_uid)

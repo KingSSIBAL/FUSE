@@ -995,3 +995,66 @@ def test_resolve_num_chunks_wires_projected_disk_bytes_into_governor_spill(tmp_p
         cur_tmp = con.execute("SELECT current_setting('temp_directory')").fetchone()
         assert cur_tmp is not None
         assert alt_tmp.resolve() in Path(str(cur_tmp[0])).resolve().parents
+
+
+def _seed_f002_mb_project(st: ProjectStore) -> None:
+    st.initialize_layout("F002MB")
+    con = st.get_duckdb_connection()
+    con.execute("CREATE TABLE norm_mb (unique_id BIGINT, surname VARCHAR, city VARCHAR)")
+    rows = [(i, "Smith", "NYC") for i in range(1, 9)] + [(100 + i, "Jones", "BOS") for i in range(1, 5)]
+    con.executemany("INSERT INTO norm_mb VALUES (?, ?, ?)", rows)
+    cmp = _sn_cmp()
+    rules = ["l.surname = r.surname"]
+    mb_cfg = {"enabled": True, "method": "arcs_rcnp", "k": 1, "max_block_size": 100}
+    mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rules, "comparisons": [cmp]}
+    st.write_config({"blocking": rules, "comparisons": [cmp], "metablocking": mb_cfg, "seed": 42})
+    with st.get_sqlite_session() as s:
+        s.add_all([Job(id="j_f002", kind="score_full", status="running"), ModelVersion(version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=mvc)])
+        s.commit()
+
+
+def _count_calls(counts: dict[str, int], key: str, fn: Any) -> Any:
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        counts[key] += 1
+        return fn(*args, **kwargs)
+
+    return _wrapped
+
+
+def test_f002_metablocking_preserves_block_slice_and_score_chunk_checkpoints_on_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-002: metablocking writes pruned Parquets separately so block_slice, metablock_chunk, and score_chunk checkpoints survive resume and cancellation."""
+    from fused_engine import blocking as bc_mod
+
+    params: dict[str, Any] = {"mode": "full", "model_version": "v1", "num_chunks": 2, "chunk_size": 2, "score_floor": -15.0}
+    with ProjectStore(tmp_path / "proj_f002_mb_resume") as st:
+        _seed_f002_mb_project(st)
+        cancel_ev = threading.Event()
+        counts = {"score1": 0, "block2": 0, "mb2": 0, "score2": 0}
+        orig_score = splink_predict_mod.score_blocked_pairs_chunk
+        orig_block = splink_predict_mod.compute_blocked_pairs_for_chunk
+        orig_prune = bc_mod.prune_candidate_pairs_metablocking
+
+        def _score_then_cancel(*a: Any, **kw: Any) -> Path:
+            counts["score1"] += 1
+            out = orig_score(*a, **kw)
+            if counts["score1"] == 1:
+                cancel_ev.set()
+            return out
+
+        with monkeypatch.context() as mp:
+            mp.setattr(splink_predict_mod, "score_blocked_pairs_chunk", _score_then_cancel)
+            with pytest.raises(JobCancelledException):
+                pred_mod.run_predict_job(JobContext("j_f002", "score_full", params, st, cancel_ev))
+
+        with monkeypatch.context() as mp:
+            mp.setattr(splink_predict_mod, "compute_blocked_pairs_for_chunk", _count_calls(counts, "block2", orig_block))
+            mp.setattr(bc_mod, "prune_candidate_pairs_metablocking", _count_calls(counts, "mb2", orig_prune))
+            mp.setattr(splink_predict_mod, "score_blocked_pairs_chunk", _count_calls(counts, "score2", orig_score))
+            pred_mod.run_predict_job(JobContext("j_f002", "score_full", params, st, threading.Event()))
+
+        assert counts["block2"] == 0
+        assert counts["mb2"] == 0
+        assert counts["score2"] >= 1
+        with st.get_sqlite_session() as s:
+            mb_ckpts = list(s.scalars(select(JobCheckpoint).where(JobCheckpoint.job_id == "j_f002", JobCheckpoint.step == "metablock_chunk")))
+            assert len(mb_ckpts) >= 2

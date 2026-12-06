@@ -863,3 +863,21 @@ def test_sqlutil_kills_round5_discovery_and_pages() -> None:
     cols, rows = su.fetch_arrow_page(dbapi_cur, "SELECT id FROM t")
     assert cols == ["id"]
     assert rows == [{"id": 7}]
+
+
+def test_f017_normalize_lr_suffix_ast_guards_empty_whitespace_and_known_cols() -> None:
+    """Verify F-017: sqlutil.normalize_lr_suffix_ast preserves _l/_r, whitespace bases, and known *_l/*_r literal columns."""
+    ast_short = su.normalize_lr_suffix_ast("_l = _r")
+    assert ast_short is not None
+    assert ast_short.sql(dialect="duckdb") == "_l = _r"
+
+    ast_ws = su.normalize_lr_suffix_ast('" _l" = " _r"')
+    assert ast_ws is not None
+    assert 'l." "' not in ast_ws.sql(dialect="duckdb")
+
+    ast_known = su.normalize_lr_suffix_ast("first_name_l = first_name_r AND tag_l = 'X'", {"tag_l"})
+    assert ast_known is not None
+    sql_out = ast_known.sql(dialect="duckdb")
+    assert "l.first_name = r.first_name" in sql_out
+    assert "tag_l = 'X'" in sql_out
+    assert "l.tag" not in sql_out

@@ -1247,3 +1247,82 @@ def test_precision_zero_fp_incomplete_tp_stratum_unaffected_by_band0_negatives()
     assert p_ci_big_b0[1] == 1.0
     assert r_ci_big_b0 is not None
     assert r_ci_big_b0[0] < 1.0
+
+
+def _seed_f110_project(store: ProjectStore) -> None:
+    from datetime import UTC, datetime
+
+    from fused_engine.storage.models import LabelSet, ModelVersion
+
+    con = store.get_duckdb_connection()
+    con.execute("CREATE TABLE norm_f110 (unique_id BIGINT, blk VARCHAR, surname VARCHAR)")
+    con.execute("INSERT INTO norm_f110 VALUES (1, 'k', 'Smith'), (2, 'k', 'Smith'), (3, 'k', 'Jones'), (4, 'k', 'Brown')")
+    cmp = {
+        "output_column_name": "surname",
+        "comparison_levels": [
+            {"sql_condition": '"surname_l" IS NULL OR "surname_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"surname_l" = "surname_r"', "m_probability": 0.99, "u_probability": 0.01},
+            {"sql_condition": "ELSE", "m_probability": 0.01, "u_probability": 0.99},
+        ],
+    }
+    rules = ["l.blk = r.blk"]
+    store.write_config({"link_mode": "dedupe_only", "sources": [{"name": "f110", "norm_table": "norm_f110", "unique_id_col": "unique_id"}], "blocking": rules, "comparisons": [cmp], "seed": 42})
+    mvc = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "blocking_rules_to_generate_predictions": rules, "comparisons": [cmp], "probability_two_random_records_match": 0.5}
+    with store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", applied=True, threshold_weight=2.0, settings_json=mvc))
+        s.add(LabelSet(id="ls_ho_f110", name="holdout", kind="holdout", created_at=datetime.now(UTC)))
+        s.commit()
+
+
+def test_f110_holdout_sampling_rejects_floored_scored_parquets_when_cutpoint_lower(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-110: scored Parquets floored at -4.0 are not silently reused when cutpoints[0] < -4.0."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import fused_engine.predict as pred_mod
+    import fused_engine.training as tr_mod
+    from fused_engine.api.deps import get_current_store, verify_token
+    from fused_engine.api.routers.review_rounds import router as review_rounds_router
+    from fused_engine.jobs.manager import job_manager
+
+    with ProjectStore.open_project(tmp_path / "f110_floor", project_name="F110 Floor") as store:
+        _seed_f110_project(store)
+        con = store.get_duckdb_connection()
+        _run_job(store, "j_f110_p1", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "seed": 42}, pred_mod.run_predict_job)
+        mv = store.get_active_or_latest_model("v1")
+        _, bfiles, sfiles = tr_mod.discover_holdout_pair_files(con, store, mv, store.read_config())
+        assert bfiles
+        assert sfiles
+        assert pred_mod.read_scored_floor(sfiles[0].parent) == pytest.approx(-4.0)
+        assert pred_mod.scored_files_cover_cutpoint(sfiles, -4.0) is True
+        assert pred_mod.scored_files_cover_cutpoint(sfiles, -8.0) is False
+
+        app = FastAPI()
+        app.include_router(review_rounds_router, prefix="/api/v1")
+        app.dependency_overrides[get_current_store] = lambda: store
+        app.dependency_overrides[verify_token] = lambda: "tok"
+        queued_jobs: list[dict[str, Any]] = []
+
+        def _fake_submit(**kw: Any) -> str:
+            queued_jobs.append(kw)
+            return "j_f110_queued"
+
+        monkeypatch.setattr(job_manager, "submit_job", _fake_submit)
+        client = TestClient(app)
+        resp_q = client.post("/api/v1/review/holdout-sample", json={"cutpoints": [-8.0, -2.0, 2.0], "n_per_band": 50, "force_resample": True})
+        assert resp_q.status_code == 200
+        assert resp_q.json()["status"] == "queued"
+        assert len(queued_jobs) == 1
+
+        _run_job(store, "j_f110_ho", "benchmark", {"label_set_id": "ls_ho_f110", "cutpoints": [-8.0, -2.0, 2.0], "n_per_band": 50, "seed": 42}, tr_mod.run_holdout_benchmark_job)
+        _, _, sfiles_after = tr_mod.discover_holdout_pair_files(con, store, mv, store.read_config())
+        assert pred_mod.read_scored_floor(sfiles_after[0].parent) == pytest.approx(-8.0)
+        with store.get_sqlite_session() as s:
+            rr = s.query(ReviewRound).filter(ReviewRound.label_set_id == "ls_ho_f110").order_by(ReviewRound.started_at.desc()).first()
+            assert rr is not None
+            assert (rr.metrics_delta_json or {}).get("N_h") == [0, 5, 0, 1]
+
+        resp_sync = client.post("/api/v1/review/holdout-sample", json={"cutpoints": [-6.0, 0.0, 4.0], "n_per_band": 50, "force_resample": True})
+        assert resp_sync.status_code == 200
+        assert resp_sync.json()["status"] == "ready"
+        assert len(queued_jobs) == 1

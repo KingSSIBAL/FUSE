@@ -34,6 +34,7 @@ from fused_engine.schemas.matching_models import BlockingAnalyseResponse, Blocki
 from fused_engine.sqlutil import (
     TRUTH_COL_CANDIDATES,
     count_table_rows,
+    derive_table_sample_seed,
     describe_cols,
     drop_rel,
     escape_identifier,
@@ -127,7 +128,8 @@ def _prepare_skew_tables(con: Any, input_tables: dict[str, str], targets: list[s
         ns = max(1, round(_SKEW_SAMPLE_LIMIT * t_rows / total_rows))
         if t_rows > ns:
             tmp = f"_fuse_skew_{idx}_{tok}"
-            con.execute(f"CREATE OR REPLACE TEMP TABLE {escape_identifier(tmp)} AS {project_select_sql(con, t)} USING SAMPLE reservoir({ns} ROWS) REPEATABLE ({seed})")
+            t_seed = derive_table_sample_seed(seed, idx)
+            con.execute(f"CREATE OR REPLACE TEMP TABLE {escape_identifier(tmp)} AS {project_select_sql(con, t)} USING SAMPLE reservoir({ns} ROWS) REPEATABLE ({t_seed})")
             temp_names.append(tmp)
             skew_tables[k] = tmp
             sample_rows += ns
@@ -148,25 +150,29 @@ def _sug_part(t: str, cm: dict[str, str], key_cols: list[str], smp: str, *, with
     return f"SELECT {sel}, COUNT(*)::BIGINT AS cnt FROM {src} GROUP BY {raw_list}"  # noqa: S608
 
 
-def _suggestion_sql(tbls: list[str], key_cols: list[str], link_type: str, col_maps: list[dict[str, str]], smp: str) -> str:
+def _suggestion_sql(tbls: list[str], key_cols: list[str], link_type: str, col_maps: list[dict[str, str]], *, sampled: bool, seed: int) -> str:
     key_exprs = ", ".join(escape_identifier(c) for c in key_cols)
+
+    def _smp(idx: int) -> str:
+        return f" USING SAMPLE bernoulli(5 PERCENT) REPEATABLE ({derive_table_sample_seed(seed, idx)})" if sampled else ""
+
     if link_type == "dedupe_only" or len(tbls) == 1:
         tcols = [escape_identifier(col_maps[0][c.lower()]) for c in key_cols]
         nn = " AND ".join(f"{qc} IS NOT NULL" for qc in tcols)
         tcol_list = ", ".join(tcols)
-        src = f"(SELECT {tcol_list} FROM {escape_identifier(tbls[0])} WHERE {nn}{smp})" if smp else f"{escape_identifier(tbls[0])} WHERE {nn}"  # noqa: S608
+        smp0 = _smp(0)
+        src = f"(SELECT {tcol_list} FROM {escape_identifier(tbls[0])} WHERE {nn}{smp0})" if smp0 else f"{escape_identifier(tbls[0])} WHERE {nn}"  # noqa: S608
         return f"SELECT COALESCE(SUM(cnt * (cnt - 1) / 2), 0)::BIGINT FROM (SELECT COUNT(*)::BIGINT AS cnt FROM {src} GROUP BY {tcol_list})"  # noqa: S608
     if link_type == "link_only":
-        parts = [_sug_part(t, cm, key_cols, smp, with_cnt=True) for t, cm in zip(tbls, col_maps, strict=True)]
+        parts = [_sug_part(t, cm, key_cols, _smp(idx), with_cnt=True) for idx, (t, cm) in enumerate(zip(tbls, col_maps, strict=True))]
         return f"WITH grp AS ({' UNION ALL '.join(parts)}), tot AS (SELECT SUM(cnt)::BIGINT AS tc, SUM(cnt * cnt)::BIGINT AS sq FROM grp GROUP BY {key_exprs}) SELECT COALESCE(SUM((tc * tc - sq) / 2), 0)::BIGINT FROM tot"  # noqa: S608
-    parts = [_sug_part(t, cm, key_cols, smp, with_cnt=False) for t, cm in zip(tbls, col_maps, strict=True)]
+    parts = [_sug_part(t, cm, key_cols, _smp(idx), with_cnt=False) for idx, (t, cm) in enumerate(zip(tbls, col_maps, strict=True))]
     return f"SELECT COALESCE(SUM(cnt * (cnt - 1) / 2), 0)::BIGINT FROM (SELECT COUNT(*)::BIGINT AS cnt FROM ({' UNION ALL '.join(parts)}) GROUP BY {key_exprs})"  # noqa: S608
 
 
 def estimate_suggestion_pairs(con: Any, tbls: list[str], key_cols: list[str], link_type: str, col_maps: list[dict[str, str]], *, seed: int = 42, store: Any = None) -> int:
     sampled = any(count_table_rows(con, t, store) > 1_000_000 for t in tbls)
-    smp = f" USING SAMPLE bernoulli(5 PERCENT) REPEATABLE ({int(seed)})" if sampled else ""
-    row = con.execute(_suggestion_sql(tbls, key_cols, link_type, col_maps, smp)).fetchone()
+    row = con.execute(_suggestion_sql(tbls, key_cols, link_type, col_maps, sampled=sampled, seed=int(seed))).fetchone()
     raw_est = (max(0, int(row[0])) * (400 if sampled else 1)) if row and row[0] is not None else 0
     return min(raw_est, compute_total_possible_pairs(con, tbls, link_type=link_type, store=store)) if sampled else raw_est
 
@@ -331,11 +337,15 @@ def analyse_blocking_rules(req: BlockingAnalysisRequest, store: ProjectStore = D
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=f"Blocking rule analysis failed: {exc}") from exc
 
 
-def _mb_preview_select(con: Any, alias: str, tbl: str) -> str:
+def _mb_preview_select(con: Any, alias: str, tbl: str, uid_col: str) -> str:
     cols = describe_cols(con, tbl)
-    sd_col = next((c for c in cols if c.lower() == "source_dataset"), None)
-    star = f"* EXCLUDE ({escape_identifier(sd_col)})" if sd_col else "*"
-    return f"SELECT {sql_str(alias)} AS source_dataset, {star} FROM {escape_identifier(tbl)}"  # noqa: S608
+    col_low = {c.lower(): c for c in cols}
+    actual_uid = col_low.get(uid_col.lower(), uid_col)
+    uid_expr = f'CAST({escape_identifier(actual_uid)} AS VARCHAR) AS "__fuse_mb_uid"' if actual_uid.lower() in col_low else 'NULL::VARCHAR AS "__fuse_mb_uid"'
+    attr_cols = [c for c in cols if c.lower() not in ("source_dataset", "__fuse_mb_uid")]
+    proj = ", ".join(escape_identifier(c) for c in attr_cols)
+    sel = f"{sql_str(alias)} AS source_dataset, {uid_expr}" + (f", {proj}" if proj else "")
+    return f"SELECT {sel} FROM {escape_identifier(tbl)}"  # noqa: S608
 
 
 def _prepare_mb_preview_table(con: Any, input_tables: dict[str, str], cfg: dict[str, Any]) -> tuple[str, str, str | None, str | None]:
@@ -344,9 +354,9 @@ def _prepare_mb_preview_table(con: Any, input_tables: dict[str, str], cfg: dict[
     if len(input_tables) == 1:
         return first_tbl, uid_col, None, None
     vn = f"_fuse_mb_prev_{uuid.uuid4().hex[:8]}"
-    parts = [_mb_preview_select(con, alias, tbl) for alias, tbl in input_tables.items()]
+    parts = [_mb_preview_select(con, alias, tbl, resolve_unique_id_col(con, tbl, cfg=cfg, source_name=alias)) for alias, tbl in input_tables.items()]
     con.execute(f"CREATE OR REPLACE TEMP VIEW {escape_identifier(vn)} AS {' UNION ALL BY NAME '.join(parts)}")
-    return vn, uid_col, "source_dataset", vn
+    return vn, "__fuse_mb_uid", "source_dataset", vn
 
 
 def _resolve_mb_preview_inputs(con: Any, in_tbl: str, req: MetablockingPreviewRequest, rules: list[BlockingRule], cfg: dict[str, Any]) -> tuple[list[str], list[str]]:
