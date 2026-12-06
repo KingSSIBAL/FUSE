@@ -207,3 +207,66 @@ def test_h01_m01_unified_export_destination_and_formula_sanitization(tmp_path: P
         assert "struct" in pq_schema["meta"]
     finally:
         con.close()
+
+
+def test_excel_cluster_export_checks_base_table_before_weighted_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-101: Excel cluster export checks row limit on base clusters table before creating weighted view unless WHERE uses weight columns."""
+    with ProjectStore(tmp_path / "proj_f101") as st:
+        st.initialize_layout("F101")
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "a"}]})
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    ModelVersion(version="v0001", kind="em", blocking_hash="bh1", applied=True, threshold_weight=0.0, settings_json={}),
+                    Job(id="j_f101_ok", kind="export", status="running"),
+                    Job(id="j_f101_where", kind="export", status="running"),
+                    Job(id="j_f101_over", kind="export", status="running"),
+                ]
+            )
+            s.commit()
+        con = st.get_duckdb_connection()
+        con.execute(
+            "CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v0001 VALUES ('c1', '1'), ('c1', '2'), ('c2', '3'); CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('1', '2', 4.5);"
+        )
+
+        seen_sql: list[str] = []
+        orig_get_cur = st.get_duckdb_cursor
+
+        class _SpyCursor:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                seen_sql.append(sql)
+                return self._inner.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        monkeypatch.setattr(st, "get_duckdb_cursor", lambda: _SpyCursor(orig_get_cur()))
+
+        # 1. No WHERE -> COUNT(*) runs on base clusters_v0001 BEFORE creating weighted view
+        out_ok = st.project_dir / "exports" / "f101_ok.xlsx"
+        export_mod.execute_clusters_export_job(JobContext("j_f101_ok", "export", {"format": "xlsx", "destination_path": str(out_ok), "model_version": "v0001"}, st, threading.Event()))
+        assert out_ok.is_file()
+        cnt_idx = next(i for i, q in enumerate(seen_sql) if q.startswith("SELECT COUNT(*) FROM"))
+        view_idx = next(i for i, q in enumerate(seen_sql) if "CREATE OR REPLACE VIEW" in q and "_fused_exp_clusters_" in q)
+        assert cnt_idx < view_idx
+        assert '"clusters_v0001"' in seen_sql[cnt_idx]
+        assert "_fused_exp_clusters_" not in seen_sql[cnt_idx]
+
+        # 2. Non-weight WHERE -> still checks base clusters_v0001 before weighted view
+        seen_sql.clear()
+        out_w = st.project_dir / "exports" / "f101_where.xlsx"
+        export_mod.execute_clusters_export_job(JobContext("j_f101_where", "export", {"format": "xlsx", "destination_path": str(out_w), "model_version": "v0001", "where_clause": "cluster_id = 'c1'"}, st, threading.Event()))
+        cnt_idx_w = next(i for i, q in enumerate(seen_sql) if q.startswith("SELECT COUNT(*) FROM"))
+        view_idx_w = next(i for i, q in enumerate(seen_sql) if "CREATE OR REPLACE VIEW" in q and "_fused_exp_clusters_" in q)
+        assert cnt_idx_w < view_idx_w
+        assert '"clusters_v0001"' in seen_sql[cnt_idx_w]
+
+        # 3. Over limit without weight WHERE -> fails fast without ever creating weighted view
+        seen_sql.clear()
+        monkeypatch.setattr(export_mod, "EXCEL_MAX_DATA_ROWS", 1)
+        with pytest.raises(ValueError, match="EXCEL_ROW_LIMIT_EXCEEDED"):
+            export_mod.execute_clusters_export_job(JobContext("j_f101_over", "export", {"format": "xlsx", "destination_path": str(st.project_dir / "exports" / "f101_over.xlsx"), "model_version": "v0001"}, st, threading.Event()))
+        assert not any("_fused_exp_clusters_" in q for q in seen_sql)
