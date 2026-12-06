@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
 import fc from 'fast-check';
+import { ApiClient, waitForJob } from '@/api/client';
 import { queryKeys } from '@/api/queryKeys';
 import { server } from '@/test/setup';
 import { buildJobResponse, getGetJobApiV1JobsJobIdGetMockHandler } from '@/test/mswTyped';
@@ -2383,5 +2384,55 @@ describe('workspacePersistence: out-of-order PUT failure then older PUT success'
     expect(useUIStore.getState().projectMetadata?.seed).toBe(777);
     expect(useUIStore.getState().stageStatuses.matching.status).toBe('stale');
     expect(invSpy).toHaveBeenCalledWith({ queryKey: queryKeys.projects.config() });
+  });
+
+  it('drops absent ghost active jobs in hydrateJobs (F-065) and blocks A->B->A retryFailedSubmissions race (F-066)', async () => {
+    // F-065: Ghost running job from previous project absent in snapshot is pruned
+    const js = useJobStore.getState();
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'ghost_prev_proj', kind: 'profile', progress: 0.4 });
+    expect(useJobStore.getState().activeJobIds).toContain('ghost_prev_proj');
+    js.hydrateJobs([
+      { id: 'cur_active', kind: 'normalize', status: 'running', progress: 0.2, created_at: '2026-11-01T00:00:00Z' },
+    ]);
+    expect(useJobStore.getState().activeJobIds).toEqual(['cur_active']);
+    expect(useJobStore.getState().jobs['ghost_prev_proj']).toBeUndefined();
+
+    // F-066: A -> B -> A switch during retryFailedSubmissions aborts via projectStateEpoch
+    useUIStore.getState().setSelectedProject('proj_a');
+    useReviewStore.getState().setCandidatePairs([
+      { uid_l: '1', uid_r: '2', src_l: 'src', src_r: 'src' },
+      { uid_l: '3', uid_r: '4', src_l: 'src', src_r: 'src' },
+    ]);
+    useReviewStore.getState().recordDecision({ uid_l: '1', uid_r: '2', src_l: 'src', src_r: 'src' }, 'match');
+    useReviewStore.getState().recordDecision({ uid_l: '3', uid_r: '4', src_l: 'src', src_r: 'src' }, 'match');
+    useReviewStore.getState().markSubmissionFailed(generatePairKey('1', '2', 'src', 'src'), 'offline');
+    useReviewStore.getState().markSubmissionFailed(generatePairKey('3', '4', 'src', 'src'), 'offline');
+    let persistedCount = 0;
+    let releaseFirst!: () => void;
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((r) => { markFirstStarted = r; });
+    const persistFn = async () => {
+      persistedCount += 1;
+      if (persistedCount === 1) {
+        markFirstStarted();
+        await new Promise<void>((r) => { releaseFirst = r; });
+      }
+    };
+    const retryPromise = useReviewStore.getState().retryFailedSubmissions(persistFn);
+    await firstStarted;
+
+    // Switch A -> B -> A while first item is in flight
+    useUIStore.getState().setSelectedProject('proj_b');
+    useUIStore.getState().setSelectedProject('proj_a');
+    releaseFirst();
+    await retryPromise;
+    expect(persistedCount).toBe(1);
+
+    // F-088: useJobStore.clearJobs() settles active waitForJob watcher cleanly via storeClearSeq
+    useJobStore.getState().handleJobEvent({ event_type: 'job.started', job_id: 'job_clear_wait', kind: 'profile', progress: 0.1 });
+    const dummyClient = new ApiClient({ port: 8001, baseUrl: 'http://127.0.0.1:8001/api/v1', token: 't' });
+    const clearWait = waitForJob(dummyClient, 'job_clear_wait', () => false, 60_000);
+    useJobStore.getState().clearJobs();
+    await expect(clearWait).resolves.toBeUndefined();
   });
 });

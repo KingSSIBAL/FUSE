@@ -58,29 +58,44 @@ export function setActiveApiClient(client: ApiClient | null): void {
   activeClient = client;
 }
 
-type JobStateSnap = { status?: string | undefined; error?: string | null | undefined; data?: Record<string, unknown> | undefined };
+type JobStateSnap = { status?: string | undefined; error?: string | null | undefined; data?: Record<string, unknown> | undefined; cleared?: boolean | undefined };
 let watchJobStores: ((jobId: string, onUpdate: (snap: JobStateSnap) => void) => () => void) | null = null;
 export function registerJobWatcher(fn: ((jobId: string, onUpdate: (snap: JobStateSnap) => void) => () => void) | null): void {
   watchJobStores = fn;
 }
 
 const DISCONNECTED_POLL_FALLBACK_MS = 1500;
+const CANCEL_CHECK_INTERVAL_MS = 100;
 
 export function waitForJob(client: ApiClient, jobId: string, isCancelled: () => boolean = () => false, pollMs?: number): Promise<Record<string, unknown> | undefined> {
   const TERM = new Set(['done', 'completed', 'failed', 'cancelled', 'interrupted']);
   const intervalMs = pollMs ?? DISCONNECTED_POLL_FALLBACK_MS;
   return new Promise((resolve, reject) => {
-    let settled = false, inFlight = false, rerunAfterFlight = false, errors = 0, timer: ReturnType<typeof setInterval> | null = null, unsub: (() => void) | null = null, unsubSse: (() => void) | null = null;
+    let settled = false, inFlight = false, rerunAfterFlight = false, errors = 0;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let cancelTimer: ReturnType<typeof setInterval> | null = null;
+    let sseCatchupTimer: ReturnType<typeof setTimeout> | null = null;
+    let unsub: (() => void) | null = null, unsubSse: (() => void) | null = null;
     const stopPolling = () => { if (timer) { clearInterval(timer); timer = null; } };
-    const done = (fn: () => void) => { if (settled) return; settled = true; stopPolling(); unsubSse?.(); unsub?.(); fn(); };
-    const check = (status?: string, err?: string | null, data?: Record<string, unknown>) => {
-      if (isCancelled()) { done(() => resolve(undefined)); return; }
+    const stopCatchup = () => { if (sseCatchupTimer) { clearTimeout(sseCatchupTimer); sseCatchupTimer = null; } };
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      stopPolling();
+      stopCatchup();
+      if (cancelTimer) { clearInterval(cancelTimer); cancelTimer = null; }
+      unsubSse?.();
+      unsub?.();
+      fn();
+    };
+    const check = (status?: string, err?: string | null, data?: Record<string, unknown>, cleared?: boolean) => {
+      if (isCancelled() || cleared) { done(() => resolve(undefined)); return; }
       const st = status?.toLowerCase();
       if (!st || !TERM.has(st)) return;
       if (st === 'done' || st === 'completed') done(() => resolve(data));
       else done(() => reject(Object.assign(new Error(err || `Job ${jobId} ${st}`), { status: st })));
     };
-    const unsubFn = watchJobStores?.(jobId, (s) => check(s.status, s.error, s.data)) ?? null;
+    const unsubFn = watchJobStores?.(jobId, (s) => check(s.status, s.error, s.data, s.cleared)) ?? null;
     if (settled) {
       unsubFn?.();
       return;
@@ -117,13 +132,25 @@ export function waitForJob(client: ApiClient, jobId: string, isCancelled: () => 
     };
     const startPolling = () => {
       if (settled || timer !== null) return;
+      stopCatchup();
       timer = setInterval(() => { poll(); }, intervalMs);
       poll();
     };
+    const scheduleSseCatchup = () => {
+      if (settled || sseCatchupTimer !== null || timer !== null) return;
+      sseCatchupTimer = setTimeout(() => {
+        sseCatchupTimer = null;
+        if (!settled && timer === null) poll();
+      }, intervalMs);
+    };
+    cancelTimer = setInterval(() => {
+      if (isCancelled()) done(() => resolve(undefined));
+    }, Math.min(intervalMs, CANCEL_CHECK_INTERVAL_MS));
     if (unsub !== null) {
       unsubSse = subscribeSSEStatus((connected) => {
         if (connected) {
           stopPolling();
+          stopCatchup();
           poll(true);
         } else {
           startPolling();
@@ -132,6 +159,8 @@ export function waitForJob(client: ApiClient, jobId: string, isCancelled: () => 
     }
     if (unsub === null || !isSSEConnected()) {
       startPolling();
+    } else {
+      scheduleSseCatchup();
     }
   });
 }

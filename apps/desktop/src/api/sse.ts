@@ -87,7 +87,7 @@ function createSseIdTracker() {
   return {
     accepts(rawId: string | undefined, eventType: string): boolean {
       const id = rawId?.trim() ?? '';
-      if (eventType === 'engine.restarted') {
+      if (eventType === 'engine.restarted' || eventType === 'engine.resync') {
         reset();
         if (id) {
           if (NUMERIC_SSE_ID_RE.test(id)) {
@@ -176,7 +176,9 @@ export function connectSSE(
   let markedConnected = false;
 
   const setStreamConnected = (live: boolean): void => {
-    if (cfg.options?.jobId || live === markedConnected) return;
+    if (cfg.options?.jobId) return;
+    if (live && ctrl.signal.aborted) return;
+    if (live === markedConnected) return;
     markedConnected = live;
     connectedStreamCount = Math.max(0, connectedStreamCount + (live ? 1 : -1));
     const nowConnected = connectedStreamCount > 0;
@@ -188,8 +190,10 @@ export function connectSSE(
     method: 'GET', headers, signal: ctrl.signal, openWhenHidden: true,
     fetch: (input, init) => globalThis.fetch(input, idTracker.applyHeaderFloor(init)),
     async onopen(res) {
+      if (ctrl.signal.aborted) return;
       if (res.status === 401 || res.status === 403) throw new FatalSSEError(`SSE HTTP Error ${res.status}`);
       if (!res.ok) throw new Error(`SSE HTTP Error ${res.status}`);
+      if (ctrl.signal.aborted) return;
       retries = 0;
       setStreamConnected(true);
       cfg.options?.onStatusChange?.('connected');
@@ -201,6 +205,7 @@ export function connectSSE(
       }
     },
     onmessage(msg) {
+      if (ctrl.signal.aborted) return;
       const ev = parseSSEMessage(msg);
       if (ev && idTracker.accepts(msg.id, ev.event_type)) cfg.onEvent(ev);
     },

@@ -11,6 +11,7 @@ import {
 import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
+import { useUIStore } from '@/state/useUIStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { isGroundTruthOrInternalColumn, markDownstreamStale } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
@@ -183,7 +184,11 @@ export function ColumnMappingEditor(): React.JSX.Element {
   const saveRef = useRef(handleSaveMappings);
   saveRef.current = handleSaveMappings;
   useEffect(() => {
-    const fn = (e: Event) => { e.preventDefault(); void saveRef.current(); };
+    const fn = (e: Event) => {
+      if (useUIStore.getState().activeModal !== null) return;
+      e.preventDefault();
+      void saveRef.current();
+    };
     window.addEventListener('fuse:save-active', fn);
     return () => window.removeEventListener('fuse:save-active', fn);
   }, []);

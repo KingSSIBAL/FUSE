@@ -1119,7 +1119,6 @@ describe('useJobEventSync timezone chronological sort, profile-only hydration & 
     });
     useJobStore.getState().handleJobEvent({ event_type: 'job.started', job_id: 'j_tz_tr', kind: 'train_em', progress: 0.5 });
     useJobStore.getState().handleJobEvent({ event_type: 'job.started', job_id: 'j_tz_cl', kind: 'cluster', progress: 0.5 });
-    useJobStore.getState().handleJobEvent({ event_type: 'job.started', job_id: 'j_prof_h', kind: 'profile', progress: 0.5 });
 
     let jobsCall = 0;
     let modelCalls = 0;
@@ -1183,6 +1182,7 @@ describe('useJobEventSync timezone chronological sort, profile-only hydration & 
     // Profile-only hydration invalidates profile.all without calling /training/models again
     const modelsBefore = modelCalls;
     invSpy.mockClear();
+    useJobStore.getState().handleJobEvent({ event_type: 'job.started', job_id: 'j_prof_h', kind: 'profile', progress: 0.5 });
     act(() => { useUIStore.getState().setSelectedProject('p_prof_only', { ...useUIStore.getState().projectMetadata!, id: 'p_prof_only' }); });
     await waitFor(() => expect(invSpy).toHaveBeenCalledWith({ queryKey: queryKeys.profile.all }));
     expect(modelCalls).toBe(modelsBefore);
@@ -1509,6 +1509,63 @@ describe('useJobEventSync project-id scoping (F-061) and engine.resync gap handl
       await Promise.resolve();
     });
     expect(useJobStore.getState().jobs['j_after_close']).toBeUndefined();
+
+    streamCtrl.close();
+    unmount();
+  });
+});
+
+describe('useJobEventSync A->B->A epoch guard (F-066)', () => {
+  beforeEach(resetAll);
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    resetAll();
+  });
+
+  it('drops stale hydrateNow snapshot on rapid A->B->A project switch via projectStateEpoch (F-066)', async () => {
+    useUIStore.getState().setSelectedProject('proj_aba_a');
+    let resolveSnapA!: (res: Response) => void;
+    let snapCalls = 0;
+    let streamCtrl!: ReadableStreamDefaultController<Uint8Array>;
+    const enc = new TextEncoder();
+    server.use(
+      getHealthCheckApiV1HealthGetMockHandler(() => buildHealthResponse()),
+      http.get('http://127.0.0.1:8001/api/v1/jobs', () => {
+        snapCalls += 1;
+        if (snapCalls === 1) {
+          return new Promise<Response>((r) => { resolveSnapA = r; });
+        }
+        return HttpResponse.json(buildPagedJobsResponse([]));
+      }),
+      http.get('http://127.0.0.1:8001/api/v1/jobs/events', () =>
+        new HttpResponse(
+          new ReadableStream<Uint8Array>({ start(c) { streamCtrl = c; c.enqueue(enc.encode(': ok\n\n')); } }),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        ),
+      ),
+    );
+
+    useJobStore.getState().handleJobEvent({ event_type: 'job.started', job_id: 'j_aba_stale', kind: 'profile', progress: 0.2 });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+    const { unmount } = renderHook(() => useJobEventSync(ENDPOINT), { wrapper });
+    await waitFor(() => expect(resolveSnapA).toBeTypeOf('function'));
+
+    // Rapid A -> B -> A switch before snapCalls===1 resolves
+    act(() => {
+      useUIStore.getState().setSelectedProject('proj_aba_b');
+      useUIStore.getState().setSelectedProject('proj_aba_a');
+    });
+    useJobStore.getState().handleJobEvent({ event_type: 'job.started', job_id: 'j_aba_fresh', kind: 'normalize', progress: 0.1 });
+
+    await act(async () => {
+      resolveSnapA(HttpResponse.json(buildPagedJobsResponse([buildJobResponse({ id: 'j_aba_stale', kind: 'profile', status: 'completed', progress: 1 })])));
+      await Promise.resolve();
+    });
+    expect(useJobStore.getState().jobs['j_aba_fresh']).toBeDefined();
+    expect(useJobStore.getState().jobs['j_aba_stale']?.status).not.toBe('completed');
 
     streamCtrl.close();
     unmount();

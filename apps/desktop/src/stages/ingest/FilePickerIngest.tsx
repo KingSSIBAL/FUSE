@@ -173,7 +173,7 @@ export function FilePickerIngest(): React.JSX.Element {
     }
   }, [client, queryClient, selectedSource, uniqueIdCol, truthCol, loadSources, captureGuard]);
 
-  useEffect(() => { const fn = (e: Event) => { e.preventDefault(); void handleSaveDesignations(); }; window.addEventListener('fuse:save-active', fn); return () => window.removeEventListener('fuse:save-active', fn); }, [handleSaveDesignations]);
+  useEffect(() => { const fn = (e: Event) => { if (useUIStore.getState().activeModal !== null) return; e.preventDefault(); void handleSaveDesignations(); }; window.addEventListener('fuse:save-active', fn); return () => window.removeEventListener('fuse:save-active', fn); }, [handleSaveDesignations]);
 
   const confirmIngest = useCallback((confirmed: ConfirmedIngestItem[]) => {
     setStagedItems([]);

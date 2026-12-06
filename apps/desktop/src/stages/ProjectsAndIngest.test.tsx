@@ -858,4 +858,51 @@ describe('ProjectsView offline retry & FUSE tour', () => {
       expect(queryClient.isFetching()).toBe(0);
     });
   });
+
+  it('completes syncActiveModelMetadata on project reopen even when ProjectsView unmounts immediately (F-104)', async () => {
+    const user = userEvent.setup();
+    let resolveModels!: (res: Response) => void;
+    server.use(
+      http.get('*/api/v1/projects', () =>
+        HttpResponse.json([
+          buildProjectSummary({ id: 'C:/Data/reopened', name: 'Reopened Project', path: 'C:/Data/reopened' }),
+        ]),
+      ),
+      http.post('*/api/v1/projects/open', () =>
+        HttpResponse.json({
+          id: 'C:/Data/reopened',
+          name: 'Reopened Project',
+          path: 'C:/Data/reopened',
+          has_sources: true,
+          is_profiled: true,
+          is_normalized: true,
+          has_model: true,
+          has_predictions: true,
+          has_clusters: false,
+        }),
+      ),
+      http.get('*/api/v1/projects/config', () =>
+        HttpResponse.json(buildProjectConfig({ name: 'Reopened Project', link_mode: 'dedupe_only' })),
+      ),
+      http.get('*/api/v1/training/models', () => new Promise<Response>((r) => { resolveModels = r; })),
+    );
+
+    const view = renderWithProviders(<ProjectsView />);
+    const openBtn = await screen.findByRole('button', { name: 'Open' });
+    await user.click(openBtn);
+    await waitFor(() => expect(useUIStore.getState().selectedProject).toBe('C:/Data/reopened'));
+    await waitFor(() => expect(resolveModels).toBeTypeOf('function'));
+
+    // Simulate App.tsx switching away from ProjectsView upon project open
+    view.unmount();
+
+    await act(async () => {
+      resolveModels(HttpResponse.json({ rows: [buildModelVersionSummary({ version: 'v2', applied: true })] }));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(useUIStore.getState().projectMetadata?.activeModelVersion).toBe(2);
+      expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(true);
+    });
+  });
 });

@@ -1169,4 +1169,41 @@ describe('PreIngestPreviewModal stability across background loadSources updates'
     expect((screen.getByTestId('preview-unique-id-select') as HTMLSelectElement).value).toBe('custom_pk');
     expect((screen.getByTestId('preview-truth-col-select') as HTMLSelectElement).value).toBe('truth_col');
   });
+
+  it('ignores fuse:save-active in FilePickerIngest while activeModal is set (F-007)', async () => {
+    let truthPuts = 0;
+    seedProj('proj_picker_modal', { hasSources: true });
+    server.use(
+      http.get('*/api/v1/projects/config', () =>
+        HttpResponse.json(
+          buildProjectConfig({
+            sources: [{ name: 's1', path: 'C:/s1.csv', unique_id_col: 'id', truth_col: 'cluster', columns: ['id', 'cluster'] }],
+          }),
+        ),
+      ),
+      http.put('*/api/v1/sources/truth-column', () => {
+        truthPuts += 1;
+        return HttpResponse.json({ status: 'ok' });
+      }),
+    );
+
+    renderWithProviders(<FilePickerIngest />);
+    const truthInput = await screen.findByTestId('truth-column-input');
+    fireEvent.change(truthInput, { target: { value: 'truth_col_new' } });
+
+    useUIStore.getState().openModal('sql_console');
+    act(() => {
+      window.dispatchEvent(new CustomEvent('fuse:save-active'));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(truthPuts).toBe(0);
+
+    useUIStore.getState().closeModal();
+    act(() => {
+      window.dispatchEvent(new CustomEvent('fuse:save-active'));
+    });
+    await waitFor(() => expect(truthPuts).toBe(1));
+  });
 });

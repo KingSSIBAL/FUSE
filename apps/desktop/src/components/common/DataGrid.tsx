@@ -25,13 +25,14 @@ export function DataGrid<TData extends Record<string, unknown>>(props: DataGridP
   const totalPages = Math.max(1, Math.ceil(totalRows / safePageSize)), activePage = Math.min(Math.max(0, onPageChange !== undefined ? pageIndex : localPage), totalPages - 1);
   const changePage = (p: number) => { const c = Math.min(Math.max(0, p), totalPages - 1); if (containerRef.current) containerRef.current.scrollTop = 0; if (onPageChange === undefined) setLocalPage(c); onPageChange?.(c); };
   const handleSortingChange: OnChangeFn<SortingState> = (updater) => { (onSortingChange ?? setLocalSorting)(updater); changePage(0); };
-  const isServerPaged = (props.totalRows !== undefined && props.totalRows > safeData.length) || Boolean(onSortingChange);
+  const isServerPaged = (onPageChange !== undefined && props.totalRows !== undefined && props.totalRows > safeData.length) || Boolean(onSortingChange);
+  const canSortGrid = !isServerPaged || Boolean(onSortingChange);
 
-  const activeSorting = sortingProp ?? localSorting;
+  const activeSorting = sortingProp ?? (canSortGrid ? localSorting : []);
   const isSorted = activeSorting.length > 0;
   const isCappedBySort = isSorted && totalRows > maxOffsetCap;
 
-  const table = useReactTable({ data: safeData, columns: safeCols, manualSorting: Boolean(onSortingChange), state: { sorting: activeSorting }, onSortingChange: handleSortingChange, getCoreRowModel: getCoreRowModel(), getSortedRowModel: getSortedRowModel() });
+  const table = useReactTable({ data: safeData, columns: safeCols, enableSorting: canSortGrid, manualSorting: Boolean(onSortingChange), state: { sorting: activeSorting }, onSortingChange: handleSortingChange, getCoreRowModel: getCoreRowModel(), getSortedRowModel: getSortedRowModel() });
   const allRows = table.getRowModel().rows, offset = activePage * safePageSize;
   const rows = !isServerPaged && allRows.length > safePageSize ? allRows.slice(offset, offset + safePageSize) : allRows;
   const isVirt = rows.length > 100, colSpan = Math.max(safeCols.length, 1);

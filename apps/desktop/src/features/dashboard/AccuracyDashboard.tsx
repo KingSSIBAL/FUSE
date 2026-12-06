@@ -13,6 +13,7 @@ import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useReviewStore } from '@/state/useReviewStore';
 import { useUIStore } from '@/state/useUIStore';
+import { downloadBlob } from '@/lib/download';
 import { formatInt } from '@/lib/format';
 import { showToast } from '@/lib/toast';
 import {
@@ -102,17 +103,7 @@ export function AccuracyDashboard({
       const content = effFmt === 'md' ? res.markdown_report : res.html_report;
       const mime = effFmt === 'md' ? 'text/markdown;charset=utf-8' : 'text/html;charset=utf-8';
       const downloadName = `fuse_evaluation_report_v${cleanVer}.${effFmt}`;
-      if (typeof URL.createObjectURL === 'function') {
-        const blob = new Blob([content], { type: mime });
-        const objUrl = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = objUrl;
-        a.download = downloadName;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => { if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(objUrl); }, 1000);
-      }
+      downloadBlob(content, downloadName, mime);
       showToast.success(`Exported evaluation report to ${downloadName}.`);
     } catch (e: unknown) {
       if (!isStale()) showToast.problem('Failed to export evaluation report', e);

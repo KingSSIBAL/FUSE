@@ -23,7 +23,6 @@ import {
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { showToast } from '@/lib/toast';
-import { useUIStore } from '@/state/useUIStore';
 
 export type SurvivorshipStrategy =
   | 'medoid'
@@ -113,7 +112,8 @@ export function SurvivorshipEditor(): React.JSX.Element {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  const reqSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
+  const saveSeqRef = useRef(0);
 
   const applyResponse = useCallback((data: SurvivorshipConfigResponse) => {
     setConfig(data.config);
@@ -124,8 +124,9 @@ export function SurvivorshipEditor(): React.JSX.Element {
     setPreview(data.preview);
   }, []);
 
-  const { mountedRef, selectedProject } = useProjectGuard(() => {
-    reqSeqRef.current += 1;
+  const { selectedProject, captureGuard } = useProjectGuard(() => {
+    loadSeqRef.current += 1;
+    saveSeqRef.current += 1;
     setConfig(DEFAULT_CONFIG);
     setSourcePriorityText('');
     setFdGroupsText('');
@@ -138,19 +139,20 @@ export function SurvivorshipEditor(): React.JSX.Element {
 
   const loadConfig = useCallback(async () => {
     if (!client) return;
-    const seq = ++reqSeqRef.current;
-    const projId = useUIStore.getState().currentProjectId;
+    const isProjectStale = captureGuard();
+    const seq = ++loadSeqRef.current;
+    const isStale = () => isProjectStale() || seq !== loadSeqRef.current;
     setLoading(true);
     try {
       const data = unwrap(await getSurvivorshipConfigApiV1OutputsSurvivorshipGet(undefined, { client })) as unknown as SurvivorshipConfigResponse;
-      if (!mountedRef.current || seq !== reqSeqRef.current || useUIStore.getState().currentProjectId !== projId) return;
+      if (isStale()) return;
       applyResponse(data);
     } catch (e: unknown) {
-      if (mountedRef.current && seq === reqSeqRef.current) showToast.problem('Failed to load survivorship rules', e);
+      if (!isStale()) showToast.problem('Failed to load survivorship rules', e);
     } finally {
-      if (mountedRef.current && seq === reqSeqRef.current) setLoading(false);
+      if (!isStale()) setLoading(false);
     }
-  }, [applyResponse, client, mountedRef]);
+  }, [applyResponse, captureGuard, client]);
 
   useEffect(() => {
     void loadConfig();
@@ -158,8 +160,9 @@ export function SurvivorshipEditor(): React.JSX.Element {
 
   const handleSave = useCallback(async () => {
     if (!client) return;
-    const seq = ++reqSeqRef.current;
-    const projId = useUIStore.getState().currentProjectId;
+    const isProjectStale = captureGuard();
+    const seq = ++saveSeqRef.current;
+    const isStale = () => isProjectStale() || seq !== saveSeqRef.current;
     setSaving(true);
     const payload: SurvivorshipConfigPayload = {
       ...config,
@@ -168,15 +171,15 @@ export function SurvivorshipEditor(): React.JSX.Element {
     };
     try {
       const data = unwrap(await updateSurvivorshipConfigApiV1OutputsSurvivorshipPut(payload, undefined, { client })) as unknown as SurvivorshipConfigResponse;
-      if (!mountedRef.current || seq !== reqSeqRef.current || useUIStore.getState().currentProjectId !== projId) return;
+      if (isStale()) return;
       applyResponse(data);
       showToast.success('Golden-record survivorship rules saved.');
     } catch (e: unknown) {
-      if (mountedRef.current && seq === reqSeqRef.current) showToast.problem('Failed to save survivorship rules', e);
+      if (!isStale()) showToast.problem('Failed to save survivorship rules', e);
     } finally {
-      if (mountedRef.current && seq === reqSeqRef.current) setSaving(false);
+      if (!isStale()) setSaving(false);
     }
-  }, [applyResponse, client, config, fdGroupsText, mountedRef, sourcePriorityText]);
+  }, [applyResponse, captureGuard, client, config, fdGroupsText, sourcePriorityText]);
 
   const handleColumnStrategyChange = (col: string, nextVal: string | null) => {
     setConfig((prev) => {
@@ -202,6 +205,7 @@ export function SurvivorshipEditor(): React.JSX.Element {
             <Badge
               size="xs"
               color={totalConflicts > 0 ? 'yellow' : 'teal'}
+              leftSection={totalConflicts > 0 ? <AlertTriangle size={11} aria-hidden="true" /> : <CheckCircle2 size={11} aria-hidden="true" />}
               data-testid="survivorship-conflict-badge"
             >
               {totalConflicts} conflict{totalConflicts === 1 ? '' : 's'} in preview

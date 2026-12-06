@@ -31,7 +31,7 @@ import { queryKeys } from '@/api/queryKeys';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
 import { useReviewStore } from '@/state/useReviewStore';
-import { clampSeed, closeActiveWorkspace, useUIStore, persistLinkModeChange, persistSeedChange, type LinkMode, type PipelineStage, type ProjectMetadata } from '@/state/useUIStore';
+import { clampSeed, closeActiveWorkspace, getProjectStateEpoch, useUIStore, persistLinkModeChange, persistSeedChange, type LinkMode, type PipelineStage, type ProjectMetadata } from '@/state/useUIStore';
 import { syncActiveModelMetadata } from '@/hooks/useJobEventSync';
 import { IntroDialog } from '@/components/onboarding/IntroDialog';
 import { PipelineVisualizer } from '@/components/pipeline/PipelineVisualizer';
@@ -214,7 +214,8 @@ export function useProjectsLoader(client: ApiClient | null) {
         ...(typeof totalRows === 'number' ? { totalRows } : {}),
       };
       activateWorkspace(queryClient, meta, 'sources');
-      void syncActiveModelMetadata(client, isStale);
+      const openEpoch = getProjectStateEpoch();
+      void syncActiveModelMetadata(client, () => getProjectStateEpoch() !== openEpoch || useUIStore.getState().selectedProject !== meta.id);
       syncReviewer(cfg?.default_reviewer);
       for (const [k, entry] of Object.entries(stg?.stages ?? {})) {
         const feStage = STAGE_MAP[k];

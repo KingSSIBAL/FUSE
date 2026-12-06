@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Alert, Badge, Button, Group, Modal, Paper, SimpleGrid, Slider, Stack, Table, Text } from '@mantine/core';
-import { AlertTriangle, GitCommitHorizontal, Sliders } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, GitCommitHorizontal, ShieldAlert, Sliders } from 'lucide-react';
 import type { ColumnDef } from '@tanstack/react-table';
 import { useQuery } from '@tanstack/react-query';
 import { ApiError, unwrap } from '@/api/client';
@@ -14,13 +14,25 @@ import { useEngine } from '@/context/EngineContext';
 import { formatInt, formatProb, formatWeight } from '@/lib/format';
 import { useUIStore } from '@/state/useUIStore';
 
-const maxstColor = (v: number): string => (
+const maxstTier = (v: number): { color: string; label: string; kind: 'high' | 'med' | 'low' } => (
   v >= 0.85
-    ? 'var(--mantine-color-teal-text)'
+    ? { color: 'var(--mantine-color-teal-text)', label: 'High', kind: 'high' }
     : v >= 0.5
-      ? 'var(--mantine-color-yellow-text)'
-      : 'var(--mantine-color-orange-text)'
+      ? { color: 'var(--mantine-color-yellow-text)', label: 'Med', kind: 'med' }
+      : { color: 'var(--mantine-color-orange-text)', label: 'Low', kind: 'low' }
 );
+
+function MaxstConfidenceValue({ value, testId }: { value: number; testId?: string | undefined }): React.JSX.Element {
+  const tier = maxstTier(value);
+  const Icon = tier.kind === 'high' ? CheckCircle2 : tier.kind === 'med' ? AlertTriangle : ShieldAlert;
+  return (
+    <Group gap={4} wrap="nowrap" justify="flex-end" style={{ color: tier.color }} {...(testId ? { 'data-testid': testId } : {})}>
+      <Icon size={12} aria-hidden="true" />
+      <Text span size="xs" fw={600} ff="monospace" className="tabular-nums">{formatProb(value)}</Text>
+      <Text span size="xs" fw={600}>({tier.label})</Text>
+    </Group>
+  );
+}
 
 export interface ClusterMetrics {
   total_clusters?: number | undefined; singletons?: number | undefined; multi_record_clusters?: number | undefined; total_records?: number | undefined;
@@ -172,7 +184,7 @@ export function ClusterExplorer({
       cell: (i) => {
         const raw = i.getValue<number | null | undefined>() ?? suspiciousById.get(i.row.original.cluster_id)?.maxstConfidence ?? null;
         if (typeof raw !== 'number' || !Number.isFinite(raw)) return <Text size="xs" c="dimmed">—</Text>;
-        return <Text size="xs" fw={600} ff="monospace" className="tabular-nums" style={{ color: maxstColor(raw) }} data-testid="maxst-confidence-cell">{formatProb(raw)}</Text>;
+        return <MaxstConfidenceValue value={raw} testId="maxst-confidence-cell" />;
       },
     },
     {
@@ -185,9 +197,9 @@ export function ClusterExplorer({
         const bridges = susp?.bridgeEdges.length ?? 0;
         return (
           <Group gap={4}>
-            {isHairball ? <Badge color="orange" size="xs" data-testid="hairball-warning-badge">Oversized Hairball</Badge> : (!isKtruss ? 'Normal' : null)}
-            {isKtruss && <Badge color="orange" variant="light" size="xs" data-testid="ktruss-hairball-badge">k-Truss / Fiedler</Badge>}
-            {bridges > 0 && <Badge color="teal" size="xs" variant="light">{formatInt(bridges)} Bridge{bridges === 1 ? '' : 's'}</Badge>}
+            {isHairball ? <Badge color="orange" size="xs" leftSection={<AlertTriangle size={11} aria-hidden="true" />} data-testid="hairball-warning-badge">Oversized Hairball</Badge> : (!isKtruss ? 'Normal' : null)}
+            {isKtruss && <Badge color="orange" variant="light" size="xs" leftSection={<AlertTriangle size={11} aria-hidden="true" />} data-testid="ktruss-hairball-badge">k-Truss / Fiedler</Badge>}
+            {bridges > 0 && <Badge color="teal" size="xs" variant="light" leftSection={<GitCommitHorizontal size={11} aria-hidden="true" />}>{formatInt(bridges)} Bridge{bridges === 1 ? '' : 's'}</Badge>}
           </Group>
         );
       },
@@ -298,7 +310,7 @@ export function ClusterExplorer({
                   <Table.Td ta="right" ff="monospace" className="tabular-nums">{formatInt(sc.size)}</Table.Td>
                   <Table.Td ta="right" ff="monospace" className="tabular-nums">{formatProb(sc.density)}</Table.Td>
                   <Table.Td ta="right" ff="monospace" className="tabular-nums">
-                    {sc.maxstConfidence !== null ? <span style={{ color: maxstColor(sc.maxstConfidence) }}>{formatProb(sc.maxstConfidence)}</span> : '—'}
+                    {sc.maxstConfidence !== null ? <MaxstConfidenceValue value={sc.maxstConfidence} /> : '—'}
                   </Table.Td>
                   <Table.Td>
                     <Group gap={4} wrap="wrap">

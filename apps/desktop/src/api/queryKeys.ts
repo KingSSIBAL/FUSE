@@ -14,6 +14,10 @@ export const queryKeys = {
   profile: { all: ['profile'] as const },
   normalize: { all: ['normalize'] as const, macros: () => ['normalize', 'macros'] as const },
   blocking: { all: ['blocking'] as const },
+  comparisons: {
+    all: ['comparisons'] as const,
+    list: (projectId?: string | null) => (projectId !== undefined ? (['comparisons', 'list', projectId] as const) : (['comparisons', 'list'] as const)),
+  },
   training: { all: ['training'] as const, models: (offset = 0, limit = 50) => ['training', 'models', { offset, limit }] as const },
   predict: { all: ['predict'] as const, status: () => ['predict', 'status'] as const },
   review: { all: ['review'] as const, rounds: () => ['review', 'rounds'] as const },

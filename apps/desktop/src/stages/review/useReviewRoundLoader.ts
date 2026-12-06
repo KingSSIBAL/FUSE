@@ -1,8 +1,8 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import { useShallow } from 'zustand/react/shallow';
-import { unwrap, waitForJob, type ApiClient, type EngineEndpoint } from '@/api/client';
-import { activateModelApiV1TrainingModelsVersionApplyPost, autoLabelRoundApiV1ReviewRoundsRoundIdAutoLabelPost, cancelJobApiV1JobsJobIdCancelPost, createLabelSetApiV1ReviewLabelSetsPost, createReviewRoundApiV1ReviewRoundsPost, getDashboardKpisApiV1DashboardKpisGet, getProjectConfigApiV1ProjectsConfigGet, listLabelSetsApiV1ReviewLabelSetsGet, listModelsApiV1TrainingModelsGet, listReviewRoundsApiV1ReviewRoundsGet, previewScoredPairsApiV1PredictPairsGet, submitClusteringApiV1PredictClusterPost, submitLabelApiV1ReviewLabelsPost, submitPredictApiV1PredictPost, updateRoundCursorApiV1ReviewRoundsRoundIdCursorPut } from '@/api/generated/endpoints';
+import { unwrap, type ApiClient, type EngineEndpoint } from '@/api/client';
+import { activateModelApiV1TrainingModelsVersionApplyPost, autoLabelRoundApiV1ReviewRoundsRoundIdAutoLabelPost, createLabelSetApiV1ReviewLabelSetsPost, createReviewRoundApiV1ReviewRoundsPost, getDashboardKpisApiV1DashboardKpisGet, getProjectConfigApiV1ProjectsConfigGet, listLabelSetsApiV1ReviewLabelSetsGet, listModelsApiV1TrainingModelsGet, listReviewRoundsApiV1ReviewRoundsGet, previewScoredPairsApiV1PredictPairsGet, submitLabelApiV1ReviewLabelsPost, updateRoundCursorApiV1ReviewRoundsRoundIdCursorPut } from '@/api/generated/endpoints';
 import type {
   ReviewCursorUpdateRequestStatus,
   ReviewLabelSubmitRequestQueueSource,
@@ -30,6 +30,7 @@ import {
   type CandidatePair,
 } from '@/state/useReviewStore';
 import { invalidateMatchingCaches, useUIStore } from '@/state/useUIStore';
+import { PredictClusterJobError, runPredictAndClusterPipeline } from '@/stages/matching/predictClusterPipeline';
 
 type ReviewRoundItem = ReviewRoundDetailResponse & { round_number?: number | undefined; current_f1?: number | undefined };
 interface CiBounds { lower: number; upper: number; half_width?: number | undefined; }
@@ -69,19 +70,9 @@ const extractModelF1 = (m: ModelSummaryItem | undefined): number | undefined => 
 const getExistingLabel = (st: ReturnType<typeof useReviewStore.getState>, uL: string, uR: string, sL?: string, sR?: string) =>
   st.labelsByPairKey[generatePairKey(uL, uR, sL, sR)] ?? st.labelsByPairKey[generatePairKey(uR, uL, sR, sL)];
 
-const resumedIdxByRound = new Map<string, number>();
-const priorLabeledByRound = new Map<string, number | null>();
-const decidedIdxByRound = new Map<string, ReadonlySet<number> | null>();
 const resumeKey = (projectId: string | null | undefined, roundId: string | null | undefined): string => `${projectId ?? ''}:${roundId ?? ''}`;
-const clearResumeMaps = (rk?: string): void => {
-  if (rk === undefined) { resumedIdxByRound.clear(); priorLabeledByRound.clear(); decidedIdxByRound.clear(); }
-  else { resumedIdxByRound.delete(rk); priorLabeledByRound.delete(rk); decidedIdxByRound.delete(rk); }
-};
 
-useUIStore.subscribe((s, p) => { if (s.currentProjectId !== p.currentProjectId) clearResumeMaps(); });
-useReviewStore.subscribe((s, p) => { if (p.activeRoundId && s.activeRoundId !== p.activeRoundId) clearResumeMaps(resumeKey(useUIStore.getState().currentProjectId, p.activeRoundId)); });
-
-const countCompletedPairs = (pairs: readonly CandidatePair[], resumedIdx: number, priorLabeled?: number | null, decidedIdx?: ReadonlySet<number> | null): number => {
+export const countCompletedPairs = (pairs: readonly CandidatePair[], resumedIdx: number, priorLabeled?: number | null, decidedIdx?: ReadonlySet<number> | null): number => {
   const st = useReviewStore.getState();
   if (decidedIdx) return pairs.filter((p, i) => decidedIdx.has(i) || Boolean(getExistingLabel(st, p.uid_l, p.uid_r, p.src_l, p.src_r))).length;
   if (priorLabeled == null) return pairs.filter((p, i) => i < resumedIdx || Boolean(getExistingLabel(st, p.uid_l, p.uid_r, p.src_l, p.src_r))).length;
@@ -111,9 +102,10 @@ export function useReviewSession(p: {
   const lastSubmissionError = useReviewStore((s) => (s.submissionErrors.length > 0 ? (s.submissionErrors[s.submissionErrors.length - 1]?.error ?? 'Unknown') : null));
 
   const initKey = resumeKey(useUIStore.getState().currentProjectId, activeRoundId);
-  const resumedIdxRef = useRef(resumedIdxByRound.get(initKey) ?? 0);
-  const priorLabeledRef = useRef<number | null>(priorLabeledByRound.get(initKey) ?? null);
-  const decidedIdxRef = useRef<ReadonlySet<number> | null>(decidedIdxByRound.get(initKey) ?? null);
+  const initSaved = useReviewStore.getState().roundResumeByKey[initKey];
+  const resumedIdxRef = useRef(initSaved?.resumedIdx ?? 0);
+  const priorLabeledRef = useRef<number | null>(initSaved?.priorLabeled ?? null);
+  const decidedIdxRef = useRef<ReadonlySet<number> | null>(initSaved?.decidedIdx ? new Set(initSaved.decidedIdx) : null);
   const prevProjRef = useRef(useUIStore.getState().currentProjectId);
   const preferredRoundIdRef = useRef<string | null>(null), preferHoldoutRef = useRef(false);
   const startingRoundRef = useRef(false), autoLabelingRef = useRef(false), applyingRef = useRef(false);
@@ -134,7 +126,7 @@ export function useReviewSession(p: {
     startingRoundRef.current = false; autoLabelingRef.current = false; applyingRef.current = false;
     setIsStartingRound(false); setIsAutoLabeling(false); setIsApplying(false);
     if (prevProjRef.current === curProj) return;
-    clearResumeMaps(resumeKey(prevProjRef.current, useReviewStore.getState().activeRoundId));
+    useReviewStore.getState().clearRoundResumeState(resumeKey(prevProjRef.current, useReviewStore.getState().activeRoundId));
     prevProjRef.current = curProj;
     preferredRoundIdRef.current = null; preferHoldoutRef.current = false;
     resumedIdxRef.current = 0; priorLabeledRef.current = null; decidedIdxRef.current = null;
@@ -178,7 +170,7 @@ export function useReviewSession(p: {
       if (isStale()) return;
       preferredRoundIdRef.current = createdRound?.id ?? null; preferHoldoutRef.current = false;
       const prevRoundId = useReviewStore.getState().activeRoundId;
-      if (prevRoundId) clearResumeMaps(resumeKey(reqProject, prevRoundId));
+      if (prevRoundId) useReviewStore.getState().clearRoundResumeState(resumeKey(reqProject, prevRoundId));
       resumedIdxRef.current = 0; priorLabeledRef.current = null; decidedIdxRef.current = null;
       useReviewStore.getState().resetReviewStore(); setRefreshKey((k) => k + 1);
     } catch (e: unknown) { if (!isStale()) setRoundsError(e instanceof Error ? e.message : String(e)); }
@@ -285,21 +277,30 @@ export function useReviewSession(p: {
             })
             .catch(() => {});
         }
-        const { candidatePairs: curPairs, activeRoundId: curRoundId, activePairIndex: curIdx } = useReviewStore.getState();
+        const { candidatePairs: curPairs, activeRoundId: curRoundId, activePairIndex: curIdx, roundResumeByKey } = useReviewStore.getState();
         const rKey = resumeKey(currentProjectId, active.id);
-        const savedIdx = resumedIdxByRound.get(rKey), savedPrior = priorLabeledByRound.get(rKey), savedDec = decidedIdxByRound.get(rKey);
-        if (savedIdx !== undefined) resumedIdxRef.current = savedIdx;
-        if (savedPrior !== undefined) priorLabeledRef.current = savedPrior;
-        if (savedDec !== undefined) decidedIdxRef.current = savedDec;
+        const savedResume = roundResumeByKey[rKey];
+        if (savedResume) {
+          resumedIdxRef.current = savedResume.resumedIdx;
+          priorLabeledRef.current = savedResume.priorLabeled;
+          decidedIdxRef.current = savedResume.decidedIdx ? new Set(savedResume.decidedIdx) : null;
+        }
         const rawDecList = (active.metrics_delta as Record<string, unknown> | null | undefined)?.['decided_indices'];
         const rawDec = Array.isArray(rawDecList) ? new Set(rawDecList.filter((x): x is number => typeof x === 'number')) : null;
         if (curRoundId === active.id && curPairs.length > 0) {
           if (rawLabeled !== null || rawDec !== null) {
             const nextPrior = rawLabeled !== null ? Math.max(priorLabeledRef.current ?? 0, Math.min(rawLabeled, curPairs.length)) : (priorLabeledRef.current ?? 0);
-            if (typeof active.current_index === 'number' && active.current_index > resumedIdxRef.current) { resumedIdxRef.current = Math.min(active.current_index, curPairs.length); resumedIdxByRound.set(rKey, resumedIdxRef.current); }
-            priorLabeledRef.current = nextPrior; priorLabeledByRound.set(rKey, nextPrior);
-            if (rawDec !== null) { decidedIdxRef.current = rawDec; decidedIdxByRound.set(rKey, rawDec); }
+            if (typeof active.current_index === 'number' && active.current_index > resumedIdxRef.current) {
+              resumedIdxRef.current = Math.min(active.current_index, curPairs.length);
+            }
+            priorLabeledRef.current = nextPrior;
+            if (rawDec !== null) decidedIdxRef.current = rawDec;
             const effDec = rawDec ?? decidedIdxRef.current;
+            useReviewStore.getState().setRoundResumeState(rKey, {
+              resumedIdx: resumedIdxRef.current,
+              priorLabeled: nextPrior,
+              decidedIdx: effDec ? Array.from(effDec) : null,
+            });
             const moveCur = effDec?.has(curIdx) && typeof active.current_index === 'number' ? { activePairIndex: Math.min(active.current_index, curPairs.length - 1) } : {};
             useReviewStore.setState({ ...moveCur, labelledCount: countCompletedPairs(curPairs, resumedIdxRef.current, nextPrior, effDec) });
           }
@@ -329,7 +330,11 @@ export function useReviewSession(p: {
         resumedIdxRef.current = Math.min(rawIdx, pairs.length);
         priorLabeledRef.current = rawLabeled !== null ? Math.min(rawLabeled, pairs.length) : null;
         decidedIdxRef.current = rawDec;
-        resumedIdxByRound.set(rKey, resumedIdxRef.current); priorLabeledByRound.set(rKey, priorLabeledRef.current); decidedIdxByRound.set(rKey, rawDec);
+        useReviewStore.getState().setRoundResumeState(rKey, {
+          resumedIdx: resumedIdxRef.current,
+          priorLabeled: priorLabeledRef.current,
+          decidedIdx: rawDec ? Array.from(rawDec) : null,
+        });
         if ((activeHoldout || anyInProgressHo) && !useReviewStore.getState().hideScores) useReviewStore.setState({ hideScores: true });
         useReviewStore.getState().setActiveRound(active.id, active.label_set_id, rawIds, activeHoldout ? 'holdout' : 'uncertain', idx, knownSources);
         useReviewStore.getState().setCandidatePairs(pairs, idx);
@@ -369,6 +374,7 @@ export function useReviewSession(p: {
     recordId: ticketRecordId, modelVersion: activeModelVer, roundId: activeRoundId,
     queueSource: isBridgeMode ? 'bridge' : undefined, bridgeId: isBridgeMode ? activeBridgeId : undefined,
     scoresVisible, currentProjectId,
+    remountKey: isFocusMode ? 'focus' : `inline:${currentTab}`,
     enabled: (isFocusMode || currentTab === 'queue') && (isBridgeMode || Boolean(roundsError) || !activeRoundId || activeRoundData?.id === activeRoundId),
   });
   const expectedOrigin = useMemo(() => {
@@ -385,8 +391,7 @@ export function useReviewSession(p: {
   const tryCompleteRound = useCallback((roundId: string | null) => {
     const latest = useReviewStore.getState(), total = latest.candidatePairs.length;
     if (roundId && latest.activeRoundId === roundId && total > 0 && latest.labelledCount >= total && Object.keys(latest.pendingSubmissions).length === 0) {
-      const rk = resumeKey(useUIStore.getState().currentProjectId, roundId);
-      resumedIdxByRound.delete(rk); priorLabeledByRound.delete(rk);
+      useReviewStore.getState().clearRoundResumeState(resumeKey(useUIStore.getState().currentProjectId, roundId));
       syncCursor({ current_index: total, status: 'completed' });
       void qc?.invalidateQueries({ queryKey: queryKeys.dashboard.all });
       void qc?.invalidateQueries({ queryKey: queryKeys.charts.all });
@@ -406,7 +411,7 @@ export function useReviewSession(p: {
   const advanceNext = () => { if (!useReviewStore.getState().nextPair()) tryCompleteRound(useReviewStore.getState().activeRoundId); else syncCursor(); };
   const advancePrev = () => { if (useReviewStore.getState().prevPair()) syncCursor(); };
 
-  const persistEntry = useCallback(async (e: ValidatedLabelEntry, ts?: number) => {
+  const persistEntry = useCallback(async (e: Omit<ValidatedLabelEntry, 'scores_visible'> & { scores_visible?: boolean | undefined }, ts?: number) => {
     const reqProject = useUIStore.getState().currentProjectId;
     const state = useReviewStore.getState(), holdoutNow = state.queueSource === 'holdout', bridgeNow = state.queueSource === 'bridge', blindNow = holdoutNow || isBlindLocked;
     let labelSetId = state.activeLabelSetId;
@@ -499,8 +504,6 @@ export function useReviewSession(p: {
     const guard = seqRef.current, act = ++applyModelSeqRef.current, reqProject = useUIStore.getState().currentProjectId;
     const isStale = () => !mountedRef.current || guard !== seqRef.current || act !== applyModelSeqRef.current || useUIStore.getState().currentProjectId !== reqProject;
     const ver = String(activeRoundData?.model_out_version ?? activeRoundData?.model_in_version ?? useUIStore.getState().projectMetadata?.activeModelVersion ?? '1').replace(/^v/i, '') || '1';
-    let predJobId: string | null = null, clustJobId: string | null = null;
-    const cancelJobs = () => { for (const id of [clustJobId, predJobId]) if (id && client) void cancelJobApiV1JobsJobIdCancelPost(id, { client }).catch(() => {}); };
     applyingRef.current = true; setIsApplying(true);
     try {
       const res = client ? unwrap(await activateModelApiV1TrainingModelsVersionApplyPost(`v${ver}`, { client })) : null;
@@ -511,23 +514,19 @@ export function useReviewSession(p: {
       markDownstreamStale('review', `Model v${ver} applied from clerical review`);
       if (client) {
         const th = cleanTw ?? 2.4, method = useUIStore.getState().projectMetadata?.linkMode === 'link_only' ? 'single_best_links' : 'connected_components';
-        const pred = unwrap(await submitPredictApiV1PredictPost({ model_version: `v${ver}`, mode: 'full', threshold_match_weight: th }, { client }));
-        predJobId = pred.job_id;
-        if (isStale()) { cancelJobs(); return; }
-        useJobStore.getState().selectJob(pred.job_id);
-        useJobProgressStore.getState().updateProgress({ jobId: pred.job_id, progress: 0, status: 'queued' });
-        await waitForJob(client, pred.job_id, isStale);
-        predJobId = null;
-        if (isStale()) return;
-        const clust = unwrap(await submitClusteringApiV1PredictClusterPost({ model_version: `v${ver}`, threshold_match_weight: th, auto_threshold: false, method, ties_method: 'lowest_id', hairball_node_cutoff: 500 }, { client }));
-        clustJobId = clust.job_id;
-        if (isStale()) { cancelJobs(); return; }
-        useJobStore.getState().selectJob(clust.job_id);
-        useJobProgressStore.getState().updateProgress({ jobId: clust.job_id, progress: 0, status: 'queued' });
-        await waitForJob(client, clust.job_id, isStale);
-        clustJobId = null;
-        if (isStale()) return;
-        useJobProgressStore.getState().updateProgress({ jobId: clust.job_id, progress: 1, status: 'done' });
+        const result = await runPredictAndClusterPipeline({
+          client,
+          modelVersion: `v${ver}`,
+          threshold: th,
+          autoThreshold: false,
+          clusterMethod: method,
+          tiesMethod: 'lowest_id',
+          hairballNodeCutoff: 500,
+          selectJobsInStore: true,
+          markClusterDoneInProgress: true,
+          isStale,
+        });
+        if (result.cancelled || isStale()) return;
         useUIStore.getState().updateProjectMetadata({ hasPredictions: true, hasClusters: true, ...(cleanTw !== undefined ? { decisionThreshold: cleanTw } : {}) });
         useUIStore.getState().setStageStatus('matching', 'done');
         if (useUIStore.getState().isStageUnlocked('outputs')) useUIStore.getState().setStageStatus('outputs', 'ready');
@@ -536,10 +535,10 @@ export function useReviewSession(p: {
       }
       invalidateMatchingCaches(qc);
     } catch (e: unknown) {
-      cancelJobs();
       if (!isStale()) {
-        const activeId = clustJobId ?? predJobId;
-        const st = (e as { status?: string } | null)?.status;
+        const jobErr = e instanceof PredictClusterJobError ? e : null;
+        const activeId = jobErr?.jobId ?? null;
+        const st = jobErr?.jobStatus ?? (e as { status?: string } | null)?.status;
         const termStatus = st === 'cancelled' || st === 'interrupted' ? st : 'failed';
         if (activeId) useJobProgressStore.getState().updateProgress({ jobId: activeId, progress: 0, status: termStatus });
         setRoundsError(e instanceof Error ? e.message : String(e));

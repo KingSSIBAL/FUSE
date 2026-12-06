@@ -15,6 +15,7 @@ import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useUIStore } from '@/state/useUIStore';
 import { markDownstreamStale } from '@/lib/columnUtils';
+import { downloadBlob } from '@/lib/download';
 import { showToast } from '@/lib/toast';
 
 export interface SynonymEntry {
@@ -178,15 +179,7 @@ function useLibraries(client: ApiClient | null) {
       const csvData = unwrap(await exportLibraryCsvApiV1LibrariesExportCsvGet(undefined, { client, headers: { Accept: 'text/csv' } }));
       const csvText = typeof csvData === 'string' ? csvData : '';
       if (isStale()) return;
-      const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8' });
-      const objUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = objUrl;
-      a.download = 'library_all.csv';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+      downloadBlob(csvText, 'library_all.csv', 'text/csv;charset=utf-8');
       showToast.success('Exported synonym library CSV.');
     } catch (err: unknown) {
       if (!isStale()) showToast.problem('Failed to export library CSV', err);

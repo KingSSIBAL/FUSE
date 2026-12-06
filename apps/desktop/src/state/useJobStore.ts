@@ -24,6 +24,7 @@ const isNewerTs = (nextTs?: string | null, prevTs?: string | null): boolean => {
   return Number.isFinite(a) && Number.isFinite(b) ? a > b : nextTs > prevTs;
 };
 const INITIAL: JobStoreState = { jobs: {}, activeJobId: null, activeJobIds: [], recentJobIds: [], isDrawerOpen: false, activeFilter: 'all', selectedJobId: null, isLowMemory: false };
+let storeClearSeq = 0;
 
 function nextItem(ex: JobItemState | undefined, ev: JobEventEnvelope, ts: string): JobItemState | null {
   if (!ev.job_id || !EVENTS.has(ev.event_type)) return null;
@@ -53,8 +54,9 @@ export const useJobStore = create<JobStoreState & JobStoreActions>()((set, get) 
   ...INITIAL,
   setDrawerOpen: (isDrawerOpen) => { if (!isDrawerOpen && get().isDrawerOpen) restoreBarFocus(); set({ isDrawerOpen }); },
   toggleDrawer: () => { if (get().isDrawerOpen) restoreBarFocus(); set((s) => ({ isDrawerOpen: !s.isDrawerOpen })); },
-  setFilter: (activeFilter) => set({ activeFilter }), selectJob: (selectedJobId) => set({ selectedJobId }), dismissLowMemoryAlert: () => set({ isLowMemory: false }), resetJobStore: () => set(INITIAL),
-  clearJobs: () => set({ jobs: {}, activeJobId: null, activeJobIds: [], recentJobIds: [], selectedJobId: null }),
+  setFilter: (activeFilter) => set({ activeFilter }), selectJob: (selectedJobId) => set({ selectedJobId }), dismissLowMemoryAlert: () => set({ isLowMemory: false }),
+  resetJobStore: () => { storeClearSeq += 1; set(INITIAL); },
+  clearJobs: () => { storeClearSeq += 1; set({ jobs: {}, activeJobId: null, activeJobIds: [], recentJobIds: [], selectedJobId: null }); },
   setJobCancelling: (id, v) => set((s) => (s.jobs[id] ? { jobs: { ...s.jobs, [id]: { ...s.jobs[id], isCancelling: v } } } : s)),
   setJobResuming: (id, v) => set((s) => (s.jobs[id] ? { jobs: { ...s.jobs, [id]: { ...s.jobs[id], isResuming: v } } } : s)),
   clearCompletedJobs: () => set((s) => { const jobs = Object.fromEntries(Object.entries(s.jobs).filter(([, j]) => j.status !== 'completed' && j.status !== 'done' && j.status !== 'cancelled')); return { jobs, activeJobIds: s.activeJobIds.filter((id) => id in jobs), recentJobIds: s.recentJobIds.filter((id) => id in jobs), activeJobId: s.activeJobId && s.activeJobId in jobs ? s.activeJobId : null, selectedJobId: s.selectedJobId && s.selectedJobId in jobs ? s.selectedJobId : null }; }),
@@ -62,8 +64,9 @@ export const useJobStore = create<JobStoreState & JobStoreActions>()((set, get) 
     const newlyTerminated: HydratedTerminatedJob[] = [];
     set((s) => {
       const jobs: Record<string, JobItemState> = {}, activeJobIds: string[] = [], recent: string[] = [];
+      const rawIds = new Set(rawJobs.map((r) => r.id));
       for (const [id, ex] of Object.entries(s.jobs)) {
-        if (!isTerm(ex.status)) {
+        if (!isTerm(ex.status) && rawIds.has(id)) {
           jobs[id] = ex;
           activeJobIds.push(id);
         }
@@ -162,7 +165,22 @@ export const selectQueuedCount = (s: JobStoreState): number => s.activeJobIds.fi
 export const selectFilteredJobs = (s: JobStoreState): JobItemState[] => { const u = Array.from(new Map([...s.activeJobIds, ...s.recentJobIds].map((id) => s.jobs[id]).filter((j): j is JobItemState => Boolean(j)).map((j) => [j.id, j])).values()); return s.activeFilter === 'running' ? u.filter((j) => j.status === 'running' || j.status === 'queued') : s.activeFilter === 'completed' ? u.filter((j) => j.status === 'completed' || j.status === 'done') : s.activeFilter === 'failed' ? u.filter((j) => j.status === 'failed' || j.status === 'cancelled' || j.status === 'interrupted') : u; };
 
 registerJobWatcher((jobId, onUpdate) => {
-  const snap = () => { const j = useJobStore.getState().jobs[jobId]; if (j) onUpdate({ status: j.status, error: j.error ?? j.message, data: j.data }); };
+  let wasSeen = Boolean(useJobStore.getState().jobs[jobId]);
+  let lastClearSeq = storeClearSeq;
+  const snap = () => {
+    if (storeClearSeq !== lastClearSeq) {
+      lastClearSeq = storeClearSeq;
+      onUpdate({ cleared: true });
+      return;
+    }
+    const j = useJobStore.getState().jobs[jobId];
+    if (j) {
+      wasSeen = true;
+      onUpdate({ status: j.status, error: j.error ?? j.message, data: j.data });
+    } else if (wasSeen) {
+      onUpdate({ cleared: true });
+    }
+  };
   snap();
   return useJobStore.subscribe(snap);
 });
