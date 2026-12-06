@@ -406,3 +406,180 @@ async def test_outputs_survivorship_get_and_put_unit(client: Any, temp_project_s
     assert r1.status_code == 200
     assert r1.json()["config"] == payload
     assert temp_project_store.read_config()["survivorship"] == payload
+
+
+def test_golden_records_chunked_streaming_and_bounded_memory(temp_project_store: Any) -> None:
+    """Verify F-075: Golden Records streams chunks across >1000 clusters with singleton SQL fast path and bounded Python heap."""
+    import threading
+    import tracemalloc
+
+    from fused_engine.export import run_export_job
+    from fused_engine.jobs.context import JobContext
+    from fused_engine.schemas import SurvivorshipConfig
+
+    con = temp_project_store.get_duckdb_connection()
+    # 1,250 multi-record clusters (2 rows each, with name conflict on even clusters) + 500 singletons = 1,750 clusters
+    con.execute(
+        """
+        CREATE TABLE clusters AS
+        SELECT 'mc_' || printf('%04d', i) AS cluster_id, 'u_' || (2 * i)::VARCHAR AS unique_id, 'a' AS source_dataset, 'Alice_' || i::VARCHAR AS name FROM range(1250) t(i)
+        UNION ALL
+        SELECT 'mc_' || printf('%04d', i) AS cluster_id, 'u_' || (2 * i + 1)::VARCHAR AS unique_id, 'b' AS source_dataset,
+               CASE WHEN i % 2 = 0 THEN 'Alicia_' || i::VARCHAR ELSE 'Alice_' || i::VARCHAR END AS name FROM range(1250) t(i)
+        UNION ALL
+        SELECT 'sg_' || printf('%04d', i) AS cluster_id, 's_' || i::VARCHAR AS unique_id, 'a' AS source_dataset, 'Solo_' || i::VARCHAR AS name FROM range(500) t(i)
+        """
+    )
+    cfg = temp_project_store.read_config()
+    cfg["survivorship"] = SurvivorshipConfig(enabled=True, default_strategy="source_priority", source_priority=["a", "b"], conflict_audit=True).model_dump(mode="json")
+    temp_project_store.write_config(cfg)
+
+    tracemalloc.start()
+    try:
+        out = run_export_job(JobContext("j_f075", "export", {"export_type": "golden_records", "format": "parquet", "destination_path": "f075.parquet"}, temp_project_store, threading.Event()))
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    cnt, sg_cnt, conf_cnt = con.execute(f"SELECT COUNT(*), SUM(CASE WHEN cluster_size = 1 THEN 1 ELSE 0 END), SUM(CASE WHEN conflict_count > 0 THEN 1 ELSE 0 END) FROM read_parquet('{out.as_posix()}')").fetchone() or (0, 0, 0)
+    assert (cnt, sg_cnt, conf_cnt) == (1750, 500, 625)
+    lineage = json.loads(out.with_name(f"{out.name}.lineage.json").read_text(encoding="utf-8"))
+    assert lineage["golden_clusters_count"] == 1750
+    assert lineage["conflicted_clusters_count"] == 625
+    assert peak_bytes < 10 * 1024 * 1024
+
+
+def test_posterior_mi_duckdb_components_and_bounded_memory(temp_project_store: Any) -> None:
+    """Verify F-076: Posterior MI computes multi-hop connected components & Rubin estimands in DuckDB with O(1) Python heap."""
+    import threading
+    import tracemalloc
+
+    from fused_engine.export import run_export_job
+    from fused_engine.jobs.context import JobContext
+
+    con = temp_project_store.get_duckdb_connection()
+    # Deterministic chain u1-u2-u3-u4 (p=1.0), pair u5-u6 (p=1.0), singleton u7, plus out-of-clusters edge u1-u999
+    con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, name VARCHAR)")
+    con.executemany("INSERT INTO clusters VALUES (?, ?, ?)", [(f"c{i}", f"u{i}", f"N{i}") for i in range(1, 8)])
+    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)")
+    con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", [("u1", "u2", 1.0), ("u2", "u3", 1.0), ("u3", "u4", 1.0), ("u5", "u6", 1.0), ("u1", "u999", 1.0), ("u4", "u7", 0.0)])
+
+    out = run_export_job(JobContext("j_f076_det", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "f076_det.parquet", "mi_imputations": 4}, temp_project_store, threading.Event()))
+    imp1 = dict(con.execute(f"SELECT unique_id, cluster_id FROM read_parquet('{out.as_posix()}') WHERE imputation_id = 1").fetchall())
+    assert imp1 == {"u1": "mi_01_u1", "u2": "mi_01_u1", "u3": "mi_01_u1", "u4": "mi_01_u1", "u5": "mi_01_u5", "u6": "mi_01_u5", "u7": "mi_01_u7"}
+    pooled = json.loads(out.with_name(f"{out.name}.rubin_pooled.json").read_text(encoding="utf-8"))
+    assert pooled["duplicate_rate"]["q_bar"] == pytest.approx(4.0 / 7.0)
+    assert pooled["mean_cluster_size"]["q_bar"] == pytest.approx(7.0 / 3.0)
+
+    # Bounded Python memory check on N=4,000 rows, M=10 imputations (40,000 output rows, 2,000 edges)
+    con.execute("CREATE OR REPLACE TABLE clusters AS SELECT 'c_' || (i // 2)::VARCHAR AS cluster_id, 'u_' || i::VARCHAR AS unique_id, 'Name_' || i::VARCHAR AS name FROM range(4000) t(i)")
+    con.execute("CREATE OR REPLACE TABLE scored_pairs AS SELECT 'u_' || (2 * i)::VARCHAR AS unique_id_l, 'u_' || (2 * i + 1)::VARCHAR AS unique_id_r, 0.75::DOUBLE AS match_probability FROM range(2000) t(i)")
+    tracemalloc.start()
+    try:
+        out_big = run_export_job(JobContext("j_f076_big", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "f076_big.parquet", "mi_imputations": 10}, temp_project_store, threading.Event()))
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert con.execute(f"SELECT COUNT(*) FROM read_parquet('{out_big.as_posix()}')").fetchone() == (40_000,)
+    assert peak_bytes < 2 * 1024 * 1024
+
+
+def test_fd_mpd_duckdb_bounded_lookup_and_preview_no_full_fetchall(temp_project_store: Any) -> None:
+    """Verify F-109: FD-MPD preview & export materialize FDs in DuckDB and never .fetchall() all FD tuples into Python."""
+    from fused_engine.export import preview_golden_records
+    from fused_engine.schemas import SurvivorshipConfig
+
+    con = temp_project_store.get_duckdb_connection()
+    # 3,000 distinct postcodes (2,500 sharing region='CA') + 3 preview clusters (franken repair, clean medoid, all-NULL global_min)
+    con.execute(
+        """
+        CREATE TABLE clusters AS
+        SELECT 'c_00_franken' AS cluster_id, 'u1' AS unique_id, '10001' AS postcode, 'New York' AS city, 'CA' AS region
+        UNION ALL SELECT 'c_00_franken', 'u2', '10001', 'Brooklyn', 'NY'
+        UNION ALL SELECT 'c_00_franken', 'u3', '90210', 'New York', 'CA'
+        UNION ALL SELECT 'c_01_allnull', 'u4', NULL, NULL, NULL
+        UNION ALL SELECT 'c_01_allnull', 'u5', NULL, NULL, NULL
+        UNION ALL SELECT 'c_02_ref_ny', 'u6', '10001', 'New York', 'NY'
+        UNION ALL SELECT 'c_02_ref_ny', 'u7', '10001', 'New York', 'NY'
+        UNION ALL SELECT 'c_03_ref_bh', 'u8', '90210', 'Beverly Hills', 'CA'
+        UNION ALL SELECT 'c_03_ref_bh', 'u9', '90210', 'Beverly Hills', 'CA'
+        UNION ALL SELECT 's_' || printf('%04d', i), 'su_' || i::VARCHAR, printf('%05d', 20000 + i), 'City_' || i::VARCHAR, CASE WHEN i < 2500 THEN 'CA' ELSE 'TX' END
+        FROM range(3000) t(i)
+        """
+    )
+    max_fetched = 0
+
+    class _FetchSpyResult:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def fetchall(self) -> list[Any]:
+            nonlocal max_fetched
+            rows = list(self._inner.fetchall())
+            max_fetched = max(max_fetched, len(rows))
+            return rows
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    class _FetchSpyCon:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            return _FetchSpyResult(self._inner.execute(sql, *args, **kwargs))
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    surv = SurvivorshipConfig(enabled=True, default_strategy="fd_mpd", fd_groups=[["postcode", "city", "region"]])
+    res = preview_golden_records(_FetchSpyCon(con), temp_project_store, surv, limit=2)
+    by_cid = {item["cluster_id"]: item["golden_record"] for item in res["preview"]}
+    assert by_cid["c_00_franken"] == {"postcode": "10001", "city": "New York", "region": "NY"}
+    assert by_cid["c_01_allnull"] == {"postcode": "10001", "city": "New York", "region": "NY"}
+    # Crucially, none of the 3,000 FD tuples were bulk-fetched into Python
+    assert max_fetched <= 32
+
+
+def test_enriched_clusters_view_has_no_select_star(temp_project_store: Any) -> None:
+    """Verify F-078(export.py): enriched survivorship view emits explicit column projections without SELECT *."""
+    import sqlglot
+    from sqlglot import exp as sg_exp
+
+    from fused_engine.export import preview_golden_records
+    from fused_engine.schemas import SurvivorshipConfig
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id VARCHAR, name VARCHAR, city VARCHAR); INSERT INTO src_a VALUES ('1', 'Alice', 'Manila')")
+    con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', '1')")
+    cfg = temp_project_store.read_config()
+    cfg["sources"] = [{"name": "a"}]
+    temp_project_store.write_config(cfg)
+
+    view_sqls: list[str] = []
+
+    class _ViewSpyCon:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            if "CREATE OR REPLACE TEMP VIEW" in sql and "_fuse_enr_cl_" in sql:
+                view_sqls.append(sql)
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    res = preview_golden_records(_ViewSpyCon(con), temp_project_store, SurvivorshipConfig(enabled=True))
+    assert res["preview"][0]["golden_record"] == {"name": "Alice", "city": "Manila"}
+    assert len(view_sqls) == 1
+    parsed = sqlglot.parse_one(view_sqls[0], read="duckdb")
+    assert list(parsed.find_all(sg_exp.Star)) == []
+
+    # Empty-cfg fallback with 2 source tables and prefixed UIDs detects composite keys cleanly
+    con.execute("CREATE TABLE src_b (unique_id VARCHAR, name VARCHAR, city VARCHAR); INSERT INTO src_b VALUES ('2', 'Bob', 'Cebu')")
+    con.execute("CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'a:1'), ('c1', 'b:2')")
+    temp_project_store.write_config({})
+    res_pref = preview_golden_records(con, temp_project_store, SurvivorshipConfig(enabled=True))
+    assert res_pref["preview"][0]["cluster_size"] == 2
+    assert res_pref["preview"][0]["golden_record"]["name"] in {"Alice", "Bob"}

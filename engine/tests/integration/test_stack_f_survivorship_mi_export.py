@@ -304,3 +304,95 @@ async def test_two_column_clusters_enriched_from_norm_and_src_tables(client: Asy
     pooled = json.loads(mi_path.with_name(f"{mi_path.name}.rubin_pooled.json").read_text(encoding="utf-8"))
     assert pooled["duplicate_rate"]["q_bar"] > 0.0
     assert pooled["mean_cluster_size"]["q_bar"] > 1.0
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_dedupe_only_multisource_incremental_enrichment_golden_and_mi(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify F-117: dedupe_only with 2+ sources (incl. incremental delta) enriches 100% of attributes in preview, Golden Records, and Posterior MI."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE TABLE src_base (unique_id VARCHAR, full_name VARCHAR, city VARCHAR)")
+    con.executemany("INSERT INTO src_base VALUES (?, ?, ?)", [("u1", "Alice Base", "Manila"), ("u2", "Bob Base", "Cebu")])
+    con.execute("CREATE OR REPLACE TABLE src_delta (unique_id VARCHAR, full_name VARCHAR, city VARCHAR)")
+    con.executemany("INSERT INTO src_delta VALUES (?, ?, ?)", [("d1", "Alice Delta", "Makati")])
+    con.execute("CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR)")
+    con.executemany("INSERT INTO clusters VALUES (?, ?)", [("c1", "u1"), ("c1", "d1"), ("c2", "u2")])
+    con.execute("CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)")
+    con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", [("u1", "d1", 0.9)])
+
+    surv = SurvivorshipConfig(enabled=True, default_strategy="source_priority", source_priority=["base", "delta"], conflict_audit=True)
+    cfg = temp_project_store.read_config()
+    cfg["link_mode"] = "dedupe_only"
+    cfg["sources"] = [{"name": "base"}, {"name": "delta"}]
+    cfg["survivorship"] = surv.model_dump(mode="json")
+    temp_project_store.write_config(cfg)
+
+    r_get = await client.get("/api/v1/outputs/survivorship")
+    assert r_get.status_code == 200
+    body = r_get.json()
+    assert set(body["available_columns"]) == {"full_name", "city"}
+    by_cid = {item["cluster_id"]: item["golden_record"] for item in body["preview"]}
+    assert by_cid["c1"] == {"full_name": "Alice Base", "city": "Manila"}
+    assert by_cid["c2"] == {"full_name": "Bob Base", "city": "Cebu"}
+
+    g_path = exp.execute_clusters_export_job(JobContext("j_f117_g", "export", {"export_type": "golden_records", "format": "parquet", "destination_path": "f117_g.parquet"}, temp_project_store, threading.Event()))
+    mi_path = exp.execute_clusters_export_job(JobContext("j_f117_mi", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "f117_mi.parquet", "mi_imputations": 5}, temp_project_store, threading.Event()))
+
+    chk = duckdb.connect()
+    try:
+        g_rows = {r[0]: r[1:] for r in chk.execute(f"SELECT cluster_id, full_name, city, conflict_count FROM read_parquet('{g_path.as_posix()}')").fetchall()}
+        mi_cities = {r[0] for r in chk.execute(f"SELECT DISTINCT city FROM read_parquet('{mi_path.as_posix()}')").fetchall()}
+        mi_nulls = chk.execute(f"SELECT COUNT(*) FROM read_parquet('{mi_path.as_posix()}') WHERE full_name IS NULL OR city IS NULL").fetchone()
+    finally:
+        chk.close()
+
+    assert g_rows == {"c1": ("Alice Base", "Manila", 2), "c2": ("Bob Base", "Cebu", 0)}
+    assert mi_cities == {"Manila", "Makati", "Cebu"}
+    assert mi_nulls == (0,)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_custom_unique_id_col_enrichment_golden_and_mi(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify F-124: custom unique_id_col (customer_id) enriches 100% of attributes and never leaks PK into survivorship columns."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE TABLE src_crm (customer_id VARCHAR, full_name VARCHAR, city VARCHAR)")
+    con.executemany("INSERT INTO src_crm VALUES (?, ?, ?)", [("k1", "Alice A. Smith", "Manila"), ("k2", "Alice Smith", "Cebu"), ("k3", "Bob Jones", "Davao")])
+    con.execute("CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, customer_id VARCHAR)")
+    con.executemany("INSERT INTO clusters VALUES (?, ?)", [("cl1", "k1"), ("cl1", "k2"), ("cl2", "k3")])
+    con.execute("CREATE OR REPLACE TABLE scored_pairs (customer_id_l VARCHAR, customer_id_r VARCHAR, match_probability DOUBLE)")
+    con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", [("k1", "k2", 0.95)])
+
+    surv = SurvivorshipConfig(enabled=True, default_strategy="most_complete", conflict_audit=True)
+    cfg = temp_project_store.read_config()
+    cfg["link_mode"] = "dedupe_only"
+    cfg["unique_id_column_name"] = "customer_id"
+    cfg["sources"] = [{"name": "crm", "unique_id_col": "customer_id"}]
+    cfg["survivorship"] = surv.model_dump(mode="json")
+    temp_project_store.write_config(cfg)
+
+    r_get = await client.get("/api/v1/outputs/survivorship")
+    assert r_get.status_code == 200
+    body = r_get.json()
+    assert set(body["available_columns"]) == {"full_name", "city"}
+    assert "customer_id" not in body["available_columns"]
+    p0 = next(item for item in body["preview"] if item["cluster_id"] == "cl1")
+    assert p0["golden_record"] == {"full_name": "Alice A. Smith", "city": "Manila"}
+
+    g_path = exp.execute_clusters_export_job(JobContext("j_f124_g", "export", {"export_type": "golden_records", "format": "parquet", "destination_path": "f124_g.parquet"}, temp_project_store, threading.Event()))
+    mi_path = exp.execute_clusters_export_job(JobContext("j_f124_mi", "export", {"export_type": "posterior_mi", "format": "parquet", "destination_path": "f124_mi.parquet", "mi_imputations": 5}, temp_project_store, threading.Event()))
+
+    chk = duckdb.connect()
+    try:
+        g_cols = [str(r[0]).lower() for r in chk.execute(f"DESCRIBE SELECT * FROM read_parquet('{g_path.as_posix()}')").fetchall()]
+        g_rows = {r[0]: r[1:] for r in chk.execute(f"SELECT cluster_id, full_name, city FROM read_parquet('{g_path.as_posix()}')").fetchall()}
+        mi_cols = [str(r[0]).lower() for r in chk.execute(f"DESCRIBE SELECT * FROM read_parquet('{mi_path.as_posix()}')").fetchall()]
+        mi_cities = {r[0] for r in chk.execute(f"SELECT DISTINCT city FROM read_parquet('{mi_path.as_posix()}')").fetchall()}
+    finally:
+        chk.close()
+
+    assert "customer_id" not in g_cols
+    assert g_rows == {"cl1": ("Alice A. Smith", "Manila"), "cl2": ("Bob Jones", "Davao")}
+    assert "customer_id" not in mi_cols
+    assert {"imputation_id", "cluster_id", "unique_id", "source_dataset", "full_name", "city"} <= set(mi_cols)
+    assert mi_cities == {"Manila", "Cebu", "Davao"}
