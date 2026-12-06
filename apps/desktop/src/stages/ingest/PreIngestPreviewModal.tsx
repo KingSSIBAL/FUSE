@@ -366,7 +366,8 @@ export function PreIngestPreviewModal({
               <Stack gap="xs">
                 <Group justify="space-between" align="center">
                   <Text size="xs" fw={600} data-testid="preview-summary">
-                    {activeDraft.preview.total_rows.toLocaleString()} rows · {previewCols.length} columns · showing {activeDraft.preview.rows.length} sample rows
+                    {activeDraft.preview.total_rows.toLocaleString()} rows · {previewCols.length} columns · showing{' '}
+                    {activeDraft.preview.rows.length} sample rows
                   </Text>
                   <Badge size="xs" variant="outline">{activeItem.format.toUpperCase()}</Badge>
                 </Group>
