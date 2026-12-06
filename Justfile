@@ -62,9 +62,9 @@ _with-rust-dist +$steps:
     $isStub = (-not $hadDist) -and (-not (Test-Path "apps/desktop/dist/assets")); \
     try { \
         foreach ($s in $env:steps.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) { \
-            if ($s -eq 'clippy') { cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings } \
-            elseif ($s -eq 'test') { cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked } \
-            elseif ($s -eq 'llvm-cov') { cargo llvm-cov --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets --fail-under-lines 85 }; \
+            if ($s -eq 'clippy') { cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets --features ts-export -- -D warnings } \
+            elseif ($s -eq 'test') { cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --features ts-export } \
+            elseif ($s -eq 'llvm-cov') { cargo llvm-cov --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets --features ts-export --fail-under-lines 85 }; \
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } \
         } \
     } finally { if ($isStub) { Remove-Item -Recurse -Force "apps/desktop/dist" -ErrorAction SilentlyContinue } }
@@ -141,8 +141,8 @@ mutate-rust $diff="" $jobs="4" $extra="":
         if (-not $hadPy -and (Test-Path -LiteralPath "engine/.venv/Scripts/python.exe" -PathType Leaf)) { $env:FUSED_PYTHON_PATH = (Resolve-Path "engine/.venv/Scripts/python.exe").Path }; \
         $argsList = @("mutants", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "-j", "$wJobs"); \
         if (-not [string]::IsNullOrWhiteSpace($rawDiff)) { \
-            if ($rawDiff -cnotmatch '^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$') { Write-Error "Invalid diff ref or path: $rawDiff"; exit 1 }; \
-            if (-not $rawDiff.Contains('..') -and (Test-Path -LiteralPath $rawDiff -PathType Leaf)) { $argsList += @("--in-diff", $rawDiff) } else { \
+            if (-not $rawDiff.Contains('..') -and (Test-Path -LiteralPath $rawDiff -PathType Leaf)) { $argsList += @("--in-diff", (Resolve-Path -LiteralPath $rawDiff).Path) } else { \
+                if ($rawDiff -cnotmatch '^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$') { Write-Error "Invalid diff ref or path: $rawDiff"; exit 1 }; \
                 $tmpDiff = Join-Path $env:TEMP ("mutants-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".diff"); \
                 $diffLines = & git diff $rawDiff; if ($LASTEXITCODE -ne 0) { Write-Error "git diff failed for ref: $rawDiff"; exit 1 }; \
                 [System.IO.File]::WriteAllLines($tmpDiff, @($diffLines), [System.Text.UTF8Encoding]::new($false)); \

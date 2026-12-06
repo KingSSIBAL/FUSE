@@ -11,6 +11,8 @@ use common::{
     ENV_LOCK,
 };
 use fuse_desktop_lib::diagnostics::{scrub_json_log_line, scrub_sensitive_text};
+#[cfg(feature = "ts-export")]
+use fuse_desktop_lib::export_ts_bindings;
 #[cfg(windows)]
 use fuse_desktop_lib::supervisor::{assign_process_to_job, create_kill_on_close_job};
 use fuse_desktop_lib::supervisor::{
@@ -20,9 +22,10 @@ use fuse_desktop_lib::supervisor::{
 };
 use fuse_desktop_lib::{
     build_diagnostics_bundle, build_diagnostics_bundle_with_timeout, evaluate_close_guard,
-    export_ts_bindings, find_drop_in_webview2_dir, format_epoch_utc, install_panic_hook,
-    record_startup_error, resolve_logs_dir, run_health_watchdog_with_liveness, CloseGuardOutcome,
-    EngineEndpoint, WatchdogExitReason, ENGINE_LOG_TAIL_BYTES, WATCHDOG_LIVE_HANG_TIMEOUT,
+    evaluate_close_guard_with_provider, find_drop_in_webview2_dir, format_epoch_utc,
+    install_panic_hook, record_startup_error, resolve_logs_dir, run_health_watchdog_with_liveness,
+    CloseGuardOutcome, EngineEndpoint, WatchdogExitReason, ENGINE_LOG_TAIL_BYTES,
+    WATCHDOG_LIVE_HANG_TIMEOUT,
 };
 use std::collections::{HashSet, VecDeque};
 use std::fs;
@@ -36,6 +39,7 @@ use std::sync::mpsc::{channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "ts-export")]
 #[test]
 fn test_export_ts_bindings_exists_and_is_deterministic() -> TestResult {
     let bp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src/bindings.ts");
@@ -43,11 +47,15 @@ fn test_export_ts_bindings_exists_and_is_deterministic() -> TestResult {
     let on_disk = fs::read_to_string(&bp)?;
     for sym in [
         "EngineEndpoint",
+        "EngineRestarted",
+        "EngineWatchdogTripped",
         "getEngineEndpoint",
         "restartEngine",
         "exportDiagnosticsBundle",
+        "engineRestarted",
+        "engineWatchdogTripped",
     ] {
-        assert!(on_disk.contains(sym));
+        assert!(on_disk.contains(sym), "bindings.ts missing symbol {sym}");
     }
     let tmp1 = std::env::temp_dir().join(format!("fuse_specta_1_{}.ts", std::process::id()));
     let tmp2 = std::env::temp_dir().join(format!("fuse_specta_2_{}.ts", std::process::id()));
@@ -1204,8 +1212,8 @@ fn test_health_watchdog_defers_live_busy_sidecar_and_restarts_immediately_when_d
         "Live hang timeout must be 60-90s, got {WATCHDOG_LIVE_HANG_TIMEOUT:?}"
     );
     assert!(
-        GRACEFUL_SHUTDOWN_WAIT >= Duration::from_secs(3),
-        "Graceful shutdown wait must exceed 2s JobManager cancel window, got {GRACEFUL_SHUTDOWN_WAIT:?}"
+        GRACEFUL_SHUTDOWN_WAIT >= Duration::from_secs(6),
+        "Graceful shutdown wait must exceed 2s JobManager cancel window with WAL checkpoint headroom, got {GRACEFUL_SHUTDOWN_WAIT:?}"
     );
 
     // 1. Live busy sidecar recovers before live_hang_timeout -> 0 restarts.
@@ -1743,4 +1751,253 @@ fn test_supervisor_drop_skips_http_shutdown_when_child_already_exited() -> TestR
     })();
     let _ = fs::remove_dir_all(&dir);
     res
+}
+
+#[test]
+fn test_f020_await_handshake_aborts_promptly_when_shutting_down() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(real_py) = require_python_interpreter()? else {
+        return Ok(());
+    };
+    let dir = unique_temp_dir("f020_shutdown_handshake")?;
+    let logs_dir = dir.join("logs");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&logs_dir)?;
+    fs::create_dir_all(&data_dir)?;
+
+    let hang_script = dir.join(if cfg!(windows) {
+        "hang_boot.cmd"
+    } else {
+        "hang_boot.sh"
+    });
+    let body = if cfg!(windows) {
+        format!(
+            "@echo off\r\n\"{}\" -c \"import time; time.sleep(15)\"\r\n",
+            real_py.display()
+        )
+    } else {
+        format!(
+            "#!/bin/sh\nexec \"{}\" -c \"import time; time.sleep(15)\"\n",
+            real_py.display()
+        )
+    };
+    fs::write(&hang_script, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hang_script, fs::Permissions::from_mode(0o755))?;
+    }
+
+    let res = (|| -> TestResult {
+        let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
+        let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
+        let _py_g = EnvVarGuard::set("FUSED_PYTHON_PATH", &hang_script);
+
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let flag_bg = Arc::clone(&shutting_down);
+        let flip = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            flag_bg.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let err = Supervisor::start_with_timeout_and_shutdown(
+            Duration::from_secs(10),
+            Some(&shutting_down),
+        )
+        .err()
+        .ok_or("expected ShuttingDown error")?;
+        let elapsed = started.elapsed();
+        let _ = flip.join();
+        assert!(
+            matches!(err, SupervisorError::ShuttingDown),
+            "expected SupervisorError::ShuttingDown, got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "await_handshake must abort promptly on shutdown, took {elapsed:?}"
+        );
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+#[test]
+fn test_f050_try_fetch_active_jobs_queries_concurrently_with_high_limit() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let seen_limit_1000 = Arc::new(AtomicBool::new(false));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+
+    let s_stop = Arc::clone(&stop_srv);
+    let s_limit = Arc::clone(&seen_limit_1000);
+    let s_flight = Arc::clone(&in_flight);
+    let s_max = Arc::clone(&max_concurrent);
+    let srv = std::thread::spawn(move || {
+        while !s_stop.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if s_stop.load(Ordering::Acquire) {
+                break;
+            }
+            let c_limit = Arc::clone(&s_limit);
+            let c_flight = Arc::clone(&s_flight);
+            let c_max = Arc::clone(&s_max);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("limit=1000") {
+                    c_limit.store(true, Ordering::Release);
+                }
+                let cur = c_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                let _ = c_max.fetch_max(cur, Ordering::AcqRel);
+                std::thread::sleep(Duration::from_millis(80));
+                c_flight.fetch_sub(1, Ordering::AcqRel);
+                let body = if req.starts_with("GET /api/v1/jobs?status=running") {
+                    r#"{"rows":[{"id":"j_r","kind":"predict","status":"running"}],"total":1}"#
+                } else {
+                    r#"{"rows":[{"id":"j_q","kind":"cluster","status":"queued"}],"total":1}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let ep = EngineEndpoint {
+        port,
+        token: "f050_tok".to_string(),
+        pid: 42,
+        base_url: format!("http://127.0.0.1:{port}/api/v1"),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let jobs = try_fetch_active_jobs(&ep, Duration::from_secs(2)).ok_or("expected Some(jobs)")?;
+    assert_eq!(jobs.len(), 2);
+    assert!(
+        seen_limit_1000.load(Ordering::Acquire),
+        "must request limit=1000 instead of truncating at 50"
+    );
+    assert!(
+        max_concurrent.load(Ordering::Acquire) >= 2,
+        "running and queued queries must execute concurrently"
+    );
+
+    stop_srv.store(true, Ordering::Release);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = srv.join();
+    Ok(())
+}
+
+fn spawn_single_job_mock_server(
+    job_id: &'static str,
+    kind: &'static str,
+    stop_srv: &Arc<AtomicBool>,
+    cancels: &Arc<AtomicUsize>,
+) -> Result<(u16, std::thread::JoinHandle<()>), std::io::Error> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let s_stop = Arc::clone(stop_srv);
+    let s_canc = Arc::clone(cancels);
+    let active = Arc::new(AtomicBool::new(true));
+    let cancel_prefix = format!("POST /api/v1/jobs/{job_id}/cancel");
+    let running_body =
+        format!(r#"{{"rows":[{{"id":"{job_id}","kind":"{kind}","status":"running"}}],"total":1}}"#);
+    let handle = std::thread::spawn(move || {
+        while !s_stop.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if s_stop.load(Ordering::Acquire) {
+                break;
+            }
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body: &str = if req.starts_with(&cancel_prefix) {
+                s_canc.fetch_add(1, Ordering::AcqRel);
+                active.store(false, Ordering::Release);
+                r#"{"cancelled":true}"#
+            } else if req.starts_with("POST ") {
+                s_canc.fetch_add(1, Ordering::AcqRel);
+                r#"{"cancelled":true}"#
+            } else if req.starts_with("GET /api/v1/jobs?status=running")
+                && active.load(Ordering::Acquire)
+            {
+                &running_body
+            } else {
+                r#"{"rows":[],"total":0}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    Ok((port, handle))
+}
+
+#[test]
+fn test_f068_close_guard_rereads_endpoint_after_dialog_restart() -> TestResult {
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let old_cancels = Arc::new(AtomicUsize::new(0));
+    let new_cancels = Arc::new(AtomicUsize::new(0));
+    let (old_port, old_srv) =
+        spawn_single_job_mock_server("j_old", "predict", &stop_srv, &old_cancels)?;
+    let (new_port, new_srv) =
+        spawn_single_job_mock_server("j_new", "cluster", &stop_srv, &new_cancels)?;
+
+    let current_ep = Arc::new(Mutex::new(Some(EngineEndpoint {
+        port: old_port,
+        token: "old_tok".to_string(),
+        pid: 100,
+        base_url: format!("http://127.0.0.1:{old_port}/api/v1"),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    })));
+    let ep_for_dialog = Arc::clone(&current_ep);
+    let outcome = evaluate_close_guard_with_provider(
+        || current_ep.lock().ok().and_then(|g| g.clone()),
+        move |jobs| {
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].id, "j_old");
+            if let Ok(mut g) = ep_for_dialog.lock() {
+                *g = Some(EngineEndpoint {
+                    port: new_port,
+                    token: "new_tok".to_string(),
+                    pid: 200,
+                    base_url: format!("http://127.0.0.1:{new_port}/api/v1"),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                });
+            }
+            true
+        },
+        Duration::from_secs(2),
+    );
+    assert_eq!(outcome, CloseGuardOutcome::AllowClose);
+    assert_eq!(
+        old_cancels.load(Ordering::Acquire),
+        0,
+        "must not cancel against stale pre-dialog endpoint"
+    );
+    assert_eq!(
+        new_cancels.load(Ordering::Acquire),
+        1,
+        "must re-read live endpoint and cancel active job on restarted sidecar"
+    );
+
+    stop_srv.store(true, Ordering::Release);
+    let _ = TcpStream::connect(("127.0.0.1", old_port));
+    let _ = TcpStream::connect(("127.0.0.1", new_port));
+    let _ = old_srv.join();
+    let _ = new_srv.join();
+    Ok(())
 }

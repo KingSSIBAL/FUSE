@@ -10,9 +10,6 @@
     "!src/api/generated/**",
     "!src/bindings.ts"
   ],
-  "ignoreDependencies": [
-    "@tauri-apps/plugin-window-state"
-  ],
   "ignoreIssues": {
     "src/components/ui/StageErrorFallback.tsx": ["duplicates"]
   },

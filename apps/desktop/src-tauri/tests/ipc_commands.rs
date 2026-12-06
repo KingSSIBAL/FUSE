@@ -38,10 +38,12 @@ use tauri::{App, Listener, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuil
 
 fn build_mock_app(
 ) -> Result<(App<MockRuntime>, WebviewWindow<MockRuntime>), Box<dyn std::error::Error>> {
+    let specta = specta_builder::<MockRuntime>();
     let app = mock_builder()
         .manage(AppState::default())
-        .invoke_handler(specta_builder::<MockRuntime>().invoke_handler())
+        .invoke_handler(specta.invoke_handler())
         .build(mock_context(noop_assets()))?;
+    specta.mount_events(&app);
     let webview = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default()).build()?;
     Ok((app, webview))
 }
@@ -831,7 +833,8 @@ fn is_python_pid_alive(py: &Path, pid: u32) -> Result<bool, Box<dyn std::error::
         "import psutil, sys",
         "pid = int(sys.argv[1])",
         "try:",
-        "    alive = psutil.pid_exists(pid) and 'python' in psutil.Process(pid).name().lower()",
+        "    proc = psutil.Process(pid)",
+        "    alive = proc.status() != psutil.STATUS_ZOMBIE and 'python' in proc.name().lower()",
         "except psutil.Error:",
         "    alive = False",
         "sys.exit(0 if alive else 1)",
@@ -847,12 +850,25 @@ fn is_python_pid_alive(py: &Path, pid: u32) -> Result<bool, Box<dyn std::error::
 
 fn kill_pid_and_wait(py: &Path, pid: u32) -> Result<(), Box<dyn std::error::Error>> {
     let script = [
-        "import psutil, sys",
+        "import psutil, sys, time",
         "pid = int(sys.argv[1])",
         "try:",
         "    proc = psutil.Process(pid)",
         "    proc.kill()",
-        "    proc.wait(timeout=5.0)",
+        "    deadline = time.monotonic() + 5.0",
+        "    while time.monotonic() < deadline:",
+        "        try:",
+        "            if proc.status() == psutil.STATUS_ZOMBIE:",
+        "                break",
+        "            proc.wait(timeout=0.05)",
+        "            break",
+        "        except psutil.TimeoutExpired:",
+        "            continue",
+        "        except psutil.NoSuchProcess:",
+        "            break",
+        "    else:",
+        "        if proc.status() != psutil.STATUS_ZOMBIE:",
+        "            raise psutil.TimeoutExpired(5.0, pid)",
         "except psutil.NoSuchProcess:",
         "    pass",
     ]
@@ -880,10 +896,19 @@ fn wait_until_pid_gone(
     timeout: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let script = [
-        "import psutil, sys",
+        "import psutil, sys, time",
         "pid, secs = int(sys.argv[1]), float(sys.argv[2])",
+        "deadline = time.monotonic() + secs",
         "try:",
-        "    psutil.Process(pid).wait(timeout=secs)",
+        "    proc = psutil.Process(pid)",
+        "    while time.monotonic() < deadline:",
+        "        if proc.status() == psutil.STATUS_ZOMBIE:",
+        "            break",
+        "        try:",
+        "            proc.wait(timeout=min(0.05, max(0.0, deadline - time.monotonic())))",
+        "            break",
+        "        except psutil.TimeoutExpired:",
+        "            continue",
         "except psutil.NoSuchProcess:",
         "    pass",
     ]
@@ -1398,10 +1423,12 @@ fn test_ipc_handle_close_requested_guards_active_jobs_and_allows_retry() -> Test
 
     let guard_hook = Arc::clone(&close_guard);
     let allow_hook = Arc::clone(&allow_close);
+    let specta = specta_builder::<MockRuntime>();
     let app = mock_builder()
         .manage(AppState::default())
-        .invoke_handler(specta_builder::<MockRuntime>().invoke_handler())
+        .invoke_handler(specta.invoke_handler())
         .build(mock_context(noop_assets()))?;
+    specta.mount_events(&app);
     let webview = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default()).build()?;
     {
         let state = app.state::<AppState>();

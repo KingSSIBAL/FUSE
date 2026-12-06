@@ -81,8 +81,12 @@ $EmbedPy = Join-Path $PythonTargetDir "python.exe"
 $UsedUnpinnedPythonFallback = $false
 
 if (-not $SkipWheelhouse) {
-    $DefaultPyZip = Join-Path $ProjectRoot "tools\python-3.12.8-embed-amd64.zip"
-    $PyZip = @($DefaultPyZip, (Join-Path $ProjectRoot "resources\python-3.12.8-embed-amd64.zip"), (Join-Path $env:TEMP "python-3.12.8-embed-amd64.zip")) |
+    $PyZipName = [System.IO.Path]::GetFileName(([uri]$PythonEmbedUrl).AbsolutePath)
+    if ([string]::IsNullOrWhiteSpace($PyZipName)) {
+        throw "Could not derive Python embed archive filename from PythonEmbedUrl: $PythonEmbedUrl"
+    }
+    $DefaultPyZip = Join-Path $ProjectRoot "tools\$PyZipName"
+    $PyZip = @($DefaultPyZip, (Join-Path $ProjectRoot "resources\$PyZipName"), (Join-Path $env:TEMP $PyZipName)) |
         Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $PyZip -and $PythonEmbedUrl) {
         $TmpPyZip = "$DefaultPyZip.tmp"
@@ -120,7 +124,7 @@ if (-not $SkipWheelhouse) {
         if ($LASTEXITCODE -ne 0 -or $VenvVer -ne "3.12") {
             throw "Python 3.12 required for portable fallback, found '$VenvVer' at $VenvPy"
         }
-        Write-Warning "Using unpinned host Python 3.12 fallback ($VenvPy); supply python-3.12.8-embed-amd64.zip for S-13 SHA-256 verification."
+        Write-Warning "Using unpinned host Python 3.12 fallback ($VenvPy); supply $PyZipName for S-13 SHA-256 verification."
         $BasePyDir = (Invoke-NativeAllowStderr { & $VenvPy -c "import sys; print(sys.base_prefix)" } | Out-String).Trim()
         Get-ChildItem -Path $BasePyDir -File | Where-Object { $_.Name -match '^(python.*\.(exe|dll)|vcruntime.*\.dll|LICENSE\.txt)$' } | Copy-Item -Destination $PythonTargetDir -Force
         if (Test-Path "$BasePyDir\DLLs") {
@@ -133,7 +137,7 @@ if (-not $SkipWheelhouse) {
             Get-ChildItem "$BasePyDir\Lib" | Where-Object { $Excl -notcontains $_.Name } | Copy-Item -Recurse -Destination "$PythonTargetDir\Lib" -Force
         }
     } else {
-        throw "Missing python-3.12.8-embed-amd64.zip and $VenvPy"
+        throw "Missing $PyZipName and $VenvPy"
     }
     Set-Content -Path "$PythonTargetDir\python312._pth" -Value ("python312.zip`r`nDLLs`r`nLib`r`n.`r`nLib\site-packages`r`nimport site") -Encoding ASCII
     $RuntimeReqs = Join-Path $StageDir "requirements.runtime.txt"

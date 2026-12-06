@@ -21,9 +21,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub use supervisor::{
     cancel_and_drain_jobs, export_diagnostics_bundle, fetch_active_jobs, get_engine_endpoint,
     resolve_python_path, restart_engine, try_fetch_active_jobs, ActiveJobSummary, AppState,
-    EngineEndpoint, Supervisor, SupervisorError, GRACEFUL_SHUTDOWN_WAIT,
+    EngineEndpoint, EngineRestarted, EngineWatchdogTripped, Supervisor, SupervisorError,
+    GRACEFUL_SHUTDOWN_WAIT,
 };
-use tauri::{Emitter, Manager};
+use tauri::Manager;
+use tauri_specta::Event as _;
 
 /// Resolve the FUSE logs directory (`FUSE_LOG_DIR` -> `%APPDATA%\FUSE\logs` -> `%TEMP%\FUSE\logs`).
 #[must_use]
@@ -32,8 +34,8 @@ pub fn resolve_logs_dir() -> PathBuf {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| dirs::config_dir().map(|d| d.join("FUSE/logs")))
-        .unwrap_or_else(|| std::env::temp_dir().join("FUSE/logs"));
+        .or_else(|| dirs::config_dir().map(|d| d.join("FUSE").join("logs")))
+        .unwrap_or_else(|| std::env::temp_dir().join("FUSE").join("logs"));
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -110,14 +112,19 @@ pub fn install_panic_hook() {
     }));
 }
 
-/// Construct the typed `tauri-specta` IPC builder registering all desktop shell commands.
+/// Construct the typed `tauri-specta` IPC builder registering all desktop shell commands and events.
 #[must_use]
 pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
-    tauri_specta::Builder::<R>::new().commands(tauri_specta::collect_commands![
-        get_engine_endpoint,
-        restart_engine::<tauri::Wry>,
-        export_diagnostics_bundle,
-    ])
+    tauri_specta::Builder::<R>::new()
+        .commands(tauri_specta::collect_commands![
+            get_engine_endpoint,
+            restart_engine::<tauri::Wry>,
+            export_diagnostics_bundle,
+        ])
+        .events(tauri_specta::collect_events![
+            EngineRestarted,
+            EngineWatchdogTripped,
+        ])
 }
 
 /// Export auto-generated TypeScript IPC bindings to `output`.
@@ -125,6 +132,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
 /// # Errors
 ///
 /// Returns an error string if TypeScript generation or writing to `output` fails.
+#[cfg(feature = "ts-export")]
 pub fn export_ts_bindings(output: &Path) -> Result<(), String> {
     specta_builder::<tauri::Wry>()
         .export(specta_typescript::Typescript::default(), output)
@@ -185,11 +193,11 @@ impl Drop for CloseInProgressGuard {
 
 fn run_close_guard_task(
     mut progress_guard: CloseInProgressGuard,
-    endpoint: Option<&EngineEndpoint>,
+    get_endpoint: impl Fn() -> Option<EngineEndpoint>,
     confirm_cancel: impl FnOnce(&[ActiveJobSummary]) -> bool,
     on_allow_close: impl FnOnce(),
 ) {
-    if evaluate_close_guard(endpoint, confirm_cancel, CLOSE_JOB_DRAIN_TIMEOUT)
+    if evaluate_close_guard_with_provider(get_endpoint, confirm_cancel, CLOSE_JOB_DRAIN_TIMEOUT)
         == CloseGuardOutcome::AllowClose
     {
         progress_guard
@@ -201,24 +209,44 @@ fn run_close_guard_task(
     }
 }
 
-/// Inspect active sidecar jobs on window close, prompting before cancelling and draining them.
-pub fn evaluate_close_guard(
-    endpoint: Option<&EngineEndpoint>,
+/// Inspect active sidecar jobs on window close, re-reading the current endpoint after user
+/// confirmation so a sidecar restart while the dialog is open targets the live sidecar.
+pub fn evaluate_close_guard_with_provider(
+    get_endpoint: impl Fn() -> Option<EngineEndpoint>,
     confirm_cancel: impl FnOnce(&[ActiveJobSummary]) -> bool,
     drain_timeout: Duration,
 ) -> CloseGuardOutcome {
-    let Some(ep) = endpoint else {
+    let Some(initial_ep) = get_endpoint() else {
         return CloseGuardOutcome::AllowClose;
     };
-    let active = fetch_active_jobs(ep, Duration::from_millis(1500));
+    let active = fetch_active_jobs(&initial_ep, Duration::from_millis(1500));
     if active.is_empty() {
         return CloseGuardOutcome::AllowClose;
     }
     if !confirm_cancel(&active) {
         return CloseGuardOutcome::KeepOpen;
     }
-    let _ = cancel_and_drain_jobs(ep, &active, drain_timeout);
+    let Some(current_ep) = get_endpoint() else {
+        return CloseGuardOutcome::AllowClose;
+    };
+    if current_ep == initial_ep {
+        let _ = cancel_and_drain_jobs(&current_ep, &active, drain_timeout);
+    } else {
+        let live_active = fetch_active_jobs(&current_ep, Duration::from_millis(1500));
+        if !live_active.is_empty() {
+            let _ = cancel_and_drain_jobs(&current_ep, &live_active, drain_timeout);
+        }
+    }
     CloseGuardOutcome::AllowClose
+}
+
+/// Inspect active sidecar jobs on window close, prompting before cancelling and draining them.
+pub fn evaluate_close_guard(
+    endpoint: Option<&EngineEndpoint>,
+    confirm_cancel: impl FnOnce(&[ActiveJobSummary]) -> bool,
+    drain_timeout: Duration,
+) -> CloseGuardOutcome {
+    evaluate_close_guard_with_provider(|| endpoint.cloned(), confirm_cancel, drain_timeout)
 }
 
 /// Guard `WindowEvent::CloseRequested` off the UI thread so active jobs are confirmed and
@@ -244,35 +272,53 @@ pub fn handle_close_requested<R: tauri::Runtime>(
         state: Arc::clone(guard),
         armed: true,
     };
-    let endpoint = window
-        .app_handle()
-        .state::<AppState>()
-        .endpoint
-        .read()
-        .ok()
-        .and_then(|g| g.clone());
+    let endpoint_lock = Arc::clone(&window.app_handle().state::<AppState>().endpoint);
     let win = window.clone();
     std::thread::spawn(move || {
-        run_close_guard_task(progress_guard, endpoint.as_ref(), confirm_cancel, || {
-            if win.close().is_err() {
-                let _ = win.destroy();
-            }
-        });
+        run_close_guard_task(
+            progress_guard,
+            move || endpoint_lock.read().ok().and_then(|g| g.clone()),
+            confirm_cancel,
+            || {
+                if win.close().is_err() {
+                    let _ = win.destroy();
+                }
+            },
+        );
     });
 }
 
-/// Poll engine health on `poll_interval`, deferring restart up to `live_hang_timeout` when
-/// `is_alive` reports the sidecar process is still running under heavy load, while restarting
-/// immediately after 3 consecutive misses if the process has exited.
-pub fn run_health_watchdog_with_liveness<S>(
+fn sync_manual_restart_gen(
+    manual_restart_gen: Option<&AtomicU64>,
+    observed_gen: &mut u64,
+    misses: &mut u8,
+    consecutive_restarts: &mut usize,
+    unhealthy_since: &mut Option<Instant>,
+) -> bool {
+    if let Some(gen_counter) = manual_restart_gen {
+        let cur = gen_counter.load(Ordering::Acquire);
+        if cur != *observed_gen {
+            *observed_gen = cur;
+            *misses = 0;
+            *consecutive_restarts = 0;
+            *unhealthy_since = None;
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_health_watchdog_inner<S>(
     stop_rx: &Receiver<()>,
     poll_interval: Duration,
     live_hang_timeout: Duration,
     supervisor_lock: &Mutex<S>,
+    manual_restart_gen: Option<&AtomicU64>,
     mut is_healthy: impl FnMut() -> bool,
     mut is_alive: impl FnMut(&mut S) -> bool,
     mut on_restart: impl FnMut(&mut S),
-) -> WatchdogExitReason {
+) -> (WatchdogExitReason, u64) {
     const MISSES_BEFORE_RESTART: u8 = 3;
     const MAX_CONSECUTIVE_RESTARTS: usize = 5;
 
@@ -280,11 +326,19 @@ pub fn run_health_watchdog_with_liveness<S>(
     let mut misses: u8 = 0;
     let mut consecutive_restarts: usize = 0;
     let mut unhealthy_since: Option<Instant> = None;
+    let mut observed_gen = manual_restart_gen.map_or(0, |g| g.load(Ordering::Acquire));
 
     while matches!(
         stop_rx.recv_timeout(poll_interval),
         Err(RecvTimeoutError::Timeout)
     ) {
+        let _ = sync_manual_restart_gen(
+            manual_restart_gen,
+            &mut observed_gen,
+            &mut misses,
+            &mut consecutive_restarts,
+            &mut unhealthy_since,
+        );
         if is_healthy() {
             misses = 0;
             consecutive_restarts = 0;
@@ -300,12 +354,19 @@ pub fn run_health_watchdog_with_liveness<S>(
         let restarted = {
             let Ok(mut sup_guard) = supervisor_lock.lock() else {
                 eprintln!("[watchdog] supervisor mutex poisoned; stopping health watchdog");
-                return WatchdogExitReason::LockPoisoned;
+                return (WatchdogExitReason::LockPoisoned, observed_gen);
             };
             if matches!(stop_rx.try_recv(), Ok(()) | Err(TryRecvError::Disconnected)) {
-                return WatchdogExitReason::Stopped;
+                return (WatchdogExitReason::Stopped, observed_gen);
             }
-            if is_alive(&mut sup_guard) && first_miss_at.elapsed() < live_hang_timeout {
+            if sync_manual_restart_gen(
+                manual_restart_gen,
+                &mut observed_gen,
+                &mut misses,
+                &mut consecutive_restarts,
+                &mut unhealthy_since,
+            ) || (is_alive(&mut sup_guard) && first_miss_at.elapsed() < live_hang_timeout)
+            {
                 false
             } else if is_healthy() {
                 misses = 0;
@@ -316,9 +377,12 @@ pub fn run_health_watchdog_with_liveness<S>(
                 misses = 0;
                 unhealthy_since = None;
                 if consecutive_restarts >= MAX_CONSECUTIVE_RESTARTS {
-                    return WatchdogExitReason::CircuitBreakerTripped {
-                        attempts: consecutive_restarts,
-                    };
+                    return (
+                        WatchdogExitReason::CircuitBreakerTripped {
+                            attempts: consecutive_restarts,
+                        },
+                        observed_gen,
+                    );
                 }
                 on_restart(&mut sup_guard);
                 true
@@ -337,11 +401,43 @@ pub fn run_health_watchdog_with_liveness<S>(
                     Err(RecvTimeoutError::Timeout)
                 )
             {
-                return WatchdogExitReason::Stopped;
+                return (WatchdogExitReason::Stopped, observed_gen);
             }
+            let _ = sync_manual_restart_gen(
+                manual_restart_gen,
+                &mut observed_gen,
+                &mut misses,
+                &mut consecutive_restarts,
+                &mut unhealthy_since,
+            );
         }
     }
-    WatchdogExitReason::Stopped
+    (WatchdogExitReason::Stopped, observed_gen)
+}
+
+/// Poll engine health on `poll_interval`, deferring restart up to `live_hang_timeout` when
+/// `is_alive` reports the sidecar process is still running under heavy load, while restarting
+/// immediately after 3 consecutive misses if the process has exited.
+pub fn run_health_watchdog_with_liveness<S>(
+    stop_rx: &Receiver<()>,
+    poll_interval: Duration,
+    live_hang_timeout: Duration,
+    supervisor_lock: &Mutex<S>,
+    is_healthy: impl FnMut() -> bool,
+    is_alive: impl FnMut(&mut S) -> bool,
+    on_restart: impl FnMut(&mut S),
+) -> WatchdogExitReason {
+    run_health_watchdog_inner(
+        stop_rx,
+        poll_interval,
+        live_hang_timeout,
+        supervisor_lock,
+        None,
+        is_healthy,
+        is_alive,
+        on_restart,
+    )
+    .0
 }
 
 #[cfg(test)]
@@ -434,24 +530,21 @@ pub fn spawn_health_watchdog<R: tauri::Runtime>(
             .max(Duration::from_millis(5));
 
         loop {
-            let mut armed_gen = manual_restart_gen.load(Ordering::Acquire);
-            let reason = run_health_watchdog_with_liveness(
+            let (reason, armed_gen) = run_health_watchdog_inner(
                 &stop_rx,
                 poll_interval,
                 live_hang_timeout,
                 &supervisor_lock,
+                Some(&manual_restart_gen),
                 is_healthy,
-                |sup_guard| {
-                    armed_gen = manual_restart_gen.load(Ordering::Acquire);
-                    sup_guard.as_mut().is_some_and(Supervisor::is_child_alive)
-                },
+                |sup_guard| sup_guard.as_mut().is_some_and(Supervisor::is_child_alive),
                 |sup_guard| match AppState::restart_with_guard(
                     sup_guard,
                     &endpoint_lock,
                     &shutting_down,
                 ) {
                     Ok(ep) => {
-                        let _ = app_handle.emit("engine-restarted", &ep);
+                        let _ = EngineRestarted(ep).emit(&app_handle);
                     }
                     Err(SupervisorError::ShuttingDown) => {}
                     Err(err) => {
@@ -474,13 +567,14 @@ pub fn spawn_health_watchdog<R: tauri::Runtime>(
                     break;
                 }
                 WatchdogExitReason::CircuitBreakerTripped { attempts } => {
+                    let attempts_u32 = u32::try_from(attempts).unwrap_or(u32::MAX);
                     match try_trip_circuit_breaker(
                         &supervisor_lock,
                         &manual_restart_gen,
                         &shutting_down,
                         armed_gen,
                         || {
-                            let _ = app_handle.emit("engine-watchdog-tripped", attempts);
+                            let _ = EngineWatchdogTripped(attempts_u32).emit(&app_handle);
                         },
                     ) {
                         Ok(false) => continue,
@@ -590,7 +684,8 @@ pub fn configure_webview2_env() {
             || {
                 dirs::config_dir()
                     .unwrap_or_else(std::env::temp_dir)
-                    .join("FUSE/WebView2Data")
+                    .join("FUSE")
+                    .join("WebView2Data")
             },
             PathBuf::from,
         );
@@ -624,6 +719,7 @@ pub fn run() {
     let mut rx_opt = Some(watchdog_rx);
     let close_guard = Arc::new(CloseGuardState::default());
 
+    let specta = specta_builder::<tauri::Wry>();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             focus_main_window(app);
@@ -664,6 +760,7 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            specta.mount_events(app);
             let app_state = app.state::<AppState>();
             if let Err(err) = initialize_shell_runtime(
                 app.handle().clone(),
@@ -852,7 +949,7 @@ mod tests {
             armed: true,
         };
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            run_close_guard_task(g_panic, None, |_| true, || panic!("dialog panic"));
+            run_close_guard_task(g_panic, || None, |_| true, || panic!("dialog panic"));
         }));
         assert!(unwind.is_err());
         assert!(state.close_in_progress.load(Ordering::Acquire));
@@ -893,5 +990,39 @@ mod tests {
                 "expected false for {rejected}"
             );
         }
+    }
+
+    #[test]
+    fn manual_restart_mid_backoff_resets_watchdog_consecutive_restarts() {
+        let (_stop_tx, stop_rx) = sync_channel::<()>(1);
+        let lock = Mutex::new(());
+        let manual_gen = AtomicU64::new(1);
+        let mut restarts = 0usize;
+
+        let (exit, armed_gen) = run_health_watchdog_inner(
+            &stop_rx,
+            Duration::ZERO,
+            Duration::from_secs(10),
+            &lock,
+            Some(&manual_gen),
+            || false,
+            |()| false,
+            |()| {
+                restarts += 1;
+                if restarts == 4 {
+                    // Simulate manual `restart_engine` after 4 failed auto-restarts.
+                    manual_gen.fetch_add(1, Ordering::Release);
+                }
+            },
+        );
+        assert_eq!(
+            exit,
+            WatchdogExitReason::CircuitBreakerTripped { attempts: 5 }
+        );
+        assert_eq!(armed_gen, 2);
+        assert_eq!(
+            restarts, 9,
+            "4 restarts before manual restart + fresh 5-attempt budget after reset = 9"
+        );
     }
 }

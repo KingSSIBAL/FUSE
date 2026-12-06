@@ -146,13 +146,13 @@ Push-Location $repoRoot
 try {
     $env:HYPOTHESIS_PROFILE = "mutate"
     if (-not [string]::IsNullOrWhiteSpace($rawDiff)) {
-        if ($rawDiff -cnotmatch '^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$') {
-            [Console]::Error.WriteLine("Invalid diff ref or path: $rawDiff")
-            exit 1
-        }
         if (-not $rawDiff.Contains('..') -and (Test-Path -LiteralPath $rawDiff -PathType Leaf)) {
             $diffFileArg = (Resolve-Path -LiteralPath $rawDiff).Path
         } else {
+            if ($rawDiff -cnotmatch '^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$') {
+                [Console]::Error.WriteLine("Invalid diff ref or path: $rawDiff")
+                exit 1
+            }
             $tmpDiff = Join-Path $env:TEMP ("cr-diff-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".diff")
             $diffLines = Invoke-NativeAllowStderr { & git diff -U0 $rawDiff }
             if ($LASTEXITCODE -ne 0) {

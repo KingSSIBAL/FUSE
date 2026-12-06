@@ -49,6 +49,20 @@ def _extract_supervisor_version(path: Path, cargo_ver: str, repo_root: Path = RE
     return _extract_regex_version(path, r'fn\s+default_version\(\)\s*->\s*String\s*\{\s*"([^"]+)"\.to_string\(\)\s*\}', repo_root)
 
 
+def _check_engine_context_version(repo_root: Path, desktop_pkg_ver: str) -> str:
+    ctx_path = repo_root / "apps/desktop/src/context/EngineContext.tsx"
+    if not ctx_path.is_file():
+        return desktop_pkg_ver
+    txt = ctx_path.read_text(encoding="utf-8")
+    hardcoded = re.findall(r"""['"](\d+\.\d+\.\d+(?:-dev)?)['"]""", txt)
+    if hardcoded:
+        mismatched = [v for v in hardcoded if v not in {desktop_pkg_ver, f"{desktop_pkg_ver}-dev"}]
+        return mismatched[0] if mismatched else desktop_pkg_ver
+    if re.search(r"""from\s+['"]\.\./\.\./package\.json['"]""", txt):
+        return desktop_pkg_ver
+    raise RuntimeError("Could not verify version source in apps/desktop/src/context/EngineContext.tsx")
+
+
 def _extract_manifest_version(manifest_path: Path) -> str:
     root = ET.fromstring(manifest_path.read_text(encoding="utf-8"))  # noqa: S314
     ident = root.find("{urn:schemas-microsoft-com:asm.v1}assemblyIdentity")
@@ -107,9 +121,11 @@ def _check_docs_version_parity(repo_root: Path, canon: str) -> None:
 def check_version_parity(repo_root: Path = REPO_ROOT) -> str:
     cff_ver, cff_date = _load_cff_metadata(repo_root)
     cargo_ver = str(tomllib.loads((repo_root / "apps/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])
+    desktop_ver = str(json.loads((repo_root / "apps/desktop/package.json").read_text(encoding="utf-8"))["version"])
     versions: dict[str, str] = {
         "package.json": str(json.loads((repo_root / "package.json").read_text(encoding="utf-8"))["version"]),
-        "apps/desktop/package.json": str(json.loads((repo_root / "apps/desktop/package.json").read_text(encoding="utf-8"))["version"]),
+        "apps/desktop/package.json": desktop_ver,
+        "apps/desktop/src/context/EngineContext.tsx": _check_engine_context_version(repo_root, desktop_ver),
         "apps/desktop/src-tauri/Cargo.toml": cargo_ver,
         "apps/desktop/src-tauri/tauri.conf.json": str(json.loads((repo_root / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]),
         "engine/pyproject.toml": str(tomllib.loads((repo_root / "engine/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]),

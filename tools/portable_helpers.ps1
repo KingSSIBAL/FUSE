@@ -7,27 +7,6 @@ function Invoke-NativeAllowStderr([scriptblock]$Command) {
     try { & $Command } finally { $ErrorActionPreference = $prev }
 }
 
-$script:RequiredPinnedResourcePaths = @(
-    "resources/duckdb_extensions/v1.5.6/windows_amd64/splink_udfs.duckdb_extension",
-    "resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension",
-    "resources/labelling_tool/slt.js",
-    "resources/labelling_tool/d3.js",
-    "resources/labelling_tool/stdlib.js",
-    "resources/labelling_tool/template.html",
-    "resources/labelling_tool/LICENSE",
-    "resources/datasets/fake_1000.parquet",
-    "resources/datasets/fake_1000_labels.parquet",
-    "resources/datasets/historical_50k.parquet",
-    "resources/datasets/febrl3.parquet",
-    "resources/datasets/febrl4a.parquet",
-    "resources/datasets/febrl4b.parquet",
-    "resources/datasets/transactions_origin.parquet",
-    "resources/datasets/transactions_destination.parquet",
-    "resources/libraries/seed/company_legal_forms.csv",
-    "resources/libraries/seed/person_given_names.csv",
-    "resources/libraries/seed/address_terms.csv"
-)
-
 function Assert-FileSha256([string]$Path, [string]$ExpectedSha256, [string]$Label) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "Missing resource: $Label"
@@ -42,79 +21,86 @@ function Read-StrictPinsManifest([string]$PinsPath) {
     if (-not (Test-Path -LiteralPath $PinsPath -PathType Leaf)) {
         throw "Missing tools/pins.toml"
     }
-    $allowedSections = @("runtime", "duckdb_extensions", "labelling_tool", "datasets", "libraries")
-    $seenSections = [System.Collections.Generic.HashSet[string]]::new()
+    $repoRoot = (Resolve-Path (Join-Path (Split-Path -Parent $PinsPath) "..")).Path
+    $venvPy = Join-Path $repoRoot "engine\.venv\Scripts\python.exe"
+    $pyScript = @'
+import json, re, sys, tomllib
+from pathlib import Path
+
+pins = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+sha_re = re.compile(r"^[0-9a-fA-F]{64}$")
+allowed_top = {"schema_version", "runtime", "duckdb_extensions", "labelling_tool", "datasets", "libraries"}
+extra_top = sorted(set(pins) - allowed_top)
+if extra_top:
+    raise SystemExit(f"Unknown top-level key(s) in pins.toml: {extra_top}")
+schema_v = pins.get("schema_version")
+if not isinstance(schema_v, str) or not schema_v.strip():
+    raise SystemExit("Missing schema_version in tools/pins.toml")
+rt = pins.get("runtime")
+if not isinstance(rt, dict):
+    raise SystemExit("Missing [runtime] in tools/pins.toml")
+py_ver = rt.get("python_version")
+py_url = rt.get("python_embed_url")
+py_sha = rt.get("python_embed_sha256")
+if not isinstance(py_ver, str) or not py_ver.strip():
+    raise SystemExit("Missing python_version in tools/pins.toml")
+if not isinstance(py_url, str) or not py_url.startswith("https://"):
+    raise SystemExit("Invalid python_embed_url in tools/pins.toml")
+if not isinstance(py_sha, str) or not sha_re.fullmatch(py_sha):
+    raise SystemExit("Invalid python_embed_sha256 in tools/pins.toml")
+meta_keys = {
+    "duckdb_extensions": {"version", "platform"},
+    "labelling_tool": set(),
+    "datasets": {"encoding", "compression", "compression_level", "row_group_size"},
+    "libraries": set(),
+}
+pinned_files = {}
+for sec, allowed_meta in meta_keys.items():
+    tbl = pins.get(sec)
+    if not isinstance(tbl, dict):
+        raise SystemExit(f"Missing [{sec}] in tools/pins.toml")
+    sec_count = 0
+    for k, v in tbl.items():
+        if k in allowed_meta:
+            continue
+        if not isinstance(k, str) or not k.startswith("resources/"):
+            raise SystemExit(f"Malformed pin key {k!r} in [{sec}]")
+        if not isinstance(v, str) or not sha_re.fullmatch(v):
+            raise SystemExit(f"Invalid SHA-256 for {k!r} in [{sec}]")
+        if k in pinned_files:
+            raise SystemExit(f"Duplicate resource pin {k!r}")
+        pinned_files[k] = v.lower()
+        sec_count += 1
+    if sec_count == 0:
+        raise SystemExit(f"Empty resource section [{sec}] in tools/pins.toml")
+print(json.dumps({
+    "SchemaVersion": schema_v,
+    "PythonVersion": py_ver,
+    "PythonEmbedUrl": py_url,
+    "PythonEmbedSha256": py_sha.lower(),
+    "PinnedFiles": pinned_files,
+}))
+'@
+    $rawJson = if (Test-Path -LiteralPath $venvPy -PathType Leaf) {
+        Invoke-NativeAllowStderr { $pyScript | & $venvPy - $PinsPath } | Out-String
+    } elseif (Get-Command python -ErrorAction SilentlyContinue) {
+        Invoke-NativeAllowStderr { $pyScript | & python - $PinsPath } | Out-String
+    } else {
+        Invoke-NativeAllowStderr { $pyScript | & uv run --frozen --offline --directory (Join-Path $repoRoot "engine") python - $PinsPath } | Out-String
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to parse $PinsPath via Python tomllib: $($rawJson.Trim())"
+    }
+    $parsed = $rawJson | ConvertFrom-Json
     $pinnedFiles = [ordered]@{}
-    $section = ""
-    $schemaVersion = $null
-    $pyVer = $null
-    $pyUrl = $null
-    $pySha = $null
-    $lineNo = 0
-
-    foreach ($rawLine in (Get-Content -LiteralPath $PinsPath -Encoding UTF8)) {
-        $lineNo++
-        $t = $rawLine.Trim()
-        if ($t -eq "" -or $t.StartsWith("#")) { continue }
-
-        if ($t -match '^\[([A-Za-z0-9_]+)\]$') {
-            $secName = $Matches[1]
-            if ($allowedSections -notcontains $secName) {
-                throw "Unknown section [$secName] at line $lineNo in tools/pins.toml"
-            }
-            if (-not $seenSections.Add($secName)) {
-                throw "Duplicate section [$secName] at line $lineNo in tools/pins.toml"
-            }
-            $section = $secName
-            continue
-        }
-
-        if ($section -eq "") {
-            if ($t -match '^schema_version\s*=\s*"([^"]+)"$') {
-                $schemaVersion = $Matches[1]
-                continue
-            }
-            throw "Malformed top-level entry at line $lineNo in tools/pins.toml: $t"
-        }
-
-        if ($section -eq "runtime") {
-            if ($t -match '^python_version\s*=\s*"([^"]+)"$') { $pyVer = $Matches[1]; continue }
-            if ($t -match '^python_embed_url\s*=\s*"(https://[^"]+)"$') { $pyUrl = $Matches[1]; continue }
-            if ($t -match '^python_embed_sha256\s*=\s*"([0-9a-fA-F]{64})"$') { $pySha = $Matches[1].ToLower(); continue }
-            throw "Malformed [runtime] entry at line $lineNo in tools/pins.toml: $t"
-        }
-
-        if ($section -eq "duckdb_extensions" -and $t -match '^(version|platform)\s*=\s*"([^"]+)"$') { continue }
-        if ($section -eq "datasets" -and ($t -match '^(encoding|compression)\s*=\s*"([^"]+)"$' -or $t -match '^(compression_level|row_group_size)\s*=\s*[0-9]+$')) { continue }
-
-        if ($t -match '^"(resources/[^"]+)"\s*=\s*"([0-9a-fA-F]{64})"$') {
-            $resKey = $Matches[1]
-            if ($pinnedFiles.Contains($resKey)) {
-                throw "Duplicate resource pin '$resKey' at line $lineNo in tools/pins.toml"
-            }
-            $pinnedFiles[$resKey] = $Matches[2].ToLower()
-            continue
-        }
-
-        throw "Malformed pin entry in [$section] at line $lineNo in tools/pins.toml: $t"
+    foreach ($prop in $parsed.PinnedFiles.PSObject.Properties) {
+        $pinnedFiles[$prop.Name] = [string]$prop.Value
     }
-
-    if (-not $schemaVersion) { throw "Missing schema_version in tools/pins.toml" }
-    if (-not $pyVer) { throw "Missing python_version in tools/pins.toml" }
-    if (-not $pyUrl) { throw "Missing python_embed_url in tools/pins.toml" }
-    if (-not $pySha) { throw "Missing python_embed_sha256 in tools/pins.toml" }
-
-    foreach ($req in $script:RequiredPinnedResourcePaths) {
-        if (-not $pinnedFiles.Contains($req)) {
-            throw "Missing required resource pin in tools/pins.toml: $req"
-        }
-    }
-
     return [PSCustomObject]@{
-        SchemaVersion     = $schemaVersion
-        PythonVersion     = $pyVer
-        PythonEmbedUrl    = $pyUrl
-        PythonEmbedSha256 = $pySha
+        SchemaVersion     = [string]$parsed.SchemaVersion
+        PythonVersion     = [string]$parsed.PythonVersion
+        PythonEmbedUrl    = [string]$parsed.PythonEmbedUrl
+        PythonEmbedSha256 = [string]$parsed.PythonEmbedSha256
         PinnedFiles       = $pinnedFiles
     }
 }

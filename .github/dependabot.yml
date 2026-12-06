@@ -43,7 +43,7 @@ updates:
           - "patch"
 
   - package-ecosystem: "cargo"
-    directory: "/apps/desktop/src-tauri"
+    directory: "/"
     schedule:
       interval: "weekly"
       day: "monday"

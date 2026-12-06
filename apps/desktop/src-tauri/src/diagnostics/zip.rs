@@ -49,6 +49,34 @@ fn push_zip_common_header(
     archive.extend_from_slice(&0_u16.to_le_bytes()); // extra len
 }
 
+const RENAME_MAX_ATTEMPTS: usize = 5;
+const RENAME_RETRY_BASE_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+
+fn is_transient_windows_rename_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+fn rename_with_retry_using(
+    max_attempts: usize,
+    base_delay: std::time::Duration,
+    mut op: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    let attempts = max_attempts.max(1);
+    for attempt in 1..=attempts {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < attempts && is_transient_windows_rename_error(&err) => {
+                if !base_delay.is_zero() {
+                    let mult = u32::try_from(attempt).unwrap_or(u32::MAX);
+                    std::thread::sleep(base_delay.saturating_mul(mult));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("attempts >= 1 always returns inside loop")
+}
+
 fn write_atomic_file(output_path: &Path, data: &[u8]) -> io::Result<()> {
     let file_name = output_path
         .file_name()
@@ -63,7 +91,9 @@ fn write_atomic_file(output_path: &Path, data: &[u8]) -> io::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp_path, output_path)
+        rename_with_retry_using(RENAME_MAX_ATTEMPTS, RENAME_RETRY_BASE_DELAY, || {
+            fs::rename(&tmp_path, output_path)
+        })
     };
     if let Err(err) = write_and_rename() {
         let _ = fs::remove_file(&tmp_path);
@@ -211,5 +241,60 @@ mod tests {
         })();
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+
+    #[test]
+    fn rename_with_retry_handles_transient_locks_non_retryable_errors_and_exhaustion() {
+        let mut calls = 0usize;
+        let ok = rename_with_retry_using(5, std::time::Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "transient AV lock",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(ok.is_ok());
+        assert_eq!(calls, 3);
+
+        let mut sharing_calls = 0usize;
+        let ok_sharing = rename_with_retry_using(5, std::time::Duration::ZERO, || {
+            sharing_calls += 1;
+            if sharing_calls == 1 {
+                Err(io::Error::from_raw_os_error(32))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(ok_sharing.is_ok());
+        assert_eq!(sharing_calls, 2);
+
+        let mut non_retry_calls = 0usize;
+        let err_nf = rename_with_retry_using(5, std::time::Duration::ZERO, || {
+            non_retry_calls += 1;
+            Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+        });
+        assert_eq!(
+            err_nf.err().map(|e| e.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+        assert_eq!(non_retry_calls, 1);
+
+        let mut exhaust_calls = 0usize;
+        let err_exhaust = rename_with_retry_using(5, std::time::Duration::ZERO, || {
+            exhaust_calls += 1;
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "still locked",
+            ))
+        });
+        assert_eq!(
+            err_exhaust.err().map(|e| e.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(exhaust_calls, 5);
     }
 }

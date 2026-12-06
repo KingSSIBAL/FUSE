@@ -279,6 +279,17 @@ def _check_subscript_node(node: ast.Subscript, settings_aliases: set[str], conta
         issues.append(f"{rel}:{node.lineno}: forbidden mutation of '{cn}'")
 
 
+def _enclosing_scope_exprs(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> list[ast.AST]:
+    exprs: list[ast.AST] = list(node.decorator_list)
+    if isinstance(node, ast.ClassDef):
+        exprs.extend(node.bases)
+        exprs.extend(node.keywords)
+    else:
+        exprs.extend(node.args.defaults)
+        exprs.extend(d for d in node.args.kw_defaults if d is not None)
+    return exprs
+
+
 def _scope_walk(body: list[ast.stmt]) -> tuple[list[ast.AST], list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef]]:
     nodes: list[ast.AST] = []
     nested: list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef] = []
@@ -287,6 +298,7 @@ def _scope_walk(body: list[ast.stmt]) -> tuple[list[ast.AST], list[ast.FunctionD
         cur = stack.pop()
         if isinstance(cur, _SCOPE_NODES):
             nested.append(cur)
+            stack.extend(_enclosing_scope_exprs(cur))
             continue
         nodes.append(cur)
         stack.extend(ast.iter_child_nodes(cur))

@@ -26,8 +26,10 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 
 pub const MAX_HANDSHAKE_STDERR_LINES: usize = 50;
-/// Graceful shutdown wait on `Supervisor::drop` (exceeds Python `JobManager` 2s cancel window).
-pub const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
+/// Graceful shutdown wait on `Supervisor::drop` (exceeds Python `JobManager` 2s cancel window
+/// with 4s headroom for `SQLite` `PRAGMA wal_checkpoint(TRUNCATE)` and `DuckDB` teardown).
+pub const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_secs(6);
+const ACTIVE_JOBS_PAGE_LIMIT: usize = 1000;
 
 const BOOT_LOG_PREFIX: &str = "sidecar_boot.log";
 const MAX_BOOT_LOG_FILES: usize = 7;
@@ -44,6 +46,8 @@ pub struct ActiveJobSummary {
 struct ActiveJobsPage {
     #[serde(default, alias = "items")]
     rows: Vec<ActiveJobSummary>,
+    #[serde(default)]
+    total: usize,
 }
 
 /// Typed errors emitted by the sidecar supervisor and diagnostics subsystem.
@@ -132,6 +136,18 @@ pub struct EngineEndpoint {
     pub version: String,
 }
 
+/// Typed Tauri event emitted whenever the Python engine sidecar restarts.
+#[derive(
+    Debug, Clone, Serialize, Deserialize, PartialEq, Eq, specta::Type, tauri_specta::Event,
+)]
+pub struct EngineRestarted(pub EngineEndpoint);
+
+/// Typed Tauri event emitted when the health watchdog circuit breaker trips.
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, specta::Type, tauri_specta::Event,
+)]
+pub struct EngineWatchdogTripped(pub u32);
+
 /// Managed application state for the desktop shell.
 #[derive(Default)]
 pub struct AppState {
@@ -178,7 +194,10 @@ impl AppState {
         if shutting_down.load(Ordering::Acquire) {
             return Err(SupervisorError::ShuttingDown);
         }
-        let new_sup = Supervisor::start()?;
+        let new_sup = Supervisor::start_with_timeout_and_shutdown(
+            Duration::from_secs(20),
+            Some(shutting_down),
+        )?;
         if shutting_down.load(Ordering::Acquire) {
             drop(new_sup);
             return Err(SupervisorError::ShuttingDown);
@@ -230,7 +249,7 @@ pub async fn restart_engine<R: tauri::Runtime>(
         let mut guard = sup.lock().map_err(|_| SupervisorError::LockPoisoned)?;
         let ep = AppState::restart_with_guard(&mut guard, &ep_lock, &shutting_down)?;
         restart_gen.fetch_add(1, Ordering::Release);
-        let _ = tauri::Emitter::emit(&app, "engine-restarted", &ep);
+        let _ = tauri_specta::Event::emit(&EngineRestarted(ep.clone()), &app);
         Ok::<EngineEndpoint, SupervisorError>(ep)
     })
     .await
@@ -276,7 +295,7 @@ pub fn generate_secret_token() -> String {
 
 fn resolve_release_python_path(exe: Option<&Path>) -> PathBuf {
     exe.and_then(Path::parent)
-        .map_or_else(PathBuf::new, |p| p.join("python/python.exe"))
+        .map_or_else(PathBuf::new, |p| p.join("python").join("python.exe"))
 }
 
 fn resolve_release_resources_dir(exe: Option<&Path>) -> PathBuf {
@@ -305,18 +324,25 @@ pub fn resolve_python_path() -> PathBuf {
             .as_deref()
             .into_iter()
             .flat_map(|e| e.ancestors().skip(1))
-            .map(|a| a.join("engine/.venv/Scripts/python.exe"))
+            .map(|a| {
+                a.join("engine")
+                    .join(".venv")
+                    .join("Scripts")
+                    .join("python.exe")
+            })
             .find(|p| p.exists())
         {
             return v;
         }
-        for rel in [
-            "engine/.venv/Scripts/python.exe",
-            "../engine/.venv/Scripts/python.exe",
-            "../../engine/.venv/Scripts/python.exe",
-            "../../../engine/.venv/Scripts/python.exe",
-        ] {
-            let p = PathBuf::from(rel);
+        for depth in 0..=3 {
+            let mut p = PathBuf::new();
+            for _ in 0..depth {
+                p.push("..");
+            }
+            p.push("engine");
+            p.push(".venv");
+            p.push("Scripts");
+            p.push("python.exe");
             if p.exists() {
                 return p;
             }
@@ -498,37 +524,65 @@ pub fn check_health(port: u16) -> bool {
 }
 
 fn fetch_jobs_by_status(
-    agent: &ureq::Agent,
     endpoint: &EngineEndpoint,
     status_filter: &str,
+    timeout: Duration,
 ) -> Option<Vec<ActiveJobSummary>> {
-    let mut resp = agent
-        .get(&format!(
-            "{}/jobs?status={status_filter}&limit=50",
-            endpoint.base_url
-        ))
-        .header("Authorization", &format!("Bearer {}", endpoint.token))
-        .call()
-        .ok()?;
-    if resp.status().as_u16() != 200 {
-        return None;
+    let deadline = Instant::now() + timeout;
+    let mut offset = 0usize;
+    let mut all_rows = Vec::new();
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let agent = loopback_agent(remaining);
+        let url = if offset == 0 {
+            format!(
+                "{}/jobs?status={status_filter}&limit={ACTIVE_JOBS_PAGE_LIMIT}",
+                endpoint.base_url
+            )
+        } else {
+            format!(
+                "{}/jobs?status={status_filter}&offset={offset}&limit={ACTIVE_JOBS_PAGE_LIMIT}",
+                endpoint.base_url
+            )
+        };
+        let mut resp = agent
+            .get(&url)
+            .header("Authorization", &format!("Bearer {}", endpoint.token))
+            .call()
+            .ok()?;
+        if resp.status().as_u16() != 200 {
+            return None;
+        }
+        let page = resp.body_mut().read_json::<ActiveJobsPage>().ok()?;
+        let fetched = page.rows.len();
+        all_rows.extend(page.rows);
+        if fetched < ACTIVE_JOBS_PAGE_LIMIT || offset + fetched >= page.total {
+            return Some(all_rows);
+        }
+        offset += fetched;
     }
-    resp.body_mut()
-        .read_json::<ActiveJobsPage>()
-        .ok()
-        .map(|page| page.rows)
 }
 
-/// Try querying active (`running` and `queued`) jobs from the local Python sidecar.
+/// Try querying active (`running` and `queued`) jobs concurrently from the local Python sidecar.
 /// Returns `None` if either status query fails or times out.
 #[must_use]
 pub fn try_fetch_active_jobs(
     endpoint: &EngineEndpoint,
     timeout: Duration,
 ) -> Option<Vec<ActiveJobSummary>> {
-    let agent = loopback_agent(timeout);
-    let mut jobs = fetch_jobs_by_status(&agent, endpoint, "running")?;
-    for job in fetch_jobs_by_status(&agent, endpoint, "queued")? {
+    let (running, queued) = std::thread::scope(|s| {
+        let running_h = s.spawn(|| fetch_jobs_by_status(endpoint, "running", timeout));
+        let queued_h = s.spawn(|| fetch_jobs_by_status(endpoint, "queued", timeout));
+        (
+            running_h.join().ok().flatten(),
+            queued_h.join().ok().flatten(),
+        )
+    });
+    let mut jobs = running?;
+    for job in queued? {
         if !jobs.iter().any(|existing| existing.id == job.id) {
             jobs.push(job);
         }
@@ -670,6 +724,24 @@ impl Supervisor {
     /// Returns an error if the Job Object cannot be created, the Python sidecar fails
     /// to spawn, or the `FUSED_READY` handshake does not arrive within `timeout`.
     pub fn start_with_timeout(timeout: Duration) -> Result<Self, SupervisorError> {
+        Self::start_with_timeout_and_shutdown(timeout, None)
+    }
+
+    /// Spawn sidecar in Windows Job Object with a custom handshake `timeout` and optional
+    /// shutdown barrier polled during the handshake wait so `RunEvent::Exit` aborts promptly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `shutting_down` is set, the Job Object cannot be created, the Python
+    /// sidecar fails to spawn, or the `FUSED_READY` handshake does not arrive within `timeout`.
+    pub fn start_with_timeout_and_shutdown(
+        timeout: Duration,
+        shutting_down: Option<&AtomicBool>,
+    ) -> Result<Self, SupervisorError> {
+        if shutting_down.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(SupervisorError::ShuttingDown);
+        }
+
         #[cfg(windows)]
         let job = create_kill_on_close_job()?;
 
@@ -712,6 +784,11 @@ impl Supervisor {
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW (C-18)
 
+        if shutting_down.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(SupervisorError::ShuttingDown);
+        }
+
+        // ponytail: microsecond spawn-before-assign window under `#![forbid(unsafe_code)]` because `win32job` lacks a safe `PROC_THREAD_ATTRIBUTE_JOB_LIST` / `CREATE_SUSPENDED` wrapper; upgrade if a vetted safe spawn crate is added to Cargo.lock.
         let mut child = cmd.spawn().map_err(|source| SupervisorError::Spawn {
             path: python_path,
             source,
@@ -723,15 +800,24 @@ impl Supervisor {
         let stdout = child
             .stdout
             .take()
-            .ok_or(SupervisorError::MissingPipe("stdout"))?;
+            .ok_or(SupervisorError::MissingPipe("stdout"))
+            .inspect_err(|_| kill_and_wait(&mut child))?;
         let stderr = child
             .stderr
             .take()
-            .ok_or(SupervisorError::MissingPipe("stderr"))?;
+            .ok_or(SupervisorError::MissingPipe("stderr"))
+            .inspect_err(|_| kill_and_wait(&mut child))?;
         let (stdout_rx, stderr_rx) = spawn_pipe_readers(stdout, stderr, logs_dir, token.clone());
 
-        let endpoint = Self::await_handshake(&mut child, &stdout_rx, &stderr_rx, &token, timeout)
-            .inspect_err(|_| kill_and_wait(&mut child))?;
+        let endpoint = Self::await_handshake(
+            &mut child,
+            &stdout_rx,
+            &stderr_rx,
+            &token,
+            timeout,
+            shutting_down,
+        )
+        .inspect_err(|_| kill_and_wait(&mut child))?;
 
         Ok(Self {
             endpoint,
@@ -754,6 +840,7 @@ impl Supervisor {
         stderr_rx: &Receiver<String>,
         token: &str,
         timeout: Duration,
+        shutting_down: Option<&AtomicBool>,
     ) -> Result<EngineEndpoint, SupervisorError> {
         let start_time = Instant::now();
         let mut stderr_lines = VecDeque::with_capacity(MAX_HANDSHAKE_STDERR_LINES);
@@ -762,6 +849,9 @@ impl Supervisor {
             .max(Duration::from_millis(10));
 
         while start_time.elapsed() < timeout {
+            if shutting_down.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(SupervisorError::ShuttingDown);
+            }
             drain_stderr_capped(stderr_rx, &mut stderr_lines);
             match stdout_rx.recv_timeout(poll_step) {
                 Ok(line) => {
@@ -777,6 +867,9 @@ impl Supervisor {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    if shutting_down.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                        return Err(SupervisorError::ShuttingDown);
+                    }
                     if let Ok(Some(status)) = child.try_wait() {
                         return Err(SupervisorError::PrematureExit {
                             status,
@@ -952,7 +1045,13 @@ mod tests {
         let exe = exe_dir.join("FUSE.exe");
         let py = resolve_release_python_path(Some(&exe));
         let res = resolve_release_resources_dir(Some(&exe));
-        assert_eq!(py, exe_dir.join("python/python.exe"));
+        assert_eq!(py, exe_dir.join("python").join("python.exe"));
+        #[cfg(windows)]
+        assert!(
+            !py.to_string_lossy().contains('/'),
+            "Windows release python path must not contain forward slashes: {}",
+            py.display()
+        );
         assert_eq!(res, exe_dir.join("resources"));
         assert_eq!(resolve_release_python_path(None), PathBuf::new());
         assert_eq!(
