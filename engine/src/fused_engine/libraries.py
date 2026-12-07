@@ -22,7 +22,7 @@ from fused_engine.errors import FuseProblemError
 from fused_engine.export import resolve_export_destination
 from fused_engine.ingest import sniff_csv_charset, validate_local_file_path
 from fused_engine.sqlutil import replace_atomic, resolve_resources_dir, sql_str
-from fused_engine.storage.database import create_session_factory, create_sqlite_engine, init_db, with_db_retry
+from fused_engine.storage.database import create_session_factory, create_sqlite_engine, init_db, retriable_uow
 from fused_engine.storage.models import Synonym, _utc_now, _uuid7_str
 
 _G_FAC: Any = None
@@ -282,7 +282,7 @@ class SynonymStore:
         d = {k: v for k, v in raw.items() if k and k != _norm_term(v)}
         return dict(sorted(d.items(), key=lambda kv: -len(kv[0])))
 
-    @with_db_retry()
+    @retriable_uow()
     def create_synonym(self, category: str, term: str, canonical: str, *a: Any, **kw: Any) -> Any:
         vs, sc = a[0] if a else kw.get("variants"), a[1] if a[1:] else kw.get("scope", "project")
         t, vlist = _norm_term(term), list(vs or [])
@@ -323,7 +323,7 @@ class SynonymStore:
         end = None if lim is None else o + lim
         return u[o:end], len(u)
 
-    @with_db_retry()
+    @retriable_uow()
     def delete_synonym(self, synonym_id: str) -> bool:
         for sc in self._s:
             with self._get_session(sc) as s:
@@ -336,7 +336,7 @@ class SynonymStore:
     def get_categories(self) -> list[str]:
         return sorted({e.category for e in self._all() if e.category})
 
-    @with_db_retry()
+    @retriable_uow()
     def seed_default_libraries(self) -> None:
         sd = resolve_resources_dir() / "libraries" / "seed"
         vals: list[dict[str, Any]] = []
@@ -369,7 +369,7 @@ class SynonymStore:
                 s.execute(stmt)
             s.commit()
 
-    @with_db_retry()
+    @retriable_uow()
     def import_csv(self, file_path: str | Path, category: str = "general") -> int:
         p, imported = _validate_csv_path(file_path), 0
         sniffed = sniff_csv_charset(p)

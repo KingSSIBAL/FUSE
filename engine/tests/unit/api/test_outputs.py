@@ -18,6 +18,7 @@ from fused_engine.api.routers.outputs import (
     list_clusters,
     submit_incremental_match,
 )
+from fused_engine.api.routers.outputs_export.delta_stage import DeltaSourceSession
 from fused_engine.cluster.runner import apply_bridge_resolution_to_clusters as real_apply_bridge
 from fused_engine.errors import FuseProblemError
 from fused_engine.jobs.context import JobContext
@@ -1323,8 +1324,8 @@ def test_incremental_delta_commit_updates_source_row_count_and_table_counts(
             "sources": [{"name": "people", "unique_id_col": "unique_id", "row_count": 2}],
         }
     )
-    temp_project_store.set_table_count("people", 2)
-    temp_project_store.set_table_count("src_people", 2)
+    temp_project_store.update_table_count("people", 2)
+    temp_project_store.update_table_count("src_people", 2)
     con.execute(
         "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'p1'), ('c2', 'p2')"
     )
@@ -1509,7 +1510,7 @@ async def test_outputs_cluster_hairball_edge_cutoff_limit_and_incremental_rollba
             "sources": [{"name": "aaa_decoy"}, {"name": "src_people", "unique_id_col": "unique_id"}],
         }
     )
-    temp_project_store.set_table_count("src_people", 1)
+    temp_project_store.update_table_count("src_people", 1)
     delta_f = tmp_path / "delta_rb.csv"
     delta_f.write_text("unique_id,name\np2,Bob\n", encoding="utf-8")
 
@@ -1917,7 +1918,6 @@ def test_delta_source_stage_mid_commit_rollback_restores_parquet_view_and_nonact
     import pyarrow.parquet as pq
 
     from fused_engine.api.routers import outputs as out_mod
-    from fused_engine.jobs.manager import JobContext
     from fused_engine.storage.store import ProjectStore as RuntimeProjectStore
 
     with RuntimeProjectStore(tmp_path / "proj_delta_rb") as st:
@@ -1937,7 +1937,7 @@ def test_delta_source_stage_mid_commit_rollback_restores_parquet_view_and_nonact
         delta_pq = tmp_path / "delta_batch.parquet"
         pq.write_table(pa.table({"unique_id": ["3"], "name": ["Alan"]}), delta_pq)
 
-        stage = out_mod._DeltaSourceStage(
+        stage = DeltaSourceSession(
             st, "main", "unique_id", str(delta_pq), [("unique_id", "VARCHAR"), ("name", "VARCHAR")]
         )
         stage.snapshot(con)

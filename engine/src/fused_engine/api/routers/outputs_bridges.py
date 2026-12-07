@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import math
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
@@ -18,9 +17,9 @@ from fused_engine.api.routers.outputs_export import _mark_stages_stale
 from fused_engine.cache import invalidate_cache_sync
 from fused_engine.cluster.incremental import _parse_bridge_candidates
 from fused_engine.cluster.runner import apply_bridge_resolution_to_clusters
-from fused_engine.export import execute_clusters_export_job as execute_clusters_export_job
 from fused_engine.schemas import BridgeItemResponse, BridgeResolveRequest, BridgeResolveResponse
-from fused_engine.storage.database import with_db_retry
+from fused_engine.sqlutil import finite_float
+from fused_engine.storage.database import retriable_uow
 from fused_engine.storage.models import (
     BridgeResolution,
     ClusterTombstone,
@@ -115,7 +114,7 @@ def _default_bridge_target_cid(br_id: str, action: str, cands: list[str], weight
     return cands[0]
 
 
-@with_db_retry()
+@retriable_uow()
 def _load_pending_bridge(
     store: ProjectStore, bridge_id: str, req: BridgeResolveRequest
 ) -> tuple[str, str, list[str], str, str | None]:
@@ -169,8 +168,8 @@ def _update_parent_bridge_job_and_staleness(session: Any, br_row: BridgeResoluti
 
 
 def _finite_weight(val: Any) -> float | None:
-    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
-        return round(float(val), 4)
+    with contextlib.suppress(ValueError):
+        return round(finite_float(val), 4)
     return None
 
 
@@ -234,7 +233,7 @@ def _rewrite_pending_bridges_after_merge(
             session.add(other_br)
 
 
-@with_db_retry()
+@retriable_uow()
 def _commit_bridge_resolved(
     store: ProjectStore, bridge_id: str, action: str, target_cid: str, cand_cids: Sequence[str] | None = None
 ) -> None:
@@ -279,7 +278,7 @@ _BRIDGE_CONFLICT_JOB_KINDS = ("cluster", "graph_metrics", "incremental_match", "
 _ACTIVE_JOB_STATUSES = ("queued", "running", "pending")
 
 
-@with_db_retry()
+@retriable_uow()
 def _ensure_no_active_cluster_jobs(store: ProjectStore) -> None:
     with store.get_sqlite_session() as session:
         active = session.scalar(

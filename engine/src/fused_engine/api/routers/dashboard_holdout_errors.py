@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from fused_engine.api.deps import find_scored_source, mount_scored_table, preferred_uid_from_cfg
+from fused_engine.api.deps import find_scored_source, mount_scored_table
 from fused_engine.cluster.runner import clean_truth_expr, resolve_all_truth_tables, verify_truth_cluster_cardinality
 from fused_engine.sqlutil import (
     canonical_source_name,
     describe_cols,
     escape_identifier,
     normalize_link_mode,
+    preferred_uid_from_cfg,
     resolve_input_tables,
     resolve_link_type,
     resolve_pair_id_col,

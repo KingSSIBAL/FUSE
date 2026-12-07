@@ -178,7 +178,7 @@ def test_terminal_sse_after_cleanup_active_and_sleep_reset(temp_project_store: P
 def test_enqueue_failure_marks_sqlite_row_failed(temp_project_store: ProjectStore) -> None:
     """Verify _enqueue queue.put failures mark SQLite rows failed and release reserved IDs."""
     st = temp_project_store
-    work_q: queue.Queue[tuple[str, Callable[[JobContext], Any], ProjectStore, threading.Event]] = queue.Queue()
+    work_q: queue.Queue[tuple[str, Callable[[JobContext], Any], ProjectStore, threading.Event] | None] = queue.Queue()
     jm = JobManager(work_queue=work_q)
     try:
         with patch.object(work_q, "put", side_effect=RuntimeError("queue boom")):

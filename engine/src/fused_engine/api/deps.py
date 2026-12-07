@@ -20,8 +20,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
+    import duckdb
+
     from fused_engine.storage.models import ModelVersion
     from fused_engine.storage.store import ProjectStore
+
+    type DuckCon = duckdb.DuckDBPyConnection
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 bearer_scheme = HTTPBearer(
@@ -172,22 +176,6 @@ def paginate_stmt[T](
     )
 
 
-def find_scored_parquets(
-    store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True
-) -> list[Path]:
-    from fused_engine.storage.store import find_scored_parquets as _find_scored_parquets
-
-    return _find_scored_parquets(store, model_version, fallback_any=fallback_any)
-
-
-def find_pool_parquets(
-    store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True
-) -> list[Path]:
-    from fused_engine.storage.store import find_pool_parquets as _find_pool_parquets
-
-    return _find_pool_parquets(store, model_version, fallback_any=fallback_any)
-
-
 def _parquet_relation_sql(files: Sequence[Path]) -> str:
     from fused_engine.sqlutil import sql_str
 
@@ -197,7 +185,7 @@ def _parquet_relation_sql(files: Sequence[Path]) -> str:
 def find_scored_source(
     store: ProjectStore, model_version: str | None = None, *, fallback_any: bool = True, include_pool: bool = False
 ) -> str | None:
-    from fused_engine.storage.store import find_scored_source_for_con
+    from fused_engine.storage.store import find_scored_parquets, find_scored_source_for_con
 
     if target_files := find_scored_parquets(store, model_version, fallback_any=fallback_any):
         return _parquet_relation_sql(target_files)
@@ -227,7 +215,7 @@ def get_model_version(session: Any, model_version: str | None) -> ModelVersion |
 
 @contextlib.contextmanager
 def mount_scored_table(
-    con: Any,
+    con: DuckCon,
     store: ProjectStore,
     mv_version: str | None,
     *,
@@ -256,12 +244,6 @@ def mount_scored_table(
         yield scored_src.strip('"'), scored_src
 
 
-def reconcile_link_type(settings_or_lt: Any, cfg: Mapping[str, Any], num_tables: int) -> str:
-    from fused_engine.sqlutil import reconcile_link_type as _reconcile_link_type
-
-    return _reconcile_link_type(settings_or_lt, cfg, num_tables)
-
-
 def count_decided_labels(session: Any) -> int:
     from sqlalchemy import func, select, text
 
@@ -272,12 +254,6 @@ def count_decided_labels(session: Any) -> int:
             session.scalar(text("SELECT COUNT(*) FROM labels_current WHERE clerical_match_score IS NOT NULL")) or 0
         )
     return int(session.scalar(select(func.count(Label.id)).where(Label.clerical_match_score.is_not(None))) or 0)
-
-
-def preferred_uid_from_cfg(cfg: Mapping[str, Any]) -> str | None:
-    from fused_engine.sqlutil import preferred_uid_from_cfg as _preferred_uid_from_cfg
-
-    return _preferred_uid_from_cfg(cfg)
 
 
 def write_safe_text_export(
@@ -311,31 +287,9 @@ def write_safe_text_export(
     return dest
 
 
-def fetch_records_by_uids(  # noqa: C901  # ponytail: split when next touched
-    con: Any,
-    input_tables: dict[str, str],
-    uids: Sequence[Any],
-    *,
-    skip_internal_cols: bool = False,
-    cfg: Mapping[str, Any] | None = None,
-) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]], str]:
-    from fused_engine.sqlutil import (
-        canonical_source_name,
-        describe_cols,
-        escape_identifier,
-        resolve_source_column_mapping,
-        resolve_unique_id_col,
-    )
+def _build_source_entry_map(srcs: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    from fused_engine.sqlutil import canonical_source_name
 
-    by_key, by_uid, fallback_ucol = dict[tuple[str, str], dict[str, Any]](), dict[str, dict[str, Any]](), "unique_id"
-    clean_uids = [str(u) for u in uids if str(u).strip() and str(u) != "None"]
-    if not input_tables or not clean_uids:
-        return by_key, by_uid, fallback_ucol
-    eff_cfg: Mapping[str, Any] = cfg if cfg is not None else {}
-    if cfg is None and (store := get_optional_store()) is not None:
-        with contextlib.suppress(Exception):
-            eff_cfg = store.read_config()
-    srcs = [s for s in (eff_cfg.get("sources") or []) if isinstance(s, dict)]
     src_entries: dict[str, dict[str, Any]] = {
         str(s["name"]).strip().lower(): s for s in srcs if s.get("name") and str(s["name"]).strip()
     }
@@ -345,51 +299,102 @@ def fetch_records_by_uids(  # noqa: C901  # ponytail: split when next touched
                 src_entries.setdefault(kl, s)
                 if ck := canonical_source_name(kl):
                     src_entries.setdefault(ck, s)
+    return src_entries
+
+
+def _resolve_table_uid_col(
+    con: DuckCon,
+    alias: str,
+    tbl_name: str,
+    raw_cols: list[str],
+    srcs: list[dict[str, Any]],
+    src_entries: Mapping[str, dict[str, Any]],
+    eff_cfg: Mapping[str, Any],
+    top_ucol: str | None,
+) -> str:
+    from fused_engine.sqlutil import canonical_source_name, resolve_source_column_mapping, resolve_unique_id_col
+
+    col_map = {c.lower(): c for c in raw_cols}
+    al, tl = alias.lower(), tbl_name.lower()
+    s_entry = (
+        src_entries.get(al)
+        or src_entries.get(canonical_source_name(al))
+        or src_entries.get(tl)
+        or src_entries.get(canonical_source_name(tl))
+        or {}
+    )
+    raw_u = str(s_entry.get("unique_id_col") or top_ucol or "").strip() or None
+    if raw_u:
+        s_name = str(s_entry.get("name") or canonical_source_name(alias))
+        mapped_u = resolve_source_column_mapping(srcs, s_name, s_entry.get("columns") or [raw_u]).get(raw_u, raw_u)
+        for cand in dict.fromkeys((mapped_u, raw_u)):
+            if (hit := cand if cand in raw_cols else col_map.get(cand.lower())) is not None:
+                return hit
+    return resolve_unique_id_col(con, tbl_name, cfg=eff_cfg, source_name=str(s_entry.get("name") or alias))
+
+
+def _fetch_table_uid_rows(
+    con: DuckCon,
+    alias: str,
+    tbl_name: str,
+    cols: list[str],
+    u_col: str,
+    clean_uids: list[str],
+    by_key: dict[tuple[str, str], dict[str, Any]],
+    by_uid: dict[str, dict[str, Any]],
+) -> None:
+    from fused_engine.sqlutil import canonical_source_name, escape_identifier
+
+    canon = canonical_source_name(alias)
+    proj = ", ".join(f"_src.{escape_identifier(c)}" for c in cols)
+    sql = (
+        f"WITH __fuse_uid_set(__fuse_uid) AS (SELECT DISTINCT UNNEST(?::VARCHAR[])) "  # noqa: S608
+        f"SELECT {proj} FROM {escape_identifier(tbl_name)} AS _src "
+        f"JOIN __fuse_uid_set ON CAST(_src.{escape_identifier(u_col)} AS VARCHAR) = __fuse_uid_set.__fuse_uid"
+    )
+    for d in con.execute(sql, [clean_uids]).to_arrow_table().to_pylist():
+        raw_u = d.get(u_col)
+        if raw_u is None:
+            continue
+        uv = str(raw_u)
+        by_key[(alias, uv)] = by_key[(canon, uv)] = by_key[(tbl_name, uv)] = d
+        by_uid.setdefault(uv, d)
+        by_uid.setdefault(f"{canon}:{uv}", d)
+
+
+def fetch_records_by_uids(
+    con: DuckCon,
+    input_tables: dict[str, str],
+    uids: Sequence[Any],
+    *,
+    skip_internal_cols: bool = False,
+    cfg: Mapping[str, Any] | None = None,
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]], str]:
+    from fused_engine.sqlutil import describe_cols
+
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    by_uid: dict[str, dict[str, Any]] = {}
+    fallback_ucol = "unique_id"
+    clean_uids = [str(u) for u in uids if str(u).strip() and str(u) != "None"]
+    if not input_tables or not clean_uids:
+        return by_key, by_uid, fallback_ucol
+    eff_cfg: Mapping[str, Any] = cfg if cfg is not None else {}
+    if cfg is None and (store := get_optional_store()) is not None:
+        with contextlib.suppress(Exception):
+            eff_cfg = store.read_config()
+    srcs = [s for s in (eff_cfg.get("sources") or []) if isinstance(s, dict)]
+    src_entries = _build_source_entry_map(srcs)
     top_ucol = str(eff_cfg.get("unique_id_column_name") or "").strip() or None
     for alias, tbl_name in input_tables.items():
-        canon = canonical_source_name(alias)
         with contextlib.suppress(Exception):
             raw_cols = describe_cols(con, tbl_name)
-            col_map = {c.lower(): c for c in raw_cols}
-            al, tl = alias.lower(), tbl_name.lower()
-            s_entry = (
-                src_entries.get(al)
-                or src_entries.get(canonical_source_name(al))
-                or src_entries.get(tl)
-                or src_entries.get(canonical_source_name(tl))
-                or {}
-            )
-            raw_u = str(s_entry.get("unique_id_col") or top_ucol or "").strip() or None
-            u_col: str | None = None
-            if raw_u:
-                s_name = str(s_entry.get("name") or canon)
-                mapped_u = resolve_source_column_mapping(srcs, s_name, s_entry.get("columns") or [raw_u]).get(
-                    raw_u, raw_u
-                )
-                for cand in dict.fromkeys((mapped_u, raw_u)):
-                    if (hit := cand if cand in raw_cols else col_map.get(cand.lower())) is not None:
-                        u_col = hit
-                        break
-            u_col = u_col or resolve_unique_id_col(
-                con, tbl_name, cfg=eff_cfg, source_name=str(s_entry.get("name") or alias)
-            )
+            u_col = _resolve_table_uid_col(con, alias, tbl_name, raw_cols, srcs, src_entries, eff_cfg, top_ucol)
             cols = [c for c in raw_cols if not (skip_internal_cols and c.startswith("__") and c != u_col)]
-            if not cols:
-                continue
-            if u_col not in cols:
+            if not cols or u_col not in cols:
                 continue
             if fallback_ucol == "unique_id":
                 fallback_ucol = u_col
-            proj = ", ".join(f"_src.{escape_identifier(c)}" for c in cols)
-            sql = f"WITH __fuse_uid_set(__fuse_uid) AS (SELECT DISTINCT UNNEST(?::VARCHAR[])) SELECT {proj} FROM {escape_identifier(tbl_name)} AS _src JOIN __fuse_uid_set ON CAST(_src.{escape_identifier(u_col)} AS VARCHAR) = __fuse_uid_set.__fuse_uid"  # noqa: S608
-            for d in con.execute(sql, [clean_uids]).to_arrow_table().to_pylist():
-                raw_u = d.get(u_col)
-                if raw_u is None:
-                    continue
-                uv = str(raw_u)
-                by_key[(alias, uv)] = by_key[(canon, uv)] = by_key[(tbl_name, uv)] = d
-                by_uid.setdefault(uv, d)
-                by_uid.setdefault(f"{canon}:{uv}", d)
+            _fetch_table_uid_rows(con, alias, tbl_name, cols, u_col, clean_uids, by_key, by_uid)
     return by_key, by_uid, fallback_ucol
 
 

@@ -20,13 +20,10 @@ import fused_engine.storage.models as models_mod
 import fused_engine.storage.store as store_mod
 import fused_engine.training as train_mod
 from fused_engine.api.deps import (
-    find_pool_parquets,
-    find_scored_parquets,
     find_scored_source,
     lookup_model_version,
     persist_project_seed,
     read_config_models,
-    reconcile_link_type,
     save_config_models,
     verify_token,
     write_safe_text_export,
@@ -37,6 +34,8 @@ from fused_engine.cache import cache, invalidate_cache_sync
 from fused_engine.errors import FuseProblemError
 from fused_engine.jobs.context import JobContext
 from fused_engine.schemas import BlockingRule, ComparisonConfig, ComparisonLevel, MacroDefinition, MacroStep
+from fused_engine.sqlutil import reconcile_link_type
+from fused_engine.storage.store import find_pool_parquets, find_scored_parquets
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
