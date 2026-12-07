@@ -105,8 +105,9 @@ def test_bump_version_updates_all_real_tracked_files_and_passes_check_drift(tmp_
     assert 'date-released: "2027-01-15"' in studio
 
     cite_html = (tmp_path / "site/cite.html").read_text(encoding="utf-8")
-    assert "Version 5.0.0" in cite_html
-    assert "2022\u20132026" in cite_html
+    assert "Splink 5.0.0" in cite_html
+    assert "10.23889/ijpds.v7i3.1794" in cite_html
+    assert "(2022)" in cite_html
 
     sec = (tmp_path / "SECURITY.md").read_text(encoding="utf-8")
     assert "`0.7.x`" in sec
