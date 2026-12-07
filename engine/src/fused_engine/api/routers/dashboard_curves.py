@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 import pyarrow.parquet as pq
 from fastapi import HTTPException, status
 
-from fused_engine.api.deps import find_scored_source, mount_scored_table, preferred_uid_from_cfg, prob
+from fused_engine.api.deps import find_scored_source, mount_scored_table, prob
 from fused_engine.api.routers.dashboard_holdout import (
     HoldoutEvalContext,
     compute_holdout_evaluation,
@@ -33,8 +33,14 @@ from fused_engine.errors import FuseProblemError
 from fused_engine.schemas import CurvePoint, DashboardCurvesResponse
 from fused_engine.schemas.review_outputs import ClusterDensitySummary, ClusterMetricsDetailResponse
 from fused_engine.splink_layer.training import compute_splink_truth_space_from_scored
-from fused_engine.sqlutil import SAFE_IDENTIFIER_REGEX, escape_identifier, resolve_active_clusters_table, table_exists
-from fused_engine.storage.database import with_db_retry
+from fused_engine.sqlutil import (
+    SAFE_IDENTIFIER_REGEX,
+    escape_identifier,
+    preferred_uid_from_cfg,
+    resolve_active_clusters_table,
+    table_exists,
+)
+from fused_engine.storage.database import retriable_uow
 from fused_engine.storage.models import (
     ModelVersion,
     canonical_model_version_id,
@@ -185,7 +191,7 @@ def _filter_live_suspicious(con: Any, tbl_name: str, suspicious: list[Any]) -> l
     return out
 
 
-@with_db_retry()
+@retriable_uow()
 def _persist_cluster_metrics_cache(store: ProjectStore, mv_version: str, updated_cm: dict[str, Any]) -> None:
     with store.uow() as session:
         if (mv_row := resolve_model_version(session, mv_version)) is not None:

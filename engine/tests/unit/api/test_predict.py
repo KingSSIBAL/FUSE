@@ -14,7 +14,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import fused_engine.predict as pred_mod
-from fused_engine.api.deps import find_pool_parquets, find_scored_parquets, find_scored_source
+from fused_engine.api.deps import find_scored_source
 from fused_engine.api.routers.predict import (
     get_predict_status,
     predict_preflight,
@@ -25,7 +25,7 @@ from fused_engine.api.routers.predict import (
 from fused_engine.errors import FuseProblemError
 from fused_engine.schemas import ClusterRequest, PredictRequest, PreflightRequest
 from fused_engine.storage.models import Job, JobCheckpoint, ModelVersion
-from fused_engine.storage.store import ProjectStore
+from fused_engine.storage.store import ProjectStore, find_pool_parquets, find_scored_parquets
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
@@ -1062,7 +1062,7 @@ def test_predict_multi_parquet_status_unversioned_pool_and_in_memory_preflight(t
 
         with ProjectStore(tmp_path / "proj_cached") as c_store:
             c_store.initialize_layout("Cached Count")
-            c_store.set_table_count("scored_pairs", 42)
+            c_store.update_table_count("scored_pairs", 42)
             assert get_predict_status(store=c_store).scored_pairs_count == 42
 
 
@@ -1180,7 +1180,7 @@ def test_predict_status_checkpoint_order_scored_one_row_and_cluster_version_matc
         con.execute("INSERT INTO scored_pairs VALUES (1, 2, 3.0)")
         st1 = get_predict_status(store=st)
         assert (st1.scored_pairs_count, st1.full_ready) == (1, True)
-        st.set_table_count("scored_pairs", 5)
+        st.update_table_count("scored_pairs", 5)
         assert get_predict_status(store=st).scored_pairs_count == 5
         st.clear_table_counts("scored_pairs")
         con.execute("DROP TABLE scored_pairs")

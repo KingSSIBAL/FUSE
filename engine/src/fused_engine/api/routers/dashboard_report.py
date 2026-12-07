@@ -25,7 +25,7 @@ from fused_engine.api.routers.dashboard_stats import (
     safe_float,
 )
 from fused_engine.schemas.review_outputs import EvaluationLineageSummary, HoldoutMetricsSummary, ReviewRoundHistoryItem
-from fused_engine.sqlutil import build_uk_rap_provenance
+from fused_engine.sqlutil import build_uk_rap_provenance, match_weight_to_probability
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound, version_variants
 
 if TYPE_CHECKING:
@@ -198,7 +198,7 @@ def build_report_lineage(
     cfg: Mapping[str, Any], mv: ModelVersion | None, threshold_w: float
 ) -> EvaluationLineageSummary:
     prov = build_uk_rap_provenance(dict(cfg), seed=mv.seed if mv is not None else None)
-    prob_val = 1.0 / (1.0 + math.pow(2.0, -max(-60.0, min(60.0, threshold_w))))
+    prob_val = match_weight_to_probability(threshold_w, clamp=60.0)
     return EvaluationLineageSummary(
         standard="GUILD",
         uk_rap_standard=str(prov["standard"]),

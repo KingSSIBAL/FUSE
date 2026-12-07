@@ -976,7 +976,7 @@ async def test_project_settings_validation_and_table_route_edges(
         )
     ).status_code == 422
     temp_project_store.update_config(lambda c: c.update({"sources": [{"name": "tbl_edge"}]}))
-    temp_project_store.set_table_count("tbl_edge", 7)
+    temp_project_store.update_table_count("tbl_edge", 7)
     assert (await client.get("/api/v1/projects/status")).json()["total_rows"] == 7
 
 

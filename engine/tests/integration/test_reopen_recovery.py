@@ -27,7 +27,7 @@ from fused_engine import governor as gov_mod
 from fused_engine.app import create_app
 from fused_engine.cluster.runner import cluster_predictions
 from fused_engine.jobs.events import EventBus, event_bus
-from fused_engine.jobs.manager import JobCancelledException, JobContext, JobManager
+from fused_engine.jobs.manager import JobCancelledException, JobContext, JobManager, boot_recover
 from fused_engine.logging import bind_context_vars, clear_context_vars, configure_logging
 from fused_engine.normalize import STEP_REGISTRY, MacroCompiler, preview_macro_transformations
 from fused_engine.schemas import MacroDefinition, MacroStep
@@ -146,7 +146,7 @@ def test_job_boot_recovery_fifo_and_cancel(temp_project_store: ProjectStore) -> 
 
     jm = JobManager()
     try:
-        jm.boot_recover(temp_project_store)
+        boot_recover(temp_project_store)
         with temp_project_store.get_sqlite_session() as sess:
             rec = sess.get(m.Job, "crashed-99")
             assert rec is not None

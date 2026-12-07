@@ -31,7 +31,7 @@ from fused_engine.jobs.context import (
     get_recent_sql_traces,
 )
 from fused_engine.jobs.events import EngineEvent, EventBus, event_bus
-from fused_engine.jobs.manager import JobManager
+from fused_engine.jobs.manager import JobManager, boot_recover
 from fused_engine.storage.models import Job, JobCheckpoint
 
 if TYPE_CHECKING:
@@ -361,7 +361,7 @@ async def test_boot_recover_checkpoints_and_409_unsupported_resume(
 
     jm = JobManager()
     try:
-        jm.boot_recover(st)
+        boot_recover(st)
         assert not orphan.exists()
         with st.get_sqlite_session() as s:
             boot_jobs = [s.get(Job, jid) for jid in ("jr", "jq", "jp", "jd")]

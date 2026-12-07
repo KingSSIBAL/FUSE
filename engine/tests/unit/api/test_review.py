@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from fused_engine.api.deps import fetch_records_by_uids, find_scored_parquets, require_ident, set_active_store
+from fused_engine.api.deps import fetch_records_by_uids, require_ident, set_active_store
 from fused_engine.api.routers.review import (
     create_review_round,
     get_tool_page,
@@ -24,6 +24,7 @@ from fused_engine.schemas import ReviewRoundCreateRequest
 from fused_engine.splink_layer.slt_scoring import score_pairs_wide
 from fused_engine.sqlutil import normalize_link_mode
 from fused_engine.storage.models import BridgeResolution, Job, Label, LabelSet, ModelVersion, ReviewRound
+from fused_engine.storage.store import find_scored_parquets
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1088,7 +1089,7 @@ async def test_holdout_sample_reuses_matching_row_counts_and_resamples_on_change
             "seed": 42,
         }
     )
-    temp_project_store.set_table_count("src_people", 3)
+    temp_project_store.update_table_count("src_people", 3)
 
     with temp_project_store.get_sqlite_session() as s:
         s.add(
@@ -1127,7 +1128,7 @@ async def test_holdout_sample_reuses_matching_row_counts_and_resamples_on_change
     assert "Reused" in r_reuse.json()["message"]
 
     con.execute("INSERT INTO src_people VALUES ('4', 'Cara')")
-    temp_project_store.set_table_count("src_people", 4)
+    temp_project_store.update_table_count("src_people", 4)
     r_new = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 10, "seed": 42})
     assert r_new.status_code == 200
     assert r_new.json()["round_id"] != "rr_ho_rc_1"

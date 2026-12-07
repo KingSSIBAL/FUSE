@@ -1,0 +1,307 @@
+"""DuckDB cluster summary, edge window, and topology query helpers."""
+
+from __future__ import annotations
+
+import contextlib
+from collections import defaultdict
+from typing import TYPE_CHECKING, Any
+
+import pyarrow as pa
+
+from fused_engine.api.deps import find_scored_source
+from fused_engine.api.routers.outputs_export import _resolve_model_and_clusters_table
+from fused_engine.cluster.correlation import MAX_KTRUSS_EDGES, MAX_KTRUSS_NODES, compute_cluster_topology_diagnostics
+from fused_engine.cluster.incremental import _clusters_uid_sql
+from fused_engine.sqlutil import (
+    canonical_source_name,
+    describe_cols,
+    escape_identifier,
+    finite_float,
+    match_weight_to_probability,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from fused_engine.api.deps import DuckCon
+    from fused_engine.storage.store import ProjectStore
+
+
+def _resolve_clusters_context(
+    con: DuckCon, store: ProjectStore, model_version: str | None = None
+) -> tuple[str | None, float, str | None, dict[str, Any], int]:
+    cfg = store.read_config()
+    found_ver, threshold, tbl, clean_req, hb_cutoff = _resolve_model_and_clusters_table(con, store, cfg, model_version)
+    eff_ver = found_ver or clean_req
+    return tbl, threshold, find_scored_source(store, eff_ver, fallback_any=clean_req is None), cfg, hb_cutoff
+
+
+def _build_scored_clusters_query(
+    q_tbl: str,
+    q_c_uid: str,
+    m_uid: str,
+    weights_cte: str,
+    *,
+    hb_cutoff: int,
+    threshold: float,
+    limit: int,
+    offset: int,
+    min_density: float | None,
+) -> tuple[str, list[float]]:
+    hb_edge_cutoff = max(5000, hb_cutoff * 10)
+    filter_density = min_density is not None and min_density > 0.0
+    cte_limit = "" if filter_density else f" ORDER BY size DESC, cluster_id LIMIT {int(limit)} OFFSET {int(offset)}"
+    density_expr = "CASE WHEN tc.size <= 1 THEN 1.0::DOUBLE ELSE LEAST(1.0::DOUBLE, (2.0 * COALESCE(ec.edge_cnt, 0.0)) / (tc.size::DOUBLE * (tc.size - 1)::DOUBLE)) END"
+    base_ctes = (
+        f"WITH top_clusters AS (SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size, CAST(MIN({q_c_uid}) AS VARCHAR) AS canonical_label FROM {q_tbl} GROUP BY cluster_id{cte_limit}), "  # noqa: S608
+        f"members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cluster_id, {m_uid} AS uid FROM {q_tbl} c JOIN top_clusters tc ON CAST(c.cluster_id AS VARCHAR) = tc.cluster_id WHERE tc.size > 1), "
+        f"{weights_cte}"
+    )
+    select_body = (
+        f"SELECT tc.cluster_id, tc.size, {density_expr} AS density, "  # noqa: S608
+        f"(tc.size > {hb_cutoff} OR COALESCE(ec.edge_cnt, 0) > {hb_edge_cutoff}) AS is_oversized_hairball, "
+        f"tc.canonical_label, ec.min_weight, ec.max_weight, ec.mean_weight "
+        f"FROM top_clusters tc LEFT JOIN edge_counts ec ON tc.cluster_id = ec.cluster_id"
+    )
+    if min_density is not None and min_density > 0.0:
+        sql = f"{base_ctes}, scored_clusters AS ({select_body}) SELECT cluster_id, size, density, is_oversized_hairball, canonical_label, min_weight, max_weight, mean_weight FROM scored_clusters WHERE density >= ? ORDER BY size DESC, cluster_id LIMIT {int(limit)} OFFSET {int(offset)}"  # noqa: S608
+        return sql, [threshold, float(min_density)]
+    return f"{base_ctes} {select_body} ORDER BY tc.size DESC, tc.cluster_id", [threshold]
+
+
+def _page_edge_prob_sql(p_cols: Sequence[str]) -> tuple[str | None, str]:
+    col_low = {c.lower(): c for c in p_cols}
+    mw_col, mp_col = col_low.get("match_weight"), col_low.get("match_probability")
+    if mp_col and mw_col:
+        return (
+            mw_col,
+            f"LEAST(1.0, GREATEST(0.0, COALESCE(CAST(s.{escape_identifier(mp_col)} AS DOUBLE), 1.0 / (1.0 + POW(2.0, -COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0))))))",
+        )
+    if mp_col:
+        return None, f"LEAST(1.0, GREATEST(0.0, COALESCE(CAST(s.{escape_identifier(mp_col)} AS DOUBLE), 0.5)))"
+    if mw_col:
+        return mw_col, f"1.0 / (1.0 + POW(2.0, -COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0)))"
+    return None, "1.0::DOUBLE"
+
+
+def _classify_page_topology_rows(rows: list[dict[str, Any]]) -> dict[str, int]:
+    elig_sizes: dict[str, int] = {}
+    for r in rows:
+        sz = int(r.get("size") or 0)
+        if sz <= 1:
+            r["is_ktruss_hairball"], r["maxst_bottleneck_confidence"] = False, 1.0
+        elif bool(r.get("is_oversized_hairball")) or sz > MAX_KTRUSS_NODES:
+            r["is_ktruss_hairball"], r["maxst_bottleneck_confidence"] = True, 0.0
+        else:
+            elig_sizes[str(r["cluster_id"])] = sz
+    return elig_sizes
+
+
+def _enrich_page_cluster_topology(
+    con: DuckCon,
+    rows: list[dict[str, Any]],
+    q_tbl: str,
+    m_uid: str,
+    sp_info: tuple[list[str], str, str, str],
+    threshold: float,
+) -> None:
+    elig_sizes = _classify_page_topology_rows(rows)
+    if not elig_sizes:
+        return
+    p_cols, sp_ref, sp_l, sp_r = sp_info
+    mw_col, mp_sql = _page_edge_prob_sql(p_cols)
+    mw_where = f"COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0) >= ? AND " if mw_col else ""
+    q = (
+        f"WITH page_members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cid, {m_uid} AS uid FROM {q_tbl} c WHERE CAST(c.cluster_id AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[]))) "  # noqa: S608
+        f"SELECT m1.cid, CAST({sp_l} AS VARCHAR), CAST({sp_r} AS VARCHAR), {mp_sql}::DOUBLE "
+        f"FROM {sp_ref} s JOIN page_members m1 ON {sp_l} = m1.uid JOIN page_members m2 ON {sp_r} = m2.uid AND m1.cid = m2.cid "
+        f"WHERE {mw_where}{sp_l} != {sp_r}"
+    )
+    params: list[Any] = [list(elig_sizes), threshold] if mw_col else [list(elig_sizes)]
+    edges_by_cid: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
+    for cid_r, ul, ur, mp in con.execute(q, params).fetchall():
+        edges_by_cid[str(cid_r)].append((str(ul), str(ur), float(mp) if mp is not None else 0.0))
+    for r in rows:
+        if (cid := str(r["cluster_id"])) in elig_sizes:
+            r["is_ktruss_hairball"], r["maxst_bottleneck_confidence"] = compute_cluster_topology_diagnostics(
+                elig_sizes[cid], edges_by_cid.get(cid, [])
+            )
+
+
+def _build_cluster_edges_cte(
+    con: DuckCon,
+    tbl: str,
+    cluster_id: str,
+    c_uid_col: str,
+    *,
+    use_comp: bool,
+    src_canon_map: Mapping[str, str],
+    sp_info: tuple[list[str], str, str, str],
+    threshold: float,
+) -> tuple[str, list[Any], str | None, str, str, str]:
+    p_cols, sp_ref, sp_l, sp_r = sp_info
+    q_tbl = escape_identifier(tbl)
+    m_uid = _clusters_uid_sql(
+        {c.lower() for c in describe_cols(con, tbl)},
+        alias="c",
+        is_ms=use_comp,
+        source_canon_map=src_canon_map,
+        lower_pfx=True,
+        uid_col=c_uid_col,
+    )
+    s_proj = ", ".join(f"s.{escape_identifier(c)}" for c in p_cols)
+    e_proj = ", ".join(escape_identifier(c) for c in p_cols)
+    mw_col = next((c for c in p_cols if c.lower() == "match_weight"), None)
+    if mw_col is not None:
+        q_mw = escape_identifier(mw_col)
+        mw_ord = f"COALESCE(CAST(s.{q_mw} AS DOUBLE), 0.0) DESC, "
+        mw_where = f"COALESCE(CAST(s.{q_mw} AS DOUBLE), 0.0) >= ? AND "
+        params: list[Any] = [cluster_id, threshold]
+        win_sql = f"COUNT(*) OVER ()::INT AS __fuse_cnt, ROUND(MIN(CAST({q_mw} AS DOUBLE)) OVER (), 4) AS __fuse_min_w, ROUND(MAX(CAST({q_mw} AS DOUBLE)) OVER (), 4) AS __fuse_max_w, ROUND(AVG(CAST({q_mw} AS DOUBLE)) OVER (), 4) AS __fuse_mean_w"
+        ord_sql = f" ORDER BY COALESCE(CAST({q_mw} AS DOUBLE), 0.0) ASC"
+    else:
+        mw_ord, mw_where, params = "", "", [cluster_id]
+        win_sql = "COUNT(*) OVER ()::INT AS __fuse_cnt, NULL::DOUBLE AS __fuse_min_w, NULL::DOUBLE AS __fuse_max_w, NULL::DOUBLE AS __fuse_mean_w"
+        ord_sql = ""
+    cte_sql = (
+        f"WITH uid_set AS (SELECT DISTINCT {m_uid} AS uid FROM {q_tbl} c WHERE CAST(c.cluster_id AS VARCHAR) = ?), "  # noqa: S608
+        f"cluster_edges AS (SELECT {s_proj} FROM {sp_ref} s JOIN uid_set u1 ON {sp_l} = u1.uid JOIN uid_set u2 ON {sp_r} = u2.uid "
+        f"WHERE {mw_where}{sp_l} != {sp_r} "
+        f"QUALIFY ROW_NUMBER() OVER (PARTITION BY LEAST({sp_l}, {sp_r}), GREATEST({sp_l}, {sp_r}) ORDER BY {mw_ord}{sp_l} ASC, {sp_r} ASC) = 1) "
+    )
+    return cte_sql, params, mw_col, e_proj, win_sql, ord_sql
+
+
+def _query_cluster_edges_and_stats(
+    con: DuckCon,
+    tbl: str,
+    cluster_id: str,
+    c_uid_col: str,
+    *,
+    use_comp: bool,
+    src_canon_map: Mapping[str, str],
+    sp_info: tuple[list[str], str, str, str] | None,
+    threshold: float,
+) -> tuple[list[dict[str, Any]], int, bool, float | None, float | None, float | None]:
+    if sp_info is None:
+        return [], 0, False, None, None, None
+    p_cols = sp_info[0]
+    cte_sql, params, _, e_proj, win_sql, ord_sql = _build_cluster_edges_cte(
+        con,
+        tbl,
+        cluster_id,
+        c_uid_col,
+        use_comp=use_comp,
+        src_canon_map=src_canon_map,
+        sp_info=sp_info,
+        threshold=threshold,
+    )
+    arrow_tbl = con.execute(
+        f"{cte_sql}SELECT {e_proj}, {win_sql} FROM cluster_edges{ord_sql} LIMIT 1000",  # noqa: S608
+        params,
+    ).to_arrow_table()
+    if arrow_tbl.num_rows == 0:
+        return [], 0, False, None, None, None
+    n_p = len(p_cols)
+    total_edges = int(arrow_tbl.column(n_p)[0].as_py() or 0)
+    min_raw, max_raw, mean_raw = (arrow_tbl.column(n_p + i)[0].as_py() for i in (1, 2, 3))
+    min_w = float(min_raw) if min_raw is not None else None
+    max_w = float(max_raw) if max_raw is not None else None
+    mean_w = float(mean_raw) if mean_raw is not None else None
+    edges = pa.Table.from_arrays(arrow_tbl.columns[:n_p], schema=pa.schema(list(arrow_tbl.schema)[:n_p])).to_pylist()
+    return edges, total_edges, total_edges > 1000, min_w, max_w, mean_w
+
+
+def _query_cluster_topology_edges(
+    con: DuckCon,
+    tbl: str,
+    cluster_id: str,
+    c_uid_col: str,
+    *,
+    use_comp: bool,
+    src_canon_map: Mapping[str, str],
+    sp_info: tuple[list[str], str, str, str],
+    threshold: float,
+) -> list[tuple[str, str, float]]:
+    p_cols, sp_ref, sp_l, sp_r = sp_info
+    q_tbl = escape_identifier(tbl)
+    m_uid = _clusters_uid_sql(
+        {c.lower() for c in describe_cols(con, tbl)},
+        alias="c",
+        is_ms=use_comp,
+        source_canon_map=src_canon_map,
+        lower_pfx=True,
+        uid_col=c_uid_col,
+    )
+    mw_col, mp_sql = _page_edge_prob_sql(p_cols)
+    mw_ord = f"COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0) DESC, " if mw_col else ""
+    mw_where = f"COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0) >= ? AND " if mw_col else ""
+    params: list[Any] = [cluster_id, threshold] if mw_col else [cluster_id]
+    q = (
+        f"WITH uid_set AS (SELECT DISTINCT {m_uid} AS uid FROM {q_tbl} c WHERE CAST(c.cluster_id AS VARCHAR) = ?) "  # noqa: S608
+        f"SELECT CAST({sp_l} AS VARCHAR), CAST({sp_r} AS VARCHAR), {mp_sql}::DOUBLE "
+        f"FROM {sp_ref} s JOIN uid_set u1 ON {sp_l} = u1.uid JOIN uid_set u2 ON {sp_r} = u2.uid "
+        f"WHERE {mw_where}{sp_l} != {sp_r} "
+        f"QUALIFY ROW_NUMBER() OVER (PARTITION BY LEAST({sp_l}, {sp_r}), GREATEST({sp_l}, {sp_r}) ORDER BY {mw_ord}{sp_l} ASC, {sp_r} ASC) = 1"
+    )
+    return [
+        (str(ul), str(ur), float(mp) if mp is not None else 0.0) for ul, ur, mp in con.execute(q, params).fetchall()
+    ]
+
+
+def _detail_edge_prob(edge: Mapping[str, Any]) -> float:
+    with contextlib.suppress(ValueError):
+        return min(1.0, max(0.0, finite_float(edge.get("match_probability"))))
+    with contextlib.suppress(ValueError):
+        return match_weight_to_probability(finite_float(edge.get("match_weight")), clamp=60.0)
+    return 0.0
+
+
+def _canon_detail_src(raw_src: str, src_canon_map: Mapping[str, str] | None) -> str:
+    canon = canonical_source_name(raw_src)
+    if src_canon_map:
+        canon = src_canon_map.get(canon.lower(), canon)
+    return canon.lower()
+
+
+def _qualify_detail_endpoint(
+    edge: Mapping[str, Any], side: str, *, uid_col: str | None = None, src_canon_map: Mapping[str, str] | None = None
+) -> str:
+    raw_uid = edge.get(uid_col) if uid_col else None
+    if raw_uid is None or str(raw_uid) == "":
+        raw_uid = edge.get(f"unique_id_{side}") or edge.get(f"join_key_{side}")
+    uid = str(raw_uid) if raw_uid is not None else ""
+    if not uid:
+        return ""
+    if ":" in uid:
+        pfx, rest = uid.split(":", 1)
+        return f"{_canon_detail_src(pfx, src_canon_map)}:{rest}"
+    src = str(edge.get(f"source_dataset_{side}") or "").strip()
+    return f"{_canon_detail_src(src, src_canon_map)}:{uid}" if src else uid
+
+
+def _compute_detail_topology(
+    total_records: int,
+    total_edges: int,
+    edges: Sequence[Mapping[str, Any]],
+    *,
+    topo_edges: Sequence[tuple[str, str, float]] | None = None,
+    uid_l_col: str | None = None,
+    uid_r_col: str | None = None,
+    src_canon_map: Mapping[str, str] | None = None,
+) -> tuple[bool, float | None]:
+    if total_records <= 1:
+        return False, 1.0
+    if total_records > MAX_KTRUSS_NODES or total_edges > MAX_KTRUSS_EDGES:
+        return True, 0.0
+    if topo_edges is not None:
+        return (False, None) if not topo_edges else compute_cluster_topology_diagnostics(total_records, topo_edges)
+    if not edges:
+        return False, None
+    w_edges: list[tuple[str, str, float]] = []
+    for e in edges:
+        ul = _qualify_detail_endpoint(e, "l", uid_col=uid_l_col, src_canon_map=src_canon_map)
+        ur = _qualify_detail_endpoint(e, "r", uid_col=uid_r_col, src_canon_map=src_canon_map)
+        if ul and ur:
+            w_edges.append((ul, ur, _detail_edge_prob(e)))
+    return compute_cluster_topology_diagnostics(total_records, w_edges)

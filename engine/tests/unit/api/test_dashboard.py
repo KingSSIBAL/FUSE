@@ -1683,7 +1683,7 @@ async def test_dashboard_holdout_staleness_blocking_hash_and_source_row_counts_w
 
     # X3: mutating source row count invalidates holdout even for v1 (matching blocking_hash)
     con.execute("INSERT INTO src_st VALUES ('7', 'Eve')")
-    temp_project_store.set_table_count("src_st", 7)
+    temp_project_store.update_table_count("src_st", 7)
     r_auto_rc = await client.get("/api/v1/dashboard/kpis", params={"model_version": "v1"})
     assert r_auto_rc.status_code == 200
     assert r_auto_rc.json()["evaluation_source"] != "holdout"
@@ -2251,9 +2251,9 @@ async def test_dashboard_kpis_unstratified_manski_does_not_double_count_high_wei
 
 def test_dashboard_source_row_counts_fallback_and_holdout_ctx_edges(temp_project_store: ProjectStore) -> None:
     """Verify compute_source_row_counts fallback precedence and resolve_holdout_evaluation_context unannotated/roundless unsure edges."""
-    temp_project_store.set_table_count("norm_a", 5)
-    temp_project_store.set_table_count("src_a", 99)
-    temp_project_store.set_table_count("src_c", 0)
+    temp_project_store.update_table_count("norm_a", 5)
+    temp_project_store.update_table_count("src_a", 99)
+    temp_project_store.update_table_count("src_c", 0)
     cfg_fb: dict[str, Any] = {
         "sources": ["bad", {"name": ""}, {"name": "a", "row_count": True}, {"name": "b", "row_count": 7}, {"name": "c"}]
     }
