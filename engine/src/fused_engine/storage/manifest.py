@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import uuid
 from contextlib import suppress
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pyarrow.parquet as pq
@@ -14,9 +13,12 @@ from sqlalchemy import text
 from fused_engine import __version__
 from fused_engine.errors import FuseProblemError
 from fused_engine.sqlutil import canonical_link_type, normalize_link_mode, replace_atomic
+from fused_engine.sqlutil import normalize_project_rel_posix as normalize_project_rel_posix
 from fused_engine.storage.staleness import StalenessGraph
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from sqlalchemy import Connection
 
 CURRENT_FORMAT_VERSION = "1.0.0"
@@ -24,7 +26,6 @@ CURRENT_BLOB_SCHEMA_VERSION = "1.0.0"
 MANIFEST_FILENAME = "manifest.json"
 POOL_META_KEY = b"fuse_pool_meta"
 _SOURCE_PATH_KEYS = ("path", "parquet_path", "file_path")
-_PROJECT_SUBDIRS = ("sources", "cache", "pairs", "models", "review", "exports", "libraries")
 _CONFIG_NONE_DEFAULTS: dict[str, Any] = {
     "name": "Untitled Project",
     "description": "",
@@ -32,6 +33,7 @@ _CONFIG_NONE_DEFAULTS: dict[str, Any] = {
     "sources": [],
     "macros": [],
     "blocking": [],
+    "training_rules": [],
     "comparisons": [],
     "deterministic_matching_rules": [],
     "libraries": [],
@@ -200,37 +202,6 @@ def _check_blob_schema_version(ver_raw: Any, blob_name: str, *, allow_1_1: bool 
         code="PROJECT_SCHEMA_NEWER_THAN_APP",
         remediation="Upgrade FUSE to open this project.",
     )
-
-
-def _extract_rel_from_moved_abs(raw_posix: str, project_dir: Path) -> str | None:
-    for sub in _PROJECT_SUBDIRS:
-        marker = f"/{sub}/"
-        if marker in raw_posix:
-            rel = f"{sub}/{raw_posix.rsplit(marker, 1)[1]}".strip("/")
-            if (project_dir / rel).exists():
-                return rel
-    return None
-
-
-def normalize_project_rel_posix(raw: str, project_dir: Path | None) -> str:
-    """Normalize project-internal paths to portable relative POSIX strings while preserving external/virtual paths."""
-    cleaned = raw.strip()
-    if not cleaned or cleaned == ":memory:":
-        return raw
-    if "/" not in cleaned and "\\" not in cleaned and not Path(cleaned).suffix:
-        return raw
-    posix = cleaned.replace("\\", "/")
-    cand = Path(cleaned)
-    is_win_abs = len(posix) >= 3 and posix[0].isalpha() and posix[1] == ":" and posix[2] == "/"
-    if not cand.is_absolute() and not is_win_abs:
-        return posix[2:] if posix.startswith("./") else posix
-    if project_dir is not None:
-        if cand.is_absolute():
-            with suppress(ValueError, OSError):
-                return cand.resolve().relative_to(project_dir.resolve()).as_posix()
-        if rel := _extract_rel_from_moved_abs(posix, project_dir):
-            return rel
-    return cleaned
 
 
 def _normalize_source_entries(srcs: list[Any], project_dir: Path | None) -> list[Any]:

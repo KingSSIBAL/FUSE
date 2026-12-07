@@ -237,6 +237,29 @@ def _vtuple(v: str) -> tuple[int, ...]:
     return tuple(int("".join(c for c in t if c.isascii() and c.isdigit()) or "0") for t in v.strip().split("."))
 
 
+def validate_existing_schema_version(sqlite_path: Path | None) -> str | None:
+    """Read-only probe of project.sqlite schema_version, failing closed if > CURRENT_SCHEMA_VERSION before any mutation."""
+    if sqlite_path is None or str(sqlite_path) == ":memory:" or not sqlite_path.is_file():
+        return None
+    cur: str | None = None
+    with (
+        suppress(sqlite3.Error, OSError),
+        closing(sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as con,
+    ):
+        has_meta = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+        if has_meta is not None:
+            row = con.execute("SELECT schema_version FROM meta WHERE id = 1").fetchone()
+            cur = None if row is None else str(row[0] or "1.0.0")
+    if cur is not None and _vtuple(cur) > _vtuple(CURRENT_SCHEMA_VERSION):
+        raise FuseProblemError(
+            409,
+            f"Project schema {cur} is newer than engine schema {CURRENT_SCHEMA_VERSION}.",
+            code="PROJECT_SCHEMA_NEWER_THAN_APP",
+            remediation="Upgrade FUSE to open this project.",
+        )
+    return cur
+
+
 def _read_existing_schema_version(engine: Engine, sqlite_path: Path | None = None) -> str | None:
     if sqlite_path is not None and str(sqlite_path) != ":memory:" and sqlite_path.is_file():
         with (
@@ -300,6 +323,22 @@ def _restore_sqlite_after_failed_migration(engine: Engine, sqlite_path: Path | N
         finally:
             with suppress(OSError):
                 tmp.unlink(missing_ok=True)
+
+
+def upgrade_legacy_sqlite_payloads(engine: Engine, sqlite_path: Path, project_dir: Path) -> None:
+    """Create pre_migrate.bak (fail-closed) and atomically upcast legacy pre-1.0.0 SQLite JSON blobs on a 1.3.0 DB."""
+    raw_snap = _snapshot_pre_migrate_raw(sqlite_path)
+    try:
+        _backup_before_migration(engine, sqlite_path)
+        with engine.begin() as conn:
+            upcast_database_json_blobs(conn, project_dir=project_dir)
+    except Exception:
+        _restore_sqlite_after_failed_migration(engine, sqlite_path, raw_snap)
+        raise
+    finally:
+        if raw_snap is not None:
+            with suppress(OSError):
+                raw_snap.unlink(missing_ok=True)
 
 
 def run_migrations(engine: Engine, sqlite_path: Path | None = None) -> str:

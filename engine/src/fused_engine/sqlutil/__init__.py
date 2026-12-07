@@ -58,6 +58,7 @@ from fused_engine.sqlutil.paths import is_reserved_windows_device_name as is_res
 from fused_engine.sqlutil.paths import is_unc_or_device_path as is_unc_or_device_path
 from fused_engine.sqlutil.paths import is_valid_parquet as is_valid_parquet
 from fused_engine.sqlutil.paths import is_within_dir as is_within_dir
+from fused_engine.sqlutil.paths import normalize_project_rel_posix as normalize_project_rel_posix
 from fused_engine.sqlutil.paths import replace_atomic as replace_atomic
 from fused_engine.sqlutil.paths import resolve_local_abs_path as resolve_local_abs_path
 from fused_engine.sqlutil.paths import resolve_resources_dir as resolve_resources_dir
@@ -100,6 +101,7 @@ __all__ = [
     "non_bool_int",
     "normalize_link_mode",
     "normalize_lr_suffix_ast",
+    "normalize_project_rel_posix",
     "open_ephemeral_duckdb",
     "preferred_uid_from_cfg",
     "project_select_sql",

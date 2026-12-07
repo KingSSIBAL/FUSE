@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field, JsonValue
 
@@ -16,6 +15,10 @@ from fused_engine.schemas import (
     SynonymEntry,
 )
 from fused_engine.schemas.ingest_projects import SourceCatalogEntry
+from fused_engine.sqlutil import normalize_project_rel_posix
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 CURRENT_CONFIG_SCHEMA_VERSION: Literal["1.0.0"] = "1.0.0"
 _SOURCE_PATH_KEYS = ("path", "parquet_path", "file_path")
@@ -26,6 +29,7 @@ _NONE_DEFAULTS: dict[str, JsonValue] = {
     "sources": [],
     "macros": [],
     "blocking": [],
+    "training_rules": [],
     "comparisons": [],
     "deterministic_matching_rules": [],
     "libraries": [],
@@ -74,8 +78,11 @@ class ProjectConfigV1(FuseBaseModel):
     sources: list[SourceCatalogEntry] = Field(default_factory=list)
     macros: list[MacroDefinition] = Field(default_factory=list)
     blocking: list[BlockingRule] = Field(default_factory=list)
+    training_rules: list[BlockingRule | str] = Field(default_factory=list)
     comparisons: list[ComparisonConfig] = Field(default_factory=list)
     deterministic_matching_rules: list[str] = Field(default_factory=list)
+    deterministic_recall: float | None = None
+    truth_col: str | None = None
     libraries: list[SynonymEntry] = Field(default_factory=list)
     semantic_types: dict[str, str] = Field(default_factory=dict)
     governor_memory_limit_mb: int | None = None
@@ -101,22 +108,6 @@ def _is_supported_config_version(ver_str: str) -> bool:
     return nums[0] == 0 and nums[1] in (3, 4, 5)
 
 
-def _normalize_source_path(raw: str, project_dir: Path | None) -> str:
-    cleaned = raw.strip()
-    if not cleaned:
-        return raw
-    cand = Path(cleaned)
-    if cand.is_absolute():
-        if project_dir is not None:
-            try:
-                return cand.resolve().relative_to(project_dir.resolve()).as_posix()
-            except ValueError:
-                return cleaned
-        return cleaned
-    posix = cleaned.replace("\\", "/")
-    return posix[2:] if posix.startswith("./") else posix
-
-
 def _normalize_sources(raw_sources: JsonValue, project_dir: Path | None) -> JsonValue:
     if not isinstance(raw_sources, list):
         return raw_sources
@@ -129,7 +120,7 @@ def _normalize_sources(raw_sources: JsonValue, project_dir: Path | None) -> Json
         for key in _SOURCE_PATH_KEYS:
             val = updated.get(key)
             if isinstance(val, str):
-                updated[key] = _normalize_source_path(val, project_dir)
+                updated[key] = normalize_project_rel_posix(val, project_dir)
         out.append(updated)
     return out
 

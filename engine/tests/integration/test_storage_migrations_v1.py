@@ -309,12 +309,17 @@ def test_fail_closed_rejection_on_newer_format_and_schema_versions_zero_mutation
     assert db_p.read_bytes() == pre_db
     assert manifest_p.read_bytes() == pre_mf
 
-    # Case 2: SQLite schema_version 2.0.0 (even with manifest at 1.0.0)
+    # Case 2: SQLite schema_version 2.0.0 (even with manifest at 1.0.0) -> zero DB mutation, zero dir creation, zero temp sweep
     proj_sch = _copy_fixture(V04_ROOT / "single_dedupe", tmp_path / "future_schema_v2")
     (proj_sch / MANIFEST_FILENAME).write_text(
         json.dumps({"format_version": "1.0.0", "app_version": "2.0.0", "schema_version": "2.0.0"}, indent=2) + "\n",
         encoding="utf-8",
     )
+    temp_keep = proj_sch / "temp" / "keep.txt"
+    temp_keep.parent.mkdir(parents=True, exist_ok=True)
+    temp_keep.write_text("do-not-sweep", encoding="utf-8")
+    absent_dirs = ("models", "libraries", "exports", "logs")
+    assert all(not (proj_sch / d).exists() for d in absent_dirs)
     db_s = proj_sch / "project.sqlite"
     con = sqlite3.connect(str(db_s))
     try:
@@ -332,6 +337,52 @@ def test_fail_closed_rejection_on_newer_format_and_schema_versions_zero_mutation
     assert sch_exc.value.status_code == 409
     assert sch_exc.value.code == "PROJECT_SCHEMA_NEWER_THAN_APP"
     assert db_s.read_bytes() == pre_db_s
+    assert temp_keep.read_text(encoding="utf-8") == "do-not-sweep"
+    assert all(not (proj_sch / d).exists() for d in absent_dirs)
+
+
+@pytest.mark.integration
+def test_v05_to_v1_format_upgrade_creates_backup_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify v0.5.0 (already SQLite 1.3.0) -> 1.0.0 format upgrade creates pre_migrate.bak and fails closed on backup error."""
+    proj = tmp_path / "v05_already_130"
+    with ProjectStore.open_project(proj, project_name="V05 Legacy") as st0:
+        cfg = {**st0.read_config(), "schema_version": "0.5.0"}
+        st0.write_config(cfg)
+        pool_pq = proj / "pairs" / "abcd1234abcd1234" / "pool" / "review_pool_v1.parquet"
+        pool_pq.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(
+            V04_ROOT / "single_dedupe" / "pairs" / "1111222233334444" / "pool" / "review_pool_v1.parquet", pool_pq
+        )
+        pool_pq.with_suffix(".link_type").write_text("dedupe_only|42", encoding="utf-8")
+    (proj / MANIFEST_FILENAME).write_text(
+        json.dumps({"format_version": "0.5.0", "app_version": "0.5.0", "schema_version": "1.3.0"}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (proj / "project.sqlite.pre_migrate.bak").unlink(missing_ok=True)
+    db_p = proj / "project.sqlite"
+    mf_p = proj / MANIFEST_FILENAME
+    pre_db = db_p.read_bytes()
+    pre_mf = mf_p.read_bytes()
+
+    monkeypatch.setattr(
+        sdb, "backup_sqlite", lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left"))
+    )
+    with pytest.raises(FuseProblemError) as exc_info:
+        ProjectStore.open_project(proj)
+    assert exc_info.value.code == "MIGRATION_BACKUP_FAILED"
+    assert db_p.read_bytes() == pre_db
+    assert mf_p.read_bytes() == pre_mf
+    assert pool_pq.with_suffix(".link_type").is_file()
+    monkeypatch.undo()
+
+    with ProjectStore.open_project(proj) as st_up:
+        assert (proj / "project.sqlite.pre_migrate.bak").is_file()
+        _assert_manifest_v1(proj)
+        _assert_zero_link_type_sidecars(proj)
+        assert st_up.read_config()["schema_version"] == "1.0.0"
+        assert read_pool_link_type(pool_pq) == ("dedupe_only", 42)
 
 
 @pytest.mark.integration

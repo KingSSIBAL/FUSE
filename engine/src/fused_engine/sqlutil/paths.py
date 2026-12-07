@@ -129,3 +129,37 @@ def copy_parquet_atomic(con: Any, select_sql: str, dest: Path | str) -> int:
 def is_valid_parquet(f: Path | str) -> bool:
     n, bad = Path(f).name, (".tmp.parquet", ".part.parquet")
     return n.endswith(".parquet") and ".tmp_" not in n and not n.endswith(bad)
+
+
+_PROJECT_SUBDIRS = ("sources", "cache", "pairs", "models", "review", "exports", "libraries")
+
+
+def _extract_rel_from_moved_abs(raw_posix: str, project_dir: Path) -> str | None:
+    for sub in _PROJECT_SUBDIRS:
+        marker = f"/{sub}/"
+        if marker in raw_posix:
+            rel = f"{sub}/{raw_posix.rsplit(marker, 1)[1]}".strip("/")
+            if (project_dir / rel).exists():
+                return rel
+    return None
+
+
+def normalize_project_rel_posix(raw: str, project_dir: Path | None) -> str:
+    """Normalize project-internal paths to portable relative POSIX strings while preserving external/virtual paths."""
+    cleaned = raw.strip()
+    if not cleaned or cleaned == ":memory:":
+        return raw
+    if "/" not in cleaned and "\\" not in cleaned and not Path(cleaned).suffix:
+        return raw
+    posix = cleaned.replace("\\", "/")
+    cand = Path(cleaned)
+    is_win_abs = len(posix) >= 3 and posix[0].isalpha() and posix[1] == ":" and posix[2] == "/"
+    if not cand.is_absolute() and not is_win_abs:
+        return posix[2:] if posix.startswith("./") else posix
+    if project_dir is not None:
+        if cand.is_absolute():
+            with suppress(ValueError, OSError):
+                return cand.resolve().relative_to(project_dir.resolve()).as_posix()
+        if rel := _extract_rel_from_moved_abs(posix, project_dir):
+            return rel
+    return cleaned

@@ -18,12 +18,14 @@ from fused_engine.storage import store_metadata as _meta_ops
 from fused_engine.storage.database import (
     CURRENT_SCHEMA_VERSION,
     _is_sqlite_lock_contention,
+    _vtuple,
     backup_sqlite,
     create_session_factory,
     create_sqlite_engine,
     retriable_uow,
     run_migrations,
-    upcast_database_json_blobs,
+    upgrade_legacy_sqlite_payloads,
+    validate_existing_schema_version,
 )
 from fused_engine.storage.duckdb_runtime import _active_ver as _active_ver
 from fused_engine.storage.duckdb_runtime import _bind_ver as _bind_ver
@@ -201,14 +203,23 @@ class ProjectStore:
     def clean_orphan_spills(self) -> None:
         clean_orphan_spills(self)
 
-    def _upgrade_legacy_format_artifacts(self, existing_manifest: dict[str, str] | None) -> None:
+    def _upgrade_legacy_format_artifacts(
+        self, existing_manifest: dict[str, str] | None, *, had_existing_sqlite: bool, ran_schema_migration: bool
+    ) -> None:
         if existing_manifest is not None and parse_semver(existing_manifest["format_version"]) >= parse_semver(
             CURRENT_FORMAT_VERSION
         ):
             return
-        with self.get_sqlite_engine().begin() as conn:
-            upcast_database_json_blobs(conn, project_dir=self.project_dir)
+        if had_existing_sqlite and not ran_schema_migration:
+            upgrade_legacy_sqlite_payloads(self.get_sqlite_engine(), self.sqlite_path, self.project_dir)
         migrate_legacy_pool_sidecars(self.pairs_dir)
+
+    def _ensure_project_dirs(self) -> None:
+        dirs = (self.sources_dir, self.cache_dir, self.temp_dir, self.pairs_dir)
+        for d in (*dirs, self.models_dir, self.libraries_dir, self.exports_dir, self.logs_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        if not self._spills_cleaned:
+            self.clean_orphan_spills()
 
     def initialize_layout(self, project_name: str = "Untitled Project") -> None:
         self._ensure_open()
@@ -217,16 +228,23 @@ class ProjectStore:
             self.acquire_lock(allow_reentrant=True)
         try:
             existing_manifest: dict[str, str] | None = None
+            pre_schema_ver: str | None = None
+            had_existing_sqlite = False
             if not self.in_memory:
                 existing_manifest = validate_existing_manifest(self.project_dir)
-                dirs = (self.sources_dir, self.cache_dir, self.temp_dir, self.pairs_dir)
-                for d in (*dirs, self.models_dir, self.libraries_dir, self.exports_dir, self.logs_dir):
-                    d.mkdir(parents=True, exist_ok=True)
-                if not self._spills_cleaned:
-                    self.clean_orphan_spills()
+                pre_schema_ver = validate_existing_schema_version(self.sqlite_path)
+                had_existing_sqlite = self.sqlite_path.is_file()
             run_migrations(self.get_sqlite_engine(), None if self.in_memory else self.sqlite_path)
             if not self.in_memory:
-                self._upgrade_legacy_format_artifacts(existing_manifest)
+                ran_schema_migration = pre_schema_ver is not None and _vtuple(pre_schema_ver) < _vtuple(
+                    CURRENT_SCHEMA_VERSION
+                )
+                self._upgrade_legacy_format_artifacts(
+                    existing_manifest,
+                    had_existing_sqlite=had_existing_sqlite,
+                    ran_schema_migration=ran_schema_migration,
+                )
+                self._ensure_project_dirs()
                 validate_or_create_manifest(self.project_dir, schema_version=CURRENT_SCHEMA_VERSION)
             _seed_or_load_meta(self, project_name)
         except Exception:

@@ -474,3 +474,22 @@ def test_pool_parquet_metadata_and_legacy_sidecar_migration(tmp_path: Path, monk
     assert migrate_legacy_pool_sidecars(proj / "pairs") == 1
     assert list((proj / "pairs").rglob("*.link_type")) == []
     assert migrate_legacy_pool_sidecars(proj / "nonexistent_pairs") == 0
+
+
+def test_project_config_v1_validates_all_six_bundled_presets() -> None:
+    """Verify all 6 bundled preset configs pass ProjectConfigV1 validation and lossless upcasting."""
+    import fused_engine.presets as presets_mod
+
+    presets_map = presets_mod._PRESET_CONFIGS
+    assert len(presets_map) == 6
+    for preset in presets_map.values():
+        validated = ProjectConfigV1.model_validate(preset)
+        upcasted = upcast_project_config({**preset, "schema_version": "0.5.0"})
+        assert validated.schema_version == "1.0.0"
+        assert upcasted.schema_version == "1.0.0"
+        assert validated.training_rules == preset["training_rules"]
+        assert upcasted.training_rules == preset["training_rules"]
+        assert validated.deterministic_recall == pytest.approx(preset["deterministic_recall"])
+        assert upcasted.deterministic_recall == pytest.approx(preset["deterministic_recall"])
+        assert validated.truth_col == preset["truth_col"] == "cluster"
+        assert upcasted.truth_col == preset["truth_col"] == "cluster"
