@@ -27,7 +27,7 @@ $PythonEmbedUrl = $PinsManifest.PythonEmbedUrl
 $PythonEmbedSha256 = $PinsManifest.PythonEmbedSha256
 Assert-PinnedResources -ProjectRoot $ProjectRoot -PinnedFiles $PinsManifest.PinnedFiles
 
-$ResolvedDist = [System.IO.Path]::GetFullPath((if ([System.IO.Path]::IsPathRooted($DistDir)) { $DistDir } else { Join-Path $ProjectRoot $DistDir }))
+$ResolvedDist = [System.IO.Path]::GetFullPath($(if ([System.IO.Path]::IsPathRooted($DistDir)) { $DistDir } else { Join-Path $ProjectRoot $DistDir }))
 $StageDir = Join-Path $ResolvedDist "FUSE"
 if (Test-Path $StageDir) {
     Stop-StagedProcesses -RootDir $StageDir -Names @("FUSE", "python")
