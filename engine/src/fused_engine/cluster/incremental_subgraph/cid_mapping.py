@@ -103,7 +103,6 @@ def _build_old_cluster_sets(node_to_orig_cid: Mapping[str, str], new_node_ids: A
 def _apply_hungarian_pass(
     comp_items: Sequence[tuple[str, list[str]]],
     old_clusters: Mapping[str, set[str]],
-    singleton_ids: AbstractSet[str],
     comp_to_cid: dict[str, str],
     claimed: set[str],
 ) -> None:
@@ -111,12 +110,8 @@ def _apply_hungarian_pass(
     if not old_clusters or not pending:
         return
     matched_ids = match_cluster_ids_hungarian(old_clusters, [set(members) for _, members in pending])
-    for (comp, members), matched_cid in zip(pending, matched_ids, strict=True):
-        if (
-            matched_cid is not None
-            and matched_cid not in claimed
-            and (len(members) == 1 or matched_cid not in singleton_ids)
-        ):
+    for (comp, _members), matched_cid in zip(pending, matched_ids, strict=True):
+        if matched_cid is not None and matched_cid not in claimed:
             comp_to_cid[comp] = matched_cid
             claimed.add(matched_cid)
 
@@ -136,10 +131,10 @@ def _map_components_to_cids(
     comp_to_cid: dict[str, str] = {}
     claimed: set[str] = set(reserved_cids)
     pre_old = {cid: ms for cid, ms in old_clusters.items() if cid not in in_job_new_cids}
-    _apply_hungarian_pass(comp_items, pre_old, singleton_ids, comp_to_cid, claimed)
+    _apply_hungarian_pass(comp_items, pre_old, comp_to_cid, claimed)
     if in_job_new_cids:
         in_job_old = {cid: ms for cid, ms in old_clusters.items() if cid in in_job_new_cids}
-        _apply_hungarian_pass(comp_items, in_job_old, singleton_ids, comp_to_cid, claimed)
+        _apply_hungarian_pass(comp_items, in_job_old, comp_to_cid, claimed)
     rem = [(comp, members) for comp, members in comp_items if comp not in comp_to_cid]
     rem_multi, claimed = _claim_multi_cids(
         dict(rem), node_to_orig_cid, singleton_ids, claimed, new_node_ids=new_node_ids, check_exists=check_exists

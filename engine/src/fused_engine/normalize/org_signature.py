@@ -140,7 +140,16 @@ def _box_muller_quad(seed: int, qidx: int, feat: str) -> tuple[float, float, flo
 
 def _normalize_feature_items(features: Mapping[str, float] | Sequence[str]) -> list[tuple[str, float]]:
     if isinstance(features, Mapping):
-        return [(str(k), fw) for k, v in features.items() if (fw := float(v)) != 0.0]
+        out: list[tuple[str, float]] = []
+        for k, v in features.items():
+            if isinstance(v, bool):
+                raise ValueError(f"Feature weight for {k!r} must be a finite number, got bool")
+            fw = float(v)
+            if not math.isfinite(fw):
+                raise ValueError(f"Feature weight for {k!r} must be finite, got {v!r}")
+            if fw != 0.0:
+                out.append((str(k), fw))
+        return out
     return [(str(f), 1.0) for f in dict.fromkeys(features)]
 
 
@@ -178,7 +187,10 @@ def simhash_128_from_text(text: str | None, *, seed: int = DEFAULT_ORG_SIMHASH_S
     """Compute deterministic 128-bit S2_br SimHash `(lo, hi)` for a raw organization name string."""
     if text is None:
         return None
-    return simhash_128_from_features(extract_org_features(text), seed=seed)
+    feats = extract_org_features(text)
+    if not feats:
+        return None
+    return simhash_128_from_features(feats, seed=seed)
 
 
 def simhash_128_hamming(sig_a: tuple[int, int], sig_b: tuple[int, int]) -> int:
@@ -190,19 +202,21 @@ def simhash_128_pyarrow_array(values: Sequence[str | None], *, seed: int = DEFAU
     """Convert raw org strings into a PyArrow `struct<lo: uint64, hi: uint64>` array."""
     valid_seed = validate_org_simhash_params({"seed": seed})
     struct_type = pa.struct([("lo", pa.uint64()), ("hi", pa.uint64())])
-    cache: dict[str, dict[str, int]] = {}
+    cache: dict[str, dict[str, int] | None] = {}
     out: list[dict[str, int] | None] = []
     for val in values:
         if val is None:
             out.append(None)
             continue
         key = str(val)
-        cached = cache.get(key)
-        if cached is None:
-            lo, hi = simhash_128_from_features(extract_org_features(key), seed=valid_seed)
-            cached = {"lo": lo, "hi": hi}
-            cache[key] = cached
-        out.append(cached)
+        if key not in cache:
+            feats = extract_org_features(key)
+            if not feats:
+                cache[key] = None
+            else:
+                lo, hi = simhash_128_from_features(feats, seed=valid_seed)
+                cache[key] = {"lo": lo, "hi": hi}
+        out.append(cache[key])
     return pa.array(out, type=struct_type)
 
 
@@ -295,8 +309,8 @@ def compile_org_simhash_sql(
         f"    GROUP BY {rv}\n"
         f")\n"
         f"SELECT v.{rv},\n"
-        f"       CASE WHEN v.{rv} IS NULL THEN CAST(NULL AS STRUCT(lo UBIGINT, hi UBIGINT))\n"
-        f"       ELSE {{'lo': CAST(COALESCE(p.\"__lo\", CAST(0 AS UBIGINT)) AS UBIGINT), 'hi': CAST(COALESCE(p.\"__hi\", CAST(0 AS UBIGINT)) AS UBIGINT)}}\n"
+        f'       CASE WHEN v.{rv} IS NULL OR p."__lo" IS NULL THEN CAST(NULL AS STRUCT(lo UBIGINT, hi UBIGINT))\n'
+        f"       ELSE {{'lo': CAST(p.\"__lo\" AS UBIGINT), 'hi': CAST(p.\"__hi\" AS UBIGINT)}}\n"
         f"       END AS {ov}\n"
         f'FROM "__src_vals" AS v\n'
         f'LEFT JOIN "__packed" AS p ON p.{rv} = v.{rv}'

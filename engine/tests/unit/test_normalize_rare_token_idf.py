@@ -361,3 +361,127 @@ def test_rare_token_idf_integrates_with_splink5_arrays_to_explode_hash_join() ->
     )
     assert "HASH_JOIN" in explain_text
     con.close()
+
+
+def test_rare_token_idf_multisource_link_only_corpus_df_end_to_end(temp_project_store: Any) -> None:
+    """Verify B1 rare_token_idf computes corpus-wide DF across linked sources so 1:1 link_only pairs retain entity tokens."""
+    import threading
+
+    from fused_engine.jobs.context import JobContext
+    from fused_engine.normalize.runner import run_normalize_job
+    from fused_engine.storage.models import Job
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        """
+        CREATE TABLE "src_vendor_a" (unique_id VARCHAR, company_name VARCHAR);
+        INSERT INTO "src_vendor_a" VALUES
+            ('a1', 'Xylophone Holdings LLC'),
+            ('a2', 'Quantum Holdings LLC'),
+            ('a3', 'Zephyr Holdings LLC');
+        CREATE TABLE "src_vendor_b" (unique_id VARCHAR, company_name VARCHAR);
+        INSERT INTO "src_vendor_b" VALUES
+            ('b1', 'Xylophone Holdings Inc'),
+            ('b2', 'Quantum Holdings Inc'),
+            ('b3', 'Zephyr Holdings Inc');
+        """
+    )
+    cfg = temp_project_store.read_config()
+    cfg["link_mode"] = "link_only"
+    cfg["sources"] = [{"name": "vendor_a"}, {"name": "vendor_b"}]
+    cfg["macros"] = [
+        _rt_macro(
+            inp="company_name", out="company_rare_tokens", params={"min_df": 2, "max_df": 200, "top_k": 2}
+        ).model_dump()
+    ]
+    temp_project_store.write_config(cfg)
+    with temp_project_store.uow() as sess:
+        sess.add(Job(id="j_ms_rt", kind="normalize", status="running"))
+
+    run_normalize_job(JobContext("j_ms_rt", "normalize", {}, temp_project_store, threading.Event()))
+
+    rows_a = dict(con.execute('SELECT unique_id, company_rare_tokens FROM "norm_vendor_a"').fetchall())
+    rows_b = dict(con.execute('SELECT unique_id, company_rare_tokens FROM "norm_vendor_b"').fetchall())
+    # Each entity token has df_corpus = 2 (1 in A + 1 in B) < llc/inc (df=3) < holdings (df=6), so it is rank 1 in both!
+    assert rows_a["a1"][0] == rows_b["b1"][0] == "xylophone"
+    assert rows_a["a2"][0] == rows_b["b2"][0] == "quantum"
+    assert rows_a["a3"][0] == rows_b["b3"][0] == "zephyr"
+
+
+def test_prop_rare_token_idf_corpus_df_ordering_and_permutation_invariants() -> None:
+    """Property (Hypothesis): link_only corpus-DF retention, len<=top_k, (df ASC, tok ASC) order, permutation invariance, NULL->NULL."""
+    import random
+
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    vocab = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
+    con = duckdb.connect(":memory:")
+    try:
+
+        @given(
+            pairs=st.lists(
+                st.lists(st.sampled_from(vocab), min_size=1, max_size=4, unique=True), min_size=2, max_size=6
+            ),
+            top_k=st.sampled_from([1, 2]),
+            perm_seed=st.integers(0, 1000),
+        )
+        @settings(max_examples=25, deadline=None)
+        def _check(pairs: list[list[str]], top_k: int, perm_seed: int) -> None:
+            # Each pair i has a unique discriminative token u{i} appearing once in src_a and once in src_b (df_corpus=2)
+            rows_a: list[tuple[int, str | None]] = [
+                (i, " ".join([f"uniq{i:02d}", *toks])) for i, toks in enumerate(pairs)
+            ] + [(len(pairs), None)]
+            rows_b: list[tuple[int, str | None]] = [
+                (i, " ".join([f"uniq{i:02d}", *toks])) for i, toks in enumerate(pairs)
+            ]
+            con.execute('CREATE OR REPLACE TABLE "src_a" ("__row" BIGINT, "org" VARCHAR)')
+            con.execute('CREATE OR REPLACE TABLE "src_b" ("__row" BIGINT, "org" VARCHAR)')
+            con.executemany('INSERT INTO "src_a" VALUES (?, ?)', rows_a)
+            con.executemany('INSERT INTO "src_b" VALUES (?, ?)', rows_b)
+            corpus_sql = (
+                'SELECT CAST("org" AS VARCHAR) AS "__txt" FROM "src_a" WHERE "org" IS NOT NULL '
+                'UNION ALL SELECT CAST("org" AS VARCHAR) AS "__txt" FROM "src_b" WHERE "org" IS NOT NULL'
+            )
+            ddl, jn, val_e, drp = plan_rare_token_idf_sql(
+                "__rt_prop",
+                '"src_a" AS "src"',
+                '"src"."__row"',
+                '"src"."org"',
+                {"min_df": 2, "max_df": 200, "top_k": top_k},
+                df_corpus_from_sql=corpus_sql,
+            )
+            con.execute(ddl)
+            out_a = dict(con.execute(f'SELECT "src"."__row", {val_e} FROM "src_a" AS "src" {jn}').fetchall())
+            con.execute(drp)
+
+            # Row permutation invariance on src_a
+            perm_a = list(rows_a)
+            random.Random(perm_seed).shuffle(perm_a)
+            con.execute('CREATE OR REPLACE TABLE "src_a" ("__row" BIGINT, "org" VARCHAR)')
+            con.executemany('INSERT INTO "src_a" VALUES (?, ?)', perm_a)
+            con.execute(ddl)
+            out_perm = dict(con.execute(f'SELECT "src"."__row", {val_e} FROM "src_a" AS "src" {jn}').fetchall())
+            con.execute(drp)
+
+            assert out_a == out_perm
+            assert out_a[len(pairs)] is None
+            # Exact corpus DF check
+            df_map: dict[str, int] = {}
+            for _, txt in rows_a + rows_b:
+                if txt is None:
+                    continue
+                for tok in set(txt.lower().split()):
+                    df_map[tok] = df_map.get(tok, 0) + 1
+            for i in range(len(pairs)):
+                toks_out = out_a[i]
+                assert toks_out is not None
+                assert len(toks_out) <= top_k
+                assert f"uniq{i:02d}" in toks_out or (
+                    len(toks_out) == top_k and df_map[toks_out[-1]] == 2 and toks_out[-1] < f"uniq{i:02d}"
+                )
+                assert toks_out == sorted(toks_out, key=lambda t: (df_map[t], t))
+
+        _check()
+    finally:
+        con.close()

@@ -275,6 +275,7 @@ def persist_incremental_results(
     on_commit: Callable[[], None] | None = None,
     force_clusters_persist: bool = False,
     telemetry_out: dict[str, Any] | None = None,
+    seed: int | None = None,
 ) -> None:
     from fused_engine.cluster import incremental as _inc_mod
 
@@ -313,6 +314,7 @@ def persist_incremental_results(
             n_curr_records = (
                 _count_relation_rows(con, clusters_table) if _table_exists(con, clusters_table) else n_base_records
             )
+            eff_seed = su.resolve_project_seed(cfg, seed)
             drift_telemetry, prev_drift = (
                 _compute_drift_telemetry(
                     con,
@@ -321,6 +323,7 @@ def persist_incremental_results(
                     model_version,
                     n_base_records=n_base_records,
                     n_curr_records=n_curr_records,
+                    seed=eff_seed,
                 )
                 if has_edge_changes
                 else (None, None)

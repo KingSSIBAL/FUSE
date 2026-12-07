@@ -216,8 +216,7 @@ def test_cannot_link_split_tiebreak_ml_priority_and_cluster_conflict() -> None:
         assert cprio["b"] == cprio["d"]
         assert cprio["a"] != cprio["b"]
 
-        # Transitive CL conflict blocks ML merge vs non-conflicting ML merges back after multi-CL split:
-        # 1) Conflict: CL(a, c), ML(b, d), edges pull b->a and d->c so {a, b} vs {c, d} conflict => ML(b, d) cannot merge them
+        # 1) Consistent ML(b, d) + CL(a, c) IS satisfiable: atomic ML repair preserves ML(b, d) while separating CL(a, c)
         _register_graph(
             con,
             ["a", "b", "c", "d"],
@@ -236,7 +235,22 @@ def test_cannot_link_split_tiebreak_ml_priority_and_cluster_conflict() -> None:
         )
         cconf = _cluster_map(con, "t_conflict")
         assert cconf["a"] != cconf["c"]
-        assert cconf["b"] != cconf["d"]
+        assert cconf["b"] == cconf["d"]
+
+        # 1b) Truly contradictory ML component: ML(a, b), ML(b, c) with CL(a, c) -> CL strictly wins!
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="t_contra",
+            threshold_match_weight=0.0,
+            cannot_link_pairs=[("a", "c")],
+            must_link_pairs=[("a", "b"), ("b", "c")],
+            max_component_edges=2,
+            seed=42,
+        )
+        ccontra = _cluster_map(con, "t_contra")
+        assert ccontra["a"] != ccontra["c"]
 
         # 2) Non-conflicting ML recovery: CL(a, b) & CL(b, c) split [a, b, c] into [a], [b], [c]; ML(a, c) has no conflict so [a] and [c] merge
         _register_graph(con, ["a", "b", "c"], [("a", "b", 9.0), ("b", "c", 9.0), ("a", "c", 1.0)])
@@ -1185,3 +1199,83 @@ def test_property_correlation_fallback_count_and_singleton_completeness(
         assert set(cmap) == set(nodes)
     finally:
         con.close()
+
+
+@st.composite
+def _graph_with_ml_cl(
+    draw: st.DrawFn,
+) -> tuple[list[str], list[tuple[str, str, float]], list[tuple[str, str]], list[tuple[str, str]]]:
+    n = draw(st.integers(min_value=4, max_value=10))
+    nodes = [f"n{i}" for i in range(n)]
+    all_pairs = [(nodes[i], nodes[j]) for i in range(n) for j in range(i + 1, n)]
+    chosen_e = draw(st.lists(st.sampled_from(all_pairs), min_size=1, max_size=min(len(all_pairs), 18), unique=True))
+    edges = [
+        (u, v, draw(st.floats(min_value=-5.0, max_value=10.0, allow_nan=False, allow_infinity=False)))
+        for u, v in chosen_e
+    ]
+    ml_pairs = draw(st.lists(st.sampled_from(all_pairs), min_size=0, max_size=4, unique=True))
+    cl_pairs = draw(st.lists(st.sampled_from(all_pairs), min_size=0, max_size=4, unique=True))
+    return nodes, edges, ml_pairs, cl_pairs
+
+
+@given(data=_graph_with_ml_cl(), max_nodes=st.sampled_from([2, 100]))
+@settings(max_examples=40, deadline=None)
+def test_prop_joint_consistent_ml_cl_invariants_under_leiden_and_cc_fallback(
+    data: tuple[list[str], list[tuple[str, str, float]], list[tuple[str, str]], list[tuple[str, str]]], max_nodes: int
+) -> None:
+    """Property: EVERY CL pair is separated AND every internally-CL-free ML pair is co-clustered (even under max_component_nodes=2)."""
+    import igraph as ig  # type: ignore[import-untyped]
+
+    nodes, edges, ml_pairs, cl_pairs = data
+    con = duckdb.connect(":memory:")
+    try:
+        _register_graph(con, nodes, edges)
+        cluster_correlation_leiden(
+            con,
+            "t_nodes",
+            "t_edges",
+            output_table="p_mlcl",
+            threshold_match_weight=0.0,
+            must_link_pairs=ml_pairs,
+            cannot_link_pairs=cl_pairs,
+            max_component_nodes=max_nodes,
+            seed=42,
+        )
+        cmap = _cluster_map(con, "p_mlcl")
+        assert set(cmap) == set(nodes)
+        for u, v in cl_pairs:
+            assert cmap[u] != cmap[v]
+        # Identify internally-CL-free ML components
+        if ml_pairs:
+            idx = {u: i for i, u in enumerate(nodes)}
+            ml_g = ig.Graph(n=len(nodes), edges=[(idx[u], idx[v]) for u, v in ml_pairs], directed=False)
+            ok_nodes: set[str] = set()
+            for comp in ml_g.connected_components():
+                mset = {nodes[i] for i in comp}
+                if not any(u in mset and v in mset for u, v in cl_pairs):
+                    ok_nodes.update(mset)
+            for u, v in ml_pairs:
+                if u in ok_nodes and v in ok_nodes:
+                    assert cmap[u] == cmap[v]
+    finally:
+        con.close()
+
+
+def test_leiden_partition_restores_global_igraph_rng() -> None:
+    """Verify cluster_correlation_leiden restores igraph's process-global RNG to stdlib random in finally."""
+    import random
+
+    import igraph as ig
+
+    con = duckdb.connect(":memory:")
+    try:
+        _register_graph(con, ["a", "b", "c"], [("a", "b", 5.0), ("b", "c", 5.0)])
+        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_rng", seed=7)
+    finally:
+        con.close()
+    # After Leiden returns, seeding global random must control igraph's random generator (proving restoration)
+    random.seed(12345)
+    g1 = ig.Graph.Erdos_Renyi(n=20, p=0.3).get_edgelist()
+    random.seed(12345)
+    g2 = ig.Graph.Erdos_Renyi(n=20, p=0.3).get_edgelist()
+    assert g1 == g2

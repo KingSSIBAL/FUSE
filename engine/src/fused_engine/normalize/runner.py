@@ -134,6 +134,51 @@ def _source_from_clause(source_name: str, raw_columns: Sequence[str], need_row_i
     )
 
 
+def _resolve_source_column_sql(
+    cur: Any, source_name: str, target_col_low: str, upstream_macros: Sequence[MacroDefinition], pa_ops: frozenset[str]
+) -> str | None:
+    ste = escape_identifier(f"src_{source_name}")
+    try:
+        cols = [str(d[0]) for d in cur.execute(f"DESCRIBE {ste}").fetchall()]
+    except Exception:
+        return None
+    expr_map: dict[str, str] = {c.lower(): escape_identifier(c) for c in cols}
+    for um in upstream_macros:
+        if is_rare_token_idf_macro(um) or is_org_simhash_macro(um) or _macro_needs_pyarrow(um, pa_ops):
+            continue
+        ic_low = um.input_column.lower()
+        if ic_low in expr_map:
+            expr_map[um.output_column.lower()] = MacroCompiler.compile(um, expr_map[ic_low])
+    return expr_map.get(target_col_low)
+
+
+def _rare_token_corpus_sql(
+    cur: Any | None,
+    m: MacroDefinition,
+    pre_macro: MacroDefinition | None,
+    upstream_macros: Sequence[MacroDefinition],
+    pa_ops: frozenset[str],
+    corpus_sources: Sequence[str] | None,
+) -> str | None:
+    if cur is None or not corpus_sources or len(corpus_sources) < 2:
+        return None
+    if pre_macro is not None and _macro_needs_pyarrow(pre_macro, pa_ops):
+        return None
+    branches: list[str] = []
+    ic_low = m.input_column.lower()
+    for s_name in corpus_sources:
+        col_expr = _resolve_source_column_sql(cur, s_name, ic_low, upstream_macros, pa_ops)
+        if col_expr is None:
+            continue
+        if pre_macro is not None:
+            col_expr = MacroCompiler.compile(pre_macro, col_expr)
+        ste = escape_identifier(f"src_{s_name}")
+        branches.append(
+            f'SELECT CAST({col_expr} AS VARCHAR) AS "__txt" FROM {ste} WHERE ({col_expr}) IS NOT NULL'  # noqa: S608
+        )
+    return "\nUNION ALL\n".join(branches) if len(branches) >= 2 else None
+
+
 def _plan_rare_token_macro(
     cur: Any | None,
     idx: int,
@@ -148,10 +193,13 @@ def _plan_rare_token_macro(
     d_by: dict[str, tuple[str, str]],
     *,
     check_cancelled: Callable[[], None] | None = None,
+    corpus_sources: Sequence[str] | None = None,
+    upstream_macros: Sequence[MacroDefinition] = (),
 ) -> str:
     _validate_macro_steps(m)
     pre_steps, rt_step = validate_rare_token_idf_macro(m)
     in_expr = me
+    pre_macro: MacroDefinition | None = None
     if pre_steps:
         pre_macro = m.model_copy(update={"output_column": f"{m.output_column}__pre", "steps": pre_steps})
         if cur is not None and _macro_needs_pyarrow(pre_macro, pa_ops):
@@ -161,9 +209,15 @@ def _plan_rare_token_macro(
         else:
             in_expr = MacroCompiler.compile(pre_macro, me)
     source_from_sql = f"{src_from}\n{'\n'.join(jns)}" if jns else src_from
+    df_corpus_sql = _rare_token_corpus_sql(cur, m, pre_macro, upstream_macros, pa_ops, corpus_sources)
     rt_name = f"__rt_{idx}_{zlib.crc32(m.id.encode()) % 100000}"
     ddl_sql, join_sql, val_expr, drop_sql = plan_rare_token_idf_sql(
-        rt_name, source_from_sql, f"{sa}.{escape_identifier('__row')}", in_expr, rt_step.params
+        rt_name,
+        source_from_sql,
+        f"{sa}.{escape_identifier('__row')}",
+        in_expr,
+        rt_step.params,
+        df_corpus_from_sql=df_corpus_sql,
     )
     drops.append(drop_sql)
     if cur is not None:
@@ -283,10 +337,25 @@ def _plan_one_macro(
     d_by: dict[str, tuple[str, str]],
     *,
     check_cancelled: Callable[[], None] | None = None,
+    corpus_sources: Sequence[str] | None = None,
+    upstream_macros: Sequence[MacroDefinition] = (),
 ) -> str:
     if is_rare_token_idf_macro(m):
         return _plan_rare_token_macro(
-            cur, idx, m, me, src_from, sa, pa_ops, ddls, jns, drops, d_by, check_cancelled=check_cancelled
+            cur,
+            idx,
+            m,
+            me,
+            src_from,
+            sa,
+            pa_ops,
+            ddls,
+            jns,
+            drops,
+            d_by,
+            check_cancelled=check_cancelled,
+            corpus_sources=corpus_sources,
+            upstream_macros=upstream_macros,
         )
     if is_org_simhash_macro(m):
         return _plan_org_simhash_macro(
@@ -317,6 +386,7 @@ def _run_norm_plan(
     target_table: str | None = None,
     store: Any = None,
     check_cancelled: Callable[[], None] | None = None,
+    corpus_sources: Sequence[str] | None = None,
 ) -> tuple[str, int | None]:
     if not raw_columns:
         raise ValueError("raw_columns must be provided")
@@ -337,6 +407,7 @@ def _run_norm_plan(
         dict[str, tuple[str, str]](),
         dict[str, dict[str, str]](),
     )
+    resolved_upstream: list[MacroDefinition] = []
     try:
         for idx, raw_m in enumerate(ord_m):
             m = _resolve_macro_synonyms(raw_m, syn, syn_cache)
@@ -356,7 +427,10 @@ def _run_norm_plan(
                 drops,
                 d_by,
                 check_cancelled=check_cancelled,
+                corpus_sources=corpus_sources,
+                upstream_macros=resolved_upstream,
             )
+            resolved_upstream.append(m)
             drv[oc_low], c_main[oc_low] = f"    {ome} AS {oce}", ome
         select_sql = _build_norm_select_sql(
             source_name, raw_columns, ovw_low, jns, drv, src_from=src_from, has_row_override=has_row_eff
@@ -382,6 +456,7 @@ def materialize_table_macros(
     target_table: str | None = None,
     store: Any = None,
     check_cancelled: Callable[[], None] | None = None,
+    corpus_sources: Sequence[str] | None = None,
 ) -> int | None:
     return _run_norm_plan(
         cur,
@@ -393,6 +468,7 @@ def materialize_table_macros(
         target_table=target_table,
         store=store,
         check_cancelled=check_cancelled,
+        corpus_sources=corpus_sources,
     )[1]
 
 
@@ -526,6 +602,7 @@ def _exec_source_norm_sql(
     rts: Mapping[str, float] | None = None,
     *,
     check_cancelled: Callable[[], None] | None = None,
+    corpus_sources: Sequence[str] | None = None,
 ) -> int:
     nt, nte = f"norm_{src}", escape_identifier(f"norm_{src}")
     if not _can_stream_norm_parquet(store):
@@ -533,7 +610,7 @@ def _exec_source_norm_sql(
             cur.execute(f"DROP VIEW IF EXISTS {nte};")
     try:
         streamed_rows = materialize_table_macros(
-            cur, src, eff, rcols, syn, rts, store=store, check_cancelled=check_cancelled
+            cur, src, eff, rcols, syn, rts, store=store, check_cancelled=check_cancelled, corpus_sources=corpus_sources
         )
     except Exception:
         with suppress(Exception):
@@ -561,7 +638,17 @@ def materialize_source_norm(store: Any, cur: Any, src: str, macros: Sequence[Mac
     return _exec_source_norm_sql(store, cur, src, eff, rcols, syn, rts)
 
 
-def _norm_one(ctx: JobContext, cur: Any, src: str, ms: Any, syn: Any, b: int, tot: int) -> int:
+def _norm_one(
+    ctx: JobContext,
+    cur: Any,
+    src: str,
+    ms: Any,
+    syn: Any,
+    b: int,
+    tot: int,
+    *,
+    corpus_sources: Sequence[str] | None = None,
+) -> int:
     t0, st, nt = time.monotonic(), f"src_{src}", f"norm_{src}"
     ste, nte = escape_identifier(st), escape_identifier(nt)
     try:
@@ -584,7 +671,9 @@ def _norm_one(ctx: JobContext, cur: Any, src: str, ms: Any, syn: Any, b: int, to
                 ctx.report_progress(b + 3, tot, rows_out=nc)
                 return nc
     t2 = time.monotonic()
-    nc = _exec_source_norm_sql(ctx.store, cur, src, eff, rcols, syn, rts, check_cancelled=ctx.check_cancelled)
+    nc = _exec_source_norm_sql(
+        ctx.store, cur, src, eff, rcols, syn, rts, check_cancelled=ctx.check_cancelled, corpus_sources=corpus_sources
+    )
     ctx.check_cancelled()
     _cp(ctx, "materialize", src, nt, nc, t2, b + 3, tot)
     return nc
@@ -614,10 +703,11 @@ def run_normalize_job(ctx: JobContext) -> None:
     ms = [MacroDefinition(**m) if isinstance(m, dict) else m for m in mr]
     tot = 3 * len(ts)
     rows = 0
+    corpus_sources = ts if (len(ts) > 1 and resolve_link_type(cfg, len(ts)) != "dedupe_only") else None
     with ctx.get_duckdb_cursor() as cur:
         syn = SynonymStore(ctx.store)
         for i, s in enumerate(ts):
-            rows += _norm_one(ctx, cur, s, ms, syn, i * 3, tot)
+            rows += _norm_one(ctx, cur, s, ms, syn, i * 3, tot, corpus_sources=corpus_sources)
         with suppress(Exception):
             rsn = f"Normalized {', '.join(ts)} materialized ({rows} rows)"
             ctx.store.mark_stage_done("normalize", invalidate_downstream=True, reason=rsn)

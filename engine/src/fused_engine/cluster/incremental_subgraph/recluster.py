@@ -219,6 +219,8 @@ def _assign_subgraph_correlation(
     ml_pairs: Sequence[tuple[str, str]],
     threshold_weight: float = 0.0,
     seed: int = 42,
+    resolution: float | None = None,
+    n_iterations: int | None = None,
     reserved_cids: AbstractSet[str] = frozenset(),
     in_job_new_cids: AbstractSet[str] = frozenset(),
     check_exists: Callable[[str], bool] | None = None,
@@ -238,6 +240,11 @@ def _assign_subgraph_correlation(
         },
         pa.schema([("unique_id_l", pa.string()), ("unique_id_r", pa.string()), ("match_weight", pa.float64())]),
     )
+    corr_extra: dict[str, Any] = {}
+    if resolution is not None:
+        corr_extra["resolution"] = float(resolution)
+    if n_iterations is not None:
+        corr_extra["n_iterations"] = int(n_iterations)
     try:
         cluster_correlation_leiden(
             con=con,
@@ -248,6 +255,7 @@ def _assign_subgraph_correlation(
             cannot_link_pairs=cl_pairs,
             must_link_pairs=ml_pairs,
             seed=seed,
+            **corr_extra,
         )
         cc_rows = [
             (str(r0), str(r1))
@@ -383,6 +391,8 @@ def _recluster_induced_subgraph(
         neg_w = _collect_subgraph_negative_edges(
             neg_links_by_uid, all_nodes, is_ms=is_ms, source_canon_map=source_canon_map
         )
+        raw_res = (cfg or {}).get("correlation_resolution", (cfg or {}).get("resolution"))
+        raw_iters = (cfg or {}).get("correlation_n_iterations", (cfg or {}).get("n_iterations"))
         return _assign_subgraph_correlation(
             con,
             all_nodes,
@@ -394,6 +404,8 @@ def _recluster_induced_subgraph(
             ml_pairs=active_ml,
             threshold_weight=float(threshold_weight),
             seed=su.resolve_project_seed(cfg),
+            resolution=None if raw_res is None else float(raw_res),
+            n_iterations=None if raw_iters is None else int(raw_iters),
             reserved_cids=eff_reserved,
             in_job_new_cids=in_job_new_cids,
             check_exists=check_exists,
