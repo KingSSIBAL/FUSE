@@ -19,6 +19,9 @@ e2e:
 e2e-tauri:
     powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tools/run_e2e_tauri.ps1 -RequireDriver
 
+verify-formal:
+    uv run --directory engine --with z3-solver --with scipy --with mpmath --with sympy --with networkx python ../tools/verify_math_formal.py
+
 py-lint:
     uv run --frozen --directory engine ruff check . ../tools ../packaging
     uv run --frozen --directory engine ruff format --check . ../tools ../packaging

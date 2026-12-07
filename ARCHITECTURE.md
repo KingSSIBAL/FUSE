@@ -113,24 +113,35 @@ A FUSE workspace directory is governed by the **frozen `.fuse` `1.0.0` format** 
 
 ---
 
-## 5. `R = 10,000` Monte Carlo Mathematical Verification Summary
+## 5. `R = 10,000` Monte Carlo & 4-Pillar Formal Mathematical Verification Summary
 
-Every mathematical subsystem is verified across **`R = 10,000` independent Monte Carlo replications** by `tools/verify_math_mc.py`, with raw results committed in [`docs/perf/math_mc_10k.json`](docs/perf/math_mc_10k.json) (`schema_version = 1`, `seed_base = 20260700`, `workers = 12`, `elapsed_seconds = 197.527`, `all_passed = true`, `generated_at_utc = 2026-12-07T18:38:17.090609+00:00`):
+Every mathematical subsystem is verified across **`R = 10,000` independent Monte Carlo replications** by `tools/verify_math_mc.py`, with raw results committed in [`docs/perf/math_mc_10k.json`](docs/perf/math_mc_10k.json) (`schema_version = 1`, `seed_base = 20260700`, `workers = 12`, `elapsed_seconds = 330.005`, `all_passed = true`, `generated_at_utc = 2026-12-07T21:52:32.139911+00:00`):
 
 | Suite | Scenario / Metric | Verified `R = 10,000` Result | Status |
 | :--- | :--- | :--- | :---: |
-| **1. Stratified HT + FPC + KG + WS** (`16.601 s`) | `dense_3band` 95% CI coverage & bias | F1 cov `0.9627` (bias `0.000406`, SE `0.000434`), P cov `0.9816` (bias `-0.000548`), R cov `0.9807` (bias `0.00441`) | PASS |
+| **1. Stratified HT + FPC + KG + WS** (`25.445 s`) | `dense_3band` 95% CI coverage & bias | F1 cov `0.9627` (bias `0.000406`, SE `0.000434`), P cov `0.9816` (bias `-0.000548`), R cov `0.9807` (bias `0.00441`) | PASS |
 | | `rare_band0_zero_hit` (`zero_hit_band0_rate = 0.949`) | F1 cov `0.9979`, R cov `0.9971` | PASS |
 | | `zero_fp_precision_boundary` (`zero_fp_rate = 0.0725`) | P cov `0.9974` (bias `0.00087`) | PASS |
 | | `near_census_neff_1e11` | Cov `0.9487`, bias `-1.14e-08`, SE `1.58e-08` | PASS |
-| **2. OASIS Active Inference** (`4.665 s`) | `1pct` (`true_tp = 8.0`, `true_fn = 2.0`) | TP bias `-0.01325` (SE `0.02154`), FN bias `-0.01977` (SE `0.03643`), `tp_ci95_cov = 0.9305`, VRR **`5.8051x`** | PASS |
+| **2. OASIS Active Inference** (`5.767 s`) | `1pct` (`true_tp = 8.0`, `true_fn = 2.0`) | TP bias `-0.01325` (SE `0.02154`), FN bias `-0.01977` (SE `0.03643`), `tp_ci95_cov = 0.9305`, VRR **`5.8051x`** | PASS |
 | | `10pct` (`true_tp = 80.0`, `true_fn = 20.0`) | TP bias `0.04888` (SE `0.07025`), FN bias `0.07352` (SE `0.10605`), `tp_ci95_cov = 0.9345`, VRR **`2.7191x`** | PASS |
 | | `50pct` (`true_tp = 420.0`, `true_fn = 80.0`) | TP bias `0.04223` (SE `0.16479`), FN bias `0.04246` (SE `0.17113`), `tp_ci95_cov = 0.9379`, VRR **`1.5145x`** | PASS |
-| **3. LTT 3-Zone FWER** (`9.189 s`) | Nominal $\alpha = \delta = 0.05$ (`upper_bound = 0.05654`) | `rare_heavy_100` FWER `0.0`, `hetero_boundary_20` FWER `0.0047` (SE `0.00068`), `unweighted_boundary` FWER `0.0004` (SE `0.0002`), `clean_power = 1.0` | PASS |
-| **4. Sequential E-C2ST Drift** (`141.468 s`) | $H_0$ false alarm ($\le 0.05654$) & $H_1$ power | `h0_finite_pool` FA `0.0003` (`E[W]=0.99926`), `h0_fresh_ref` FA `0.0009` (`E[W]=0.99114`), `h0_telemetry_multibatch` FA `0.0` (`E[W]=0.99364`), `h1_telemetry_shift_power = 1.0` | PASS |
-| **5. Posterior MI & Barnard–Rubin** (`12.733 s`) | Small-sample 95% coverage (`BR-99` vs Normal `1.96`) | `n=15, M=3`: `0.9491` vs `0.8891`; `n=30, M=5`: `0.9555` vs `0.9245`; edge inclusion (`0.2 / 0.5 / 0.8`): `0.1958 / 0.5039 / 0.8041` | PASS |
-| **6. `S2_br` 128-Bit Org SimHash** (`2.962 s`) | Cosine recovery (`0.00` to `0.95`) & bit independence | Max `\|bias\| = 0.000458`, `var_ratio` in `[0.9842, 1.0125]`; `balance_chi2_df128 = 137.7724`, `max_bit_prob_dev = 0.0115`, `max_pairwise_abs_corr = 0.03874` | PASS |
-| **7. Cleanlab & Dirichlet `m`-Shrinkage** (`9.493 s`) | 15% symmetric noise & MSE vs MLE ($\alpha_0 = 20.0$) | Cleanlab recall `0.93473` (SE `0.00079`), false-flag `0.0`; Dirichlet MSE reduction: `n=10` **`84.62%`**, `n=25` **`64.13%`**, `n=100` **`28.26%`** | PASS |
+| **3. LTT 3-Zone FWER** (`12.729 s`) | Nominal $\alpha = \delta = 0.05$ (`upper_bound = 0.05654`) | `rare_heavy_100` FWER `0.0`, `hetero_boundary_20` FWER `0.0047` (SE `0.00068`), `unweighted_boundary` FWER `0.0004` (SE `0.0002`), `clean_power = 1.0` | PASS |
+| **4. Sequential E-C2ST Drift** (`237.548 s`) | $H_0$ false alarm ($\le 0.05654$) & $H_1$ power | `h0_finite_pool` FA `0.0003` (`E[W]=0.99926`), `h0_fresh_ref` FA `0.0009` (`E[W]=0.99114`), `h0_telemetry_multibatch` FA `0.0` (`E[W]=0.99364`), `h1_telemetry_shift_power = 1.0` | PASS |
+| **5. Posterior MI & Barnard–Rubin** (`25.687 s`) | Small-sample 95% coverage (`BR-99` vs Normal `1.96`) | `n=15, M=3`: `0.9491` vs `0.8891`; `n=30, M=5`: `0.9555` vs `0.9245`; edge inclusion (`0.2 / 0.5 / 0.8`): `0.1958 / 0.5039 / 0.8041` | PASS |
+| **6. `S2_br` 128-Bit Org SimHash** (`5.395 s`) | Cosine recovery (`0.00` to `0.95`) & bit independence | Max `\|bias\| = 0.000458`, `var_ratio` in `[0.9842, 1.0125]`; `balance_chi2_df128 = 137.7724`, `max_bit_prob_dev = 0.0115`, `max_pairwise_abs_corr = 0.03874` | PASS |
+| **7. Cleanlab & Dirichlet `m`-Shrinkage** (`16.851 s`) | 15% symmetric noise & MSE vs MLE ($\alpha_0 = 20.0$) | Cleanlab recall `0.93473` (SE `0.00079`), false-flag `0.0`; Dirichlet MSE reduction: `n=10` **`84.62%`**, `n=25` **`64.13%`**, `n=100` **`28.26%`** | PASS |
+
+### 4-Pillar Formal Verification Certificate (`21/21` Checks)
+
+In addition to Monte Carlo testing, `tools/verify_math_formal.py` (`just verify-formal`, zero runtime dependency bloat via ephemeral `uv --with`) verifies **`21/21` formal checks (`all_passed = true`, `34.617 s`)** committed in [`docs/perf/math_formal_cert.json`](docs/perf/math_formal_cert.json) (`z3 5.5.0`, `scipy 1.18.1`, `mpmath 1.3.0`, `sympy 1.14.0`, `networkx 3.7`):
+
+| Pillar | Checks | Verified Formal Properties | Status |
+| :--- | :---: | :--- | :---: |
+| **1. SMT Bounded Model Checking (`z3`)** | `4/4` | Non-vacuous (`premises_sat = true`) `UNSAT` proofs for bounded-simplex water-filling KKT (`k = 2..4`, max sum err `0.0`), ML/CL transitive closure (`n = 4..6`), weighted LTT betting non-negativity/supermartingale, and 3-stratum Manski F1 bounds (`max_err = 5.55e-17`) | PASS |
+| **2. Exact Enumeration & Minimax** | `5/5` | Exhaustive HT enumeration (`52,920`, `30,697,920`, and `225` straddling-stratum draws; `cov95 = 1.0`, Woodruff var err `<= 1.87e-16`), OASIS `6^4 = 1,296` exact draws (`VRR = 1.4336x`), adversarial LTT minimax FWER (`0.02920 <= 0.05`; non-vacuous 3-zone `0.000705`), E-C2ST `C(12,6) = 924` splits / `665,280` pairings (`E_H0 = 1.0 - 8.6e-13`), and 2-source SBL brute-force (`203` matchings, err `0.0`) | PASS |
+| **3. Algebraic & KKT (`sympy`)** | `5/5` | `50/50` bounded-simplex KKT (`||grad_L||_inf <= 2.22e-16`, comp slack `0.0`), Dirichlet MSE dominance (`err = 3.47e-18`), 6 Woodruff Jacobians (`3.47e-18`), Barnard–Rubin `df_br` exact substitution (`max_err = 7.11e-15`), and Davis–Goadrich PR-AUC integral vs `quad` (`5.55e-17`) | PASS |
+| **4. Independent Reference Oracles** | `7/7` | `betainc` to `1e12` (`mpmath50 <= 1.23e-13`, `scipy <= 5.32e-12`), `beta_ppf` (`4.66e-15`), `student_t_975` (`<= 1.18e-10`), Wendell–Schmee (`6/6`), `binom_cdf` (`1.96e-13`), L2 logistic vs BFGS (`theta <= 1.05e-7`, `nll <= 1.71e-13`), 60-step Lanczos Fiedler (`n <= 120`, `barbell`/`cycle <= 3.13e-16`), k-truss & MaxST (`0.0`), Hungarian vs `linear_sum_assignment` (`0.0`), SBL vs `networkx` (`7.11e-15`), and DuckDB B-Cubed vs $O(N^2)$ (`4.63e-7 <= 5e-7`) | PASS |
 
 ---
 

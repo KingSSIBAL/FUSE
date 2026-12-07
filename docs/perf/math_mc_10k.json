@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "generated_at_utc": "2026-12-07T18:38:17.090609+00:00",
+  "generated_at_utc": "2026-12-07T21:52:32.139911+00:00",
   "seed_base": 20260700,
   "replications": 10000,
   "workers": 12,
-  "elapsed_seconds": 197.527,
+  "elapsed_seconds": 330.005,
   "all_passed": true,
   "suites": {
     "1_stratified_ht_ci": {
@@ -41,7 +41,7 @@
         "bias": -1.14e-08,
         "mc_se": 1.58e-08
       },
-      "elapsed_seconds": 16.601
+      "elapsed_seconds": 25.445
     },
     "2_oasis_active_inference": {
       "passed": true,
@@ -87,7 +87,7 @@
           "variance_reduction_ratio": 1.5145
         }
       },
-      "elapsed_seconds": 4.665
+      "elapsed_seconds": 5.767
     },
     "3_ltt_3zone_fwer": {
       "passed": true,
@@ -120,7 +120,7 @@
           "mc_se": 0.0
         }
       },
-      "elapsed_seconds": 9.189
+      "elapsed_seconds": 12.729
     },
     "4_sequential_ec2st_drift": {
       "passed": true,
@@ -153,7 +153,7 @@
           "mc_se": 0.0
         }
       },
-      "elapsed_seconds": 141.468
+      "elapsed_seconds": 237.548
     },
     "5_posterior_mi_barnard_rubin": {
       "passed": true,
@@ -193,7 +193,7 @@
           "mc_se": 0.004
         }
       },
-      "elapsed_seconds": 12.733
+      "elapsed_seconds": 25.687
     },
     "6_org_simhash_s2br": {
       "passed": true,
@@ -256,7 +256,7 @@
         "max_bit_prob_dev": 0.0115,
         "max_pairwise_abs_corr": 0.03874
       },
-      "elapsed_seconds": 2.962
+      "elapsed_seconds": 5.395
     },
     "7_cleanlab_dirichlet_shrinkage": {
       "passed": true,
@@ -294,7 +294,7 @@
           "mse_reduction_pct": 28.26
         }
       },
-      "elapsed_seconds": 9.493
+      "elapsed_seconds": 16.851
     }
   }
 }

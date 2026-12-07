@@ -186,6 +186,7 @@ graphify-out/
 !/docs/perf/
 /docs/perf/*
 !/docs/perf/math_mc_10k.json
+!/docs/perf/math_formal_cert.json
 /3.12/
 /temp_spill/
 

@@ -37,8 +37,9 @@ pwsh -File tools/build_portable.ps1
 | [**Tutorial: `fake_1000` Deduplication**](docs/tutorials/fake_1000.md) | End-to-end single-table deduplication and FD-MPD golden-record survivorship walkthrough |
 | [**Tutorial: `febrl4` Linkage & Incremental**](docs/tutorials/febrl4.md) | End-to-end 2-source `link_only` linkage, LTT 3-zone calibration, incremental batching, and tombstones |
 | [**Troubleshooting Guide**](docs/troubleshooting.md) | Windows SmartScreen, LTSC offline WebView2, antivirus false positives, `.fuse.lock`, 4 GB RAM spill, read-only `Program Files`, `portable.flag`, and diagnostics |
-| [**Architecture & Stability Policy**](ARCHITECTURE.md) | Tauri 2 / FastAPI / DuckDB / Splink 5 architecture, `/api/v1` OpenAPI & `.fuse` `1.0.0` stability guarantees, and `R = 10,000` Monte Carlo verification summary |
+| [**Architecture & Stability Policy**](ARCHITECTURE.md) | Tauri 2 / FastAPI / DuckDB / Splink 5 architecture, `/api/v1` OpenAPI & `.fuse` `1.0.0` stability guarantees, `R = 10,000` Monte Carlo summary, and 4-pillar formal verification certificate |
 | [**Monte Carlo Verification (`R = 10,000`)**](docs/perf/math_mc_10k.json) | Raw machine-readable `R = 10,000` Monte Carlo verification output across all 7 mathematical suites |
+| [**Formal Math Certificate (4 Pillars, 21/21)**](docs/perf/math_formal_cert.json) | Machine-readable Z3 SMT, exact enumeration/minimax, SymPy KKT, and `mpmath`/`scipy`/`networkx` oracle certificate (`just verify-formal`) |
 | [**Contributing Guide**](CONTRIBUTING.md) | Development setup, verification gates (`just check`), and PR checklist |
 | [**Code of Conduct**](CODE_OF_CONDUCT.md) | Community participation standards |
 | [**Academic Paper & Methodology**](https://kingssibal.github.io/FUSE/) | Research companion, Fellegi–Sunter & Extended B-Cubed interactive labs, and benchmark suite (`site/`) |
