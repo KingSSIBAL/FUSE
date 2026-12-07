@@ -7,11 +7,12 @@ import { unwrap } from '@/api/client';
 import {
   analyseBlockingRulesApiV1BlockingAnalysePost,
   getBlockingSuggestionsApiV1BlockingSuggestionsGet,
+  getProjectConfigApiV1ProjectsConfigGet,
   listBlockingRulesApiV1BlockingRulesGet,
   saveBlockingRulesApiV1BlockingRulesPut,
   validateBlockingRuleEndpointApiV1BlockingValidatePost,
 } from '@/api/generated/endpoints';
-import type { BlockingRule, BlockingSuggestion } from '@/api/generated/model';
+import type { BlockingRule, BlockingSuggestion, ComparisonConfig, MacroDefinition } from '@/api/generated/model';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { useUIStore } from '@/state/useUIStore';
@@ -26,6 +27,7 @@ import { BlockingRuleCard } from './BlockingRuleCard';
 import {
   type BlockingRuleItem,
   branchReferencesColumn,
+  detectRareTokenJwWarning,
   escapeSqlIdentifier,
   isChartSpecRecord,
   mapRawBlockingRules,
@@ -50,6 +52,8 @@ export function BlockingEditor({ disabled = false }: { disabled?: boolean | unde
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [customExplodeCols, setCustomExplodeCols] = useState<string[]>([]);
   const [sqlMode, setSqlMode] = useState(false);
+  const [projectComparisons, setProjectComparisons] = useState<ComparisonConfig[]>([]);
+  const [projectMacros, setProjectMacros] = useState<MacroDefinition[]>([]);
 
   const allCols = useMemo(() => {
     const set = new Set<string>(projectCols.filter((c) => !isGroundTruthOrInternalColumn(c)));
@@ -92,6 +96,8 @@ export function BlockingEditor({ disabled = false }: { disabled?: boolean | unde
     setChartSpec(null);
     setAnalysisError(null);
     setCustomExplodeCols([]);
+    setProjectComparisons([]);
+    setProjectMacros([]);
     customSqlModifiedRef.current = false;
   });
 
@@ -236,6 +242,16 @@ export function BlockingEditor({ disabled = false }: { disabled?: boolean | unde
       })
       .catch((err: unknown) => {
         if (!cancelled && !isProjectStale()) showToast.problem('Failed to load blocking rules', err);
+      });
+    void getProjectConfigApiV1ProjectsConfigGet({ client })
+      .then((resp) => {
+        const cfg = unwrap(resp) as { comparisons?: unknown; macros?: unknown } | null | undefined;
+        if (cancelled || isProjectStale() || !cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return;
+        setProjectComparisons(Array.isArray(cfg.comparisons) ? (cfg.comparisons as ComparisonConfig[]) : []);
+        setProjectMacros(Array.isArray(cfg.macros) ? (cfg.macros as MacroDefinition[]) : []);
+      })
+      .catch(() => {
+        // Advisory B1 + JW warning degrades gracefully when project config is unavailable.
       });
     return () => { cancelled = true; };
   }, [captureGuard, client, runAnalysis, selectedProject]);
@@ -415,6 +431,10 @@ export function BlockingEditor({ disabled = false }: { disabled?: boolean | unde
   }, [disabled]);
 
   const active = rules.filter((r) => r.enabled);
+  const rareTokenJwWarning = useMemo(
+    () => detectRareTokenJwWarning(rules, projectComparisons, projectMacros),
+    [rules, projectComparisons, projectMacros],
+  );
   const totalBlocked = cumulativePairs ?? active.reduce((sum, r) => sum + r.cachedPairsCount, 0);
   const reduction = cartesianTotal > 0 ? Math.max(0, (1 - totalBlocked / cartesianTotal) * 100).toFixed(2) : '0.00';
 
@@ -480,6 +500,23 @@ export function BlockingEditor({ disabled = false }: { disabled?: boolean | unde
           </Card>
         </SimpleGrid>
         <MetablockingPanel rules={rules} disabled={disabled} />
+        {rareTokenJwWarning ? (
+          <Alert
+            color="orange"
+            role="alert"
+            variant="light"
+            py="xs"
+            data-testid="blocking-rare-token-jw-warning"
+            icon={<AlertTriangle size={16} aria-hidden="true" />}
+          >
+            <Text size="xs" fw={600}>
+              Rare-token IDF blocking ({rareTokenJwWarning.columns.join(', ')}) paired with plain Jaro-Winkler
+            </Text>
+            <Text size="xs" mt={2}>
+              {rareTokenJwWarning.message}
+            </Text>
+          </Alert>
+        ) : null}
         {analysisError ? (
           <Alert
             color="orange"

@@ -1,0 +1,314 @@
+"""Unit, sqlglot AST, DuckDB materialization, and Splink 5 blocking tests for B1 rare-token IDF."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import duckdb
+import pytest
+import sqlglot
+from splink import DuckDBAPI, Linker, SettingsCreator, block_on
+from splink import comparison_library as cl
+from sqlglot import exp
+
+from fused_engine.normalize.compiler import NON_SPILLABLE_FUNCS, MacroCompiler
+from fused_engine.normalize.rare_tokens import (
+    RARE_TOKEN_IDF_ALIASES,
+    RARE_TOKEN_IDF_STEP,
+    is_rare_token_idf_macro,
+    is_rare_token_idf_step,
+    plan_rare_token_idf_sql,
+    preview_rare_token_idf,
+    validate_rare_token_idf_macro,
+    validate_rare_token_idf_params,
+)
+from fused_engine.normalize.runner import materialize_table_macros, preview_macro_transformations
+from fused_engine.schemas import MacroDefinition, MacroStep
+from fused_engine.splink_layer.settings import create_custom_blocking_rule
+
+
+def _rt_macro(
+    *,
+    mid: str = "m_rt",
+    inp: str = "org_name",
+    out: str = "org_name_rare_tokens",
+    step_type: str = RARE_TOKEN_IDF_STEP,
+    params: dict[str, Any] | None = None,
+    pre_steps: list[MacroStep] | None = None,
+    post_steps: list[MacroStep] | None = None,
+) -> MacroDefinition:
+    steps = [*(pre_steps or ()), MacroStep(type=step_type, params=params or {}), *(post_steps or ())]
+    return MacroDefinition(id=mid, name="Rare Tokens", input_column=inp, output_column=out, steps=steps)
+
+
+def _assert_spillable_sql(sql: str) -> list[exp.Expr]:
+    stmts = [s for s in sqlglot.parse(sql, read="duckdb") if s is not None]
+    assert stmts
+    for stmt in stmts:
+        assert stmt.find(exp.Pivot, exp.SortArray, exp.ArrayFilter, exp.Transform) is None
+        for fn in stmt.find_all(exp.Func):
+            fn_name = (fn.name if isinstance(fn, exp.Anonymous) else fn.sql_name()).lower()
+            assert not any(bad in fn_name for bad in NON_SPILLABLE_FUNCS), (
+                f"Non-spillable function '{fn_name}' found in B1 SQL"
+            )
+    return stmts
+
+
+def test_rare_token_constants_and_macro_detection() -> None:
+    assert RARE_TOKEN_IDF_STEP == "rare_token_idf"
+    assert set(RARE_TOKEN_IDF_ALIASES) == {"idf_rare_tokens", "b1_idf"}
+    for name in ("rare_token_idf", "IDF_RARE_TOKENS", " b1_idf "):
+        assert is_rare_token_idf_step(name)
+        assert is_rare_token_idf_macro(_rt_macro(step_type=name))
+    disabled = MacroDefinition(
+        id="m_off",
+        name="Off",
+        input_column="org_name",
+        output_column="org_name_rare_tokens",
+        steps=[MacroStep(type=RARE_TOKEN_IDF_STEP, enabled=False)],
+    )
+    assert not is_rare_token_idf_macro(disabled)
+    assert not is_rare_token_idf_step("lower")
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        (None, (2, 200, 2)),
+        ({}, (2, 200, 2)),
+        ({"min_df": 3, "max_df": 50, "top_k": 1}, (3, 50, 1)),
+        ({"min_df": 1, "max_df": 1, "top_k": 2}, (1, 1, 2)),
+    ],
+)
+def test_validate_rare_token_idf_params_valid(params: dict[str, object] | None, expected: tuple[int, int, int]) -> None:
+    assert validate_rare_token_idf_params(params) == expected
+
+
+@pytest.mark.parametrize(
+    ("params", "exc", "match"),
+    [
+        ({"min_df": 0}, ValueError, "min_df"),
+        ({"min_df": 10, "max_df": 5}, ValueError, "max_df"),
+        ({"top_k": 0}, ValueError, "top_k"),
+        ({"top_k": 3}, ValueError, "top_k"),
+        ({"min_df": True}, ValueError, "integer"),
+        ({"top_k": "2"}, ValueError, "integer"),
+        ("bad", TypeError, "dict"),
+    ],
+)
+def test_validate_rare_token_idf_params_invalid(params: object, exc: type[Exception], match: str) -> None:
+    with pytest.raises(exc, match=match):
+        validate_rare_token_idf_params(params)  # type: ignore[arg-type]
+
+
+def test_validate_rare_token_idf_macro_errors_and_disabled_post_step() -> None:
+    with pytest.raises(ValueError, match="in-place"):
+        validate_rare_token_idf_macro(_rt_macro(inp="org_name", out="ORG_NAME"))
+    with pytest.raises(ValueError, match="Cannot chain step 'lower' after array-producing step"):
+        validate_rare_token_idf_macro(_rt_macro(post_steps=[MacroStep(type="lower")]))
+    with pytest.raises(ValueError, match="Cannot chain step 'rare_token_idf' after array-producing step"):
+        validate_rare_token_idf_macro(_rt_macro(pre_steps=[MacroStep(type="double_metaphone")]))
+    with pytest.raises(ValueError, match="does not contain an enabled"):
+        validate_rare_token_idf_macro(
+            MacroDefinition(
+                id="m_none", name="None", input_column="a", output_column="b", steps=[MacroStep(type="lower")]
+            )
+        )
+    pre, rt = validate_rare_token_idf_macro(
+        _rt_macro(pre_steps=[MacroStep(type="trim")], post_steps=[MacroStep(type="lower", enabled=False)])
+    )
+    assert len(pre) == 1
+    assert rt.type == RARE_TOKEN_IDF_STEP
+
+
+def test_plan_and_materialization_sql_pass_spillable_sqlglot_ast() -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        plan_rare_token_idf_sql("   ", '"src_t" AS "src"', '"src"."__row"', '"src"."org"')
+
+    ddl, join_sql, val_expr, drop_sql = plan_rare_token_idf_sql(
+        "__rt_0", '"src_t" AS "src"', '"src"."__row"', '"src"."org"', {"min_df": 2, "max_df": 200, "top_k": 2}
+    )
+    _assert_spillable_sql(ddl)
+    assert 'LEFT JOIN "__rt_0"' in join_sql
+    assert 'COALESCE("__rt_0"."__rare_tokens"' in val_expr
+    assert drop_sql == 'DROP TABLE IF EXISTS "__rt_0";'
+
+    mat_sql = MacroCompiler.compile_table_materialization_sql(
+        "orgs", [_rt_macro(pre_steps=[MacroStep(type="trim"), MacroStep(type="lower")])], ["__row", "org_name"]
+    )
+    stmts = _assert_spillable_sql(mat_sql)
+    main_creates = [s for s in stmts if isinstance(s, exp.Create) and not s.args.get("properties")]
+    assert len(main_creates) == 1
+    main_select = main_creates[0].expression
+    assert isinstance(main_select, exp.Select)
+    assert main_select.find(exp.AggFunc) is None
+    assert "DROP TABLE IF EXISTS" in mat_sql
+
+
+def test_materialize_rare_token_idf_determinism_dedup_and_boundaries() -> None:
+    con = duckdb.connect(":memory:")
+    con.execute(
+        """
+        CREATE TABLE "src_orgs" AS
+        SELECT * FROM (VALUES
+            (1, 'Holdings Zebra Alpha Alpha'),
+            (2, 'Holdings Alpha Zebra'),
+            (3, 'Holdings Beta UniqueOnly'),
+            (4, 'Holdings Beta Gamma'),
+            (5, 'Holdings Gamma'),
+            (6, 'A B ---'),
+            (7, ''),
+            (8, NULL)
+        ) AS t(__row, org_name)
+        """
+    )
+    # df counts: holdings=5 (> max_df=3 -> dropped), alpha=2, zebra=2, beta=2, gamma=2, uniqueonly=1 (< min_df=2)
+    m_top2 = _rt_macro(params={"min_df": 2, "max_df": 3, "top_k": 2})
+    materialize_table_macros(con, "orgs", [m_top2], ["__row", "org_name"])
+    rows = con.execute('SELECT "__row", "org_name_rare_tokens" FROM "norm_orgs" ORDER BY "__row"').fetchall()
+    assert rows == [
+        (1, ["alpha", "zebra"]),  # tie df=2 -> deterministic tok ASC ('alpha' < 'zebra'), dup 'alpha' counted once
+        (2, ["alpha", "zebra"]),
+        (3, ["beta"]),  # 'uniqueonly' has df=1 (< min_df) and 'holdings' has df=5 (> max_df)
+        (4, ["beta", "gamma"]),
+        (5, ["gamma"]),
+        (6, []),  # 1-char tokens and punctuation excluded
+        (7, []),  # empty string -> []
+        (8, None),  # NULL input preserved as NULL
+    ]
+    # Verify temp table cleanup
+    leftovers = con.execute(
+        "SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__rt_')"
+    ).fetchall()
+    assert leftovers == []
+
+    # Verify top_k=1 and table without __row column
+    con.execute('CREATE TABLE "src_norow" AS SELECT org_name FROM "src_orgs" WHERE "__row" IN (1, 2)')
+    materialize_table_macros(
+        con, "norow", [_rt_macro(step_type="b1_idf", params={"min_df": 2, "max_df": 3, "top_k": 1})], ["org_name"]
+    )
+    norow_res = con.execute('SELECT "org_name_rare_tokens" FROM "norm_norow" ORDER BY "__row"').fetchall()
+    assert norow_res == [(["alpha"],), (["alpha"],)]
+
+    # Verify empty source table does not fail
+    con.execute('CREATE TABLE "src_empty" ("__row" BIGINT, "org_name" VARCHAR)')
+    materialize_table_macros(con, "empty", [m_top2], ["__row", "org_name"])
+    assert con.execute('SELECT COUNT(*) FROM "norm_empty"').fetchone() == (0,)
+    con.close()
+
+
+def test_materialize_rare_token_idf_with_sql_and_pyarrow_presteps_and_cancel() -> None:
+    con = duckdb.connect(":memory:")
+    con.execute(
+        """
+        CREATE TABLE "src_pre" AS
+        SELECT * FROM (VALUES
+            (1, '  \uff21\uff43\uff4d\uff45  Pacific!! '),
+            (2, 'Pacific Acme'),
+            (3, 'Other Solo')
+        ) AS t(__row, org_name)
+        """
+    )
+    # Full-width 'Acme' (U+FF21..U+FF45) normalized via PyArrow NFKC pre-step before rare_token_idf
+    m_pa = _rt_macro(
+        mid="m_pa",
+        step_type="idf_rare_tokens",
+        pre_steps=[MacroStep(type="nfkc"), MacroStep(type="trim"), MacroStep(type="lower")],
+        params={"min_df": 2, "max_df": 200, "top_k": 2},
+    )
+    materialize_table_macros(con, "pre", [m_pa], ["__row", "org_name"])
+    rows = con.execute('SELECT "__row", "org_name_rare_tokens" FROM "norm_pre" ORDER BY "__row"').fetchall()
+    assert rows == [(1, ["acme", "pacific"]), (2, ["acme", "pacific"]), (3, [])]
+
+    # SQL-only pre-steps + cancellation hook cleans up temp tables
+    def _cancel() -> None:
+        raise RuntimeError("cancelled")
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        materialize_table_macros(con, "pre", [_rt_macro()], ["__row", "org_name"], check_cancelled=_cancel)
+    leftovers = con.execute(
+        "SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__rt_')"
+    ).fetchall()
+    assert leftovers == []
+    con.close()
+
+
+def test_preview_rare_token_idf_and_macro_preview() -> None:
+    con = duckdb.connect(":memory:")
+    assert preview_rare_token_idf(con, [], {"min_df": 2}) == []
+    vals: list[str | None] = ["Acme Global", "Global Acme", "Acme Solo", "A B", None]
+    raw_out = preview_rare_token_idf(con, vals, {"min_df": 2, "max_df": 200, "top_k": 2})
+    assert raw_out == [["global", "acme"], ["global", "acme"], ["acme"], [], None]
+
+    # Duplicate rows in sample_values must count toward corpus df in preview_macro_transformations
+    dup_vals: list[str | None] = ["  Delta Force  ", "  Delta Force  ", "Solo", None]
+    resp = preview_macro_transformations(
+        _rt_macro(pre_steps=[MacroStep(type="trim"), MacroStep(type="lower")]), dup_vals, con=con
+    )
+    assert resp.output_values == ["['delta', 'force']", "['delta', 'force']", "[]", None]
+    assert [r.output_value for r in resp.rows] == resp.output_values
+    con.close()
+
+
+@pytest.mark.integration
+def test_rare_token_idf_integrates_with_splink5_arrays_to_explode_hash_join() -> None:
+    con = duckdb.connect(":memory:")
+    con.execute(
+        """
+        CREATE TABLE "src_entities" AS
+        SELECT * FROM (VALUES
+            (1, 101, 'Global Holdings Pacific Logistics Corp'),
+            (2, 102, 'Logistics Pacific Holdings Global Corp'),
+            (3, 103, 'Global Holdings Northern Marine Corp'),
+            (4, 104, 'Global Holdings Northern Marine Corp'),
+            (5, 105, 'Global Holdings Southern Solar Corp')
+        ) AS t(__row, unique_id, org_name)
+        """
+    )
+    materialize_table_macros(
+        con, "entities", [_rt_macro(params={"min_df": 2, "max_df": 3, "top_k": 2})], ["__row", "unique_id", "org_name"]
+    )
+    # 'global', 'holdings', 'corp' have df=5 (> max_df=3); 'pacific'/'logistics' have df=2
+    rule = create_custom_blocking_rule(
+        'len(array_intersect(l."org_name_rare_tokens", r."org_name_rare_tokens")) >= 1',
+        arrays_to_explode=["org_name_rare_tokens"],
+    )
+    settings = SettingsCreator(
+        link_type="dedupe_only",
+        unique_id_column_name="unique_id",
+        blocking_rules_to_generate_predictions=[
+            block_on("org_name_rare_tokens", arrays_to_explode=["org_name_rare_tokens"])
+        ],
+        comparisons=[cl.ExactMatch("org_name")],
+    )
+    db_api = DuckDBAPI(connection=con)
+    sdf = db_api.register(con.table("norm_entities"))
+    linker = Linker(sdf, settings=settings)
+    preds = linker.inference.predict()
+    pairs = {
+        (int(r[0]), int(r[1]))
+        for r in con.execute(
+            f"SELECT unique_id_l, unique_id_r FROM {preds.physical_name} ORDER BY unique_id_l, unique_id_r"
+        ).fetchall()
+    }
+    assert (101, 102) in pairs
+    assert (103, 104) in pairs
+    assert (101, 105) not in pairs
+
+    # Verify Splink's exploded blocking SQL executes via HASH_JOIN (no nested-loop cross-join)
+    blocking_sql = rule.get_blocking_rule("duckdb").blocking_rule_sql
+    assert "org_name_rare_tokens" in blocking_sql
+    explain_text = "\n".join(
+        str(r[1])
+        for r in con.execute(
+            """
+            EXPLAIN
+            WITH l AS (SELECT unique_id, UNNEST(org_name_rare_tokens) AS tok FROM norm_entities),
+                 r AS (SELECT unique_id, UNNEST(org_name_rare_tokens) AS tok FROM norm_entities)
+            SELECT l.unique_id, r.unique_id
+            FROM l INNER JOIN r ON l.tok = r.tok AND l.unique_id < r.unique_id
+            """
+        ).fetchall()
+    )
+    assert "HASH_JOIN" in explain_text
+    con.close()

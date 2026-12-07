@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+import zlib
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +29,12 @@ from fused_engine.normalize.pyarrow_exec import (
     _eval_plan_on_chunk,
     _macro_needs_pyarrow,
     _pyarrow_ops_for_cursor,
+)
+from fused_engine.normalize.rare_tokens import (
+    is_rare_token_idf_macro,
+    plan_rare_token_idf_sql,
+    preview_rare_token_idf,
+    validate_rare_token_idf_macro,
 )
 from fused_engine.schemas import JobContext, MacroDefinition, MacroPreviewResponse, MacroPreviewRow
 from fused_engine.sqlutil import (
@@ -109,19 +116,83 @@ def _write_norm_parquet(store: Any, cur: Any, src: str, select_sql: str, target_
         raise
 
 
-def _build_norm_select_sql(
-    source_name: str, raw_columns: Sequence[str], ovw_low: set[str], jns: Sequence[str], drv: Mapping[str, str]
-) -> str:
+def _source_from_clause(source_name: str, raw_columns: Sequence[str], need_row_id: bool) -> tuple[str, bool]:
     ei = escape_identifier
     st, sa, rw = ei(f"src_{source_name}"), ei("src"), ei("__row")
     has_row = any(c.lower() == "__row" for c in raw_columns)
+    if has_row or not need_row_id:
+        return f"{st} AS {sa}", has_row
+    cols_sql = ", ".join(f"{sa}.{ei(c)}" for c in raw_columns)
+    return (
+        f"(SELECT row_number() OVER (ORDER BY {cols_sql}) AS {rw}, {cols_sql} FROM {st} AS {sa}) AS {sa}",  # noqa: S608
+        True,
+    )
+
+
+def _plan_rare_token_macro(
+    cur: Any | None,
+    idx: int,
+    m: MacroDefinition,
+    me: str,
+    src_from: str,
+    st: str,
+    sa: str,
+    pa_ops: frozenset[str],
+    ddls: list[str],
+    jns: list[str],
+    drops: list[str],
+    d_by: dict[str, tuple[str, str]],
+    *,
+    check_cancelled: Callable[[], None] | None = None,
+) -> str:
+    pre_steps, rt_step = validate_rare_token_idf_macro(m)
+    in_expr = me
+    if pre_steps:
+        pre_macro = m.model_copy(update={"output_column": f"{m.output_column}__pre", "steps": pre_steps})
+        if cur is not None and _macro_needs_pyarrow(pre_macro, pa_ops):
+            in_expr, _ = _apply_pyarrow_macro(
+                cur, idx, pre_macro, me, st, sa, pa_ops, jns, drops, d_by, check_cancelled=check_cancelled
+            )
+        else:
+            in_expr = MacroCompiler.compile(pre_macro, me)
+    source_from_sql = f"{src_from}\n{'\n'.join(jns)}" if jns else src_from
+    rt_name = f"__rt_{idx}_{zlib.crc32(m.id.encode()) % 100000}"
+    ddl_sql, join_sql, val_expr, drop_sql = plan_rare_token_idf_sql(
+        rt_name, source_from_sql, f"{sa}.{escape_identifier('__row')}", in_expr, rt_step.params
+    )
+    drops.append(drop_sql)
+    if cur is not None:
+        if check_cancelled is not None:
+            check_cancelled()
+        cur.execute(ddl_sql)
+    else:
+        ddls.append(ddl_sql)
+    jns.append(join_sql)
+    d_by.pop(m.output_column.lower(), None)
+    return val_expr
+
+
+def _build_norm_select_sql(
+    source_name: str,
+    raw_columns: Sequence[str],
+    ovw_low: set[str],
+    jns: Sequence[str],
+    drv: Mapping[str, str],
+    *,
+    src_from: str | None = None,
+    has_row_override: bool | None = None,
+) -> str:
+    ei = escape_identifier
+    st, sa, rw = ei(f"src_{source_name}"), ei("src"), ei("__row")
+    has_row = any(c.lower() == "__row" for c in raw_columns) if has_row_override is None else has_row_override
     ord_cols = ", ".join(f"{sa}.{ei(c)}" for c in raw_columns)
     ord_sql = f"ORDER BY {ord_cols}" if ord_cols else ""
     rc = f"    {sa}.{rw}" if has_row else f"    row_number() OVER ({ord_sql}) AS {rw}"
     skip = {*ovw_low, "__row"}
     raw_p = (f"    {sa}.{ei(c)}" for c in raw_columns if c.lower() not in skip)
     ps, js = ",\n".join([rc, *raw_p, *drv.values()]), (f"\n{'\n'.join(jns)}" if jns else "")
-    return f"SELECT\n{ps}\nFROM {st} AS {sa}{js}"
+    from_clause = src_from if src_from is not None else f"{st} AS {sa}"
+    return f"SELECT\n{ps}\nFROM {from_clause}{js}"
 
 
 def _exec_norm_plan(cur: Any, source_name: str, select_sql: str, target_name: str, store: Any) -> int | None:
@@ -138,6 +209,41 @@ def _norm_plan_maps(
     ovw_low = {m.output_column.lower() for m in ord_m}
     rts_ci = {k.lower(): v for k, v in (rts or {}).items()}
     return raw_map, ovw_low, rts_ci
+
+
+def _plan_one_macro(
+    cur: Any | None,
+    idx: int,
+    m: MacroDefinition,
+    me: str,
+    src_from: str,
+    st: str,
+    sa: str,
+    rt: float | None,
+    pa_ops: frozenset[str],
+    ddls: list[str],
+    jns: list[str],
+    drops: list[str],
+    d_by: dict[str, tuple[str, str]],
+    *,
+    check_cancelled: Callable[[], None] | None = None,
+) -> str:
+    if is_rare_token_idf_macro(m):
+        return _plan_rare_token_macro(
+            cur, idx, m, me, src_from, st, sa, pa_ops, ddls, jns, drops, d_by, check_cancelled=check_cancelled
+        )
+    if cur is not None and _macro_needs_pyarrow(m, pa_ops):
+        _validate_macro_steps(m)
+        ome, next_d_by = _apply_pyarrow_macro(
+            cur, idx, m, me, st, sa, pa_ops, jns, drops, d_by, check_cancelled=check_cancelled
+        )
+        oc_low = m.output_column.lower()
+        if next_d_by is not None:
+            d_by[oc_low] = next_d_by
+        else:
+            d_by.pop(oc_low, None)
+        return ome
+    return _plan_sql_macro(cur, idx, m, me, st, sa, rt, ddls, jns, drops, d_by)
 
 
 def _run_norm_plan(
@@ -159,6 +265,9 @@ def _run_norm_plan(
     nt_name = target_table or f"norm_{source_name}"
     raw_map, ovw_low, rts_ci = _norm_plan_maps(raw_columns, ord_m, rts)
     st, nt, sa = ei(f"src_{source_name}"), ei(nt_name), ei("src")
+    src_from, has_row_eff = _source_from_clause(
+        source_name, raw_columns, any(is_rare_token_idf_macro(m) for m in ord_m)
+    )
     ddls, jns, drops, drv, c_main, d_by, syn_cache = (
         list[str](),
         list[str](),
@@ -173,19 +282,26 @@ def _run_norm_plan(
             m = _resolve_macro_synonyms(raw_m, syn, syn_cache)
             ic_low, oc_low = m.input_column.lower(), m.output_column.lower()
             me, oce = c_main.get(ic_low, f"{sa}.{ei(raw_map.get(ic_low, m.input_column))}"), ei(m.output_column)
-            if cur is not None and _macro_needs_pyarrow(m, pa_ops):
-                _validate_macro_steps(m)
-                ome, next_d_by = _apply_pyarrow_macro(
-                    cur, idx, m, me, st, sa, pa_ops, jns, drops, d_by, check_cancelled=check_cancelled
-                )
-                if next_d_by is not None:
-                    d_by[oc_low] = next_d_by
-                else:
-                    d_by.pop(oc_low, None)
-            else:
-                ome = _plan_sql_macro(cur, idx, m, me, st, sa, rts_ci.get(ic_low), ddls, jns, drops, d_by)
+            ome = _plan_one_macro(
+                cur,
+                idx,
+                m,
+                me,
+                src_from,
+                st,
+                sa,
+                rts_ci.get(ic_low),
+                pa_ops,
+                ddls,
+                jns,
+                drops,
+                d_by,
+                check_cancelled=check_cancelled,
+            )
             drv[oc_low], c_main[oc_low] = f"    {ome} AS {oce}", ome
-        select_sql = _build_norm_select_sql(source_name, raw_columns, ovw_low, jns, drv)
+        select_sql = _build_norm_select_sql(
+            source_name, raw_columns, ovw_low, jns, drv, src_from=src_from, has_row_override=has_row_eff
+        )
         if cur is not None:
             return "", _exec_norm_plan(cur, source_name, select_sql, nt_name, store)
         return "\n\n".join([*ddls, f"CREATE OR REPLACE TABLE {nt} AS\n{select_sql};", *drops]), None
@@ -221,13 +337,36 @@ def materialize_table_macros(
     )[1]
 
 
+def _preview_rare_token_macro(
+    c: Any, m_res: MacroDefinition, sample_values: Sequence[str | None]
+) -> MacroPreviewResponse:
+    pre_steps, rt_step = validate_rare_token_idf_macro(m_res)
+    pre_vals: Sequence[str | None] = sample_values
+    if pre_steps:
+        uniq = list(dict.fromkeys(sample_values))
+        raw_tbl = pa.table({"__raw_val": pa.array([None if v is None else str(v) for v in uniq], type=pa.string())})
+        plan, _ = _compile_pyarrow_plan(pre_steps, _pyarrow_ops_for_cursor(c))
+        res_tbl = _eval_plan_on_chunk(c, plan, raw_tbl, mask_nulls=not _has_custom_sql_step(m_res))
+        pre_map = dict(zip(uniq, res_tbl.column("__norm_val").to_pylist(), strict=True))
+        pre_vals = [None if (v := pre_map.get(iv)) is None else str(v) for iv in sample_values]
+    rt_outs = preview_rare_token_idf(c, pre_vals, rt_step.params)
+    outs, rows = list[str | None](), list[MacroPreviewRow]()
+    for iv, ov in zip(sample_values, rt_outs, strict=True):
+        si = None if iv is None else str(iv)
+        so = None if ov is None else ("[" + ", ".join(f"'{x}'" for x in ov) + "]")
+        outs.append(so)
+        rows.append(MacroPreviewRow(input_value=si, output_value=so))
+    return MacroPreviewResponse(input_values=list(sample_values), output_values=outs, rows=rows)
+
+
 def preview_macro_transformations(
     macro: MacroDefinition, sample_values: Sequence[str | None], con: Any = None, **kw: Any
 ) -> MacroPreviewResponse:
     if not sample_values:
         return MacroPreviewResponse(input_values=[], output_values=[], rows=[])
     m_res = _resolve_macro_synonyms(macro, kw.get("synonym_store"), {})
-    _validate_macro_steps(m_res)
+    is_rt = is_rare_token_idf_macro(m_res)
+    validate_rare_token_idf_macro(m_res) if is_rt else _validate_macro_steps(m_res)
     open_ephemeral = _pkg_attr("open_ephemeral_duckdb", open_ephemeral_duckdb)
     c = open_ephemeral() if con is None else con
     if con is None:
@@ -235,6 +374,8 @@ def preview_macro_transformations(
         with suppress(Exception):
             register_sql_macros(c)
     try:
+        if is_rt:
+            return _preview_rare_token_macro(c, m_res, sample_values)
         uniq = list(dict.fromkeys(sample_values))
         raw_tbl = pa.table({"__raw_val": pa.array([None if v is None else str(v) for v in uniq], type=pa.string())})
         enabled = [s for s in (m_res.steps or ()) if getattr(s, "enabled", True)]
@@ -314,7 +455,10 @@ def _exec_source_norm_sql(
     except Exception:
         with suppress(Exception):
             cur.execute(f"DROP TABLE IF EXISTS {nte}; DROP VIEW IF EXISTS {nte};")
-            qs = "SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__dict_')"
+            qs = (
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE starts_with(table_name, '__dict_') OR starts_with(table_name, '__rt_')"
+            )
             for (tn,) in cur.execute(qs).fetchall():
                 cur.execute(f"DROP TABLE IF EXISTS {escape_identifier(tn)};")
         raise
@@ -347,7 +491,7 @@ def _norm_one(ctx: JobContext, cur: Any, src: str, ms: Any, syn: Any, b: int, to
     t1 = time.monotonic()
     rcols, eff, rts = _resolve_norm_inputs(cur, src, ms)
     for m in eff:
-        _validate_macro_steps(m)
+        validate_rare_token_idf_macro(m) if is_rare_token_idf_macro(m) else _validate_macro_steps(m)
     _cp(ctx, "compile", src, "", cnt, t1, b + 2, tot)
     ctx.check_cancelled()
     if ctx.is_checkpoint_done("materialize", src):
