@@ -34,7 +34,7 @@ def test_comparison_level_accepts_interior_probabilities_and_builtin_templates()
     assert lvl.m_probability == 0.95
     assert lvl.u_probability == 0.05
     templates = list_builtin_templates()
-    assert [t.id for t in templates] == ["person_template", "company_template"]
+    assert [t.id for t in templates] == ["person_template", "company_template", "org_simhash_branch_template"]
     hoisted = hoist_sentinel_null_level(
         {
             "output_column_name": "bio",

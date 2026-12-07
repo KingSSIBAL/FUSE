@@ -34,6 +34,7 @@ import { ComparisonBuilderSidebar } from './ComparisonBuilderSidebar';
 import {
   colKey,
   extractProfileColTypes,
+  getComparisonTemplateScopeNote,
   levelsForCol,
   mergeComparisonTemplate,
   parseComparatorParamsJson,
@@ -458,6 +459,11 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
     else showToast.error('Clipboard is unavailable in this environment.');
   };
 
+  const templateScopeNote = useMemo(
+    () => getComparisonTemplateScopeNote(selectedTemplateId, templates),
+    [selectedTemplateId, templates],
+  );
+
   return (
     <div className="grid grid-cols-1 md:grid-cols-[200px_1fr] gap-4 items-start">
       <ComparisonBuilderSidebar
@@ -493,6 +499,11 @@ export function ComparisonBuilder({ disabled = false }: { disabled?: boolean | u
           onApplyTemplate={handleApplyTemplate}
           onViewSplinkJson={() => { void handleViewSplinkJson(); }}
         />
+        {templateScopeNote ? (
+          <Text size="xs" c="dimmed" px="xs" data-testid="org-simhash-template-note">
+            {templateScopeNote}
+          </Text>
+        ) : null}
         {selectedCol ? (
           <ComparisonLevelEditor
             selectedCol={selectedCol}

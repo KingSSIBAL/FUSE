@@ -7,6 +7,19 @@ import {
 import type { ComparisonConfig, ComparisonLevelMeta, ComparisonTemplate } from '@/api/generated/model';
 import { asStr } from '@/lib/format';
 import { mapRawLevel, type ComparisonLevelItem } from './ComparisonLevelEditor';
+import { ORG_SIMHASH_BRANCH_SCOPE_NOTE } from './comparisonLevelBuilders';
+
+export const ORG_SIMHASH_BRANCH_TEMPLATE_ID = 'org_simhash_branch_template';
+
+export function getComparisonTemplateScopeNote(
+  templateId: string | null,
+  templates: readonly ComparisonTemplate[],
+): string | null {
+  if (templateId !== ORG_SIMHASH_BRANCH_TEMPLATE_ID) return null;
+  const tmpl = templates.find((t) => t.id === templateId);
+  const desc = tmpl?.description?.trim();
+  return desc || ORG_SIMHASH_BRANCH_SCOPE_NOTE;
+}
 
 export const FALLBACK_PALETTE_LEVELS: ComparisonLevelMeta[] = [
   { name: 'ExactMatchLevel', category: 'Basic', description: 'Exact column match', example: "exact_match_level('col')" },

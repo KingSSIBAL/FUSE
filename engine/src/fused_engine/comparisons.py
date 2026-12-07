@@ -7,6 +7,7 @@ from typing import Any
 
 import splink.comparison_library as cl
 
+from fused_engine.normalize.org_signature import build_org_simhash_branch_comparison
 from fused_engine.schemas import ComparisonConfig, ComparisonLevel, ComparisonTemplate
 from fused_engine.splink_layer.settings import normalize_custom_level_sql
 from fused_engine.sqlutil import unquote_identifier
@@ -123,6 +124,13 @@ def list_builtin_templates() -> list[ComparisonTemplate]:
             cl.LevenshteinAtThresholds("registration_number", [1, 2]).create_comparison_dict("duckdb")
         ),
     ]
+    org_s2br_cmps = [
+        build_org_simhash_branch_comparison("company_name", "company_name_s2br"),
+        hoist_sentinel_null_level(cl.PostcodeComparison("postcode").create_comparison_dict("duckdb")),
+        hoist_sentinel_null_level(
+            cl.LevenshteinAtThresholds("registration_number", [1, 2]).create_comparison_dict("duckdb")
+        ),
+    ]
     return [
         ComparisonTemplate(
             id="person_template",
@@ -137,5 +145,15 @@ def list_builtin_templates() -> list[ComparisonTemplate]:
             description="Template for corporate entity deduplication",
             columns=["company_name", "contact_name", "postcode", "registration_number"],
             comparisons=company_cmps,
+        ),
+        ComparisonTemplate(
+            id="org_simhash_branch_template",
+            name="Org S2_br SimHash + Branch Gate (Opt-In)",
+            description=(
+                "Multi-token org/company names only — do not use for person names or short prefix memos. "
+                "Requires derived company_name_s2br signature column."
+            ),
+            columns=["company_name", "company_name_s2br", "postcode", "registration_number"],
+            comparisons=org_s2br_cmps,
         ),
     ]

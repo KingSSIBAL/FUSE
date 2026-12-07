@@ -604,4 +604,33 @@ describe('ComparisonBuilder error paths, empty compile, and fuse:save-active sho
     expect(ev.defaultPrevented).toBe(true);
     await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
   });
+
+  it('displays opt-in org scope note when org_simhash_branch_template is selected', async () => {
+    h.cols = ['company_name', 'company_name_s2br'];
+    h.get.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/comparisons/templates') {
+        return [
+          {
+            id: 'org_simhash_branch_template',
+            name: 'Org S2_br SimHash + Branch Gate (Opt-In)',
+            description: 'Multi-token org/company names only — do not use for person names or short prefix memos.',
+            columns: ['company_name', 'company_name_s2br'],
+            comparisons: [
+              {
+                output_column_name: 'company_name',
+                comparison_levels: [{ sql_condition: 'ELSE', label_for_charts: 'Else' }],
+              },
+            ],
+          },
+        ];
+      }
+      return [];
+    });
+    act(() => {
+      useUIStore.getState().setSelectedProject('proj_s2br_tmpl');
+    });
+    render(<ComparisonBuilder />);
+    const note = await screen.findByTestId('org-simhash-template-note');
+    expect(note.textContent).toContain('Multi-token org/company names only');
+  });
 });

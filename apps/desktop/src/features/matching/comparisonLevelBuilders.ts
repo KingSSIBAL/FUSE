@@ -28,7 +28,11 @@ export type ComparisonPresetType =
   | 'exact'
   | 'dob'
   | 'email'
-  | 'array_intersect';
+  | 'array_intersect'
+  | 'org_simhash_branch';
+
+export const ORG_SIMHASH_BRANCH_SCOPE_NOTE =
+  'Multi-token org/company names only — do not use for person names or short prefix memos.';
 
 export const COMPARISON_PRESET_OPTIONS: Array<{ value: ComparisonPresetType; label: string }> = [
   { value: 'name_phonetic', label: 'Name + Double Metaphone + Jaro-Winkler' },
@@ -41,6 +45,7 @@ export const COMPARISON_PRESET_OPTIONS: Array<{ value: ComparisonPresetType; lab
   { value: 'dob', label: 'DateOfBirthComparison (Exact + Diffs)' },
   { value: 'email', label: 'EmailComparison (Full + JW)' },
   { value: 'array_intersect', label: 'ArrayIntersectAtSizes (1+)' },
+  { value: 'org_simhash_branch', label: 'Org S2_br SimHash + Branch Gate (Multi-token org/company names only)' },
 ];
 
 export type QuickLevelKind =
@@ -160,12 +165,82 @@ export function buildQuickComparisonLevel(
   return mkLevel(lbl, sql, tf ? { tfAdjustment: true } : undefined);
 }
 
+const BRANCH_NUMBER_REGEX =
+  '(?:^|[^a-z0-9])' +
+  '(?:(?:branch|store|unit|site|plant|depot|outlet|br\\.)(?:[\\s.\\-/#]*(?:no\\.?[\\s.\\-/#]*)?)' +
+  '|br(?:[\\s\\-/#]+(?:no\\.?[\\s.\\-/#]*)?)' +
+  '|no\\.[\\s\\-]*|#[\\s\\-]*)' +
+  '([0-9]+)(?:$|[^a-z0-9])';
+
+export function buildBranchNumberExtractSql(colExpr: string): string {
+  return `regexp_replace(regexp_extract(lower(CAST(${colExpr} AS VARCHAR)), '${BRANCH_NUMBER_REGEX}', 1), '^0+([0-9]+)$', '\\1')`;
+}
+
+export function buildBranchConflictPredicateSql(col: string): string {
+  const c = col.replace(/"/g, '""');
+  const bl = buildBranchNumberExtractSql(`"${c}_l"`);
+  const br = buildBranchNumberExtractSql(`"${c}_r"`);
+  return `(${bl} != '' AND ${br} != '' AND ${bl} != ${br})`;
+}
+
+export function buildSimhashHammingSql(sigCol: string): string {
+  const s = sigCol.replace(/"/g, '""');
+  return (
+    `bit_count(xor(struct_extract("${s}_l", 'lo'), struct_extract("${s}_r", 'lo')))` +
+    ` + bit_count(xor(struct_extract("${s}_l", 'hi'), struct_extract("${s}_r", 'hi')))`
+  );
+}
+
+function mkWeightedLevel(
+  label: string,
+  sqlCondition: string,
+  m: number,
+  u: number,
+  opts?: { isTerminalElse?: boolean; tfAdjustment?: boolean; tfAdjustmentColumn?: string },
+): ComparisonLevelItem {
+  const base = mkLevel(label, sqlCondition, opts);
+  return {
+    ...base,
+    mProbability: m,
+    uProbability: u,
+    matchWeight: calcBayesWeight(m, u),
+    ...(opts?.tfAdjustmentColumn ? { tfAdjustmentColumn: opts.tfAdjustmentColumn } : {}),
+  };
+}
+
+function buildOrgSimhashBranchLevels(col: string, sigCol?: string): ComparisonLevelItem[] {
+  const c = col.replace(/"/g, '""');
+  const rawSig = sigCol ?? (col.toLowerCase().endsWith('_s2br') ? col : `${col}_s2br`);
+  const s = rawSig.replace(/"/g, '""');
+  const ham = buildSimhashHammingSql(rawSig);
+  const nullSql =
+    `"${c}_l" IS NULL OR "${c}_r" IS NULL ` +
+    `OR TRIM(CAST("${c}_l" AS VARCHAR)) = '' OR TRIM(CAST("${c}_r" AS VARCHAR)) = '' ` +
+    `OR "${s}_l" IS NULL OR "${s}_r" IS NULL`;
+  return [
+    mkLevel('Null', nullSql, { isSentinelHoisted: true }),
+    mkWeightedLevel('Branch number conflict', buildBranchConflictPredicateSql(col), 0.005, 0.05),
+    mkWeightedLevel(`Exact match on ${col}`, `"${c}_l" = "${c}_r"`, 0.55, 0.001, {
+      tfAdjustment: true,
+      tfAdjustmentColumn: col,
+    }),
+    mkWeightedLevel('S2_br Hamming <= 16', `${ham} <= 16`, 0.25, 0.005),
+    mkWeightedLevel('S2_br Hamming <= 28', `${ham} <= 28`, 0.12, 0.02),
+    mkWeightedLevel('S2_br Hamming <= 38', `${ham} <= 38`, 0.05, 0.03),
+    mkWeightedLevel('All other comparisons', 'ELSE', 0.025, 0.894, { isTerminalElse: true }),
+  ];
+}
+
 export function buildPresetComparisonLevels(
   preset: ComparisonPresetType,
   col: string,
   otherCol?: string,
   columnType?: string,
 ): ComparisonLevelItem[] {
+  if (preset === 'org_simhash_branch') {
+    const explicitSig = otherCol && otherCol.toLowerCase().endsWith('_s2br') ? otherCol : undefined;
+    return buildOrgSimhashBranchLevels(col, explicitSig);
+  }
   const c = col.replace(/"/g, '""');
   const o = (otherCol && otherCol !== col ? otherCol : col).replace(/"/g, '""');
   const cast = isNonStringColumnType(columnType);

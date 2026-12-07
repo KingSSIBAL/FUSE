@@ -59,7 +59,7 @@ def test_comparison_builders(ctype: str, col: str, params: dict[str, Any], min_l
 def test_builtin_templates_exact_specification() -> None:
     """Verify built-in person and company templates use splink.comparison_library with quoted _l/_r -100 sentinel hoisting."""
     templates = list_builtin_templates()
-    assert [t.id for t in templates] == ["person_template", "company_template"]
+    assert [t.id for t in templates] == ["person_template", "company_template", "org_simhash_branch_template"]
 
     pt = templates[0]
     assert pt.name == "Person Demographic Template"
