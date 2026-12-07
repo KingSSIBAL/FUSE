@@ -62,8 +62,7 @@ def _plan_sql_macro(
     idx: int,
     m: MacroDefinition,
     me: str,
-    st: str,
-    sa: str,
+    src_from: str,
     rt: float | None,
     ddls: list[str],
     jns: list[str],
@@ -83,7 +82,7 @@ def _plan_sql_macro(
     ce = MacroCompiler.compile(m, rv) if may_pd else ""
     if may_pd and _can_pushdown_distinct(m, ce, rt):
         dt = escape_identifier(f"__dict_{idx}_{abs(hash(m.id)) % 100000}")
-        sq = f"({_distinct_source_sql(ic, me, st, sa, rv, jns, d_by)}) AS __dr"
+        sq = f"({_distinct_source_sql(ic, me, src_from, rv, jns, d_by)}) AS __dr"
         val_expr = ce if _has_custom_sql_step(m) else f"CASE WHEN {rv} IS NULL THEN NULL ELSE {ce} END"
         ddl = f"CREATE OR REPLACE TEMP TABLE {dt} AS SELECT DISTINCT {rv}, {val_expr} AS {nv} FROM {sq};"  # noqa: S608
         drops.append(f"DROP TABLE IF EXISTS {dt};")
@@ -141,7 +140,6 @@ def _plan_rare_token_macro(
     m: MacroDefinition,
     me: str,
     src_from: str,
-    st: str,
     sa: str,
     pa_ops: frozenset[str],
     ddls: list[str],
@@ -158,7 +156,7 @@ def _plan_rare_token_macro(
         pre_macro = m.model_copy(update={"output_column": f"{m.output_column}__pre", "steps": pre_steps})
         if cur is not None and _macro_needs_pyarrow(pre_macro, pa_ops):
             in_expr, _ = _apply_pyarrow_macro(
-                cur, idx, pre_macro, me, st, sa, pa_ops, jns, drops, d_by, check_cancelled=check_cancelled
+                cur, idx, pre_macro, me, src_from, pa_ops, jns, drops, d_by, check_cancelled=check_cancelled
             )
         else:
             in_expr = MacroCompiler.compile(pre_macro, me)
@@ -205,8 +203,6 @@ def _plan_org_simhash_macro(
     m: MacroDefinition,
     me: str,
     src_from: str,
-    st: str,
-    sa: str,
     pa_ops: frozenset[str],
     ddls: list[str],
     jns: list[str],
@@ -223,7 +219,7 @@ def _plan_org_simhash_macro(
         pre_macro = m.model_copy(update={"output_column": f"{m.output_column}__pre", "steps": pre_steps})
         if cur is not None and _macro_needs_pyarrow(pre_macro, pa_ops):
             in_expr, pre_d_by = _apply_pyarrow_macro(
-                cur, idx, pre_macro, me, st, sa, pa_ops, jns, drops, d_by, check_cancelled=check_cancelled
+                cur, idx, pre_macro, me, src_from, pa_ops, jns, drops, d_by, check_cancelled=check_cancelled
             )
         else:
             in_expr = MacroCompiler.compile(pre_macro, me)
@@ -278,7 +274,6 @@ def _plan_one_macro(
     m: MacroDefinition,
     me: str,
     src_from: str,
-    st: str,
     sa: str,
     rt: float | None,
     pa_ops: frozenset[str],
@@ -291,16 +286,16 @@ def _plan_one_macro(
 ) -> str:
     if is_rare_token_idf_macro(m):
         return _plan_rare_token_macro(
-            cur, idx, m, me, src_from, st, sa, pa_ops, ddls, jns, drops, d_by, check_cancelled=check_cancelled
+            cur, idx, m, me, src_from, sa, pa_ops, ddls, jns, drops, d_by, check_cancelled=check_cancelled
         )
     if is_org_simhash_macro(m):
         return _plan_org_simhash_macro(
-            cur, idx, m, me, src_from, st, sa, pa_ops, ddls, jns, drops, d_by, check_cancelled=check_cancelled
+            cur, idx, m, me, src_from, pa_ops, ddls, jns, drops, d_by, check_cancelled=check_cancelled
         )
     if cur is not None and _macro_needs_pyarrow(m, pa_ops):
         _validate_macro_steps(m)
         ome, next_d_by = _apply_pyarrow_macro(
-            cur, idx, m, me, st, sa, pa_ops, jns, drops, d_by, check_cancelled=check_cancelled
+            cur, idx, m, me, src_from, pa_ops, jns, drops, d_by, check_cancelled=check_cancelled
         )
         oc_low = m.output_column.lower()
         if next_d_by is not None:
@@ -308,7 +303,7 @@ def _plan_one_macro(
         else:
             d_by.pop(oc_low, None)
         return ome
-    return _plan_sql_macro(cur, idx, m, me, st, sa, rt, ddls, jns, drops, d_by)
+    return _plan_sql_macro(cur, idx, m, me, src_from, rt, ddls, jns, drops, d_by)
 
 
 def _run_norm_plan(
@@ -329,7 +324,7 @@ def _run_norm_plan(
     ord_m = MacroCompiler.sort_macros_topologically(list(macros))
     nt_name = target_table or f"norm_{source_name}"
     raw_map, ovw_low, rts_ci = _norm_plan_maps(raw_columns, ord_m, rts)
-    st, nt, sa = ei(f"src_{source_name}"), ei(nt_name), ei("src")
+    nt, sa = ei(nt_name), ei("src")
     src_from, has_row_eff = _source_from_clause(
         source_name, raw_columns, any(is_rare_token_idf_macro(m) for m in ord_m)
     )
@@ -353,7 +348,6 @@ def _run_norm_plan(
                 m,
                 me,
                 src_from,
-                st,
                 sa,
                 rts_ci.get(ic_low),
                 pa_ops,

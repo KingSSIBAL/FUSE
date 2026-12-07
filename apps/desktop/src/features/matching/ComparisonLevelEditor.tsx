@@ -157,7 +157,14 @@ export function ComparisonLevelEditor({
               variant="light"
               leftSection={<Sparkles size={14} />}
               onClick={() => {
-                onLevelsChange(buildPresetComparisonLevels(preset, selectedCol, partnerCol, columnType));
+                onLevelsChange(
+                  buildPresetComparisonLevels(
+                    preset,
+                    selectedCol,
+                    preset === 'org_simhash_branch' ? undefined : partnerCol,
+                    columnType,
+                  ),
+                );
               }}
             >
               Apply Preset

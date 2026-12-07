@@ -508,4 +508,28 @@ describe('ComparisonLevelEditor org_simhash_branch opt-in scope note', () => {
     expect(applied).toHaveLength(7);
     expect(applied[1]?.label).toBe('Branch number conflict');
   });
+
+  it('ignores auto-populated unrelated _s2br partnerCol and binds selectedCol_s2br on Apply Preset', async () => {
+    const user = userEvent.setup();
+    const actual = await vi.importActual<typeof import('./ComparisonLevelEditor')>('./ComparisonLevelEditor');
+    const RealEditor = actual.ComparisonLevelEditor;
+    const onLevelsChange = vi.fn();
+    render(
+      <RealEditor
+        selectedCol="seller_name"
+        partnerCol="buyer_s2br"
+        preset="org_simhash_branch"
+        onPresetChange={vi.fn()}
+        levels={[]}
+        onLevelsChange={onLevelsChange}
+      />,
+    );
+    expect(screen.getByTestId('org-simhash-preset-note').textContent).toContain('seller_name_s2br');
+
+    await user.click(screen.getByRole('button', { name: 'Apply Preset' }));
+    const applied = onLevelsChange.mock.calls[0]?.[0] as ComparisonLevelItem[];
+    const combinedSql = applied.map((l) => l.sqlCondition).join('\n');
+    expect(combinedSql).toContain('"seller_name_s2br_l"');
+    expect(combinedSql).not.toContain('buyer_s2br');
+  });
 });

@@ -10,6 +10,7 @@ import type { ComparisonConfig, MacroDefinition } from '@/api/generated/model';
 import { useUIStore } from '@/state/useUIStore';
 import { BlockingEditor } from './BlockingEditor';
 import { detectRareTokenJwWarning, type BlockingRuleItem } from './blockingRuleSql';
+import { buildPresetComparisonLevels } from './comparisonLevelBuilders';
 
 const JW_ONLY_COMPARISONS: ComparisonConfig[] = [
   {
@@ -184,6 +185,47 @@ describe('detectRareTokenJwWarning', () => {
     expect(
       detectRareTokenJwWarning([B1_RULE], [...JW_ONLY_COMPARISONS, macroBackedComp], [tokenSortMacro]),
     ).toBeNull();
+  });
+});
+
+describe('detectRareTokenJwWarning double_metaphone guard', () => {
+  it('still warns when name_phonetic preset or _dmeta array_intersect is paired with B1 rare-token blocking', () => {
+    const phoneticLevels = buildPresetComparisonLevels('name_phonetic', 'company_name');
+    const namePhoneticComp: ComparisonConfig = {
+      output_column_name: 'company_name',
+      comparison_levels: phoneticLevels.map((l) => ({
+        sql_condition: l.sqlCondition,
+        label: l.label,
+        label_for_charts: l.label,
+        is_null_level: Boolean(l.isSentinelHoisted),
+      })),
+    };
+    expect(detectRareTokenJwWarning([B1_RULE], [namePhoneticComp], [])?.columns).toEqual(['org_name_rare_tokens']);
+
+    const dmetaColComp: ComparisonConfig = {
+      output_column_name: 'org_name_dmeta',
+      comparison_levels: [
+        { sql_condition: 'len(array_intersect("org_name_dmeta_l", "org_name_dmeta_r")) >= 1', label: 'DMeta' },
+      ],
+    };
+    expect(detectRareTokenJwWarning([B1_RULE], [...JW_ONLY_COMPARISONS, dmetaColComp], [])).not.toBeNull();
+
+    const dmetaMacro: MacroDefinition = {
+      id: 'm_dm',
+      name: 'Phonetic Key',
+      input_column: 'org_name',
+      output_column: 'org_phon',
+      steps: [{ type: 'double_metaphone', enabled: true }],
+    };
+    const customDmetaComp: ComparisonConfig = {
+      output_column_name: 'org_phon',
+      comparison_levels: [
+        { sql_condition: 'len(array_intersect("org_phon_l", "org_phon_r")) >= 1', label: 'Phonetic' },
+      ],
+    };
+    expect(
+      detectRareTokenJwWarning([B1_RULE], [...JW_ONLY_COMPARISONS, customDmetaComp], [dmetaMacro]),
+    ).not.toBeNull();
   });
 });
 

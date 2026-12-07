@@ -197,6 +197,55 @@ def test_materialize_rare_token_idf_determinism_dedup_and_boundaries() -> None:
     con.close()
 
 
+def test_rare_token_idf_without_row_followed_by_distinct_pyarrow_and_s2br() -> None:
+    """Verify tables lacking __row work when rare_token_idf precedes PyArrow, distinct-pushdown, or org_simhash_128 macros."""
+    con = duckdb.connect(":memory:")
+    con.execute(
+        """
+        CREATE TABLE "src_norow_chain" AS
+        SELECT * FROM (VALUES
+            (1, 'Alpha Pacific Corp', '  \uff21\uff43\uff4d\uff45 Holdings  '),
+            (2, 'Pacific Alpha Corp', 'Holdings Acme'),
+            (3, 'Other Solo Corp', 'Manila Electric')
+        ) AS t(id, col_a, col_b)
+        """
+    )
+    m_rt = _rt_macro(mid="m_rt_nr", inp="col_a", out="col_a_rare_tokens", params={"min_df": 2, "max_df": 2, "top_k": 2})
+    m_pa = MacroDefinition(
+        id="m_pa_nr", name="NFKC", input_column="col_b", output_column="col_b_nf", steps=[MacroStep(type="nfkc")]
+    )
+    m_dist = MacroDefinition(
+        id="m_dist_nr", name="Low", input_column="col_b", output_column="col_b_low", steps=[MacroStep(type="lower")]
+    )
+    m_s2 = MacroDefinition(
+        id="m_s2_nr",
+        name="S2",
+        input_column="col_b",
+        output_column="col_b_s2br",
+        steps=[MacroStep(type="nfkc"), MacroStep(type="org_simhash_128", params={"seed": 42})],
+    )
+    materialize_table_macros(
+        con, "norow_chain", [m_rt, m_pa, m_dist, m_s2], ["id", "col_a", "col_b"], rts={"col_b": 0.1}
+    )
+    rows = con.execute(
+        "SELECT id, col_a_rare_tokens, col_b_nf, col_b_low, col_b_s2br FROM norm_norow_chain ORDER BY id"
+    ).fetchall()
+    assert rows[0][1] == rows[1][1] == ["alpha", "pacific"]
+    assert rows[0][2] == "Acme Holdings"
+    assert rows[1][3] == "holdings acme"
+    assert rows[0][4] == rows[1][4]
+    assert rows[0][4] != rows[2][4]
+
+    mat_sql = MacroCompiler.compile_table_materialization_sql(
+        "norow_chain", [m_rt, m_dist], ["id", "col_a", "col_b"], distinct_ratios={"col_b": 0.1}
+    )
+    con.execute(mat_sql)
+    sql_rows = con.execute("SELECT id, col_a_rare_tokens, col_b_low FROM norm_norow_chain ORDER BY id").fetchall()
+    assert sql_rows[0][1] == ["alpha", "pacific"]
+    assert sql_rows[1][2] == "holdings acme"
+    con.close()
+
+
 def test_materialize_rare_token_idf_with_sql_and_pyarrow_presteps_and_cancel() -> None:
     con = duckdb.connect(":memory:")
     con.execute(

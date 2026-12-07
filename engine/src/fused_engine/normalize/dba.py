@@ -10,12 +10,12 @@ STRIP_DBA_STEP = "strip_dba_boilerplate"
 STRIP_DBA_ALIASES: tuple[str, ...] = ("strip_dba", "dba_strip")
 
 _DBA_CLAUSE_PATTERN = (
-    r"(?i)(?:^|\s*[,;\-(]+\s*|\s+)"
+    r"(?is)(?:^|\s*[,;\-(]+\s*|\s+)"
     r"(?:doing\s+business\s+under(?:\s+the\s+(?:name(?:\s+and\s+style)?|style)(?:\s+of)?)?"
     r"|doing\s+business\s+as"
-    r"|d\.b\.a\.?|d/b/a|dba"
+    r"|d\.b\.a\.?|d/b/a|dba\.?"
     r"|trading\s+as|t/a)"
-    r"(?:\s|[:\-./)]|$).*$"
+    r"(?:\s|[:\-/)]|$).*$"
 )
 _TRAILING_PUNCT_PATTERN = r"[\s,;:\-(]+$"
 

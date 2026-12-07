@@ -188,12 +188,12 @@ def _is_sibling_custom_sql(st: Any) -> bool:
 
 
 def _distinct_source_sql(
-    ic: str, me: str, st: str, sa: str, rv: str, jns: Sequence[str], d_by: Mapping[str, tuple[str, str]]
+    ic: str, me: str, src_from: str, rv: str, jns: Sequence[str], d_by: Mapping[str, tuple[str, str]]
 ) -> str:
     if ic in d_by:
         return f"SELECT DISTINCT {d_by[ic][1]} AS {rv} FROM {d_by[ic][0]}"  # noqa: S608
     js = f"\n{'\n'.join(jns)}" if jns else ""
-    return f"SELECT DISTINCT {me} AS {rv} FROM {st} AS {sa}{js}"  # noqa: S608
+    return f"SELECT DISTINCT {me} AS {rv} FROM {src_from}{js}"  # noqa: S608
 
 
 def _split_macro_segments(m: MacroDefinition) -> list[tuple[bool, list[Any]]]:
@@ -216,8 +216,7 @@ def _apply_pyarrow_macro(
     idx: int,
     m: MacroDefinition,
     me: str,
-    st: str,
-    sa: str,
+    src_from: str,
     pa_ops: frozenset[str],
     jns: list[str],
     drops: list[str],
@@ -237,7 +236,7 @@ def _apply_pyarrow_macro(
             sq_q = (
                 f"SELECT DISTINCT {cur_d_by[1]} AS {rv} FROM {cur_d_by[0]}"  # noqa: S608
                 if cur_d_by is not None
-                else _distinct_source_sql("", cur_expr, st, sa, rv, jns, {})
+                else _distinct_source_sql("", cur_expr, src_from, rv, jns, {})
             )
             drops.append(f"DROP TABLE IF EXISTS {dt};")
             _stream_pyarrow_dict(cur, dt, sq_q, steps, pa_ops, check_cancelled=check_cancelled)

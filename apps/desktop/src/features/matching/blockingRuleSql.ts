@@ -179,9 +179,12 @@ const ORDER_INVARIANT_MACRO_STEPS = new Set([
   'simhash_128',
   's2_br',
 ]);
+const DMETA_MACRO_STEPS = new Set(['double_metaphone', 'dmeta']);
 const JW_SQL_RE = /\bjaro_winkler(?:_similarity)?\s*\(/i;
-const ORDER_INVARIANT_SQL_RE =
-  /\b(?:org_simhash_128|simhash_128|s2_br|token_sort|list_sort|array_sort|jaccard|array_intersect|list_intersect|array_has_any|list_has_any|columns_reversed|bit_count)\b|_s2br\b/i;
+const STRICT_ORDER_INVARIANT_SQL_RE =
+  /\b(?:org_simhash_128|simhash_128|s2_br|token_sort|list_sort|array_sort|jaccard|columns_reversed|bit_count)\b|_s2br\b/i;
+const ARRAY_OVERLAP_SQL_RE = /\b(?:array_intersect|list_intersect|array_has_any|list_has_any)\b/i;
+const DMETA_SQL_RE = /\bdouble_metaphone\s*\(|_dmeta(?:_[lr])?\b/i;
 const ORDER_INVARIANT_LABEL_RE =
   /\b(?:org_simhash|simhash|s2_?br|token[\s_-]*sort|jaccard|array[\s_-]*intersect|columns?[\s_-]*reversed|reversed)\b/i;
 const ARRAY_INTERSECT_REF_RE =
@@ -215,6 +218,12 @@ function sqlReferencesAnyColumn(sql: string, cols: ReadonlySet<string>): boolean
   return false;
 }
 
+function isOrderInvariantSql(sql: string, dmetaMacroCols: ReadonlySet<string>): boolean {
+  if (STRICT_ORDER_INVARIANT_SQL_RE.test(sql)) return true;
+  if (!ARRAY_OVERLAP_SQL_RE.test(sql)) return false;
+  return !DMETA_SQL_RE.test(sql) && !sqlReferencesAnyColumn(sql, dmetaMacroCols);
+}
+
 export function detectRareTokenJwWarning(
   rules: readonly BlockingRuleItem[],
   comparisons: readonly ComparisonConfig[],
@@ -240,6 +249,7 @@ export function detectRareTokenJwWarning(
   if (rareBlockingCols.length === 0) return null;
 
   const orderInvariantMacroCols = collectMacroOutputCols(macros, ORDER_INVARIANT_MACRO_STEPS);
+  const dmetaMacroCols = collectMacroOutputCols(macros, DMETA_MACRO_STEPS);
   let hasPlainJw = false;
   let hasOrderInvariant = false;
 
@@ -247,7 +257,7 @@ export function detectRareTokenJwWarning(
     const outCol = (comp.output_column_name ?? '').trim();
     if (
       orderInvariantMacroCols.has(outCol.toLowerCase()) ||
-      ORDER_INVARIANT_SQL_RE.test(outCol) ||
+      STRICT_ORDER_INVARIANT_SQL_RE.test(outCol) ||
       ORDER_INVARIANT_LABEL_RE.test(comp.comparison_description ?? '')
     ) {
       hasOrderInvariant = true;
@@ -257,7 +267,7 @@ export function detectRareTokenJwWarning(
       const sql = lvl.sql_condition ?? '';
       const lbl = `${lvl.label ?? ''} ${lvl.label_for_charts ?? ''}`;
       if (
-        ORDER_INVARIANT_SQL_RE.test(sql) ||
+        isOrderInvariantSql(sql, dmetaMacroCols) ||
         ORDER_INVARIANT_LABEL_RE.test(lbl) ||
         sqlReferencesAnyColumn(sql, orderInvariantMacroCols)
       ) {
