@@ -13,6 +13,8 @@ import sqlglot
 from sqlglot import exp
 
 from fused_engine.libraries import compile_nfkc_sql, compile_synonym_replace_sql
+from fused_engine.normalize.dba import compile_strip_dba_sql
+from fused_engine.normalize.org_signature import ORG_SIMHASH_STEP, validate_org_simhash_params
 from fused_engine.sqlutil import escape_identifier, sql_str, validate_where_clause
 
 if TYPE_CHECKING:
@@ -30,7 +32,9 @@ _AL = (
     "synonyms:synonym_replace|replace_synonyms:synonym_replace|clean_unicode:nfkc|"
     "unicode_normalize:nfkc|phone:phone_e164|phone_standardize:phone_e164|"
     "e164:phone_e164|email:email_rfc5321|email_standardize:email_rfc5321|"
-    "rfc5321:email_rfc5321"
+    "rfc5321:email_rfc5321|strip_dba:strip_dba_boilerplate|dba_strip:strip_dba_boilerplate|"
+    "idf_rare_tokens:rare_token_idf|b1_idf:rare_token_idf|"
+    "simhash_128:org_simhash_128|s2_br:org_simhash_128"
 )
 STEP_ALIASES: dict[str, str] = dict(x.split(":") for x in _AL.split("|"))
 _DO = "double_metaphone soundex token_sort synonym_replace nfkc phone_e164 title"
@@ -74,8 +78,15 @@ def normalize_step_type(step_type: str) -> str:
 
 
 def is_array_step(step_type: str, params: dict[str, Any] | None = None) -> bool:
+    nt = normalize_step_type(step_type)
+    if nt == "rare_token_idf":
+        return True
     rm = str((params or {}).get("return_mode") or "array").lower()
-    return normalize_step_type(step_type) == "double_metaphone" and rm != "primary"
+    return nt == "double_metaphone" and rm != "primary"
+
+
+def _is_struct_step(step_type: str) -> bool:
+    return normalize_step_type(step_type) == ORG_SIMHASH_STEP
 
 
 def _as_varchar(e: str) -> str:
@@ -163,6 +174,14 @@ STEP_REGISTRY: dict[str, Callable[[str, dict[str, Any]], str]] = {
     ),
     "double_metaphone": lambda e, p: _DM.format(e, "" if is_array_step("dmeta", p) else "[1]"),
     "email_rfc5321": lambda e, p: _EM.format(e) if _b(p.get("strip_tag")) else f"LOWER(TRIM({e}))",
+    "strip_dba_boilerplate": compile_strip_dba_sql,
+    "rare_token_idf": lambda e, _p: (
+        f"CASE WHEN ({e}) IS NULL THEN CAST(NULL AS VARCHAR[]) ELSE CAST([] AS VARCHAR[]) END"
+    ),
+    "org_simhash_128": lambda e, _p: (
+        f"CASE WHEN ({e}) IS NULL THEN CAST(NULL AS STRUCT(lo UBIGINT, hi UBIGINT)) "
+        "ELSE {'lo': CAST(0 AS UBIGINT), 'hi': CAST(0 AS UBIGINT)} END"
+    ),
     **{k: _mk_fn(k) for k in _REM.split()},
 }
 
@@ -193,6 +212,15 @@ def _validate_step_enums_and_ints(n: str, p: dict[str, Any]) -> None:
             raise ValueError(f"Invalid {k}")
 
 
+def _validate_special_step_params(n: str, p: dict[str, Any]) -> None:
+    if n == "rare_token_idf":
+        from fused_engine.normalize.rare_tokens import validate_rare_token_idf_params
+
+        validate_rare_token_idf_params(p)
+    elif n == ORG_SIMHASH_STEP:
+        validate_org_simhash_params(p)
+
+
 def validate_step(step_type: str, params: dict[str, Any] | None = None) -> None:
     if (n := normalize_step_type(step_type)) not in STEP_REGISTRY:
         raise ValueError(f"Unknown macro step type: '{step_type}'")
@@ -208,6 +236,7 @@ def validate_step(step_type: str, params: dict[str, Any] | None = None) -> None:
         raise TypeError("Expected str parameter")
     _validate_step_enums_and_ints(n, p)
     _validate_step_collections(n, p)
+    _validate_special_step_params(n, p)
 
 
 def _has_non_spillable_or_heavy_op(m: MacroDefinition, expr: str) -> bool:
@@ -272,18 +301,38 @@ def _build_macro_deps(macros: list[MacroDefinition]) -> dict[int, list[int]]:
     return deps
 
 
-def _validate_macro_steps(macro: MacroDefinition) -> bool:
-    arr, prev_type = False, None
-    for st in (s for s in (macro.steps or ()) if getattr(s, "enabled", True)):
-        if arr:
-            raise ValueError(f"Cannot chain step '{st.type}' after array-producing step '{prev_type}'")
-        validate_step(nt := normalize_step_type(st.type), st.params)
-        arr, prev_type = is_array_step(nt, st.params), st.type
-    if arr and macro.output_column.strip().lower() == macro.input_column.strip().lower():
+def _terminal_step_kind(nt: str, params: dict[str, Any] | None) -> str | None:
+    if is_array_step(nt, params):
+        return "array"
+    return "signature" if _is_struct_step(nt) else None
+
+
+def _raise_inplace_terminal_error(terminal_kind: str, prev_type: str, input_col: str) -> None:
+    if terminal_kind == "signature":
         raise ValueError(
-            f"Array-producing step '{prev_type}' cannot overwrite column '{macro.input_column}' in-place; use a derived output_column (e.g. '{macro.input_column}_dmeta') or set return_mode='primary'."
+            f"Signature step '{prev_type}' cannot overwrite column '{input_col}' in-place; "
+            f"use a derived output_column (e.g. '{input_col}_s2br')."
         )
-    return arr
+    is_rt = normalize_step_type(prev_type) == "rare_token_idf"
+    suffix = "_rare_tokens" if is_rt else "_dmeta"
+    hint = "" if is_rt else " or set return_mode='primary'"
+    raise ValueError(
+        f"Array-producing step '{prev_type}' cannot overwrite column '{input_col}' in-place; "
+        f"use a derived output_column (e.g. '{input_col}{suffix}'){hint}."
+    )
+
+
+def _validate_macro_steps(macro: MacroDefinition) -> bool:
+    terminal_kind: str | None = None
+    prev_type = ""
+    for st in (s for s in (macro.steps or ()) if getattr(s, "enabled", True)):
+        if terminal_kind is not None:
+            raise ValueError(f"Cannot chain step '{st.type}' after {terminal_kind}-producing step '{prev_type}'")
+        validate_step(nt := normalize_step_type(st.type), st.params)
+        terminal_kind, prev_type = _terminal_step_kind(nt, st.params), st.type
+    if terminal_kind is not None and macro.output_column.strip().lower() == macro.input_column.strip().lower():
+        _raise_inplace_terminal_error(terminal_kind, prev_type, macro.input_column)
+    return terminal_kind == "array"
 
 
 def _resolve_macro_synonyms(m: MacroDefinition, syn: Any, syn_cache: dict[str, dict[str, str]]) -> MacroDefinition:
@@ -326,10 +375,12 @@ class MacroCompiler:
     @classmethod
     def compile(cls, macro: MacroDefinition, column_identifier: str | None = None, synonym_store: Any = None) -> str:
         _validate_macro_steps(macro)
-        cur, arr = column_identifier or escape_identifier(macro.input_column), False
+        cur, arr, sig = column_identifier or escape_identifier(macro.input_column), False, False
         for st in (s for s in macro.steps or () if getattr(s, "enabled", True)):
             cur, arr = cls._compile_step(st.type, cur, st.params, synonym_store)
-        return f"CAST({cur} AS {'VARCHAR[]' if arr else 'VARCHAR'})"
+            sig = _is_struct_step(st.type)
+        out_t = "STRUCT(lo UBIGINT, hi UBIGINT)" if sig else ("VARCHAR[]" if arr else "VARCHAR")
+        return f"CAST({cur} AS {out_t})"
 
     @classmethod
     def sort_macros_topologically(cls, macros: list[MacroDefinition]) -> list[MacroDefinition]:

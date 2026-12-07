@@ -13,6 +13,9 @@ export type MacroStepType =
   | 'token_sort'
   | 'double_metaphone'
   | 'soundex'
+  | 'strip_dba_boilerplate'
+  | 'rare_token_idf'
+  | 'org_simhash_128'
   | 'custom_sql';
 
 export interface MacroStepConfig {
@@ -120,6 +123,21 @@ export const MACRO_STEP_CATALOG: readonly MacroPreset[] = [
     label: 'Soundex',
     description: 'Compute 4-character Soundex code into a derived _soundex column',
   },
+  {
+    stepType: 'strip_dba_boilerplate',
+    label: 'Strip DBA Boilerplate',
+    description: 'Strip trailing DBA, D/B/A, doing business under/as, and T/A clauses in-place',
+  },
+  {
+    stepType: 'rare_token_idf',
+    label: 'Rare-Token IDF',
+    description: 'Extract top-2 rare tokens (2 <= df <= 200) into _rare_tokens for arrays_to_explode blocking',
+  },
+  {
+    stepType: 'org_simhash_128',
+    label: 'Org SimHash (S2_br)',
+    description: 'Multi-token org/company names only: compute 128-bit signature into a derived _s2br column',
+  },
 ];
 
 export const STEP_DEFAULT_LABELS: Record<MacroStepType, string> = {
@@ -136,6 +154,8 @@ export const DERIVED_STEP_SUFFIX: Partial<Record<MacroStepType, string>> = {
   double_metaphone: '_dmeta',
   soundex: '_soundex',
   token_sort: '_sorted',
+  rare_token_idf: '_rare_tokens',
+  org_simhash_128: '_s2br',
 };
 
 const FE_TO_BE: Partial<Record<MacroStepType, string>> = {
@@ -161,6 +181,9 @@ const ALIAS_GROUPS: ReadonlyArray<[MacroStepType, string[]]> = [
   ['token_sort', ['token_sort', 'string_sort', 'sorted_tokens']],
   ['double_metaphone', ['double_metaphone', 'dmeta']],
   ['soundex', ['soundex']],
+  ['strip_dba_boilerplate', ['strip_dba_boilerplate', 'strip_dba', 'dba_strip']],
+  ['rare_token_idf', ['rare_token_idf', 'idf_rare_tokens', 'b1_idf']],
+  ['org_simhash_128', ['org_simhash_128', 'simhash_128', 's2_br']],
   ['custom_sql', ['custom_sql']],
 ];
 
@@ -244,7 +267,7 @@ export function parseRawMacroStep(s: unknown, idx: number): MacroStepConfig {
   const step = s as Record<string, unknown>;
   const rawParams = (step.params as Record<string, unknown> | undefined) ?? {};
   const rawType = typeof step.type === 'string' && step.type ? step.type : 'custom_sql';
-  const stepType = BE_TO_FE[rawType] ?? (rawType as MacroStepType);
+  const stepType = BE_TO_FE[rawType.trim().toLowerCase()] ?? (rawType as MacroStepType);
   const params = cloneParams(rawParams);
   if (stepType === 'null_if' && Array.isArray(rawParams.values)) {
     params.values = (rawParams.values as unknown[]).map((x) => (x === '' ? '""' : String(x))).join(', ');
@@ -269,12 +292,16 @@ export function parseRawMacroStep(s: unknown, idx: number): MacroStepConfig {
   };
 }
 
+const TERMINAL_STEP_TYPES = new Set<MacroStepType>(['double_metaphone', 'rare_token_idf', 'org_simhash_128']);
+
+export const isTerminalMacroStep = (stepType: MacroStepType): boolean => TERMINAL_STEP_TYPES.has(stepType);
+
 export const hasInvalidPostDmeta = (list: MacroStepConfig[]): boolean => {
-  let seenDmeta = false;
+  let seenTerminal = false;
   for (const s of list) {
     if (!s.enabled) continue;
-    if (seenDmeta) return true;
-    if (s.stepType === 'double_metaphone') seenDmeta = true;
+    if (seenTerminal) return true;
+    if (isTerminalMacroStep(s.stepType)) seenTerminal = true;
   }
   return false;
 };

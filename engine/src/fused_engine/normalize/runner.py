@@ -22,6 +22,12 @@ from fused_engine.normalize.compiler import (
     _validate_macro_steps,
     normalize_step_type,
 )
+from fused_engine.normalize.org_signature import (
+    ORG_SIMHASH_STEP,
+    is_org_simhash_macro,
+    plan_org_simhash_sql,
+    preview_org_simhash,
+)
 from fused_engine.normalize.pyarrow_exec import (
     _apply_pyarrow_macro,
     _compile_pyarrow_plan,
@@ -145,6 +151,7 @@ def _plan_rare_token_macro(
     *,
     check_cancelled: Callable[[], None] | None = None,
 ) -> str:
+    _validate_macro_steps(m)
     pre_steps, rt_step = validate_rare_token_idf_macro(m)
     in_expr = me
     if pre_steps:
@@ -170,6 +177,60 @@ def _plan_rare_token_macro(
     jns.append(join_sql)
     d_by.pop(m.output_column.lower(), None)
     return val_expr
+
+
+def _org_simhash_distinct_sql(
+    m: MacroDefinition,
+    in_expr: str,
+    pre_macro: MacroDefinition | None,
+    pre_d_by: tuple[str, str] | None,
+    src_from: str,
+    jns: Sequence[str],
+    d_by: Mapping[str, tuple[str, str]],
+) -> str:
+    rv = escape_identifier("__raw_val")
+    if pre_d_by is not None:
+        return f"SELECT DISTINCT {pre_d_by[1]} AS {rv} FROM {pre_d_by[0]}"  # noqa: S608
+    ic_low = m.input_column.lower()
+    if ic_low in d_by and (pre_macro is None or _only_raw_val_col(pre_macro)):
+        src_col = d_by[ic_low][1] if pre_macro is None else MacroCompiler.compile(pre_macro, d_by[ic_low][1])
+        return f"SELECT DISTINCT {src_col} AS {rv} FROM {d_by[ic_low][0]}"  # noqa: S608
+    js = f"\n{'\n'.join(jns)}" if jns else ""
+    return f"SELECT DISTINCT {in_expr} AS {rv} FROM {src_from}{js}"  # noqa: S608
+
+
+def _plan_org_simhash_macro(
+    cur: Any | None,
+    idx: int,
+    m: MacroDefinition,
+    me: str,
+    src_from: str,
+    st: str,
+    sa: str,
+    pa_ops: frozenset[str],
+    ddls: list[str],
+    jns: list[str],
+    drops: list[str],
+    d_by: dict[str, tuple[str, str]],
+    *,
+    check_cancelled: Callable[[], None] | None = None,
+) -> str:
+    _validate_macro_steps(m)
+    enabled = [s for s in (m.steps or ()) if getattr(s, "enabled", True)]
+    pre_steps = [s for s in enabled if normalize_step_type(s.type) != ORG_SIMHASH_STEP]
+    in_expr, pre_macro, pre_d_by = me, None, None
+    if pre_steps:
+        pre_macro = m.model_copy(update={"output_column": f"{m.output_column}__pre", "steps": pre_steps})
+        if cur is not None and _macro_needs_pyarrow(pre_macro, pa_ops):
+            in_expr, pre_d_by = _apply_pyarrow_macro(
+                cur, idx, pre_macro, me, st, sa, pa_ops, jns, drops, d_by, check_cancelled=check_cancelled
+            )
+        else:
+            in_expr = MacroCompiler.compile(pre_macro, me)
+    distinct_sql = _org_simhash_distinct_sql(m, in_expr, pre_macro, pre_d_by, src_from, jns, d_by)
+    if cur is not None and check_cancelled is not None:
+        check_cancelled()
+    return plan_org_simhash_sql(cur, idx, m, in_expr, distinct_sql, ddls, jns, drops, d_by)
 
 
 def _build_norm_select_sql(
@@ -230,6 +291,10 @@ def _plan_one_macro(
 ) -> str:
     if is_rare_token_idf_macro(m):
         return _plan_rare_token_macro(
+            cur, idx, m, me, src_from, st, sa, pa_ops, ddls, jns, drops, d_by, check_cancelled=check_cancelled
+        )
+    if is_org_simhash_macro(m):
+        return _plan_org_simhash_macro(
             cur, idx, m, me, src_from, st, sa, pa_ops, ddls, jns, drops, d_by, check_cancelled=check_cancelled
         )
     if cur is not None and _macro_needs_pyarrow(m, pa_ops):
@@ -337,18 +402,24 @@ def materialize_table_macros(
     )[1]
 
 
+def _eval_preview_pre_steps(
+    c: Any, m_res: MacroDefinition, pre_steps: list[Any], sample_values: Sequence[str | None]
+) -> list[str | None]:
+    uniq = list(dict.fromkeys(sample_values))
+    raw_tbl = pa.table({"__raw_val": pa.array([None if v is None else str(v) for v in uniq], type=pa.string())})
+    plan, _ = _compile_pyarrow_plan(pre_steps, _pyarrow_ops_for_cursor(c))
+    res_tbl = _eval_plan_on_chunk(c, plan, raw_tbl, mask_nulls=not _has_custom_sql_step(m_res))
+    pre_map = dict(zip(uniq, res_tbl.column("__norm_val").to_pylist(), strict=True))
+    return [None if (v := pre_map.get(iv)) is None else str(v) for iv in sample_values]
+
+
 def _preview_rare_token_macro(
     c: Any, m_res: MacroDefinition, sample_values: Sequence[str | None]
 ) -> MacroPreviewResponse:
     pre_steps, rt_step = validate_rare_token_idf_macro(m_res)
-    pre_vals: Sequence[str | None] = sample_values
-    if pre_steps:
-        uniq = list(dict.fromkeys(sample_values))
-        raw_tbl = pa.table({"__raw_val": pa.array([None if v is None else str(v) for v in uniq], type=pa.string())})
-        plan, _ = _compile_pyarrow_plan(pre_steps, _pyarrow_ops_for_cursor(c))
-        res_tbl = _eval_plan_on_chunk(c, plan, raw_tbl, mask_nulls=not _has_custom_sql_step(m_res))
-        pre_map = dict(zip(uniq, res_tbl.column("__norm_val").to_pylist(), strict=True))
-        pre_vals = [None if (v := pre_map.get(iv)) is None else str(v) for iv in sample_values]
+    pre_vals: Sequence[str | None] = (
+        _eval_preview_pre_steps(c, m_res, pre_steps, sample_values) if pre_steps else sample_values
+    )
     rt_outs = preview_rare_token_idf(c, pre_vals, rt_step.params)
     outs, rows = list[str | None](), list[MacroPreviewRow]()
     for iv, ov in zip(sample_values, rt_outs, strict=True):
@@ -359,14 +430,30 @@ def _preview_rare_token_macro(
     return MacroPreviewResponse(input_values=list(sample_values), output_values=outs, rows=rows)
 
 
+def _preview_org_simhash_macro(
+    c: Any, m_res: MacroDefinition, sample_values: Sequence[str | None]
+) -> MacroPreviewResponse:
+    enabled = [s for s in (m_res.steps or ()) if getattr(s, "enabled", True)]
+    sig_step = next(s for s in enabled if normalize_step_type(s.type) == ORG_SIMHASH_STEP)
+    pre_steps = [s for s in enabled if s is not sig_step]
+    pre_vals: Sequence[str | None] = (
+        _eval_preview_pre_steps(c, m_res, pre_steps, sample_values) if pre_steps else sample_values
+    )
+    res = preview_org_simhash(c, pre_vals, sig_step.params)
+    rows = [
+        MacroPreviewRow(input_value=None if iv is None else str(iv), output_value=ov)
+        for iv, ov in zip(sample_values, res.output_values, strict=True)
+    ]
+    return MacroPreviewResponse(input_values=list(sample_values), output_values=res.output_values, rows=rows)
+
+
 def preview_macro_transformations(
     macro: MacroDefinition, sample_values: Sequence[str | None], con: Any = None, **kw: Any
 ) -> MacroPreviewResponse:
     if not sample_values:
         return MacroPreviewResponse(input_values=[], output_values=[], rows=[])
     m_res = _resolve_macro_synonyms(macro, kw.get("synonym_store"), {})
-    is_rt = is_rare_token_idf_macro(m_res)
-    validate_rare_token_idf_macro(m_res) if is_rt else _validate_macro_steps(m_res)
+    _validate_macro_steps(m_res)
     open_ephemeral = _pkg_attr("open_ephemeral_duckdb", open_ephemeral_duckdb)
     c = open_ephemeral() if con is None else con
     if con is None:
@@ -374,8 +461,10 @@ def preview_macro_transformations(
         with suppress(Exception):
             register_sql_macros(c)
     try:
-        if is_rt:
+        if is_rare_token_idf_macro(m_res):
             return _preview_rare_token_macro(c, m_res, sample_values)
+        if is_org_simhash_macro(m_res):
+            return _preview_org_simhash_macro(c, m_res, sample_values)
         uniq = list(dict.fromkeys(sample_values))
         raw_tbl = pa.table({"__raw_val": pa.array([None if v is None else str(v) for v in uniq], type=pa.string())})
         enabled = [s for s in (m_res.steps or ()) if getattr(s, "enabled", True)]
@@ -491,7 +580,7 @@ def _norm_one(ctx: JobContext, cur: Any, src: str, ms: Any, syn: Any, b: int, to
     t1 = time.monotonic()
     rcols, eff, rts = _resolve_norm_inputs(cur, src, ms)
     for m in eff:
-        validate_rare_token_idf_macro(m) if is_rare_token_idf_macro(m) else _validate_macro_steps(m)
+        _validate_macro_steps(m)
     _cp(ctx, "compile", src, "", cnt, t1, b + 2, tot)
     ctx.check_cancelled()
     if ctx.is_checkpoint_done("materialize", src):

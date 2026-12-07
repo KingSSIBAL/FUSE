@@ -18,6 +18,7 @@ import {
   cloneParams,
   DERIVED_STEP_SUFFIX,
   hasInvalidPostDmeta,
+  isTerminalMacroStep,
   MACRO_STEP_CATALOG,
   parseRawMacroStep,
   serializeStepForBackend,
@@ -28,6 +29,11 @@ import {
 } from './useMacroPipeline';
 
 export { BeforeAfterDiffPreview, parseRawMacroStep, serializeStepForBackend };
+
+const terminalStepWarning = (list: MacroStepConfig[]): string =>
+  list.some((s) => s.enabled && s.stepType === 'double_metaphone')
+    ? 'Double Metaphone produces an array and must remain the last enabled step.'
+    : 'Array and signature steps must remain the last enabled step.';
 
 export function MacroStepChain(): React.JSX.Element {
   const { client } = useEngine();
@@ -148,7 +154,7 @@ export function MacroStepChain(): React.JSX.Element {
         showToast.warning(`${label} is already configured on derived column "${derivedCol}".`);
         return;
       }
-      const dmIdx = curDerivedSteps.findIndex((s) => s.enabled && s.stepType === 'double_metaphone');
+      const dmIdx = curDerivedSteps.findIndex((s) => s.enabled && isTerminalMacroStep(s.stepType));
       const nextDerived =
         dmIdx >= 0
           ? [...curDerivedSteps.slice(0, dmIdx), item, ...curDerivedSteps.slice(dmIdx)]
@@ -157,7 +163,7 @@ export function MacroStepChain(): React.JSX.Element {
       showToast.success(`Added "${label}" → derived column "${derivedCol}".`);
       return;
     }
-    const dmIdx = steps.findIndex((s) => s.enabled && s.stepType === 'double_metaphone');
+    const dmIdx = steps.findIndex((s) => s.enabled && isTerminalMacroStep(s.stepType));
     const next = dmIdx >= 0 ? [...steps.slice(0, dmIdx), item, ...steps.slice(dmIdx)] : [...steps, item];
     setSteps(next);
     syncMacros(targetColumn, next);
@@ -362,7 +368,7 @@ export function MacroStepChain(): React.JSX.Element {
               onReorder={(next) => {
                 if (!targetColumn) return;
                 if (hasInvalidPostDmeta(next)) {
-                  showToast.warning('Double Metaphone produces an array and must remain the last enabled step.');
+                  showToast.warning(terminalStepWarning(next));
                   return;
                 }
                 setSteps(next);
@@ -379,7 +385,7 @@ export function MacroStepChain(): React.JSX.Element {
                     if (!targetColumn) return;
                     const next = steps.map((x) => (x.id === id ? { ...x, enabled: !x.enabled } : x));
                     if (hasInvalidPostDmeta(next)) {
-                      showToast.warning('Double Metaphone produces an array and must remain the last enabled step.');
+                      showToast.warning(terminalStepWarning(next));
                       return;
                     }
                     setSteps(next);

@@ -14,6 +14,8 @@ from fused_engine.jobs.manager import JobManager
 from fused_engine.libraries import SynonymStore
 from fused_engine.normalize import (
     DISTINCT_EVAL_OPS,
+    STEP_ALIASES,
+    STEP_REGISTRY,
     MacroCompiler,
     _exec_source_norm_sql,
     _has_non_spillable_or_heavy_op,
@@ -21,8 +23,10 @@ from fused_engine.normalize import (
     _resolve_norm_inputs,
     _write_norm_parquet,
     double_metaphone,
+    is_array_step,
     materialize_source_norm,
     materialize_table_macros,
+    normalize_step_type,
     preview_macro_transformations,
     register_phonetic_udfs,
     run_normalize_job,
@@ -1158,3 +1162,149 @@ def test_h04_m03_preview_ephemeral_duckdb_and_deterministic_fallback_row(monkeyp
 
     sql_with_cols = MacroCompiler.compile_table_materialization_sql("no_row_src", [m], ["name", "city"])
     assert 'row_number() OVER (ORDER BY "src"."name", "src"."city") AS "__row"' in sql_with_cols
+
+
+def test_wave1_macro_registry_aliases_types_and_validation_guards() -> None:
+    """Verify strip_dba_boilerplate, rare_token_idf, and org_simhash_128 registry, aliases, types, and guards."""
+    assert {"strip_dba_boilerplate", "rare_token_idf", "org_simhash_128"} <= set(STEP_REGISTRY)
+    for alias, canon in (
+        ("strip_dba", "strip_dba_boilerplate"),
+        ("dba_strip", "strip_dba_boilerplate"),
+        ("idf_rare_tokens", "rare_token_idf"),
+        ("b1_idf", "rare_token_idf"),
+        ("simhash_128", "org_simhash_128"),
+        ("s2_br", "org_simhash_128"),
+    ):
+        assert STEP_ALIASES[alias] == canon
+        assert normalize_step_type(alias) == canon
+
+    assert is_array_step("rare_token_idf") is True
+    assert is_array_step("b1_idf") is True
+    assert is_array_step("org_simhash_128") is False
+    assert is_array_step("strip_dba_boilerplate") is False
+
+    dba_sql = MacroCompiler.compile(_macro("m_dba", "DBA", "org", "org", ["strip_dba_boilerplate"]))
+    rt_sql = MacroCompiler.compile(_macro("m_rt", "RT", "org", "org_rare_tokens", ["strip_dba", "lower", "b1_idf"]))
+    sig_sql = MacroCompiler.compile(_macro("m_s2", "S2", "org", "org_s2br", ["dba_strip", "lower", "s2_br"]))
+    assert dba_sql.endswith("AS VARCHAR)")
+    assert rt_sql.endswith("AS VARCHAR[])")
+    assert sig_sql.endswith("AS STRUCT(lo UBIGINT, hi UBIGINT))")
+
+    for bad_macro, match in (
+        (_macro("b1", "B1", "org", "org", ["rare_token_idf"]), "in-place"),
+        (_macro("b2", "B2", "org", "org", ["org_simhash_128"]), "in-place"),
+        (_macro("b3", "B3", "org", "org_rt", ["rare_token_idf", "lower"]), "after array-producing step"),
+        (_macro("b4", "B4", "org", "org_s2", ["org_simhash_128", "lower"]), "after signature-producing step"),
+        (_macro("b5", "B5", "org", "org_s2", ["double_metaphone", "org_simhash_128"]), "after array-producing step"),
+        (_macro("b6", "B6", "org", "org_rt", ["org_simhash_128", "rare_token_idf"]), "after signature-producing step"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            MacroCompiler.compile(bad_macro)
+
+    with pytest.raises(ValueError, match="min_df"):
+        validate_step("rare_token_idf", {"min_df": 0})
+    with pytest.raises(ValueError, match="out of range"):
+        validate_step("org_simhash_128", {"seed": -1})
+
+
+def test_wave1_macros_end_to_end_materialize_preview_and_job(
+    norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore
+) -> None:
+    """Verify strip_dba_boilerplate, rare_token_idf, and org_simhash_128 chain end-to-end in materialize, preview, and job."""
+    norm_con.execute(
+        """
+        CREATE TABLE src_orgs_w1 AS
+        SELECT * FROM (VALUES
+            (1, 'AYALA LAND HOLDINGS CORP, DBA AYALA MALLS'),
+            (2, 'HOLDINGS CORP AYALA LAND; TRADING AS MAKATI SHOP'),
+            (3, 'MANILA ELECTRIC POWER CORP'),
+            (4, NULL)
+        ) AS t(__row, org_name)
+        """
+    )
+    m_dba = _macro("m_dba", "DBA", "org_name", "org_clean", ["strip_dba_boilerplate", "lower"])
+    m_rt = MacroDefinition(
+        id="m_rt",
+        name="RT",
+        input_column="org_name",
+        output_column="org_name_rare_tokens",
+        steps=[
+            MacroStep(type="strip_dba_boilerplate"),
+            MacroStep(type="lower"),
+            MacroStep(type="rare_token_idf", params={"min_df": 2, "max_df": 2, "top_k": 2}),
+        ],
+    )
+    m_s2 = MacroDefinition(
+        id="m_s2",
+        name="S2",
+        input_column="org_name",
+        output_column="org_name_s2br",
+        steps=[
+            MacroStep(type="nfkc"),
+            MacroStep(type="strip_dba_boilerplate"),
+            MacroStep(type="lower"),
+            MacroStep(type="org_simhash_128", params={"seed": 42}),
+        ],
+    )
+    materialize_table_macros(norm_con, "orgs_w1", [m_dba, m_rt, m_s2], ["__row", "org_name"])
+
+    desc = {str(r[0]): str(r[1]).upper() for r in norm_con.execute("DESCRIBE norm_orgs_w1").fetchall()}
+    assert desc["org_name_s2br"] == "STRUCT(LO UBIGINT, HI UBIGINT)"
+    assert desc["org_name_rare_tokens"] == "VARCHAR[]"
+    rows = norm_con.execute(
+        "SELECT __row, org_clean, org_name_rare_tokens, org_name_s2br FROM norm_orgs_w1 ORDER BY __row"
+    ).fetchall()
+    assert rows[0][1] == "ayala land holdings corp"
+    assert rows[1][1] == "holdings corp ayala land"
+    assert rows[0][2] == rows[1][2] == ["ayala", "holdings"]
+    assert rows[0][3] is not None
+    assert rows[0][3] == rows[1][3]
+    assert rows[0][3] != rows[2][3]
+    assert rows[3][1:] == (None, None, None)
+
+    leftovers = norm_con.execute(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE starts_with(table_name, '__dict_') OR starts_with(table_name, '__rt_')"
+    ).fetchall()
+    assert leftovers == []
+
+    # Preview all 3 macros (including pre-steps preserving raw input_values)
+    samples: list[str | None] = [
+        "AYALA LAND HOLDINGS CORP, DBA AYALA MALLS",
+        "HOLDINGS CORP AYALA LAND; TRADING AS MAKATI SHOP",
+        None,
+    ]
+    pv_dba = preview_macro_transformations(m_dba, samples, con=norm_con)
+    pv_rt = preview_macro_transformations(m_rt, samples, con=norm_con)
+    pv_s2 = preview_macro_transformations(m_s2, samples, con=norm_con)
+    assert pv_dba.output_values == ["ayala land holdings corp", "holdings corp ayala land", None]
+    assert pv_rt.output_values == ["['ayala', 'corp']", "['ayala', 'corp']", None]
+    assert pv_s2.input_values == samples
+    assert pv_s2.output_values[0] is not None
+    assert pv_s2.output_values[0].startswith("s2br:")
+    assert pv_s2.output_values[0] == pv_s2.output_values[1]
+    assert pv_s2.output_values[2] is None
+
+    # Full normalize job (Parquet persistence + _norm_one validation + cancellation cleanup)
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE OR REPLACE VIEW src_w1_job AS "
+        "SELECT 1 AS __row, 'AYALA LAND CORP DBA SHOP' AS org_name "
+        "UNION ALL SELECT 2, 'CORP AYALA LAND T/A OTHER'"
+    )
+    jm = JobManager()
+    try:
+        jid = submit_normalize_job(jm, temp_project_store, "w1_job", [m_dba, m_rt, m_s2])
+        assert jm.wait_for_store_idle(temp_project_store, timeout=15.0)
+        with temp_project_store.get_sqlite_session() as s:
+            jb = s.get(Job, jid)
+            assert jb is not None
+            assert jb.status == "done"
+        jrows = con.execute(
+            "SELECT org_clean, org_name_rare_tokens, org_name_s2br FROM norm_w1_job ORDER BY __row"
+        ).fetchall()
+        assert jrows[0][0] == "ayala land corp"
+        assert jrows[0][1] == jrows[1][1] == ["ayala", "corp"]
+        assert jrows[0][2] == jrows[1][2]
+    finally:
+        jm.shutdown()
