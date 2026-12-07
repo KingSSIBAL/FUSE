@@ -585,3 +585,77 @@ describe('OutputsView model package download', () => {
     }
   });
 });
+
+describe('ExportPanel posterior_mi, save() cancel/error, and Apply now branches', () => {
+  beforeEach(() => {
+    resetOutputsTestState();
+  });
+
+  it('auto-falls back xlsx to parquet on posterior_mi overflow, sends mi_imputations=20, and navigates on Apply now', async () => {
+    const payloads: Array<Record<string, unknown>> = [];
+    server.use(
+      http.get('*/api/v1/outputs/model-package', () => HttpResponse.json({ seed: 42 })),
+      http.post('*/api/v1/outputs/export', async ({ request }) => {
+        payloads.push((await request.json()) as Record<string, unknown>);
+        return HttpResponse.json({ job_id: 'job_mi_1' });
+      }),
+      http.get('*/api/v1/jobs/job_mi_1', () => HttpResponse.json({ status: 'done' })),
+    );
+
+    renderWithProviders(<ExportPanel totalRows={60_000} activeModelVersion={3} clustersModelVersion={1} />);
+    await screen.findByText(/UK RAP #42/);
+
+    // Select xlsx while totalRows=60k (valid), then switch to posterior_mi (60k * 20 = 1.2M > Excel limit)
+    fireEvent.click(screen.getByRole('button', { name: /Microsoft Excel \(\.xlsx\)/i }));
+    expect(screen.getByTestId('export-dataset-btn').textContent).toContain('Export as XLSX');
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Posterior MI (M=20)' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('export-dataset-btn').textContent).toContain('Export as PARQUET');
+    });
+
+    fireEvent.click(screen.getByTestId('export-dataset-btn'));
+    await waitFor(() => {
+      expect(payloads[0]).toMatchObject({ export_type: 'posterior_mi', mi_imputations: 20, format: 'parquet' });
+    });
+
+    // Click "Apply now" button navigates to matching/predict
+    fireEvent.click(screen.getByRole('button', { name: /Model v3 not applied/i }));
+    expect(useUIStore.getState().activeStage).toBe('matching');
+    expect(useUIStore.getState().activeSubStep.matching).toBe('predict');
+  });
+
+  it('handles Tauri save() cancel, save() rejection, submit failure (no jobId), and model-package error', async () => {
+    let failExport = true;
+    server.use(
+      http.get('*/api/v1/outputs/model-package', () => new HttpResponse(null, { status: 500 })),
+      http.post('*/api/v1/outputs/export', () =>
+        failExport ? new HttpResponse(null, { status: 500 }) : HttpResponse.json({ job_id: 'job_ok' }),
+      ),
+    );
+
+    renderWithProviders(<ExportPanel totalRows={100} activeModelVersion={1} clustersModelVersion={1} />);
+    await waitFor(() => expect(screen.getByTestId('export-dataset-btn')).toBeInstanceOf(HTMLElement));
+    isTauriSpy.mockReturnValue(true);
+
+    // 1. save() returns null -> cancels cleanly
+    saveDialogSpy.mockResolvedValueOnce(null);
+    fireEvent.click(screen.getByTestId('export-dataset-btn'));
+    await waitFor(() => expect(saveDialogSpy).toHaveBeenCalledTimes(1));
+
+    // 2. save() throws -> catches & re-enables button
+    saveDialogSpy.mockRejectedValueOnce(new Error('Dialog unavailable'));
+    fireEvent.click(screen.getByTestId('export-dataset-btn'));
+    await waitFor(() => expect(saveDialogSpy).toHaveBeenCalledTimes(2));
+
+    // 3. non-Tauri submit fails before jobId is created
+    isTauriSpy.mockReturnValue(false);
+    failExport = true;
+    fireEvent.click(screen.getByTestId('export-dataset-btn'));
+    await waitFor(() => expect(screen.getByTestId('export-dataset-btn').textContent).toContain('Export as PARQUET'));
+
+    // 4. model package download failure
+    fireEvent.click(screen.getByTestId('export-model-package-btn'));
+    await waitFor(() => expect((screen.getByTestId('export-model-package-btn') as HTMLButtonElement).disabled).toBe(false));
+  });
+});

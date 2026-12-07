@@ -471,3 +471,82 @@ describe('BlockingEditor array explode isolation across OR branches', () => {
     });
   });
 });
+
+describe('BlockingEditor suggestions, custom SQL errors, analysis failure, and clear/delete', () => {
+  beforeEach(resetMatchingStore);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('handles empty/valid suggestions, analysis failure alert, custom SQL invalid/valid, toggle, delete & clear', async () => {
+    const user = userEvent.setup();
+    let suggestMode: 'empty' | 'ok' | 'err' = 'empty';
+    let failAnalyse = true;
+    let putCount = 0;
+
+    server.use(
+      http.get('*/api/v1/projects/config', () =>
+        HttpResponse.json(buildProjectConfig({ sources: [{ name: 's1', columns: ['first_name', 'surname'] }] })),
+      ),
+      http.get('*/api/v1/tables', () => HttpResponse.json([{ name: 's1' }])),
+      http.get('*/api/v1/tables/:t/schema', () =>
+        HttpResponse.json({ columns: [{ name: 'first_name' }, { name: 'surname' }] }),
+      ),
+      http.get('*/api/v1/predict/status', () => HttpResponse.json({ scored_pairs_count: 0 })),
+      http.get('*/api/v1/blocking/rules', () => HttpResponse.json([])),
+      http.get('*/api/v1/blocking/suggestions', () => {
+        if (suggestMode === 'err') return HttpResponse.json({ detail: 'Suggestions failed' }, { status: 400 });
+        if (suggestMode === 'empty') return HttpResponse.json([]);
+        return HttpResponse.json([
+          { rule_sql: 'l."first_name" = r."first_name"', description: 'Suggested FN', estimated_pairs: 40 },
+          { rule_sql: 'l."first_name" = r."first_name"', description: 'Duplicate', estimated_pairs: 40 },
+        ]);
+      }),
+      http.post('*/api/v1/blocking/validate', async ({ request }) => {
+        const body = (await request.json()) as { rule_sql: string };
+        if (body.rule_sql.includes('BAD')) {
+          return HttpResponse.json({ valid: false, normalized_rules: [], error: 'Missing equality anchor' });
+        }
+        return HttpResponse.json({ valid: true, normalized_rules: [body.rule_sql], error: null });
+      }),
+      http.put('*/api/v1/blocking/rules', async ({ request }) => {
+        putCount += 1;
+        return HttpResponse.json(await request.json());
+      }),
+      http.post('*/api/v1/blocking/analyse', () =>
+        failAnalyse
+          ? HttpResponse.json({ detail: 'Analysis SQL error' }, { status: 400 })
+          : HttpResponse.json({
+              results: [{ rule_id: 'r1', pair_count: 40, skew_estimate: 1.5 }],
+              total_possible_pairs: 5000,
+              cumulative_pair_count: 40,
+            }),
+      ),
+    );
+
+    renderWithProviders(<MatchingView />);
+    const suggestBtn = await screen.findByRole('button', { name: 'Suggest Rules' });
+
+    // 1. Empty suggestions
+    await user.click(suggestBtn);
+    // 2. Suggestion error
+    suggestMode = 'err';
+    await user.click(suggestBtn);
+    // 3. Valid suggestions -> triggers save + failing analysis alert
+    suggestMode = 'ok';
+    await user.click(suggestBtn);
+    expect(await screen.findByTestId('blocking-analysis-error')).toBeInstanceOf(HTMLElement);
+
+    // 4. Switch to Custom SQL, test invalid SQL then Clear Rules
+    failAnalyse = false;
+    await user.click(screen.getByRole('button', { name: /Custom SQL/i }));
+    const sqlInput = await screen.findByLabelText(/Custom blocking SQL/i);
+    await user.clear(sqlInput);
+    await user.type(sqlInput, 'BAD SQL');
+    await user.click(screen.getByRole('button', { name: 'Add Anchored Rule' }));
+
+    const clearBtn = screen.getByRole('button', { name: 'Clear Rules' });
+    await user.click(clearBtn);
+    await waitFor(() => expect(putCount).toBeGreaterThanOrEqual(2));
+  });
+});

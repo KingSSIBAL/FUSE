@@ -376,3 +376,86 @@ describe('ProjectsView draft handling and folder creation', () => {
     });
   });
 });
+
+describe('useProjectsLoader error handling, dialog cancel, and partial metadata failures', () => {
+  beforeEach(resetTestEnv);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('handles dialog cancellation, dialog throw, open error, and partial metadata rejections', async () => {
+    const user = userEvent.setup();
+    let failOpen = false;
+    server.use(
+      http.get('*/api/v1/projects', () => HttpResponse.json([])),
+      http.post('*/api/v1/projects/open', () =>
+        failOpen ? HttpResponse.json({ detail: 'Cannot open' }, { status: 400 }) : HttpResponse.json({ path: 'C:/Data/partial_meta' }),
+      ),
+      http.get('*/api/v1/projects/config', () => HttpResponse.json({ detail: 'No cfg' }, { status: 404 })),
+      http.get('*/api/v1/projects/status', () => HttpResponse.json({ detail: 'No st' }, { status: 404 })),
+      http.get('*/api/v1/projects/stages', () => HttpResponse.json({ detail: 'No stg' }, { status: 404 })),
+      http.get('*/api/v1/predict/status', () => HttpResponse.json({ detail: 'No pred' }, { status: 404 })),
+      http.get('*/api/v1/training/models', () => HttpResponse.json([])),
+    );
+
+    renderWithProviders(<ProjectsView />);
+    await waitFor(() => expect(settled.info >= 1).toBe(true));
+    const getOpenBtn = () => screen.getByRole('button', { name: 'Open Folder' }) as HTMLButtonElement;
+    await waitFor(() => expect(getOpenBtn().disabled).toBe(false));
+
+    // 1. Dialog returns null (user cancelled)
+    vi.mocked(open).mockResolvedValueOnce(null);
+    await user.click(getOpenBtn());
+    await waitFor(() => {
+      expect(vi.mocked(open)).toHaveBeenCalledTimes(1);
+      expect(getOpenBtn().disabled).toBe(false);
+    });
+    expect(useUIStore.getState().selectedProject).toBeNull();
+
+    // 2. Dialog throws error -> swallowed cleanly
+    vi.mocked(open).mockRejectedValueOnce(new Error('picker failed'));
+    await user.click(getOpenBtn());
+    await waitFor(() => {
+      expect(vi.mocked(open)).toHaveBeenCalledTimes(2);
+      expect(getOpenBtn().disabled).toBe(false);
+    });
+    expect(useUIStore.getState().selectedProject).toBeNull();
+
+    // 3. Open project fails with 400
+    failOpen = true;
+    vi.mocked(open).mockResolvedValueOnce('C:/Data/broken_proj');
+    await user.click(getOpenBtn());
+    await waitFor(() => {
+      expect(vi.mocked(open)).toHaveBeenCalledTimes(3);
+      expect(getOpenBtn().disabled).toBe(false);
+    });
+    expect(useUIStore.getState().selectedProject).toBeNull();
+
+    // 4. Open project succeeds even when all 4 secondary metadata endpoints reject
+    failOpen = false;
+    vi.mocked(open).mockResolvedValueOnce('C:/Data/partial_meta');
+    await user.click(getOpenBtn());
+    await waitFor(() => {
+      expect(useUIStore.getState().selectedProject).toBe('C:/Data/partial_meta');
+    });
+  });
+
+  it('handles preset load failure cleanly without selecting project', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get('*/api/v1/projects', () => HttpResponse.json([])),
+      http.post('*/api/v1/projects/datasets/fake_1000/load', () =>
+        HttpResponse.json({ detail: 'Preset missing' }, { status: 400 }),
+      ),
+    );
+    renderWithProviders(<ProjectsView />);
+    await waitFor(() => expect(settled.info >= 1).toBe(true));
+    await user.click(await screen.findByTestId('open-preset-modal-btn'));
+    const loadBtn = await screen.findByTestId('load-preset-fake_1000-btn');
+    await user.click(loadBtn);
+    await waitFor(() => {
+      expect((loadBtn as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(useUIStore.getState().selectedProject).toBeNull();
+  });
+});

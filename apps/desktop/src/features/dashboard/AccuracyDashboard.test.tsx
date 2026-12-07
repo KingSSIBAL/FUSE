@@ -553,3 +553,53 @@ describe('AccuracyDashboard holdout standalone, asymmetric CIs & Manski bounds',
     expect(await axe(manski.container)).toHaveNoViolations();
   });
 });
+
+describe('AccuracyDashboard eval modes, report export errors, and holdout empty state', () => {
+  beforeEach(resetDashboardEnv);
+
+  it('switches auto/training/holdout modes, renders holdout empty alert, and handles Tauri report cancel/error', async () => {
+    const user = userEvent.setup();
+    server.use(
+      getGetDashboardKpisApiV1DashboardKpisGetMockHandler(() =>
+        buildDashboardMetricsResponse({ labels_count: 0, truth_col: null }),
+      ),
+      http.get('*/api/v1/dashboard/report', () => HttpResponse.json({ detail: 'Report failed' }, { status: 400 })),
+    );
+
+    useReviewStore.getState().setActiveRound('r1', 'ls1', ['src_a:::1:::src_b:::2'], 'training');
+    renderWithProviders(<AccuracyDashboard />);
+    const exportBtn = (await screen.findByTestId('export-eval-report-btn')) as HTMLButtonElement;
+    await waitFor(() => expect(exportBtn.disabled).toBe(false), { timeout: 2000 });
+
+    // Auto -> Training -> Holdout mode switching
+    await user.click(screen.getByTestId('eval-mode-training-btn'));
+    await user.click(screen.getByTestId('eval-mode-auto-btn'));
+    await user.click(screen.getByTestId('eval-mode-holdout-btn'));
+    expect(await screen.findByText(/Generate and annotate a 4-band holdout dataset in Review/i)).toBeInstanceOf(
+      HTMLElement,
+    );
+
+    // Tauri save() returns null -> cancels export cleanly
+    isTauriSpy.mockReturnValue(true);
+    saveDialogSpy.mockResolvedValueOnce(null);
+    await user.click(exportBtn);
+    await waitFor(() => {
+      expect(saveDialogSpy).toHaveBeenCalledTimes(1);
+      expect(exportBtn.disabled).toBe(false);
+    });
+
+    // Tauri save() picks .html -> hits report endpoint 400 error path
+    saveDialogSpy.mockResolvedValueOnce('C:/Exports/eval_report.html');
+    await user.click(exportBtn);
+    await waitFor(() => {
+      expect(saveDialogSpy).toHaveBeenCalledTimes(2);
+      expect(exportBtn.disabled).toBe(false);
+    });
+
+    // Non-Tauri markdown export error path
+    isTauriSpy.mockReturnValue(false);
+    fireEvent.change(screen.getByTestId('eval-report-format-select'), { target: { value: 'md' } });
+    await user.click(exportBtn);
+    await waitFor(() => expect(exportBtn.disabled).toBe(false));
+  });
+});

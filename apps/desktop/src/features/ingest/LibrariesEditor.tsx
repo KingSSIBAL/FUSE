@@ -27,8 +27,6 @@ import { useEngine } from '@/context/EngineContext';
 import { useUIStore } from '@/state/useUIStore';
 import { DEFAULT_CATEGORIES, type SynonymEntry, useLibraries } from './useLibraries';
 
-export type { SynonymEntry };
-
 export function LibrariesEditor(): React.JSX.Element {
   const { client } = useEngine();
   const canonicalInputRef = useRef<HTMLInputElement>(null);

@@ -5,18 +5,10 @@ import type {
   BenchmarkDatasetInfo,
   BenchmarkErrorPair,
   BenchmarkErrorsResponse,
-  BlockingAnalyseResponse,
-  BlockingRule,
-  BlockingSuggestion,
-  BlockingValidateResponse,
   ChartResponse,
   ClusterDetailResponse,
-  ClusterMetricsDetailResponse,
   ClusterSummaryItem,
-  ComparisonConfig,
-  ComparisonLevel,
   ComparisonPaletteResponse,
-  ComparisonTemplate,
   DashboardCurvesResponse,
   DashboardKpisResponse,
   HealthResponse,
@@ -41,7 +33,6 @@ import type {
   SynonymEntry,
   SynonymListResponse,
   SystemInfoResponse,
-  TablePreviewResponse,
   TableSchemaResponse,
   TableSummary,
 } from '@/api/generated/model';
@@ -187,16 +178,6 @@ export const buildTableSchemaResponse = (overrides: Partial<TableSchemaResponse>
   ...overrides,
 });
 
-export const buildTablePreviewResponse = (overrides: Partial<TablePreviewResponse> = {}): TablePreviewResponse => ({
-  table_name: 'src_default',
-  columns: [],
-  rows: [],
-  total_rows: 0,
-  offset: 0,
-  limit: 50,
-  ...overrides,
-});
-
 export const buildSourcePreviewResponse = (overrides: Partial<SourcePreviewResponse> = {}): SourcePreviewResponse => ({
   name: 'src_default',
   columns: [],
@@ -249,82 +230,11 @@ export const buildSynonymListResponse = (
   ...overrides,
 });
 
-export const buildBlockingRule = (overrides: Partial<BlockingRule> = {}): BlockingRule => ({
-  id: 'blk_1',
-  rule_sql: 'l."email" = r."email"',
-  description: 'Exact email',
-  enabled: true,
-  arrays_to_explode: null,
-  ...overrides,
-});
-
-export const buildBlockingSuggestion = (overrides: Partial<BlockingSuggestion> = {}): BlockingSuggestion => ({
-  rule_sql: 'l."dob" = r."dob"',
-  description: 'Exact DOB',
-  estimated_pairs: 100,
-  ...overrides,
-});
-
-export const buildBlockingValidateResponse = (
-  overrides: Partial<BlockingValidateResponse> = {},
-): BlockingValidateResponse => ({
-  valid: true,
-  normalized_rules: [],
-  error: null,
-  code: null,
-  ...overrides,
-});
-
-export const buildBlockingAnalysisResponse = (
-  overrides: Partial<BlockingAnalyseResponse> = {},
-): BlockingAnalyseResponse => ({
-  results: [],
-  cumulative_pair_count: 0,
-  cached_pairs_count: 0,
-  total_possible_pairs: 1000,
-  total_cartesian_pairs: 1000,
-  chart_spec: null,
-  ...overrides,
-});
-
-export const buildComparisonLevel = (overrides: Partial<ComparisonLevel> = {}): ComparisonLevel => ({
-  sql_condition: 'ELSE',
-  label: 'Else',
-  label_for_charts: 'Else',
-  is_null_level: false,
-  tf_adjustment: false,
-  tf_adjustment_column: null,
-  tf_adjustment_weight: null,
-  tf_minimum_u_value: null,
-  disable_tf_exact_match_detection: false,
-  m_probability: null,
-  u_probability: null,
-  fix_m_probability: false,
-  fix_u_probability: false,
-  ...overrides,
-});
-
-export const buildComparisonConfig = (overrides: Partial<ComparisonConfig> = {}): ComparisonConfig => ({
-  output_column_name: 'first_name',
-  comparison_description: 'First name comparison',
-  comparison_levels: [buildComparisonLevel()],
-  ...overrides,
-});
-
 export const buildComparisonPaletteResponse = (
   overrides: Partial<ComparisonPaletteResponse> = {},
 ): ComparisonPaletteResponse => ({
   comparisons: [],
   levels: [],
-  ...overrides,
-});
-
-export const buildComparisonTemplate = (overrides: Partial<ComparisonTemplate> = {}): ComparisonTemplate => ({
-  id: 'person_template',
-  name: 'Person Demographic Template',
-  description: 'Standard person template',
-  columns: ['first_name', 'surname', 'dob'],
-  comparisons: [],
   ...overrides,
 });
 
@@ -461,18 +371,6 @@ export const buildClusterDetailResponse = (
   cluster_id: 'CL_1',
   records: [],
   edges: [],
-  ...overrides,
-});
-
-export const buildClusterMetricsResponse = (
-  overrides: Partial<ClusterMetricsDetailResponse> = {},
-): ClusterMetricsDetailResponse => ({
-  total_clusters: 0,
-  singletons: 0,
-  multi_record_clusters: 0,
-  max_cluster_size: 1,
-  size_histogram: {},
-  suspicious_clusters: [],
   ...overrides,
 });
 

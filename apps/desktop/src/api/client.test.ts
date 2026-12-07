@@ -259,6 +259,36 @@ describe('ApiClient headers, URL normalization & orvalFetch', () => {
   });
 });
 
+describe('ApiClient malformed JSON, CSV and unknown content-type responses', () => {
+  afterEach(cleanupClientTest);
+
+  it('handles malformed JSON error bodies, text/csv responses, and empty/JSON unknown-content-type responses', async () => {
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/bad-json-err', () =>
+        new HttpResponse('{not-json', {
+          status: 599,
+          statusText: '',
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/csv-res', () =>
+        new HttpResponse('a,b\n1,2\n', { status: 200, headers: { 'Content-Type': 'text/csv' } }),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/empty-unknown', () =>
+        new HttpResponse('', { status: 200, headers: { 'Content-Type': 'application/octet-stream' } }),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/json-unknown', () =>
+        new HttpResponse('{"x":7}', { status: 200, headers: { 'Content-Type': 'application/octet-stream' } }),
+      ),
+    );
+    const client = new ApiClient(ENDPOINT);
+    await expect(client.requestRaw('/api/v1/bad-json-err')).rejects.toBeInstanceOf(ApiError);
+    expect((await client.requestRaw<string>('/api/v1/csv-res')).data).toBe('a,b\n1,2\n');
+    expect((await client.requestRaw<unknown>('/api/v1/empty-unknown')).data).toBeUndefined();
+    expect((await client.requestRaw<{ x: number }>('/api/v1/json-unknown')).data).toEqual({ x: 7 });
+  });
+});
+
 describe('ApiClient.requestRaw & orvalFetch response envelopes (W3-S5-05a)', () => {
   afterEach(cleanupClientTest);
 

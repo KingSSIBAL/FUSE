@@ -368,8 +368,12 @@ fn test_supervisor_stdout_closed_and_fallback_resolvers() -> TestResult {
         let (py_empty, res_empty) = {
             let _no_py = EnvVarGuard::remove("FUSED_PYTHON_PATH");
             let _no_res = EnvVarGuard::remove("FUSE_RESOURCES_DIR");
+            let p1 = resolve_python_path();
+            let _missing_py = EnvVarGuard::set("FUSED_PYTHON_PATH", dir.join("missing_py.exe"));
+            let p2 = resolve_python_path();
+            assert!(!p2.as_os_str().is_empty());
             (
-                resolve_python_path().as_os_str().is_empty(),
+                p1.as_os_str().is_empty(),
                 resolve_resources_dir().as_os_str().is_empty(),
             )
         };

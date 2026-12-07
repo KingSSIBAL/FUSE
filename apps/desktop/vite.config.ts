@@ -99,7 +99,7 @@ export default defineConfig({
       ],
       thresholds: {
         lines: 95,
-        branches: 80,
+        branches: 90,
       },
     },
     server: {

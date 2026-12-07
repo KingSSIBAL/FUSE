@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { renderWithProviders } from '@/test/utils';
 import { useUIStore } from '@/state/useUIStore';
 import { orvalFetch } from '@/api/client';
@@ -100,5 +100,77 @@ describe('DriftTombstonePanel', () => {
       expect(screen.getByTestId('tombstones-empty')).toBeInstanceOf(HTMLElement);
     });
     expect(screen.queryByTestId('ec2st-drift-banner')).toBeNull();
+  });
+});
+
+describe('DriftTombstonePanel filters, stationary drift, errors & project switch', () => {
+  beforeEach(() => {
+    mockOrvalFetch.mockReset();
+    useUIStore.getState().resetUIStore();
+    useUIStore.getState().setSelectedProject('proj_de');
+  });
+
+  it('covers stationary drift, accepted Online EM, filter switching, refresh, error, and project reset', async () => {
+    let mode: 'ok' | 'err' | 'empty' = 'ok';
+    mockOrvalFetch.mockImplementation(async () => {
+      if (mode === 'err') throw new Error('Ledger offline');
+      if (mode === 'empty') {
+        return { status: 200, data: { total: 0, items: [], drift_telemetry: null } };
+      }
+      return {
+        status: 200,
+        data: {
+          total: 1,
+          items: [
+            {
+              id: 7,
+              old_cluster_id: 'c_old',
+              new_cluster_id: null,
+              event_type: 'retire',
+              batch_id: 'b_7',
+              created_at: '2026-12-06T00:00:00Z',
+            },
+          ],
+          drift_telemetry: {
+            steps: 1,
+            e_value: 1.0,
+            wealth: 1.0,
+            log_wealth: 0,
+            alarm_threshold: 20,
+            accuracy: 0.5,
+            alarmed: false,
+            online_em_m_hat: null,
+            online_em_accepted: true,
+            prior_shift_bits: 0.12,
+            top_drift_features: [],
+            updated_at: '2026-12-06T00:00:00Z',
+          },
+        },
+      };
+    });
+
+    renderWithProviders(<DriftTombstonePanel />);
+    await waitFor(() => {
+      expect(screen.getByText(/Stationary/i)).toBeInstanceOf(HTMLElement);
+    });
+    expect(screen.getByTestId('online-em-gate-badge').textContent).toMatch(/Accepted/);
+    expect(screen.getByText('—')).toBeInstanceOf(HTMLElement);
+
+    mode = 'err';
+    fireEvent.click(screen.getByRole('radio', { name: 'Merge' }));
+    await waitFor(() => {
+      expect(screen.getByText(/Ledger offline/i)).toBeInstanceOf(HTMLElement);
+    });
+
+    mode = 'empty';
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('tombstones-empty')).toBeInstanceOf(HTMLElement);
+    });
+
+    act(() => {
+      useUIStore.getState().setSelectedProject('proj_other');
+    });
+    await waitFor(() => expect(mockOrvalFetch.mock.calls.length).toBeGreaterThanOrEqual(3));
   });
 });

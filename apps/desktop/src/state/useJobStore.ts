@@ -1,6 +1,5 @@
 import { create } from 'zustand';
 import { registerJobWatcher } from '../api/client';
-import type { JobEventEnvelope } from '../api/sse';
 import { useJobProgressStore } from './useJobProgressStore';
 import {
   clamp,
@@ -23,11 +22,8 @@ import {
 } from './jobStoreUtils';
 
 export type {
-  HydratedTerminatedJob,
   JobDrawerFilter,
-  JobEventEnvelope,
   JobItemState,
-  JobStatus,
   JobStoreActions,
   JobStoreState,
 };

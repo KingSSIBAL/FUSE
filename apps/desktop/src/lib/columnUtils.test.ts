@@ -1,5 +1,6 @@
 import React from 'react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import fc from 'fast-check';
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
@@ -74,6 +75,62 @@ describe('columnUtils helpers and query key', () => {
     }
     expect(isGroundTruthOrInternalColumn('__FUSE_custom')).toBe(true);
     expect(isGroundTruthOrInternalColumn('__RAW_email')).toBe(true);
+  });
+
+  it('satisfies fast-check case/whitespace/prefix invariants for isGroundTruthOrInternalColumn and query keys', () => {
+    const excludedList = Array.from(EXCLUDED_AUTO_MAPPING_COLUMNS);
+    fc.assert(
+      fc.property(
+        fc.constantFrom(...excludedList),
+        fc.stringMatching(/^[ \t]{0,4}$/),
+        fc.stringMatching(/^[ \t]{0,4}$/),
+        fc.boolean(),
+        (col, pre, post, upper) => {
+          const variant = `${pre}${upper ? col.toUpperCase() : col.toLowerCase()}${post}`;
+          expect(isGroundTruthOrInternalColumn(variant)).toBe(true);
+        },
+      ),
+      { numRuns: 100 },
+    );
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom('__fuse_', '__FUSE_', '__raw_', '__RAW_'),
+        fc.stringMatching(/^[a-zA-Z0-9_]{0,20}$/),
+        (prefix, suffix) => {
+          expect(isGroundTruthOrInternalColumn(` ${prefix}${suffix} `)).toBe(true);
+        },
+      ),
+      { numRuns: 80 },
+    );
+
+    fc.assert(
+      fc.property(
+        fc.stringMatching(/^[a-z][a-z0-9_]{1,20}$/).filter(
+          (name) => !EXCLUDED_AUTO_MAPPING_COLUMNS.has(name.toLowerCase()),
+        ),
+        (userCol) => {
+          expect(isGroundTruthOrInternalColumn(userCol)).toBe(false);
+          expect(isGroundTruthOrInternalColumn(userCol.toUpperCase())).toBe(false);
+        },
+      ),
+      { numRuns: 100 },
+    );
+
+    fc.assert(
+      fc.property(
+        fc.option(fc.stringMatching(/^[a-z0-9_-]{1,16}$/), { nil: null }),
+        fc.boolean(),
+        (projId, includeInternal) => {
+          const k1 = getProjectColumnsQueryKey(projId, includeInternal);
+          const k2 = getProjectColumnsQueryKey(projId, includeInternal);
+          expect(k1).toEqual(k2);
+          expect(k1[k1.length - 1]).toBe(includeInternal);
+          expect(k1[k1.length - 2]).toBe('columns');
+        },
+      ),
+      { numRuns: 80 },
+    );
   });
 });
 

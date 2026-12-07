@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import fc from 'fast-check';
 import { fireEvent, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { axe } from 'vitest-axe';
@@ -427,5 +428,61 @@ describe('DataGrid keyboard navigation, clipboard sanitization & WCAG 2.2 AA axe
     await user.click(screen.getByText('Full Name'));
     const bodyText = screen.getByRole('region', { name: 'Data Grid' }).textContent ?? '';
     expect(bodyText.indexOf('Zed')).toBeLessThan(bodyText.indexOf('Amy'));
+  });
+});
+
+describe('DataGrid fast-check pagination & sorted cap invariants', () => {
+  it('satisfies fast-check pagination bounds and sorted OFFSET cap invariants', () => {
+    const sampleRows: DemoRow[] = [{ id: 'p1', name: 'Row 1', score: 1.5 }];
+    const activeSort: SortingState = [{ id: 'score', desc: false }];
+
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 25_000 }),
+        fc.constantFrom(10, 25, 50, 100),
+        fc.integer({ min: -3, max: 300 }),
+        fc.boolean(),
+        fc.constantFrom(100, 1000, 10_000),
+        (totalRows, pageSize, pageIndex, isSorted, maxOffsetCap) => {
+          const { unmount } = renderWithMantine(
+            <DataGrid
+              data={totalRows > 0 ? sampleRows : []}
+              columns={DEMO_COLUMNS}
+              totalRows={totalRows}
+              pageSize={pageSize}
+              pageIndex={pageIndex}
+              maxOffsetCap={maxOffsetCap}
+              sorting={isSorted ? activeSort : []}
+              onSortingChange={() => {}}
+              onPageChange={() => {}}
+            />,
+          );
+          try {
+            const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
+            const clampedPage = Math.min(Math.max(0, pageIndex), totalPages - 1);
+            const offset = clampedPage * pageSize;
+            const isCapped = isSorted && totalRows > maxOffsetCap;
+
+            const hasBanner = Boolean(screen.queryByText(/Reached 10,000-row sorted inspection cap/i));
+            expect(hasBanner).toBe(isCapped && offset + pageSize >= maxOffsetCap);
+
+            if (totalPages > 1 && totalRows > 0) {
+              expect(screen.getByText(`Page ${clampedPage + 1} of ${totalPages}`)).toBeInstanceOf(HTMLElement);
+              const prevBtn = screen.getByRole('button', { name: 'Previous page' }) as HTMLButtonElement;
+              const nextBtn = screen.getByRole('button', { name: 'Next page' }) as HTMLButtonElement;
+              expect(prevBtn.disabled).toBe(clampedPage === 0);
+              const expectedNextDisabled =
+                clampedPage >= totalPages - 1 || (isCapped && (clampedPage + 1) * pageSize >= maxOffsetCap);
+              expect(nextBtn.disabled).toBe(expectedNextDisabled);
+            } else {
+              expect(screen.queryByRole('button', { name: 'Next page' })).toBeNull();
+            }
+          } finally {
+            unmount();
+          }
+        },
+      ),
+      { numRuns: 35 },
+    );
   });
 });

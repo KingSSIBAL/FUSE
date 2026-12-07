@@ -296,5 +296,165 @@ mod tests {
             Some(io::ErrorKind::PermissionDenied)
         );
         assert_eq!(exhaust_calls, 5);
+
+        let mut delayed_calls = 0usize;
+        let ok_delayed = rename_with_retry_using(3, std::time::Duration::from_millis(1), || {
+            delayed_calls += 1;
+            if delayed_calls == 1 {
+                Err(io::Error::from_raw_os_error(5))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(ok_delayed.is_ok());
+        assert_eq!(delayed_calls, 2);
+    }
+
+    #[test]
+    fn write_deflate_zip_rejects_missing_filename_and_overlong_entry_name() -> io::Result<()> {
+        let missing = write_atomic_file(Path::new(""), b"abc");
+        assert_eq!(
+            missing.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+
+        let dir = unique_zip_dir("long_name")?;
+        let target = dir.join("overlong.zip");
+        let long_name = "a".repeat(usize::from(u16::MAX) + 1);
+        let err = write_deflate_zip(&target, &[(long_name, b"x".to_vec())], 1_784_468_738);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            err.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        Ok(())
+    }
+
+    fn parse_and_inflate_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+        use flate2::read::DeflateDecoder;
+        use std::io::Read as _;
+
+        if bytes.len() < 22 {
+            return Err("zip shorter than EOCD".to_string());
+        }
+        let eocd_off = bytes.len() - 22;
+        if &bytes[eocd_off..eocd_off + 4] != b"PK\x05\x06" {
+            return Err("missing EOCD signature".to_string());
+        }
+        let entry_count = usize::from(u16::from_le_bytes([
+            bytes[eocd_off + 8],
+            bytes[eocd_off + 9],
+        ]));
+        let cd_offset = usize::try_from(u32::from_le_bytes([
+            bytes[eocd_off + 16],
+            bytes[eocd_off + 17],
+            bytes[eocd_off + 18],
+            bytes[eocd_off + 19],
+        ]))
+        .map_err(|_| "cd_offset overflow".to_string())?;
+
+        let mut pos = cd_offset;
+        let mut out = Vec::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            if pos + 46 > eocd_off || &bytes[pos..pos + 4] != b"PK\x01\x02" {
+                return Err("bad central dir header".to_string());
+            }
+            let expected_crc = u32::from_le_bytes([
+                bytes[pos + 16],
+                bytes[pos + 17],
+                bytes[pos + 18],
+                bytes[pos + 19],
+            ]);
+            let comp_len = usize::try_from(u32::from_le_bytes([
+                bytes[pos + 20],
+                bytes[pos + 21],
+                bytes[pos + 22],
+                bytes[pos + 23],
+            ]))
+            .map_err(|_| "comp_len overflow".to_string())?;
+            let uncomp_len = usize::try_from(u32::from_le_bytes([
+                bytes[pos + 24],
+                bytes[pos + 25],
+                bytes[pos + 26],
+                bytes[pos + 27],
+            ]))
+            .map_err(|_| "uncomp_len overflow".to_string())?;
+            let name_len = usize::from(u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]));
+            let local_off = usize::try_from(u32::from_le_bytes([
+                bytes[pos + 42],
+                bytes[pos + 43],
+                bytes[pos + 44],
+                bytes[pos + 45],
+            ]))
+            .map_err(|_| "local_off overflow".to_string())?;
+            let name = String::from_utf8(bytes[pos + 46..pos + 46 + name_len].to_vec())
+                .map_err(|e| e.to_string())?;
+            pos += 46 + name_len;
+
+            if local_off + 30 + name_len + comp_len > cd_offset
+                || &bytes[local_off..local_off + 4] != b"PK\x03\x04"
+            {
+                return Err("bad local header".to_string());
+            }
+            let comp_start = local_off + 30 + name_len;
+            let comp_slice = &bytes[comp_start..comp_start + comp_len];
+            let mut dec = DeflateDecoder::new(comp_slice);
+            let mut inflated = Vec::with_capacity(uncomp_len);
+            dec.read_to_end(&mut inflated).map_err(|e| e.to_string())?;
+            if inflated.len() != uncomp_len {
+                return Err("uncompressed length mismatch".to_string());
+            }
+            let mut crc = Crc::new();
+            crc.update(&inflated);
+            if crc.sum() != expected_crc {
+                return Err("crc32 mismatch".to_string());
+            }
+            out.push((name, inflated));
+        }
+        Ok(out)
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn prop_dos_datetime_from_epoch_produces_valid_bitfields(epoch_secs in proptest::prelude::any::<u64>()) {
+            let (dos_time, dos_date) = dos_datetime_from_epoch(epoch_secs);
+            let sec_half = dos_time & 0x1F;
+            let minute = (dos_time >> 5) & 0x3F;
+            let hour = (dos_time >> 11) & 0x1F;
+            let day = dos_date & 0x1F;
+            let month = (dos_date >> 5) & 0x0F;
+            let year_off = (dos_date >> 9) & 0x7F;
+            proptest::prop_assert!(sec_half <= 29);
+            proptest::prop_assert!(minute <= 59);
+            proptest::prop_assert!(hour <= 23);
+            proptest::prop_assert!((1..=31).contains(&day));
+            proptest::prop_assert!((1..=12).contains(&month));
+            proptest::prop_assert!(year_off <= 127);
+            if epoch_secs < 315_532_800 {
+                proptest::prop_assert_eq!(year_off, 0);
+            }
+        }
+
+        #[test]
+        fn prop_write_deflate_zip_roundtrips_arbitrary_entries(
+            entries in proptest::collection::vec(
+                ("[A-Za-z0-9_./-]{1,24}", proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=256)),
+                0..=6,
+            ),
+            epoch_secs in proptest::prelude::any::<u64>(),
+        ) {
+            let dir = unique_zip_dir("prop_rt")
+                .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+            let zip_path = dir.join("roundtrip.zip");
+            let write_res = write_deflate_zip(&zip_path, &entries, epoch_secs);
+            let read_res = write_res.and_then(|()| fs::read(&zip_path));
+            let _ = fs::remove_dir_all(&dir);
+            let raw = read_res.map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+            let decoded = parse_and_inflate_zip(&raw)
+                .map_err(proptest::test_runner::TestCaseError::fail)?;
+            proptest::prop_assert_eq!(decoded, entries);
+        }
     }
 }

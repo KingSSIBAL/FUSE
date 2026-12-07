@@ -331,3 +331,60 @@ fn test_f068_close_guard_rereads_endpoint_after_dialog_restart() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn test_sidecar_http_edge_cases_pagination_zero_timeout_empty_cancel_and_none_reread() -> TestResult
+{
+    let page_hits = Arc::new(AtomicUsize::new(0));
+    let s_hits = Arc::clone(&page_hits);
+    let srv = MockHttpServer::spawn(move |req| {
+        if req.contains("status=running") {
+            if req.contains("offset=1000") {
+                s_hits.fetch_add(1, Ordering::AcqRel);
+                return Some(MockHttpResponse::ok_json(
+                    r#"{"rows":[{"id":"j_last","kind":"predict","status":"running"}],"total":1001}"#,
+                ));
+            }
+            let rows: Vec<String> = (0..1000)
+                .map(|i| format!(r#"{{"id":"j_{i}","kind":"predict","status":"running"}}"#))
+                .collect();
+            return Some(MockHttpResponse::ok_json(format!(
+                r#"{{"rows":[{}],"total":1001}}"#,
+                rows.join(",")
+            )));
+        }
+        Some(MockHttpResponse::ok_json(r#"{"rows":[],"total":0}"#))
+    })?;
+
+    let ep = srv.endpoint("page_tok", 88);
+    assert!(cancel_and_drain_jobs(&ep, &[], Duration::from_millis(50)));
+    assert!(try_fetch_active_jobs(&ep, Duration::ZERO).is_none());
+
+    let jobs =
+        try_fetch_active_jobs(&ep, Duration::from_secs(3)).ok_or("expected paginated jobs")?;
+    assert_eq!(jobs.len(), 1001);
+    assert_eq!(page_hits.load(Ordering::Acquire), 1);
+
+    // HTTP 401/non-200 returns None from try_fetch_active_jobs.
+    let srv_401 =
+        MockHttpServer::spawn(|_| Some(MockHttpResponse::json("HTTP/1.1 401 Unauthorized", "{}")))?;
+    let ep_401 = srv_401.endpoint("bad_tok", 89);
+    assert!(try_fetch_active_jobs(&ep_401, Duration::from_secs(1)).is_none());
+
+    // Close guard returns AllowClose when endpoint becomes None after user confirms.
+    let ep_cell = Arc::new(Mutex::new(Some(ep)));
+    let ep_clear = Arc::clone(&ep_cell);
+    let outcome = evaluate_close_guard_with_provider(
+        || ep_cell.lock().ok().and_then(|g| g.clone()),
+        move |active| {
+            assert_eq!(active.len(), 1001);
+            if let Ok(mut g) = ep_clear.lock() {
+                *g = None;
+            }
+            true
+        },
+        Duration::from_millis(200),
+    );
+    assert_eq!(outcome, CloseGuardOutcome::AllowClose);
+    Ok(())
+}
