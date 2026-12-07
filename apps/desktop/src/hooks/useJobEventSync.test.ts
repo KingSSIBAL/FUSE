@@ -462,3 +462,81 @@ describe('useJobEventSync progress activeId gating, score_pool & incremental_mat
     unmount();
   });
 });
+
+describe('useJobEventSync cross-tab completion toasts', () => {
+  beforeEach(resetAll);
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    resetAll();
+  });
+
+  it('emits cross-tab completion toasts for train/predict/cluster/export when viewing another stage and deduplicates per job_id', async () => {
+    const toastCalls: Array<{ id: string; status: string; msg: string }> = [];
+    vi.spyOn(showToast, 'job').mockImplementation((id, status, msg) => {
+      toastCalls.push({ id, status, msg });
+      return id;
+    });
+    useUIStore.getState().setSelectedProject('p_xtab', {
+      id: 'p_xtab',
+      name: 'CrossTab',
+      path: 'C:/xtab',
+      linkMode: 'dedupe_only',
+      activeModelVersion: 1,
+      isModelApplied: true,
+      hasSources: true,
+      isProfiled: true,
+      isNormalized: true,
+      hasModel: true,
+      hasPredictions: true,
+      hasClusters: true,
+      labelCount: 0,
+    });
+    useUIStore.getState().setActiveStage('review');
+
+    let streamCtrl!: ReadableStreamDefaultController<Uint8Array>;
+    const enc = new TextEncoder();
+    const push = (event: string, data: Record<string, unknown>): void => {
+      streamCtrl.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+    };
+    server.use(
+      getHealthCheckApiV1HealthGetMockHandler(() => buildHealthResponse()),
+      getListJobsApiV1JobsGetMockHandler(() => buildPagedJobsResponse()),
+      http.get('http://127.0.0.1:8001/api/v1/training/models', () =>
+        HttpResponse.json({ rows: [{ version: 1, applied: true }] }),
+      ),
+      http.get(
+        'http://127.0.0.1:8001/api/v1/jobs/events',
+        () =>
+          new HttpResponse(
+            new ReadableStream<Uint8Array>({
+              start(c) {
+                streamCtrl = c;
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+          ),
+      ),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+    const { unmount } = renderHook(() => useJobEventSync(ENDPOINT), { wrapper });
+    await waitFor(() => expect(streamCtrl).toBeDefined());
+
+    await act(async () => {
+      push('job.done', { job_id: 'j_train_x', kind: 'train' });
+      push('job.done', { job_id: 'j_train_x', kind: 'train' }); // duplicate replay
+      push('job.done', { job_id: 'j_export_x', kind: 'export' });
+      push('job.done', { job_id: 'j_retrain_same', kind: 'retrain_round' }); // same stage (review) -> suppressed
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(toastCalls.filter((t) => t.id === 'j_export_x')).toHaveLength(1));
+    expect(toastCalls.filter((t) => t.id === 'j_train_x')).toHaveLength(1);
+    expect(toastCalls.find((t) => t.id === 'j_retrain_same')).toBeUndefined();
+
+    streamCtrl.close();
+    unmount();
+  });
+});

@@ -164,6 +164,17 @@ function invalidateByKind(qc: ReturnType<typeof useQueryClient>, rawKind: string
 }
 
 const SSE_RECONNECT_DELAY_MS = 2000;
+const MAX_TOASTED_JOB_IDS = 256;
+
+function owningStageForLongJob(kLow: string): 'matching' | 'review' | 'outputs' | null {
+  if (kLow === 'score_pool') return null;
+  if (kLow.includes('retrain')) return 'review';
+  if (kLow.includes('train') || kLow.includes('predict') || kLow.includes('cluster') || kLow === 'score_full') {
+    return 'matching';
+  }
+  if (kLow.includes('export') || kLow.includes('incremental')) return 'outputs';
+  return null;
+}
 
 function normalizeProjectId(value: string): string {
   return value.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
@@ -200,6 +211,7 @@ export function useJobEventSync(endpointProp?: EngineEndpoint | null): void {
   }, [baseUrl, endpoint?.port, endpointProp, token]);
   const handleJobEvent = useJobStore((s) => s.handleJobEvent), setDrawerOpen = useJobStore((s) => s.setDrawerOpen);
   const disconnectRef = useRef<(() => void) | null>(null);
+  const toastedTerminalJobsRef = useRef<Set<string>>(new Set());
   const initialHydrationProjectRef = useRef<string | null | undefined>(undefined);
   const [reconnectSeq, setReconnectSeq] = useState(0);
 
@@ -349,49 +361,38 @@ export function useJobEventSync(endpointProp?: EngineEndpoint | null): void {
         }
       }
       if ((ev.event_type === 'job.done' || isTerminal) && ev.job_id) {
-        const openDrawer = () => { setDrawerOpen(true); }, kLow = (kind || '').toLowerCase();
-        const title = kLow === 'profile'
-          ? 'Column profiling'
-          : kLow === 'normalize'
-            ? 'Normalization'
-            : (kLow === 'ingest' ||
-              kLow === 'import')
-              ? 'Source ingestion'
-              : (kind
-                ? kind.charAt(0).toUpperCase() + kind.slice(1).replace(
-                  /_/g,
-                  ' '
-                )
-                : 'Task');
-        if (ev.event_type === 'job.done') {
-          if (kLow === 'profile' ||
-            kLow === 'normalize' ||
-            kLow === 'ingest' ||
-            kLow === 'import')
-            showToast.job(
-              ev.job_id,
-              'done',
-              `${title} completed.`,
-              openDrawer
-            );
-        } else if (ev.event_type === 'job.failed')
-          showToast.job(
-            ev.job_id,
-            'failed',
-            ev.error ||
-            ev.message ||
-            `${title} failed with error`,
-            openDrawer
-          );
-        else if (ev.event_type === 'job.interrupted')
-          showToast.job(
-            ev.job_id,
-            'interrupted',
-            ev.message ||
-            `${title} interrupted`,
-            openDrawer
-          );
-        else showToast.job(ev.job_id, 'cancelled', ev.message || `${title} cancelled by user`, openDrawer);
+        const toastKey = `${ev.job_id}:${ev.event_type}`;
+        if (!toastedTerminalJobsRef.current.has(toastKey)) {
+          if (toastedTerminalJobsRef.current.size >= MAX_TOASTED_JOB_IDS) {
+            const first = toastedTerminalJobsRef.current.values().next().value;
+            if (first !== undefined) toastedTerminalJobsRef.current.delete(first);
+          }
+          const openDrawer = () => { setDrawerOpen(true); }, kLow = (kind || '').toLowerCase();
+          const title = kLow === 'profile'
+            ? 'Column profiling'
+            : kLow === 'normalize'
+              ? 'Normalization'
+              : (kLow === 'ingest' || kLow === 'import')
+                ? 'Source ingestion'
+                : (kind ? kind.charAt(0).toUpperCase() + kind.slice(1).replace(/_/g, ' ') : 'Task');
+          if (ev.event_type === 'job.done') {
+            const ownerStage = owningStageForLongJob(kLow);
+            const isCrossTabLongJob = ownerStage !== null && useUIStore.getState().activeStage !== ownerStage;
+            if (kLow === 'profile' || kLow === 'normalize' || kLow === 'ingest' || kLow === 'import' || isCrossTabLongJob) {
+              toastedTerminalJobsRef.current.add(toastKey);
+              showToast.job(ev.job_id, 'done', `${title} completed.`, openDrawer);
+            }
+          } else if (ev.event_type === 'job.failed') {
+            toastedTerminalJobsRef.current.add(toastKey);
+            showToast.job(ev.job_id, 'failed', ev.error || ev.message || `${title} failed with error`, openDrawer);
+          } else if (ev.event_type === 'job.interrupted') {
+            toastedTerminalJobsRef.current.add(toastKey);
+            showToast.job(ev.job_id, 'interrupted', ev.message || `${title} interrupted`, openDrawer);
+          } else {
+            toastedTerminalJobsRef.current.add(toastKey);
+            showToast.job(ev.job_id, 'cancelled', ev.message || `${title} cancelled by user`, openDrawer);
+          }
+        }
       } else if (ev.event_type === 'governor.low_memory')
         showToast.warning(
           'Memory Governor Alert',

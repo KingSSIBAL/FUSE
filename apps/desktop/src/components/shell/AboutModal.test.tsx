@@ -240,6 +240,17 @@ describe('AboutModal Runtime & licenses tab and WCAG 2.2 AA axe checks (light & 
     expect(screen.getByText('DuckDB 1.5.6')).toBeInstanceOf(HTMLElement);
     expect(screen.getByText('Python 3.12 · Tauri 2')).toBeInstanceOf(HTMLElement);
 
+    const sbomSection = screen.getByTestId('about-sbom-notices');
+    expect(sbomSection.textContent).toContain('sbom.cdx.json');
+    expect(sbomSection.textContent).toContain('THIRD_PARTY_NOTICES.txt');
+    expect(sbomSection.textContent).toContain('docs/licenses.md');
+    expect(sbomSection.textContent).toContain('GPL-3.0-or-later');
+
+    const upgradeSection = screen.getByTestId('about-portable-upgrade');
+    expect(upgradeSection.textContent).toContain('SHA-256');
+    expect(upgradeSection.textContent).toContain('.fuse');
+    expect(upgradeSection.textContent).toContain('portable.flag');
+
     for (const componentName of [
       'Splink',
       'DuckDB',
@@ -275,6 +286,28 @@ describe('AboutModal Runtime & licenses tab and WCAG 2.2 AA axe checks (light & 
 
     await user.click(screen.getByRole('tab', { name: 'Overview' }));
     expect(screen.getByText('Reijel C. Agub')).toBeInstanceOf(HTMLElement);
+  });
+});
+
+describe('AboutModal version fallback and WCAG 2.2 AA axe checks (light & dark)', () => {
+  beforeEach(() => {
+    document.documentElement.classList.remove('dark', 'light');
+    server.use(
+      getSystemInfoApiV1SystemInfoGetMockHandler(() =>
+        buildSystemInfoResponse({
+          version: '0.5.0',
+          threads: 8,
+          duckdb_memory_limit_bytes: 6 * 1024 ** 3,
+          ram_total_bytes: 16 * 1024 ** 3,
+        }),
+      ),
+    );
+  });
+
+  afterEach(async () => {
+    document.documentElement.classList.remove('dark', 'light');
+    cleanup();
+    await act(async () => {});
   });
 
   it('falls back to sysInfo.version when endpoint omits version', async () => {

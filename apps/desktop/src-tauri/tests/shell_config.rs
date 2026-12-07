@@ -11,7 +11,9 @@ use fuse_desktop_lib::diagnostics::scrub_sensitive_text;
 #[cfg(feature = "ts-export")]
 use fuse_desktop_lib::export_ts_bindings;
 use fuse_desktop_lib::{
-    find_drop_in_webview2_dir, format_epoch_utc, install_panic_hook, resolve_logs_dir,
+    configure_webview2_env, detect_portable_root, find_drop_in_webview2_dir, format_epoch_utc,
+    install_panic_hook, resolve_data_dir, resolve_logs_dir, resolve_portable_data_dir,
+    PORTABLE_FLAG_FILE,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -280,6 +282,66 @@ fn test_f040_require_python_interpreter_fails_fast_without_explicit_opt_out() ->
                 "CI=true must ignore FUSE_ALLOW_SKIP_PYTHON_INTEGRATION"
             );
         }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+#[test]
+fn test_detect_portable_root_requires_sibling_flag_file() -> TestResult {
+    let dir = unique_temp_dir("portable_detect")?;
+    let exe_path = dir.join("FUSE.exe");
+    let flag_path = dir.join(PORTABLE_FLAG_FILE);
+    let res = (|| -> TestResult {
+        fs::write(&exe_path, b"MZ")?;
+        assert_eq!(detect_portable_root(&exe_path), None);
+
+        // A directory named portable.flag must not count as a regular flag file.
+        fs::create_dir(&flag_path)?;
+        assert_eq!(detect_portable_root(&exe_path), None);
+        fs::remove_dir(&flag_path)?;
+
+        fs::write(&flag_path, b"")?;
+        assert_eq!(detect_portable_root(&exe_path), Some(dir.clone()));
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+#[test]
+fn test_portable_mode_redirects_data_logs_and_webview2_inside_data_dir() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = unique_temp_dir("portable_mode")?;
+    let expected_data = dir.join("data");
+    let expected_logs = expected_data.join("logs");
+    let expected_wv2 = expected_data.join("WebView2Data");
+    let override_data = dir.join("explicit_data");
+    let res = (|| -> TestResult {
+        let _p_guard = EnvVarGuard::set("FUSE_PORTABLE_DIR", &dir);
+        let _d_unset = EnvVarGuard::remove("FUSED_DATA_DIR");
+        let _l_unset = EnvVarGuard::remove("FUSE_LOG_DIR");
+        let _w_unset = EnvVarGuard::remove("WEBVIEW2_USER_DATA_FOLDER");
+        let _w_args = EnvVarGuard::remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+        let _w_dir = EnvVarGuard::remove("FUSE_WEBVIEW2_DIR");
+
+        assert_eq!(resolve_portable_data_dir(), Some(expected_data.clone()));
+        assert_eq!(resolve_data_dir(), expected_data);
+        assert_eq!(resolve_logs_dir(), expected_logs);
+        assert!(expected_data.is_dir());
+        assert!(expected_logs.is_dir());
+
+        configure_webview2_env();
+        let wv2_resolved = PathBuf::from(std::env::var("WEBVIEW2_USER_DATA_FOLDER")?);
+        assert_eq!(wv2_resolved, expected_wv2);
+        assert!(expected_wv2.is_dir());
+
+        // Explicit env var overrides still win over portable mode defaults.
+        let _d_override = EnvVarGuard::set("FUSED_DATA_DIR", &override_data);
+        assert_eq!(resolve_data_dir(), override_data);
         Ok(())
     })();
     let _ = fs::remove_dir_all(&dir);

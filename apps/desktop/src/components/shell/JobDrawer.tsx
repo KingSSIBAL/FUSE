@@ -1,7 +1,10 @@
-import React, { useCallback } from 'react';
+import React, { useCallback, useState } from 'react';
 import { Drawer } from '@mantine/core';
-import { Activity, AlertTriangle, ChevronDown, Inbox, Trash2, X } from 'lucide-react';
+import { Activity, AlertTriangle, ChevronDown, Inbox, Trash2, X, XCircle } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
+import { cancelJobApiV1JobsJobIdCancelPost } from '@/api/generated/endpoints';
+import { useEngine } from '@/context/EngineContext';
+import { showToast } from '@/lib/toast';
 import {
   selectFilteredJobs,
   selectQueuedCount,
@@ -14,6 +17,7 @@ import { JobItemCard } from './JobItemCard';
 const DRAWER_SHADOW = '0 4px 16px rgb(15 23 42 / 0.08)';
 
 export const JobDrawer: React.FC = () => {
+  const { client } = useEngine();
   const isDrawerOpen = useJobStore((s) => s.isDrawerOpen);
   const setDrawerOpen = useJobStore((s) => s.setDrawerOpen);
   const activeFilter = useJobStore((s) => s.activeFilter);
@@ -23,6 +27,51 @@ export const JobDrawer: React.FC = () => {
   const dismissLowMemoryAlert = useJobStore((s) => s.dismissLowMemoryAlert);
   const filteredJobs = useJobStore(useShallow((s) => (!isDrawerOpen ? [] : selectFilteredJobs(s))));
   const activeTotal = useJobStore(selectRunningCount) + useJobStore(selectQueuedCount);
+  const failedOrCancelledCount = useJobStore((s) =>
+    Object.values(s.jobs).filter((j) => j.status === 'failed' || j.status === 'cancelled').length,
+  );
+  const [cancellingAll, setCancellingAll] = useState(false);
+
+  const handleCancelAll = useCallback(async (): Promise<void> => {
+    if (!client || cancellingAll) return;
+    const state = useJobStore.getState();
+    const activeIds = state.activeJobIds.filter((id) => {
+      const job = state.jobs[id];
+      return job && (job.status === 'running' || job.status === 'queued') && !job.isCancelling;
+    });
+    if (activeIds.length === 0) return;
+    setCancellingAll(true);
+    activeIds.forEach((id) => state.setJobCancelling(id, true));
+    try {
+      const results = await Promise.allSettled(
+        activeIds.map((id) => cancelJobApiV1JobsJobIdCancelPost(id, { client })),
+      );
+      const rejected = results.filter((r) => r.status === 'rejected').length;
+      if (rejected > 0) {
+        showToast.warning(`Failed to cancel ${rejected} of ${activeIds.length} active jobs.`);
+      } else {
+        showToast.info(`Cancellation requested for ${activeIds.length} active job${activeIds.length === 1 ? '' : 's'}.`);
+      }
+    } finally {
+      activeIds.forEach((id) => useJobStore.getState().setJobCancelling(id, false));
+      setCancellingAll(false);
+    }
+  }, [client, cancellingAll]);
+
+  const handleClearFailed = useCallback((): void => {
+    useJobStore.setState((s) => {
+      const jobs = Object.fromEntries(
+        Object.entries(s.jobs).filter(([, j]) => j.status !== 'failed' && j.status !== 'cancelled'),
+      );
+      return {
+        jobs,
+        activeJobIds: s.activeJobIds.filter((id) => id in jobs),
+        recentJobIds: s.recentJobIds.filter((id) => id in jobs),
+        activeJobId: s.activeJobId && s.activeJobId in jobs ? s.activeJobId : null,
+        selectedJobId: s.selectedJobId && s.selectedJobId in jobs ? s.selectedJobId : null,
+      };
+    });
+  }, []);
 
   const handleClose = useCallback((): void => {
     setDrawerOpen(false);
@@ -96,7 +145,7 @@ export const JobDrawer: React.FC = () => {
               </button>
             </div>
           )}
-          <div className="px-3 py-2 flex items-center justify-between border-b border-border text-xs shrink-0">
+          <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-border text-xs shrink-0">
             <div className="flex items-center space-x-1">
               {(['all', 'running', 'completed', 'failed'] as JobDrawerFilter[]).map((f) => (
                 <button
@@ -114,14 +163,36 @@ export const JobDrawer: React.FC = () => {
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              onClick={clearCompletedJobs}
-              className="text-muted-foreground hover:text-foreground min-h-[28px] inline-flex items-center space-x-1"
-            >
-              <Trash2 className="w-3 h-3" />
-              <span>Clear Done</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                aria-label="Cancel all active jobs"
+                disabled={activeTotal === 0 || !client || cancellingAll}
+                onClick={() => void handleCancelAll()}
+                className="text-destructive hover:underline disabled:opacity-40 disabled:no-underline min-h-[28px] inline-flex items-center space-x-1"
+              >
+                <XCircle className="w-3 h-3" aria-hidden="true" />
+                <span>{cancellingAll ? 'Cancelling...' : 'Cancel All'}</span>
+              </button>
+              <button
+                type="button"
+                aria-label="Clear failed and cancelled jobs"
+                disabled={failedOrCancelledCount === 0}
+                onClick={handleClearFailed}
+                className="text-muted-foreground hover:text-foreground disabled:opacity-40 min-h-[28px] inline-flex items-center space-x-1"
+              >
+                <Trash2 className="w-3 h-3" aria-hidden="true" />
+                <span>Clear Failed</span>
+              </button>
+              <button
+                type="button"
+                onClick={clearCompletedJobs}
+                className="text-muted-foreground hover:text-foreground min-h-[28px] inline-flex items-center space-x-1"
+              >
+                <Trash2 className="w-3 h-3" aria-hidden="true" />
+                <span>Clear Done</span>
+              </button>
+            </div>
           </div>
           <div className="flex-1 overflow-y-auto p-3 space-y-2">
             {filteredJobs.length === 0 ? (

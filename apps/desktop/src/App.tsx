@@ -50,7 +50,7 @@ export default function App(): React.JSX.Element {
 
   return (
     <MantineProvider theme={fuseTheme} cssVariablesResolver={fuseCssVariablesResolver} forceColorScheme={theme}>
-      <Notifications position="bottom-right" mb={36} limit={2} />
+      <Notifications position="bottom-right" mb={36} limit={5} />
       <ErrorBoundary FallbackComponent={StageErrorFallback}>
         {status === 'connecting' && (
           <div

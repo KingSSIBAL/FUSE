@@ -1,12 +1,20 @@
 import React, { useState, useEffect, useCallback, useContext, useRef } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import { Button, Modal, TextInput } from '@mantine/core';
-import { ShieldCheck, Cpu, Layers, Sparkles, ArrowRight, ArrowLeft } from 'lucide-react';
+import { ShieldCheck, Cpu, Layers, Sparkles, ArrowRight, ArrowLeft, Rocket } from 'lucide-react';
 import { unwrap } from '@/api/client';
-import { systemInfoApiV1SystemInfoGet } from '@/api/generated/endpoints';
+import {
+  loadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPost,
+  systemInfoApiV1SystemInfoGet,
+} from '@/api/generated/endpoints';
 import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
-import { useUIStore } from '@/state/useUIStore';
+import { asStr } from '@/lib/format';
+import { showToast } from '@/lib/toast';
+import { useJobProgressStore } from '@/state/useJobProgressStore';
+import { useJobStore } from '@/state/useJobStore';
+import { useReviewStore } from '@/state/useReviewStore';
+import { useUIStore, type ProjectMetadata } from '@/state/useUIStore';
 import { OVERLAY_SHADOW } from '@/theme';
 
 export interface IntroDialogProps {
@@ -23,29 +31,29 @@ const SCREENS = [
     Sparkles,
     'text-primary',
     'Offline Entity-Resolution Workbench',
-    'Deterministic & Probabilistic Record Linkage',
-    'FUSE combines high-throughput DuckDB execution with the Fellegi-Sunter mathematical model to deduplicate and link millions of records completely offline on standard PC hardware.'
+    'Find and link matching records right on your computer',
+    'FUSE helps you spot duplicate people, customers, or organizations across CSV, Excel, and Parquet files — even when names are misspelled, abbreviated, or missing details — completely offline.',
   ],
   [
     Layers,
     'text-match',
     'The 4 Guided Stages',
-    'Ingest & Normalize → Matching → Review → Export',
-    'Follow a structured workspace workflow. Ingest multi-format tables, normalize messy strings with phonetics, train Fellegi-Sunter m/u parameters, and review uncertain edge pairs.'
+    'Import & Clean → Match → Review → Export',
+    'Work step by step: load your files and clean messy text, choose which columns to compare, double-check borderline pairs by hand, and export clean linked groups with one click.',
   ],
   [
     Cpu,
     'text-primary',
     'Active Learning Review Loop',
-    'Human-in-the-Loop Bayesian Retraining',
-    'Clerical review draws a stratified 70% uncertain / 20% mid-band / 10% suspicious record mix with blind scoring by default, then retrains Fellegi-Sunter weights in batch with Dirichlet shrinkage.'
+    'Your quick decisions sharpen every match',
+    'Instead of checking thousands of obvious pairs, FUSE highlights the small handful of uncertain matches where your judgment helps most, then updates its scoring automatically from your answers.',
   ],
   [
     ShieldCheck,
     'text-done',
     'Zero Network, Zero Data Leakage',
     'Your Data Never Leaves This Device',
-    'FUSE runs completely inside an isolated Win32 Job Object with local in-memory DuckDB and SQLite WAL databases. No telemetry, no cloud APIs, and zero external network calls.'
+    'Everything runs locally inside self-contained .fuse project folders. There are no cloud uploads, no tracking, and no internet calls — you can even run FUSE directly from a USB drive with portable.flag.',
   ],
 ] as const;
 
@@ -59,12 +67,22 @@ export const IntroDialog: React.FC<IntroDialogProps> = ({ isOpen: propOpen, onCl
   const activeModal = useUIStore((s) => s.activeModal), closeModal = useUIStore((s) => s.closeModal);
   const isOpen = (propOpen ?? false) || activeModal === 'intro';
   const [step, setStep] = useState(0), [reviewerName, setReviewerName] = useState(readStoredReviewer);
+  const [launchingSample, setLaunchingSample] = useState(false);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
     setStep(0);
     setReviewerName(readStoredReviewer());
+    setLaunchingSample(false);
   }, [isOpen]);
 
   const handleClose = useCallback(() => {
@@ -85,6 +103,61 @@ export const IntroDialog: React.FC<IntroDialogProps> = ({ isOpen: propOpen, onCl
   }, [status, client, queryClient]);
 
   if (!isOpen) return null;
+
+  const handleLaunchSample = async (): Promise<void> => {
+    if (!client || status !== 'online' || launchingSample) return;
+    const finalName = reviewerName.trim() || 'Analyst';
+    try {
+      localStorage.setItem('fuse_reviewer_name', finalName);
+      localStorage.setItem('fuse_intro_completed', 'true');
+    } catch {
+      /* ignore */
+    }
+    setLaunchingSample(true);
+    try {
+      const res = unwrap(
+        await loadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPost(
+          'fake_1000',
+          undefined,
+          { create_or_switch: true },
+          { client },
+        ),
+      );
+      if (!mountedRef.current) return;
+      const path = asStr(res?.path) || 'projects/preset_fake_1000';
+      const meta: ProjectMetadata = {
+        id: path,
+        name: 'fake_1000',
+        path,
+        linkMode: 'dedupe_only',
+        seed: 42,
+        activeModelVersion: null,
+        isModelApplied: false,
+        hasSources: true,
+        isProfiled: !res?.profile_job_ids?.length,
+        isNormalized: true,
+        hasModel: false,
+        hasPredictions: false,
+        hasClusters: false,
+        labelCount: 0,
+        totalRows: res?.row_count ?? 1000,
+      };
+      useReviewStore.getState().resetReviewStore();
+      useJobStore.getState().clearJobs();
+      useJobProgressStore.getState().resetProgress();
+      if (queryClient) void queryClient.resetQueries();
+      onComplete?.(finalName);
+      const ui = useUIStore.getState();
+      ui.setSelectedProject(meta.id, meta);
+      ui.setActiveStage('ingest', 'profile');
+      showToast.success('Loaded sample project "fake_1000" (1,000 rows).');
+      handleClose();
+    } catch (err: unknown) {
+      if (mountedRef.current) showToast.problem('Failed to launch sample project', err);
+    } finally {
+      if (mountedRef.current) setLaunchingSample(false);
+    }
+  };
 
   const handleNext = () => {
     if (step < SCREENS.length - 1) { setStep((s) => s + 1); return; }
@@ -189,17 +262,33 @@ export const IntroDialog: React.FC<IntroDialogProps> = ({ isOpen: propOpen, onCl
               </button>
             ))}
           </div>
-          <Button
-            size="xs"
-            onClick={handleNext}
-            rightSection={step < 3
-              ? <ArrowRight className="w-3.5 h-3.5" />
-              : undefined}
-          >
-            {step < 3
-              ? 'Next'
-              : 'Calibrate & Start'}
-          </Button>
+          <div className="flex items-center gap-2">
+            {step === 3 && (
+              <Button
+                variant="light"
+                size="xs"
+                data-testid="intro-try-sample-btn"
+                loading={launchingSample}
+                disabled={status !== 'online' || !client}
+                leftSection={<Rocket className="w-3.5 h-3.5" aria-hidden="true" />}
+                onClick={() => void handleLaunchSample()}
+              >
+                Try Sample Project (fake_1000)
+              </Button>
+            )}
+            <Button
+              size="xs"
+              disabled={launchingSample}
+              onClick={handleNext}
+              rightSection={step < 3
+                ? <ArrowRight className="w-3.5 h-3.5" />
+                : undefined}
+            >
+              {step < 3
+                ? 'Next'
+                : 'Calibrate & Start'}
+            </Button>
+          </div>
         </div>
       </div>
     </Modal>

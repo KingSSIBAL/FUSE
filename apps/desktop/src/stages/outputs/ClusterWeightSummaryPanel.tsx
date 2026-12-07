@@ -1,5 +1,6 @@
-import React, { useMemo } from 'react';
-import { Paper, SimpleGrid, Stack, Table, Text } from '@mantine/core';
+import React, { useMemo, useRef } from 'react';
+import { Badge, Group, Paper, SimpleGrid, Stack, Table, Text } from '@mantine/core';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import type { ClusterSummaryItem } from '@/api/generated/model';
 import { CLUSTER_PAGE_SIZE, type ClusterMetrics } from '@/features/dashboard/ClusterExplorer';
 import { formatInt, formatWeight } from '@/lib/format';
@@ -66,6 +67,39 @@ export function ClusterWeightSummaryPanel({
     };
   }, [clusterMetrics, rows.length, weighted]);
 
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const isVirt = weighted.length > 20;
+  const virtualizer = useVirtualizer({
+    count: weighted.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 34,
+    overscan: 6,
+    enabled: isVirt,
+    initialRect: { width: 800, height: 320 },
+  });
+  const virtualItems = isVirt ? virtualizer.getVirtualItems() : [];
+  const totalSize = isVirt ? virtualizer.getTotalSize() : 0;
+  const topPad = virtualItems[0]?.start ?? 0;
+  const bottomPad = Math.max(0, totalSize - (virtualItems[virtualItems.length - 1]?.end ?? 0));
+
+  const renderWeightRow = (r: ClusterWeightSummaryRow) => (
+    <Table.Tr key={r.cluster_id}>
+      <Table.Td ff="monospace">{r.cluster_id}</Table.Td>
+      <Table.Td ta="right" ff="monospace" className="tabular-nums">
+        {formatInt(r.size)}
+      </Table.Td>
+      <Table.Td ta="right" ff="monospace" className="tabular-nums">
+        {formatWeight(r.min_weight)}
+      </Table.Td>
+      <Table.Td ta="right" ff="monospace" className="tabular-nums">
+        {formatWeight(r.mean_weight)}
+      </Table.Td>
+      <Table.Td ta="right" ff="monospace" className="tabular-nums">
+        {formatWeight(r.max_weight)}
+      </Table.Td>
+    </Table.Tr>
+  );
+
   return (
     <Stack gap="sm">
       <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="sm" data-testid="cluster-weight-summary-cards">
@@ -88,39 +122,56 @@ export function ClusterWeightSummaryPanel({
       </SimpleGrid>
       {weighted.length > 0 && (
         <Paper withBorder p="sm" data-testid="cluster-weight-summary-table">
-          <Text size="xs" fw={600} mb="xs">
-            Cluster match weight summaries
-          </Text>
-          <Table striped highlightOnHover withTableBorder fz="xs">
-            <Table.Thead>
-              <Table.Tr>
-                <Table.Th>Cluster ID</Table.Th>
-                <Table.Th ta="right">Size</Table.Th>
-                <Table.Th ta="right">Min weight</Table.Th>
-                <Table.Th ta="right">Mean weight</Table.Th>
-                <Table.Th ta="right">Max weight</Table.Th>
-              </Table.Tr>
-            </Table.Thead>
-            <Table.Tbody>
-              {weighted.slice(0, 50).map((r) => (
-                <Table.Tr key={r.cluster_id}>
-                  <Table.Td ff="monospace">{r.cluster_id}</Table.Td>
-                  <Table.Td ta="right" ff="monospace" className="tabular-nums">
-                    {formatInt(r.size)}
-                  </Table.Td>
-                  <Table.Td ta="right" ff="monospace" className="tabular-nums">
-                    {formatWeight(r.min_weight)}
-                  </Table.Td>
-                  <Table.Td ta="right" ff="monospace" className="tabular-nums">
-                    {formatWeight(r.mean_weight)}
-                  </Table.Td>
-                  <Table.Td ta="right" ff="monospace" className="tabular-nums">
-                    {formatWeight(r.max_weight)}
-                  </Table.Td>
+          <Group justify="space-between" mb="xs">
+            <Text size="xs" fw={600}>
+              Cluster match weight summaries
+            </Text>
+            <Badge size="xs" variant="light" color="gray" className="tabular-nums">
+              {formatInt(weighted.length)} cluster{weighted.length === 1 ? '' : 's'}
+            </Badge>
+          </Group>
+          <div
+            ref={scrollRef}
+            // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
+            tabIndex={0}
+            role="region"
+            aria-label="Cluster match weight summaries"
+            className="max-h-[340px] overflow-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+          >
+            <Table striped highlightOnHover withTableBorder fz="xs">
+              <Table.Thead className="sticky top-0 z-10 bg-background/95">
+                <Table.Tr>
+                  <Table.Th>Cluster ID</Table.Th>
+                  <Table.Th ta="right">Size</Table.Th>
+                  <Table.Th ta="right">Min weight</Table.Th>
+                  <Table.Th ta="right">Mean weight</Table.Th>
+                  <Table.Th ta="right">Max weight</Table.Th>
                 </Table.Tr>
-              ))}
-            </Table.Tbody>
-          </Table>
+              </Table.Thead>
+              <Table.Tbody>
+                {isVirt && virtualItems.length > 0 ? (
+                  <>
+                    {topPad > 0 && (
+                      <tr style={{ height: `${topPad}px` }} aria-hidden="true">
+                        <td colSpan={5} />
+                      </tr>
+                    )}
+                    {virtualItems.map((v) => {
+                      const r = weighted[v.index];
+                      return r ? renderWeightRow(r) : null;
+                    })}
+                    {bottomPad > 0 && (
+                      <tr style={{ height: `${bottomPad}px` }} aria-hidden="true">
+                        <td colSpan={5} />
+                      </tr>
+                    )}
+                  </>
+                ) : (
+                  (isVirt ? weighted.slice(0, 30) : weighted).map(renderWeightRow)
+                )}
+              </Table.Tbody>
+            </Table>
+          </div>
         </Paper>
       )}
     </Stack>

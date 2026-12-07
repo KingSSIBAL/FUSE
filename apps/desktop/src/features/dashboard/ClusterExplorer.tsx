@@ -28,7 +28,7 @@ import {
 import { MaxstConfidenceValue, SuspiciousClustersSection } from './SuspiciousClustersSection';
 
 export { CLUSTER_PAGE_SIZE };
-export type { ClusterMetrics, ClusterSummaryRow };
+export type { ClusterMetrics };
 
 export function ClusterExplorer({
   modelVersion,

@@ -26,8 +26,9 @@ pub use diagnostics::{
 pub use ipc::export_ts_bindings;
 pub use ipc::{export_diagnostics_bundle, get_engine_endpoint, restart_engine, specta_builder};
 pub use paths::{
-    configure_webview2_env, find_drop_in_webview2_dir, resolve_data_dir, resolve_env_or_config_dir,
-    resolve_logs_dir, resolve_python_path, resolve_resources_dir,
+    configure_webview2_env, detect_portable_root, find_drop_in_webview2_dir, resolve_data_dir,
+    resolve_env_or_config_dir, resolve_logs_dir, resolve_portable_data_dir, resolve_python_path,
+    resolve_resources_dir, PORTABLE_FLAG_FILE,
 };
 pub use sidecar_http::{
     cancel_and_drain_jobs, fetch_active_jobs, try_fetch_active_jobs, ActiveJobSummary,
@@ -100,12 +101,16 @@ pub fn run() {
     let close_guard = Arc::new(CloseGuardState::default());
 
     let specta = specta_builder::<tauri::Wry>();
-    let app = tauri::Builder::default()
+    let portable_mode = resolve_portable_data_dir().is_some();
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             focus_main_window(app);
         }))
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(tauri_plugin_dialog::init());
+    if !portable_mode {
+        builder = builder.plugin(tauri_plugin_window_state::Builder::default().build());
+    }
+    let app = builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(AppState::default())
         .on_window_event(move |window, event| {

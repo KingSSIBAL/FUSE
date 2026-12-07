@@ -7,8 +7,38 @@ use crate::diagnostics;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Marker file beside `FUSE.exe` that activates self-contained portable mode.
+pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
+
+/// Detect portable mode from an executable path by checking for a sibling `portable.flag` file.
+/// Returns `Some(<exe_dir>)` when `portable.flag` exists as a regular file beside `exe_path`.
+#[must_use]
+pub fn detect_portable_root(exe_path: &Path) -> Option<PathBuf> {
+    let dir = exe_path.parent()?;
+    dir.join(PORTABLE_FLAG_FILE)
+        .is_file()
+        .then(|| dir.to_path_buf())
+}
+
+/// Resolve the portable `<root>/data` directory when portable mode is active.
+///
+/// Checks `FUSE_PORTABLE_DIR` (test seam / explicit portable root override) first, then checks
+/// for a `portable.flag` sibling to `std::env::current_exe()`.
+#[must_use]
+pub fn resolve_portable_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var("FUSE_PORTABLE_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+    {
+        return Some(dir.join("data"));
+    }
+    let exe = std::env::current_exe().ok()?;
+    detect_portable_root(&exe).map(|root| root.join("data"))
+}
+
 /// Resolve a FUSE directory from `var` when set and non-empty, falling back to
-/// `<config_dir|temp_dir>/<rel...>`.
+/// `<portable_root>/data/<sub...>` in portable mode or `<config_dir|temp_dir>/<rel...>` otherwise.
 #[must_use]
 pub fn resolve_env_or_config_dir(var: &str, rel: &[&str]) -> PathBuf {
     std::env::var(var)
@@ -16,6 +46,13 @@ pub fn resolve_env_or_config_dir(var: &str, rel: &[&str]) -> PathBuf {
         .filter(|v| !v.trim().is_empty())
         .map_or_else(
             || {
+                if let Some(mut portable_data) = resolve_portable_data_dir() {
+                    let sub = rel.strip_prefix(&["FUSE"]).unwrap_or(rel);
+                    for segment in sub {
+                        portable_data.push(segment);
+                    }
+                    return portable_data;
+                }
                 let mut base = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
                 for segment in rel {
                     base.push(segment);
@@ -26,7 +63,8 @@ pub fn resolve_env_or_config_dir(var: &str, rel: &[&str]) -> PathBuf {
         )
 }
 
-/// Resolve the FUSE logs directory (`FUSE_LOG_DIR` -> `%APPDATA%\FUSE\logs` -> `%TEMP%\FUSE\logs`).
+/// Resolve the FUSE logs directory (`FUSE_LOG_DIR` -> `<exe_dir>/data/logs` in portable mode ->
+/// `%APPDATA%\FUSE\logs` -> `%TEMP%\FUSE\logs`).
 #[must_use]
 pub fn resolve_logs_dir() -> PathBuf {
     let dir = resolve_env_or_config_dir("FUSE_LOG_DIR", &["FUSE", "logs"]);
@@ -34,10 +72,15 @@ pub fn resolve_logs_dir() -> PathBuf {
     dir
 }
 
-/// Resolve the FUSE data directory (`FUSED_DATA_DIR` -> `%APPDATA%\FUSE` -> `%TEMP%\FUSE`).
+/// Resolve the FUSE data directory (`FUSED_DATA_DIR` -> `<exe_dir>/data` in portable mode ->
+/// `%APPDATA%\FUSE` -> `%TEMP%\FUSE`).
 #[must_use]
 pub fn resolve_data_dir() -> PathBuf {
-    resolve_env_or_config_dir("FUSED_DATA_DIR", &["FUSE"])
+    let dir = resolve_env_or_config_dir("FUSED_DATA_DIR", &["FUSE"]);
+    if resolve_portable_data_dir().is_some() {
+        let _ = fs::create_dir_all(&dir);
+    }
+    dir
 }
 
 fn resolve_release_python_path(exe: Option<&Path>) -> PathBuf {
