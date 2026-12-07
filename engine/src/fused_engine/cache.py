@@ -1,14 +1,150 @@
+import datetime
+import decimal
+import enum
+import pathlib
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import wraps
 from hashlib import blake2s
 from inspect import Parameter, iscoroutinefunction, signature
-from typing import Any, TypeVar, cast
+from typing import Any, NoReturn, TypeVar, cast
 
+from pydantic import BaseModel
 from starlette.responses import Response as R
+
+
+def _reject_mutation(*_args: Any, **_kwargs: Any) -> NoReturn:
+    raise TypeError("Cached payload is read-only")
+
+
+class _FrozenDict(dict[Any, Any]):
+    """Read-only dict subclass natively serialized by orjson and pydantic_core without copy overhead."""
+
+    _needs_thaw: bool = False
+
+    def __init__(self, items: Any = (), *, needs_thaw: bool = False) -> None:
+        super().__init__(items)
+        self._needs_thaw = needs_thaw
+
+    __setitem__ = _reject_mutation
+    __delitem__ = _reject_mutation
+    pop = _reject_mutation
+    popitem = _reject_mutation
+    clear = _reject_mutation
+    update = _reject_mutation
+    setdefault = _reject_mutation
+    __ior__ = _reject_mutation
+
+    def __copy__(self) -> dict[Any, Any]:
+        return dict(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[Any, Any]:
+        return {deepcopy(k, memo): deepcopy(v, memo) for k, v in self.items()}
+
+
+class _FrozenList(list[Any]):
+    """Read-only list subclass natively serialized by orjson and pydantic_core without copy overhead."""
+
+    _needs_thaw: bool = False
+
+    def __init__(self, items: Any = (), *, needs_thaw: bool = False) -> None:
+        super().__init__(items)
+        self._needs_thaw = needs_thaw
+
+    __setitem__ = _reject_mutation
+    __delitem__ = _reject_mutation
+    append = _reject_mutation
+    extend = _reject_mutation
+    insert = _reject_mutation
+    pop = _reject_mutation
+    remove = _reject_mutation
+    clear = _reject_mutation
+    reverse = _reject_mutation
+    sort = _reject_mutation
+    __iadd__ = _reject_mutation
+    __imul__ = _reject_mutation
+
+    def __copy__(self) -> list[Any]:
+        return list(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> list[Any]:
+        return [deepcopy(v, memo) for v in self]
+
+
+@dataclass(frozen=True, slots=True)
+class _MutableBox:
+    value: Any
+
+
+_IMMUTABLE_PASSTHROUGH = (
+    type(None),
+    bool,
+    int,
+    float,
+    str,
+    bytes,
+    frozenset,
+    datetime.datetime,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+    decimal.Decimal,
+    uuid.UUID,
+    enum.Enum,
+    pathlib.PurePath,
+    _FrozenDict,
+    _FrozenList,
+)
+
+
+def _value_needs_thaw(val: Any) -> bool:
+    if isinstance(val, (BaseModel, _MutableBox)):
+        return True
+    if isinstance(val, (_FrozenDict, _FrozenList)):
+        return val._needs_thaw
+    return isinstance(val, tuple) and any(_value_needs_thaw(x) for x in val)
+
+
+def _freeze_for_cache(val: Any) -> Any:
+    if isinstance(val, _IMMUTABLE_PASSTHROUGH):
+        return val
+    if type(val) is dict:
+        frozen_items = {k: _freeze_for_cache(v) for k, v in val.items()}
+        return _FrozenDict(frozen_items, needs_thaw=any(_value_needs_thaw(v) for v in frozen_items.values()))
+    if type(val) is list:
+        frozen_list = [_freeze_for_cache(v) for v in val]
+        return _FrozenList(frozen_list, needs_thaw=any(_value_needs_thaw(v) for v in frozen_list))
+    if type(val) is tuple:
+        return tuple(_freeze_for_cache(v) for v in val)
+    if isinstance(val, BaseModel):
+        frozen_fields = {k: _freeze_for_cache(v) for k, v in val.__dict__.items()}
+        return type(val).model_construct(_fields_set=set(val.model_fields_set), **frozen_fields)
+    return _MutableBox(deepcopy(val))
+
+
+def _thaw_from_cache(val: Any) -> Any:
+    if isinstance(val, _MutableBox):
+        return deepcopy(val.value)
+    if isinstance(val, BaseModel):
+        thawed_fields = {k: _thaw_from_cache(v) for k, v in val.__dict__.items()}
+        return type(val).model_construct(_fields_set=set(val.model_fields_set), **thawed_fields)
+    if isinstance(val, _FrozenDict):
+        if not val._needs_thaw:
+            return val
+        return _FrozenDict({k: _thaw_from_cache(v) for k, v in val.items()}, needs_thaw=True)
+    if isinstance(val, _FrozenList):
+        if not val._needs_thaw:
+            return val
+        return _FrozenList((_thaw_from_cache(x) for x in val), needs_thaw=True)
+    if isinstance(val, tuple) and any(_value_needs_thaw(x) for x in val):
+        return tuple(_thaw_from_cache(x) for x in val)
+    return val
+
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 _MAX_CACHE_SIZE = 256
@@ -80,7 +216,7 @@ def _cache_lookup(kb: Any, ns: str, fn: Any, a: tuple[Any, ...], kw: dict[str, A
         if e is not None and time.monotonic() < e[0]:
             _CACHE.move_to_end(k)
             r["x-fuse-cache"] = r["x-fastapi-cache"] = "HIT"
-            return k, gen, ns_gen, True, deepcopy(e[1])
+            return k, gen, ns_gen, True, _thaw_from_cache(e[1])
         _CACHE.pop(k, None)
     r["x-fuse-cache"] = r["x-fastapi-cache"] = "MISS"
     return k, gen, ns_gen, False, None
@@ -89,7 +225,7 @@ def _cache_lookup(kb: Any, ns: str, fn: Any, a: tuple[Any, ...], kw: dict[str, A
 def _cache_store(ns: str, expire: Any, k: str, gen: int, ns_gen: int, val: Any) -> Any:
     with _LOCK:
         if gen == _GEN and ns_gen == _NS_GEN.get(ns, 0):
-            _CACHE[k] = (time.monotonic() + expire if expire is not None else 9e18, deepcopy(val))
+            _CACHE[k] = (time.monotonic() + expire if expire is not None else 9e18, _freeze_for_cache(val))
             _CACHE.move_to_end(k)
             while len(_CACHE) > _MAX_CACHE_SIZE:
                 _CACHE.popitem(last=False)

@@ -885,3 +885,50 @@ def test_w4_f042_f043_f044_f049_f081_infra_and_lint_regressions() -> None:
     for css_name in ("styles.css", "article.css", "labs.css", "responsive.css"):
         css_lines = (_REPO_ROOT / "site/assets" / css_name).read_text(encoding="utf-8").splitlines()
         assert 0 < len(css_lines) <= 550, f"site/assets/{css_name} has {len(css_lines)} lines"
+
+
+def test_f080_eager_bundle_budget_runtime_footprint_and_ci_pr_gates(tmp_path: Path) -> None:
+    """Verify F-080 eager JS modulepreload ceiling, runtime footprint gate, and verify-py PR budget gates."""
+    drift = _load_tool("fuse_test_check_drift_f080", "check_drift.py")
+    dist = tmp_path / "apps/desktop/dist"
+    assets = dist / "assets"
+    assets.mkdir(parents=True)
+    (assets / "index-main.js").write_bytes(b"a" * (150 * 1024))
+    (assets / "vendor-ui.js").write_bytes(b"b" * (400 * 1024))
+    (dist / "index.html").write_text(
+        "<!doctype html><html><head>"
+        '<script type="module" src="/assets/index-main.js"></script>'
+        '<link rel="modulepreload" href="/assets/vendor-ui.js">'
+        '<link rel="stylesheet" href="/assets/index.css">'
+        "</head><body></body></html>",
+        encoding="utf-8",
+    )
+    drift.check_bundle_budget(tmp_path)
+
+    # Eager preload bloat (>= 900 KB) must fail even when index-*.js stays < 300 KB
+    (assets / "vendor-bloat.js").write_bytes(b"c" * (400 * 1024))
+    (dist / "index.html").write_text(
+        '<script type="module" src="/assets/index-main.js"></script>'
+        '<link rel="modulepreload" href="/assets/vendor-ui.js">'
+        '<link rel="modulepreload" href="/assets/vendor-bloat.js">',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match=r"Total eager JS bundle.*>= 900 KB"):
+        drift.check_bundle_budget(tmp_path)
+
+    # Missing referenced eager JS asset must fail closed
+    (dist / "index.html").write_text('<link rel="modulepreload" href="/assets/missing.js">', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Missing or invalid eager JS asset"):
+        drift.check_bundle_budget(tmp_path)
+
+    # Runtime dependency footprint gate passes on live repo and enforces ceiling
+    live_bytes = drift.check_runtime_footprint(_REPO_ROOT)
+    assert 0 < live_bytes <= drift.RUNTIME_FOOTPRINT_CEILING_BYTES
+    with pytest.raises(RuntimeError, match="Runtime dependency footprint"):
+        drift.check_runtime_footprint(_REPO_ROOT, ceiling_bytes=1024)
+
+    # verify-py PR workflow runs cold-start and runtime footprint gates
+    ci_wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    py_runs = "\n".join(str(s.get("run", "")) for s in ci_wf["jobs"]["verify-py"]["steps"])
+    assert '-m "cold_start"' in py_runs
+    assert "check_drift.py --runtime-footprint" in py_runs

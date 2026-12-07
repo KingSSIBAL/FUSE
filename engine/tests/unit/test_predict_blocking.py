@@ -1672,3 +1672,57 @@ def test_m03_review_pool_pair_id_tiebreaker_and_l01_atomic_link_type(
     pred_mod.write_pool_link_type(pool_file, "link_and_dedupe", seed=99)
     assert meta_path.read_text(encoding="utf-8") == "link_only|42"
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_f079_estimate_predict_resources_uses_calibration_and_honors_override(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify F-079: estimate_predict_resources reads cfg['calibration'] / governor.calibrate_hardware() while honoring explicit bytes_per_pair."""
+    from fused_engine.governor import CalibrationResult, MemoryGovernor
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE p_cal (unique_id INT, sn VARCHAR); INSERT INTO p_cal VALUES (1,'A'),(2,'A');")
+    monkeypatch.setattr(bc, "count_comparisons", lambda **_kw: [SimpleNamespace(cumulative_pair_count=200_000)])
+
+    gov = MemoryGovernor()
+    monkeypatch.setattr(
+        gov,
+        "calibrate_hardware",
+        lambda *_a, **_kw: CalibrationResult(
+            pairs_per_sec=100_000.0, bytes_per_pair=48.0, duration_ms=1.0, calibrated_at="2026-12-07T00:00:00Z"
+        ),
+    )
+    persisted_store = SimpleNamespace(
+        governor=gov, read_config=lambda: {"calibration": {"bytes_per_pair": 64.0, "pairs_per_sec": 50_000.0}}
+    )
+    est_persisted = pred_mod.estimate_predict_resources(
+        con, "p_cal", ["l.sn = r.sn"], disk_free_bytes=10**12, store=persisted_store
+    )
+    assert est_persisted.projected_disk_bytes == 200_000 * 64
+    assert est_persisted.estimated_duration_s == pytest.approx(4.0)
+
+    # Explicit bytes_per_pair override wins over calibration while duration still uses calibrated pairs_per_sec
+    est_override = pred_mod.estimate_predict_resources(
+        con, "p_cal", ["l.sn = r.sn"], disk_free_bytes=10**12, bytes_per_pair=120, store=persisted_store
+    )
+    assert est_override.projected_disk_bytes == 200_000 * 120
+    assert est_override.estimated_duration_s == pytest.approx(4.0)
+
+    # Missing or invalid persisted calibration falls back to store.governor.calibrate_hardware()
+    live_cal_store = SimpleNamespace(
+        governor=gov, read_config=lambda: {"calibration": {"bytes_per_pair": -5, "pairs_per_sec": True}}
+    )
+    est_live = pred_mod.estimate_predict_resources(
+        con, "p_cal", ["l.sn = r.sn"], disk_free_bytes=10**12, store=live_cal_store
+    )
+    assert est_live.projected_disk_bytes == 200_000 * 48
+    assert est_live.estimated_duration_s == pytest.approx(2.0)
+
+    # Duck-typed store with calibrate_hardware only (no resolve_calibration_rates)
+    duck_gov = SimpleNamespace(calibrate_hardware=lambda: SimpleNamespace(bytes_per_pair=32.0, pairs_per_sec=25_000.0))
+    duck_store = SimpleNamespace(governor=duck_gov, read_config=dict)
+    est_duck = pred_mod.estimate_predict_resources(
+        con, "p_cal", ["l.sn = r.sn"], disk_free_bytes=10**12, store=duck_store
+    )
+    assert est_duck.projected_disk_bytes == 200_000 * 32
+    assert est_duck.estimated_duration_s == pytest.approx(8.0)

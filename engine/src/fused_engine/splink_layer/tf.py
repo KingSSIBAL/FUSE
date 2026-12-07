@@ -33,7 +33,38 @@ from . import _compat as _c
 
 type _Con = duckdb.DuckDBPyConnection
 _INMEM_TF_SIGS: weakref.WeakKeyDictionary[Any, dict[str, str]] = weakref.WeakKeyDictionary()
+_TABLE_MUTATION_GEN: weakref.WeakKeyDictionary[Any, dict[str, int]] = weakref.WeakKeyDictionary()
 _SELECT_MODS = ("joins", "where", "group", "having", "limit", "offset", "sample", "distinct")
+
+
+def track_table_mutation(con: _Con, table_name: str) -> int:
+    """Bump the per-connection metadata version for `table_name` so cached TF signatures invalidate in O(1)."""
+    raw = getattr(con, "_raw", con)
+    key = unquote_identifier(table_name).lower()
+    with contextlib.suppress(TypeError):
+        gens = _TABLE_MUTATION_GEN.setdefault(raw, {})
+        gens[key] = gens.get(key, 0) + 1
+        return gens[key]
+    return 0
+
+
+def invalidate_tf_cache(con: _Con, table_name: str | None = None) -> None:
+    """Invalidate cached TF signatures on `con` for one table or globally in O(1)."""
+    raw = getattr(con, "_raw", con)
+    with contextlib.suppress(TypeError):
+        if cached := _INMEM_TF_SIGS.get(raw):
+            cached.clear()
+        gens = _TABLE_MUTATION_GEN.setdefault(raw, {})
+        key = "*" if table_name is None else unquote_identifier(table_name).lower()
+        gens[key] = gens.get(key, 0) + 1
+
+
+def _table_mutation_gen(con: _Con, tbl_low: str) -> tuple[int, int]:
+    raw = getattr(con, "_raw", con)
+    with contextlib.suppress(TypeError):
+        gens = _TABLE_MUTATION_GEN.get(raw) or {}
+        return gens.get("*", 0), gens.get(tbl_low, 0)
+    return 0, 0
 
 
 def tf_table_name(column: str) -> str:
@@ -220,23 +251,103 @@ def _parquet_view_fingerprint(tbl: str, col: str, view_sqls: Mapping[str, str]) 
     return None
 
 
-def _table_col_fingerprint(
-    con: _Con, tbl: str, col: str, qc: str, view_sqls: Mapping[str, str]
+def _load_table_meta(con: _Con) -> dict[str, tuple[int, int, str]]:
+    with contextlib.suppress(Exception):
+        rows = con.execute(
+            "SELECT table_name, table_oid, estimated_size, sql FROM duckdb_tables() WHERE NOT internal"
+        ).fetchall()
+        return {str(n).lower(): (int(oid or 0), int(est or 0), str(sql or "")) for n, oid, est, sql in rows if n}
+    return {}
+
+
+def _storage_col_meta(con: _Con, tbl: str, col_low: str) -> tuple[list[tuple[int, int, str, str, bool]], bool]:
+    with contextlib.suppress(Exception):
+        rows = con.execute(
+            "SELECT row_group_id, count, compression, stats, has_updates FROM pragma_storage_info(?) WHERE lower(column_name) = ?",
+            [tbl, col_low],
+        ).fetchall()
+        rg = [(int(r[0]), int(r[1]), str(r[2]), str(r[3]), bool(r[4])) for r in rows]
+        return rg, any(item[4] for item in rg)
+    return [], False
+
+
+def _base_table_col_fingerprint(
+    con: _Con, tbl: str, col: str, meta: tuple[int, int, str], gen: tuple[int, int]
 ) -> tuple[int, int, str]:
-    if (pq_fp := _parquet_view_fingerprint(tbl, col, view_sqls)) is not None:
-        return pq_fp
-    qt = escape_identifier(tbl)
-    try:
-        row = con.execute(
-            f"SELECT COUNT(*), COUNT({qc}), COALESCE(SUM(CAST(hash({qc}) AS HUGEINT)), 0)::VARCHAR FROM {qt}"  # noqa: S608
-        ).fetchone()
-        if row is not None:
-            return int(row[0] or 0), int(row[1] or 0), str(row[2] or "0")
-    except Exception:
-        row = con.execute(f"SELECT COUNT(*), COUNT({qc}) FROM {qt}").fetchone()  # noqa: S608
-        if row is not None:
-            return int(row[0] or 0), int(row[1] or 0), tbl
-    return 0, 0, tbl
+    table_oid, est_size, ddl_sql = meta
+    rg_meta, has_updates = _storage_col_meta(con, tbl, col.lower())
+    if has_updates:
+        # DuckDB pragma_storage_info only exposes a boolean has_updates flag (not an update counter),
+        # so bypass TF caching on in-place UPDATED/DELETED tables rather than risking stale TF weights.
+        return est_size, est_size, f"dirty:{uuid.uuid4().hex}"
+    payload = json.dumps(
+        {"oid": table_oid, "est": est_size, "sql": ddl_sql, "rg": rg_meta, "gen": list(gen)}, sort_keys=True
+    )
+    return est_size, est_size, hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _extract_view_ref_tables(ddl: str) -> list[str]:
+    with contextlib.suppress(Exception):
+        ast = sqlglot.parse_one(ddl, read="duckdb")
+        ctes = {cte.alias_or_name.lower() for cte in ast.find_all(exp.CTE) if cte.alias_or_name}
+        refs = {t.name for t in ast.find_all(exp.Table) if t.name and t.name.lower() not in ctes}
+        return sorted(refs)
+    return []
+
+
+def _relation_describe_sig(con: _Con, tbl: str) -> list[tuple[str, str]]:
+    with contextlib.suppress(Exception):
+        qt = escape_identifier(tbl)
+        return [(str(r[0]).lower(), str(r[1])) for r in con.execute(f"DESCRIBE {qt}").fetchall()]
+    return []
+
+
+def _complex_view_fingerprint(
+    con: _Con,
+    tbl: str,
+    col: str,
+    qc: str,
+    view_sqls: Mapping[str, str],
+    table_meta: Mapping[str, tuple[int, int, str]],
+    gen: tuple[int, int],
+    visited: frozenset[str],
+) -> tuple[int, int, str]:
+    tbl_low = unquote_identifier(tbl).lower()
+    ddl = view_sqls[tbl_low]
+    next_seen = visited | {tbl_low}
+    ref_fps = [
+        [ref.lower(), list(_table_col_fingerprint(con, ref, col, qc, view_sqls, table_meta, next_seen))]
+        for ref in _extract_view_ref_tables(ddl)
+        if ref.lower() not in next_seen
+    ]
+    payload = json.dumps(
+        {"view": tbl_low, "sql": ddl, "schema": _relation_describe_sig(con, tbl), "refs": ref_fps, "gen": list(gen)},
+        sort_keys=True,
+    )
+    return 0, 0, hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _table_col_fingerprint(
+    con: _Con,
+    tbl: str,
+    col: str,
+    qc: str,
+    view_sqls: Mapping[str, str],
+    table_meta: Mapping[str, tuple[int, int, str]] | None = None,
+    visited: frozenset[str] = frozenset(),
+) -> tuple[int, int, str]:
+    tbl_clean = unquote_identifier(tbl)
+    tbl_low = tbl_clean.lower()
+    gen = _table_mutation_gen(con, tbl_low)
+    if (pq_fp := _parquet_view_fingerprint(tbl_clean, col, view_sqls)) is not None:
+        return (pq_fp[0], pq_fp[1], f"{pq_fp[2]}:{gen[0]}:{gen[1]}") if any(gen) else pq_fp
+    tmeta = _load_table_meta(con) if table_meta is None else table_meta
+    if (meta := tmeta.get(tbl_low)) is not None:
+        return _base_table_col_fingerprint(con, tbl_clean, col, meta, gen)
+    if tbl_low in view_sqls:
+        return _complex_view_fingerprint(con, tbl_clean, col, qc, view_sqls, tmeta, gen, visited)
+    # Ephemeral registered relations (con.register) have no catalog OID/storage metadata; bypass cache safely.
+    return 0, 0, f"unregistered:{uuid.uuid4().hex}"
 
 
 def _load_view_sqls(con: _Con) -> dict[str, str]:
@@ -252,7 +363,8 @@ def _load_view_sqls(con: _Con) -> dict[str, str]:
 def _compute_tf_signature(con: _Con, tbl_list: Sequence[str], col: str) -> str:
     qc = escape_identifier(col)
     view_sqls = _load_view_sqls(con)
-    fps = sorted(_table_col_fingerprint(con, t, col, qc, view_sqls) for t in tbl_list)
+    table_meta = _load_table_meta(con)
+    fps = sorted(_table_col_fingerprint(con, t, col, qc, view_sqls, table_meta) for t in tbl_list)
     raw = json.dumps({"col": col.lower(), "n": len(tbl_list), "fps": fps}, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 

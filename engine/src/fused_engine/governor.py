@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 from contextlib import suppress
@@ -9,17 +10,29 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import gettempdir
 from time import gmtime, perf_counter, strftime
-from typing import TYPE_CHECKING, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import psutil
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     import duckdb
 
 LOW_MEMORY_THRESHOLD_BYTES: int = 600 << 20
 MIN_DUCKDB_MEMORY_BYTES: int = 256 << 20
+DEFAULT_BYTES_PER_PAIR: float = 80.0
+DEFAULT_PAIRS_PER_SEC: float = 10_000.0
+
+
+def _positive_finite_float(raw: Any) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    with suppress(TypeError, ValueError):
+        val = float(raw)
+        if math.isfinite(val) and val > 0.0:
+            return val
+    return None
 
 
 class MemoryInfo(NamedTuple):
@@ -121,6 +134,22 @@ class MemoryGovernor:
         finally:
             if con is None:
                 conn.close()
+
+    def resolve_calibration_rates(
+        self,
+        persisted: Mapping[str, Any] | None = None,
+        *,
+        default_bytes_per_pair: float = DEFAULT_BYTES_PER_PAIR,
+        default_pairs_per_sec: float = DEFAULT_PAIRS_PER_SEC,
+    ) -> tuple[float, float]:
+        bpp = _positive_finite_float(persisted.get("bytes_per_pair")) if persisted else None
+        pps = _positive_finite_float(persisted.get("pairs_per_sec")) if persisted else None
+        if bpp is None or pps is None:
+            cal = _safe_call(self.calibrate_hardware, None)
+            if cal is not None:
+                bpp = bpp if bpp is not None else _positive_finite_float(cal.bytes_per_pair)
+                pps = pps if pps is not None else _positive_finite_float(cal.pairs_per_sec)
+        return (bpp if bpp is not None else default_bytes_per_pair, pps if pps is not None else default_pairs_per_sec)
 
     def is_low_memory(self, threshold_bytes: int = LOW_MEMORY_THRESHOLD_BYTES) -> bool:
         return bool(self.get_memory_info().available_bytes < threshold_bytes)
