@@ -169,10 +169,6 @@ def retriable_uow(
     return decorator
 
 
-# ponytail: keep with_db_retry alias until Wave 4C routers/modules migrate to retriable_uow
-with_db_retry = retriable_uow
-
-
 @retriable_uow()
 def backup_sqlite(engine: Engine, backup_path: Path | str) -> None:
     if str(backup_path) == ":memory:":

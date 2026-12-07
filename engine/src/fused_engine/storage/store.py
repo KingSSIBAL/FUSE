@@ -354,9 +354,6 @@ class ProjectStore:
     def update_table_count(self, table_name: str, row_count: int) -> None:
         _meta_ops.update_table_count(self, table_name, row_count)
 
-    # ponytail: keep set_table_count alias until Wave 4C callers standardize on update_table_count
-    set_table_count = update_table_count
-
     def clear_table_counts(self, *table_names: str) -> None:
         _meta_ops.clear_table_counts(self, *table_names)
 

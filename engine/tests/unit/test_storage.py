@@ -1631,7 +1631,7 @@ def _in_mem_session_nested_worker(st: ProjectStore, barrier: threading.Barrier) 
     for i in range(20):
         with st.get_sqlite_session() as sess:
             sess.add(mdl.AuditLog(actor="mem", action="nested", target=str(i)))
-            st.set_table_count("labels", i)
+            st.update_table_count("labels", i)
             _ = st.read_config()
             st.get_duckdb_cursor().close()
 
