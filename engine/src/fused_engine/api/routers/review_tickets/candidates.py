@@ -159,6 +159,34 @@ def _anchor_where(
     return "(" + " OR ".join(parts) + ")", params, anc_match_ids
 
 
+def _build_candidate_order_sql(
+    id_l: str,
+    id_r: str,
+    sl_col: str | None,
+    sr_col: str | None,
+    anc_col: str | None,
+    mw_col: str | None,
+    anc_match_ids: list[str],
+) -> tuple[str, list[Any]]:
+    order_parts, order_params = list[str](), list[Any]()
+    if anc_col:
+        order_parts.append(
+            f"(CASE WHEN CAST({escape_identifier(anc_col)} AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[])) THEN 0 ELSE 1 END) ASC"
+        )
+        order_params.append(anc_match_ids)
+    if mw_col:
+        order_parts.append(f"{escape_identifier(mw_col)} DESC NULLS LAST")
+    for col_expr in (
+        id_l,
+        id_r,
+        escape_identifier(sl_col) if sl_col else None,
+        escape_identifier(sr_col) if sr_col else None,
+    ):
+        if col_expr is not None:
+            order_parts.append(f"CAST({col_expr} AS VARCHAR) ASC NULLS FIRST")
+    return f" ORDER BY {', '.join(order_parts)}", order_params
+
+
 def _build_candidate_query_clauses(
     raw_cols: list[str],
     lookup_ids: list[str],
@@ -193,15 +221,8 @@ def _build_candidate_query_clauses(
             parts.insert(0, f"CAST({escape_identifier(anc_col)} AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[]))")
             where_params.insert(0, anc_match_ids)
         where_sql = "(" + " OR ".join(parts) + ")"
-    order_parts, order_params = list[str](), list[Any]()
-    if anc_col:
-        order_parts.append(
-            f"(CASE WHEN CAST({escape_identifier(anc_col)} AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[])) THEN 0 ELSE 1 END) ASC"
-        )
-        order_params.append(anc_match_ids)
-    if mw_col:
-        order_parts.append(f"{escape_identifier(mw_col)} DESC NULLS LAST")
-    return where_sql, where_params, (f" ORDER BY {', '.join(order_parts)}" if order_parts else ""), order_params
+    order_sql, order_params = _build_candidate_order_sql(id_l, id_r, sl_col, sr_col, anc_col, mw_col, anc_match_ids)
+    return where_sql, where_params, order_sql, order_params
 
 
 def _candidate_parquet_files(store: ProjectStore, round_id: Any) -> list[Path]:

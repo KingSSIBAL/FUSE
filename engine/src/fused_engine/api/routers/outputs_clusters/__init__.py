@@ -153,6 +153,7 @@ def get_cluster_detail(
                 src_canon_map=src_canon_map,
                 sp_info=sp_info,
                 threshold=threshold,
+                preferred_uid=pref_uid,
             )
             uid_l_col = resolve_pair_id_col(sp_info[0], "l", preferred_uid=pref_uid) if sp_info is not None else None
             uid_r_col = resolve_pair_id_col(sp_info[0], "r", preferred_uid=pref_uid) if sp_info is not None else None

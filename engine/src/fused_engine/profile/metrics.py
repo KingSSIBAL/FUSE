@@ -84,7 +84,7 @@ def _junk_filter_sql(ce: str, ph_sql: str) -> str:
 def _resolve_placeholders(placeholders: set[str] | frozenset[str] | None) -> tuple[set[str], str]:
     raw_ph: Any = placeholders if placeholders is not None else DEFAULT_JUNK_PLACEHOLDERS
     active_ph = {str(p).strip().lower() for p in raw_ph if p is not None}
-    ph_sql = ", ".join(su.sql_str(p) for p in active_ph) if active_ph else "NULL"
+    ph_sql = ", ".join(su.sql_str(p) for p in sorted(active_ph)) if active_ph else "NULL"
     return active_ph, ph_sql
 
 
@@ -139,7 +139,7 @@ def _build_junk_stats(
     untr, lws, tws, ctrl, emp, ph_cnt, tot_j, mix = _scale_junk_counts(jrow, tot, sample_rows, scale=scale_junk_counts)
     bd: dict[str, int] = {}
     if ph_cnt > 0 and active_ph and (sample_rows is None or sample_rows > 0):
-        q = f"SELECT LOWER(TRIM(CAST({col_esc} AS VARCHAR))), count(*) AS c FROM {tbl_esc} WHERE {col_esc} IS NOT NULL AND LOWER(TRIM(CAST({col_esc} AS VARCHAR))) IN ({ph_sql}) GROUP BY 1 ORDER BY c DESC LIMIT 10"  # noqa: S608
+        q = f"SELECT LOWER(TRIM(CAST({col_esc} AS VARCHAR))), count(*) AS c FROM {tbl_esc} WHERE {col_esc} IS NOT NULL AND LOWER(TRIM(CAST({col_esc} AS VARCHAR))) IN ({ph_sql}) GROUP BY 1 ORDER BY c DESC, 1 ASC LIMIT 10"  # noqa: S608
         sf = (tot / float(sample_rows)) if sample_rows is not None else 1.0
         bd = {str(r[0]): max(1, round(int(r[1]) * sf)) for r in try_rows(cur, q)}
     pats = [

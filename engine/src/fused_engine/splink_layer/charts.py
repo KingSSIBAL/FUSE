@@ -15,6 +15,7 @@ from sqlglot import exp
 
 from fused_engine.sqlutil import (
     PROHIBITED_FILE_FUNC_PATTERN,
+    derive_table_sample_seed,
     drop_rel,
     escape_identifier,
     open_ephemeral_duckdb,
@@ -158,12 +159,13 @@ def generate_unlinkables_chart(
                     )
         if (tot := sum(cnts.values())) > max_rows and con is not None:
             samp: dict[str, str] = {}
-            for nm, sdf in idfs.items():
+            for idx, (nm, sdf) in enumerate(sorted(idfs.items())):
                 pq, ns = escape_identifier(sdf.physical_name), max(1, round(max_rows * cnts.get(nm, 0) / tot))
                 csql = ", ".join(escape_identifier(str(r[0])) for r in con.execute(f"DESCRIBE {pq}").fetchall())
                 tmp_tbl = f"_fuse_unlink_samp_{uuid.uuid4().hex}"
+                t_seed = derive_table_sample_seed(seed, idx)
                 con.execute(
-                    f"CREATE TEMP TABLE {escape_identifier(tmp_tbl)} AS SELECT {csql} FROM {pq} USING SAMPLE reservoir({ns} ROWS) REPEATABLE ({seed})"  # noqa: S608
+                    f"CREATE TEMP TABLE {escape_identifier(tmp_tbl)} AS SELECT {csql} FROM {pq} USING SAMPLE reservoir({ns} ROWS) REPEATABLE ({t_seed})"  # noqa: S608
                 )
                 samp_tables.append(tmp_tbl)
                 samp[nm] = tmp_tbl

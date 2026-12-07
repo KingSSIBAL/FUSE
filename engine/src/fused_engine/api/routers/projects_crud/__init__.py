@@ -170,6 +170,20 @@ def _activate_project_store(
             raise
 
 
+def _apply_initial_project_config(store: ProjectStore, req: ProjectCreateRequest) -> None:
+    desc = req.description
+    seed_val = 42 if req.seed is None else int(req.seed)
+
+    def _set_initial(cfg: dict[str, Any]) -> None:
+        if desc:
+            cfg["description"] = desc
+        if req.seed is not None or "seed" not in cfg:
+            cfg["seed"] = seed_val
+
+    if desc or req.seed is not None or "seed" not in store.read_config():
+        store.update_config(_set_initial)
+
+
 @router.post("/projects/create", response_model=ProjectDetailSummary)
 def create_project(req: ProjectCreateRequest) -> ProjectDetailSummary:
     with _PROJECT_LIFECYCLE_LOCK:
@@ -200,13 +214,7 @@ def create_project(req: ProjectCreateRequest) -> ProjectDetailSummary:
                 status_code=status.HTTP_400_BAD_REQUEST, detail="Target directory already exists and is not empty"
             )
         store = _activate_project_store(proj_path, project_name=req.name)
-        if req.description:
-            desc = req.description
-
-            def _set_desc(cfg: dict[str, Any]) -> None:
-                cfg["description"] = desc
-
-            store.update_config(_set_desc)
+        _apply_initial_project_config(store, req)
         _record_recent_project(store)
         return _project_summary(store, name=req.name)
 
