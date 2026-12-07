@@ -94,7 +94,7 @@ def test_compute_splink_graph_metrics_with_node_id_and_missing_probability(
 
 
 def test_compute_splink_graph_metrics_multisource_compositing(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
-    """Verify multi-source compute_splink_graph_metrics composites source_dataset + unique_id and _filter_hairball_subtables counts distinct composite nodes."""
+    """Verify multi-source compute_splink_graph_metrics composites source_dataset + unique_id and gates hairballs by distinct composite nodes."""
     # Arrange
     con = ephemeral_duckdb_con
     con.execute(
@@ -111,11 +111,7 @@ def test_compute_splink_graph_metrics_multisource_compositing(ephemeral_duckdb_c
 
     # Act
     cent, bridges, dens = cluster.compute_splink_graph_metrics(con, "ms_cl", "ms_ed")
-    cs, _es, hb_dens, drop_tbls = cluster._filter_hairball_subtables(con, "hb_ms_cl", "hb_ms_ed")
-    try:
-        row_cnt = con.execute(f'SELECT COUNT(*) FROM "{cs}"').fetchone()
-    finally:
-        cluster._drop_tbls(con, *drop_tbls)
+    hb_cent, hb_bridges, hb_dens = cluster.compute_splink_graph_metrics(con, "hb_ms_cl", "hb_ms_ed")
 
     # Assert
     assert dens["c1"] == 1.0
@@ -123,8 +119,8 @@ def test_compute_splink_graph_metrics_multisource_compositing(ephemeral_duckdb_c
     assert cent["s2:1"] == 1.0
     assert bridges == [("s1:1", "s2:1")]
     assert "hb" in hb_dens
-    assert row_cnt is not None
-    assert row_cnt[0] == 0
+    assert hb_cent == {}
+    assert hb_bridges == []
 
 
 def test_custom_unique_id_pool_flip_histogram_and_truth_metrics(

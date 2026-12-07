@@ -607,7 +607,7 @@ def test_pool_mode_rescores_existing_pool_without_full_reblock(tmp_path: Path, m
         assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (1,)
         assert st.get_table_count("scored_pairs") == 1
         assert st.get_table_counts().get("scored_pairs") == 1
-        st.set_table_count("scored_pairs", 1)
+        st.update_table_count("scored_pairs", 1)
         bhash = pred_mod.compute_blocking_hash(con, {"norm_c": "norm_c"}, rl)
         pdir = st.project_dir / "pairs" / bhash / "pool"
         v1_pool = pdir / "review_pool_v1.parquet"

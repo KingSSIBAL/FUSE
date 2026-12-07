@@ -1715,7 +1715,7 @@ def test_em_override_clone_preserves_multi_session_history_and_charts(
 def test_tf_lookup_survives_linker_reconstruction_via_public_api(
     ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
 ) -> None:
-    """Verify TF lookup tables survive clone_linker_with_settings, clamp_linker_prior, and sync_trained_linker_params via public API."""
+    """Verify TF lookup tables survive clone_linker_with_settings, clamp_linker_probabilities, and sync_trained_linker_params via public API."""
     import splink.comparison_library as cl
     from splink import block_on
 
@@ -1740,7 +1740,7 @@ def test_tf_lookup_survives_linker_reconstruction_via_public_api(
         cloned = _compat.clone_linker_with_settings(
             lnk, retain_matching_columns=False, retain_intermediate_calculation_columns=False
         )
-        clamped = _compat.clamp_linker_prior(lnk)
+        clamped = training.clamp_linker_probabilities(lnk)
         synced = _compat.sync_trained_linker_params(clamped, lnk)
         for rebuilt in (cloned, clamped, synced):
             assert rebuilt is not lnk

@@ -613,7 +613,7 @@ async def test_analyse_overlapping_or_rule_deduplicates_union_and_clamps_sampled
         est_sug = estimate_suggestion_pairs(con, ["sug_big"], ["k"], "dedupe_only", [{"k": "k"}], seed=1)
     max_sug = 1_000_001 * 1_000_000 // 2
     assert est_sug <= max_sug
-    temp_project_store.set_table_count("sug_big", 1_000_001)
+    temp_project_store.update_table_count("sug_big", 1_000_001)
     with patch("fused_engine.api.routers.blocking.compute_total_possible_pairs", return_value=500):
         est_clamped = estimate_suggestion_pairs(
             con, ["sug_big"], ["k"], "dedupe_only", [{"k": "k"}], seed=42, store=temp_project_store

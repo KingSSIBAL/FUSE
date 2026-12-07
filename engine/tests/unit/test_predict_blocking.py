@@ -825,7 +825,7 @@ def test_estimate_predict_resources_reraises_cancellation_and_interrupt(
 
     with ProjectStore(tmp_path / "proj_est_cancel") as st:
         st.initialize_layout("EstCancel")
-        st.set_table_count("people", 3)
+        st.update_table_count("people", 3)
         ev = threading.Event()
         cur: Any = CancellableCursor(con, JobContext("j_est", "score_full", {}, st, ev))
 
