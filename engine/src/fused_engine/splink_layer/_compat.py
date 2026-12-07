@@ -309,22 +309,15 @@ def safe_level_probabilities(lvl: Any, *, raw: bool = False) -> tuple[float | No
 def _finite_prob_list(recs: Any) -> list[float]:
     if not isinstance(recs, list | tuple):
         return []
-    out: list[float] = []
-    for rec in recs:
-        if isinstance(rec, Mapping):
-            val = rec.get("probability")
-            if not isinstance(val, bool) and isinstance(val, int | float) and math.isfinite(float(val)):
-                out.append(float(val))
-    return out
+    return [f for rec in recs if isinstance(rec, Mapping) and (f := _finite_float(rec.get("probability"))) is not None]
 
 
 def _collect_level_snapshots(
     lv: Any, cname: str, idx: int, samples: dict[tuple[str, int, str], list[float]], eps: float
 ) -> bool:
-    if ms := _finite_prob_list(getattr(lv, "_trained_m_probabilities", None)):
-        samples.setdefault((cname, idx, "m"), []).extend(ms)
-    if us := _finite_prob_list(getattr(lv, "_trained_u_probabilities", None)):
-        samples.setdefault((cname, idx, "u"), []).extend(us)
+    for tag, attr in (("m", "_trained_m_probabilities"), ("u", "_trained_u_probabilities")):
+        if vals := _finite_prob_list(getattr(lv, attr, None)):
+            samples.setdefault((cname, idx, tag), []).extend(vals)
     raw_m, raw_u = safe_level_probabilities(lv, raw=True)
     return (raw_m is not None and raw_m < eps) or (raw_u is not None and raw_u < eps)
 
@@ -334,11 +327,10 @@ def trained_prob_snapshots(linker: Any, eps: float = 1e-6) -> tuple[dict[tuple[s
     samples: dict[tuple[str, int, str], list[float]] = {}
     subfloor_comps: set[str] = set()
     for cc in getattr(get_settings_obj(linker), "comparisons", None) or ():
-        if not (cname := str(getattr(cc, "output_column_name", None) or "")):
-            continue
-        for idx, lv in enumerate(getattr(cc, "_comparison_levels_excluding_null", None) or ()):
-            if _collect_level_snapshots(lv, cname, idx, samples, eps):
-                subfloor_comps.add(cname)
+        if cname := str(getattr(cc, "output_column_name", None) or ""):
+            for idx, lv in enumerate(getattr(cc, "_comparison_levels_excluding_null", None) or ()):
+                if _collect_level_snapshots(lv, cname, idx, samples, eps):
+                    subfloor_comps.add(cname)
     return samples, subfloor_comps
 
 

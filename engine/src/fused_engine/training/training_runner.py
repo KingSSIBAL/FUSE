@@ -152,9 +152,9 @@ def _capture_em_session_entry(sess: Any, idx: int, rule: str) -> dict[str, Any] 
 
 
 def _pec_values(linker: Any) -> list[dict[str, Any]]:
-    if (vis := getattr(linker, "visualisations", None)) is None:
-        return []
-    if (pec := _capture_chart_spec(vis, "parameter_estimate_comparisons_chart")) is None:
+    if (vis := getattr(linker, "visualisations", None)) is None or (
+        pec := _capture_chart_spec(vis, "parameter_estimate_comparisons_chart")
+    ) is None:
         return []
     vals = (pec.get("data") or {}).get("values")
     return [dict(v) for v in vals if isinstance(v, Mapping)] if isinstance(vals, list) else []
@@ -275,9 +275,9 @@ def _run_em_sessions(
         raise ValueError(
             f"All EM training sessions failed. Sample size or candidate pair counts too small: {last_err}"
         ) from last_err
-    charts_payload = _build_session_charts_payload(linker, session_entries, prior_pec or None)
+    charts_payload = _build_session_charts_payload(linker, session_entries, prior_pec)
     if prior_samples:
-        linker = cast("Any", _st.reconcile_em_session_medians(linker, prior_samples)) or linker
+        linker = _st.reconcile_em_session_medians(linker, prior_samples)
     linker = cast("Any", _st.clamp_linker_probabilities(linker)) or linker
     return charts_payload, linker
 

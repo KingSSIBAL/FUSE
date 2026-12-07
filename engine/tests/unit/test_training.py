@@ -3232,3 +3232,133 @@ def test_subfloor_stabilization_reconcile_and_pec_dedup(tmp_path: Path, monkeypa
         pec_spec: dict[str, Any] = {"data": {"values": [r2]}}
         tr_runner._merge_prior_pec(pec_spec, [r0, r0_b, r0, r1, r0_b])
         assert len(pec_spec["data"]["values"]) == 4
+
+
+def test_trained_prob_snapshots_and_clamp_subfloor_edges() -> None:
+    """Kill edge-branch mutants in trained_prob_snapshots and _clamp_subfloor_levels."""
+    from types import SimpleNamespace
+
+    from fused_engine import splink_layer
+    from fused_engine.splink_layer.em import probabilities as em_prob
+
+    compat = splink_layer._compat
+    assert compat._finite_prob_list("not-a-list") == []
+    assert compat._finite_prob_list(
+        [1, {"probability": True}, {"probability": float("nan")}, {"probability": 0.4}]
+    ) == [0.4]
+    lv_ok = SimpleNamespace(
+        is_null_level=False,
+        _m_probability=1e-6,
+        _u_probability=0.1,
+        _trained_m_probabilities=[{"probability": 0.5}],
+        _trained_u_probabilities=[{"probability": 0.1}],
+    )
+    lv_u_sub = SimpleNamespace(
+        is_null_level=False,
+        _m_probability=0.5,
+        _u_probability=5e-7,
+        _trained_m_probabilities=None,
+        _trained_u_probabilities=None,
+    )
+    fake_lnk = SimpleNamespace(
+        _settings_obj=SimpleNamespace(
+            comparisons=[
+                SimpleNamespace(output_column_name="", _comparison_levels_excluding_null=[lv_u_sub]),
+                SimpleNamespace(output_column_name="ok_boundary", _comparison_levels_excluding_null=[lv_ok]),
+                SimpleNamespace(output_column_name="u_sub", _comparison_levels_excluding_null=[lv_u_sub]),
+            ]
+        )
+    )
+    snaps, subs = compat.trained_prob_snapshots(fake_lnk, 1e-6)
+    assert snaps == {("ok_boundary", 0, "m"): [0.5], ("ok_boundary", 0, "u"): [0.1]}
+    assert subs == {"u_sub"}
+
+    assert em_prob._clamp_subfloor_levels({"output_column_name": "x"}) == {"output_column_name": "x"}
+    comp_mixed = {
+        "output_column_name": "mix",
+        "comparison_levels": [
+            {"is_null_level": True, "sql_condition": "NULL"},
+            {"sql_condition": "A", "m_probability": 0.2, "fix_m_probability": True, "u_probability": 1e-9},
+            {"sql_condition": "B", "m_probability": None, "u_probability": 1e-9},
+            {"sql_condition": "C", "m_probability": 1e-9, "u_probability": 0.5},
+            {"sql_condition": "ELSE", "m_probability": 1e-9, "u_probability": 0.5, "fix_u_probability": True},
+        ],
+    }
+    lvs_m = em_prob._clamp_subfloor_levels(comp_mixed)["comparison_levels"]
+    assert lvs_m[0]["is_null_level"] is True
+    assert lvs_m[1]["m_probability"] == pytest.approx(0.2)
+    assert lvs_m[1]["u_probability"] == pytest.approx(1e-6)
+    assert lvs_m[2]["m_probability"] is None
+    assert lvs_m[2]["u_probability"] == pytest.approx(1e-6)
+    assert lvs_m[3]["m_probability"] == pytest.approx(1e-6)
+    assert lvs_m[4]["m_probability"] == pytest.approx(1e-6)
+    assert lvs_m[4]["u_probability"] == pytest.approx(0.5)
+
+
+def test_stabilize_reconcile_and_pec_edge_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill edge-branch mutants in stabilize_em_subfloor, reconcile_em_session_medians, and _pec_* helpers."""
+    from types import SimpleNamespace
+
+    from fused_engine import splink_layer
+    from fused_engine.splink_layer.em import probabilities as em_prob
+    from fused_engine.training import training_runner as tr_runner
+
+    compat = splink_layer._compat
+    fake_lnk: Any = SimpleNamespace(_settings_obj=SimpleNamespace(comparisons=[]))
+    with monkeypatch.context() as mp:
+        mp.setattr(compat, "trained_prob_snapshots", lambda _l, _e: ({"k": [0.1]}, {"mix"}))
+        mp.setattr(compat, "linker_settings_dict", lambda _l: {"comparisons": "not-list"})
+        assert em_prob.stabilize_em_subfloor(fake_lnk) == (fake_lnk, {}, False)
+
+        fixed_comp = {
+            "output_column_name": "mix",
+            "comparison_levels": [{"sql_condition": "A", "m_probability": 1e-9, "fix_m_probability": True}],
+        }
+        mp.setattr(compat, "linker_settings_dict", lambda _l: {"comparisons": [fixed_comp]})
+        assert em_prob.stabilize_em_subfloor(fake_lnk) == (fake_lnk, {}, False)
+
+    assert em_prob.reconcile_em_session_medians(fake_lnk, {}) is fake_lnk
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            compat, "trained_prob_snapshots", lambda _l, _e: ({("c1", 0, "m"): [0.4], ("c1", 0, "u"): [0.2]}, set())
+        )
+        assert em_prob.reconcile_em_session_medians(fake_lnk, {("other", 0, "m"): [0.8]}) is fake_lnk
+        mp.setattr(
+            compat,
+            "linker_settings_dict",
+            lambda _l: {
+                "comparisons": [
+                    {
+                        "output_column_name": "c1",
+                        "comparison_levels": [{"is_null_level": True}, {"m_probability": 0.4, "u_probability": 0.2}],
+                    },
+                    {"output_column_name": "untouched", "comparison_levels": "bad"},
+                ]
+            },
+        )
+        captured: dict[str, Any] = {}
+
+        def _fake_clone(_l: Any, **kw: Any) -> Any:
+            captured.update(kw)
+            return fake_lnk
+
+        mp.setattr(compat, "clone_linker_with_settings", _fake_clone)
+        em_prob.reconcile_em_session_medians(fake_lnk, {("c1", 0, "m"): [0.8], ("c1", 0, "u"): [0.6]})
+        c1_lv = captured["comparisons"][0]["comparison_levels"][1]
+        assert c1_lv["m_probability"] == pytest.approx(0.6)
+        assert c1_lv["u_probability"] == pytest.approx(0.4)
+
+    assert tr_runner._pec_values(object()) == []
+    vis_none = SimpleNamespace(visualisations=SimpleNamespace(parameter_estimate_comparisons_chart=lambda: None))
+    assert tr_runner._pec_values(vis_none) == []
+    vis_bad = SimpleNamespace(
+        visualisations=SimpleNamespace(
+            parameter_estimate_comparisons_chart=lambda: SimpleNamespace(chart_dict={"data": {"values": "bad"}})
+        )
+    )
+    assert tr_runner._pec_values(vis_bad) == []
+    pec_nonlist: dict[str, Any] = {"data": {"values": "bad"}}
+    tr_runner._merge_prior_pec(pec_nonlist, [{"comparison_name": "a"}])
+    assert isinstance(pec_nonlist["data"]["values"], list)
+    tr_runner._merge_prior_pec(pec_nonlist, [])
+    tr_runner._merge_prior_pec({"data": "bad"}, [{"comparison_name": "a"}])
