@@ -5,6 +5,7 @@ import { useEngine } from '@/context/EngineContext';
 import { exportSupportBundle } from '@/lib/diagnosticsBundle';
 import { useUIStore, type ThemePreference } from '@/state/useUIStore';
 import { OVERLAY_SHADOW } from '@/theme';
+import pkg from '../../../package.json';
 
 function FuseBinaryOrbitLogo(): React.JSX.Element {
   return (
@@ -36,7 +37,7 @@ export function TopBar(): React.JSX.Element {
   const toggleTheme = useUIStore((s) => s.toggleTheme);
   const fitToScreenZoom = useUIStore((s) => s.fitToScreenZoom);
   const setFitToScreenZoom = useUIStore((s) => s.setFitToScreenZoom);
-  const versionStr = endpoint?.version || '0.5.0';
+  const versionStr = endpoint?.version || pkg.version;
 
   return (
     <header className="flex items-center justify-between px-6 py-3 border-b border-border bg-card sticky top-0 z-40 select-none">

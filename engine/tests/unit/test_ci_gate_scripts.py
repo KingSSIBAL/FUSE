@@ -141,9 +141,9 @@ def _write_synthetic_site(root: Path) -> None:
 
 
 def test_check_drift_real_repo_and_synthetic_happy_path(tmp_path: Path) -> None:
-    """Verify check_version_parity succeeds on the live v0.5.0 repo and with both literal and env!(CARGO_PKG_VERSION) supervisor.rs."""
+    """Verify check_version_parity succeeds on the live v0.6.0 repo and with both literal and env!(CARGO_PKG_VERSION) supervisor.rs."""
     drift = _load_tool("fuse_test_check_drift", "check_drift.py")
-    assert drift.check_version_parity(_REPO_ROOT) == "0.5.0"
+    assert drift.check_version_parity(_REPO_ROOT) == "0.6.0"
 
     _write_synthetic_version_tree(tmp_path, version="0.5.1", rel_date="2026-12-06")
     assert drift.check_version_parity(tmp_path) == "0.5.1"
@@ -659,7 +659,7 @@ def test_w3_s5_07_third_party_notices_portable_staging_and_release_gate() -> Non
         "OFL-1.1",
         "Corresponding Source",
         "https://github.com/KingSSIBAL/FUSE",
-        "v0.5.0",
+        "v0.6.0",
         "sbom.cdx.json",
     ):
         assert required_token in notices
@@ -684,12 +684,12 @@ def test_w3_s5_07_third_party_notices_portable_staging_and_release_gate() -> Non
 
 
 def test_w3_s5_08_sbom_cargo_toml_fallback_and_050_version_defaults(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
-    """Verify generate_sbom.py reads Cargo.toml via tomllib when fuse-desktop is absent and 0.5.0 defaults hold."""
-    assert __version__ == "0.5.0"
-    assert HealthResponse().version == "0.5.0"
+    """Verify generate_sbom.py reads Cargo.toml via tomllib when fuse-desktop is absent and 0.6.0 defaults hold."""
+    assert __version__ == "0.6.0"
+    assert HealthResponse().version == "0.6.0"
     col_default = Meta.__table__.c.fused_version.default
     assert col_default is not None
-    assert col_default.arg == "0.5.0"
+    assert col_default.arg == "0.6.0"
 
     sbom_src = (_REPO_ROOT / "tools/generate_sbom.py").read_text(encoding="utf-8")
     assert '"0.3.0"' not in sbom_src
@@ -706,17 +706,17 @@ def test_w3_s5_08_sbom_cargo_toml_fallback_and_050_version_defaults(tmp_path: Pa
 
     cargo_lock = tomllib.loads((_REPO_ROOT / "Cargo.lock").read_text(encoding="utf-8"))
     fuse_lock_vers = [p["version"] for p in cargo_lock["package"] if p.get("name") == "fuse-desktop"]
-    assert fuse_lock_vers == ["0.5.0"]
+    assert fuse_lock_vers == ["0.6.0"]
 
     uv_lock = tomllib.loads((_REPO_ROOT / "engine/uv.lock").read_text(encoding="utf-8"))
     eng_lock_vers = [p["version"] for p in uv_lock["package"] if p.get("name") == "fused-engine"]
-    assert eng_lock_vers == ["0.5.0"]
+    assert eng_lock_vers == ["0.6.0"]
 
     changelog = (_REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert "## [0.5.0] - 2026-12-07" in changelog
+    assert "## [0.6.0] - 2026-12-07" in changelog
     security = (_REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
-    assert "`0.5.x`" in security
-    assert "`< 0.5.0`" in security
+    assert "`0.6.x`" in security
+    assert "`< 0.6.0`" in security
 
 
 def test_check_drift_bundle_only_runs_without_third_party_packages(tmp_path: Path) -> None:

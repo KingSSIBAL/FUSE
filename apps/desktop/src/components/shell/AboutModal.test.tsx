@@ -23,6 +23,7 @@ import {
   resolveGlossaryEntry,
 } from '@/lib/glossaryData';
 import LazyAboutModal, { AboutModal } from './AboutModal';
+import pkg from '../../../package.json';
 
 const DARK_TEST_THEME = createTheme({
   primaryColor: 'teal',
@@ -180,7 +181,7 @@ describe('AboutModal Overview tab, attribution, clipboard payloads & actions', (
 
       renderWithProviders(<LazyAboutModal opened onClose={vi.fn()} />);
 
-      expect(screen.getByTestId('about-version-pill').textContent).toBe('v0.5.0');
+      expect(screen.getByTestId('about-version-pill').textContent).toBe(`v${pkg.version}`);
       expect(screen.queryByRole('button', { name: 'Open documentation' })).toBeNull();
 
       await user.click(screen.getByRole('button', { name: 'Copy repo URL' }));
@@ -272,7 +273,7 @@ describe('AboutModal Runtime & licenses tab and WCAG 2.2 AA axe checks (light & 
     const summaryText = copySpy.mock.calls[0]?.[0] ?? '';
     expect(summaryText).toBe(
       [
-        'FUSE v0.5.0-dev (GPL-3.0-or-later)',
+        `FUSE v${pkg.version}-dev (GPL-3.0-or-later)`,
         'Stack: Splink 5.0.0 · DuckDB 1.5.6 · Python 3.12 · Tauri 2',
         'Engine status: online',
         'Worker threads: 8',

@@ -16,6 +16,7 @@ import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { AppShell, KeyboardShortcutsModal } from './AppShell';
 import { StageSidebar } from './StageSidebar';
 import App from '@/App';
+import pkg from '../../../package.json';
 
 function setupShellEnv(): void {
   localStorage.removeItem('fuse_intro_completed');
@@ -456,7 +457,7 @@ describe('TopBar, DocumentationDrawer & AboutModal navigation', () => {
     );
 
     const versionAboutBtn = screen.getByTestId('topbar-version-about-btn');
-    expect(versionAboutBtn.getAttribute('aria-label')).toBe('About FUSE v0.5.0');
+    expect(versionAboutBtn.getAttribute('aria-label')).toBe(`About FUSE v${pkg.version}`);
     expect(versionAboutBtn.className).toContain('min-h-[28px]');
     await user.click(versionAboutBtn);
     expect(useUIStore.getState().activeModal).toBe('about');
