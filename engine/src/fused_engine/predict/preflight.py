@@ -18,6 +18,7 @@ import duckdb
 
 from fused_engine import blocking as bc
 from fused_engine import sqlutil as su
+from fused_engine.governor import DEFAULT_BYTES_PER_PAIR, DEFAULT_PAIRS_PER_SEC, _positive_finite_float
 
 BLOCKING_PARTITION_SIZE: int = 2_000_000
 PARTITION_ARROW_BATCH_SIZE: int = 250_000
@@ -153,6 +154,32 @@ def _estimate_enabled_pairs(
         return _fallback_est_pairs(con, norm_tables, store, link_type)
 
 
+def _read_persisted_calibration(store: Any) -> Mapping[str, Any] | None:
+    with contextlib.suppress(Exception):
+        cfg = store.read_config() if hasattr(store, "read_config") else None
+        if isinstance(cfg, Mapping) and isinstance(raw := cfg.get("calibration"), Mapping):
+            return raw
+    return None
+
+
+def _resolve_predict_rates(store: Any) -> tuple[float, float]:
+    if store is None:
+        return DEFAULT_BYTES_PER_PAIR, DEFAULT_PAIRS_PER_SEC
+    persisted = _read_persisted_calibration(store)
+    gov = getattr(store, "governor", None)
+    if gov is not None and hasattr(gov, "resolve_calibration_rates"):
+        res: tuple[float, float] = gov.resolve_calibration_rates(persisted)
+        return res
+    bpp = _positive_finite_float(persisted.get("bytes_per_pair")) if persisted else None
+    pps = _positive_finite_float(persisted.get("pairs_per_sec")) if persisted else None
+    if (bpp is None or pps is None) and gov is not None and hasattr(gov, "calibrate_hardware"):
+        with contextlib.suppress(Exception):
+            cal = gov.calibrate_hardware()
+            bpp = bpp if bpp is not None else _positive_finite_float(getattr(cal, "bytes_per_pair", None))
+            pps = pps if pps is not None else _positive_finite_float(getattr(cal, "pairs_per_sec", None))
+    return (bpp if bpp is not None else DEFAULT_BYTES_PER_PAIR, pps if pps is not None else DEFAULT_PAIRS_PER_SEC)
+
+
 def estimate_predict_resources(
     con: duckdb.DuckDBPyConnection,
     input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str,
@@ -161,7 +188,7 @@ def estimate_predict_resources(
     project_dir: Path | str | None = None,
     disk_free_bytes: int | None = None,
     buffer_bytes: int = 2 * 1024**3,
-    bytes_per_pair: int = 80,
+    bytes_per_pair: int | float | None = None,
     raise_if_insufficient: bool = False,
     *,
     store: Any = None,
@@ -178,8 +205,10 @@ def estimate_predict_resources(
         for tv in temp_views:
             with contextlib.suppress(Exception):
                 con.unregister(tv)
-    proj = int(est_pairs * bytes_per_pair)
-    dur = round(max(0.1, est_pairs / 10_000.0), 2)
+    cal_bpp, cal_pps = _resolve_predict_rates(store)
+    eff_bpp = float(bytes_per_pair) if bytes_per_pair is not None else cal_bpp
+    proj = int(est_pairs * eff_bpp)
+    dur = round(max(0.1, est_pairs / cal_pps), 2)
     req = proj + buffer_bytes
     allowed = avail >= req
     warn: str | None = None

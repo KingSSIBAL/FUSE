@@ -20,6 +20,8 @@ from sqlglot import exp
 from fused_engine.splink_layer import _compat, evaluation, predict, training, type_align
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     import duckdb
 
 
@@ -1902,3 +1904,76 @@ def test_no_select_star_in_em_exploded_blocks_and_evaluation_pipelines(
         validate_settings=False,
     )
     assert len(training.evaluate_thresholds_from_labels(lnk_ms_empty, "ev_ms_lbl")) >= 1
+
+
+def test_tf_metadata_fingerprint_zero_hash_scan_and_invalidation(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify PR 0.6-02: compute_tf_table avoids full-column hash() scans while accurately invalidating on mutations."""
+    import time
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.splink_layer import tf as splink_tf
+
+    class _SpyCon:
+        def __init__(self, raw: duckdb.DuckDBPyConnection) -> None:
+            self._raw = raw
+            self.sqls: list[str] = []
+
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            self.sqls.append(sql)
+            return self._raw.execute(sql, *args, **kwargs)
+
+    con = ephemeral_duckdb_con
+    spy: Any = _SpyCon(con)
+    cache_dir = tmp_path / "tf_cache"
+    cache_dir.mkdir()
+
+    # 1. Materialized DuckDB base table: hit does zero hash() and zero GROUP BY recomputation
+    con.execute(
+        "CREATE TABLE mat_cities (unique_id INT, city VARCHAR); INSERT INTO mat_cities VALUES (1,'A'),(2,'A'),(3,'B');"
+    )
+    assert splink_tf.compute_tf_table(spy, "mat_cities", "city", cache_dir=cache_dir) == "tf_city"
+    spy.sqls.clear()
+    assert splink_tf.compute_tf_table(spy, "mat_cities", "city", cache_dir=cache_dir) == "tf_city"
+    assert not any("hash(" in s.lower() for s in spy.sqls)
+    assert not any("group by" in s.lower() for s in spy.sqls)
+
+    # 2. Replacing table invalidates via table_oid / storage metadata
+    con.execute(
+        "CREATE OR REPLACE TABLE mat_cities (unique_id INT, city VARCHAR); INSERT INTO mat_cities VALUES (1,'B'),(2,'B'),(3,'B');"
+    )
+    spy.sqls.clear()
+    assert splink_tf.compute_tf_table(spy, "mat_cities", "city", cache_dir=cache_dir) == "tf_city"
+    assert not any("hash(" in s.lower() for s in spy.sqls)
+    assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["B"] == pytest.approx(1.0)
+
+    # 3. Complex filtered view over Parquet: zero hash() scan on hits, invalidates when underlying Parquet changes
+    pq_file = tmp_path / "src_cities.parquet"
+    pq.write_table(pa.table({"unique_id": [1, 2, 3], "city": ["manila", "manila", "cebu"]}), pq_file)
+    con.execute(f"CREATE VIEW pq_cities AS SELECT * FROM read_parquet('{pq_file.as_posix()}')")
+    con.execute(
+        "CREATE VIEW filt_cities AS WITH base AS (SELECT * FROM pq_cities WHERE unique_id > 0) SELECT upper(city) AS city FROM base"
+    )
+    assert splink_tf.compute_tf_table(spy, "filt_cities", "city", cache_dir=None) == "tf_city"
+    spy.sqls.clear()
+    assert splink_tf.compute_tf_table(spy, "filt_cities", "city", cache_dir=None) == "tf_city"
+    assert not any("hash(" in s.lower() for s in spy.sqls)
+    assert not any("group by" in s.lower() for s in spy.sqls)
+
+    time.sleep(0.01)
+    pq.write_table(pa.table({"unique_id": [1, 2, 3, 4], "city": ["cebu", "cebu", "cebu", "manila"]}), pq_file)
+    assert splink_tf.compute_tf_table(spy, "filt_cities", "city", cache_dir=None) == "tf_city"
+    assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["CEBU"] == pytest.approx(0.75)
+
+    # 4. Explicit track_table_mutation / invalidate_tf_cache bump forces clean recomputation
+    assert splink_tf.track_table_mutation(con, "filt_cities") == 1
+    spy.sqls.clear()
+    assert splink_tf.compute_tf_table(spy, "filt_cities", "city", cache_dir=None) == "tf_city"
+    assert any("group by" in s.lower() for s in spy.sqls)
+    splink_tf.invalidate_tf_cache(con)
+    spy.sqls.clear()
+    assert splink_tf.compute_tf_table(spy, "filt_cities", "city", cache_dir=None) == "tf_city"
+    assert any("group by" in s.lower() for s in spy.sqls)

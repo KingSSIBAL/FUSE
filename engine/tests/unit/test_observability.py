@@ -528,3 +528,104 @@ def test_diagnostics_snapshot_null_config_lists(temp_project_store: ProjectStore
     assert proj["source_count"] == 0
     assert proj["blocking_rule_count"] == 0
     assert proj["comparison_count"] == 0
+
+
+def test_cache_frozen_payload_avoids_deepcopy_and_serializes_with_orjson(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PR 0.6-02: @cache avoids copy.deepcopy for JSON/Pydantic payloads, blocks HIT mutation, and works with FastAPI + CustomORJSONResponse."""
+    import copy
+
+    import fused_engine.cache as cache_mod
+    from fused_engine.schemas import ChartResponse, TableSummary
+
+    invalidate_cache_sync()
+    deepcopy_calls = 0
+    orig_deepcopy = copy.deepcopy
+
+    def _spy_deepcopy(obj: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal deepcopy_calls
+        deepcopy_calls += 1
+        return orig_deepcopy(obj, *args, **kwargs)
+
+    monkeypatch.setattr(cache_mod, "deepcopy", _spy_deepcopy)
+
+    @cache(expire=60, namespace="frozen_chart")
+    def _chart(tag: str) -> ChartResponse:
+        return ChartResponse(kind="completeness", spec={"tag": tag, "rows": [{"x": 1}, {"x": 2}]})
+
+    @cache(expire=60, namespace="frozen_tbls")
+    def _tables() -> list[TableSummary]:
+        return [TableSummary(name="src_a", type="table", backend="duckdb", approx_row_count=5)]
+
+    @cache(expire=60, namespace="frozen_tup")
+    def _tup() -> tuple[ChartResponse, dict[str, list[int]]]:
+        return (ChartResponse(kind="k", spec={"v": [1]}), {"nums": [1, 2]})
+
+    # MISS + HIT on BaseModel, list[BaseModel], and tuple perform ZERO deepcopy calls
+    m1 = _chart("a")
+    m2 = _chart("a")
+    t1 = _tables()
+    t2 = _tables()
+    tp1 = _tup()
+    tp2 = _tup()
+    assert deepcopy_calls == 0
+    assert m1 == m2
+    assert t1 == t2
+    assert tp1 == tp2
+
+    # Cached HIT payloads reject nested mutations while top-level BaseModel edits remain isolated
+    with pytest.raises(TypeError, match="read-only"):
+        m2.spec["tag"] = "mutated"
+    with pytest.raises(TypeError, match="read-only"):
+        m2.spec["rows"].append({"x": 3})  # type: ignore[union-attr]
+    m2.kind = "other"
+    assert _chart("a").kind == "completeness"
+    assert copy.copy(m2.spec) == {"tag": "a", "rows": [{"x": 1}, {"x": 2}]}
+    assert copy.deepcopy(m2.spec) == {"tag": "a", "rows": [{"x": 1}, {"x": 2}]}
+    assert copy.copy(m2.spec["rows"]) == [{"x": 1}, {"x": 2}]
+
+    @cache(expire=60, namespace="mutable_set")
+    def _get_set() -> set[int]:
+        return {1, 2}
+
+    s1 = _get_set()
+    s1.add(99)
+    assert _get_set() == {1, 2}
+    assert deepcopy_calls >= 2
+
+
+def test_cache_frozen_fastapi_orjson_serialization() -> None:
+    """Verify cached ChartResponse and list[TableSummary] serialize cleanly through FastAPI + CustomORJSONResponse."""
+    from fastapi import FastAPI
+
+    from fused_engine.api.responses import CustomORJSONResponse
+    from fused_engine.schemas import ChartResponse, TableSummary
+
+    invalidate_cache_sync()
+
+    @cache(expire=60, namespace="frozen_ep_chart")
+    def _chart() -> ChartResponse:
+        return ChartResponse(kind="completeness", spec={"rows": [{"x": 1}, {"x": 2}]})
+
+    @cache(expire=60, namespace="frozen_ep_tbls")
+    def _tables() -> list[TableSummary]:
+        return [TableSummary(name="src_a", type="table", backend="duckdb", approx_row_count=5)]
+
+    mini_app = FastAPI()
+
+    @mini_app.get("/chart", response_model=ChartResponse, response_class=CustomORJSONResponse)
+    def _ep_chart() -> ChartResponse:
+        return _chart()
+
+    @mini_app.get("/tables", response_model=list[TableSummary], response_class=CustomORJSONResponse)
+    def _ep_tables() -> list[TableSummary]:
+        return _tables()
+
+    with TestClient(mini_app) as client:
+        assert client.get("/chart").status_code == 200
+        r_c = client.get("/chart")
+        assert client.get("/tables").status_code == 200
+        r_t = client.get("/tables")
+    assert r_c.status_code == 200
+    assert r_c.json()["spec"]["rows"] == [{"x": 1}, {"x": 2}]
+    assert r_t.status_code == 200
+    assert r_t.json()[0]["name"] == "src_a"
