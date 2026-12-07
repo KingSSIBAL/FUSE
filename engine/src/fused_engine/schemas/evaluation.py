@@ -202,6 +202,7 @@ class LttThresholdsRequest(FuseBaseModel):
     lower_grid: list[float] | None = None
     use_beta_calibration: bool = True
     weights: list[float] | None = None
+    max_weight: float | None = Field(default=None, gt=0.0)
 
 
 class LttThresholdsResponse(FuseBaseModel):

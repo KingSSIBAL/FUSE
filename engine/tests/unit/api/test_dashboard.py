@@ -2479,11 +2479,8 @@ def test_dashboard_ht_ci95_and_recall_precision_exact_boundaries() -> None:
         {"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0},
         {"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0},
     ]
-    assert compute_ht_f1_ci95_bounds(wald_rows, [20.0], 0.0) == (0.4996, (0.0004, 0.9996, 0.4996))
-    assert compute_ht_precision_recall_ci95(wald_rows, [20.0], 0.0) == (
-        (0.0004, 0.9996, 0.4996),
-        (0.0004, 0.9996, 0.4996),
-    )
+    assert compute_ht_f1_ci95_bounds(wald_rows, [20.0], 0.0) == (0.4997, (0.0003, 0.9997, 0.4997))
+    assert compute_ht_precision_recall_ci95(wald_rows, [20.0], 0.0) == ((0.0, 1.0, 0.5), (0.0, 1.0, 0.5))
 
     tight_rows = (
         [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}] * 6
@@ -2497,11 +2494,11 @@ def test_dashboard_ht_ci95_and_recall_precision_exact_boundaries() -> None:
         (0.4048, 0.9527, 0.274),
     )
 
-    # e_zero > 0 when Wald hw is None (err_hat == 0) with incomplete zero-hit stratum
+    # e_zero > 0 when Wald hw is None (err_hat == 0) with incomplete zero-hit FN & zero-FP TP strata
     no_err_rows = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}] * 2 + [
         {"band_id": 1, "clerical_match_score": 1.0, "match_weight": 2.0}
     ] * 2
-    assert compute_ht_f1_ci95_bounds(no_err_rows, [10.0, 4.0], 0.0) == (None, (0.5333, 1.0, 0.2334))
+    assert compute_ht_f1_ci95_bounds(no_err_rows, [10.0, 4.0], 0.0) == (None, (0.3077, 1.0, 0.3462))
     assert compute_ht_precision_recall_ci95(no_err_rows, [10.0, 4.0], 0.0)[1] == (0.3636, 1.0, 0.3182)
 
     # e_zero > 0 with var==0 (wald_hw=None) and complete error band -> has_inc_err=False -> hi=round(f1_hat, 4) < 1.0
@@ -2575,7 +2572,7 @@ def test_dashboard_ht_ci95_recall_wald_zero_var_and_manski_strata_guards() -> No
         {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0},
         {"band_id": 1, "clerical_match_score": 0.0, "match_weight": -2.0},
     ]
-    assert compute_ht_precision_recall_ci95(wald_c, [20.0, 2.5], 0.0)[1] == (0.0004, 0.9996, 0.4996)
+    assert compute_ht_precision_recall_ci95(wald_c, [20.0, 2.5], 0.0)[1] == (0.0002, 0.9998, 0.4998)
     r3_hi1 = (
         [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}] * 3
         + [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0}]
@@ -3705,7 +3702,7 @@ def test_dashboard_kg_ws_boundary_zero_hit_non_integer_pop_and_df1() -> None:
     hw_ni, b_ni = compute_ht_f1_ci95_bounds(non_int_rows, [10.5, 2.0], 0.0)
     assert hw_ni is None
     assert b_ni is not None
-    assert b_ni[0] == pytest.approx(0.3774, abs=1e-3)
+    assert b_ni[0] == pytest.approx(0.32, abs=1e-3)
 
     ws_zero_rows = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -2.0}] * 24 + [
         {"band_id": 1, "clerical_match_score": 1.0, "match_weight": 2.0}

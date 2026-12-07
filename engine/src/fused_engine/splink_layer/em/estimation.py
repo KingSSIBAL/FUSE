@@ -219,6 +219,12 @@ def _prepare_positive_labels_target(
     return pos_tbl, pos_tbl, pos_cnt
 
 
+def _validate_alpha_0(raw: Any) -> float:
+    if not _is_finite_num(raw) or float(raw) < 0.0:
+        raise ValueError(f"alpha_0 must be a finite non-negative number, got {raw!r}")
+    return float(raw)
+
+
 def _shrink_level_m(c_k: float, n_c: float, reg: float, alpha_0: float) -> float:
     if n_c <= 0.0:
         return reg
@@ -238,6 +244,7 @@ def _shrink_comparison_m_dict(
     pos_cnt: int,
     alpha_0: float,
 ) -> dict[str, Any]:
+    alpha_val = _validate_alpha_0(alpha_0)
     cd = dict(comp_d)
     raw_levels = cd.get("comparison_levels")
     if not isinstance(raw_levels, list):
@@ -267,7 +274,7 @@ def _shrink_comparison_m_dict(
         ]
     )
     n_unfixed = sum(counts)
-    raw_post = [_shrink_level_m(c_k, n_unfixed, nreg, alpha_0) for c_k, nreg in zip(counts, norm_regs, strict=True)]
+    raw_post = [_shrink_level_m(c_k, n_unfixed, nreg, alpha_val) for c_k, nreg in zip(counts, norm_regs, strict=True)]
     for (lv, _, _), prob in zip(unfixed, _project_bounded_simplex(raw_post, residual_mass), strict=True):
         lv["m_probability"] = prob
     cd["comparison_levels"] = levels
@@ -275,7 +282,7 @@ def _shrink_comparison_m_dict(
 
 
 def estimate_m_from_pairwise_labels(linker: Linker, labels_table_name: str | None = None, **kw: Any) -> Linker:
-    alpha_0 = float(kw.get("alpha_0", 20.0))
+    alpha_0 = _validate_alpha_0(kw.get("alpha_0", 20.0))
     con, tbl, te, cnames, ecols, pos_cnt, need_alias = _chk_lbls(linker, labels_table_name or kw.get("labels_table"))
     before = _c.splink_table_names(linker)
     pos_tbl: str | None = None

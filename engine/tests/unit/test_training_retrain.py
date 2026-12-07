@@ -3575,3 +3575,84 @@ def test_f102_retrain_ckpt_missing_recomputes_without_mislinking_round(
             assert rr is not None
             assert rr.status == "completed"
             assert rr.model_out_version == "v2"
+
+
+def _build_monotone_truth_recs(scores_pos: list[float], scores_neg: list[float]) -> list[dict[str, float]]:
+    grid = sorted({round(s, 1) for s in (*scores_pos, *scores_neg)})
+    p_tot, n_tot = float(len(scores_pos)), float(len(scores_neg))
+    recs: list[dict[str, float]] = []
+    for thr in grid:
+        tp = float(sum(1 for s in scores_pos if s >= thr))
+        fp = float(sum(1 for s in scores_neg if s >= thr))
+        tn = n_tot - fp
+        fn = p_tot - tp
+        prec = tp / (tp + fp) if (tp + fp) > 0.0 else 0.0
+        rec = tp / p_tot if p_tot > 0.0 else 0.0
+        f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+        acc = (tp + tn) / (p_tot + n_tot)
+        recs.append(
+            {
+                "truth_threshold": thr,
+                "tp": tp,
+                "fp": fp,
+                "tn": tn,
+                "fn": fn,
+                "p": p_tot,
+                "n": n_tot,
+                "precision": prec,
+                "recall": rec,
+                "f1": f1,
+                "f0_5": f1,
+                "f2": f1,
+                "phi": 0.0,
+                "accuracy": acc,
+            }
+        )
+    return recs
+
+
+def test_retrain_threshold_shrinkage_hypothesis_invariants() -> None:
+    """Wave 2 Hypothesis: retrain threshold shrinkage is monotone in n, converges at n>=50, and preserves tp>0."""
+    from hypothesis import given
+    from hypothesis import settings as hyp_settings
+    from hypothesis import strategies as st
+
+    import fused_engine.training.retrain_thresholds as rt_mod
+
+    @hyp_settings(max_examples=50, deadline=None)
+    @given(
+        scores_pos=st.lists(
+            st.floats(min_value=-4.0, max_value=10.0, allow_nan=False, allow_infinity=False), min_size=3, max_size=12
+        ),
+        scores_neg=st.lists(
+            st.floats(min_value=-10.0, max_value=4.0, allow_nan=False, allow_infinity=False), min_size=3, max_size=12
+        ),
+        anchor_thr=st.floats(min_value=-8.0, max_value=8.0, allow_nan=False, allow_infinity=False),
+        n1=st.integers(min_value=4, max_value=40),
+        delta_n=st.integers(min_value=2, max_value=30),
+    )
+    def _prop(scores_pos: list[float], scores_neg: list[float], anchor_thr: float, n1: int, delta_n: int) -> None:
+        recs = _build_monotone_truth_recs(scores_pos, scores_neg)
+        best = max(recs, key=lambda r: (r["f1"], r["accuracy"], r["truth_threshold"]))
+        raw_thr = best["truth_threshold"]
+        p1, g1 = n1 // 2, n1 - n1 // 2
+        n2 = n1 + delta_n
+        p2, g2 = n2 // 2, n2 - n2 // 2
+        _, thr1 = rt_mod._select_retrain_threshold_metrics(
+            recs, p1, g1, anchor_thr, anchor_thr, {}, anchor_thr=anchor_thr
+        )
+        _, thr2 = rt_mod._select_retrain_threshold_metrics(
+            recs, p2, g2, anchor_thr, anchor_thr, {}, anchor_thr=anchor_thr
+        )
+        _, thr50 = rt_mod._select_retrain_threshold_metrics(
+            recs, 25, 25, anchor_thr, anchor_thr, {}, anchor_thr=anchor_thr
+        )
+        exp_50 = rt_mod._clamp_shrunk_threshold(recs, raw_thr, round(raw_thr, 1))
+        assert thr50 == pytest.approx(exp_50, abs=1e-9)
+        assert abs(thr2 - exp_50) <= abs(thr1 - exp_50) + 0.1 + 1e-9
+        if best["f1"] > 0.0:
+            for thr_v in (thr1, thr2, thr50):
+                chosen = rt_mod._rec_at_threshold(recs, thr_v)
+                assert float(chosen.get("tp", 0.0)) > 0.0
+
+    _prop()

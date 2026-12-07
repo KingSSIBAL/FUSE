@@ -98,15 +98,24 @@ def _waterfill_simplex(w: list[float], rem: float, floor: float) -> list[float]:
 
 
 def _project_bounded_simplex(weights: Sequence[float], total_mass: float, floor: float = PROB_EPSILON) -> list[float]:
+    if not _is_finite_num(total_mass):
+        raise ValueError(f"total_mass must be a finite float, got {total_mass!r}")
+    if not _is_finite_num(floor) or float(floor) < 0.0:
+        raise ValueError(f"floor must be a finite non-negative float, got {floor!r}")
+    flr = float(floor)
+    tm = float(total_mass)
     k = len(weights)
     if k == 0:
         return []
     if k == 1:
-        return [_clamp(total_mass)]
-    if total_mass <= k * floor:
-        return [floor] * k
+        return [max(flr, min(1.0 - PROB_EPSILON, tm))]
+    if tm <= k * flr:
+        return [flr] * k
     w = [max(0.0, float(x)) if _is_finite_num(x) else 0.0 for x in weights]
-    return _waterfill_simplex(w, float(total_mass), floor)
+    w_max = max(w)
+    if w_max > 0.0:
+        w = [x / w_max for x in w]
+    return _waterfill_simplex(w, tm, flr)
 
 
 def _any_prob_out_of_bounds(fvals: Sequence[float]) -> bool:
@@ -201,9 +210,14 @@ def _clamp_subfloor_levels(comp: Mapping[str, Any]) -> dict[str, Any]:
     nn = [lv for lv in levels if not lv.get("is_null_level")]
     for key, fix_key in (("u_probability", "fix_u_probability"), ("m_probability", "fix_m_probability")):
         num = [lv for lv in nn if not lv.get(fix_key) and _is_finite_num(lv.get(key))]
-        if any(float(lv[key]) < PROB_EPSILON for lv in num):
-            vals = [float(lv[key]) for lv in num]
-            for lv, prob in zip(num, _project_bounded_simplex(vals, sum(vals)), strict=True):
+        if not num:
+            continue
+        vals = [float(lv[key]) for lv in num]
+        fixed_mass = sum(float(lv[key]) for lv in nn if lv.get(fix_key) and _is_finite_num(lv.get(key)))
+        cap = max(len(num) * PROB_EPSILON, 1.0 - fixed_mass)
+        if any(v < PROB_EPSILON or v > 1.0 - PROB_EPSILON for v in vals) or sum(vals) > cap + 1e-12:
+            target_mass = min(sum(vals), cap)
+            for lv, prob in zip(num, _project_bounded_simplex(vals, target_mass), strict=True):
                 lv[key] = prob
     cd["comparison_levels"] = levels
     return cd
@@ -231,6 +245,19 @@ def _merge_sample_map(
     return merged
 
 
+def _reproject_median_key(nn: Sequence[dict[str, Any]], key: str, fix_key: str) -> None:
+    unfixed_num = [lv for lv in nn if not lv.get(fix_key) and _is_finite_num(lv.get(key))]
+    if not unfixed_num:
+        return
+    fixed_mass = sum(float(lv[key]) for lv in nn if lv.get(fix_key) and _is_finite_num(lv.get(key)))
+    residual = max(len(unfixed_num) * PROB_EPSILON, 1.0 - fixed_mass)
+    vals = [float(lv[key]) for lv in unfixed_num]
+    all_num = all(_is_finite_num(lv.get(key)) for lv in nn)
+    target_mass = residual if all_num else min(sum(vals), residual)
+    for lv, prob in zip(unfixed_num, _project_bounded_simplex(vals, target_mass), strict=True):
+        lv[key] = prob
+
+
 def _apply_median_probs(
     comp: Mapping[str, Any], all_samples: Mapping[tuple[str, int, str], list[float]], shared_comps: set[str]
 ) -> dict[str, Any]:
@@ -240,6 +267,7 @@ def _apply_median_probs(
     cd = dict(comp)
     levels = [dict(lv) for lv in raw_levels if isinstance(lv, Mapping)]
     nn = [lv for lv in levels if not lv.get("is_null_level")]
+    touched: set[str] = set()
     for idx, lv in enumerate(nn):
         for tag, key, fix_key in (
             ("m", "m_probability", "fix_m_probability"),
@@ -247,6 +275,10 @@ def _apply_median_probs(
         ):
             if (vs := all_samples.get((cname, idx, tag))) and not lv.get(fix_key):
                 lv[key] = statistics.median(vs)
+                touched.add(key)
+    for key, fix_key in (("m_probability", "fix_m_probability"), ("u_probability", "fix_u_probability")):
+        if key in touched:
+            _reproject_median_key(nn, key, fix_key)
     cd["comparison_levels"] = levels
     return cd
 

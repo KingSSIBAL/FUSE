@@ -3182,13 +3182,16 @@ def test_subfloor_stabilization_reconcile_and_pec_dedup(tmp_path: Path, monkeypa
             seed=7,
         )
         c3_post.training.estimate_parameters_using_expectation_maximisation("l.c2 = r.c2", fix_u_probabilities=True)
-        expected_c3 = (
-            0.90 + float(c3_post._settings_obj.comparisons[2]._comparison_levels_excluding_null[0].m_probability or 0.0)
-        ) / 2.0
+        c3_lvs = c3_post._settings_obj.comparisons[2]._comparison_levels_excluding_null
+        med_c3_0 = (0.90 + float(c3_lvs[0].m_probability or 0.0)) / 2.0
+        other_c3_1 = float(c3_lvs[1].m_probability or 0.0)
+        expected_c3 = med_c3_0 / (med_c3_0 + other_c3_1)
         reconciled = splink_training.reconcile_em_session_medians(c3_post, {("c3", 0, "m"): [0.90]})
-        assert float(
-            reconciled._settings_obj.comparisons[2]._comparison_levels_excluding_null[0].m_probability or 0.0
-        ) == pytest.approx(expected_c3, abs=1e-9)
+        rec_c3 = reconciled._settings_obj.comparisons[2]._comparison_levels_excluding_null
+        assert float(rec_c3[0].m_probability or 0.0) == pytest.approx(expected_c3, abs=1e-9)
+        assert float(rec_c3[0].m_probability or 0.0) + float(rec_c3[1].m_probability or 0.0) == pytest.approx(
+            1.0, abs=1e-9
+        )
 
         # Exercise _run_em_sessions mid-loop clone + reconcile_em_session_medians + _pec_key >=3 dedup together
         prior_spy_cnt = {"calls": 0}
@@ -3339,7 +3342,12 @@ def test_stabilize_reconcile_and_pec_edge_branches(monkeypatch: pytest.MonkeyPat
     assert em_prob.reconcile_em_session_medians(fake_lnk, {}) is fake_lnk
     with monkeypatch.context() as mp:
         mp.setattr(
-            compat, "trained_prob_snapshots", lambda _l, _e: ({("c1", 0, "m"): [0.4], ("c1", 0, "u"): [0.2]}, set())
+            compat,
+            "trained_prob_snapshots",
+            lambda _l, _e: (
+                {("c1", 0, "m"): [0.4], ("c1", 0, "u"): [0.2], ("c1", 1, "m"): [0.6], ("c1", 1, "u"): [0.8]},
+                set(),
+            ),
         )
         assert em_prob.reconcile_em_session_medians(fake_lnk, {("other", 0, "m"): [0.8]}) is fake_lnk
         mp.setattr(
@@ -3349,7 +3357,11 @@ def test_stabilize_reconcile_and_pec_edge_branches(monkeypatch: pytest.MonkeyPat
                 "comparisons": [
                     {
                         "output_column_name": "c1",
-                        "comparison_levels": [{"is_null_level": True}, {"m_probability": 0.4, "u_probability": 0.2}],
+                        "comparison_levels": [
+                            {"is_null_level": True},
+                            {"m_probability": 0.4, "u_probability": 0.2},
+                            {"m_probability": 0.6, "u_probability": 0.8},
+                        ],
                     },
                     {"output_column_name": "untouched", "comparison_levels": "bad"},
                 ]
@@ -3362,10 +3374,14 @@ def test_stabilize_reconcile_and_pec_edge_branches(monkeypatch: pytest.MonkeyPat
             return fake_lnk
 
         mp.setattr(compat, "clone_linker_with_settings", _fake_clone)
-        em_prob.reconcile_em_session_medians(fake_lnk, {("c1", 0, "m"): [0.8], ("c1", 0, "u"): [0.6]})
-        c1_lv = captured["comparisons"][0]["comparison_levels"][1]
-        assert c1_lv["m_probability"] == pytest.approx(0.6)
-        assert c1_lv["u_probability"] == pytest.approx(0.4)
+        em_prob.reconcile_em_session_medians(
+            fake_lnk, {("c1", 0, "m"): [0.8], ("c1", 0, "u"): [0.6], ("c1", 1, "m"): [0.2], ("c1", 1, "u"): [0.4]}
+        )
+        c1_lvs = captured["comparisons"][0]["comparison_levels"]
+        assert c1_lvs[1]["m_probability"] == pytest.approx(0.6)
+        assert c1_lvs[2]["m_probability"] == pytest.approx(0.4)
+        assert c1_lvs[1]["u_probability"] == pytest.approx(0.4)
+        assert c1_lvs[2]["u_probability"] == pytest.approx(0.6)
 
         # When all shared levels are fixed or already at median, patched == comps and no clone happens
         fixed_shared = [
