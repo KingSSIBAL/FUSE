@@ -87,7 +87,9 @@ def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: 
         encoding="utf-8",
     )
     (root / "site/cite.html").write_text(
-        f'<pre id="cff-download-source">\nversion: "{version}"\ndate-released: "{rel_date}"\n</pre>\n', encoding="utf-8"
+        f'<span class="version-pill">v{version}</span>\n'
+        f'<pre id="cff-download-source">\nversion: "{version}"\ndate-released: "{rel_date}"\n</pre>\n',
+        encoding="utf-8",
     )
     (root / "site/assets/citation-studio.js").write_text(
         f'const CFF = `\nversion: "{version}"\ndate-released: "{rel_date}"\n`;\n', encoding="utf-8"
@@ -96,7 +98,15 @@ def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: 
     (root / "site/index.html").write_text(
         f'<span class="version-pill">v{version}</span><span>Published {rel_date}</span>\n', encoding="utf-8"
     )
+    (root / "site/methodology.html").write_text(f'<span class="version-pill">v{version}</span>\n', encoding="utf-8")
+    (root / "site/systems.html").write_text(f'<span class="version-pill">v{version}</span>\n', encoding="utf-8")
     (root / "site/benchmarks.html").write_text(f'<span class="version-pill">v{version}</span>\n', encoding="utf-8")
+    (root / "Cargo.lock").write_text(
+        f'version = 4\n\n[[package]]\nname = "fuse-desktop"\nversion = "{version}"\n', encoding="utf-8"
+    )
+    (root / "engine/uv.lock").write_text(
+        f'version = 1\n\n[[package]]\nname = "fused-engine"\nversion = "{version}"\n', encoding="utf-8"
+    )
     (root / "SECURITY.md").write_text(
         f"| `{major_minor}.x` | :white_check_mark: Yes |\n| `< {major_minor}.0` | :x: No |\n", encoding="utf-8"
     )
