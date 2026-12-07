@@ -178,6 +178,11 @@ graphify-out/
 /GEMINI.md
 /docs/*
 !/docs/licenses.md
+!/docs/troubleshooting.md
+!/docs/manual/
+!/docs/manual/**
+!/docs/tutorials/
+!/docs/tutorials/**
 !/docs/perf/
 /docs/perf/*
 !/docs/perf/math_mc_10k.json
