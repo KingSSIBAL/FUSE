@@ -17,6 +17,7 @@ describe('useUIStore: compact scaled screen bounds & stored zoom/theme preferenc
   afterEach(() => {
     vi.restoreAllMocks();
     document.documentElement.style.zoom = '';
+    document.documentElement.style.fontSize = '';
   });
 
   it('enforces detectCompactScaledScreen bounds and stored zoom states', () => {
@@ -51,12 +52,14 @@ describe('useUIStore: compact scaled screen bounds & stored zoom/theme preferenc
       useUIStore.getState().hydrateDisplayPreferences();
       expect(useUIStore.getState().fitToScreenZoom).toBe(true);
       expect(useUIStore.getState().fitToScreenNoticeOpen).toBe(false);
-      expect(document.documentElement.style.zoom).toBe('0.85');
+      expect(document.documentElement.style.fontSize).toBe('85%');
+      expect(document.documentElement.style.zoom).toBe('');
 
       localStorage.setItem('fuse_fit_to_screen_zoom', 'false');
       useUIStore.getState().resetUIStore();
       expect(useUIStore.getState().fitToScreenZoom).toBe(false);
       expect(useUIStore.getState().fitToScreenNoticeOpen).toBe(false);
+      expect(document.documentElement.style.fontSize).toBe('');
       expect(document.documentElement.style.zoom).toBe('');
 
       localStorage.removeItem('fuse_fit_zoom_notice_dismissed');

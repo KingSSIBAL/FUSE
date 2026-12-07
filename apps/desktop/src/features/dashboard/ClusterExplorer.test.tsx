@@ -280,6 +280,30 @@ describe('ClusterExplorer bridge edges, truncation & hairball parity', () => {
   });
 });
 
+describe('ClusterExplorer suspicious list virtualization', () => {
+  beforeEach(resetDashboardEnv);
+
+  it('virtualizes large suspicious cluster lists (>20 rows) without rendering all rows into the DOM', async () => {
+    const manySuspicious = Array.from({ length: 80 }, (_, idx) => ({
+      cluster_id: `CL_SUSP_${String(idx + 1)}`,
+      size: 120 + idx,
+      density: 0.25,
+      reason: 'Bridge cluster',
+      bridge_edges: [] as Array<[string, string]>,
+      is_oversized_hairball: false,
+    }));
+    server.use(getListClustersApiV1OutputsClustersGetMockHandler(() => []));
+    const { container } = renderWithProviders(
+      <ClusterExplorer clusterMetrics={{ total_clusters: 80, singletons: 0, suspicious_clusters: manySuspicious }} />,
+    );
+    const section = await screen.findByTestId('suspicious-clusters-section');
+    expect(section.textContent).toContain('80 Flagged');
+    expect(section.textContent).toContain('CL_SUSP_1');
+    expect(section.querySelectorAll('tbody tr').length).toBeLessThan(40);
+    expect(await axe(container)).toHaveNoViolations();
+  });
+});
+
 describe('ClusterExplorer >500 server pagination and min_density pagination', () => {
   beforeEach(resetDashboardEnv);
 

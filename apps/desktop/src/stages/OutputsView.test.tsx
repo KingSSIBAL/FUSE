@@ -488,8 +488,9 @@ describe('OutputsView pagination and >20 multi-record cluster weight KPIs', () =
     expect(cards.textContent).toContain('1.2');
     expect(cards.textContent).toContain('4.0');
     const tbl = screen.getByTestId('cluster-weight-summary-table');
-    expect(tbl.querySelectorAll('tbody tr')).toHaveLength(50);
-    expect(tbl.textContent).toContain('CL_M_50');
+    expect(tbl.textContent).toContain('55 clusters');
+    expect(tbl.textContent).toContain('CL_M_1');
+    expect(tbl.querySelectorAll('tbody tr').length).toBeLessThan(40);
     unmount2();
 
     setIncProject('proj_over_5k');

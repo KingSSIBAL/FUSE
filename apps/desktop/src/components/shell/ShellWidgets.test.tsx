@@ -85,6 +85,51 @@ describe('JobDrawer & JobBar controls, ETA formatting & concurrency', () => {
       expect(actions).toEqual(['job_run_1:cancel', 'job_int_2:resume']);
     });
   });
+});
+
+describe('JobDrawer batch ergonomics (Cancel All & Clear Failed)', () => {
+  beforeEach(resetWidgetsEnv);
+  afterEach(cleanupWidgetsEnv);
+
+  it('JobDrawer supports Cancel All for active jobs and Clear Failed for failed/cancelled jobs', async () => {
+    const user = userEvent.setup();
+    const EngineContext = await import('@/context/EngineContext');
+    vi.spyOn(EngineContext, 'useEngine').mockReturnValue({
+      status: 'online',
+      endpoint: TEST_ENDPOINT,
+      client: new ApiClient(TEST_ENDPOINT),
+      error: null,
+      retryConnect: vi.fn(),
+      isTauriMode: false,
+    });
+    const cancelled: string[] = [];
+    server.use(
+      http.post('*/api/v1/jobs/:id/cancel', ({ params }) => {
+        cancelled.push(String(params.id));
+        return HttpResponse.json({ status: 'ok' });
+      }),
+    );
+
+    useJobStore.getState().hydrateJobs([
+      { id: 'job_a1', kind: 'predict', status: 'running', progress: 0.4, created_at: '2026-11-01T00:00:00Z' },
+      { id: 'job_a2', kind: 'cluster', status: 'queued', progress: 0, created_at: '2026-11-01T00:01:00Z' },
+      { id: 'job_f1', kind: 'train', status: 'failed', progress: 0.2, error: 'OOM', created_at: '2026-11-01T00:02:00Z' },
+      { id: 'job_c1', kind: 'export', status: 'cancelled', progress: 0.1, created_at: '2026-11-01T00:03:00Z' },
+      { id: 'job_d1', kind: 'profile', status: 'completed', progress: 1, created_at: '2026-11-01T00:04:00Z' },
+    ]);
+    useJobStore.getState().setDrawerOpen(true);
+
+    const { container } = renderWithProviders(<JobDrawer />);
+    await user.click(await screen.findByRole('button', { name: 'Cancel all active jobs' }));
+    await waitFor(() => expect(cancelled.sort()).toEqual(['job_a1', 'job_a2']));
+
+    await user.click(screen.getByRole('button', { name: 'Clear failed and cancelled jobs' }));
+    const remainingIds = Object.keys(useJobStore.getState().jobs);
+    expect(remainingIds).not.toContain('job_f1');
+    expect(remainingIds).not.toContain('job_c1');
+    expect(remainingIds).toContain('job_d1');
+    expect(await axe(container)).toHaveNoViolations();
+  });
 
   it('JobBar disables cancel button during cancellation and toggles drawer with aria-expanded', async () => {
     const EngineContext = await import('@/context/EngineContext');

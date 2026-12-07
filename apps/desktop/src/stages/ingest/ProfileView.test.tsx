@@ -502,4 +502,27 @@ describe('ProfileView column sorting and semantic-type rollback', () => {
     expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('Failed to update semantic type:'));
     expect(useUIStore.getState().stageStatuses.matching.status).toBe('ready');
   });
+
+  it('virtualizes wide schemas (>25 columns) in ProfileTable instead of mounting every column row', async () => {
+    seedProj('proj_wide', { isProfiled: true });
+    const wideCols = Array.from({ length: 80 }, (_, idx) => ({
+      column: `col_${String(idx + 1).padStart(3, '0')}`,
+      dtype: 'VARCHAR',
+      total_count: 100,
+      null_count: 0,
+      distinct_count: 50,
+    }));
+    server.use(
+      http.get('*/api/v1/projects/config', () =>
+        HttpResponse.json(buildProjectConfig({ sources: [{ name: 'wide_src' }] })),
+      ),
+      http.get('*/api/v1/profile', () =>
+        HttpResponse.json({ source: 'wide_src', columns: wideCols, sample_rows: [] }),
+      ),
+    );
+    renderWithProviders(<ProfileView />);
+    expect(await screen.findByText('col_001', { selector: 'td' })).toBeInstanceOf(HTMLElement);
+    const region = screen.getByRole('region', { name: 'Column quality profiles' });
+    expect(region.querySelectorAll('tbody tr').length).toBeLessThan(40);
+  });
 });

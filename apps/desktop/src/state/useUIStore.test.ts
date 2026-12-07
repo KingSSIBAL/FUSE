@@ -85,7 +85,8 @@ describe('useUIStore: themePreference ("Follow Windows") & fitToScreenZoom adapt
       useUIStore.getState().hydrateDisplayPreferences();
       expect(useUIStore.getState().fitToScreenZoom).toBe(true);
       expect(useUIStore.getState().fitToScreenNoticeOpen).toBe(true);
-      expect(document.documentElement.style.zoom).toBe('0.85');
+      expect(document.documentElement.style.fontSize).toBe('85%');
+      expect(document.documentElement.style.zoom).toBe('');
 
       useUIStore.getState().dismissFitToScreenNotice();
       expect(useUIStore.getState().fitToScreenNoticeOpen).toBe(false);
@@ -97,6 +98,7 @@ describe('useUIStore: themePreference ("Follow Windows") & fitToScreenZoom adapt
 
       useUIStore.getState().setFitToScreenZoom(false);
       expect(useUIStore.getState().fitToScreenZoom).toBe(false);
+      expect(document.documentElement.style.fontSize).toBe('');
       expect(document.documentElement.style.zoom).toBe('');
       expect(localStorage.getItem('fuse_fit_to_screen_zoom')).toBe('false');
 
@@ -107,6 +109,7 @@ describe('useUIStore: themePreference ("Follow Windows") & fitToScreenZoom adapt
       if (origDpr) Object.defineProperty(window, 'devicePixelRatio', origDpr);
       if (origInnerW) Object.defineProperty(window, 'innerWidth', origInnerW);
       document.documentElement.style.zoom = '';
+      document.documentElement.style.fontSize = '';
     }
   });
 });

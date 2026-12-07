@@ -17,7 +17,7 @@ pub use crate::state::{
 };
 
 use crate::boot_log::DailyBootLogWriter;
-use crate::paths::{resolve_data_dir, resolve_logs_dir};
+use crate::paths::{resolve_data_dir, resolve_logs_dir, resolve_portable_temp_dir};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -228,6 +228,7 @@ impl Supervisor {
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
         let app_data_dir = resolve_data_dir();
+        let portable_temp_dir = resolve_portable_temp_dir();
 
         let mut cmd = Command::new(&python_path);
         cmd.args(["-m", "fused_engine", "--port", "0"])
@@ -242,6 +243,9 @@ impl Supervisor {
             .env("PYTHONNOUSERSITE", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(ref tmp) = portable_temp_dir {
+            cmd.env("TEMP", tmp).env("TMP", tmp);
+        }
         #[cfg(debug_assertions)]
         cmd.env("FUSE_DEV_MODE", "1");
         #[cfg(not(debug_assertions))]

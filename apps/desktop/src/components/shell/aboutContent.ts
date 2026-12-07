@@ -58,6 +58,34 @@ export const LICENSE_INVENTORY: readonly LicenseInventoryRow[] = [
   { component: 'Inter & JetBrains Mono', version: 'Variable WOFF2', license: 'SIL OFL 1.1' },
 ];
 
+export interface ComplianceNoticeRow {
+  readonly id: string;
+  readonly title: string;
+  readonly detail: string;
+}
+
+export const LICENSE_AND_SBOM_NOTES: readonly ComplianceNoticeRow[] = [
+  {
+    id: 'gpl-source',
+    title: 'GNU GPL-3.0-or-later & Corresponding Source',
+    detail:
+      'FUSE is free software licensed under GPL-3.0-or-later. Complete Corresponding Source, lockfiles, and build scripts are published at https://github.com/KingSSIBAL/FUSE and referenced in the bundled LICENSE file.',
+  },
+  {
+    id: 'sbom-notices',
+    title: 'Bundled CycloneDX SBOM & Third-Party Notices',
+    detail:
+      'Portable releases ship sbom.cdx.json (CycloneDX SBOM), THIRD_PARTY_NOTICES.txt, and docs/licenses.md beside FUSE.exe for offline license and supply-chain verification.',
+  },
+];
+
+export const PORTABLE_UPGRADE_STEPS: readonly string[] = [
+  'Close FUSE completely and confirm no background jobs are active.',
+  'Verify the new FUSE-win-x64.zip SHA-256 hash offline (Get-FileHash -Algorithm SHA256) before extracting.',
+  'Extract the new release into a clean folder without modifying your existing .fuse project folders.',
+  'If running in portable mode (portable.flag beside FUSE.exe), copy portable.flag and your .\\data\\ folder into the new release folder, then launch FUSE.exe.',
+];
+
 export function buildBibtexCitation(version: string): string {
   return [
     '@software{agub2026fuse,',

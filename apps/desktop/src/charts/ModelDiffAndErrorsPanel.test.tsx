@@ -283,3 +283,51 @@ describe('ModelDiffAndErrorsPanel blind holdout quarantine', () => {
     expect(f1Badge?.getAttribute('style') ?? f1Badge?.className ?? '').not.toContain('orange');
   });
 });
+
+describe('ModelDiffAndErrorsPanel virtualization', () => {
+  beforeEach(resetDiffEnv);
+
+  it('virtualizes large parameter diff and error pair tables instead of mounting every row', async () => {
+    const manyComparisons = Array.from({ length: 40 }, (_, idx) => ({
+      column: `col_${String(idx + 1)}`,
+      levels: [
+        { label: 'Exact', m_left: 0.8, m_right: 0.9, m_delta: 0.1, u_left: 0.05, u_right: 0.04, u_delta: -0.01, weight_delta: 0.5, changed: true },
+        { label: 'Else', m_left: 0.2, m_right: 0.1, m_delta: -0.1, u_left: 0.95, u_right: 0.96, u_delta: 0.01, weight_delta: -0.5, changed: true },
+      ],
+    }));
+    const manyErrors = Array.from({ length: 90 }, (_, idx) =>
+      buildBenchmarkErrorPair({
+        left_id: `L_${String(idx + 1)}`,
+        right_id: `R_${String(idx + 1)}`,
+        error_type: idx % 2 === 0 ? 'false_positive' : 'false_negative',
+        match_weight: 1.5,
+      }),
+    );
+    server.use(
+      getListModelsApiV1TrainingModelsGetMockHandler(() =>
+        buildPagedModelsResponse([
+          buildModelVersionSummary({ version: 'v2', applied: true }),
+          buildModelVersionSummary({ version: 'v1', applied: false }),
+        ]),
+      ),
+      getCompareModelsApiV1DashboardCompareModelsGetMockHandler(() =>
+        buildModelComparisonResponse({
+          left_version: 'v1',
+          right_version: 'v2',
+          parameter_diffs: { comparisons: manyComparisons },
+        }),
+      ),
+      getGetDashboardErrorsApiV1DashboardErrorsGetMockHandler(() =>
+        buildBenchmarkErrorsResponse(manyErrors, { run_id: 'v2' }),
+      ),
+    );
+    renderWithProviders(<ModelDiffAndErrorsPanel />);
+    const col1Cells = await screen.findAllByText('col_1');
+    expect(col1Cells.length).toBeGreaterThanOrEqual(1);
+    expect(await screen.findByText('L_1')).toBeInstanceOf(HTMLElement);
+    const paramRegion = screen.getByRole('region', { name: 'Model parameter differences' });
+    const errRegion = screen.getByRole('region', { name: 'False positive and false negative error pairs' });
+    expect(paramRegion.querySelectorAll('tbody tr').length).toBeLessThan(40);
+    expect(errRegion.querySelectorAll('tbody tr').length).toBeLessThan(40);
+  });
+});

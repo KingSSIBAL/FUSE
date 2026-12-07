@@ -12,8 +12,10 @@ import { OVERLAY_SHADOW } from '@/theme';
 import {
   buildBibtexCitation,
   buildSystemSummary,
+  LICENSE_AND_SBOM_NOTES,
   LICENSE_INVENTORY,
   PAPER_URL,
+  PORTABLE_UPGRADE_STEPS,
   REPO_URL,
   SECURITY_GUARANTEES,
 } from './aboutContent';
@@ -345,6 +347,37 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
                     </tbody>
                   </table>
                 </div>
+              </section>
+              <section
+                aria-labelledby="about-sbom-heading"
+                data-testid="about-sbom-notices"
+                className="space-y-2"
+              >
+                <h3 id="about-sbom-heading" className="text-xs font-semibold text-foreground">
+                  GPL-3.0-or-later, SBOM &amp; notices
+                </h3>
+                <ul className="m-0 p-0 list-none rounded-lg border border-border bg-card divide-y divide-border">
+                  {LICENSE_AND_SBOM_NOTES.map((note) => (
+                    <li key={note.id} className="px-3 py-2 space-y-0.5 text-xs">
+                      <div className="font-medium text-foreground">{note.title}</div>
+                      <div className="text-muted-foreground leading-relaxed">{note.detail}</div>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+              <section
+                aria-labelledby="about-upgrade-heading"
+                data-testid="about-portable-upgrade"
+                className="space-y-2"
+              >
+                <h3 id="about-upgrade-heading" className="text-xs font-semibold text-foreground">
+                  Offline portable upgrade guide
+                </h3>
+                <ol className="m-0 pl-5 pr-3 py-2.5 rounded-lg border border-border bg-muted/40 space-y-1 text-xs text-muted-foreground leading-relaxed">
+                  {PORTABLE_UPGRADE_STEPS.map((stepText) => (
+                    <li key={stepText}>{stepText}</li>
+                  ))}
+                </ol>
               </section>
             </div>
           </Tabs.Panel>

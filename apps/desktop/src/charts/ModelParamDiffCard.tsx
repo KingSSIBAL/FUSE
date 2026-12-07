@@ -1,5 +1,6 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef } from 'react';
 import { Alert, Badge, Card, Checkbox, Group, NativeSelect, Stack, Table, Text } from '@mantine/core';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { AlertCircle, GitCompare } from 'lucide-react';
 import { formatProb, formatWeight } from '@/lib/format';
 
@@ -75,6 +76,7 @@ function ParamDiffTable({
   comparisons: ComparisonDiff[];
   changedOnly: boolean;
 }): React.JSX.Element {
+  const scrollRef = useRef<HTMLDivElement>(null);
   const rows = useMemo(
     () =>
       comparisons.flatMap((c) =>
@@ -82,6 +84,16 @@ function ParamDiffTable({
       ),
     [comparisons, changedOnly],
   );
+  const isVirt = rows.length > 25;
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 34,
+    overscan: 6,
+    enabled: isVirt,
+    initialRect: { width: 800, height: 320 },
+  });
+
   if (rows.length === 0) {
     return (
       <Text size="xs" c="dimmed" py="sm">
@@ -91,49 +103,85 @@ function ParamDiffTable({
       </Text>
     );
   }
+
+  const renderDiffRow = (r: LevelDiff & { column: string }, idx: number) => (
+    <Table.Tr key={`${r.column}-${r.label}-${String(idx)}`}>
+      <Table.Td ff="monospace" fw={600}>
+        {r.column}
+      </Table.Td>
+      <Table.Td>{r.label}</Table.Td>
+      <Table.Td ta="right" ff="monospace" className="tabular-nums">
+        {fmtParamProb(r.m_left)} → {fmtParamProb(r.m_right)}
+      </Table.Td>
+      <Table.Td ta="right" ff="monospace" className="tabular-nums">
+        <Badge size="xs" variant="light" color={deltaBadgeColor(r.m_delta, 1e-12)} className="tabular-nums">
+          {fmtParamDelta(r.m_delta)}
+        </Badge>
+      </Table.Td>
+      <Table.Td ta="right" ff="monospace" className="tabular-nums">
+        {fmtParamProb(r.u_left)} → {fmtParamProb(r.u_right)}
+      </Table.Td>
+      <Table.Td ta="right" ff="monospace" className="tabular-nums">
+        <Badge size="xs" variant="light" color={deltaBadgeColor(r.u_delta, 1e-12)} className="tabular-nums">
+          {fmtParamDelta(r.u_delta)}
+        </Badge>
+      </Table.Td>
+      <Table.Td ta="right" ff="monospace" className="tabular-nums">
+        {formatWeight(r.weight_delta, true)}
+      </Table.Td>
+    </Table.Tr>
+  );
+
+  const virtualItems = isVirt ? virtualizer.getVirtualItems() : [];
+  const totalSize = isVirt ? virtualizer.getTotalSize() : 0;
+  const topPad = virtualItems[0]?.start ?? 0;
+  const bottomPad = Math.max(0, totalSize - (virtualItems[virtualItems.length - 1]?.end ?? 0));
+
   return (
-    <Table striped withTableBorder fz="xs" aria-label="Model parameter differences">
-      <Table.Thead>
-        <Table.Tr>
-          <Table.Th>Column</Table.Th>
-          <Table.Th>Level</Table.Th>
-          <Table.Th ta="right">m (L → R)</Table.Th>
-          <Table.Th ta="right">Δm</Table.Th>
-          <Table.Th ta="right">u (L → R)</Table.Th>
-          <Table.Th ta="right">Δu</Table.Th>
-          <Table.Th ta="right">Δ weight</Table.Th>
-        </Table.Tr>
-      </Table.Thead>
-      <Table.Tbody>
-        {rows.map((r, i) => (
-          <Table.Tr key={`${r.column}-${r.label}-${String(i)}`}>
-            <Table.Td ff="monospace" fw={600}>
-              {r.column}
-            </Table.Td>
-            <Table.Td>{r.label}</Table.Td>
-            <Table.Td ta="right" ff="monospace" className="tabular-nums">
-              {fmtParamProb(r.m_left)} → {fmtParamProb(r.m_right)}
-            </Table.Td>
-            <Table.Td ta="right" ff="monospace" className="tabular-nums">
-              <Badge size="xs" variant="light" color={deltaBadgeColor(r.m_delta, 1e-12)} className="tabular-nums">
-                {fmtParamDelta(r.m_delta)}
-              </Badge>
-            </Table.Td>
-            <Table.Td ta="right" ff="monospace" className="tabular-nums">
-              {fmtParamProb(r.u_left)} → {fmtParamProb(r.u_right)}
-            </Table.Td>
-            <Table.Td ta="right" ff="monospace" className="tabular-nums">
-              <Badge size="xs" variant="light" color={deltaBadgeColor(r.u_delta, 1e-12)} className="tabular-nums">
-                {fmtParamDelta(r.u_delta)}
-              </Badge>
-            </Table.Td>
-            <Table.Td ta="right" ff="monospace" className="tabular-nums">
-              {formatWeight(r.weight_delta, true)}
-            </Table.Td>
+    <div
+      ref={scrollRef}
+      // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
+      tabIndex={0}
+      role="region"
+      aria-label="Model parameter differences"
+      className="max-h-[360px] overflow-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+    >
+      <Table striped withTableBorder fz="xs" aria-label="Model parameter differences">
+        <Table.Thead className="sticky top-0 z-10 bg-background/95">
+          <Table.Tr>
+            <Table.Th>Column</Table.Th>
+            <Table.Th>Level</Table.Th>
+            <Table.Th ta="right">m (L → R)</Table.Th>
+            <Table.Th ta="right">Δm</Table.Th>
+            <Table.Th ta="right">u (L → R)</Table.Th>
+            <Table.Th ta="right">Δu</Table.Th>
+            <Table.Th ta="right">Δ weight</Table.Th>
           </Table.Tr>
-        ))}
-      </Table.Tbody>
-    </Table>
+        </Table.Thead>
+        <Table.Tbody>
+          {isVirt && virtualItems.length > 0 ? (
+            <>
+              {topPad > 0 && (
+                <tr style={{ height: `${topPad}px` }} aria-hidden="true">
+                  <td colSpan={7} />
+                </tr>
+              )}
+              {virtualItems.map((v) => {
+                const r = rows[v.index];
+                return r ? renderDiffRow(r, v.index) : null;
+              })}
+              {bottomPad > 0 && (
+                <tr style={{ height: `${bottomPad}px` }} aria-hidden="true">
+                  <td colSpan={7} />
+                </tr>
+              )}
+            </>
+          ) : (
+            (isVirt ? rows.slice(0, 30) : rows).map(renderDiffRow)
+          )}
+        </Table.Tbody>
+      </Table>
+    </div>
   );
 }
 

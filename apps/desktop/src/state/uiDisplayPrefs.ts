@@ -122,9 +122,18 @@ export function detectCompactScaledScreen(): boolean {
   );
 }
 
+/**
+ * Apply 85% compact scaling via root `font-size` (`85%`) instead of CSS `zoom`.
+ * CSS `zoom` scales `getBoundingClientRect()` without scaling `scrollTop`/`clientHeight`,
+ * causing `@tanstack/react-virtual` scroll drift and Mantine Popover portal misalignment.
+ * Tailwind and Mantine v7 spacing/typography use `rem` units, so root `font-size` scales
+ * cleanly while preserving 1:1 CSS pixel coordinates for virtualizers and portals.
+ */
 export function applyDocumentZoom(enabled: boolean): void {
   if (typeof document !== 'undefined') {
-    (document.documentElement.style as CSSStyleDeclaration & { zoom: string }).zoom = enabled ? '0.85' : '';
+    const rootStyle = document.documentElement.style as CSSStyleDeclaration & { zoom: string };
+    rootStyle.zoom = '';
+    rootStyle.fontSize = enabled ? '85%' : '';
   }
 }
 
