@@ -1,5 +1,10 @@
+import datetime
+import decimal
+import enum
+import pathlib
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from copy import deepcopy
@@ -20,6 +25,12 @@ def _reject_mutation(*_args: Any, **_kwargs: Any) -> NoReturn:
 class _FrozenDict(dict[Any, Any]):
     """Read-only dict subclass natively serialized by orjson and pydantic_core without copy overhead."""
 
+    _needs_thaw: bool = False
+
+    def __init__(self, items: Any = (), *, needs_thaw: bool = False) -> None:
+        super().__init__(items)
+        self._needs_thaw = needs_thaw
+
     __setitem__ = _reject_mutation
     __delitem__ = _reject_mutation
     pop = _reject_mutation
@@ -38,6 +49,12 @@ class _FrozenDict(dict[Any, Any]):
 
 class _FrozenList(list[Any]):
     """Read-only list subclass natively serialized by orjson and pydantic_core without copy overhead."""
+
+    _needs_thaw: bool = False
+
+    def __init__(self, items: Any = (), *, needs_thaw: bool = False) -> None:
+        super().__init__(items)
+        self._needs_thaw = needs_thaw
 
     __setitem__ = _reject_mutation
     __delitem__ = _reject_mutation
@@ -64,16 +81,44 @@ class _MutableBox:
     value: Any
 
 
-_IMMUTABLE_PASSTHROUGH = (type(None), bool, int, float, str, bytes, _FrozenDict, _FrozenList, frozenset)
+_IMMUTABLE_PASSTHROUGH = (
+    type(None),
+    bool,
+    int,
+    float,
+    str,
+    bytes,
+    frozenset,
+    datetime.datetime,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+    decimal.Decimal,
+    uuid.UUID,
+    enum.Enum,
+    pathlib.PurePath,
+    _FrozenDict,
+    _FrozenList,
+)
+
+
+def _value_needs_thaw(val: Any) -> bool:
+    if isinstance(val, (BaseModel, _MutableBox)):
+        return True
+    if isinstance(val, (_FrozenDict, _FrozenList)):
+        return val._needs_thaw
+    return isinstance(val, tuple) and any(_value_needs_thaw(x) for x in val)
 
 
 def _freeze_for_cache(val: Any) -> Any:
     if isinstance(val, _IMMUTABLE_PASSTHROUGH):
         return val
     if type(val) is dict:
-        return _FrozenDict({k: _freeze_for_cache(v) for k, v in val.items()})
+        frozen_items = {k: _freeze_for_cache(v) for k, v in val.items()}
+        return _FrozenDict(frozen_items, needs_thaw=any(_value_needs_thaw(v) for v in frozen_items.values()))
     if type(val) is list:
-        return _FrozenList(_freeze_for_cache(v) for v in val)
+        frozen_list = [_freeze_for_cache(v) for v in val]
+        return _FrozenList(frozen_list, needs_thaw=any(_value_needs_thaw(v) for v in frozen_list))
     if type(val) is tuple:
         return tuple(_freeze_for_cache(v) for v in val)
     if isinstance(val, BaseModel):
@@ -86,10 +131,17 @@ def _thaw_from_cache(val: Any) -> Any:
     if isinstance(val, _MutableBox):
         return deepcopy(val.value)
     if isinstance(val, BaseModel):
-        return type(val).model_construct(_fields_set=set(val.model_fields_set), **val.__dict__)
-    if isinstance(val, _FrozenList) and any(isinstance(x, (BaseModel, _MutableBox)) for x in val):
-        return _FrozenList(_thaw_from_cache(x) for x in val)
-    if isinstance(val, tuple) and any(isinstance(x, (BaseModel, _MutableBox)) for x in val):
+        thawed_fields = {k: _thaw_from_cache(v) for k, v in val.__dict__.items()}
+        return type(val).model_construct(_fields_set=set(val.model_fields_set), **thawed_fields)
+    if isinstance(val, _FrozenDict):
+        if not val._needs_thaw:
+            return val
+        return _FrozenDict({k: _thaw_from_cache(v) for k, v in val.items()}, needs_thaw=True)
+    if isinstance(val, _FrozenList):
+        if not val._needs_thaw:
+            return val
+        return _FrozenList((_thaw_from_cache(x) for x in val), needs_thaw=True)
+    if isinstance(val, tuple) and any(_value_needs_thaw(x) for x in val):
         return tuple(_thaw_from_cache(x) for x in val)
     return val
 

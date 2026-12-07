@@ -410,8 +410,8 @@ def _run_incremental_stage(store: ProjectStore, rows: int, thr: float) -> tuple[
         )
     with store.get_sqlite_session() as sess:
         tombstones = int(sess.scalar(select(func.count()).select_from(ClusterTombstone)) or 0)
-    matched = len(res.get("assignments") or []) + len(res.get("bridges") or [])
-    return max(matched, len(batch)), tombstones
+    matched = len(res.get("assigned") or []) + len(res.get("bridges_queued") or [])
+    return matched, tombstones
 
 
 def _run_golden_export_stage(store: ProjectStore, export_path: Path) -> int:

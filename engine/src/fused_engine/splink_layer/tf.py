@@ -34,7 +34,6 @@ from . import _compat as _c
 type _Con = duckdb.DuckDBPyConnection
 _INMEM_TF_SIGS: weakref.WeakKeyDictionary[Any, dict[str, str]] = weakref.WeakKeyDictionary()
 _TABLE_MUTATION_GEN: weakref.WeakKeyDictionary[Any, dict[str, int]] = weakref.WeakKeyDictionary()
-_SMALL_UPDATE_CHECK_LIMIT = 50_000
 _SELECT_MODS = ("joins", "where", "group", "having", "limit", "offset", "sample", "distinct")
 
 
@@ -273,22 +272,16 @@ def _storage_col_meta(con: _Con, tbl: str, col_low: str) -> tuple[list[tuple[int
 
 
 def _base_table_col_fingerprint(
-    con: _Con, tbl: str, col: str, qc: str, meta: tuple[int, int, str], gen: tuple[int, int]
+    con: _Con, tbl: str, col: str, meta: tuple[int, int, str], gen: tuple[int, int]
 ) -> tuple[int, int, str]:
     table_oid, est_size, ddl_sql = meta
     rg_meta, has_updates = _storage_col_meta(con, tbl, col.lower())
-    upd_sig: tuple[Any, ...] | None = None
-    if has_updates and est_size <= _SMALL_UPDATE_CHECK_LIMIT:
-        qt = escape_identifier(tbl)
-        with contextlib.suppress(Exception):
-            r = con.execute(
-                f"SELECT COUNT(*), COUNT({qc}), MIN({qc})::VARCHAR, MAX({qc})::VARCHAR FROM {qt}"  # noqa: S608
-            ).fetchone()
-            if r is not None:
-                upd_sig = (int(r[0] or 0), int(r[1] or 0), r[2], r[3])
+    if has_updates:
+        # DuckDB pragma_storage_info only exposes a boolean has_updates flag (not an update counter),
+        # so bypass TF caching on in-place UPDATED/DELETED tables rather than risking stale TF weights.
+        return est_size, est_size, f"dirty:{uuid.uuid4().hex}"
     payload = json.dumps(
-        {"oid": table_oid, "est": est_size, "sql": ddl_sql, "rg": rg_meta, "gen": list(gen), "upd": upd_sig},
-        sort_keys=True,
+        {"oid": table_oid, "est": est_size, "sql": ddl_sql, "rg": rg_meta, "gen": list(gen)}, sort_keys=True
     )
     return est_size, est_size, hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -350,18 +343,11 @@ def _table_col_fingerprint(
         return (pq_fp[0], pq_fp[1], f"{pq_fp[2]}:{gen[0]}:{gen[1]}") if any(gen) else pq_fp
     tmeta = _load_table_meta(con) if table_meta is None else table_meta
     if (meta := tmeta.get(tbl_low)) is not None:
-        return _base_table_col_fingerprint(con, tbl_clean, col, qc, meta, gen)
+        return _base_table_col_fingerprint(con, tbl_clean, col, meta, gen)
     if tbl_low in view_sqls:
         return _complex_view_fingerprint(con, tbl_clean, col, qc, view_sqls, tmeta, gen, visited)
-    qt = escape_identifier(tbl_clean)
-    cnt = 0
-    with contextlib.suppress(Exception):
-        if (row := con.execute(f"SELECT COUNT(*) FROM {qt}").fetchone()) is not None:  # noqa: S608
-            cnt = int(row[0] or 0)
-    payload = json.dumps(
-        {"rel": tbl_low, "cnt": cnt, "schema": _relation_describe_sig(con, tbl_clean), "gen": list(gen)}, sort_keys=True
-    )
-    return cnt, cnt, hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    # Ephemeral registered relations (con.register) have no catalog OID/storage metadata; bypass cache safely.
+    return 0, 0, f"unregistered:{uuid.uuid4().hex}"
 
 
 def _load_view_sqls(con: _Con) -> dict[str, str]:

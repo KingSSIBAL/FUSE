@@ -139,6 +139,17 @@ def test_f077_zero_work_fails_and_multi_run_suite_aggregates(
     rep_zero_clusters = bench.run_benchmark(rows=60, ram_limit_mb=512, seed=42, skip_cluster=False)
     assert rep_zero_clusters.passed is False
 
+    # Broken no-op incremental stage (empty assigned/bridges_queued) must fail passed (w5-verifier #3)
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        bench,
+        "match_incremental_subgraph",
+        lambda **_kw: {"assigned": [], "touched_clusters": [], "bridges_queued": []},
+    )
+    rep_zero_inc = bench.run_benchmark(rows=60, ram_limit_mb=512, seed=42, skip_cluster=False)
+    assert rep_zero_inc.incremental_matched_count == 0
+    assert rep_zero_inc.passed is False
+
     # Restore real _collect_counts and verify multi-run suite (--runs 2 --warmup 1)
     monkeypatch.undo()
     suite_json = tmp_path / "suite.json"

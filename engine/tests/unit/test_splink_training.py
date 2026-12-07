@@ -1977,3 +1977,46 @@ def test_tf_metadata_fingerprint_zero_hash_scan_and_invalidation(
     spy.sqls.clear()
     assert splink_tf.compute_tf_table(spy, "filt_cities", "city", cache_dir=None) == "tf_city"
     assert any("group by" in s.lower() for s in spy.sqls)
+
+
+def test_tf_cache_bypasses_repeated_updates_and_same_shape_registered_relations(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify w5-verifier #2: 2nd in-place UPDATE (unchanged COUNT/MIN/MAX) and same-shape con.register replacement never return stale TF."""
+    import pyarrow as pa
+
+    from fused_engine.splink_layer import tf as splink_tf
+
+    con = ephemeral_duckdb_con
+    cdir = tmp_path / "tf_dirty_cache"
+    cdir.mkdir()
+
+    # 1. Repeated in-place UPDATE keeping COUNT=4, MIN='Alice', MAX='Zara' identical
+    con.execute(
+        "CREATE TABLE upd_tbl (id INT, city VARCHAR); "
+        "INSERT INTO upd_tbl VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Charlie'), (4, 'Zara');"
+    )
+    splink_tf.compute_tf_table(con, "upd_tbl", "city", cache_dir=cdir)
+    con.execute("UPDATE upd_tbl SET city = 'David' WHERE id = 3")
+    splink_tf.compute_tf_table(con, "upd_tbl", "city", cache_dir=cdir)
+    assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["David"] == pytest.approx(0.25)
+
+    con.execute("UPDATE upd_tbl SET city = 'Bob' WHERE id = 3")
+    splink_tf.compute_tf_table(con, "upd_tbl", "city", cache_dir=cdir)
+    tf_after_second = dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())
+    assert tf_after_second["Bob"] == pytest.approx(0.5)
+    assert "David" not in tf_after_second
+
+    # 2. Same-shape con.register replacement (3 rows, same schema) never serves stale TF
+    con.register("reg_src", pa.table({"city": ["Alpha", "Alpha", "Beta"]}))
+    splink_tf.compute_tf_table(con, "reg_src", "city", cache_dir=cdir)
+    assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["Alpha"] == pytest.approx(2.0 / 3.0)
+
+    con.register("reg_src", pa.table({"city": ["Gamma", "Delta", "Epsilon"]}))
+    splink_tf.compute_tf_table(con, "reg_src", "city", cache_dir=cdir)
+    tf_reg2 = dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())
+    assert tf_reg2 == {
+        "Gamma": pytest.approx(1.0 / 3.0),
+        "Delta": pytest.approx(1.0 / 3.0),
+        "Epsilon": pytest.approx(1.0 / 3.0),
+    }

@@ -629,3 +629,88 @@ def test_cache_frozen_fastapi_orjson_serialization() -> None:
     assert r_c.json()["spec"]["rows"] == [{"x": 1}, {"x": 2}]
     assert r_t.status_code == 200
     assert r_t.json()[0]["name"] == "src_a"
+
+
+def test_cache_nested_model_isolation_and_stdlib_immutables_thaw() -> None:
+    """Verify w5-verifier #1: datetime/UUID/Decimal/Enum never leak _MutableBox, nested BaseModels stay isolated on HIT, and dicts with models/boxes thaw."""
+    import datetime
+    import decimal
+    import enum
+    import uuid
+    import warnings
+
+    from fastapi import FastAPI
+    from pydantic import BaseModel
+
+    from fused_engine.api.responses import CustomORJSONResponse
+    from fused_engine.schemas import ColumnSchema, TableSchemaResponse
+
+    class _Mode(enum.Enum):
+        FAST = "fast"
+
+    class _RichPayload(BaseModel):
+        created_at: datetime.datetime
+        uid: uuid.UUID
+        amount: decimal.Decimal
+        mode: _Mode
+        tags: set[str]
+
+    invalidate_cache_sync()
+    ts = datetime.datetime(2026, 12, 7, 12, 0, tzinfo=datetime.UTC)
+    uid = uuid.uuid4()
+
+    @cache(expire=60, namespace="rich_model")
+    def _get_rich() -> _RichPayload:
+        return _RichPayload(created_at=ts, uid=uid, amount=decimal.Decimal("1.5"), mode=_Mode.FAST, tags={"a"})
+
+    @cache(expire=60, namespace="nested_schema")
+    def _get_schema() -> TableSchemaResponse:
+        return TableSchemaResponse(
+            table_name="src_a",
+            backend="duckdb",
+            columns=[ColumnSchema(name="id", type="INT", nullable=False, primary_key=True)],
+        )
+
+    @cache(expire=60, namespace="dict_with_box")
+    def _get_mixed_dict() -> dict[str, Any]:
+        return {"ts": ts, "col": ColumnSchema(name="fn", type="VARCHAR", nullable=True, primary_key=False), "s": {1}}
+
+    _ = _get_rich()
+    rich_hit = _get_rich()
+    assert isinstance(rich_hit.created_at, datetime.datetime)
+    assert rich_hit.uid == uid
+    assert rich_hit.amount == decimal.Decimal("1.5")
+    assert rich_hit.mode is _Mode.FAST
+    assert rich_hit.tags == {"a"}
+    rich_hit.tags.add("mutated")
+    assert _get_rich().tags == {"a"}
+
+    _ = _get_schema()
+    sch_hit = _get_schema()
+    sch_hit.columns[0].name = "CORRUPTED"
+    assert _get_schema().columns[0].name == "id"
+
+    _ = _get_mixed_dict()
+    d_hit = _get_mixed_dict()
+    assert isinstance(d_hit["ts"], datetime.datetime)
+    d_hit["col"].name = "CORRUPTED"
+    d_hit["s"].add(99)
+    d_hit2 = _get_mixed_dict()
+    assert d_hit2["col"].name == "fn"
+    assert d_hit2["s"] == {1}
+
+    # Verify orjson / FastAPI serialization emits zero warnings and valid JSON
+    raw_bytes = CustomORJSONResponse(d_hit2).body
+    assert b'"fn"' in raw_bytes
+    app_rich = FastAPI()
+
+    @app_rich.get("/rich", response_model=_RichPayload, response_class=CustomORJSONResponse)
+    def _ep_rich() -> _RichPayload:
+        return _get_rich()
+
+    with warnings.catch_warnings(record=True) as caught, TestClient(app_rich) as client:
+        warnings.simplefilter("always")
+        resp = client.get("/rich")
+    assert resp.status_code == 200
+    assert resp.json()["uid"] == str(uid)
+    assert not any("PydanticSerializationUnexpectedValue" in str(w.message) for w in caught)
