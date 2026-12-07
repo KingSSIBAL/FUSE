@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 import random
+import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -18,14 +19,18 @@ from fused_engine.cluster.incremental_drift import (
     update_online_em_m_gated,
 )
 from fused_engine.storage.database import retriable_uow
-from fused_engine.storage.models import ClusterTombstone, resolve_model_version
+from fused_engine.storage.models import ClusterTombstone, canonical_model_version_id, resolve_model_version
 
 from .edges import _nonempty_temp_table
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     import duckdb
 
     from fused_engine.storage.store import ProjectStore
+
+_MAX_DRIFT_REF_SNAPSHOT = 4000
 
 
 def _compute_overlay_tombstones(
@@ -267,34 +272,120 @@ def _run_drift_ec2st(
     return mon, mon.update(shuffled)
 
 
+def _drift_ref_safe_ver(model_version: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_]", "_", canonical_model_version_id(model_version))
+
+
+def _drift_ref_parquet_path(store: ProjectStore, model_version: str) -> Path:
+    cache_dir = getattr(store, "cache_dir", store.project_dir / "cache")
+    return cache_dir / f"drift_ref_{_drift_ref_safe_ver(model_version)}.parquet"
+
+
+def _drift_ref_inmem_table(model_version: str) -> str:
+    return f"_fused_drift_ref_{_drift_ref_safe_ver(model_version)}"
+
+
+def _snapshot_baseline_drift_refs(
+    con: duckdb.DuckDBPyConnection,
+    store: ProjectStore,
+    existing_edges_table: str,
+    model_version: str,
+    *,
+    seed: int,
+    backup: Any = None,
+) -> int:
+    if not _table_exists(con, existing_edges_table):
+        return 0
+    raw_cols = su.describe_cols(con, existing_edges_table)
+    cols = {c.lower() for c in raw_cols}
+    if "match_weight" not in cols:
+        return 0
+    mp_sql = (
+        "COALESCE(match_probability, 1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0))))"
+        if "match_probability" in cols
+        else "1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0)))"
+    )
+    order_sql = _edge_drift_order_sql(raw_cols, mp_sql, seed)
+    snap_sql = (
+        "SELECT (ROW_NUMBER() OVER () - 1)::BIGINT AS idx, mw, mp FROM ("  # noqa: S608
+        f"SELECT CAST(match_weight AS DOUBLE) AS mw, "
+        f"LEAST(1.0::DOUBLE, GREATEST(0.0::DOUBLE, CAST({mp_sql} AS DOUBLE))) AS mp "
+        f"FROM {su.escape_identifier(existing_edges_table)} "
+        f"WHERE match_weight IS NOT NULL AND isfinite(match_weight) AND isfinite({mp_sql}) "
+        f"{order_sql} LIMIT {_MAX_DRIFT_REF_SNAPSHOT})"
+    )
+    if not getattr(store, "in_memory", True):
+        cnt = _count_valid_edge_drift_rows(con, existing_edges_table)
+        if cnt <= 0:
+            return 0
+        snap_pq = _drift_ref_parquet_path(store, model_version)
+        if backup is not None:
+            backup.stage_parquet(snap_pq)
+        return int(su.copy_parquet_atomic(con, snap_sql, snap_pq))
+    snap_tbl = _drift_ref_inmem_table(model_version)
+    q_snap = su.escape_identifier(snap_tbl)
+    con.execute(f"CREATE OR REPLACE TABLE {q_snap} AS {snap_sql}")
+    row = con.execute(f"SELECT COUNT(*) FROM {q_snap}").fetchone()  # noqa: S608
+    cnt = int(row[0]) if row and row[0] is not None else 0
+    if cnt <= 0:
+        su.drop_rel(con, snap_tbl)
+        return 0
+    if backup is not None:
+        backup.created_drift_ref_table = snap_tbl
+    return cnt
+
+
+def _read_drift_ref_slice(
+    con: duckdb.DuckDBPyConnection, store: ProjectStore, model_version: str, *, start: int, count: int
+) -> list[list[float]]:
+    if count <= 0 or start < 0:
+        return []
+    end = start + count
+    if not getattr(store, "in_memory", True):
+        snap_pq = _drift_ref_parquet_path(store, model_version)
+        if not snap_pq.is_file():
+            return []
+        rows = con.execute(
+            "SELECT mw, mp FROM read_parquet(?) WHERE idx >= ? AND idx < ? ORDER BY idx", [str(snap_pq), start, end]
+        ).fetchall()
+    else:
+        snap_tbl = _drift_ref_inmem_table(model_version)
+        if not _table_exists(con, snap_tbl):
+            return []
+        rows = con.execute(
+            f"SELECT mw, mp FROM {su.escape_identifier(snap_tbl)} WHERE idx >= ? AND idx < ? ORDER BY idx",  # noqa: S608
+            [start, end],
+        ).fetchall()
+    return [[float(r[0]), min(1.0, max(0.0, float(r[1])))] for r in rows if r[0] is not None and r[1] is not None]
+
+
 def _fetch_disjoint_drift_refs(
     con: duckdb.DuckDBPyConnection,
+    store: ProjectStore,
     existing_edges_table: str,
+    model_version: str,
     n_batch: int,
     *,
     seed: int,
     prev_state: Mapping[str, Any] | None,
+    backup: Any = None,
 ) -> tuple[list[list[float]], list[list[float]], int, int]:
     if prev_state is not None:
         n_train = int(prev_state["ref_train_count"])
         ref_off = int(prev_state["ref_offset"])
-        ref_train = _fetch_edge_drift_vectors(con, existing_edges_table, limit=n_train, offset=0, seed=seed)
-        eval_ref = _fetch_edge_drift_vectors(con, existing_edges_table, limit=n_batch, offset=ref_off, seed=seed)
-        return ref_train, eval_ref, n_train, ref_off + min(n_batch, len(eval_ref))
-    ref_total = _count_valid_edge_drift_rows(con, existing_edges_table)
+        ref_train = _read_drift_ref_slice(con, store, model_version, start=0, count=n_train)
+        eval_ref = _read_drift_ref_slice(con, store, model_version, start=ref_off, count=n_batch)
+        return ref_train, eval_ref, n_train, ref_off + len(eval_ref)
+    ref_total = _snapshot_baseline_drift_refs(con, store, existing_edges_table, model_version, seed=seed, backup=backup)
     if ref_total == 0:
         return [], [], 0, 0
     if ref_total == 1:
-        return _fetch_edge_drift_vectors(con, existing_edges_table, limit=1, offset=0, seed=seed), [], 1, 1
+        return _read_drift_ref_slice(con, store, model_version, start=0, count=1), [], 1, 1
     n_train = min(1000, ref_total // 2)
-    ref_train = _fetch_edge_drift_vectors(con, existing_edges_table, limit=n_train, offset=0, seed=seed)
+    ref_train = _read_drift_ref_slice(con, store, model_version, start=0, count=n_train)
     eval_need = n_batch - (n_batch // 2) if n_batch >= 2 else 0
-    eval_ref = (
-        _fetch_edge_drift_vectors(con, existing_edges_table, limit=eval_need, offset=n_train, seed=seed)
-        if eval_need > 0
-        else []
-    )
-    return ref_train, eval_ref, n_train, n_train + min(eval_need, len(eval_ref))
+    eval_ref = _read_drift_ref_slice(con, store, model_version, start=n_train, count=eval_need)
+    return ref_train, eval_ref, n_train, n_train + len(eval_ref)
 
 
 def _resolve_online_em_update(
@@ -325,6 +416,7 @@ def _compute_drift_telemetry(
     n_base_records: int = 0,
     n_curr_records: int = 0,
     seed: int = 42,
+    backup: Any = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     batch_vecs = _fetch_edge_drift_vectors(con, "_fused_inc_edges_overlay", seed=seed)
     if not batch_vecs:
@@ -342,7 +434,14 @@ def _compute_drift_telemetry(
         else int(n_base_records)
     )
     ref_train, eval_ref, n_train, new_ref_off = _fetch_disjoint_drift_refs(
-        con, existing_edges_table, len(batch_vecs), seed=seed, prev_state=prev_state
+        con,
+        store,
+        existing_edges_table,
+        model_version,
+        len(batch_vecs),
+        seed=seed,
+        prev_state=prev_state,
+        backup=backup,
     )
     mon, step_res = _run_drift_ec2st(
         ref_train, batch_vecs, seed=seed + prev_steps, prev_state=prev_state, eval_ref_vecs=eval_ref

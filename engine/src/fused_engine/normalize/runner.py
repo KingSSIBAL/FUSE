@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 import zlib
+from collections.abc import Mapping
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
@@ -50,11 +51,12 @@ from fused_engine.sqlutil import (
     open_ephemeral_duckdb,
     register_sql_macros,
     resolve_link_type,
+    table_exists,
 )
 from fused_engine.storage.store import register_phonetic_udfs
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Sequence
 
 
 def _plan_sql_macro(
@@ -633,9 +635,25 @@ def _exec_source_norm_sql(
     return nc
 
 
-def materialize_source_norm(store: Any, cur: Any, src: str, macros: Sequence[MacroDefinition], syn: Any = None) -> int:
+def materialize_source_norm(
+    store: Any,
+    cur: Any,
+    src: str,
+    macros: Sequence[MacroDefinition],
+    syn: Any = None,
+    *,
+    corpus_sources: Sequence[str] | None = None,
+) -> int:
     rcols, eff, rts = _resolve_norm_inputs(cur, src, macros)
-    return _exec_source_norm_sql(store, cur, src, eff, rcols, syn, rts)
+    eff_corpus = corpus_sources
+    if eff_corpus is None and callable(read_cfg := getattr(store, "read_config", None)):
+        cfg = read_cfg()
+        if isinstance(cfg, Mapping):
+            ts = _resolve_normalize_targets(src, cfg)
+            if len(ts) > 1 and resolve_link_type(cfg, len(ts)) != "dedupe_only":
+                avail = [s for s in ts if table_exists(cur, f"src_{s}")]
+                eff_corpus = avail if len(avail) > 1 else None
+    return _exec_source_norm_sql(store, cur, src, eff, rcols, syn, rts, corpus_sources=eff_corpus)
 
 
 def _norm_one(

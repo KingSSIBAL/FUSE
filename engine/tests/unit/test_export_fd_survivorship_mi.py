@@ -1196,3 +1196,25 @@ def test_posterior_mi_monte_carlo_edge_inclusion_unbiased() -> None:
             assert abs(emp_p - p_true) < 0.06
     finally:
         con.close()
+
+
+def test_student_t_975_strict_monotonicity_small_df() -> None:
+    """Verify #58 #4: _student_t_975 is strictly decreasing across small and moderate df down to 1e-4."""
+    from fused_engine.export import imputation as imp_mod
+
+    dfs = [1e-4, 0.01, 0.1, 0.5, 1.0, 10.0, 100.0]
+    ts = [imp_mod._student_t_975(d) for d in dfs]
+    assert all(math.isfinite(t) and t > 0.0 for t in ts)
+    for i in range(len(ts) - 1):
+        assert ts[i] > ts[i + 1], f"Expected t({dfs[i]})={ts[i]} > t({dfs[i + 1]})={ts[i + 1]}"
+    assert ts[4] == pytest.approx(12.7062047364, rel=1e-6)
+    assert ts[5] == pytest.approx(2.2281388519, rel=1e-6)
+
+    # Small Barnard-Rubin df (u_bar << b_var) stays finite & valid strict JSON
+    pooled = pool_rubin_rules([0.2, 0.4], [1e-6, 1e-6], df_com=10.0)
+    assert json.dumps(pooled, allow_nan=False)
+    assert pooled["df"] is not None
+    assert pooled["df"] < 1e-3
+    assert pooled["ci_95_low"] is not None
+    assert pooled["ci_95_high"] is not None
+    assert pooled["ci_95_low"] < 0.2 < 0.4 < pooled["ci_95_high"]

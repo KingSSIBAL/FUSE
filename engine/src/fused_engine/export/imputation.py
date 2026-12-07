@@ -69,22 +69,41 @@ def _reg_inc_beta(a: float, b: float, x: float) -> float:
     return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
 
 
+_T_CRIT_MAX: float = 1e150
+
+
+def _student_t_two_sided_tail(df: float, t: float) -> float:
+    """Two-sided Student-t tail probability P(|T_df| >= t) without x-underflow for small df."""
+    if t <= 0.0:
+        return 1.0
+    half_df = 0.5 * df
+    if t > 1e6 and (t * t) > 1e12 * df:
+        log_x = math.log(df) - 2.0 * math.log(t) - math.log1p(df / (t * t))
+        log_p = math.lgamma(half_df + 0.5) - math.lgamma(half_df + 1.0) - 0.5 * math.log(math.pi) + half_df * log_x
+        return min(1.0, math.exp(log_p)) if log_p < 0.0 else 1.0
+    return _reg_inc_beta(half_df, 0.5, df / (df + t * t))
+
+
 def _student_t_975(df: float | None) -> float:
     """Two-sided 95% Student-t critical value t_{0.975, df} for arbitrary positive float df."""
     if df is None or not math.isfinite(df) or df >= 1e7:
         return _Z_975
     if df <= 0.0:
         raise ValueError("df must be strictly positive")
-    lo, hi = 0.0, 1.0
-    half_df = 0.5 * df
-    for _ in range(60):
-        mid = 0.5 * (lo + hi)
-        if _reg_inc_beta(half_df, 0.5, mid) < 0.05:
-            lo = mid
+    lo, hi = _Z_975, 2.0
+    while hi < _T_CRIT_MAX and _student_t_two_sided_tail(df, hi) > 0.05:
+        lo = hi
+        hi = min(_T_CRIT_MAX, hi * 2.0)
+    if _student_t_two_sided_tail(df, hi) > 0.05:
+        return _T_CRIT_MAX
+    log_lo, log_hi = math.log(lo), math.log(hi)
+    for _ in range(64):
+        log_mid = 0.5 * (log_lo + log_hi)
+        if _student_t_two_sided_tail(df, math.exp(log_mid)) > 0.05:
+            log_lo = log_mid
         else:
-            hi = mid
-    x = 0.5 * (lo + hi)
-    return math.sqrt(df * (1.0 - x) / max(x, 1e-300))
+            log_hi = log_mid
+    return math.exp(0.5 * (log_lo + log_hi))
 
 
 def _validate_rubin_inputs(

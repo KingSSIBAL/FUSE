@@ -290,6 +290,8 @@ class SequentialEC2STMonitor:
         else:
             raw_eval, raw_train = [], raw_ref
         self._means, self._scales = _ref_moments(raw_train)
+        self._raw_ref_train: list[list[float]] = raw_train
+        self._raw_ref_eval: list[list[float]] = raw_eval
         self._ref_eval = [self._standardize(row) for row in raw_eval]
         self._ref_train = [self._standardize(row) for row in raw_train]
         self._eval_cursor: int = 0
@@ -346,6 +348,8 @@ class SequentialEC2STMonitor:
             raise ValueError("eval_cursor must be >= 0")
         self.theta, self.bias = theta, bias
         self._means, self._scales = means, scales
+        self._ref_train = [self._standardize(row) for row in self._raw_ref_train]
+        self._ref_eval = [self._standardize(row) for row in self._raw_ref_eval]
         self._eval_cursor = min(cursor, len(self._ref_eval))
         self._fitted = bool(state.get("fitted", True))
         if "steps" in state:

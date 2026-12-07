@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "generated_at_utc": "2026-12-07T17:40:36.331168+00:00",
+  "generated_at_utc": "2026-12-07T18:38:17.090609+00:00",
   "seed_base": 20260700,
   "replications": 10000,
   "workers": 12,
-  "elapsed_seconds": 130.193,
+  "elapsed_seconds": 197.527,
   "all_passed": true,
   "suites": {
     "1_stratified_ht_ci": {
@@ -41,7 +41,7 @@
         "bias": -1.14e-08,
         "mc_se": 1.58e-08
       },
-      "elapsed_seconds": 17.854
+      "elapsed_seconds": 16.601
     },
     "2_oasis_active_inference": {
       "passed": true,
@@ -87,7 +87,7 @@
           "variance_reduction_ratio": 1.5145
         }
       },
-      "elapsed_seconds": 4.794
+      "elapsed_seconds": 4.665
     },
     "3_ltt_3zone_fwer": {
       "passed": true,
@@ -120,7 +120,7 @@
           "mc_se": 0.0
         }
       },
-      "elapsed_seconds": 10.053
+      "elapsed_seconds": 9.189
     },
     "4_sequential_ec2st_drift": {
       "passed": true,
@@ -142,10 +142,10 @@
         },
         "h0_telemetry_multibatch": {
           "passed": true,
-          "false_alarm_rate": 0.0054,
+          "false_alarm_rate": 0.0,
           "fa_upper_bound": 0.05654,
-          "mean_wealth": 0.98197,
-          "wealth_mc_se": 0.03023
+          "mean_wealth": 0.99364,
+          "wealth_mc_se": 0.01082
         },
         "h1_telemetry_shift_power": {
           "passed": true,
@@ -153,7 +153,7 @@
           "mc_se": 0.0
         }
       },
-      "elapsed_seconds": 66.853
+      "elapsed_seconds": 141.468
     },
     "5_posterior_mi_barnard_rubin": {
       "passed": true,
@@ -193,7 +193,7 @@
           "mc_se": 0.004
         }
       },
-      "elapsed_seconds": 15.87
+      "elapsed_seconds": 12.733
     },
     "6_org_simhash_s2br": {
       "passed": true,
@@ -256,7 +256,7 @@
         "max_bit_prob_dev": 0.0115,
         "max_pairwise_abs_corr": 0.03874
       },
-      "elapsed_seconds": 3.532
+      "elapsed_seconds": 2.962
     },
     "7_cleanlab_dirichlet_shrinkage": {
       "passed": true,
@@ -294,7 +294,7 @@
           "mse_reduction_pct": 28.26
         }
       },
-      "elapsed_seconds": 10.834
+      "elapsed_seconds": 9.493
     }
   }
 }

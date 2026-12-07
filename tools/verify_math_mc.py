@@ -485,54 +485,100 @@ def _ec2st_finite_and_fresh(rng: random.Random) -> tuple[int, float, int, float]
     return int(mon_fin.alarmed), mon_fin.wealth, int(mon_fr.alarmed), mon_fr.wealth
 
 
-def _ec2st_telemetry_h0_h1(rng: random.Random, idx: int) -> tuple[int, float, int]:
-    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+def _seed_drift_table(con: Any, table_name: str, pfx: str, rows: Sequence[tuple[float, float]]) -> None:
+    import pyarrow as pa
 
-    ref_train = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(60)]
-    ref_eval_pool = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(60)]
-    prev_state: dict[str, Any] | None = None
-    log_w, off, alarmed = 0.0, 0, False
-    for step_i in range(6):
-        batch = sorted(
-            ([rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(20)), key=lambda r: r[0], reverse=True
-        )
-        need = 20 if prev_state is not None else 10
-        eval_slice = ref_eval_pool[off : off + need]
-        off += len(eval_slice)
-        mon_t, _ = telem_mod._run_drift_ec2st(
-            ref_train, batch, seed=idx * 10 + step_i, prev_state=prev_state, eval_ref_vecs=eval_slice
-        )
-        log_w += mon_t.log_wealth
-        alarmed = alarmed or (log_w >= -math.log(0.05) - 1e-12)
-        prev_state = mon_t.export_state()
-    w_t = math.exp(min(log_w, 700.0))
-
-    ref_h1 = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(120)]
-    eval_h1 = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(60)]
-    batch_h1 = sorted(
-        ([rng.gauss(2.0, 1.0), rng.gauss(0.5, 0.2)] for _ in range(120)), key=lambda r: r[0], reverse=True
+    tbl = pa.table(
+        {
+            "unique_id_l": [f"{pfx}l{i}" for i in range(len(rows))],
+            "unique_id_r": [f"{pfx}r{i}" for i in range(len(rows))],
+            "match_weight": [r[0] for r in rows],
+            "match_probability": [r[1] for r in rows],
+        }
     )
-    mon_h1, _ = telem_mod._run_drift_ec2st(ref_h1, batch_h1, seed=idx + 99_991, eval_ref_vecs=eval_h1)
-    return int(alarmed), w_t, int(mon_h1.alarmed)
+    con.register("_tmp_mc_drift", tbl)
+    if table_name == "scored_pairs":
+        con.execute("CREATE OR REPLACE TABLE scored_pairs AS SELECT * FROM _tmp_mc_drift")
+    else:
+        con.execute("CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS SELECT * FROM _tmp_mc_drift")
+
+
+def _reset_mc_drift_state(con: Any, store: Any) -> None:
+    from fused_engine import sqlutil as su
+    from fused_engine.storage.models import ModelVersion
+
+    su.drop_rel(con, "_fused_drift_ref_v0001")
+    with store.uow() as sess:
+        mv = sess.get(ModelVersion, "v0001")
+        if mv is not None:
+            mv.metrics_json = {}
+
+
+def _ec2st_telemetry_h0_h1(con: Any, store: Any, rng: random.Random, idx: int) -> tuple[int, float, int]:
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+    from fused_engine.storage.models import ModelVersion
+
+    def _draw_h0(n: int) -> list[tuple[float, float]]:
+        return [(rng.gauss(0.0, 1.0), min(1.0, max(0.0, 0.5 + 0.1 * rng.gauss(0.0, 1.0)))) for _ in range(n)]
+
+    # H0: 4 sorted batches of 10 via real _compute_drift_telemetry while mutating scored_pairs (40 -> 80 rows)
+    _reset_mc_drift_state(con, store)
+    _seed_drift_table(con, "scored_pairs", "b", _draw_h0(40))
+    last_dt: dict[str, Any] = {"alarmed": False, "wealth": 1.0}
+    for step_i in range(4):
+        batch = sorted(_draw_h0(10), key=lambda r: r[0], reverse=True)
+        _seed_drift_table(con, "_fused_inc_edges_overlay", f"s{step_i}_", batch)
+        dt, _ = telem_mod._compute_drift_telemetry(con, store, "scored_pairs", "v0001", seed=idx)
+        if dt is not None:
+            last_dt = dt
+            with store.uow() as sess:
+                mv = sess.get(ModelVersion, "v0001")
+                if mv is not None:
+                    mv.metrics_json = {"drift_telemetry": dt}
+        con.execute("INSERT INTO scored_pairs SELECT * FROM _fused_inc_edges_overlay")
+
+    # H1: sorted shifted batch via real _compute_drift_telemetry
+    _reset_mc_drift_state(con, store)
+    _seed_drift_table(con, "scored_pairs", "h", _draw_h0(80))
+    batch_h1 = sorted(
+        [(rng.gauss(2.2, 1.0), min(1.0, max(0.0, 0.85 + 0.05 * rng.gauss(0.0, 1.0)))) for _ in range(80)],
+        key=lambda r: r[0],
+        reverse=True,
+    )
+    _seed_drift_table(con, "_fused_inc_edges_overlay", "h1_", batch_h1)
+    dt_h1, _ = telem_mod._compute_drift_telemetry(con, store, "scored_pairs", "v0001", seed=idx + 99_991)
+    h1_alarm = int(bool(dt_h1 and dt_h1.get("alarmed")))
+    return int(bool(last_dt["alarmed"])), float(last_dt["wealth"]), h1_alarm
 
 
 def _worker_suite4(args: tuple[int, int, int]) -> dict[str, Any]:
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
     start, end, seed_base = args
     fin_fa = fr_fa = tel_fa = h1_hits = 0
     fin_w: list[float] = []
     fr_w: list[float] = []
     tel_w: list[float] = []
-    for idx in range(start, end):
-        rng = random.Random(seed_base + idx)
-        a1, w1, a2, w2 = _ec2st_finite_and_fresh(rng)
-        a3, w3, a4 = _ec2st_telemetry_h0_h1(rng, idx)
-        fin_fa += a1
-        fin_w.append(w1)
-        fr_fa += a2
-        fr_w.append(w2)
-        tel_fa += a3
-        tel_w.append(w3)
-        h1_hits += a4
+    with ProjectStore(":memory:") as store:
+        store.initialize_layout("McSuite4")
+        with store.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
+        con = store.get_duckdb_cursor()
+        try:
+            for idx in range(start, end):
+                rng = random.Random(seed_base + idx)
+                a1, w1, a2, w2 = _ec2st_finite_and_fresh(rng)
+                a3, w3, a4 = _ec2st_telemetry_h0_h1(con, store, rng, idx)
+                fin_fa += a1
+                fin_w.append(w1)
+                fr_fa += a2
+                fr_w.append(w2)
+                tel_fa += a3
+                tel_w.append(w3)
+                h1_hits += a4
+        finally:
+            con.close()
     return {
         "fin_fa": fin_fa,
         "fin_w": fin_w,

@@ -887,3 +887,172 @@ def test_drift_telemetry_cumulative_prior_shift_obs_m_none_and_seed_determinism(
             assert float(dt2["online_em_m_hat"]) == pytest.approx(float(dt1["online_em_m_hat"]))
         finally:
             con.close()
+
+
+def test_ec2st_restore_state_restandardizes_ref_train_and_eval() -> None:
+    """Verify #58 #2: restore_state recomputes _ref_train and _ref_eval under restored (means, scales)."""
+    mon_a = SequentialEC2STMonitor([[0.0, 0.0], [2.0, 2.0]], split_reference=False, seed=1)
+    mon_b = SequentialEC2STMonitor([[100.0, 100.0], [102.0, 102.0]], split_reference=False, seed=1)
+    mon_b.restore_state(mon_a.export_state())
+    assert mon_b._means == pytest.approx([1.0, 1.0])
+    assert mon_b._scales == pytest.approx([1.0, 1.0])
+    assert [pytest.approx(r) for r in [[99.0, 99.0], [101.0, 101.0]]] == mon_b._ref_train
+
+    mon_c = SequentialEC2STMonitor([[0.0, 0.0], [2.0, 2.0], [4.0, 4.0], [6.0, 6.0]], split_reference=True, seed=7)
+    raw_eval = list(mon_c._raw_ref_eval)
+    mon_c.restore_state(mon_a.export_state())
+    assert [pytest.approx([r[0] - 1.0, r[1] - 1.0]) for r in raw_eval] == mon_c._ref_eval
+
+
+def test_drift_telemetry_immutable_baseline_snapshot_disk(tmp_path: Path) -> None:
+    """Verify #58 #1 (disk Parquet): multi-batch persist snapshots baseline once, avoids contamination/reuse, exhausts finitely, and cleans up on rollback."""
+    from fused_engine.cluster.incremental_persist import persist_incremental_results
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    with ProjectStore(tmp_path / "drift_snap_disk") as store:
+        store.initialize_layout("DriftSnapDisk")
+        store.write_config({**store.read_config(), "seed": 42})
+        with store.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
+        con = store.get_duckdb_cursor()
+        try:
+            store.write_parquet_atomic(
+                "SELECT 'c0'::VARCHAR AS cluster_id, 'b0'::VARCHAR AS unique_id",
+                store.cache_dir / "clusters_v0001.parquet",
+                con=con,
+                mount_view_as="clusters",
+            )
+            # Real disk-backed Parquet scored_pairs: 40 baseline edges with mw in [-0.4, 0.4]
+            scored_dir = store.pairs_dir / "0123456789abcdef" / "scored" / "v0001"
+            scored_dir.mkdir(parents=True, exist_ok=True)
+            base_pq = scored_dir / "scored_part_0.parquet"
+            con.execute(
+                f"COPY (SELECT 'd' AS source_dataset_l, ('b' || i)::VARCHAR AS unique_id_l, "
+                f"'d' AS source_dataset_r, ('c' || i)::VARCHAR AS unique_id_r, "
+                f"((i % 5) - 2) * 0.2::DOUBLE AS match_weight, 0.5::DOUBLE AS match_probability FROM range(40) t(i)) "
+                f"TO '{base_pq.as_posix()}' (FORMAT PARQUET)"
+            )
+            store.hydrate_views(con=con)
+            # Step 0 rollback deletes newly created drift_ref_v0001.parquet
+            con.execute(
+                "CREATE TABLE _fused_inc_edges_overlay AS SELECT 'd' AS source_dataset_l, ('rb' || i)::VARCHAR AS unique_id_l, ('rb' || i)::VARCHAR AS qual_uid_l, "
+                "'d' AS source_dataset_r, ('rc' || i)::VARCHAR AS unique_id_r, ('rc' || i)::VARCHAR AS qual_uid_r, 50.0::DOUBLE AS match_weight, 0.99::DOUBLE AS match_probability FROM range(10) t(i)"
+            )
+
+            def _fail() -> None:
+                msg = "rollback_snap"
+                raise RuntimeError(msg)
+
+            with pytest.raises(RuntimeError, match="rollback_snap"):
+                persist_incremental_results(
+                    con,
+                    store,
+                    [{"unique_id": "rb0", "cluster_id": "cr0"}],
+                    [],
+                    model_version="v0001",
+                    job_id="j_rb",
+                    on_commit=_fail,
+                )
+            snap_pq = store.cache_dir / "drift_ref_v0001.parquet"
+            assert not snap_pq.exists()
+
+            # 5 sequential batches of 10 heavily shifted edges (+50.0) appended to scored_pairs
+            prev_wealth: float | None = None
+            for step_i in range(5):
+                con.execute(
+                    f"CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS SELECT 'd' AS source_dataset_l, ('n{step_i}_' || i)::VARCHAR AS unique_id_l, ('n{step_i}_' || i)::VARCHAR AS qual_uid_l, "
+                    f"'d' AS source_dataset_r, ('m{step_i}_' || i)::VARCHAR AS unique_id_r, ('m{step_i}_' || i)::VARCHAR AS qual_uid_r, 50.0::DOUBLE AS match_weight, 0.99::DOUBLE AS match_probability FROM range(10) t(i)"
+                )
+                telem: dict[str, object] = {}
+                persist_incremental_results(
+                    con,
+                    store,
+                    [{"unique_id": f"n{step_i}_0", "cluster_id": f"cn{step_i}"}],
+                    [],
+                    model_version="v0001",
+                    job_id=f"j_disk_{step_i}",
+                    telemetry_out=telem,
+                )
+                assert snap_pq.is_file()
+                # Snapshot stays immutable at 40 baseline rows (zero +50.0 batch contamination)
+                snap_rows = con.execute(f"SELECT mw FROM read_parquet('{snap_pq.as_posix()}')").fetchall()
+                assert len(snap_rows) == 40
+                assert all(abs(float(r[0])) <= 1.0 for r in snap_rows)
+                dt = telem["drift_telemetry"]
+                assert isinstance(dt, dict)
+                if step_i >= 3:
+                    # 40 baseline -> n_train=20, eval pool=20; step 0 uses 5, step 1 uses 10, step 2 uses 5 -> exhausted at step 3+!
+                    assert float(dt["e_value"]) == pytest.approx(1.0)
+                    assert float(dt["accuracy"]) == pytest.approx(0.5)
+                    assert dt["ref_offset"] == 40
+                    assert prev_wealth is not None
+                    assert float(dt["wealth"]) == pytest.approx(prev_wealth)
+                prev_wealth = float(dt["wealth"])
+        finally:
+            con.close()
+
+
+def test_drift_telemetry_immutable_baseline_snapshot_inmem() -> None:
+    """Verify #58 #1 (in-memory): _fused_drift_ref_v0001 stays immutable across batches, exhausts finitely, and drops on rollback."""
+    from fused_engine import sqlutil as su
+    from fused_engine.cluster.incremental_persist import persist_incremental_results
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    with ProjectStore(":memory:") as store_mem:
+        store_mem.initialize_layout("DriftSnapMem")
+        with store_mem.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
+        con = store_mem.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "CREATE TABLE scored_pairs AS SELECT 'd' AS source_dataset_l, ('b' || i)::VARCHAR AS unique_id_l, "
+                "'d' AS source_dataset_r, ('c' || i)::VARCHAR AS unique_id_r, 0.0::DOUBLE AS match_weight, 0.5::DOUBLE AS match_probability FROM range(12) t(i); "
+                "CREATE TABLE _fused_inc_edges_overlay AS SELECT 'd' AS source_dataset_l, ('x' || i)::VARCHAR AS unique_id_l, ('x' || i)::VARCHAR AS qual_uid_l, "
+                "'d' AS source_dataset_r, ('y' || i)::VARCHAR AS unique_id_r, ('y' || i)::VARCHAR AS qual_uid_r, 25.0::DOUBLE AS match_weight, 0.99::DOUBLE AS match_probability FROM range(8) t(i)"
+            )
+            with pytest.raises(RuntimeError, match="mem_rb"):
+                persist_incremental_results(
+                    con,
+                    store_mem,
+                    [{"unique_id": "x0", "cluster_id": "cx0"}],
+                    [],
+                    model_version="v0001",
+                    job_id="j_mem_rb",
+                    on_commit=lambda: (_ for _ in ()).throw(RuntimeError("mem_rb")),
+                )
+            assert not su.table_exists(con, "_fused_drift_ref_v0001")
+
+            # Reset clean 12-row baseline scored_pairs and run 3 sequential batches
+            con.execute(
+                "CREATE OR REPLACE TABLE scored_pairs AS SELECT 'd' AS source_dataset_l, ('b' || i)::VARCHAR AS unique_id_l, "
+                "'d' AS source_dataset_r, ('c' || i)::VARCHAR AS unique_id_r, 0.0::DOUBLE AS match_weight, 0.5::DOUBLE AS match_probability FROM range(12) t(i)"
+            )
+            for step_i in range(3):
+                con.execute(
+                    f"CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS SELECT 'd' AS source_dataset_l, ('x{step_i}_' || i)::VARCHAR AS unique_id_l, ('x{step_i}_' || i)::VARCHAR AS qual_uid_l, "
+                    f"'d' AS source_dataset_r, ('y{step_i}_' || i)::VARCHAR AS unique_id_r, ('y{step_i}_' || i)::VARCHAR AS qual_uid_r, 25.0::DOUBLE AS match_weight, 0.99::DOUBLE AS match_probability FROM range(8) t(i)"
+                )
+                telem_m: dict[str, object] = {}
+                persist_incremental_results(
+                    con,
+                    store_mem,
+                    [{"unique_id": f"x{step_i}_0", "cluster_id": f"cm{step_i}"}],
+                    [],
+                    model_version="v0001",
+                    job_id=f"j_mem_{step_i}",
+                    telemetry_out=telem_m,
+                )
+                dtm = telem_m["drift_telemetry"]
+                assert isinstance(dtm, dict)
+                if step_i == 2:
+                    assert float(dtm["e_value"]) == pytest.approx(1.0)
+                    assert float(dtm["accuracy"]) == pytest.approx(0.5)
+                    assert dtm["ref_offset"] == 12
+            snap_m = con.execute("SELECT mw FROM _fused_drift_ref_v0001").fetchall()
+            assert len(snap_m) == 12
+            assert all(float(r[0]) == 0.0 for r in snap_m)
+        finally:
+            con.close()

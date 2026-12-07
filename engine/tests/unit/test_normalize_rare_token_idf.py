@@ -408,6 +408,40 @@ def test_rare_token_idf_multisource_link_only_corpus_df_end_to_end(temp_project_
     assert rows_a["a3"][0] == rows_b["b3"][0] == "zephyr"
 
 
+def test_materialize_source_norm_uses_corpus_df_on_multisource_link_only(temp_project_store: Any) -> None:
+    """Verify #58 #3: materialize_source_norm resolves multi-source corpus_sources for link_only rare_token_idf."""
+    from fused_engine.normalize.runner import materialize_source_norm
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        """
+        CREATE TABLE "src_alpha" (unique_id VARCHAR, company_name VARCHAR);
+        INSERT INTO "src_alpha" VALUES
+            ('a1', 'Quartz Holdings LLC'),
+            ('a2', 'Beryllium Holdings LLC'),
+            ('a3', 'Obsidian Holdings LLC');
+        CREATE TABLE "src_beta" (unique_id VARCHAR, company_name VARCHAR);
+        INSERT INTO "src_beta" VALUES
+            ('b1', 'Quartz Holdings Inc'),
+            ('b2', 'Beryllium Holdings Inc'),
+            ('b3', 'Obsidian Holdings Inc');
+        """
+    )
+    macro = _rt_macro(inp="company_name", out="company_rare_tokens", params={"min_df": 2, "max_df": 200, "top_k": 2})
+    cfg = temp_project_store.read_config()
+    cfg["link_mode"] = "link_only"
+    cfg["sources"] = [{"name": "alpha"}, {"name": "beta"}]
+    cfg["macros"] = [macro.model_dump()]
+    temp_project_store.write_config(cfg)
+
+    materialize_source_norm(temp_project_store, con, "alpha", [macro])
+    materialize_source_norm(temp_project_store, con, "beta", [macro])
+    rows_a = dict(con.execute('SELECT unique_id, company_rare_tokens FROM "norm_alpha"').fetchall())
+    rows_b = dict(con.execute('SELECT unique_id, company_rare_tokens FROM "norm_beta"').fetchall())
+    assert rows_a["a1"][0] == rows_b["b1"][0] == "quartz"
+    assert rows_a["a2"][0] == rows_b["b2"][0] == "beryllium"
+
+
 def test_prop_rare_token_idf_corpus_df_ordering_and_permutation_invariants() -> None:
     """Property (Hypothesis): link_only corpus-DF retention, len<=top_k, (df ASC, tok ASC) order, permutation invariance, NULL->NULL."""
     import random
