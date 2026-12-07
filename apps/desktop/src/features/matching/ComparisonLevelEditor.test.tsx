@@ -478,3 +478,34 @@ describe('ComparisonLevelEditor SQL parity & probability clamping', () => {
     });
   });
 });
+
+describe('ComparisonLevelEditor org_simhash_branch opt-in scope note', () => {
+  beforeEach(resetComparisonMocks);
+
+  it('renders org-only scope note when org_simhash_branch preset is selected and applies 7 levels', async () => {
+    const user = userEvent.setup();
+    const actual = await vi.importActual<typeof import('./ComparisonLevelEditor')>('./ComparisonLevelEditor');
+    const RealEditor = actual.ComparisonLevelEditor;
+    const onLevelsChange = vi.fn();
+    const { container } = render(
+      <RealEditor
+        selectedCol="company_name"
+        partnerCol="postcode"
+        preset="org_simhash_branch"
+        onPresetChange={vi.fn()}
+        levels={[]}
+        onLevelsChange={onLevelsChange}
+      />,
+    );
+    const note = screen.getByTestId('org-simhash-preset-note');
+    expect(note.textContent).toContain('Multi-token org/company names only');
+    expect(note.textContent).toContain('company_name_s2br');
+    expect(await axe(container)).toHaveNoViolations();
+
+    await user.click(screen.getByRole('button', { name: 'Apply Preset' }));
+    expect(onLevelsChange).toHaveBeenCalledTimes(1);
+    const applied = onLevelsChange.mock.calls[0]?.[0] as ComparisonLevelItem[];
+    expect(applied).toHaveLength(7);
+    expect(applied[1]?.label).toBe('Branch number conflict');
+  });
+});
