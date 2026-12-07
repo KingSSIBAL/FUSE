@@ -199,13 +199,25 @@ def _check_site_citation_parity(repo_root: Path, canon_version: str, cff_date: s
         raise RuntimeError(f"Citation metadata drift against {canon_version}@{cff_date}: {drift}")
 
 
+def _extract_lock_package_version(lock_path: Path, pkg_name: str, repo_root: Path = REPO_ROOT) -> str:
+    lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    versions = [str(p["version"]) for p in lock.get("package", []) if p.get("name") == pkg_name and "version" in p]
+    if len(versions) != 1:
+        rel = lock_path.relative_to(repo_root) if lock_path.is_relative_to(repo_root) else lock_path
+        raise RuntimeError(f"Expected exactly 1 {pkg_name!r} entry in {rel}, found {versions!r}")
+    return versions[0]
+
+
 def _check_docs_version_parity(repo_root: Path, canon: str) -> None:
     major_minor = ".".join(canon.split(".")[:2])
     expected_series = f"{major_minor}.x"
     drift: dict[str, str] = {}
     for rel, pattern, expected in (
         ("site/index.html", r'class="version-pill">v([^<]+)<', canon),
+        ("site/methodology.html", r'class="version-pill">v([^<]+)<', canon),
+        ("site/systems.html", r'class="version-pill">v([^<]+)<', canon),
         ("site/benchmarks.html", r'class="version-pill">v([^<]+)<', canon),
+        ("site/cite.html", r'class="version-pill">v([^<]+)<', canon),
         ("SECURITY.md", r"\|\s*`(\d+\.\d+\.x)`\s*\|\s*:white_check_mark:", expected_series),
         ("SECURITY.md (< cutoff)", r"\|\s*`<\s*(\d+\.\d+\.\d+)`\s*\|\s*:x:", f"{major_minor}.0"),
         ("THIRD_PARTY_NOTICES.txt", r"Version\s+(\d+\.\d+\.\d+)", canon),
@@ -214,6 +226,10 @@ def _check_docs_version_parity(repo_root: Path, canon: str) -> None:
         found = _extract_regex_version(repo_root / rel_path, pattern, repo_root)
         if found != expected:
             drift[rel] = found
+    for lock_rel, pkg_name in (("Cargo.lock", "fuse-desktop"), ("engine/uv.lock", "fused-engine")):
+        found = _extract_lock_package_version(repo_root / lock_rel, pkg_name, repo_root)
+        if found != canon:
+            drift[f"{lock_rel} ({pkg_name})"] = found
     if drift:
         raise RuntimeError(f"Docs/site version parity drift against {canon!r}: {drift}")
 
