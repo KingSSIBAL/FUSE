@@ -212,13 +212,23 @@ try {
     Assert-InstallerCompliance -Directory $InstallerStage -CheckRuntime
 
     if (-not $SkipBuild) {
+        $stagedExe = Join-Path $ResolvedStageDir "FUSE.exe"
+        Assert-PeExecutable -FilePath $stagedExe -Label "Staged FUSE.exe"
+        $workspaceReleaseDir = Join-Path $ProjectRoot "target\release"
+        New-Item -ItemType Directory -Path $workspaceReleaseDir -Force | Out-Null
+        Copy-Item -LiteralPath $stagedExe -Destination (Join-Path $workspaceReleaseDir "FUSE.exe") -Force
+        $localReleaseDir = Join-Path $TauriDir "target\release"
+        if (Test-Path -LiteralPath $localReleaseDir -PathType Container) {
+            Copy-Item -LiteralPath $stagedExe -Destination (Join-Path $localReleaseDir "FUSE.exe") -Force
+        }
+
         $pnpmCmd = Get-Command "pnpm.cmd" -ErrorAction SilentlyContinue
         $pnpmExe = if ($pnpmCmd) { $pnpmCmd.Source } else { "pnpm" }
         Invoke-NativeAllowStderr {
-            & $pnpmExe --dir (Join-Path $ProjectRoot "apps\desktop") exec tauri build --config src-tauri/tauri.installer.conf.json --bundles nsis,msi -- --locked
+            & $pnpmExe --dir (Join-Path $ProjectRoot "apps\desktop") exec tauri bundle --config src-tauri/tauri.installer.conf.json --bundles nsis,msi --no-binary-patching
         }
         if ($LASTEXITCODE -ne 0) {
-            throw "tauri build (nsis,msi) failed with exit code $LASTEXITCODE"
+            throw "tauri bundle (nsis,msi) failed with exit code $LASTEXITCODE"
         }
 
         $bundleRoots = @(

@@ -37,7 +37,7 @@ function Resolve-TargetPaths([string[]]$InputPaths) {
         }
         $resolved.Add((Resolve-Path -LiteralPath $p).Path)
     }
-    return ,$resolved.ToArray()
+    return $resolved.ToArray()
 }
 
 function Find-SignTool {
@@ -209,7 +209,7 @@ try {
     if ($TimestampUrl -notmatch '^https?://[^\s"]+$') {
         throw "Invalid TimestampUrl '$TimestampUrl': must be an http:// or https:// URL."
     }
-    $resolvedPaths = @(Resolve-TargetPaths -InputPaths $Paths)
+    [string[]]$resolvedPaths = @(Resolve-TargetPaths -InputPaths $Paths)
 
     if ($VerifyOnly) {
         Assert-AuthenticodeValid -TargetPaths $resolvedPaths

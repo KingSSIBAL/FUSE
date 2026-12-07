@@ -160,6 +160,7 @@ def test_tauri_installer_overlay_merges_cleanly_with_base_config() -> None:
     merged = _rfc7396_merge(base, overlay)
 
     assert base["bundle"]["active"] is False, "Base tauri.conf.json must remain inactive for dev/portable"
+    assert merged["mainBinaryName"] == "FUSE"
     bundle = merged["bundle"]
     assert bundle["active"] is True
     assert bundle["targets"] == ["nsis", "msi"]
@@ -255,6 +256,13 @@ def test_build_installers_skip_build_stages_verifies_and_cleans_up(tmp_path: Pat
     assert "Staging compliance passed" in proc.stdout
     installer_stage = _REPO_ROOT / "apps" / "desktop" / "src-tauri" / "installer-stage"
     assert not installer_stage.exists(), "installer-stage must be cleaned up in finally block"
+
+    script_text = _BUILD_INSTALLERS_PS1.read_text(encoding="utf-8")
+    assert (
+        "tauri bundle --config src-tauri/tauri.installer.conf.json --bundles nsis,msi --no-binary-patching"
+        in script_text
+    )
+    assert 'Join-Path $workspaceReleaseDir "FUSE.exe"' in script_text
 
 
 def test_smoke_readonly_ntfs_script_enforces_icacls_and_external_user_dirs() -> None:

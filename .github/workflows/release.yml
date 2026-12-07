@@ -296,7 +296,8 @@ jobs:
             (-not [string]::IsNullOrWhiteSpace($env:FUSE_SIGNING_CERT_THUMBPRINT))
           )
           if ($hasSigningCreds -and $env:RELEASE_REF.StartsWith("refs/tags/v")) {
-            pwsh -NoLogo -NoProfile -File tools/sign_artifacts.ps1 -Paths @("dist/FUSE/FUSE.exe", $exePath, $msiPath) -VerifyOnly
+            $global:LASTEXITCODE = 0
+            & ./tools/sign_artifacts.ps1 -Paths @("dist/FUSE/FUSE.exe", $exePath, $msiPath) -VerifyOnly
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           Get-Item -Path $required | Format-Table Name, Length -AutoSize
@@ -387,6 +388,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
@@ -408,6 +410,7 @@ jobs:
             exit 1
           fi
           gh release create "${RELEASE_TAG}" "${assets[@]}" \
+            --repo "${GH_REPO}" \
             --title "FUSE ${RELEASE_TAG}" \
             --notes-file release-assets/release_notes.md \
             --verify-tag

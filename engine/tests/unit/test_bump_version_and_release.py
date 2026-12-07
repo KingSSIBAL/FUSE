@@ -395,6 +395,32 @@ def test_sign_artifacts_ps1_ast_parse_dry_run_and_require_signature_guard(tmp_pa
     assert verify_proc.returncode != 0
     assert "Authenticode verification failed" in verify_proc.stderr
 
+    dummy_msi = tmp_path / "FUSE-0.7.0-win-x64.msi"
+    dummy_msi.write_bytes(b"MSI" + b"\x00" * 128)
+    multi_dry_cmd = f"& '{script}' -Paths @('{dummy_exe}', '{dummy_msi}'); exit $LASTEXITCODE"
+    multi_dry = subprocess.run(
+        ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", multi_dry_cmd],
+        capture_output=True,
+        text=True,
+        env=_clean_signing_env(),
+        check=False,
+    )
+    assert multi_dry.returncode == 0, multi_dry.stderr
+    assert "skipping signing for 2 file(s):" in multi_dry.stdout
+
+    multi_verify_cmd = f"& '{script}' -Paths @('{dummy_exe}', '{dummy_msi}') -VerifyOnly; exit $LASTEXITCODE"
+    multi_verify = subprocess.run(
+        ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", multi_verify_cmd],
+        capture_output=True,
+        text=True,
+        env=_clean_signing_env(),
+        check=False,
+    )
+    assert multi_verify.returncode != 0
+    assert dummy_exe.name in multi_verify.stderr
+    assert dummy_msi.name in multi_verify.stderr
+    assert "was not found" not in multi_verify.stderr
+
     partial_azure = subprocess.run(
         [
             "powershell.exe",
@@ -438,6 +464,11 @@ def test_wave3_release_and_ci_workflows_hardening_and_topology() -> None:
     assert set(rel_wf["jobs"]) == {"verify-e2e", "build-portable", "publish-release"}
     assert rel_wf["jobs"]["publish-release"]["needs"] == ["verify-e2e", "build-portable"]
     assert rel_wf["jobs"]["publish-release"]["permissions"] == {"contents": "write"}
+    rel_text = (_REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    assert "GH_REPO: ${{ github.repository }}" in rel_text
+    assert '--repo "${GH_REPO}"' in rel_text
+    assert '& ./tools/sign_artifacts.ps1 -Paths @("dist/FUSE/FUSE.exe", $exePath, $msiPath) -VerifyOnly' in rel_text
+    assert "-File tools/sign_artifacts.ps1 -Paths @(" not in rel_text
 
     ci_wf = _assert_workflow_hardened(".github/workflows/ci.yml")
     assert ci_wf[True]["workflow_dispatch"]["inputs"]["run_e2e_tauri"]["type"] == "boolean"

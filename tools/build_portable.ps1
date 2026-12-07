@@ -237,9 +237,6 @@ if ($SignArtifacts) {
     if ($RequireSignature) { $SignExeParams["RequireSignature"] = $true }
     & $SignScript @SignExeParams
     if ($LASTEXITCODE -ne 0) { throw "sign_artifacts.ps1 failed on $StagedExe (exit=$LASTEXITCODE)" }
-    if ($Exe -and ($Exe -ne $StagedExe) -and (Test-Path -LiteralPath $Exe -PathType Leaf)) {
-        Copy-Item -LiteralPath $StagedExe -Destination $Exe -Force
-    }
 }
 
 Invoke-SidecarSmokeTest -EmbedPy $EmbedPy -StageDir $StageDir
