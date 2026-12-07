@@ -390,3 +390,22 @@
   color: var(--fg-muted);
   border-color: var(--border-strong);
 }
+
+/* --------------------------------------------------------------------------
+   APA 7th Edition Alphabetical Hanging-Indent Reference List
+   -------------------------------------------------------------------------- */
+
+.apa-references {
+  list-style: none;
+  margin: 16px 0 24px;
+  padding-left: 2rem;
+  max-width: 74ch;
+  line-height: 1.65;
+}
+
+.apa-references li {
+  padding-left: 0;
+  text-indent: -2rem;
+  margin-bottom: 0.75rem;
+  overflow-wrap: anywhere;
+}

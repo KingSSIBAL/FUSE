@@ -203,10 +203,10 @@ substr(l."first_name", 1, 3) = substr(r."first_name", 1, 3) AND substr(l."surnam
     recall: "0.250",
     bytes: "1,823,250 B",
     tags: "financial transactions memo amount transaction_date settlement lag link_only",
-    desc: "Non-person financial entity linkage across 45,326 origin wires and 45,326 destination settlements (2.05 billion Cartesian pairs) featuring 1–14 day settlement delays, FX/intermediary fee drift, and truncated free-text payment memos.",
+    desc: "Non-person financial entity linkage across 45,326 origin wires and 45,326 destination settlements (2.05 billion Cartesian pairs) featuring 1–14 day settlement delays, FX/intermediary fee drift, and truncated free-text payment memos (unsupervised baseline: Pairwise F1 = 0.9027, Extended B³ F1 = 0.9725, PR-AUC = 0.9050).",
     schema: [
       ["unique_id", "int64", "Primary key", "Origin IDs 0..45,325; destination IDs Random(42) permuted in 100,000..145,325"],
-      ["memo", "string", "free_text", "Payer-token regex match, 10-char prefix, Jaro-Winkler ≥ 0.85, 6-char prefix"],
+      ["memo", "string", "free_text", "Payer-token regex match, 10-char prefix, sentinel Jaro-Winkler ≥ 0.92, 0.85, 6-char prefix, Jaro-Winkler ≥ 0.75"],
       ["transaction_date", "date32[day]", "date", "Same day, 1–2 day lag, 3–5 day lag, and 6–14 day settlement window levels"],
       ["amount", "double", "numeric", "Relative tolerance bands: ≤ 2%, ≤ 5%, and ≤ 12% of GREATEST(|amount_l|, 1.0)"],
       ["cluster", "int64", "Ground truth", "45,326 true 1:1 wire-to-settlement pairs"],

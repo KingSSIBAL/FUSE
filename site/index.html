@@ -93,7 +93,7 @@
 
       <section id="abstract" class="abstract-box" aria-labelledby="abstract-heading">
         <h2 id="abstract-heading">Abstract</h2>
-        <p>Entity resolution across administrative registries, clinical cohorts, historical censuses, and financial ledgers routinely involves legally protected personally identifiable information (PII) that cannot be uploaded to cloud linkage services. Existing open-source probabilistic engines such as <code>Splink 5</code> and <code>DuckDB</code> achieve warehouse-scale throughput in code-first environments, yet deploying them safely on air-gapped commodity devices (<code>8 GB</code>–<code>16 GB</code> RAM) exposes sharp operational gaps: out-of-memory failures from unconstrained pairwise blocking, write-ahead log (WAL) contention between bulk analytical scans and interactive clerical edits, small-sample parameter collapse during early active-learning rounds, and quadratic evaluation bias when giant connected components form.</p>
+        <p>Entity resolution across administrative registries, clinical cohorts, historical censuses, and financial ledgers routinely involves legally protected personally identifiable information (PII) that cannot be uploaded to cloud linkage services (Christen, 2012). Existing open-source probabilistic engines such as <code>Splink 5</code> (Linacre et al., 2022) and <code>DuckDB</code> (Raasveldt &amp; Mühleisen, 2019) achieve warehouse-scale throughput in code-first environments, yet deploying them safely on air-gapped commodity devices (<code>8 GB</code>–<code>16 GB</code> RAM) exposes sharp operational gaps: out-of-memory failures from unconstrained pairwise blocking, write-ahead log (WAL) contention between bulk analytical scans and interactive clerical edits, small-sample parameter collapse during early active-learning rounds, and quadratic evaluation bias when giant connected components form (Amigó et al., 2009).</p>
 
         <div class="abstract-grid">
           <div class="abstract-item">
@@ -117,7 +117,7 @@
 
       <section id="motivation" class="section-block">
         <h2>Motivation and problem gap in sensitive entity resolution</h2>
-        <p>Probabilistic record linkage—formalized by Newcombe (1959) and Fellegi and Sunter (1969)—remains the statistical foundation for joining noisy databases that lack a shared, error-free cryptographic identifier. In public-sector statistics, epidemiological surveillance, sanctions screening, and investigative journalism, the attributes that carry the highest discriminating power (names, dates of birth, residential addresses, tax identifiers) are also the attributes governed by strict data-sovereignty and air-gap mandates.</p>
+        <p>Probabilistic record linkage—formalized by Newcombe et al. (1959) and Fellegi and Sunter (1969), building on log-odds weight-of-evidence scoring (Good, 1950) and string-comparator extensions (Jaro, 1989; Winkler, 1990)—remains the statistical foundation for joining noisy databases that lack a shared, error-free cryptographic identifier. In public-sector statistics, epidemiological surveillance, sanctions screening, and investigative journalism, the attributes that carry the highest discriminating power (names, dates of birth, residential addresses, tax identifiers) are also the attributes governed by strict data-sovereignty and air-gap mandates (Christen, 2012).</p>
         <p>Practitioners working under these constraints typically confront an unsatisfactory trade-off between three classes of tooling:</p>
         <ul>
           <li><strong>Managed cloud entity-resolution SaaS:</strong> Provides polished review queues and lineage dashboards, but mandates transmitting cleartext or quasi-identifying PII across organizational boundaries, violating institutional review board (IRB) and statutory air-gap controls.</li>
@@ -350,10 +350,10 @@
             </math>
             <span class="math-tag">(1)</span>
           </div>
-          <p class="math-caption">Where <math><msub><mi>M</mi><mtext>avail</mtext></msub></math> and <math><msub><mi>M</mi><mtext>total</mtext></msub></math> denote live host physical RAM. When <math><msub><mi>M</mi><mtext>avail</mtext></msub><mo>&lt;</mo><mn>1.0</mn><mtext>&#xA0;GB</mtext></math>, execution threads throttle automatically to <code>1</code>; when <math><msub><mi>M</mi><mtext>avail</mtext></msub><mo>&lt;</mo><mn>600</mn><mtext>&#xA0;MB</mtext></math>, the sidecar broadcasts <code>governor.low_memory</code> over SSE to pause background chart rendering and CSS transitions.</p>
+          <p class="math-caption">Where <math><msub><mi>M</mi><mtext>avail</mtext></msub></math> and <math><msub><mi>M</mi><mtext>total</mtext></msub></math> denote live host physical RAM. DuckDB worker threads clamp dynamically to <code>min(cpu_count, max(1, mem_limit_bytes // 384 MiB))</code> (<code>governor.py</code>); when <math><msub><mi>M</mi><mtext>avail</mtext></msub><mo>&lt;</mo><mn>600</mn><mtext>&#xA0;MB</mtext></math>, the sidecar broadcasts <code>governor.low_memory</code> over SSE to pause background chart rendering and CSS transitions.</p>
         </div>
 
-        <p>To prevent analytical jobs from starving UI queries or corrupting session state upon cancellation, <code>JobManager</code> executes serial pipeline tasks on a dedicated <code>worker_cursor = con.cursor()</code> while holding Win32 <code>SetThreadExecutionState(0x80000001)</code> to prevent Windows idle sleep. Interactive table browsing (`POST /api/v1/grid/query`, serialized via zero-copy PyArrow in <code>&lt; 1.5 ms</code> per 1,000-row page) runs on ephemeral per-request <code>read_cursor</code> instances. Calling cancel invokes <code>worker_cursor.interrupt()</code>—aborting only the in-flight analytical query while leaving UI cursors untouched and preserving completed <code>block_slice</code> and <code>score_chunk</code> checkpoints for deterministic resume.</p>
+        <p>To prevent analytical jobs from starving UI queries or corrupting session state upon cancellation, <code>JobManager</code> executes serial pipeline tasks on a dedicated <code>worker_cursor = con.cursor()</code> while holding Win32 <code>SetThreadExecutionState(0x80000001)</code> to prevent Windows idle sleep. Interactive table browsing (<code>POST /api/v1/grid/query</code>, serialized via zero-copy PyArrow in <code>&lt; 1.5 ms</code> per 1,000-row page) runs on ephemeral per-request <code>read_cursor</code> instances. Calling cancel invokes <code>worker_cursor.interrupt()</code>—aborting only the in-flight analytical query while leaving UI cursors untouched and preserving completed <code>block_slice</code> and <code>score_chunk</code> checkpoints for deterministic resume.</p>
       </section>
 
       <section id="threat-model" class="section-block">
@@ -445,12 +445,12 @@ frame-ancestors 'none';</pre>
             <tbody>
               <tr>
                 <td><a href="methodology.html"><strong>Statistical Methodology</strong></a></td>
-                <td>Fellegi-Sunter log-odds model, two-stage fast EM + post-hoc TF adjustments, sentinel-hoisted <code>-100</code> null levels, stratified <code>70/20/10</code> active learning, Dirichlet shrinkage (<code>α₀ = 20.0</code>), and <code>200k</code>-pair reservoir flip-rate stopping.</td>
+                <td>Fellegi-Sunter log-odds model (Fellegi &amp; Sunter, 1969), two-stage fast EM + post-hoc TF adjustments, sentinel-hoisted <code>-100</code> null levels, stratified <code>70/20/10</code> active learning (Marchant &amp; Rubinstein, 2017), Dirichlet shrinkage (<code>α₀ = 20.0</code>), LTT 3-zone calibration (Angelopoulos et al., 2025; Waudby-Smith &amp; Ramdas, 2024), and <code>200k</code>-pair reservoir flip-rate stopping.</td>
                 <td><strong>Live Fellegi-Sunter &amp; Dirichlet Lab:</strong> Real-time slider sandbox comparing shrunk <math><mover><mi>m</mi><mo>^</mo></mover></math> vs. raw MLE with an interactive diverging waterfall chart.</td>
               </tr>
               <tr>
                 <td><a href="systems.html"><strong>Out-of-Core Systems &amp; B³</strong></a></td>
-                <td>1D coarse blocking slices, <code>2M</code>-pair skinny Parquet scoring (<code>&gt; 75%</code> I/O reduction), <code>@distinct_values</code> dictionary normalization, active-node clustering, 500-node <code>igraph</code> hairball gate, and spillable <code>O(N)</code> Extended B-Cubed SQL.</td>
+                <td>1D coarse blocking slices, ARCS RCNP meta-blocking (Papadakis et al., 2014, 2016), <code>2M</code>-pair skinny Parquet scoring, <code>@distinct_values</code> dictionary normalization (including B1 IDF, PH legal forms/DBA, &amp; opt-in <code>S2_br</code> SimHash), Leiden CPM + 500-node <code>igraph</code> hairball gate (Csárdi &amp; Nepusz, 2006; Tarjan, 1974), spillable <code>O(N)</code> Extended B-Cubed SQL (Amigó et al., 2009), and Posterior MI pooling (Rubin, 1987; Barnard &amp; Rubin, 1999).</td>
                 <td><strong>Cluster Topology &amp; B³ vs. Pairwise Lab:</strong> Interactive node-link topology comparator exposing quadratic pairwise <math><msub><mi>F</mi><mn>1</mn></msub></math> distortion on over-merged hairballs.</td>
               </tr>
               <tr>
@@ -488,11 +488,12 @@ frame-ancestors 'none';</pre>
           </div>
           <pre id="index-bibtex">@software{agub2026fuse,
   author  = {Agub, Reijel C.},
-  title   = {FUSE: Offline Desktop Entity-Resolution Workbench},
+  title   = {{FUSE: Offline Desktop Entity-Resolution Workbench}},
   version = {0.6.0},
   year    = {2026},
   license = {GPL-3.0-or-later},
-  url     = {https://github.com/KingSSIBAL/FUSE}
+  url     = {https://github.com/KingSSIBAL/FUSE},
+  note    = {Research portal: https://kingssibal.github.io/FUSE/}
 }</pre>
         </div>
       </section>
