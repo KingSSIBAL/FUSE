@@ -20,7 +20,7 @@ from fused_engine.api.routers import review as review_router
 from fused_engine.api.routers.dashboard import sqlite_labels_predictions_sql
 from fused_engine.cluster.runner import cluster_predictions
 from fused_engine.jobs.context import JobContext
-from fused_engine.jobs.manager import job_manager
+from fused_engine.jobs.manager import boot_recover, job_manager
 from fused_engine.predict import (
     block_pairs_chunked,
     compute_pool_flip_rate,
@@ -201,7 +201,7 @@ def test_fast_em_preserves_u_positive_label_clamping_and_cold_resumption(
         )
         pctx.record_checkpoint("init", "0", output_path="", row_count=0, duration_ms=10)
         pctx.record_checkpoint("prior", "0", output_path="", row_count=0, duration_ms=10)
-        job_manager.boot_recover(store)
+        boot_recover(store)
         assert job_manager.resume_job(store, "job_crash_em") == "job_crash_em"
         done_job = wait_for_job(store, "job_crash_em")
         active_mv = store.get_active_or_latest_model()

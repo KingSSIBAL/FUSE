@@ -393,21 +393,21 @@ def test_math_and_calibration_helpers_exact_behavior() -> None:
 def test_w3_isfinite_bool_guards_and_max_population_caps() -> None:
     """Verify W3-S2-08 non-finite/bool guards and W3-S3-01 max_population caps across Stack B & C."""
     for bad in (float("nan"), float("inf"), float("-inf"), True):
-        with pytest.raises(ValueError, match="Invalid"):
+        with pytest.raises(ValueError, match="must be"):
             compute_oasis_f1_propensities([bad, 0.5])
-        with pytest.raises(ValueError, match="Invalid"):
+        with pytest.raises(ValueError, match="must be"):
             estimate_active_inference_metrics([bad, 0.5], [], [], [])
-        with pytest.raises(ValueError, match="Invalid"):
+        with pytest.raises(ValueError, match="must be"):
             estimate_active_inference_metrics([0.5, 0.6], [0], [1], [bad])
-        with pytest.raises(ValueError, match="Invalid"):
+        with pytest.raises(ValueError, match="must be"):
             detect_noisy_labels_confident_learning([[bad], [1.0]], [0, 1])
-        with pytest.raises(ValueError, match="Invalid"):
+        with pytest.raises(ValueError, match="must be"):
             apply_beta_calibration([bad], 1.0, 1.0, 0.0)
-        with pytest.raises(ValueError, match="Invalid"):
+        with pytest.raises(ValueError, match="must be"):
             apply_beta_calibration([0.5], bad, 1.0, 0.0)
-        with pytest.raises(ValueError, match="Invalid"):
+        with pytest.raises(ValueError, match="must be"):
             fit_noise_aware_beta_calibration([bad], [1])
-        with pytest.raises(ValueError, match="Invalid"):
+        with pytest.raises(ValueError, match="must be"):
             certify_ltt_3zone_thresholds([bad] * 100 + [0.95] * 100, [0] * 100 + [1] * 100)
 
     with pytest.raises(ValueError, match="max_population"):
@@ -420,7 +420,7 @@ def test_w3_isfinite_bool_guards_and_max_population_caps() -> None:
         estimate_active_inference_metrics([0.2, 0.8, 0.5], [], [], [], max_population=2)
     with pytest.raises(ValueError, match="Invalid sample index"):
         estimate_active_inference_metrics([], [0], [1], [0.5])
-    with pytest.raises(ValueError, match="Invalid"):
+    with pytest.raises(ValueError, match="must be"):
         estimate_active_inference_metrics([0.5], [True], [1], [0.5])
     with pytest.raises(ValueError, match="Invalid"):
         detect_noisy_labels_confident_learning([[1.0], [1.0, 2.0]], [0, 1])

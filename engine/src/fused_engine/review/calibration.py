@@ -6,7 +6,10 @@ import math
 import random
 from typing import TYPE_CHECKING
 
-from .oasis import _clip_prob, _finite_float, _non_bool_int, _sigmoid
+from fused_engine.sqlutil import clamp_prob as _clip_prob
+from fused_engine.sqlutil import finite_float as _finite_float
+from fused_engine.sqlutil import non_bool_int as _non_bool_int
+from fused_engine.sqlutil import sigmoid as _sigmoid
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

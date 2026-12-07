@@ -8,42 +8,13 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from fused_engine import sqlutil as su
+from fused_engine.sqlutil import finite_float as _finite_float
+from fused_engine.sqlutil import non_bool_int as _non_bool_int
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
 _OASIS_CHUNK_SIZE: int = 65_536
-
-
-def _finite_float(val: object, name: str = "value") -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise ValueError(f"Invalid non-real {name}")
-    f = float(val)
-    if not math.isfinite(f):
-        raise ValueError(f"Invalid non-finite {name}")
-    return f
-
-
-def _non_bool_int(val: object, name: str = "value") -> int:
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise ValueError(f"Invalid non-integer {name}")
-    return val
-
-
-def _clip_prob(p: float, eps: float = 1e-6) -> float:
-    pf = _finite_float(p, "probability")
-    ef = _finite_float(eps, "eps")
-    if not (0.0 < ef < 0.5):
-        raise ValueError("Invalid eps outside (0, 0.5)")
-    return min(1.0 - ef, max(ef, pf))
-
-
-def _sigmoid(z: float) -> float:
-    zf = _finite_float(z, "z")
-    if zf >= 0.0:
-        return 1.0 / (1.0 + math.exp(-min(zf, 500.0)))
-    ez = math.exp(max(zf, -500.0))
-    return ez / (1.0 + ez)
 
 
 def _oasis_f1_baseline(probs: Sequence[float], thr: float) -> float:
