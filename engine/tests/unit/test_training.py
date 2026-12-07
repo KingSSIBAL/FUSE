@@ -3229,9 +3229,13 @@ def test_subfloor_stabilization_reconcile_and_pec_dedup(tmp_path: Path, monkeypa
         r2 = {**r0, "estimate_description": "s2"}
         from fused_engine.training import training_runner as tr_runner
 
-        pec_spec: dict[str, Any] = {"data": {"values": [r2]}}
+        pec_spec: dict[str, Any] = {"data": {"values": ["non-mapping", r2]}}
         tr_runner._merge_prior_pec(pec_spec, [r0, r0_b, r0, r1, r0_b])
-        assert len(pec_spec["data"]["values"]) == 4
+        assert len(pec_spec["data"]["values"]) == 5
+        assert pec_spec["data"]["values"][-1] == r2
+        pec_noop: dict[str, Any] = {"data": {"values": [r0]}}
+        tr_runner._merge_prior_pec(pec_noop, [r0])
+        assert pec_noop["data"]["values"] == [r0]
 
 
 def test_trained_prob_snapshots_and_clamp_subfloor_edges() -> None:
@@ -3388,6 +3392,14 @@ def test_stabilize_reconcile_and_pec_edge_branches(monkeypatch: pytest.MonkeyPat
         )
     )
     assert tr_runner._pec_values(vis_bad) == []
+    vis_ok = SimpleNamespace(
+        visualisations=SimpleNamespace(
+            parameter_estimate_comparisons_chart=lambda: SimpleNamespace(
+                chart_dict={"data": {"values": ["bad-item", {"comparison_name": "a", "m_or_u": "m"}]}}
+            )
+        )
+    )
+    assert tr_runner._pec_values(vis_ok) == [{"comparison_name": "a", "m_or_u": "m"}]
     pec_nonlist: dict[str, Any] = {"data": {"values": "bad"}}
     tr_runner._merge_prior_pec(pec_nonlist, [{"comparison_name": "a"}])
     assert isinstance(pec_nonlist["data"]["values"], list)

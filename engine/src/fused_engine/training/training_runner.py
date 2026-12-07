@@ -220,7 +220,7 @@ def _resolve_em_rule_max_pairs(linker: Any, rule: str, base_max: int | None, em_
 def _prepare_next_em_linker(
     linker: Any, idx: int, prior_pec: list[dict[str, Any]], prior_samples: dict[tuple[str, int, str], list[float]]
 ) -> Any:
-    if idx == 0:
+    if not idx:
         return linker
     st_lnk, sess_samples, did_clone = _st.stabilize_em_subfloor(linker)
     if not did_clone:
