@@ -15,8 +15,8 @@
   },
   "ignoreExportsUsedInFile": true,
   "rules": {
-    "exports": "warn",
-    "types": "warn",
+    "exports": "error",
+    "types": "error",
     "duplicates": "error"
   }
 }

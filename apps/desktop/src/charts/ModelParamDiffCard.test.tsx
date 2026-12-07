@@ -145,7 +145,7 @@ describe('ModelParamDiffCard: formatting branches and interactive controls', () 
       />,
     );
 
-    expect(screen.getByLabelText('Model parameter differences')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByRole('table', { name: 'Model parameter differences' })).toBeInstanceOf(HTMLElement);
     expect(screen.getByText(/Prior λ: 2\.00e-5 → 0\.001200 \(\+5\.00e-5\)/)).toBeInstanceOf(HTMLElement);
     expect(screen.getByText(/5\.00e-5 → 0\.000/)).toBeInstanceOf(HTMLElement);
     expect(screen.getByText(/-5\.00e-5/)).toBeInstanceOf(HTMLElement);
