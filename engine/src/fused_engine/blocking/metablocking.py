@@ -336,7 +336,7 @@ def prune_candidate_pairs_metablocking(
 
         pq_path = Path(output_parquet).resolve()
         su.copy_parquet_atomic(con, sql, pq_path)
-        pair_count = int(pq.read_metadata(pq_path).num_rows) if pq_path.is_file() else 0
+        pair_count = int(pq.read_metadata(pq_path).num_rows)
         return MetaBlockingResult(pair_count=pair_count, output_table=str(pq_path), mode=mode, sql=sql)
     target = output_table or f"_fuse_mb_{uuid.uuid4().hex[:8]}"
     q_out = su.escape_identifier(target)
@@ -365,7 +365,8 @@ def _conjunctive_eq_columns(ast: Any, avail: Mapping[str, str]) -> list[str] | N
     seen: set[str] = set()
     while stack:
         cur = stack.pop()
-        cur = cur.unnest() if hasattr(cur, "unnest") else cur
+        if isinstance(cur, e.Paren):
+            cur = cur.unnest()
         if isinstance(cur, e.And):
             stack.extend((cur.right, cur.left))
             continue

@@ -473,17 +473,20 @@ def test_compound_and_block_keys_prune_with_arcs_and_cbs(tmp_path: Path) -> None
         rows = [(1, "Z1", 2000, "S1"), (2, "Z1", 2000, "S1")] + [(10 + i, "Z_BIG", 1990, "S_OTHER") for i in range(4)]
         con.executemany("INSERT INTO cmp_recs VALUES (?, ?, ?, ?)", rows)
         rules = [
-            {"id": "r1", "rule_sql": "l.zip = r.zip AND l.yr = r.yr", "enabled": True},
+            {"id": "r1", "rule_sql": "(l.zip = r.zip AND (l.yr = r.yr))", "enabled": True},
             {"id": "r2", "rule_sql": "l.sdx = r.sdx", "enabled": True},
         ]
         legacy_cols, legacy_pass = split_metablocking_rules(con, "cmp_recs", rules)
         assert legacy_cols == ["sdx"]
-        assert legacy_pass == ["l.zip = r.zip AND l.yr = r.yr"]
+        assert legacy_pass == ["(l.zip = r.zip AND (l.yr = r.yr))"]
 
         specs, passthrough = split_metablocking_rule_keys(con, "cmp_recs", rules)
         assert specs == [("yr", "zip"), "sdx"]
         assert passthrough == []
-        _assert_spillable_no_star(build_arcs_metablocking_sql("cmp_recs", specs))
+        cmp_sql = build_arcs_metablocking_sql("cmp_recs", specs)
+        _assert_spillable_no_star(cmp_sql)
+        assert 'CAST("sdx" AS VARCHAR) AS _b_key' in cmp_sql
+        assert 'CONCAT(LENGTH(CAST("yr" AS VARCHAR))' in cmp_sql
 
         pq_out = tmp_path / "mb_cmp.parquet"
         res = prune_candidate_pairs_metablocking(
