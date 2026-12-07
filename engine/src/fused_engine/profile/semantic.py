@@ -259,11 +259,11 @@ def suggest_semantic_type(
         is_numeric_type(dtype),
     )
     combined, rules = dict[str, float](), list[str]()
-    for sem in set(NAME_HEURISTICS) | set(vs):
+    for sem in sorted(set(NAME_HEURISTICS) | set(vs)):
         combined[sem], r = _combine_pair(sem, ns.get(sem, 0.0), vs.get(sem, 0.0), is_num, bool(samples))
         if r:
             rules.append(r)
-    best_type, best_conf = max(combined.items(), key=lambda x: x[1]) if combined else ("unknown", 0.0)
+    best_type, best_conf = min(combined.items(), key=lambda x: (-x[1], x[0])) if combined else ("unknown", 0.0)
     best_type, best_conf, norms = _apply_junk_adjustments(best_type, best_conf, junk_stats)
     return SemanticSuggestion(
         column=column_name,

@@ -131,8 +131,8 @@ def _batch_scored_candidates_with_sources(
             "FROM cand_rows c JOIN probes p ON ((c.ul = p.uid AND "
             f"{l_src_pred}) OR (c.ur = p.uid AND {r_src_pred})) "
             "QUALIFY p.prio = MIN(p.prio) OVER (PARTITION BY p.anchor_id) "
-            f"AND ROW_NUMBER() OVER (PARTITION BY p.anchor_id, p.prio ORDER BY c.mw DESC NULLS LAST) <= {int(top_k)} "
-            "ORDER BY p.anchor_id, c.mw DESC NULLS LAST"
+            f"AND ROW_NUMBER() OVER (PARTITION BY p.anchor_id, p.prio ORDER BY c.mw DESC NULLS LAST, c.ul ASC, c.ur ASC, c.sl_norm ASC, c.sr_norm ASC) <= {int(top_k)} "
+            "ORDER BY p.anchor_id ASC, c.mw DESC NULLS LAST, c.ul ASC, c.ur ASC, c.sl_norm ASC, c.sr_norm ASC"
         )
         for aid, sl, u_l, sr, u_r in con.execute(q, [probe_anchor_ids, probe_uids, probe_srcs, probe_prios]).fetchall():
             out.setdefault(str(aid), []).append((str(sl) if sl else None, str(u_l), str(sr) if sr else None, str(u_r)))

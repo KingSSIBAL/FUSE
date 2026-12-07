@@ -18,6 +18,7 @@ from fused_engine.sqlutil import (
     escape_identifier,
     finite_float,
     match_weight_to_probability,
+    resolve_pair_id_col,
 )
 
 if TYPE_CHECKING:
@@ -128,6 +129,18 @@ def _enrich_page_cluster_topology(
             )
 
 
+def _cluster_edge_tie_sql(p_cols: Sequence[str], preferred_uid: str | None) -> str:
+    p_lmap = {c.lower(): c for c in p_cols}
+    id_l_col = resolve_pair_id_col(p_cols, "l", preferred_uid=preferred_uid)
+    id_r_col = resolve_pair_id_col(p_cols, "r", preferred_uid=preferred_uid)
+    tie_parts = [
+        f"{escape_identifier(col)} ASC NULLS FIRST"
+        for col in (id_l_col, id_r_col, p_lmap.get("source_dataset_l"), p_lmap.get("source_dataset_r"))
+        if col is not None
+    ]
+    return ", ".join(tie_parts)
+
+
 def _build_cluster_edges_cte(
     con: DuckCon,
     tbl: str,
@@ -138,6 +151,7 @@ def _build_cluster_edges_cte(
     src_canon_map: Mapping[str, str],
     sp_info: tuple[list[str], str, str, str],
     threshold: float,
+    preferred_uid: str | None = None,
 ) -> tuple[str, list[Any], str | None, str, str, str]:
     p_cols, sp_ref, sp_l, sp_r = sp_info
     q_tbl = escape_identifier(tbl)
@@ -152,17 +166,19 @@ def _build_cluster_edges_cte(
     s_proj = ", ".join(f"s.{escape_identifier(c)}" for c in p_cols)
     e_proj = ", ".join(escape_identifier(c) for c in p_cols)
     mw_col = next((c for c in p_cols if c.lower() == "match_weight"), None)
+    tie_sql = _cluster_edge_tie_sql(p_cols, preferred_uid)
     if mw_col is not None:
         q_mw = escape_identifier(mw_col)
         mw_ord = f"COALESCE(CAST(s.{q_mw} AS DOUBLE), 0.0) DESC, "
         mw_where = f"COALESCE(CAST(s.{q_mw} AS DOUBLE), 0.0) >= ? AND "
         params: list[Any] = [cluster_id, threshold]
         win_sql = f"COUNT(*) OVER ()::INT AS __fuse_cnt, ROUND(MIN(CAST({q_mw} AS DOUBLE)) OVER (), 4) AS __fuse_min_w, ROUND(MAX(CAST({q_mw} AS DOUBLE)) OVER (), 4) AS __fuse_max_w, ROUND(AVG(CAST({q_mw} AS DOUBLE)) OVER (), 4) AS __fuse_mean_w"
-        ord_sql = f" ORDER BY COALESCE(CAST({q_mw} AS DOUBLE), 0.0) ASC"
+        ord_cols = f"COALESCE(CAST({q_mw} AS DOUBLE), 0.0) ASC" + (f", {tie_sql}" if tie_sql else "")
+        ord_sql = f" ORDER BY {ord_cols}"
     else:
         mw_ord, mw_where, params = "", "", [cluster_id]
         win_sql = "COUNT(*) OVER ()::INT AS __fuse_cnt, NULL::DOUBLE AS __fuse_min_w, NULL::DOUBLE AS __fuse_max_w, NULL::DOUBLE AS __fuse_mean_w"
-        ord_sql = ""
+        ord_sql = f" ORDER BY {tie_sql}" if tie_sql else ""
     cte_sql = (
         f"WITH uid_set AS (SELECT DISTINCT {m_uid} AS uid FROM {q_tbl} c WHERE CAST(c.cluster_id AS VARCHAR) = ?), "  # noqa: S608
         f"cluster_edges AS (SELECT {s_proj} FROM {sp_ref} s JOIN uid_set u1 ON {sp_l} = u1.uid JOIN uid_set u2 ON {sp_r} = u2.uid "
@@ -182,6 +198,7 @@ def _query_cluster_edges_and_stats(
     src_canon_map: Mapping[str, str],
     sp_info: tuple[list[str], str, str, str] | None,
     threshold: float,
+    preferred_uid: str | None = None,
 ) -> tuple[list[dict[str, Any]], int, bool, float | None, float | None, float | None]:
     if sp_info is None:
         return [], 0, False, None, None, None
@@ -195,6 +212,7 @@ def _query_cluster_edges_and_stats(
         src_canon_map=src_canon_map,
         sp_info=sp_info,
         threshold=threshold,
+        preferred_uid=preferred_uid,
     )
     arrow_tbl = con.execute(
         f"{cte_sql}SELECT {e_proj}, {win_sql} FROM cluster_edges{ord_sql} LIMIT 1000",  # noqa: S608

@@ -151,6 +151,7 @@ class ProjectCreateRequest(FuseBaseModel):
     name: str
     path: str
     description: str = ""
+    seed: int | None = Field(default=None, ge=0, le=2_147_483_647)
 
 
 class ProjectOpenRequest(FuseBaseModel):

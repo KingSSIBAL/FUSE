@@ -285,7 +285,9 @@ def test_run_profile_job_batches_metrics_and_samples_placeholder_breakdown() -> 
             run_profile_job(JobContext("jb1", "profile", {"source_name": "batch"}, pst, threading.Event()))
 
         full_scans = [c.args[1] for c in spy_rows.call_args_list if '"src_batch"' in c.args[1]]
-        bd_queries = [c.args[1] for c in spy_rows.call_args_list if "GROUP BY 1 ORDER BY c DESC LIMIT 10" in c.args[1]]
+        bd_queries = [
+            c.args[1] for c in spy_rows.call_args_list if "GROUP BY 1 ORDER BY c DESC, 1 ASC LIMIT 10" in c.args[1]
+        ]
         assert len(full_scans) == 1
         assert spy_single.call_count == 0
         assert len(bd_queries) == 2
