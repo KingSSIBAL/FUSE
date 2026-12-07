@@ -295,7 +295,7 @@ async def test_training_router_seed_canonical_lookup_and_tables_cache(
 
 
 def test_activate_target_preserves_scored_pairs_count_after_hydrate(t_store: ProjectStore) -> None:
-    """Verify _activate_target runs hydrate_views() before set_table_count('scored_pairs', ...) so fresh count survives."""
+    """Verify _activate_target runs hydrate_views() before update_table_count('scored_pairs', ...) so fresh count survives."""
     con = t_store.get_duckdb_connection()
     bhash = "bhash_act"
     t_store.write_config({**t_store.read_config(), "active_blocking_hash": bhash})

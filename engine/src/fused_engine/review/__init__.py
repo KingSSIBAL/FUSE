@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fused_engine.sqlutil import clamp_prob, sigmoid
+
 from .calibration import _beta_nll as _beta_nll
 from .calibration import _binom_cdf_le as _binom_cdf_le
 from .calibration import _fit_l2_logistic as _fit_l2_logistic
@@ -20,8 +22,6 @@ from .holdout import _sample_band0_count_and_rows as _sample_band0_count_and_row
 from .holdout import canonical_holdout_pair_key as canonical_holdout_pair_key
 from .holdout import materialize_holdout_candidates as materialize_holdout_candidates
 from .holdout import sample_holdout_bands as sample_holdout_bands
-from .oasis import _clip_prob as _clip_prob
-from .oasis import _sigmoid as _sigmoid
 from .oasis import compute_oasis_f1_propensities as compute_oasis_f1_propensities
 from .oasis import compute_oasis_f1_propensities_duckdb as compute_oasis_f1_propensities_duckdb
 from .oasis import estimate_active_inference_metrics as estimate_active_inference_metrics
@@ -31,6 +31,9 @@ from .sampling import _source_meta as _source_meta
 from .sampling import apportion_batch_quotas as apportion_batch_quotas
 from .sampling import materialize_round_candidates as materialize_round_candidates
 from .sampling import sample_review_batch_cte as sample_review_batch_cte
+
+_clip_prob = clamp_prob
+_sigmoid = sigmoid
 
 __all__ = [
     "HOLDOUT_PAIR_SEP",

@@ -8,31 +8,16 @@ from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from fused_engine.sqlutil import clamp_prob as _clamp_prob
+from fused_engine.sqlutil import finite_float as _finite_float
+from fused_engine.sqlutil import non_bool_int as _non_bool_int
+from fused_engine.sqlutil import sigmoid as _sigmoid
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
     from collections.abc import Set as AbstractSet
 
 _PROB_EPS: float = 1e-6
-
-
-def _finite_float(val: object, name: str = "value") -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise ValueError(f"{name} must be a finite real number")
-    f = float(val)
-    if not math.isfinite(f):
-        raise ValueError(f"{name} must be finite")
-    return f
-
-
-def _non_bool_int(val: object, name: str = "value") -> int:
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise ValueError(f"{name} must be an integer")
-    return val
-
-
-def _clamp_prob(val: float) -> float:
-    v = _finite_float(val, "probability")
-    return min(max(v, _PROB_EPS), 1.0 - _PROB_EPS)
 
 
 def _cluster_overlaps(members: AbstractSet[str], member_to_old: Mapping[str, list[int]]) -> dict[int, int]:
@@ -156,13 +141,6 @@ def match_cluster_ids_hungarian(
     for canon_j, orig_j in enumerate(order):
         result[orig_j] = canon_res[canon_j]
     return result
-
-
-def _sigmoid(z: float) -> float:
-    if z >= 0.0:
-        return 1.0 / (1.0 + math.exp(-min(z, 60.0)))
-    ez = math.exp(max(z, -60.0))
-    return ez / (1.0 + ez)
 
 
 def _clean_vector(row: Sequence[float], dim: int, name: str = "vector") -> list[float]:

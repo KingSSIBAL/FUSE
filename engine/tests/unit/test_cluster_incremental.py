@@ -2924,3 +2924,39 @@ def test_f005_f125_f083_incremental_model_version_bigint_widen_and_blocking_hash
             con_h.close()
         assert not (old_dir / "incremental_edges.parquet").exists()
         assert (st_h.pairs_dir / "bh_new" / "scored" / "v0001" / "incremental_edges.parquet").is_file()
+
+
+def test_incremental_unbacked_candidate_link_member_not_detached_on_second_touch(tmp_path: Path) -> None:
+    """Members joined via explicit candidate_links (no scored_pairs row) must stay attached on subsequent touches."""
+    with ProjectStore(tmp_path / "inc_unbacked_reattach") as st:
+        st.initialize_layout("IncUnbacked")
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('1', '1'), ('1', '3'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('1', '3', -0.5, 0.41);"
+            )
+            r1 = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("inc_j_1", ("1", 4.0))],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=-1.0,
+            )
+            assert r1["assigned"][0]["status"] == "joined"
+            r2 = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("inc_j_2", ("1", 4.0))],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=-1.0,
+            )
+            assert r2["assigned"][0]["status"] == "joined"
+            by_uid = {str(u): str(c) for c, u in con.execute("SELECT cluster_id, unique_id FROM clusters").fetchall()}
+            assert len({by_uid["1"], by_uid["3"], by_uid["inc_j_1"], by_uid["inc_j_2"]}) == 1
+        finally:
+            con.close()

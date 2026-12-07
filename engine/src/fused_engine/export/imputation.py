@@ -1,0 +1,285 @@
+"""Posterior multiple imputation (MI) clustering in DuckDB SQL and Rubin's Rules pooling."""
+
+from __future__ import annotations
+
+import json
+import math
+import uuid
+from contextlib import suppress
+from typing import TYPE_CHECKING, Any
+
+from fused_engine import sqlutil as su
+from fused_engine.cluster.incremental import _clusters_uid_sql, _configured_source_canon_map
+from fused_engine.storage.store import find_scored_source_for_con
+
+from .clusters import _resolve_export_clusters_table, scored_pair_info
+from .core import _resolve_lineage_model
+from .survivorship import (
+    _clusters_use_composite_keys,
+    _enriched_clusters_relation,
+    _resolve_survivorship_input_tables,
+    _survivorship_meta_cols,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from pathlib import Path
+
+
+def _validate_rubin_inputs(estimates: Sequence[float], within_variances: Sequence[float]) -> int:
+    m = len(estimates)
+    if m < 2:
+        raise ValueError("At least 2 imputations are required for Rubin's Rules pooling.")
+    if len(within_variances) != m:
+        raise ValueError(f"estimates ({m}) and within_variances ({len(within_variances)}) must have equal length.")
+    if any(not math.isfinite(q) for q in estimates):
+        raise ValueError("estimates must contain only finite numbers.")
+    if any(not math.isfinite(u) or u < 0.0 for u in within_variances):
+        raise ValueError("within_variances must contain only finite non-negative numbers.")
+    return m
+
+
+def pool_rubin_rules(estimates: Sequence[float], within_variances: Sequence[float]) -> dict[str, float | None]:
+    """Pool M multiply-imputed estimates and within-imputation variances via Rubin's Rules."""
+    m = _validate_rubin_inputs(estimates, within_variances)
+    q_bar = sum(estimates) / m
+    u_bar = sum(within_variances) / m
+    b_var = sum((q - q_bar) ** 2 for q in estimates) / (m - 1)
+    between_component = (1.0 + 1.0 / m) * b_var
+    t_var = u_bar + between_component
+    se = math.sqrt(t_var)
+    df: float | None = None
+    if b_var > 0.0:
+        with suppress(OverflowError):
+            cand = (m - 1) * (t_var / between_component) ** 2
+            if math.isfinite(cand):
+                df = cand
+    return {"q_bar": q_bar, "u_bar": u_bar, "b_var": b_var, "t_var": t_var, "se": se, "df": df}
+
+
+def _materialize_mi_edges_temp(
+    cur: Any,
+    store: Any,
+    raw_mv: Any,
+    use_comp: bool,
+    uid_col: str,
+    src_canon_map: Mapping[str, str] | None,
+    nodes_tbl: str,
+) -> str | None:
+    scored_src = find_scored_source_for_con(cur, store, str(raw_mv) if raw_mv else None, fallback_any=not raw_mv)
+    sp_info = scored_pair_info(
+        cur, use_comp, scored_src=scored_src, preferred_uid=uid_col, source_canon_map=src_canon_map
+    )
+    if sp_info is None:
+        return None
+    p_cols, sp_ref, sp_l, sp_r = sp_info
+    low = {c.lower(): c for c in p_cols}
+    if "match_probability" in low:
+        raw_expr = f"CAST(s.{su.escape_identifier(low['match_probability'])} AS DOUBLE)"
+        prob_expr = f"LEAST(1.0, GREATEST(0.0, {raw_expr}))"
+    elif "match_weight" in low:
+        raw_expr = f"CAST(s.{su.escape_identifier(low['match_weight'])} AS DOUBLE)"
+        prob_expr = f"(1.0 / (1.0 + POW(2.0, -LEAST(50.0, GREATEST(-50.0, {raw_expr})))))"
+    else:
+        return None
+    edges_tbl = f"_fuse_mi_edges_{uuid.uuid4().hex[:8]}"
+    q_edges, q_nodes = su.escape_identifier(edges_tbl), su.escape_identifier(nodes_tbl)
+    cur.execute(
+        f"CREATE OR REPLACE TEMP TABLE {q_edges} AS "  # noqa: S608
+        f"SELECT {sp_l} AS u, {sp_r} AS v, {prob_expr} AS prob, ROW_NUMBER() OVER (PARTITION BY {sp_l}, {sp_r} ORDER BY {prob_expr})::BIGINT AS eid "
+        f"FROM {sp_ref} s "
+        f"SEMI JOIN {q_nodes} n1 ON {sp_l} = n1.node "
+        f"SEMI JOIN {q_nodes} n2 ON {sp_r} = n2.node "
+        f"WHERE {sp_l} IS NOT NULL AND {sp_r} IS NOT NULL AND {sp_l} != {sp_r} "
+        f"AND {raw_expr} IS NOT NULL AND isfinite({raw_expr}) AND {prob_expr} > 0.0"
+    )
+    return edges_tbl
+
+
+def _run_mi_components_sql(
+    cur: Any, edges_tbl: str | None, seed_val: int, comp_tbl: str, esym_tbl: str, hook_tbl: str
+) -> None:
+    q_comp, q_esym, q_hook = (
+        su.escape_identifier(comp_tbl),
+        su.escape_identifier(esym_tbl),
+        su.escape_identifier(hook_tbl),
+    )
+    if edges_tbl is None:
+        cur.execute(f"CREATE OR REPLACE TEMP TABLE {q_comp} (node VARCHAR, root VARCHAR)")
+        return
+    q_edges = su.escape_identifier(edges_tbl)
+    cur.execute(
+        f"CREATE OR REPLACE TEMP TABLE {q_esym} AS "  # noqa: S608
+        f"WITH sampled AS (SELECT u, v FROM {q_edges} WHERE ((hash({int(seed_val)}::BIGINT, u, v, eid) >> 11)::DOUBLE / 9007199254740992.0) < prob) "
+        f"SELECT DISTINCT u, v FROM (SELECT u, v FROM sampled UNION ALL SELECT v, u FROM sampled)"
+    )
+    cur.execute(f"CREATE OR REPLACE TEMP TABLE {q_comp} AS SELECT DISTINCT u AS node, u AS root FROM {q_esym}")  # noqa: S608
+    if cur.execute(f"SELECT 1 FROM {q_comp} LIMIT 1").fetchone() is None:  # noqa: S608
+        return
+    while True:
+        cur.execute(
+            f"CREATE OR REPLACE TEMP TABLE {q_hook} AS "  # noqa: S608
+            f"WITH edge_roots AS (SELECT c1.root AS r1, c2.root AS r2 FROM {q_esym} e JOIN {q_comp} c1 ON e.u = c1.node JOIN {q_comp} c2 ON e.v = c2.node WHERE c1.root != c2.root), "
+            f"root_min AS (SELECT r1 AS r, MIN(LEAST(r1, r2)) AS new_r FROM edge_roots GROUP BY r1) "
+            f"SELECT c.node, COALESCE(rm.new_r, c.root) AS root FROM {q_comp} c LEFT JOIN root_min rm ON c.root = rm.r"
+        )
+        if (
+            cur.execute(
+                f"SELECT 1 FROM {q_hook} h JOIN {q_comp} c ON h.node = c.node WHERE h.root != c.root LIMIT 1"  # noqa: S608
+            ).fetchone()
+            is None
+        ):
+            break
+        cur.execute(
+            f"CREATE OR REPLACE TEMP TABLE {q_comp} AS SELECT h.node, COALESCE(h2.root, h.root) AS root FROM {q_hook} h LEFT JOIN {q_hook} h2 ON h.root = h2.node"  # noqa: S608
+        )
+
+
+def _mi_imputation_estimands_sql(cur: Any, comp_tbl: str, total_nodes: int) -> tuple[float, float, float, float]:
+    if total_nodes == 0:
+        return 0.0, 0.0, 0.0, 0.0
+    q_comp = su.escape_identifier(comp_tbl)
+    row = cur.execute(
+        f"WITH comp_sz AS (SELECT root, COUNT(*)::BIGINT AS sz FROM {q_comp} GROUP BY root), "  # noqa: S608
+        f"agg AS (SELECT COUNT(*)::BIGINT AS k_act, COALESCE(SUM(sz), 0)::BIGINT AS n_act, ({total_nodes}::BIGINT - COALESCE(SUM(sz), 0)::BIGINT) + COUNT(*)::BIGINT AS k_tot FROM comp_sz) "
+        f"SELECT a.k_tot, COALESCE(SUM(POW(cs.sz::DOUBLE - ({total_nodes}::DOUBLE / NULLIF(a.k_tot::DOUBLE, 0.0)), 2)), 0.0)::DOUBLE AS ss_act, ({total_nodes}::BIGINT - a.n_act)::BIGINT AS n_single "
+        f"FROM agg a LEFT JOIN comp_sz cs ON TRUE GROUP BY a.k_tot, a.n_act"
+    ).fetchone()
+    k = int((row or [total_nodes, 0.0, total_nodes])[0] or total_nodes)
+    ss_act = float((row or [total_nodes, 0.0, total_nodes])[1] or 0.0)
+    n_single = int((row or [total_nodes, 0.0, total_nodes])[2] or 0)
+    dup_rate = (total_nodes - k) / total_nodes
+    dup_var = dup_rate * (1.0 - dup_rate) / total_nodes
+    mean_sz = total_nodes / k
+    ss_total = ss_act + n_single * (1.0 - mean_sz) ** 2
+    size_var = ss_total / (k * (k - 1)) if k > 1 else 0.0
+    return dup_rate, dup_var, mean_sz, size_var
+
+
+def _write_rubin_pooled_sidecar(dest: Path, pooled_summary: Mapping[str, Any]) -> Path:
+    sidecar = dest.with_name(f"{dest.name}.rubin_pooled.json")
+    tmp = sidecar.with_name(f".{sidecar.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(dict(pooled_summary), indent=2), encoding="utf-8")
+        su.replace_atomic(tmp, sidecar)
+        return sidecar
+    except Exception:
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _mi_join_projection_sql(cols: Sequence[str], uid_col: str, attr_cols: Sequence[str]) -> tuple[str, list[str]]:
+    src_col = next((c for c in cols if c.lower() == "source_dataset"), None)
+    parts = [f"CAST(c.{su.escape_identifier(uid_col)} AS VARCHAR) AS unique_id"]
+    out_names = ["unique_id"]
+    if src_col is not None:
+        parts.append(f"c.{su.escape_identifier(src_col)}")
+        out_names.append(src_col)
+    for c in attr_cols:
+        parts.append(f"c.{su.escape_identifier(c)}")
+        out_names.append(c)
+    return ", ".join(parts), out_names
+
+
+def _run_posterior_mi_loop(
+    cur: Any,
+    base_tbl: str,
+    edges_tbl: str | None,
+    out_names: Sequence[str],
+    total_nodes: int,
+    m_imputations: int,
+    seed: int,
+) -> tuple[str, dict[str, Any]]:
+    tok = uuid.uuid4().hex[:8]
+    tmp_tbl, comp_tbl, esym_tbl, hook_tbl = (
+        f"_fuse_mi_{tok}",
+        f"_fuse_mi_comp_{tok}",
+        f"_fuse_mi_esym_{tok}",
+        f"_fuse_mi_hook_{tok}",
+    )
+    q_tmp, q_base, q_comp = (
+        su.escape_identifier(tmp_tbl),
+        su.escape_identifier(base_tbl),
+        su.escape_identifier(comp_tbl),
+    )
+    b_proj = ", ".join(f"b.{su.escape_identifier(c)}" for c in out_names)
+    cur.execute(
+        f"CREATE OR REPLACE TEMP TABLE {q_tmp} AS SELECT 0::INT AS imputation_id, NULL::VARCHAR AS cluster_id, {b_proj} FROM {q_base} b WHERE FALSE"  # noqa: S608
+    )
+    dup_est, dup_var, sz_est, sz_var = list[float](), list[float](), list[float](), list[float]()
+    try:
+        for m in range(1, m_imputations + 1):
+            _run_mi_components_sql(cur, edges_tbl, seed + m, comp_tbl, esym_tbl, hook_tbl)
+            d_est, d_v, s_est, s_v = _mi_imputation_estimands_sql(cur, comp_tbl, total_nodes)
+            dup_est.append(d_est)
+            dup_var.append(d_v)
+            sz_est.append(s_est)
+            sz_var.append(s_v)
+            pfx = su.sql_str(f"mi_{m:02d}_")
+            cur.execute(
+                f"INSERT INTO {q_tmp} SELECT {m}::INT AS imputation_id, {pfx} || COALESCE(comp.root, b.__mi_uid) AS cluster_id, {b_proj} FROM {q_base} b LEFT JOIN {q_comp} comp ON b.__mi_uid = comp.node"  # noqa: S608
+            )
+    finally:
+        for t in (comp_tbl, esym_tbl, hook_tbl):
+            with suppress(Exception):
+                su.drop_rel(cur, t)
+    pooled = {
+        "m_imputations": m_imputations,
+        "seed": seed,
+        "duplicate_rate": pool_rubin_rules(dup_est, dup_var),
+        "mean_cluster_size": pool_rubin_rules(sz_est, sz_var),
+    }
+    return tmp_tbl, pooled
+
+
+def _materialize_posterior_mi_temp(
+    cur: Any, store: Any, raw_mv: Any, m_imputations: int
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    if m_imputations < 2:
+        raise ValueError("mi_imputations must be at least 2 for Rubin's Rules pooling.")
+    tbl = _resolve_export_clusters_table(cur, str(raw_mv) if raw_mv else None)
+    if tbl is None:
+        raise ValueError("No clusters table available for posterior MI export.")
+    cfg = store.read_config() if store is not None else {}
+    mv_seed, _ = _resolve_lineage_model(store, raw_mv)
+    seed = mv_seed if mv_seed is not None else int(cfg.get("seed") or 42)
+    raw_cols = su.describe_cols(cur, tbl)
+    scored_src = find_scored_source_for_con(cur, store, str(raw_mv) if raw_mv else None, fallback_any=not raw_mv)
+    tok = uuid.uuid4().hex[:8]
+    base_tbl, nodes_tbl = f"_fuse_mi_base_{tok}", f"_fuse_mi_nodes_{tok}"
+    edges_tbl: str | None = None
+    try:
+        with _enriched_clusters_relation(cur, store, tbl, cfg, raw_mv) as (eff_tbl, uid_col):
+            use_comp = _clusters_use_composite_keys(
+                cur, tbl, cfg, scored_src, _resolve_survivorship_input_tables(cur, cfg), uid_col
+            )
+            src_canon_map = _configured_source_canon_map(cfg) if use_comp else None
+            uid_expr = _clusters_uid_sql(
+                {c.lower() for c in raw_cols},
+                alias="c",
+                is_ms=use_comp,
+                source_canon_map=src_canon_map,
+                lower_pfx=True,
+                uid_col=uid_col,
+            )
+            eff_cols = su.describe_cols(cur, eff_tbl)
+            attr_cols = [c for c in eff_cols if c.lower() not in _survivorship_meta_cols(uid_col)]
+            c_proj, out_names = _mi_join_projection_sql(eff_cols, uid_col, attr_cols)
+            cur.execute(
+                f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(base_tbl)} AS SELECT {uid_expr} AS __mi_uid, {c_proj} FROM {su.escape_identifier(eff_tbl)} c WHERE {uid_expr} IS NOT NULL"  # noqa: S608
+            )
+        cur.execute(
+            f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(nodes_tbl)} AS SELECT DISTINCT __mi_uid AS node FROM {su.escape_identifier(base_tbl)}"  # noqa: S608
+        )
+        n_row = cur.execute(f"SELECT COUNT(*) FROM {su.escape_identifier(nodes_tbl)}").fetchone()  # noqa: S608
+        total_nodes = int((n_row or [0])[0] or 0)
+        edges_tbl = _materialize_mi_edges_temp(cur, store, raw_mv, use_comp, uid_col, src_canon_map, nodes_tbl)
+        tmp_tbl, pooled = _run_posterior_mi_loop(cur, base_tbl, edges_tbl, out_names, total_nodes, m_imputations, seed)
+    finally:
+        for t in (edges_tbl, nodes_tbl, base_tbl):
+            if t is not None:
+                with suppress(Exception):
+                    su.drop_rel(cur, t)
+    meta = {"export_type": "posterior_mi", "mi_imputations": m_imputations, "rubin_pooled_estimates": pooled}
+    return tmp_tbl, pooled, meta
