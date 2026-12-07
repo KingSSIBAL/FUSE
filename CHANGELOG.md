@@ -2,6 +2,21 @@
 
 All notable changes to **FUSE** are documented in this file.
 
+## [0.6.0] - 2026-12-07
+
+### Highlights
+- **Frozen `.fuse` Storage Format `1.0.0` (`0.6-01`):**
+  - Froze project `manifest.json` (`format_version: "1.0.0"`), typed `ProjectConfigV1` (`schema_version: "1.0.0"`), explicit `Meta`/`ModelVersion` JSON blob upcasters, portable relative POSIX artifact paths, and embedded Parquet `fuse_pool_meta` schema metadata (retiring legacy `.link_type` sidecars).
+  - Enforced fail-closed future-version rejection (`409 PROJECT_FORMAT_NEWER_THAN_APP` / `PROJECT_SCHEMA_NEWER_THAN_APP`), raw snapshot + `project.sqlite.pre_migrate.bak` rollback on migration failure, and verified golden `v0.3`/`v0.4` upgrade fixtures in `test_storage_migrations_v1.py`.
+- **10M-Scale Empirical Benchmark, Calibration & Footprint Gates (`0.6-02`, `F-077`, `F-079`, `F-080`):**
+  - Expanded `tools/bench_10m_scale.py` with realistic Zipf/Soundex scaling, compound conjunctive ARCS RCNP meta-blocking keys (`split_metablocking_rule_keys`), and Parquet-spilled `SEMI JOIN` candidate pruning (cutting `1M` predict time `5.3x` and staying inside `2 GiB` RAM at `1M` full 9-stage and `4 GiB` RAM / `4.68 GiB` Peak RSS at `10M` core 6-stage).
+  - Wired `MemoryGovernor.calibrate_hardware()` into `estimate_predict_resources()`, eliminated full-table TF scans via `O(1)` generation/metadata fingerprints in `splink_layer/tf.py`, avoided redundant `copy.deepcopy` via read-only frozen cache containers (`cache.py`), and added two-tier JS bundle (`<= 300 KB` entry / `<= 900 KB` eager) plus cold-start (`<= 1800 ms`) & `<= 200 MiB` runtime footprint gates in CI.
+- **90% Cross-Stack Coverage & Mutation Parity (`0.6-03`):**
+  - Raised Rust line-coverage floor to `--fail-under-lines 90` (`Justfile` / `ci.yml`) and TypeScript branch-coverage floor to `90%` (`vite.config.ts`) with `proptest`, `fast-check`, strict `knip` (`exports`/`types: "error"`), and updated Stryker sandbox globs (`96.05%` TS diff, `100%` Rust diff, `>= 90%` Python diff).
+- **Portable Mode & Production Desktop UX Polish (`0.6-04`):**
+  - Added true `portable.flag` `<exe_dir>/data/` mode in the Rust shell (`paths.rs`, `lib.rs`, `supervisor.rs`, `-EnablePortableMode` in `tools/build_portable.ps1`) with zero external `%APPDATA%` writes.
+  - Virtualized large dashboard/profile/output tables with `@tanstack/react-virtual`, replaced CSS `zoom` with root `font-size: 85%` scaling, added cross-tab bounded completion toasts (`useJobEventSync.ts`), `JobDrawer` Cancel All / Clear Failed controls, plain-English `IntroDialog` with 1-click `fake_1000` launch, GPLv3/SBOM/upgrade guidance in `AboutModal`, and zero-retry Playwright E2E regression tests (`20_v0_6_ux_and_recovery.spec.ts`).
+
 ## [0.5.0] - 2026-12-07
 
 ### Highlights

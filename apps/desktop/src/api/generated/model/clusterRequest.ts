@@ -3,7 +3,7 @@
  * Do not edit manually.
  * FUSE Engine API
  * FUSE record linkage, deduplication, and entity resolution engine REST API
- * OpenAPI spec version: 0.5.0
+ * OpenAPI spec version: 0.6.0
  */
 import type { ClusterRequestMethod } from './clusterRequestMethod.ts';
 import type { ClusterRequestTiesMethod } from './clusterRequestTiesMethod.ts';

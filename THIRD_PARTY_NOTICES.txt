@@ -3,7 +3,7 @@ FUSE Third-Party Software Notices & Corresponding Source Information
 
 1. FUSE License & Copyright
 ---------------------------
-FUSE (Offline Windows x64 Desktop Entity-Resolution Workbench) — Version 0.5.0
+FUSE (Offline Windows x64 Desktop Entity-Resolution Workbench) — Version 0.6.0
 Copyright (C) 2026 Reijel C. Agub (@KingSSIBAL)
 SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -15,13 +15,13 @@ root `LICENSE` file of both the source repository and the portable archive.
 2. GPLv3 Section 6 Corresponding Source Notice
 ----------------------------------------------
 In accordance with Section 6(d) of the GNU General Public License v3.0, the
-Complete Corresponding Source for FUSE v0.5.0 (including build scripts,
+Complete Corresponding Source for FUSE v0.6.0 (including build scripts,
 pinned dependency lockfiles, resource SHA-256 manifests in `tools/pins.toml`,
 and packaging scripts in `tools/build_portable.ps1`) is publicly available at
 no charge from the canonical repository and release tag:
 
   - Source Repository: https://github.com/KingSSIBAL/FUSE
-  - Release Tag:       https://github.com/KingSSIBAL/FUSE/releases/tag/v0.5.0 (tag `v0.5.0`)
+  - Release Tag:       https://github.com/KingSSIBAL/FUSE/releases/tag/v0.6.0 (tag `v0.6.0`)
   - Bundled SBOM:      `sbom.cdx.json` (CycloneDX v1.6 machine-readable inventory
                        recording exact versions, SPDX license identifiers, and
                        SHA-256 / SHA-512 cryptographic digests for every bundled

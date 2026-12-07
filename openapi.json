@@ -3,7 +3,7 @@
   "info": {
     "title": "FUSE Engine API",
     "description": "FUSE record linkage, deduplication, and entity resolution engine REST API",
-    "version": "0.5.0"
+    "version": "0.6.0"
   },
   "paths": {
     "/health": {
@@ -9805,7 +9805,7 @@
           "version": {
             "type": "string",
             "title": "Version",
-            "default": "0.5.0"
+            "default": "0.6.0"
           }
         },
         "additionalProperties": false,
