@@ -147,3 +147,76 @@ def test_pa1_a5_03_single_pass_graph_metrics_cliques_hairballs_and_batches(
     assert ("a2", "a3") in bridges
     assert ("b1", "b2") in bridges
     assert leaked == []
+
+
+def _bruteforce_max_matching_obj(edges: list[tuple[str, str, float]], tau: float, max_k: int) -> float:
+    import itertools
+
+    valid = [(u, v, (w - tau) + 1e-6) for u, v, w in edges if w >= tau]
+    best = 0.0
+    for k in range(1, max_k + 1):
+        for comb in itertools.combinations(valid, k):
+            if len({u for u, _, _ in comb}) == k and len({v for _, v, _ in comb}) == k:
+                best = max(best, sum(ew for _, _, ew in comb))
+    return best
+
+
+def test_prop_sbl_two_source_mixed_threshold_matches_bruteforce_oracle() -> None:
+    """Property (Hypothesis): 2-source exact SBL filters w < tau and maximizes sum(w - tau + 1e-6) over {e: w >= tau} ONLY."""
+    import duckdb
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    @st.composite
+    def _bipartite_instance(draw: st.DrawFn) -> tuple[list[tuple[str, str, float]], float]:
+        nl = draw(st.integers(min_value=1, max_value=4))
+        nr = draw(st.integers(min_value=1, max_value=4))
+        all_pairs = [(f"l{i}", f"r{j}") for i in range(nl) for j in range(nr)]
+        chosen = draw(st.lists(st.sampled_from(all_pairs), min_size=1, max_size=len(all_pairs), unique=True))
+        edges = [
+            (u, v, draw(st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False)))
+            for u, v in chosen
+        ]
+        tau = draw(st.floats(min_value=-5.0, max_value=5.0, allow_nan=False, allow_infinity=False))
+        return edges, tau
+
+    con = duckdb.connect(":memory:")
+    try:
+
+        @given(inst=_bipartite_instance())
+        @settings(max_examples=35, deadline=None)
+        def _check(inst: tuple[list[tuple[str, str, float]], float]) -> None:
+            edges, tau = inst
+            l_nodes = sorted({u for u, _, _ in edges})
+            r_nodes = sorted({v for _, v, _ in edges})
+            con.execute("CREATE OR REPLACE TABLE sbl_n (unique_id VARCHAR, source_dataset VARCHAR)")
+            con.executemany(
+                "INSERT INTO sbl_n VALUES (?, ?)", [(u, "a") for u in l_nodes] + [(v, "b") for v in r_nodes]
+            )
+            con.execute(
+                "CREATE OR REPLACE TABLE sbl_e (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE)"
+            )
+            con.executemany("INSERT INTO sbl_e VALUES (?, 'a', ?, 'b', ?)", edges)
+            cluster.cluster_single_best_links_standalone(
+                con, "sbl_n", "sbl_e", "sbl_out", ties_method="lowest_id", threshold_match_weight=tau
+            )
+            by_cid: dict[str, list[tuple[str, str]]] = {}
+            for cid, src, uid in con.execute("SELECT cluster_id, source_dataset, unique_id FROM sbl_out").fetchall():
+                by_cid.setdefault(str(cid), []).append((str(src), str(uid)))
+            edge_w = {(u, v): w for u, v, w in edges}
+            matched_pairs: list[tuple[str, str]] = []
+            for members in by_cid.values():
+                assert len(members) <= 2
+                if len(members) == 2:
+                    by_s = dict(members)
+                    assert set(by_s) == {"a", "b"}
+                    pair = (by_s["a"], by_s["b"])
+                    assert edge_w[pair] >= tau
+                    matched_pairs.append(pair)
+            actual_obj = sum((edge_w[p] - tau) + 1e-6 for p in matched_pairs)
+            best_obj = _bruteforce_max_matching_obj(edges, tau, min(len(l_nodes), len(r_nodes)))
+            assert actual_obj == pytest.approx(best_obj, abs=1e-6)
+
+        _check()
+    finally:
+        con.close()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import random
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -100,12 +101,44 @@ def _persist_tombstones_and_drift_atomic(
     return created_ids, drift_written
 
 
-def _fetch_edge_drift_vectors(
-    con: duckdb.DuckDBPyConnection, table_name: str, *, limit: int = 2000
-) -> list[list[float]]:
+def _edge_drift_order_sql(raw_cols: Sequence[str], mp_sql: str, seed: int) -> str:
+    col_low = {c.lower() for c in raw_cols}
+    ul = su.resolve_pair_id_col(raw_cols, "l")
+    ur = su.resolve_pair_id_col(raw_cols, "r")
+    if ul and ur:
+        if {"source_dataset_l", "source_dataset_r"} <= col_low:
+            kl = f"COALESCE(CAST(source_dataset_l AS VARCHAR), '') || ':' || COALESCE(CAST({su.escape_identifier(ul)} AS VARCHAR), '')"
+            kr = f"COALESCE(CAST(source_dataset_r AS VARCHAR), '') || ':' || COALESCE(CAST({su.escape_identifier(ur)} AS VARCHAR), '')"
+        else:
+            kl = f"COALESCE(CAST({su.escape_identifier(ul)} AS VARCHAR), '')"
+            kr = f"COALESCE(CAST({su.escape_identifier(ur)} AS VARCHAR), '')"
+        lo, hi = f"LEAST({kl}, {kr})", f"GREATEST({kl}, {kr})"
+        return f"ORDER BY hash({int(seed)}::BIGINT, {lo}, {hi}), {lo}, {hi}"
+    return (
+        f"ORDER BY hash({int(seed)}::BIGINT, CAST(match_weight AS DOUBLE), CAST({mp_sql} AS DOUBLE)), "
+        f"CAST(match_weight AS DOUBLE), CAST({mp_sql} AS DOUBLE)"
+    )
+
+
+def _count_valid_edge_drift_rows(con: duckdb.DuckDBPyConnection, table_name: str) -> int:
     if not _table_exists(con, table_name):
-        return []
+        return 0
     cols = {c.lower() for c in su.describe_cols(con, table_name)}
+    if "match_weight" not in cols:
+        return 0
+    row = con.execute(
+        f"SELECT COUNT(*) FROM {su.escape_identifier(table_name)} WHERE match_weight IS NOT NULL AND isfinite(match_weight)"  # noqa: S608
+    ).fetchone()
+    return int(row[0]) if row and row[0] is not None else 0
+
+
+def _fetch_edge_drift_vectors(
+    con: duckdb.DuckDBPyConnection, table_name: str, *, limit: int = 2000, offset: int = 0, seed: int = 42
+) -> list[list[float]]:
+    if not _table_exists(con, table_name) or limit <= 0 or offset < 0:
+        return []
+    raw_cols = su.describe_cols(con, table_name)
+    cols = {c.lower() for c in raw_cols}
     if "match_weight" not in cols:
         return []
     mp_sql = (
@@ -113,8 +146,13 @@ def _fetch_edge_drift_vectors(
         if "match_probability" in cols
         else "1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0)))"
     )
+    order_sql = _edge_drift_order_sql(raw_cols, mp_sql, seed)
+    off_sql = f" OFFSET {int(offset)}" if offset > 0 else ""
     rows = con.execute(
-        f"SELECT CAST(match_weight AS DOUBLE), CAST({mp_sql} AS DOUBLE) FROM {su.escape_identifier(table_name)} WHERE match_weight IS NOT NULL AND isfinite(match_weight) LIMIT {int(limit)}"  # noqa: S608
+        f"SELECT CAST(match_weight AS DOUBLE), CAST({mp_sql} AS DOUBLE) "  # noqa: S608
+        f"FROM {su.escape_identifier(table_name)} "
+        f"WHERE match_weight IS NOT NULL AND isfinite(match_weight) AND isfinite({mp_sql}) "
+        f"{order_sql} LIMIT {int(limit)}{off_sql}"
     ).fetchall()
     return [
         [float(r[0]), min(1.0, max(0.0, float(r[1])))]
@@ -147,22 +185,135 @@ def _posterior_weighted_match_prob(vecs: Sequence[Sequence[float]]) -> float | N
     return sum(v[1] * v[1] for v in vecs) / sum_p
 
 
+def _parse_finite_vec2(vals: object, *, positive: bool = False) -> list[float] | None:
+    if not isinstance(vals, list) or len(vals) != 2:
+        return None
+    out: list[float] = []
+    for x in vals:
+        if not isinstance(x, (int, float)) or isinstance(x, bool):
+            return None
+        fx = float(x)
+        if not math.isfinite(fx) or (positive and fx <= 0.0):
+            return None
+        out.append(fx)
+    return out
+
+
+def _extract_persisted_ec2st_state(prev: Mapping[str, Any]) -> dict[str, Any] | None:
+    if not prev.get("fitted"):
+        return None
+    theta = _parse_finite_vec2(prev.get("theta"))
+    means = _parse_finite_vec2(prev.get("means"))
+    scales = _parse_finite_vec2(prev.get("scales"), positive=True)
+    bias, ref_off, ref_tr = prev.get("bias"), prev.get("ref_offset"), prev.get("ref_train_count")
+    if (
+        theta is None
+        or means is None
+        or scales is None
+        or not isinstance(bias, (int, float))
+        or isinstance(bias, bool)
+        or not math.isfinite(float(bias))
+        or not isinstance(ref_off, int)
+        or isinstance(ref_off, bool)
+        or not isinstance(ref_tr, int)
+        or isinstance(ref_tr, bool)
+        or ref_off < 0
+        or ref_tr < 1
+    ):
+        return None
+    return {
+        "theta": theta,
+        "bias": float(bias),
+        "means": means,
+        "scales": scales,
+        "ref_offset": ref_off,
+        "ref_train_count": ref_tr,
+        "fitted": True,
+    }
+
+
 def _run_drift_ec2st(
-    ref_vecs: list[list[float]], batch_vecs: list[list[float]]
+    ref_vecs: list[list[float]],
+    batch_vecs: list[list[float]],
+    *,
+    seed: int = 42,
+    prev_state: Mapping[str, Any] | None = None,
+    eval_ref_vecs: Sequence[Sequence[float]] | None = None,
 ) -> tuple[SequentialEC2STMonitor, DriftMonitorStep]:
+    feat_names = ("match_weight", "match_probability")
+    if prev_state is not None and prev_state.get("fitted"):
+        train_pool = ref_vecs if ref_vecs else batch_vecs
+        mon = SequentialEC2STMonitor(train_pool, feature_names=feat_names, alpha=0.05, seed=seed, split_reference=False)
+        mon.restore_state(prev_state)
+        mon.log_wealth, mon.wealth = 0.0, 1.0
+        return mon, mon.step_disjoint(batch_vecs, eval_ref_vecs or ())
     if not ref_vecs:
-        mon = SequentialEC2STMonitor(
-            batch_vecs, feature_names=("match_weight", "match_probability"), alpha=0.05, seed=42
-        )
+        mon = SequentialEC2STMonitor(batch_vecs, feature_names=feat_names, alpha=0.05, seed=seed, split_reference=False)
         return mon, DriftMonitorStep(step=0, e_value=1.0, wealth=1.0, accuracy=0.5, alarmed=False)
-    mon = SequentialEC2STMonitor(ref_vecs, feature_names=("match_weight", "match_probability"), alpha=0.05, seed=42)
-    if len(batch_vecs) >= 2:
-        mid = len(batch_vecs) // 2
-        mon.update(batch_vecs[:mid])
-        step_res = mon.update(batch_vecs[mid:])
-    else:
-        step_res = mon.update(batch_vecs)
-    return mon, step_res
+    shuffled = list(batch_vecs)
+    random.Random(seed).shuffle(shuffled)
+    if eval_ref_vecs is not None:
+        mon = SequentialEC2STMonitor(ref_vecs, feature_names=feat_names, alpha=0.05, seed=seed, split_reference=False)
+        if len(shuffled) >= 2:
+            mid = len(shuffled) // 2
+            mon.step_disjoint(shuffled[:mid], ())
+            return mon, mon.step_disjoint(shuffled[mid:], eval_ref_vecs)
+        return mon, mon.step_disjoint(shuffled, ())
+    mon = SequentialEC2STMonitor(ref_vecs, feature_names=feat_names, alpha=0.05, seed=seed)
+    if len(shuffled) >= 2:
+        mid = len(shuffled) // 2
+        mon.update(shuffled[:mid])
+        return mon, mon.update(shuffled[mid:])
+    return mon, mon.update(shuffled)
+
+
+def _fetch_disjoint_drift_refs(
+    con: duckdb.DuckDBPyConnection,
+    existing_edges_table: str,
+    n_batch: int,
+    *,
+    seed: int,
+    prev_state: Mapping[str, Any] | None,
+) -> tuple[list[list[float]], list[list[float]], int, int]:
+    if prev_state is not None:
+        n_train = int(prev_state["ref_train_count"])
+        ref_off = int(prev_state["ref_offset"])
+        ref_train = _fetch_edge_drift_vectors(con, existing_edges_table, limit=n_train, offset=0, seed=seed)
+        eval_ref = _fetch_edge_drift_vectors(con, existing_edges_table, limit=n_batch, offset=ref_off, seed=seed)
+        return ref_train, eval_ref, n_train, ref_off + min(n_batch, len(eval_ref))
+    ref_total = _count_valid_edge_drift_rows(con, existing_edges_table)
+    if ref_total == 0:
+        return [], [], 0, 0
+    if ref_total == 1:
+        return _fetch_edge_drift_vectors(con, existing_edges_table, limit=1, offset=0, seed=seed), [], 1, 1
+    n_train = min(1000, ref_total // 2)
+    ref_train = _fetch_edge_drift_vectors(con, existing_edges_table, limit=n_train, offset=0, seed=seed)
+    eval_need = n_batch - (n_batch // 2) if n_batch >= 2 else 0
+    eval_ref = (
+        _fetch_edge_drift_vectors(con, existing_edges_table, limit=eval_need, offset=n_train, seed=seed)
+        if eval_need > 0
+        else []
+    )
+    return ref_train, eval_ref, n_train, n_train + min(eval_need, len(eval_ref))
+
+
+def _resolve_online_em_update(
+    prev: Mapping[str, Any],
+    batch_vecs: Sequence[Sequence[float]],
+    ref_train: Sequence[Sequence[float]],
+    prev_steps: int,
+) -> tuple[float, bool]:
+    obs_m = _posterior_weighted_match_prob(batch_vecs)
+    ref_m = _posterior_weighted_match_prob(ref_train) if ref_train else None
+    raw_m_hat = prev.get("online_em_m_hat")
+    prev_m_hat = (
+        float(raw_m_hat)
+        if isinstance(raw_m_hat, (int, float)) and not isinstance(raw_m_hat, bool)
+        else (ref_m if ref_m is not None else (obs_m if obs_m is not None else 0.0))
+    )
+    if obs_m is None:
+        return prev_m_hat, False
+    return update_online_em_m_gated(prev_m_hat, obs_m, prev_steps)
 
 
 def _compute_drift_telemetry(
@@ -173,29 +324,34 @@ def _compute_drift_telemetry(
     *,
     n_base_records: int = 0,
     n_curr_records: int = 0,
+    seed: int = 42,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    batch_vecs = _fetch_edge_drift_vectors(con, "_fused_inc_edges_overlay")
+    batch_vecs = _fetch_edge_drift_vectors(con, "_fused_inc_edges_overlay", seed=seed)
     if not batch_vecs:
         return None, None
-    ref_vecs = _fetch_edge_drift_vectors(con, existing_edges_table)
     prev_raw = _load_prev_drift_state(store, model_version)
     prev = prev_raw or {}
     prev_steps = int(prev.get("steps") or 0)
     prev_log_w = float(prev.get("log_wealth") or 0.0)
     prev_alarmed = bool(prev.get("alarmed", False))
-    mon, step_res = _run_drift_ec2st(ref_vecs, batch_vecs)
+    prev_state = _extract_persisted_ec2st_state(prev)
+    raw_base = prev.get("n_base_records")
+    eff_base = (
+        int(raw_base)
+        if isinstance(raw_base, int) and not isinstance(raw_base, bool) and raw_base > 0
+        else int(n_base_records)
+    )
+    ref_train, eval_ref, n_train, new_ref_off = _fetch_disjoint_drift_refs(
+        con, existing_edges_table, len(batch_vecs), seed=seed, prev_state=prev_state
+    )
+    mon, step_res = _run_drift_ec2st(
+        ref_train, batch_vecs, seed=seed + prev_steps, prev_state=prev_state, eval_ref_vecs=eval_ref
+    )
     total_log_w = prev_log_w + mon.log_wealth
     total_wealth = math.exp(min(total_log_w, 700.0))
     alarmed = prev_alarmed or (total_log_w >= -math.log(0.05) - 1e-12)
-    obs_m = _posterior_weighted_match_prob(batch_vecs)
-    ref_m = _posterior_weighted_match_prob(ref_vecs) if ref_vecs else None
-    raw_m_hat = prev.get("online_em_m_hat")
-    prev_m_hat = (
-        float(raw_m_hat)
-        if isinstance(raw_m_hat, (int, float))
-        else (ref_m if ref_m is not None else (obs_m if obs_m is not None else 0.0))
-    )
-    m_new, em_accepted = update_online_em_m_gated(prev_m_hat, obs_m if obs_m is not None else 0.0, prev_steps)
+    m_new, em_accepted = _resolve_online_em_update(prev, batch_vecs, ref_train, prev_steps)
+    state = mon.export_state()
     telemetry: dict[str, Any] = {
         "steps": prev_steps + 1,
         "e_value": round(float(step_res.e_value), 6),
@@ -206,7 +362,15 @@ def _compute_drift_telemetry(
         "alarmed": alarmed,
         "online_em_m_hat": round(float(m_new), 6),
         "online_em_accepted": bool(em_accepted),
-        "prior_shift_bits": round(float(compute_prior_shift_bits(n_base_records, n_curr_records)), 4),
+        "prior_shift_bits": round(float(compute_prior_shift_bits(eff_base, n_curr_records)), 4),
+        "n_base_records": eff_base,
+        "theta": state["theta"],
+        "bias": state["bias"],
+        "means": state["means"],
+        "scales": state["scales"],
+        "ref_offset": new_ref_off,
+        "ref_train_count": n_train,
+        "fitted": bool(state["fitted"] and n_train > 0),
         "top_drift_features": [
             {"feature": name, "weight": round(float(w), 4)} for name, w in mon.top_drift_features(k=2)
         ],

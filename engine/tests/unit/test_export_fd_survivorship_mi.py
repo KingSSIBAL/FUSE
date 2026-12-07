@@ -928,3 +928,271 @@ def test_fd_mpd_five_column_group_matches_exact_optimum(temp_project_store: Any)
         ],
     )
     assert c0_golden == exact == {"a": "a3", "b": "B1", "c": "C1", "d": "D0", "e": "E0"}
+
+
+def test_survivorship_default_strategy_preserves_fd_repaired_columns_unless_overridden() -> None:
+    """Verify default_strategy (source_priority/most_frequent) does not overwrite FD-repaired columns unless overridden."""
+    from fused_engine.export import resolve_cluster_golden_record
+    from fused_engine.schemas import SurvivorshipConfig
+
+    recs = [
+        {"source_dataset": "a", "postcode": "10001", "city": "New York", "region": "CA", "email": "a@example.com"},
+        {"source_dataset": "b", "postcode": "10001", "city": "Brooklyn", "region": "NY", "email": "b@example.com"},
+        {"source_dataset": "b", "postcode": "90210", "city": "New York", "region": "CA", "email": "b@example.com"},
+    ]
+    valid_fds: dict[tuple[str, ...], list[tuple[Any, ...]]] = {
+        ("postcode", "city", "region"): [("10001", "New York", "NY"), ("90210", "Beverly Hills", "CA")]
+    }
+
+    cfg = SurvivorshipConfig(
+        enabled=True,
+        default_strategy="source_priority",
+        source_priority=["a", "b"],
+        fd_groups=[["postcode", "city", "region"]],
+    )
+    golden, conflicts = resolve_cluster_golden_record(
+        recs, ("postcode", "city", "region", "email"), cfg, valid_fd_by_group=valid_fds
+    )
+    assert (golden["postcode"], golden["city"], golden["region"]) == ("10001", "New York", "NY")
+    assert golden["email"] == "a@example.com"
+    by_col = {c["column"]: c for c in conflicts}
+    assert by_col["region"]["strategy"] == "fd_mpd"
+    assert by_col["email"]["strategy"] == "source_priority"
+
+    # Explicit column_strategies override still takes precedence over fd_groups
+    cfg_ov = cfg.model_copy(update={"column_strategies": {"region": "source_priority"}})
+    golden_ov, _ = resolve_cluster_golden_record(
+        recs, ("postcode", "city", "region", "email"), cfg_ov, valid_fd_by_group=valid_fds
+    )
+    assert golden_ov["region"] == "CA"
+
+
+@given(
+    pairs=st.lists(
+        st.tuples(
+            st.floats(min_value=-1e3, max_value=1e3, allow_nan=False, allow_infinity=False),
+            st.floats(min_value=0.0, max_value=1e3, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=2,
+        max_size=10,
+    ),
+    df_com=st.floats(min_value=1.0, max_value=1e5, allow_nan=False, allow_infinity=False),
+)
+@settings(max_examples=50, deadline=None)
+def test_prop_pool_rubin_barnard_df_and_ci_invariants(pairs: list[tuple[float, float]], df_com: float) -> None:
+    """Property: Barnard-Rubin df_br satisfies 0 < df_br <= min(df_old, df_com), finite at b_var==0, valid CI/fmi/r_m/JSON."""
+    estimates = [p[0] for p in pairs]
+    within = [p[1] for p in pairs]
+    old = pool_rubin_rules(estimates, within)
+    res = pool_rubin_rules(estimates, within, df_com=df_com)
+    assert json.dumps(res, allow_nan=False)
+    df_br = res["df"]
+    df_old = old["df"]
+    q_bar = res["q_bar"]
+    ci_lo = res["ci_95_low"]
+    ci_hi = res["ci_95_high"]
+    fmi = res["fmi"]
+    r_m = res["r_m"]
+    assert df_br is not None
+    assert math.isfinite(df_br)
+    assert df_br > 0.0
+    assert df_br <= df_com + 1e-9
+    if df_old is not None:
+        assert df_br <= df_old + 1e-9
+    assert q_bar is not None
+    assert ci_lo is not None
+    assert ci_hi is not None
+    assert ci_lo <= q_bar + 1e-12
+    assert q_bar <= ci_hi + 1e-12
+    assert fmi is not None
+    assert 0.0 <= fmi <= 1.0 + 1e-12
+    if r_m is not None:
+        assert r_m >= 0.0
+        assert math.isfinite(r_m)
+
+
+def test_pool_rubin_bool_guards_and_posterior_mi_preserves_seed_zero(temp_project_store: Any) -> None:
+    """Verify pool_rubin_rules rejects bools/invalid df_com and posterior MI preserves explicit seed=0."""
+    import threading
+
+    from fused_engine.export import run_export_job
+    from fused_engine.jobs.context import JobContext
+
+    with pytest.raises(ValueError, match="finite"):
+        pool_rubin_rules([True, 1.0], [0.1, 0.1])
+    with pytest.raises(ValueError, match="non-negative"):
+        pool_rubin_rules([1.0, 2.0], [False, 0.1])
+    with pytest.raises(ValueError, match="df_com"):
+        pool_rubin_rules([1.0, 2.0], [0.1, 0.1], df_com=True)
+    with pytest.raises(ValueError, match="df_com"):
+        pool_rubin_rules([1.0, 2.0], [0.1, 0.1], df_com=0.0)
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, name VARCHAR)")
+    con.executemany("INSERT INTO clusters VALUES (?, ?, ?)", [(f"c{i}", f"u{i}", f"N{i}") for i in range(1, 5)])
+    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)")
+    con.execute("INSERT INTO scored_pairs VALUES ('u1', 'u2', 0.6), ('u3', 'u4', 0.4)")
+    cfg = temp_project_store.read_config()
+    cfg["seed"] = 0
+    temp_project_store.write_config(cfg)
+
+    out = run_export_job(
+        JobContext(
+            "j_mi_seed0",
+            "export",
+            {
+                "export_type": "posterior_mi",
+                "format": "parquet",
+                "destination_path": "mi_s0.parquet",
+                "mi_imputations": 3,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
+    pooled = json.loads(out.with_name(f"{out.name}.rubin_pooled.json").read_text(encoding="utf-8"))
+    assert pooled["seed"] == 0
+    for key in ("duplicate_rate", "mean_cluster_size"):
+        assert pooled[key]["df"] is not None
+        assert 0.0 <= pooled[key]["fmi"] <= 1.0
+        assert pooled[key]["ci_95_low"] <= pooled[key]["q_bar"] <= pooled[key]["ci_95_high"]
+    assert 0.0 <= pooled["duplicate_rate"]["ci_95_low"] <= pooled["duplicate_rate"]["ci_95_high"] <= 1.0
+
+
+@given(
+    raw_edges=st.lists(
+        st.tuples(
+            st.sampled_from(["u1", "u2", "u3", "u4", "u5"]),
+            st.sampled_from(["u1", "u2", "u3", "u4", "u5"]),
+            st.floats(min_value=0.05, max_value=0.95, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=1,
+        max_size=10,
+    ),
+    seed=st.integers(min_value=0, max_value=1000),
+)
+@settings(max_examples=25, deadline=None)
+def test_prop_mi_bidirectional_duplicate_edges_canonical_equivalence(
+    raw_edges: list[tuple[str, str, float]], seed: int
+) -> None:
+    """Property: bidirectional/duplicate scored_pairs produce identical MI edges & clusters as canonical deduplicated pairs."""
+    import duckdb
+
+    from fused_engine.export import imputation as imp_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        nodes = ["u1", "u2", "u3", "u4", "u5"]
+        con.execute("CREATE TABLE mi_nodes (node VARCHAR)")
+        con.executemany("INSERT INTO mi_nodes VALUES (?)", [(n,) for n in nodes])
+        # Build canonical max-prob edge map
+        canon: dict[tuple[str, str], float] = {}
+        for u, v, p in raw_edges:
+            if u == v:
+                continue
+            k = (u, v) if u < v else (v, u)
+            canon[k] = max(canon.get(k, 0.0), p)
+
+        # (1) Bidirectional + duplicate scored_pairs
+        con.execute(
+            "CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)"
+        )
+        dup_rows = [(u, v, p) for u, v, p in raw_edges] + [(v, u, p) for u, v, p in raw_edges]
+        con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", dup_rows)
+        e_dup = imp_mod._materialize_mi_edges_temp(con, None, None, False, "unique_id", None, "mi_nodes")
+        imp_mod._run_mi_components_sql(con, e_dup, seed, "c_dup", "es_dup", "hk_dup")
+        res_dup = sorted(con.execute("SELECT node, root FROM c_dup").fetchall())
+
+        # (2) Canonical deduplicated scored_pairs
+        con.execute(
+            "CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)"
+        )
+        if canon:
+            con.executemany(
+                "INSERT INTO scored_pairs VALUES (?, ?, ?)", [(u, v, p) for (u, v), p in sorted(canon.items())]
+            )
+        e_can = imp_mod._materialize_mi_edges_temp(con, None, None, False, "unique_id", None, "mi_nodes")
+        imp_mod._run_mi_components_sql(con, e_can, seed, "c_can", "es_can", "hk_can")
+        res_can = sorted(con.execute("SELECT node, root FROM c_can").fetchall())
+
+        assert res_dup == res_can
+    finally:
+        con.close()
+
+
+def test_rubin_barnard_mc_coverage_small_m() -> None:
+    """Monte Carlo (R=300): Barnard-Rubin (1999) Student-t 95% CI achieves nominal coverage vs normal 1.96 undercoverage."""
+    import random
+
+    trials = 300
+    n, n_obs = 15, 7
+    n_mis = n - n_obs
+    for m_imp in (3, 5):
+        rng = random.Random(4200 + m_imp)
+        cov_br = 0
+        cov_norm = 0
+        for _ in range(trials):
+            y_obs = [rng.gauss(0.0, 1.0) for _ in range(n_obs)]
+            y_bar = sum(y_obs) / n_obs
+            ss_obs = sum((y - y_bar) ** 2 for y in y_obs)
+            qs: list[float] = []
+            us: list[float] = []
+            for _ in range(m_imp):
+                chi2 = rng.gammavariate(0.5 * (n_obs - 1), 2.0)
+                sigma2_star = ss_obs / max(chi2, 1e-12)
+                mu_star = rng.gauss(y_bar, math.sqrt(sigma2_star / n_obs))
+                y_imp = [rng.gauss(mu_star, math.sqrt(sigma2_star)) for _ in range(n_mis)]
+                y_full = y_obs + y_imp
+                q_m = sum(y_full) / n
+                u_m = sum((y - q_m) ** 2 for y in y_full) / (n * (n - 1))
+                qs.append(q_m)
+                us.append(u_m)
+            pooled = pool_rubin_rules(qs, us, df_com=float(n - 1))
+            ci_lo = pooled["ci_95_low"]
+            ci_hi = pooled["ci_95_high"]
+            q_bar = pooled["q_bar"]
+            se = pooled["se"]
+            assert ci_lo is not None
+            assert ci_hi is not None
+            assert q_bar is not None
+            assert se is not None
+            if ci_lo <= 0.0 <= ci_hi:
+                cov_br += 1
+            if q_bar - 1.959963984540054 * se <= 0.0 <= q_bar + 1.959963984540054 * se:
+                cov_norm += 1
+        rate_br = cov_br / trials
+        rate_norm = cov_norm / trials
+        assert 0.91 <= rate_br <= 0.99
+        assert rate_br > rate_norm
+
+
+def test_posterior_mi_monte_carlo_edge_inclusion_unbiased() -> None:
+    """Monte Carlo (R=300): bidirectional/duplicate MI edges include each unordered pair at exact Bernoulli rate p."""
+    import duckdb
+
+    from fused_engine.export import imputation as imp_mod
+
+    trials = 300
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE mi_nodes (node VARCHAR); INSERT INTO mi_nodes VALUES ('u1'), ('u2')")
+        for idx, p_true in enumerate((0.2, 0.5, 0.8)):
+            con.execute(
+                "CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)"
+            )
+            # Bidirectional + extra duplicate rows at identical p_true
+            con.executemany(
+                "INSERT INTO scored_pairs VALUES (?, ?, ?)",
+                [("u1", "u2", p_true), ("u2", "u1", p_true), ("u1", "u2", p_true)],
+            )
+            e_tbl = imp_mod._materialize_mi_edges_temp(con, None, None, False, "unique_id", None, "mi_nodes")
+            hits = 0
+            for t in range(trials):
+                imp_mod._run_mi_components_sql(con, e_tbl, 7000 + idx * 1000 + t, "c_mc", "es_mc", "hk_mc")
+                row = con.execute("SELECT COUNT(*) FROM c_mc").fetchone()
+                if row is not None and int(row[0]) == 2:
+                    hits += 1
+            emp_p = hits / trials
+            assert abs(emp_p - p_true) < 0.06
+    finally:
+        con.close()

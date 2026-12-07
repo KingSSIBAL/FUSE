@@ -349,3 +349,93 @@ def test_default_ktruss_caps_and_cluster_topology_diagnostics() -> None:
     assert corr_mod.compute_cluster_topology_diagnostics(
         4, [("a", "b", 0.9), ("b", "c", 0.9), ("c", "d", 0.9)], max_edges=2
     ) == (True, 0.0)
+
+
+def _jacobi_rotate(a: list[list[float]], p: int, q: int) -> None:
+    import math
+
+    apq = a[p][q]
+    app, aqq = a[p][p], a[q][q]
+    tau = (aqq - app) / (2.0 * apq)
+    t = (1.0 / (tau + math.hypot(1.0, tau))) if tau >= 0.0 else (-1.0 / (-tau + math.hypot(1.0, tau)))
+    c = 1.0 / math.hypot(1.0, t)
+    s = t * c
+    a[p][p], a[q][q] = app - t * apq, aqq + t * apq
+    a[p][q] = a[q][p] = 0.0
+    for k in range(len(a)):
+        if k not in (p, q):
+            akp, akq = a[k][p], a[k][q]
+            a[k][p] = a[p][k] = c * akp - s * akq
+            a[k][q] = a[q][k] = s * akp + c * akq
+
+
+def _exact_jacobi_symmetric_eigenvalues(mat: list[list[float]], max_sweeps: int = 100) -> list[float]:
+    """Pure-Python cyclic Jacobi eigensolver for small real symmetric matrices (oracle for Lanczos)."""
+    n = len(mat)
+    a = [list(row) for row in mat]
+    for _ in range(max_sweeps):
+        max_off = 0.0
+        for p in range(n):
+            for q in range(p + 1, n):
+                apq = abs(a[p][q])
+                max_off = max(max_off, apq)
+                if apq >= 1e-15:
+                    _jacobi_rotate(a, p, q)
+        if max_off < 1e-13:
+            break
+    return sorted(a[i][i] for i in range(n))
+
+
+@st.composite
+def _random_small_graph(draw: st.DrawFn) -> tuple[int, list[tuple[int, int]]]:
+    n = draw(st.integers(min_value=3, max_value=14))
+    all_pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
+    chosen = draw(st.lists(st.sampled_from(all_pairs), min_size=0, max_size=min(len(all_pairs), 40), unique=True))
+    return n, chosen
+
+
+@given(data=_random_small_graph())
+@settings(max_examples=40, deadline=None)
+def test_prop_lanczos_fiedler_matches_exact_jacobi_eigensolver(data: tuple[int, list[tuple[int, int]]]) -> None:
+    """Property: Lanczos _normalized_laplacian_fiedler matches exact Jacobi within 1e-5, in [0, n/(n-1)], and ==0 iff disconnected."""
+    import math
+
+    n, edges = data
+    g = ig.Graph(n=n, edges=edges, directed=False)
+    est = corr_mod._normalized_laplacian_fiedler(g, seed=42)
+    if not bool(g.is_connected()):
+        assert est == 0.0
+        return
+    deg = list(g.degree())
+    inv_sd = [1.0 / math.sqrt(d) for d in deg]
+    lsym = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+    for u, v in edges:
+        w = -inv_sd[u] * inv_sd[v]
+        lsym[u][v] = w
+        lsym[v][u] = w
+    eigs = _exact_jacobi_symmetric_eigenvalues(lsym)
+    exact_lambda2 = eigs[1]
+    assert abs(est - exact_lambda2) < 1e-5
+    assert 0.0 < est <= (n / (n - 1)) + 1e-9
+
+
+def test_fiedler_lanczos_detects_alon_boppana_tight_gap_hairball_and_respects_seed() -> None:
+    """Verify 60-step Lanczos catches tight-gap triangle-supported hairballs that 120-iter power iteration missed."""
+    # Two dense rings of triangles (min truss = 3, bridge-free) joined by a thin triangle-supported waist
+    n_side = 150
+    edges: set[tuple[int, int]] = set()
+    for base in (0, n_side):
+        for i in range(n_side):
+            for step in (1, 2, 3):
+                u, v = base + i, base + (i + step) % n_side
+                edges.add((min(u, v), max(u, v)))
+    # Triangle-supported bridge waist between side A and side B (min truss >= 3, zero graph bridges)
+    for u, v in ((0, n_side), (0, n_side + 1), (1, n_side), (1, n_side + 1)):
+        edges.add((u, v))
+    g = ig.Graph(n=2 * n_side, edges=sorted(edges), directed=False)
+    assert len(g.bridges()) == 0
+    lam2_a = corr_mod._normalized_laplacian_fiedler(g, seed=7)
+    lam2_b = corr_mod._normalized_laplacian_fiedler(g, seed=99)
+    assert 0.0 < lam2_a < 0.05
+    assert abs(lam2_a - lam2_b) < 1e-5
+    assert detect_hairball_ktruss_cascade(g, seed=7) is True

@@ -104,19 +104,58 @@ def _fixed_top_k_array_sql(top_k: int) -> str:
 
 
 def plan_rare_token_idf_sql(
-    temp_table: str, source_from_sql: str, row_id_expr: str, input_expr: str, params: Mapping[str, Any] | None = None
+    temp_table: str,
+    source_from_sql: str,
+    row_id_expr: str,
+    input_expr: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    df_corpus_from_sql: str | None = None,
 ) -> tuple[str, str, str, str]:
     """Compile spillable DuckDB SQL for B1 rare-token IDF extraction.
 
     Returns ``(ddl_sql, join_sql, value_expr_sql, drop_sql)`` using pure hash aggregation,
     window ranking, fixed-length literal array construction, and hash-join back on ``__row_id``
     (zero non-spillable ``list()``/``array_agg()``/``string_agg()``/``list_sort()`` calls).
+    When ``df_corpus_from_sql`` is provided (e.g. a ``UNION ALL`` returning ``"__txt"`` across
+    linked source tables), document frequency ``__tok_df`` is computed over that corpus so
+    1:1 multi-source pairs retain shared tokens with ``df_corpus = 2``.
     """
     if not temp_table.strip():
         raise ValueError("temp_table must be a non-empty identifier")
     min_df, max_df, top_k = validate_rare_token_idf_params(params)
     rt_ident = escape_identifier(temp_table)
     arr_expr = _fixed_top_k_array_sql(top_k)
+    if df_corpus_from_sql is not None and df_corpus_from_sql.strip():
+        df_ctes = (
+            f"__corpus_rows AS (\n"  # noqa: S608
+            f'    SELECT row_number() OVER () AS "__doc_id", CAST("__txt" AS VARCHAR) AS "__txt"\n'
+            f"    FROM (\n{df_corpus_from_sql}\n    ) AS __corpus_src\n"
+            f'    WHERE "__txt" IS NOT NULL\n'
+            f"),\n"
+            f"__corpus_toks AS (\n"
+            f'    SELECT DISTINCT "__doc_id", tok\n'
+            f"    FROM (\n"
+            f'        SELECT "__doc_id", UNNEST(regexp_extract_all(LOWER("__txt"), \'{_WORD_REGEX}\')) AS tok\n'
+            f"        FROM __corpus_rows\n"
+            f"    ) AS __corpus_exploded\n"
+            f"),\n"
+            f"__tok_df AS (\n"
+            f"    SELECT tok, COUNT(*) AS df\n"
+            f"    FROM __corpus_toks\n"
+            f"    GROUP BY tok\n"
+            f"    HAVING COUNT(*) BETWEEN {min_df} AND {max_df}\n"
+            f"),\n"
+        )
+    else:
+        df_ctes = (
+            f"__tok_df AS (\n"  # noqa: S608
+            f"    SELECT tok, COUNT(*) AS df\n"
+            f"    FROM __row_toks\n"
+            f"    GROUP BY tok\n"
+            f"    HAVING COUNT(*) BETWEEN {min_df} AND {max_df}\n"
+            f"),\n"
+        )
     ddl_sql = (
         f"CREATE OR REPLACE TEMP TABLE {rt_ident} AS\n"  # noqa: S608
         f"WITH __src_rows AS (\n"
@@ -131,12 +170,7 @@ def plan_rare_token_idf_sql(
         f"        FROM __src_rows\n"
         f"    ) AS __exploded\n"
         f"),\n"
-        f"__tok_df AS (\n"
-        f"    SELECT tok, COUNT(*) AS df\n"
-        f"    FROM __row_toks\n"
-        f"    GROUP BY tok\n"
-        f"    HAVING COUNT(*) BETWEEN {min_df} AND {max_df}\n"
-        f"),\n"
+        f"{df_ctes}"
         f"__ranked AS (\n"
         f"    SELECT\n"
         f'        r."__row_id",\n'

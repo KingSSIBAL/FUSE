@@ -131,6 +131,12 @@ def test_dba_constants_and_spillable_sqlglot_ast() -> None:
         ("ALPHA TRADING CORP", "ALPHA TRADING CORP"),
         ("ABC TRADING ASSOCIATES", "ABC TRADING ASSOCIATES"),
         ("ACME (PHILS.), INC.", "ACME (PHILS.), INC."),
+        ("DBA Consulting LLC", "DBA Consulting LLC"),
+        ("T/A Logistics Inc", "T/A Logistics Inc"),
+        ("Trading As Partners", "Trading As Partners"),
+        ("D.B.A. Holdings Inc", "D.B.A. Holdings Inc"),
+        ("   DBA Consulting LLC", "DBA Consulting LLC"),
+        ("Acme / DBA Widget Co", "Acme"),
         ("", ""),
         (None, None),
     ],
@@ -151,6 +157,50 @@ def test_compile_strip_dba_sql_variants_and_non_dba_preservation(
 
     # Assert
     assert row == (expected_name,)
+
+
+def test_prop_strip_dba_idempotence_and_prefix_preservation() -> None:
+    """Property (Hypothesis): strip_dba is idempotent, preserves leading DBA/T/A names, and keeps non-empty prefixes."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    sql_expr = compile_strip_dba_sql("raw_name")
+    con = duckdb.connect(":memory:")
+    try:
+
+        def _run_dba(s: str) -> str:
+            row = con.execute(f"SELECT {sql_expr} FROM (SELECT CAST(? AS VARCHAR) AS raw_name)", [s]).fetchone()
+            assert row is not None
+            return str(row[0])
+
+        @given(
+            prefix_words=st.lists(
+                st.sampled_from(
+                    ["ACME", "GLOBAL", "PACIFIC", "TECH", "HOLDINGS", "GROUP", "SOLUTIONS", "CORP", "MANILA"]
+                ),
+                min_size=1,
+                max_size=3,
+            ),
+            sep=st.sampled_from([" ", ", ", " - ", " / ", "; ", " ("]),
+            marker=st.sampled_from(["DBA", "D.B.A.", "d/b/a", "T/A", "Trading As", "Doing Business As"]),
+            suffix=st.text(alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ", min_size=1, max_size=12),
+        )
+        @settings(max_examples=40, deadline=None)
+        def _check(prefix_words: list[str], sep: str, marker: str, suffix: str) -> None:
+            prefix = " ".join(prefix_words)
+            full = f"{prefix}{sep}{marker} {suffix}"
+            once = _run_dba(full)
+            twice = _run_dba(once)
+            assert twice == once
+            assert once == prefix
+            lead = f"{marker} {prefix}"
+            lead_out = _run_dba(lead)
+            assert lead_out == lead
+            assert _run_dba(lead_out) == lead_out
+
+        _check()
+    finally:
+        con.close()
 
 
 def test_transactions_preset_memo_jw_levels_and_splink_compile() -> None:

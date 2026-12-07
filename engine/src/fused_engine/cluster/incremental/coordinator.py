@@ -362,6 +362,7 @@ def match_incremental_subgraph(
             existing_edges_table=existing_edges_table,
             force_clusters_persist=True,
             telemetry_out=telemetry_out,
+            seed=su.resolve_project_seed(cfg),
         )
     else:
         _stage_unpersisted_incremental(

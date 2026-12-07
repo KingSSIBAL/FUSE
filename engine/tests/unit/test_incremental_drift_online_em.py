@@ -176,23 +176,8 @@ def test_compute_prior_shift_bits() -> None:
     assert compute_prior_shift_bits(-5, 10) == 0.0
 
 
-def test_sequential_ec2st_ville_null_calibration_and_boundary_guards() -> None:
-    """Verify Ville's inequality holds across 60 stationary null streams (FA <= 10%), plus EM & prior-shift boundaries."""
-    false_alarms = 0
-    for trial in range(60):
-        rng = random.Random(1000 + trial)
-        ref = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(120)]
-        mon = SequentialEC2STMonitor(ref, alpha=0.05, seed=2000 + trial)
-        for _ in range(20):
-            batch = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(40)]
-            step_res = mon.update(batch)
-            assert 0.0 <= step_res.accuracy <= 1.0
-            assert step_res.e_value > 0.0
-            if step_res.alarmed:
-                false_alarms += 1
-                break
-    assert false_alarms / 60.0 <= 0.10
-
+def test_ec2st_online_em_and_prior_shift_boundary_guards() -> None:
+    """Verify EM and prior-shift boundary guards deterministically (always active under mutate profile)."""
     assert compute_prior_shift_bits(1, 4) == pytest.approx(-2.0)
     assert compute_prior_shift_bits(4, 1) == pytest.approx(2.0)
     assert compute_prior_shift_bits(0, 4) == 0.0
@@ -204,6 +189,72 @@ def test_sequential_ec2st_ville_null_calibration_and_boundary_guards() -> None:
     m_halt, upd_halt = update_online_em_m_gated(0.8, 0.55, step=0)
     assert upd_halt is False
     assert m_halt == pytest.approx(0.8)
+
+
+def _mc_telemetry_trial(trial: int, *, shifted: bool) -> bool:
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+
+    rng = random.Random((15000 if shifted else 9000) + trial)
+    n_ref = 120 if shifted else 60
+    ref_train = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(n_ref)]
+    ref_eval_pool = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(n_ref)]
+    if shifted:
+        batch_h1 = sorted(
+            ([rng.gauss(2.0, 1.0), rng.gauss(0.5, 0.2)] for _ in range(120)), key=lambda r: r[0], reverse=True
+        )
+        mon_h1, _ = telem_mod._run_drift_ec2st(ref_train, batch_h1, seed=trial, eval_ref_vecs=ref_eval_pool[:60])
+        return mon_h1.alarmed
+    prev_state: dict[str, object] | None = None
+    log_w, off, alarmed = 0.0, 0, False
+    for step_i in range(6):
+        batch = sorted(
+            ([rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(20)), key=lambda r: r[0], reverse=True
+        )
+        eval_need = 20 if prev_state is not None else 10
+        eval_slice = ref_eval_pool[off : off + eval_need]
+        off += len(eval_slice)
+        mon_t, _ = telem_mod._run_drift_ec2st(
+            ref_train, batch, seed=trial * 10 + step_i, prev_state=prev_state, eval_ref_vecs=eval_slice
+        )
+        log_w += mon_t.log_wealth
+        alarmed = alarmed or (log_w >= -math.log(0.05) - 1e-12)
+        prev_state = mon_t.export_state()
+    return alarmed
+
+
+def _mc_finite_pool_trial(trial: int) -> tuple[bool, float]:
+    rng = random.Random(1000 + trial)
+    ref = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(40)]
+    mon = SequentialEC2STMonitor(ref, alpha=0.05, seed=2000 + trial)
+    for _ in range(6):
+        step_res = mon.update([[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(30)])
+        assert 0.0 <= step_res.accuracy <= 1.0
+        assert step_res.e_value > 0.0
+    assert mon.pool_exhausted is True
+    return mon.alarmed, mon.wealth
+
+
+def test_sequential_ec2st_monte_carlo_ville_null_and_power() -> None:
+    """Verify Ville's inequality (R=300) under finite pool exhaustion, len(ref)==1, and telemetry multi-batch/sorted H0 & H1."""
+    trials = 300
+    # (a) Stationary H0 with finite pool exhaustion: FA <= 0.05 + 3*SE (~0.088) and E[W_T] <= 1.15
+    finite_res = [_mc_finite_pool_trial(t) for t in range(trials)]
+    assert sum(1 for a, _ in finite_res if a) / trials <= 0.088
+    assert sum(w for _, w in finite_res) / trials <= 1.15
+
+    # (b) len(raw_ref) == 1 never reuses train as eval -> FA == 0.0
+    for trial in range(trials):
+        rng = random.Random(5000 + trial)
+        mon1 = SequentialEC2STMonitor([[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)]], alpha=0.05, seed=trial)
+        for _ in range(5):
+            s = mon1.update([[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(20)])
+            assert s.e_value == pytest.approx(1.0)
+            assert s.accuracy == pytest.approx(0.5)
+        assert mon1.alarmed is False
+
+    # (c) telemetry._run_drift_ec2st multi-batch & sorted-batch under H0 (FA <= 0.088) and H1 (power >= 0.80)
+    assert sum(1 for t in range(trials) if _mc_telemetry_trial(t, shifted=False)) / trials <= 0.088
+    assert sum(1 for t in range(trials) if _mc_telemetry_trial(t, shifted=True)) / trials >= 0.80
 
 
 def test_ec2st_math_primitives_sigmoid_moments_logistic_and_evalue() -> None:
@@ -239,10 +290,16 @@ def test_ec2st_math_primitives_sigmoid_moments_logistic_and_evalue() -> None:
 
 def test_ec2st_split_disjointness_and_step1_defaults() -> None:
     mon1 = SequentialEC2STMonitor([[3.0, 4.0]], seed=1)
-    assert len(mon1._ref_eval) == 1
+    assert len(mon1._ref_eval) == 0
     assert len(mon1._ref_train) == 1
+    assert mon1.pool_exhausted is True
     assert mon1._means == pytest.approx([3.0, 4.0])
     assert mon1._scales == pytest.approx([1.0, 1.0])
+    mon1.update([[10.0, 10.0]])
+    s1_exhausted = mon1.update([[10.0, 10.0]])
+    assert s1_exhausted.e_value == pytest.approx(1.0)
+    assert s1_exhausted.accuracy == pytest.approx(0.5)
+    assert s1_exhausted.alarmed is False
 
     mon2 = SequentialEC2STMonitor([[0.0, 10.0], [100.0, 200.0]], seed=1)
     assert len(mon2._ref_eval) == 1
@@ -274,7 +331,13 @@ def test_ec2st_ties_resampling_boundaries_and_feature_ties() -> None:
     mon_const.update([[1.0, 1.0]] * 20)
     s2_const = mon_const.update([[1.0, 1.0]] * 40)
     assert 0.2 < s2_const.accuracy < 0.8
-    assert s2_const.accuracy == pytest.approx(22 / 40)
+    assert mon_const.pool_exhausted is True
+    # Subsequent update after pool exhaustion emits neutral e_value=1.0 and acc=0.5 without mutating wealth
+    prev_w = s2_const.wealth
+    s3_const = mon_const.update([[100.0, 100.0]] * 10)
+    assert s3_const.e_value == pytest.approx(1.0)
+    assert s3_const.accuracy == pytest.approx(0.5)
+    assert s3_const.wealth == pytest.approx(prev_w)
 
     mon_small = SequentialEC2STMonitor([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]], seed=3)
     assert len(mon_small._ref_eval) == 2
@@ -311,23 +374,23 @@ def test_log_wealth_survives_overflow_and_underflow_recovery() -> None:
     ref = [[0.0, 0.0]] * 100
     mon_over = SequentialEC2STMonitor(ref, alpha=0.05, alternatives=(0.75,), seed=7)
     for _ in range(30):
-        mon_over.update([[10.0, 10.0]] * 80)
+        mon_over.update([[10.0, 10.0]] * 80, fresh_reference_vectors=[[0.0, 0.0]] * 80)
     assert mon_over.log_wealth > 750.0
     # Opposing batch (classifier predicts + for +10, so -10 loses 100% of 1200 pairs -> linear e_val underflows to 0)
-    s_opp = mon_over.update([[-10.0, -10.0]] * 1200)
+    s_opp = mon_over.update([[-10.0, -10.0]] * 1200, fresh_reference_vectors=[[0.0, 0.0]] * 1200)
     assert math.isfinite(mon_over.log_wealth)
     assert math.isfinite(s_opp.wealth)
 
     # Underflow recovery: 1200-loss batch drives linear wealth to 0.0, then strong drift recovers and triggers alarm!
     mon_under = SequentialEC2STMonitor(ref, alpha=0.05, alternatives=(0.75,), seed=7)
-    mon_under.update([[10.0, 10.0]] * 20)
-    s_zero = mon_under.update([[-10.0, -10.0]] * 1200)
+    mon_under.update([[10.0, 10.0]] * 20, fresh_reference_vectors=[[0.0, 0.0]] * 20)
+    s_zero = mon_under.update([[-10.0, -10.0]] * 1200, fresh_reference_vectors=[[0.0, 0.0]] * 1200)
     assert s_zero.wealth == 0.0
     assert mon_under.log_wealth < -800.0
     assert mon_under.alarmed is False
-    mon_under.update([[10.0, 10.0]] * 80)
+    mon_under.update([[10.0, 10.0]] * 80, fresh_reference_vectors=[[0.0, 0.0]] * 80)
     for _ in range(30):
-        mon_under.update([[10.0, 10.0]] * 80)
+        mon_under.update([[10.0, 10.0]] * 80, fresh_reference_vectors=[[0.0, 0.0]] * 80)
     assert mon_under.log_wealth > math.log(20.0)
     assert mon_under.alarmed is True
 
@@ -716,13 +779,14 @@ def test_drift_telemetry_prior_shift_small_batch_ec2st_and_online_em_estimator()
             assert dt1["online_em_accepted"] is True
             assert float(dt1["online_em_m_hat"]) > 0.7
 
-            # 2) Small shifted batch (size 2 < 4) against high-weight reference detects shift instead of training ref-vs-ref
+            # 2) Small shifted batch (size 2 < 4) against fresh high-weight reference model version detects shift
+            with store.uow() as sess:
+                sess.add(ModelVersion(version="v0002", kind="em", applied=False, threshold_weight=0.0, metrics_json={}))
+                sess.add(ModelVersion(version="v0003", kind="em", applied=False, threshold_weight=0.0, metrics_json={}))
             con.execute(
                 "CREATE OR REPLACE TABLE scored_pairs AS "
                 "SELECT 'd' AS source_dataset_l, ('r' || i)::VARCHAR AS unique_id_l, 'd' AS source_dataset_r, ('s' || i)::VARCHAR AS unique_id_r, "
-                "5.0::DOUBLE AS match_weight, 0.97::DOUBLE AS match_probability FROM range(20) t(i)"
-            )
-            con.execute(
+                "5.0::DOUBLE AS match_weight, 0.97::DOUBLE AS match_probability FROM range(20) t(i); "
                 "CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS "
                 "SELECT 'd' AS source_dataset_l, 'sb1' AS unique_id_l, 'sb1' AS qual_uid_l, 'd' AS source_dataset_r, 'sb2' AS unique_id_r, 'sb2' AS qual_uid_r, -6.0::DOUBLE AS match_weight, 0.01::DOUBLE AS match_probability "
                 "UNION ALL SELECT 'd', 'sb3', 'sb3', 'd', 'sb4', 'sb4', -6.5::DOUBLE, 0.01::DOUBLE"
@@ -733,7 +797,7 @@ def test_drift_telemetry_prior_shift_small_batch_ec2st_and_online_em_estimator()
                 store,
                 [{"unique_id": "sb1", "cluster_id": "csb1"}],
                 [],
-                model_version="v0001",
+                model_version="v0002",
                 job_id="j_f072_2",
                 telemetry_out=telem_small,
             )
@@ -741,9 +805,9 @@ def test_drift_telemetry_prior_shift_small_batch_ec2st_and_online_em_estimator()
             assert isinstance(dt2, dict)
             assert float(dt2["e_value"]) > 1.0
             assert float(dt2["accuracy"]) == pytest.approx(1.0)
+            assert dt2["ref_offset"] == 11
 
-            # 3) Singleton batch (size 1) keeps neutral e_value=1.0 without destroying martingale wealth
-            prev_log_w = float(dt2["log_wealth"])
+            # 3) Cold singleton batch (size 1) keeps neutral e_value=1.0 without destroying martingale wealth
             con.execute(
                 "CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS "
                 "SELECT 'd' AS source_dataset_l, 'sb5' AS unique_id_l, 'sb5' AS qual_uid_l, 'd' AS source_dataset_r, 'sb6' AS unique_id_r, 'sb6' AS qual_uid_r, -6.0::DOUBLE AS match_weight, 0.01::DOUBLE AS match_probability"
@@ -754,13 +818,72 @@ def test_drift_telemetry_prior_shift_small_batch_ec2st_and_online_em_estimator()
                 store,
                 [{"unique_id": "sb5", "cluster_id": "csb5"}],
                 [],
-                model_version="v0001",
+                model_version="v0003",
                 job_id="j_f072_3",
                 telemetry_out=telem_one,
             )
             dt3 = telem_one["drift_telemetry"]
             assert isinstance(dt3, dict)
             assert float(dt3["e_value"]) == pytest.approx(1.0)
-            assert float(dt3["log_wealth"]) == pytest.approx(prev_log_w)
+            assert float(dt3["log_wealth"]) == pytest.approx(0.0)
+        finally:
+            con.close()
+
+
+def test_drift_telemetry_cumulative_prior_shift_obs_m_none_and_seed_determinism() -> None:
+    """Verify cumulative prior shift (N_0 vs N_t), obs_m=None skipping online EM, and deterministic hash-ordered ref slices."""
+    from fused_engine.cluster.incremental_persist import persist_incremental_results
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    with ProjectStore(":memory:") as store:
+        store.initialize_layout("CumPrior")
+        store.write_config({**store.read_config(), "seed": 77})
+        with store.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
+        con = store.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters AS SELECT ('c' || i)::VARCHAR AS cluster_id, ('u' || i)::VARCHAR AS unique_id FROM range(100) t(i); "
+                "CREATE TABLE scored_pairs AS SELECT 'd' AS source_dataset_l, ('u' || i)::VARCHAR AS unique_id_l, "
+                "'d' AS source_dataset_r, ('u' || (i + 1))::VARCHAR AS unique_id_r, 4.0::DOUBLE AS match_weight, 0.92::DOUBLE AS match_probability FROM range(20) t(i); "
+                "CREATE TABLE _fused_inc_edges_overlay AS SELECT 'd' AS source_dataset_l, ('n' || i)::VARCHAR AS unique_id_l, ('n' || i)::VARCHAR AS qual_uid_l, "
+                "'d' AS source_dataset_r, ('m' || i)::VARCHAR AS unique_id_r, ('m' || i)::VARCHAR AS qual_uid_r, 4.0::DOUBLE AS match_weight, 0.92::DOUBLE AS match_probability FROM range(10) t(i)"
+            )
+            t1: dict[str, object] = {}
+            persist_incremental_results(
+                con,
+                store,
+                [{"unique_id": f"u{100 + i}", "cluster_id": f"c{100 + i}"} for i in range(100)],
+                [],
+                model_version="v0001",
+                job_id="j_cum1",
+                telemetry_out=t1,
+            )
+            dt1 = t1["drift_telemetry"]
+            assert isinstance(dt1, dict)
+            assert dt1["prior_shift_bits"] == pytest.approx(-1.0, abs=1e-3)
+            assert dt1["n_base_records"] == 100
+
+            con.execute(
+                "CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS "
+                "SELECT 'd' AS source_dataset_l, 'z1' AS unique_id_l, 'z1' AS qual_uid_l, 'd' AS source_dataset_r, 'z2' AS unique_id_r, 'z2' AS qual_uid_r, -50.0::DOUBLE AS match_weight, 0.0::DOUBLE AS match_probability"
+            )
+            t2: dict[str, object] = {}
+            persist_incremental_results(
+                con,
+                store,
+                [{"unique_id": f"u{200 + i}", "cluster_id": f"c{200 + i}"} for i in range(200)],
+                [],
+                model_version="v0001",
+                job_id="j_cum2",
+                telemetry_out=t2,
+            )
+            dt2 = t2["drift_telemetry"]
+            assert isinstance(dt2, dict)
+            assert dt2["prior_shift_bits"] == pytest.approx(-2.0, abs=1e-3)
+            assert dt2["n_base_records"] == 100
+            assert dt2["online_em_accepted"] is False
+            assert float(dt2["online_em_m_hat"]) == pytest.approx(float(dt1["online_em_m_hat"]))
         finally:
             con.close()

@@ -66,9 +66,14 @@ def test_simhash_determinism_and_pythonhashseed_independence() -> None:
     assert simhash_128_hamming(s1, s_reordered) == 0
     assert s1 != s_other_seed
     assert simhash_128_from_text(None) is None
-    assert simhash_128_from_text("   ---   ") == (0, 0)
+    assert simhash_128_from_text("   ---   ") is None
+    assert simhash_128_from_text("株式会社ソニー") is None
+    assert simhash_128_from_text("\u041e\u041e\u041e \u0420\u043e\u043c\u0430\u0448\u043a\u0430") is None
     assert simhash_128_from_features({}) == (0, 0)
     assert simhash_128_from_features({"w:acme": 0.0}) == (0, 0)
+    for bad_w in (float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="finite"):
+            simhash_128_from_features({"w:acme": bad_w})
 
     # Confirm PYTHONHASHSEED-independence in isolated child interpreters.
     code = (
@@ -411,3 +416,147 @@ def test_org_simhash_validation_guards_and_builtin_opt_in_template() -> None:
     assert "person names" in opt_in.description.lower()
     assert opt_in.comparisons[0].output_column_name == "company_name"
     assert "jaro_winkler_similarity" in templates["company_template"].comparisons[0].comparison_levels[0].sql_condition
+
+
+def test_prop_org_simhash_algebraic_invariants() -> None:
+    """Property checks (Hypothesis): empty->None, word permutation, positive scaling, and negation complement."""
+    import random
+
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    m64 = (1 << 64) - 1
+
+    @given(
+        raw=st.text(
+            alphabet=st.sampled_from([" ", "\t", "-", "_", "/", ".", ",", "株", "式", "\u041e", "?", "!"]),
+            min_size=0,
+            max_size=12,
+        )
+    )
+    @settings(max_examples=40, deadline=None)
+    def _check_empty_maps_to_none(raw: str) -> None:
+        assert simhash_128_from_text(raw) is None
+        assert simhash_128_pyarrow_array([raw])[0].as_py() is None
+
+    @given(
+        words=st.lists(
+            st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789", min_size=1, max_size=8), min_size=1, max_size=6
+        ),
+        perm_seed=st.integers(0, 10_000),
+    )
+    @settings(max_examples=40, deadline=None)
+    def _check_word_perm(words: list[str], perm_seed: int) -> None:
+        orig = simhash_128_from_text(" ".join(words), seed=42)
+        assert orig is not None
+        shuf = list(words)
+        random.Random(perm_seed).shuffle(shuf)
+        assert simhash_128_from_text(" ".join(shuf), seed=42) == orig
+
+    @given(
+        weights=st.dictionaries(
+            st.text(alphabet="abcdefghij", min_size=2, max_size=6).map(lambda s: f"w:{s}"),
+            st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False).filter(
+                lambda x: abs(x) > 1e-4
+            ),
+            min_size=1,
+            max_size=8,
+        ),
+        scale=st.floats(min_value=0.01, max_value=100.0, allow_nan=False, allow_infinity=False),
+    )
+    @settings(max_examples=40, deadline=None)
+    def _check_scale_and_negation(weights: dict[str, float], scale: float) -> None:
+        sig = simhash_128_from_features(weights, seed=42)
+        assert simhash_128_from_features({k: v * scale for k, v in weights.items()}, seed=42) == sig
+        neg_sig = simhash_128_from_features({k: -v for k, v in weights.items()}, seed=42)
+        assert neg_sig == (~sig[0] & m64, ~sig[1] & m64)
+        assert simhash_128_hamming(sig, neg_sig) == 128
+
+    _check_empty_maps_to_none()
+    _check_word_perm()
+    _check_scale_and_negation()
+
+
+def test_prop_org_simhash_sql_parity_and_branch_conflict() -> None:
+    """Property checks (Hypothesis): Python/DuckDB/PyArrow parity and branch_conflict symmetry/irreflexivity/leading-zero."""
+    import duckdb
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    con = duckdb.connect(":memory:")
+    try:
+
+        @given(
+            vals=st.lists(
+                st.one_of(st.none(), st.text(alphabet="abcxyz0123 -/.,株\u041e!", min_size=0, max_size=18)),
+                min_size=1,
+                max_size=8,
+            )
+        )
+        @settings(max_examples=25, deadline=None)
+        def _check_sql_py_pa_parity(vals: list[str | None]) -> None:
+            con.register("p_orgs", pa.table({"raw_name": pa.array(vals, type=pa.string())}))
+            sql = compile_org_simhash_sql('SELECT DISTINCT "raw_name" AS "__raw_val" FROM "p_orgs"', seed=42)
+            sql_map = {r: (None if s is None else (int(s["lo"]), int(s["hi"]))) for r, s in con.execute(sql).fetchall()}
+            pa_arr = simhash_128_pyarrow_array(vals, seed=42)
+            for idx, v in enumerate(vals):
+                py_s = simhash_128_from_text(v, seed=42)
+                pa_v = pa_arr[idx].as_py()
+                assert sql_map[v] == py_s
+                assert (None if pa_v is None else (int(pa_v["lo"]), int(pa_v["hi"]))) == py_s
+            con.unregister("p_orgs")
+
+        pred = branch_conflict_predicate_sql("company_name")
+
+        @given(b1=st.integers(1, 99), b2=st.integers(1, 99), zeros1=st.integers(0, 3), zeros2=st.integers(0, 3))
+        @settings(max_examples=30, deadline=None)
+        def _check_branch_conflict(b1: int, b2: int, zeros1: int, zeros2: int) -> None:
+            n1 = f"ACME BRANCH {'0' * zeros1}{b1}"
+            n2 = f"ACME BRANCH {'0' * zeros2}{b2}"
+            c_lr = con.execute(
+                f"SELECT ({pred}) FROM (SELECT ? AS company_name_l, ? AS company_name_r)", [n1, n2]
+            ).fetchone()
+            c_rl = con.execute(
+                f"SELECT ({pred}) FROM (SELECT ? AS company_name_l, ? AS company_name_r)", [n2, n1]
+            ).fetchone()
+            c_self = con.execute(
+                f"SELECT ({pred}) FROM (SELECT ? AS company_name_l, ? AS company_name_r)", [n1, n1]
+            ).fetchone()
+            assert c_lr == c_rl == (b1 != b2,)
+            assert c_self == (False,)
+
+        _check_sql_py_pa_parity()
+        _check_branch_conflict()
+    finally:
+        con.close()
+
+
+def test_org_simhash_monte_carlo_charikar_angle_and_variance() -> None:
+    """Monte Carlo (R=250): Charikar agreement unbiasedness, Bin(128, p) variance, and 128-bit balance chi-square."""
+    trials = 250
+    bit_ones = [0] * 128
+    for shared_count in (0, 5, 10, 15, 18):
+        cos_val = shared_count / 20.0
+        p_true = 1.0 - math.acos(cos_val) / math.pi
+        agrs: list[float] = []
+        for t in range(trials):
+            shared = [f"mc_{shared_count}_{t}_s{i}" for i in range(shared_count)]
+            u_vec = dict.fromkeys([*shared, *(f"mc_{shared_count}_{t}_u{i}" for i in range(20 - shared_count))], 1.0)
+            v_vec = dict.fromkeys([*shared, *(f"mc_{shared_count}_{t}_v{i}" for i in range(20 - shared_count))], 1.0)
+            su = simhash_128_from_features(u_vec, seed=42)
+            sv = simhash_128_from_features(v_vec, seed=42)
+            agrs.append((128 - simhash_128_hamming(su, sv)) / 128.0)
+            if shared_count == 0:
+                for b in range(64):
+                    bit_ones[b] += (su[0] >> b) & 1
+                    bit_ones[64 + b] += (su[1] >> b) & 1
+        mean_agr = sum(agrs) / trials
+        theo_var = p_true * (1.0 - p_true) / 128.0
+        se = math.sqrt(theo_var / trials)
+        emp_var = sum((a - mean_agr) ** 2 for a in agrs) / (trials - 1)
+        assert abs(mean_agr - p_true) <= 3.0 * se
+        assert 0.65 * theo_var <= emp_var <= 1.45 * theo_var
+    # Per-bit balance chi-square across all 128 bits (df=128, 99.9% upper bound ~185)
+    exp_ones = trials / 2.0
+    chi2 = sum(((c - exp_ones) ** 2) / (trials * 0.25) for c in bit_ones)
+    assert chi2 < 185.0
