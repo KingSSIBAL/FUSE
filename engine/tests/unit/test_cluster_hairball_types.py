@@ -37,10 +37,11 @@ def test_hairball_filter_multi_source_ids_overlapping(con: duckdb.DuckDBPyConnec
         "b.i::BIGINT AS unique_id_r, 'b' AS source_dataset_r, 5.0 AS match_weight "
         "FROM range(1,81) a(i), range(1,81) b(i)"
     )
-    cs, _es, dens, drop = splink_cluster._filter_hairball_subtables(con, "cl", "ed")
+    cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(con, "cl", "ed")
     assert "c1" in dens
-    assert drop
-    assert con.execute(f'SELECT COUNT(*) FROM "{cs}"').fetchone() == (0,)
+    assert cent == {}
+    assert bridges == []
+    assert [r[0] for r in con.execute("SHOW TABLES").fetchall() if str(r[0]).startswith("_fused_gm_")] == []
 
 
 @pytest.mark.parametrize("cluster_has_src", [True, False])
@@ -57,8 +58,10 @@ def test_hairball_filter_source_dataset_only_on_one_side(con: duckdb.DuckDBPyCon
         con.execute(
             f"CREATE TABLE ed AS SELECT i::BIGINT AS unique_id_l, 'a' AS source_dataset_l, j::BIGINT AS unique_id_r, 'a' AS source_dataset_r, 5.0 AS match_weight FROM ({_DENSE})"
         )
-    _cs, _es, dens, _drop = splink_cluster._filter_hairball_subtables(con, "cl", "ed")
+    cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(con, "cl", "ed")
     assert "c1" in dens
+    assert cent == {}
+    assert bridges == []
 
 
 def test_cluster_active_nodes_bigint_nodes_vs_varchar_edges(con: duckdb.DuckDBPyConnection) -> None:

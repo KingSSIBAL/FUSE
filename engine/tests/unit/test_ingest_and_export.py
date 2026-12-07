@@ -1858,7 +1858,7 @@ def test_f090_f091_reingest_clears_norm_counts_hydrated_views_and_uses_update_co
         pq.write_table(pa.table({"__row": [1, 2], "id": [1, 2], "name": ["ada", "bob"]}), norm_pq)
         con = st.get_duckdb_connection()
         con.execute(f"CREATE OR REPLACE VIEW norm_people AS SELECT * FROM read_parquet('{norm_pq.as_posix()}')")
-        st.set_table_count("norm_people", 2)
+        st.update_table_count("norm_people", 2)
         st._hydrated_views.update({"src_people", "norm_people", "profile_people"})
         assert st.get_table_count("norm_people") == 2
 

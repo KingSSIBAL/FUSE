@@ -1,0 +1,404 @@
+"""Normalization materialization plans, preview, and checkpointed normalization jobs."""
+
+from __future__ import annotations
+
+import logging
+import time
+from contextlib import suppress
+from typing import TYPE_CHECKING, Any
+
+import pyarrow as pa
+
+from fused_engine.libraries import SynonymStore
+from fused_engine.normalize.compiler import (
+    DISTINCT_EVAL_OPS,
+    MacroCompiler,
+    _can_pushdown_distinct,
+    _has_custom_sql_step,
+    _only_raw_val_col,
+    _pkg_attr,
+    _resolve_macro_synonyms,
+    _validate_macro_steps,
+    normalize_step_type,
+)
+from fused_engine.normalize.pyarrow_exec import (
+    _apply_pyarrow_macro,
+    _compile_pyarrow_plan,
+    _distinct_source_sql,
+    _eval_plan_on_chunk,
+    _macro_needs_pyarrow,
+    _pyarrow_ops_for_cursor,
+)
+from fused_engine.schemas import JobContext, MacroDefinition, MacroPreviewResponse, MacroPreviewRow
+from fused_engine.sqlutil import (
+    SAFE_IDENTIFIER_REGEX,
+    escape_identifier,
+    invalidate_tf_cache,
+    open_ephemeral_duckdb,
+    register_sql_macros,
+    resolve_link_type,
+)
+from fused_engine.storage.store import register_phonetic_udfs
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
+
+
+def _plan_sql_macro(
+    cur: Any | None,
+    idx: int,
+    m: MacroDefinition,
+    me: str,
+    st: str,
+    sa: str,
+    rt: float | None,
+    ddls: list[str],
+    jns: list[str],
+    drops: list[str],
+    d_by: dict[str, tuple[str, str]],
+) -> str:
+    ic, oc, rv, nv = (
+        m.input_column.lower(),
+        m.output_column.lower(),
+        escape_identifier("__raw_val"),
+        escape_identifier("__norm_val"),
+    )
+    en_ops = (normalize_step_type(s.type) for s in m.steps or () if getattr(s, "enabled", True))
+    may_pd = _only_raw_val_col(m) and (
+        (rt is not None and rt < 0.25) or _has_custom_sql_step(m) or not DISTINCT_EVAL_OPS.isdisjoint(en_ops)
+    )
+    ce = MacroCompiler.compile(m, rv) if may_pd else ""
+    if may_pd and _can_pushdown_distinct(m, ce, rt):
+        dt = escape_identifier(f"__dict_{idx}_{abs(hash(m.id)) % 100000}")
+        sq = f"({_distinct_source_sql(ic, me, st, sa, rv, jns, d_by)}) AS __dr"
+        val_expr = ce if _has_custom_sql_step(m) else f"CASE WHEN {rv} IS NULL THEN NULL ELSE {ce} END"
+        ddl = f"CREATE OR REPLACE TEMP TABLE {dt} AS SELECT DISTINCT {rv}, {val_expr} AS {nv} FROM {sq};"  # noqa: S608
+        drops.append(f"DROP TABLE IF EXISTS {dt};")
+        cur.execute(ddl) if cur is not None else ddls.append(ddl)
+        jns.append(f"LEFT JOIN {dt} ON ({me}) IS NOT DISTINCT FROM {dt}.{rv}")
+        d_by[oc] = (dt, nv)
+        return f"{dt}.{nv}"
+    if ic in d_by and _only_raw_val_col(m):
+        d_by[oc] = (d_by[ic][0], MacroCompiler.compile(m, d_by[ic][1]))
+    else:
+        d_by.pop(oc, None)
+    return MacroCompiler.compile(m, me)
+
+
+def _can_stream_norm_parquet(store: Any) -> bool:
+    return (
+        store is not None
+        and not getattr(store, "in_memory", False)
+        and callable(getattr(store, "write_parquet_atomic", None))
+    )
+
+
+def _write_norm_parquet(store: Any, cur: Any, src: str, select_sql: str, target_name: str | None = None) -> int | None:
+    if not SAFE_IDENTIFIER_REGEX.match(src):
+        raise ValueError(f"Invalid source identifier: '{src}'")
+    nt = target_name or f"norm_{src}"
+    try:
+        res = store.write_parquet_atomic(select_sql, store.cache_dir / f"{nt}.parquet", con=cur, mount_view_as=nt)
+        return res if isinstance(res, int) else None
+    except Exception as e:
+        logging.getLogger(__name__).error("Failed to persist norm cache for '%s': %s", src, e)
+        if hasattr(store, "cache_dir"):
+            for tf in store.cache_dir.glob(f"{nt}.parquet.*.tmp"):
+                with suppress(Exception):
+                    tf.unlink(missing_ok=True)
+        raise
+
+
+def _build_norm_select_sql(
+    source_name: str, raw_columns: Sequence[str], ovw_low: set[str], jns: Sequence[str], drv: Mapping[str, str]
+) -> str:
+    ei = escape_identifier
+    st, sa, rw = ei(f"src_{source_name}"), ei("src"), ei("__row")
+    has_row = any(c.lower() == "__row" for c in raw_columns)
+    ord_cols = ", ".join(f"{sa}.{ei(c)}" for c in raw_columns)
+    ord_sql = f"ORDER BY {ord_cols}" if ord_cols else ""
+    rc = f"    {sa}.{rw}" if has_row else f"    row_number() OVER ({ord_sql}) AS {rw}"
+    skip = {*ovw_low, "__row"}
+    raw_p = (f"    {sa}.{ei(c)}" for c in raw_columns if c.lower() not in skip)
+    ps, js = ",\n".join([rc, *raw_p, *drv.values()]), (f"\n{'\n'.join(jns)}" if jns else "")
+    return f"SELECT\n{ps}\nFROM {st} AS {sa}{js}"
+
+
+def _exec_norm_plan(cur: Any, source_name: str, select_sql: str, target_name: str, store: Any) -> int | None:
+    if _can_stream_norm_parquet(store):
+        return _write_norm_parquet(store, cur, source_name, select_sql, target_name=target_name)
+    cur.execute(f"CREATE OR REPLACE TABLE {escape_identifier(target_name)} AS\n{select_sql};")
+    return None
+
+
+def _norm_plan_maps(
+    raw_columns: Sequence[str], ord_m: Sequence[MacroDefinition], rts: Mapping[str, float] | None
+) -> tuple[dict[str, str], set[str], dict[str, float]]:
+    raw_map = {c.lower(): c for c in raw_columns}
+    ovw_low = {m.output_column.lower() for m in ord_m}
+    rts_ci = {k.lower(): v for k, v in (rts or {}).items()}
+    return raw_map, ovw_low, rts_ci
+
+
+def _run_norm_plan(
+    cur: Any | None,
+    source_name: str,
+    macros: Sequence[MacroDefinition],
+    raw_columns: Sequence[str],
+    syn: Any = None,
+    rts: Mapping[str, float] | None = None,
+    *,
+    target_table: str | None = None,
+    store: Any = None,
+    check_cancelled: Callable[[], None] | None = None,
+) -> tuple[str, int | None]:
+    if not raw_columns:
+        raise ValueError("raw_columns must be provided")
+    ei, pa_ops = escape_identifier, (_pyarrow_ops_for_cursor(cur) if cur is not None else frozenset[str]())
+    ord_m = MacroCompiler.sort_macros_topologically(list(macros))
+    nt_name = target_table or f"norm_{source_name}"
+    raw_map, ovw_low, rts_ci = _norm_plan_maps(raw_columns, ord_m, rts)
+    st, nt, sa = ei(f"src_{source_name}"), ei(nt_name), ei("src")
+    ddls, jns, drops, drv, c_main, d_by, syn_cache = (
+        list[str](),
+        list[str](),
+        list[str](),
+        dict[str, str](),
+        dict[str, str](),
+        dict[str, tuple[str, str]](),
+        dict[str, dict[str, str]](),
+    )
+    try:
+        for idx, raw_m in enumerate(ord_m):
+            m = _resolve_macro_synonyms(raw_m, syn, syn_cache)
+            ic_low, oc_low = m.input_column.lower(), m.output_column.lower()
+            me, oce = c_main.get(ic_low, f"{sa}.{ei(raw_map.get(ic_low, m.input_column))}"), ei(m.output_column)
+            if cur is not None and _macro_needs_pyarrow(m, pa_ops):
+                _validate_macro_steps(m)
+                ome, next_d_by = _apply_pyarrow_macro(
+                    cur, idx, m, me, st, sa, pa_ops, jns, drops, d_by, check_cancelled=check_cancelled
+                )
+                if next_d_by is not None:
+                    d_by[oc_low] = next_d_by
+                else:
+                    d_by.pop(oc_low, None)
+            else:
+                ome = _plan_sql_macro(cur, idx, m, me, st, sa, rts_ci.get(ic_low), ddls, jns, drops, d_by)
+            drv[oc_low], c_main[oc_low] = f"    {ome} AS {oce}", ome
+        select_sql = _build_norm_select_sql(source_name, raw_columns, ovw_low, jns, drv)
+        if cur is not None:
+            return "", _exec_norm_plan(cur, source_name, select_sql, nt_name, store)
+        return "\n\n".join([*ddls, f"CREATE OR REPLACE TABLE {nt} AS\n{select_sql};", *drops]), None
+    finally:
+        if cur is not None:
+            for d in reversed(drops):
+                with suppress(Exception):
+                    cur.execute(d)
+
+
+def materialize_table_macros(
+    cur: Any,
+    source_name: str,
+    macros: Sequence[MacroDefinition],
+    raw_columns: Sequence[str],
+    syn: Any = None,
+    rts: Mapping[str, float] | None = None,
+    *,
+    target_table: str | None = None,
+    store: Any = None,
+    check_cancelled: Callable[[], None] | None = None,
+) -> int | None:
+    return _run_norm_plan(
+        cur,
+        source_name,
+        macros,
+        raw_columns,
+        syn,
+        rts,
+        target_table=target_table,
+        store=store,
+        check_cancelled=check_cancelled,
+    )[1]
+
+
+def preview_macro_transformations(
+    macro: MacroDefinition, sample_values: Sequence[str | None], con: Any = None, **kw: Any
+) -> MacroPreviewResponse:
+    if not sample_values:
+        return MacroPreviewResponse(input_values=[], output_values=[], rows=[])
+    m_res = _resolve_macro_synonyms(macro, kw.get("synonym_store"), {})
+    _validate_macro_steps(m_res)
+    open_ephemeral = _pkg_attr("open_ephemeral_duckdb", open_ephemeral_duckdb)
+    c = open_ephemeral() if con is None else con
+    if con is None:
+        register_phonetic_udfs(c)
+        with suppress(Exception):
+            register_sql_macros(c)
+    try:
+        uniq = list(dict.fromkeys(sample_values))
+        raw_tbl = pa.table({"__raw_val": pa.array([None if v is None else str(v) for v in uniq], type=pa.string())})
+        enabled = [s for s in (m_res.steps or ()) if getattr(s, "enabled", True)]
+        plan, _ = _compile_pyarrow_plan(enabled, _pyarrow_ops_for_cursor(c))
+        res_tbl = _eval_plan_on_chunk(c, plan, raw_tbl, mask_nulls=not _has_custom_sql_step(m_res))
+        mp = dict(zip(uniq, res_tbl.column("__norm_val").to_pylist(), strict=True))
+        outs, rows = list[str | None](), list[MacroPreviewRow]()
+        for iv in sample_values:
+            ov, si = mp.get(iv), (None if iv is None else str(iv))
+            fmt = "[" + ", ".join(f"'{x}'" for x in ov) + "]" if isinstance(ov, list) else str(ov)
+            outs.append(so := (None if ov is None else fmt))
+            rows.append(MacroPreviewRow(input_value=si, output_value=so))
+        return MacroPreviewResponse(input_values=list(sample_values), output_values=outs, rows=rows)
+    finally:
+        if con is None:
+            c.close()
+
+
+def _cp(ctx: JobContext, s: str, src: str, out: str, c: int, t0: float, d: int, tot: int) -> None:
+    ms = max(1, int((time.monotonic() - t0) * 1000))
+    ctx.record_checkpoint(s, src, output_path=out, row_count=c, duration_ms=ms, status="done")
+    ctx.report_progress(units_done=d, units_total=tot, **({"rows_out": c} if s == "materialize" else {}))
+
+
+def _sample_distinct_ratios(cur: Any, ste: str, cols: list[str]) -> dict[str, float]:
+    if not cols:
+        return {}
+    with suppress(Exception):
+        aggs = ", ".join(f"approx_count_distinct({escape_identifier(c)})" for c in cols)
+        row = cur.execute(f"SELECT COUNT(*), {aggs} FROM {ste}").fetchone()  # noqa: S608
+        if row and (tot := int(row[0] or 0)) > 0:
+            return {c: min(1.0, float(row[i + 1] or 0) / float(tot)) for i, c in enumerate(cols)}
+    return {}
+
+
+def _resolve_norm_inputs(
+    cur: Any, src: str, ms: Sequence[MacroDefinition]
+) -> tuple[list[str], list[MacroDefinition], dict[str, float]]:
+    ste = escape_identifier(f"src_{src}")
+    rcols = [str(d[0]) for d in cur.execute(f"DESCRIBE {ste}").fetchall()]
+    raw_map = {c.lower(): c for c in rcols}
+    av, eff, rts = set(raw_map), list[MacroDefinition](), dict[str, float]()
+    for m in MacroCompiler.sort_macros_topologically(list(ms)):
+        if m.input_column.lower() in av:
+            eff.append(m)
+            av.add(m.output_column.lower())
+    with suppress(Exception):
+        pq = f"SELECT column_name, distinct_count, total_count FROM {escape_identifier(f'profile_{src}')}"  # noqa: S608
+        rts = {str(c): float(d) / float(t) for c, d, t in cur.execute(pq).fetchall() if int(t) > 0}
+    if not rts and eff:
+        raw_inputs = [
+            rc for c in dict.fromkeys(m.input_column.lower() for m in eff) if (rc := raw_map.get(c)) is not None
+        ]
+        rts = _sample_distinct_ratios(cur, ste, raw_inputs)
+    return rcols, eff, rts
+
+
+def _exec_source_norm_sql(
+    store: Any,
+    cur: Any,
+    src: str,
+    eff: Sequence[MacroDefinition],
+    rcols: Sequence[str],
+    syn: Any = None,
+    rts: Mapping[str, float] | None = None,
+    *,
+    check_cancelled: Callable[[], None] | None = None,
+) -> int:
+    nt, nte = f"norm_{src}", escape_identifier(f"norm_{src}")
+    if not _can_stream_norm_parquet(store):
+        with suppress(Exception):
+            cur.execute(f"DROP VIEW IF EXISTS {nte};")
+    try:
+        streamed_rows = materialize_table_macros(
+            cur, src, eff, rcols, syn, rts, store=store, check_cancelled=check_cancelled
+        )
+    except Exception:
+        with suppress(Exception):
+            cur.execute(f"DROP TABLE IF EXISTS {nte}; DROP VIEW IF EXISTS {nte};")
+            qs = "SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__dict_')"
+            for (tn,) in cur.execute(qs).fetchall():
+                cur.execute(f"DROP TABLE IF EXISTS {escape_identifier(tn)};")
+        raise
+    if isinstance(streamed_rows, int):
+        nc = streamed_rows
+    else:
+        nr = cur.execute(f"SELECT COUNT(*) FROM {nte}").fetchone()  # noqa: S608
+        nc = int(nr[0]) if nr else 0
+    if callable(upd := getattr(store, "update_table_count", None)):
+        upd(nt, nc)
+    invalidate_tf_cache(cur, None if getattr(store, "in_memory", False) else getattr(store, "cache_dir", None))
+    return nc
+
+
+def materialize_source_norm(store: Any, cur: Any, src: str, macros: Sequence[MacroDefinition], syn: Any = None) -> int:
+    rcols, eff, rts = _resolve_norm_inputs(cur, src, macros)
+    return _exec_source_norm_sql(store, cur, src, eff, rcols, syn, rts)
+
+
+def _norm_one(ctx: JobContext, cur: Any, src: str, ms: Any, syn: Any, b: int, tot: int) -> int:
+    t0, st, nt = time.monotonic(), f"src_{src}", f"norm_{src}"
+    ste, nte = escape_identifier(st), escape_identifier(nt)
+    try:
+        r0 = cur.execute(f"SELECT COUNT(*) FROM {ste}").fetchone()  # noqa: S608
+        ctx.store.update_table_count(st, cnt := (int(r0[0]) if r0 else 0))
+    except Exception as e:
+        raise RuntimeError(f"Failed to query source view/table '{st}': {e}") from e
+    _cp(ctx, "init", src, "", cnt, t0, b + 1, tot)
+    ctx.check_cancelled()
+    t1 = time.monotonic()
+    rcols, eff, rts = _resolve_norm_inputs(cur, src, ms)
+    for m in eff:
+        _validate_macro_steps(m)
+    _cp(ctx, "compile", src, "", cnt, t1, b + 2, tot)
+    ctx.check_cancelled()
+    if ctx.is_checkpoint_done("materialize", src):
+        with suppress(Exception):
+            if (tc := cur.execute(f"SELECT count(*) FROM {nte}").fetchone()) is not None:  # noqa: S608
+                ctx.store.update_table_count(nt, nc := int(tc[0]))
+                ctx.report_progress(b + 3, tot, rows_out=nc)
+                return nc
+    t2 = time.monotonic()
+    nc = _exec_source_norm_sql(ctx.store, cur, src, eff, rcols, syn, rts, check_cancelled=ctx.check_cancelled)
+    ctx.check_cancelled()
+    _cp(ctx, "materialize", src, nt, nc, t2, b + 3, tot)
+    return nc
+
+
+def _resolve_normalize_targets(sn: Any, cfg: Mapping[str, Any]) -> list[str]:
+    srcs = [s for s in (cfg.get("sources") or []) if isinstance(s, dict) and s.get("name")]
+    ns = [str(s["name"]) for s in srcs]
+    if not sn:
+        if not ns:
+            raise ValueError("No source_name provided")
+        return ns
+    sname = str(sn)
+    if ns[1:] and resolve_link_type(cfg, len(ns)) != "dedupe_only" and sname in ns:
+        return ns
+    inc = [str(s["name"]) for s in srcs[1:] if s.get("incremental_delta")]
+    if ns and inc and sname in {ns[0], *inc}:
+        return [ns[0], *inc]
+    return [sname]
+
+
+def run_normalize_job(ctx: JobContext) -> None:
+    ctx.check_cancelled()
+    cfg = ctx.store.read_config()
+    ts = _resolve_normalize_targets(ctx.params.get("source_name"), cfg)
+    mr = (cfg.get("macros") or []) if (m0 := ctx.params.get("macros")) is None else m0
+    ms = [MacroDefinition(**m) if isinstance(m, dict) else m for m in mr]
+    tot = 3 * len(ts)
+    rows = 0
+    with ctx.get_duckdb_cursor() as cur:
+        syn = SynonymStore(ctx.store)
+        for i, s in enumerate(ts):
+            rows += _norm_one(ctx, cur, s, ms, syn, i * 3, tot)
+        with suppress(Exception):
+            rsn = f"Normalized {', '.join(ts)} materialized ({rows} rows)"
+            ctx.store.mark_stage_done("normalize", invalidate_downstream=True, reason=rsn)
+
+
+def submit_normalize_job(job_manager: Any, store: Any, source_name: Any, macros: Any = None) -> str:
+    p: dict[str, Any] = {} if source_name is None else {"source_name": source_name}
+    if macros is not None:
+        p["macros"] = [m.model_dump() for m in macros]
+    jid = job_manager.submit_job(store=store, kind="normalize", params=p, runner=run_normalize_job)
+    return str(jid)

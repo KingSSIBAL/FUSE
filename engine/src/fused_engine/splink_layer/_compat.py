@@ -104,17 +104,6 @@ def linker_prior_mw_mp(linker: Any) -> tuple[float, float]:
     return math.log2(p / (1.0 - p)), p
 
 
-def clamp_linker_prior(linker: Any) -> Any:
-    """Return `linker` reconstructed with `probability_two_random_records_match` clamped into `[1e-9, 1 - 1e-9]`."""
-    raw = linker_settings_dict(linker).get("probability_two_random_records_match")
-    if (f := _finite_float(raw)) is None:
-        return linker
-    clamped = max(1e-9, min(1.0 - 1e-9, f))
-    if clamped == f:
-        return linker
-    return clone_linker_with_settings(linker, probability_two_random_records_match=clamped)
-
-
 def _copy_tf_cache_entries(src_linker: Any, dst_linker: Any) -> None:
     src_c = getattr(src_linker, "_intermediate_table_cache", None)
     reg_fn = getattr(getattr(dst_linker, "table_management", None), "register_term_frequency_lookup", None)

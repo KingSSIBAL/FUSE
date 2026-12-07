@@ -379,11 +379,10 @@ def test_p06_a06_hairball_gate_and_graph_metrics() -> None:
             "CREATE TABLE bb (cluster_id VARCHAR, unique_id BIGINT); INSERT INTO bb VALUES ('cb',1),('cb',2),('cb',3),('cb',4),('cb',5),('cb',6); "
             "CREATE TABLE bb_s (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE); INSERT INTO bb_s VALUES (1,2,5),(2,3,5),(3,1,5),(3,4,5),(4,5,5),(5,6,5),(6,4,5);"
         )
-        cs, _es, hbd, drp = splink_cluster._filter_hairball_subtables(con, "hb_cl", "hb_sc")
+        cent_hb, br_hb, hbd = splink_cluster.compute_splink_graph_metrics(con, "hb_cl", "hb_sc")
         assert "c_hb" in hbd
-        assert con.execute(f"SELECT COUNT(*) FROM \"{cs}\" WHERE cluster_id='c_hb'").fetchone() == (0,)
-        for tbl in drp:
-            con.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+        assert cent_hb == {}
+        assert br_hb == []
 
         m_hb = runner.compute_cluster_graph_metrics(con, "hb_cl", "hb_sc", threshold_match_weight=0.0)
         assert m_hb.total_clusters == 1
@@ -441,17 +440,19 @@ def test_splink_leak_graph_metrics_and_sdfs_cleanup() -> None:
 
 
 def test_hairball_silent_suppress_logs_warning(caplog: pytest.LogCaptureFixture) -> None:
-    """Verify HAIRBALL-SILENT-SUPPRESS: _filter_hairball_subtables logs warning on exception."""
+    """Verify HAIRBALL-SILENT-SUPPRESS: compute_splink_graph_metrics logs warning, cleans temp tables, and raises on invalid schema."""
     con = duckdb.connect(":memory:")
     try:
         con.execute(
             "CREATE TABLE bad_cl (invalid_col VARCHAR); CREATE TABLE bad_ed (unique_id_l INT, unique_id_r INT);"
         )
-        with caplog.at_level("WARNING", logger="fused_engine.splink_layer.cluster"):
-            cs, es, _dens, _drops = splink_cluster._filter_hairball_subtables(con, "bad_cl", "bad_ed")
-        assert cs == "bad_cl"
-        assert es == "bad_ed"
+        with (
+            caplog.at_level("WARNING", logger="fused_engine.splink_layer.cluster"),
+            pytest.raises(duckdb.BinderException),
+        ):
+            splink_cluster.compute_splink_graph_metrics(con, "bad_cl", "bad_ed")
         assert any("Failed filtering hairball subtables" in rec.message for rec in caplog.records)
+        assert [r[0] for r in con.execute("SHOW TABLES").fetchall() if str(r[0]).startswith("_fused_gm_")] == []
     finally:
         con.close()
 
@@ -501,7 +502,7 @@ def test_bcubed_null_truth_and_summary_contracts() -> None:
 
 
 def test_filter_hairball_subtables_with_node_id_column() -> None:
-    """Verify GRAPH-METRICS-HAIRBALL-NODE-ID-COLUMN: _filter_hairball_subtables supports node_id column in clusters table."""
+    """Verify GRAPH-METRICS-HAIRBALL-NODE-ID-COLUMN: compute_splink_graph_metrics gates hairballs when clusters table uses node_id column."""
     con = duckdb.connect(":memory:")
     try:
         con.execute(
@@ -510,11 +511,11 @@ def test_filter_hairball_subtables_with_node_id_column() -> None:
             "CREATE TABLE edges_node (unique_id_l VARCHAR, unique_id_r VARCHAR); "
             "INSERT INTO edges_node VALUES ('n_0', 'n_1'), ('n_1', 'n_2');"
         )
-        cs, _es, hb_dens, drop_tbls = splink_cluster._filter_hairball_subtables(con, "clusters_node", "edges_node")
+        cent, bridges, hb_dens = splink_cluster.compute_splink_graph_metrics(con, "clusters_node", "edges_node")
         assert "hb_cluster" in hb_dens
-        assert len(drop_tbls) == 3
-        assert con.execute(f'SELECT COUNT(*) FROM "{cs}"').fetchone() == (0,)
-        splink_cluster._drop_tbls(con, *drop_tbls)
+        assert cent == {}
+        assert bridges == []
+        assert [r[0] for r in con.execute("SHOW TABLES").fetchall() if str(r[0]).startswith("_fused_gm_")] == []
     finally:
         con.close()
 
@@ -798,41 +799,33 @@ def test_hairball_node_cutoff_threading_and_metrics_json_persistence(tmp_path: P
             "CREATE TABLE hb4_cl AS SELECT 'c4' AS cluster_id, i::BIGINT AS unique_id FROM range(1, 5) t(i); "
             "CREATE TABLE hb4_ed AS SELECT i::BIGINT AS unique_id_l, (i + 1)::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight FROM range(1, 4) t(i);"
         )
-        cs3, _es3, hbd3, drp3 = splink_cluster._filter_hairball_subtables(
+        cent3, _br3, dens3 = splink_cluster.compute_splink_graph_metrics(
             con, "hb4_cl", "hb4_ed", hairball_node_cutoff=3
         )
-        assert "c4" in hbd3
-        assert con.execute(f'SELECT COUNT(*) FROM "{cs3}"').fetchone() == (0,)
-        for tbl in drp3:
-            con.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+        assert "c4" in dens3
+        assert cent3 == {}
 
-        cs5, _es5, hbd5, drp5 = splink_cluster._filter_hairball_subtables(
+        cent5, _br5, dens5 = splink_cluster.compute_splink_graph_metrics(
             con, "hb4_cl", "hb4_ed", hairball_node_cutoff=5
         )
-        assert cs5 == "hb4_cl"
-        assert hbd5 == {}
-        assert drp5 == []
-
-        _cent, _br, dens3 = splink_cluster.compute_splink_graph_metrics(con, "hb4_cl", "hb4_ed", hairball_node_cutoff=3)
-        assert "c4" in dens3
+        assert "c4" in dens5
+        assert len(cent5) == 4
 
         con.execute(
             "CREATE TABLE hb_edge_cl AS SELECT 'ce' AS cluster_id, i::BIGINT AS unique_id FROM range(1, 111) t(i); "
             "CREATE TABLE hb_edge_ed AS SELECT a.i::BIGINT AS unique_id_l, b.i::BIGINT AS unique_id_r, 5.0::DOUBLE AS match_weight "
             "FROM range(1, 111) a(i) JOIN range(1, 111) b(i) ON a.i < b.i;"
         )
-        _, _, hbd_def, drp_def = splink_cluster._filter_hairball_subtables(
+        cent_def, _br_def, dens_def = splink_cluster.compute_splink_graph_metrics(
             con, "hb_edge_cl", "hb_edge_ed", hairball_node_cutoff=500
         )
-        for tbl in drp_def:
-            con.execute(f'DROP TABLE IF EXISTS "{tbl}"')
-        _, _, hbd_600, drp_600 = splink_cluster._filter_hairball_subtables(
+        cent_600, _br_600, dens_600 = splink_cluster.compute_splink_graph_metrics(
             con, "hb_edge_cl", "hb_edge_ed", hairball_node_cutoff=600
         )
-        for tbl in drp_600:
-            con.execute(f'DROP TABLE IF EXISTS "{tbl}"')
-        assert "ce" in hbd_def
-        assert hbd_600 == {}
+        assert "ce" in dens_def
+        assert cent_def == {}
+        assert "ce" in dens_600
+        assert len(cent_600) == 110
     finally:
         con.close()
 
@@ -1246,15 +1239,8 @@ def test_splink_graph_metrics_chunked_fetchmany_and_singleton_exclusion(monkeypa
             r[0] for r in con.execute("SHOW TABLES").fetchall() if str(r[0]).startswith(("_fused_gm_", "__splink__"))
         ] == []
 
-        cs_s, _es_s, dens_s, drops_s = splink_cluster._filter_hairball_subtables(
-            con, "cl_chunk", "ed_chunk", include_cluster_density=False
-        )
-        try:
-            assert dens_s == {}
-            assert con.execute(f'SELECT COUNT(DISTINCT cluster_id) FROM "{cs_s}"').fetchone() == (5,)
-            assert not hasattr(splink_cluster, "_filter_singleton_clusters")
-        finally:
-            splink_cluster._drop_tbls(con, *drops_s)
+        assert not hasattr(splink_cluster, "_filter_singleton_clusters")
+        assert not hasattr(splink_cluster, "_filter_hairball_subtables")
     finally:
         con.close()
 

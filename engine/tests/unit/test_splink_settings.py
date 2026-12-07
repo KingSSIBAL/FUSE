@@ -1210,12 +1210,13 @@ def test_w3_s5_01_check_splink_compat_ast_bans_mutations_and_settings_obj(
     )
     assert _compat.linker_has_comparisons(stub) is False
     assert _compat.linker_prior_mw_mp(stub)[1] == pytest.approx(1e-9)
-    assert _compat.clamp_linker_prior(stub) is stub
-    assert stub._settings_obj._probability_two_random_records_match == 0.0
+    assert not hasattr(_compat, "clamp_linker_prior")
 
 
 def test_compat_pure_json_clamp_clone_and_sync(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
-    """Verify clamp_linker_prior, clone_linker_with_settings, and sync_trained_linker_params use pure JSON + public TF API."""
+    """Verify clamp_linker_probabilities, clone_linker_with_settings, and sync_trained_linker_params use pure JSON + public TF API."""
+    from fused_engine.splink_layer.em import clamp_linker_probabilities
+
     con = ephemeral_duckdb_con
     con.execute("CREATE TABLE cln_t (unique_id INT, fn VARCHAR); INSERT INTO cln_t VALUES (1, 'Ada'), (2, 'Ada');")
     lnk = _compat.clone_linker_with_settings(
@@ -1232,10 +1233,10 @@ def test_compat_pure_json_clamp_clone_and_sync(ephemeral_duckdb_con: duckdb.Duck
     )
     tf_sdf = _compat.register_linker_tf_lookup(lnk, con, con.sql("SELECT 'Ada' AS fn, 0.5::DOUBLE AS tf_fn"), "fn")
     try:
-        clamped_lnk = _compat.clamp_linker_prior(lnk)
+        clamped_lnk = clamp_linker_probabilities(lnk)
         assert clamped_lnk is not lnk
         assert _compat.linker_settings_dict(clamped_lnk)["probability_two_random_records_match"] == pytest.approx(1e-9)
-        assert _compat.clamp_linker_prior(clamped_lnk) is clamped_lnk
+        assert clamp_linker_probabilities(clamped_lnk) is clamped_lnk
         assert _compat.clone_linker_with_settings(lnk, link_type="dedupe_only") is lnk
         cloned = _compat.clone_linker_with_settings(
             lnk, retain_matching_columns=False, retain_intermediate_calculation_columns=False

@@ -12,7 +12,6 @@ from sqlalchemy import text
 from fused_engine.blocking import (
     blocking_cache_prefix,
     blocking_rule_cache_key,
-    clear_blocking_cache,
     count_comparisons,
     detect_block_skew,
     upsert_blocking_cache,
@@ -466,8 +465,11 @@ async def test_skew_transient_failure_retries_and_cache_invalidates_on_data_or_p
         "cached_pairs_count": 6,
         "skew_estimate": 1.0,
     }
-    assert clear_blocking_cache(temp_project_store) >= 1
-    assert clear_blocking_cache(None) == 0
+    with temp_project_store.get_sqlite_session() as s_chk:
+        assert s_chk.execute(text("SELECT COUNT(*) FROM blocking_cache")).scalar_one() >= 1
+    temp_project_store.invalidate_normalization_artifacts()
+    with temp_project_store.get_sqlite_session() as s_chk:
+        assert s_chk.execute(text("SELECT COUNT(*) FROM blocking_cache")).scalar_one() == 0
 
     with ProjectStore(tmp_path / "disk_bc") as disk_st:
         disk_st.initialize_layout("DiskBC")

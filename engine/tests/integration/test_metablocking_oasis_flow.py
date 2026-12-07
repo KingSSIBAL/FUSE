@@ -12,7 +12,7 @@ import duckdb
 import pyarrow.parquet as pq
 import pytest
 
-from fused_engine.blocking import extract_metablocking_columns
+from fused_engine.blocking import split_metablocking_rules
 from fused_engine.predict import compute_blocking_hash, get_scored_cache_dir, run_predict_job
 from fused_engine.review import (
     compute_oasis_f1_propensities,
@@ -141,7 +141,7 @@ def test_block_metablock_predict_oasis_e2e(tmp_path: Path) -> None:
     run_predict_job(_make_job_ctx(store, {"model_version": "v1", "mode": "full", "score_floor": -100.0}))
     with contextlib.closing(store.get_duckdb_cursor()) as con:
         raw_hash = compute_blocking_hash(con, {"people": "norm_people"}, cfg["blocking"], link_type="dedupe_only")
-        assert extract_metablocking_columns(con, "norm_people", cfg["blocking"]) == ["surname", "city"]
+        assert split_metablocking_rules(con, "norm_people", cfg["blocking"])[0] == ["surname", "city"]
     raw_scored_files = sorted(get_scored_cache_dir(store.project_dir, raw_hash, "v1").glob("*.parquet"))
     raw_count = sum(pq.read_metadata(f).num_rows for f in raw_scored_files)
     assert raw_count > 3
